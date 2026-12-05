@@ -237,6 +237,7 @@ struct PoolState {
 
 /// A token that opens only its bucket's `EntryId`, and only until `until`.
 struct Grant {
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     key: u64,
     token: Zeroizing<String>,
     until: Instant,

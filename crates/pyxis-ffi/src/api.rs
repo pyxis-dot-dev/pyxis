@@ -1,0 +1,752 @@
+//! Public `flutter_rust_bridge` v2 API surface for Pyxis.
+//!
+//! Security invariants:
+//! - Master keys, file keys, `Session`, and `Container` handles stay strictly
+//!   inside the opaque [`PyxisHandle`]; keys NEVER cross into Dart.
+//! - Images and thumbnails are returned as raw in-memory bytes ([`MediaBytes`])
+//!   with zero plaintext temporary files written to disk.
+//! - Every potentially slow operation runs off the Dart UI isolate via
+//!   `flutter_rust_bridge`'s worker pool.
+
+use crate::dto::{
+    FfiAddResult, FfiAppInfo, FfiCapacityStatus, FfiCheckResult, FfiCheckView, FfiCompactionPlan,
+    FfiDeleteResult, FfiEntryList, FfiError, FfiEstimate, FfiExportResult, FfiFolderInfo,
+    FfiItemRef, FfiMainThreadLag, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPlatformInfo,
+    FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiSalvageView,
+    FfiSaveResult, FfiSettingsInput, FfiSettingsView, FfiStrengthChoices, FfiTagChange,
+    FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes,
+    PyxisEvent,
+};
+use crate::frb_generated::StreamSink;
+use crate::providers::{FfiEventSink, build_providers};
+use flutter_rust_bridge::frb;
+use pyxis_service::panel::DragDropKind;
+use pyxis_service::{AppService, DrainOps};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use std::time::Instant;
+
+/// Opaque Rust handle owning the [`AppService`] and all secret session state.
+#[frb(opaque)]
+pub struct PyxisHandle {
+    service: Arc<AppService>,
+    events: Arc<FfiEventSink>,
+}
+
+/// Initializes the Rust backend, loads settings, and returns an opaque handle.
+///
+/// On Android, pass the app-private files directory for both `config_dir` and
+/// `data_dir` (e.g. `context.filesDir`). On desktop, pass `None` to use the
+/// standard OS config/data folders (`dev.pyxis.app`).
+#[frb(sync)]
+pub fn create_app(config_dir: Option<String>, data_dir: Option<String>) -> PyxisHandle {
+    let events = Arc::new(FfiEventSink::default());
+    let providers = build_providers(
+        events.clone(),
+        config_dir.map(PathBuf::from),
+        data_dir.map(PathBuf::from),
+    );
+    let service = AppService::new(providers);
+    service.load_settings();
+    PyxisHandle { service, events }
+}
+
+/// Returns the Argon2 strength presets without running any benchmark.
+#[frb(sync)]
+pub fn kdf_presets() -> FfiStrengthChoices {
+    pyxis_service::strength::kdf_presets().into()
+}
+
+impl PyxisHandle {
+    /// Subscribes Flutter to outbound Rust events (progress, background lock,
+    /// drag-and-drop notices, Android share-sheet notifications).
+    pub fn subscribe_events(&self, sink: StreamSink<PyxisEvent>) {
+        self.events.set_sink(sink);
+    }
+
+    // ---- Lifecycle & diagnostics -------------------------------------------
+
+    /// Called by Flutter when the app enters background / paused state.
+    pub fn on_app_paused(&self) {
+        self.service.watchdog.event("app paused".into());
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let started = Instant::now();
+            self.service.lock_in_background();
+            self.service.watchdog.event(format!(
+                "background lock took {}ms",
+                started.elapsed().as_millis()
+            ));
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.events.emit(PyxisEvent::WindowHidden);
+        }
+    }
+
+    /// Called by Flutter when the app returns to foreground.
+    pub fn on_app_resumed(&self) -> u64 {
+        self.service.watchdog.event("app resumed".into());
+        let waiting = self.service.pull_shared();
+        if waiting > 0 {
+            self.events.emit(PyxisEvent::SharedWaiting {
+                count: waiting as u64,
+            });
+        }
+        waiting as u64
+    }
+
+    /// Called by desktop shell when the window is minimized/hidden.
+    #[frb(sync)]
+    pub fn on_window_hidden(&self) {
+        self.events.emit(PyxisEvent::WindowHidden);
+    }
+
+    /// Feeds OS drag-and-drop events (`"enter"`, `"drop"`, `"leave"`).
+    #[frb(sync)]
+    pub fn on_drag_drop(&self, kind: String, paths: Vec<String>) {
+        let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let event = match kind.as_str() {
+            "enter" => DragDropKind::Enter(paths),
+            "drop" => DragDropKind::Drop(paths),
+            "leave" => DragDropKind::Leave,
+            _ => return,
+        };
+        self.service.on_drag_drop(event);
+    }
+
+    /// Records a UI main-thread watchdog measurement (in milliseconds).
+    #[frb(sync)]
+    pub fn record_watchdog_probe(&self, delay_ms: u64) {
+        self.service
+            .watchdog
+            .finished(Duration::from_millis(delay_ms));
+    }
+
+    /// Returns and resets accumulated main-thread lag & lifecycle events.
+    pub fn diag_ping(&self) -> FfiMainThreadLag {
+        self.service.diag_ping().into()
+    }
+
+    /// Cleanly locks the vault, stops the loopback video server, and drops the event sink.
+    pub fn shutdown(&self) {
+        let ending = self.service.begin_end_session();
+        self.service.forget_picked_folder();
+        ending.finish(&self.service, DrainOps::Yes);
+        self.service.stop_video_server();
+        self.events.clear_sink();
+    }
+
+    // ---- Platform, folders & vaults ----------------------------------------
+
+    #[frb(sync)]
+    pub fn platform_info(&self) -> FfiPlatformInfo {
+        self.service.platform_info().into()
+    }
+
+    pub fn pick_folder(&self) -> Result<Option<FfiFolderInfo>, FfiError> {
+        self.service
+            .pick_folder()
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    pub fn pick_vault(&self) -> Result<Option<FfiFolderInfo>, FfiError> {
+        self.service
+            .pick_vault()
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    /// Selects a vault directory directly by path (for tests, CLI args, or custom pickers).
+    pub fn select_folder_path(&self, path: String) -> Result<FfiFolderInfo, FfiError> {
+        self.service
+            .set_pending_folder(PathBuf::from(path))
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn mobile_vaults(&self) -> Result<Vec<FfiVaultEntry>, FfiError> {
+        self.service
+            .mobile_vaults()
+            .map(|v| v.into_iter().map(Into::into).collect())
+            .map_err(Into::into)
+    }
+
+    pub fn open_known_vault(&self, path: String) -> Result<FfiFolderInfo, FfiError> {
+        self.service
+            .open_known_vault(path)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn open_last_vault(&self) -> Result<FfiFolderInfo, FfiError> {
+        self.service
+            .open_last_vault()
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn move_vault(&self, vault: String) -> Result<Option<FfiMoveResult>, FfiError> {
+        self.service
+            .move_vault(vault)
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    pub fn mobile_choose_vault(
+        &self,
+        name: String,
+        create: bool,
+        place: Option<String>,
+    ) -> Result<FfiFolderInfo, FfiError> {
+        self.service
+            .mobile_choose_vault(name, create, place)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    // ---- Auth & session ----------------------------------------------------
+
+    pub fn create_vault(
+        &self,
+        password: String,
+        algorithm: Option<String>,
+        strength: Option<String>,
+        page_size: Option<u32>,
+        page_count: Option<u32>,
+    ) -> Result<(), FfiError> {
+        self.service
+            .create_vault(password, algorithm, strength, page_size, page_count)
+            .map_err(Into::into)
+    }
+
+    pub fn unlock(&self, password: String) -> Result<(), FfiError> {
+        self.service.unlock(password).map_err(Into::into)
+    }
+
+    pub fn lock(&self) {
+        let ending = self.service.begin_end_session();
+        self.service.forget_picked_folder();
+        ending.finish(&self.service, DrainOps::Yes);
+    }
+
+    #[frb(sync)]
+    pub fn cancel_operation(&self) {
+        self.service.cancel_operation();
+    }
+
+    pub fn vault_info(&self) -> Result<FfiVaultInfo, FfiError> {
+        self.service
+            .vault_info()
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn list_entries(&self) -> Result<FfiEntryList, FfiError> {
+        self.service
+            .list_entries()
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    // ---- Media (raw bytes in RAM; zero temp files) & video -----------------
+
+    /// Decrypts (or retrieves from bounded RAM cache) a thumbnail as raw bytes.
+    pub fn get_thumbnail(&self, id: String) -> Result<MediaBytes, FfiError> {
+        let reply = self.service.answer_protocol(&format!("/thumb/{id}"), None);
+        media_reply_to_bytes(reply)
+    }
+
+    /// Decrypts a full image as raw bytes for Flutter `MemoryImage`.
+    pub fn get_image(&self, id: String) -> Result<MediaBytes, FfiError> {
+        let reply = self.service.answer_protocol(&format!("/full/{id}"), None);
+        media_reply_to_bytes(reply)
+    }
+
+    /// Returns the authenticated loopback base URL (`http://127.0.0.1:<port>/v/<token>`)
+    /// for `media_kit` video playback (Phase 3 Step 3a parity; superseded by
+    /// `mpv_stream_cb_add_ro` in Step 3b).
+    pub fn video_source(&self) -> Result<Option<String>, FfiError> {
+        self.service
+            .loopback_video_base_url()
+            .map(Some)
+            .map_err(Into::into)
+    }
+
+    pub fn video_problem(&self, id: String) -> Result<Option<String>, FfiError> {
+        self.service
+            .video_problem(&id)
+            .map(|o| o.map(str::to_owned))
+            .map_err(Into::into)
+    }
+
+    pub fn save_video_thumb(&self, id: String, bytes: Vec<u8>) -> Result<(), FfiError> {
+        self.service
+            .save_video_thumb(&id, bytes)
+            .map_err(Into::into)
+    }
+
+    pub fn generate_video_thumb(&self, id: String) -> Result<bool, FfiError> {
+        self.service.generate_video_thumb(&id).map_err(Into::into)
+    }
+
+    // ---- Import, share inbox & export --------------------------------------
+
+    pub fn add_files(
+        &self,
+        prefix: String,
+        wipe: Option<bool>,
+        delete: Option<bool>,
+    ) -> Result<FfiAddResult, FfiError> {
+        self.service
+            .add_files(prefix, wipe, delete)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn add_folder(
+        &self,
+        prefix: String,
+        wipe: Option<bool>,
+        delete: Option<bool>,
+    ) -> Result<FfiAddResult, FfiError> {
+        self.service
+            .add_folder(prefix, wipe, delete)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn import_dropped(
+        &self,
+        prefix: String,
+        wipe: Option<bool>,
+        delete: Option<bool>,
+    ) -> Result<FfiAddResult, FfiError> {
+        self.service
+            .import_dropped(prefix, wipe, delete)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn confirm_container_grow(&self, token: String) -> Result<FfiAddResult, FfiError> {
+        self.service
+            .confirm_container_grow(token)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn confirm_import(
+        &self,
+        token: String,
+        wipe: bool,
+        delete: Option<bool>,
+    ) -> Result<FfiAddResult, FfiError> {
+        self.service
+            .confirm_import(token, wipe, delete)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    #[frb(sync)]
+    pub fn discard_import(&self, token: String) {
+        self.service.discard_import(&token);
+    }
+
+    pub fn shared_waiting(&self) -> u64 {
+        self.service.shared_waiting() as u64
+    }
+
+    pub fn import_shared(
+        &self,
+        prefix: String,
+        delete: Option<bool>,
+    ) -> Result<FfiAddResult, FfiError> {
+        self.service
+            .import_shared(prefix, delete)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    #[frb(sync)]
+    pub fn discard_shared(&self) {
+        self.service.discard_shared();
+    }
+
+    pub fn export_entry(&self, id: String) -> Result<Option<String>, FfiError> {
+        self.service.export_entry(&id).map_err(Into::into)
+    }
+
+    pub fn save_to_device(
+        &self,
+        items: Vec<FfiItemRef>,
+    ) -> Result<Option<FfiSaveResult>, FfiError> {
+        self.service
+            .save_to_device(items.into_iter().map(Into::into).collect())
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    // ---- File manager & tags -----------------------------------------------
+
+    pub fn fm_check(&self, request: FfiOpRequest) -> Result<FfiCheckResult, FfiError> {
+        self.service
+            .fm_check(request.into())
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn fm_apply(
+        &self,
+        request: FfiOpRequest,
+        decisions: Option<HashMap<String, String>>,
+    ) -> Result<FfiOpResult, FfiError> {
+        self.service
+            .fm_apply(request.into(), decisions)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn fm_undo(&self, items: Vec<FfiUndoItem>) -> Result<FfiOpResult, FfiError> {
+        self.service
+            .fm_undo(items.into_iter().map(Into::into).collect())
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn fm_mkdir(&self, path: String) -> Result<String, FfiError> {
+        self.service.fm_mkdir(path).map_err(Into::into)
+    }
+
+    pub fn fm_delete(&self, items: Vec<FfiItemRef>) -> Result<FfiDeleteResult, FfiError> {
+        self.service
+            .fm_delete(items.into_iter().map(Into::into).collect())
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn fm_export(&self, items: Vec<FfiItemRef>) -> Result<Option<FfiExportResult>, FfiError> {
+        self.service
+            .fm_export(items.into_iter().map(Into::into).collect())
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    pub fn tags_add(&self, items: Vec<FfiItemRef>, tag: String) -> Result<FfiTagChange, FfiError> {
+        self.service
+            .tags_add(items.into_iter().map(Into::into).collect(), tag)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn tags_remove(
+        &self,
+        items: Vec<FfiItemRef>,
+        tag: String,
+    ) -> Result<FfiTagChange, FfiError> {
+        self.service
+            .tags_remove(items.into_iter().map(Into::into).collect(), tag)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn tags_rename(&self, from: String, to: String) -> Result<FfiTagChange, FfiError> {
+        self.service
+            .tags_rename(from, to)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn tags_delete(&self, tag: String) -> Result<FfiTagChange, FfiError> {
+        self.service
+            .tags_delete(tag)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    // ---- Settings, container maintenance & security ------------------------
+
+    #[frb(sync)]
+    pub fn get_settings(&self) -> FfiSettingsView {
+        self.service.get_settings().into()
+    }
+
+    pub fn save_settings(&self, settings: FfiSettingsInput) -> Result<FfiSettingsView, FfiError> {
+        self.service
+            .save_settings(settings.into())
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn forget_last_vault(&self) -> FfiSettingsView {
+        self.service.forget_last_vault().into()
+    }
+
+    #[frb(sync)]
+    pub fn app_info(&self) -> FfiAppInfo {
+        self.service
+            .app_info(
+                env!("CARGO_PKG_VERSION"),
+                env!("PYXIS_GIT_SHA"),
+                env!("CARGO_PKG_LICENSE"),
+            )
+            .into()
+    }
+
+    pub fn vault_size(&self) -> Result<FfiVaultSize, FfiError> {
+        self.service
+            .vault_size()
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn vault_details(&self) -> Result<FfiVaultDetails, FfiError> {
+        self.service
+            .vault_details()
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn grow_container(&self, page_count: Option<u32>) -> Result<FfiCapacityStatus, FfiError> {
+        self.service
+            .grow_container(page_count)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn container_compaction_plan(&self) -> Result<Option<FfiCompactionPlan>, FfiError> {
+        self.service
+            .container_compaction_plan()
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    pub fn compact_container(&self) -> Result<Option<FfiCompactionPlan>, FfiError> {
+        self.service
+            .compact_container()
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    pub fn check_container(&self) -> Result<FfiCheckView, FfiError> {
+        self.service
+            .check_container()
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn pick_recover_dest(&self) -> Result<Option<String>, FfiError> {
+        self.service.pick_recover_dest().map_err(Into::into)
+    }
+
+    #[frb(sync)]
+    pub fn recover_dest_from_name(&self, name: String) -> Result<String, FfiError> {
+        self.service
+            .recover_dest_from_name(&name)
+            .map_err(Into::into)
+    }
+
+    pub fn recover_container(
+        &self,
+        dest: String,
+        password: String,
+        include_partial: bool,
+    ) -> Result<FfiSalvageView, FfiError> {
+        self.service
+            .recover_container(dest, password, include_partial)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn change_password(
+        &self,
+        current_password: String,
+        new_password: String,
+        strength: Option<String>,
+    ) -> Result<(), FfiError> {
+        self.service
+            .change_password(current_password, new_password, strength)
+            .map_err(Into::into)
+    }
+
+    pub fn rekey_vault(&self, password: String) -> Result<FfiRekeyResult, FfiError> {
+        self.service
+            .rekey_vault(password)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn kdf_benchmark(&self) -> Result<Vec<FfiEstimate>, FfiError> {
+        self.service
+            .kdf_benchmark()
+            .map(|v| v.into_iter().map(Into::into).collect())
+            .map_err(Into::into)
+    }
+
+    // ---- Android biometric quick unlock ------------------------------------
+
+    pub fn quick_status(&self) -> Result<FfiQuickStatus, FfiError> {
+        self.service
+            .quick_status()
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn quick_unlock(&self) -> Result<(), FfiError> {
+        self.service.quick_unlock().map_err(Into::into)
+    }
+
+    pub fn quick_enable(
+        &self,
+        password: String,
+        preset: Option<String>,
+        policy: Option<FfiQuickPolicy>,
+        auto_prompt: bool,
+    ) -> Result<(), FfiError> {
+        self.service
+            .quick_enable(password, preset, policy.map(Into::into), auto_prompt)
+            .map_err(Into::into)
+    }
+
+    pub fn quick_set_policy(
+        &self,
+        preset: Option<String>,
+        policy: Option<FfiQuickPolicy>,
+        auto_prompt: bool,
+        password: Option<String>,
+    ) -> Result<FfiQuickPolicyChange, FfiError> {
+        self.service
+            .quick_set_policy(preset, policy.map(Into::into), auto_prompt, password)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn quick_disable(&self) -> Result<(), FfiError> {
+        self.service.quick_disable().map_err(Into::into)
+    }
+
+    pub fn quick_lock_require_password(&self) -> Result<(), FfiError> {
+        let result = self.service.quick_mark_require_password();
+        // Fail closed: always lock even if marking fails.
+        self.lock();
+        result.map_err(Into::into)
+    }
+}
+
+fn media_reply_to_bytes(reply: pyxis_service::media::Reply) -> Result<MediaBytes, FfiError> {
+    if reply.status == 200 {
+        return Ok(MediaBytes {
+            bytes: reply.body,
+            mime: reply.content_type.to_owned(),
+        });
+    }
+    let code = match reply.status {
+        400 => "invalid-input",
+        401 | 423 => "locked",
+        403 => "permission-denied",
+        404 => "not-found",
+        413 => "too-large",
+        415 => "unsupported-media",
+        422 => "tampered",
+        503 => "busy",
+        _ => "other",
+    };
+    let message = String::from_utf8(reply.body).unwrap_or_else(|_| "Media request failed.".into());
+    Err(FfiError {
+        code: code.into(),
+        message,
+        hint: String::new(),
+        detail: String::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn round_trip_vault_lifecycle_media_and_lock() {
+        let cfg = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+
+        let app = create_app(
+            Some(cfg.path().to_string_lossy().into_owned()),
+            Some(cfg.path().to_string_lossy().into_owned()),
+        );
+
+        let info = app
+            .select_folder_path(vault.path().to_string_lossy().into_owned())
+            .unwrap();
+        assert_eq!(info.kind, "empty");
+
+        app.create_vault(
+            "test-passphrase-123".into(),
+            None,
+            Some("low".into()),
+            Some(4096),
+            Some(64),
+        )
+        .unwrap();
+
+        let vi = app.vault_info().unwrap();
+        assert!(!vi.read_only);
+        assert!(vi.features.import);
+
+        // Write a tiny valid 1x1 PNG to import via drag-and-drop.
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let img_path = src.path().join("pixel.png");
+        fs::write(&img_path, png).unwrap();
+
+        app.on_drag_drop("drop".into(), vec![img_path.to_string_lossy().into_owned()]);
+        let added = app
+            .import_dropped(String::new(), Some(false), None)
+            .unwrap();
+        assert_eq!(added.added, 1);
+
+        let listed = app.list_entries().unwrap();
+        assert_eq!(listed.entries.len(), 1);
+        let entry = &listed.entries[0];
+        assert_eq!(entry.name, "pixel.png");
+        assert_eq!(entry.kind, "image");
+
+        // Raw-byte image & thumbnail retrieval (zero temp files).
+        let full = app.get_image(entry.id.clone()).unwrap();
+        assert_eq!(full.mime, "image/png");
+        assert_eq!(full.bytes, png);
+
+        let thumb = app.get_thumbnail(entry.id.clone()).unwrap();
+        assert!(!thumb.bytes.is_empty());
+
+        // Loopback video source starts cleanly while unlocked.
+        let video_url = app.video_source().unwrap();
+        assert!(
+            video_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("http://127.0.0.1:"))
+        );
+
+        // Lock clears session and refuses media access immediately.
+        app.lock();
+        let locked_err = app.get_image(entry.id.clone()).unwrap_err();
+        assert_eq!(locked_err.code, "locked");
+
+        // Re-unlock with the same password works cleanly.
+        app.select_folder_path(vault.path().to_string_lossy().into_owned())
+            .unwrap();
+        app.unlock("test-passphrase-123".into()).unwrap();
+        assert_eq!(app.list_entries().unwrap().entries.len(), 1);
+
+        app.shutdown();
+    }
+}

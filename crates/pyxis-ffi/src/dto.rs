@@ -1,0 +1,1209 @@
+//! Plain data transfer objects crossing the `flutter_rust_bridge` boundary.
+//!
+//! No keys, passphrases, vault handles, or plaintext paths outside user-chosen
+//! vault/export destinations appear in outbound DTOs.
+
+use pyxis_service::config::ContainerGrow;
+use pyxis_service::contain::{
+    CapacityStatus, CheckView, CompactionPlanDto, HealthyView, IssueView, PartialView, SalvageView,
+    SlotView, VaultFeatures,
+};
+use pyxis_service::devicesave::{SaveProblem, SaveResult};
+use pyxis_service::errors::AppError;
+use pyxis_service::files::{
+    CaseTwin, CheckResult, ConflictInfo, DeleteResult, ExportRenamed, ExportResult, ItemDone,
+    ItemProblem, ItemRef, OpKind, OpRequest, OpResult, UndoItem,
+};
+use pyxis_service::import::FileProblem;
+use pyxis_service::importer::{DeleteReport, WipeReport};
+use pyxis_service::panel::{
+    AppInfo, LastVault, RekeyResult, SettingsInput, SettingsView, VaultDetails, VaultSize,
+};
+use pyxis_service::platform::{Platform, PlatformInfo};
+use pyxis_service::quick::flow::{PolicyChange, Status};
+use pyxis_service::quick::policy::Policy;
+use pyxis_service::strength::{Estimate, PresetView, StrengthChoices};
+use pyxis_service::tagcmds::TagChange;
+use pyxis_service::watchdog::MainThreadLag;
+use pyxis_service::{
+    AddResult, EntryInfo, EntryList, FolderInfo, GrowPendingView, MoveResult, PendingView,
+    TagCount, VaultEntry, VaultInfo,
+};
+
+#[derive(Debug, Clone)]
+pub struct FfiError {
+    pub code: String,
+    pub message: String,
+    pub hint: String,
+    pub detail: String,
+}
+
+impl From<AppError> for FfiError {
+    fn from(e: AppError) -> Self {
+        Self {
+            code: e.code.to_owned(),
+            message: e.message,
+            hint: e.hint,
+            detail: e.detail,
+        }
+    }
+}
+
+impl std::fmt::Display for FfiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for FfiError {}
+
+/// Raw decrypted media bytes (image or thumbnail) returned straight to Flutter
+/// RAM (`Uint8List`) without ever touching disk.
+#[derive(Debug, Clone)]
+pub struct MediaBytes {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+}
+
+/// Outbound events pushed from Rust to Flutter via `StreamSink<PyxisEvent>`.
+#[derive(Debug, Clone)]
+pub enum PyxisEvent {
+    Progress {
+        label: String,
+        done: u64,
+        total: u64,
+        cancellable: bool,
+    },
+    WindowHidden,
+    LockedInBackground,
+    FileDrop {
+        phase: String,
+        count: u64,
+        accepted: bool,
+    },
+    SharedWaiting {
+        count: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiPlatformInfo {
+    pub platform: String,
+    pub folder_picker: bool,
+    pub add_folder: bool,
+    pub drop_import: bool,
+    pub export: bool,
+    pub wipe_originals: bool,
+    pub delete_originals: bool,
+    pub always_lock_in_background: bool,
+    pub save_to_device: bool,
+    pub vaults_anywhere: bool,
+    pub quick_unlock: bool,
+}
+
+impl From<PlatformInfo> for FfiPlatformInfo {
+    fn from(p: PlatformInfo) -> Self {
+        Self {
+            platform: match p.platform {
+                Platform::Desktop => "desktop".into(),
+                Platform::Android => "android".into(),
+            },
+            folder_picker: p.folder_picker,
+            add_folder: p.add_folder,
+            drop_import: p.drop_import,
+            export: p.export,
+            wipe_originals: p.wipe_originals,
+            delete_originals: p.delete_originals,
+            always_lock_in_background: p.always_lock_in_background,
+            save_to_device: p.save_to_device,
+            vaults_anywhere: p.vaults_anywhere,
+            quick_unlock: p.quick_unlock,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiFolderInfo {
+    pub path: String,
+    pub kind: String,
+}
+
+impl From<FolderInfo> for FfiFolderInfo {
+    fn from(v: FolderInfo) -> Self {
+        Self {
+            path: v.path,
+            kind: v.kind.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiVaultEntry {
+    pub name: String,
+    pub place: String,
+    pub path: Option<String>,
+}
+
+impl From<VaultEntry> for FfiVaultEntry {
+    fn from(v: VaultEntry) -> Self {
+        Self {
+            name: v.name,
+            place: v.place,
+            path: v.path,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiMoveResult {
+    pub path: String,
+    pub place: String,
+    pub old_left: bool,
+}
+
+impl From<MoveResult> for FfiMoveResult {
+    fn from(v: MoveResult) -> Self {
+        Self {
+            path: v.path,
+            place: v.place,
+            old_left: v.old_left,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiVaultFeatures {
+    pub rename: bool,
+    pub move_copy: bool,
+    pub folders: bool,
+    pub tags: bool,
+    pub rekey: bool,
+    pub grow: bool,
+    pub import: bool,
+    pub delete: bool,
+    pub export: bool,
+}
+
+impl From<VaultFeatures> for FfiVaultFeatures {
+    fn from(v: VaultFeatures) -> Self {
+        Self {
+            rename: v.rename,
+            move_copy: v.move_copy,
+            folders: v.folders,
+            tags: v.tags,
+            rekey: v.rekey,
+            grow: v.grow,
+            import: v.import,
+            delete: v.delete,
+            export: v.export,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiVaultInfo {
+    pub algorithm: String,
+    pub algorithm_id: u8,
+    pub read_only: bool,
+    pub warning: Option<String>,
+    pub reserved_bytes: Option<u64>,
+    pub page_size: Option<u32>,
+    pub page_count: Option<u32>,
+    pub free_pages: Option<u32>,
+    pub payload_per_page: Option<u32>,
+    pub features: FfiVaultFeatures,
+}
+
+impl From<VaultInfo> for FfiVaultInfo {
+    fn from(v: VaultInfo) -> Self {
+        Self {
+            algorithm: v.algorithm.to_owned(),
+            algorithm_id: v.algorithm_id,
+            read_only: v.read_only,
+            warning: v.warning,
+            reserved_bytes: v.reserved_bytes,
+            page_size: v.page_size,
+            page_count: v.page_count,
+            free_pages: v.free_pages,
+            payload_per_page: v.payload_per_page,
+            features: v.features.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiEntryInfo {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub kind: String,
+    pub tags: Vec<String>,
+}
+
+impl From<EntryInfo> for FfiEntryInfo {
+    fn from(v: EntryInfo) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+            size: v.size,
+            kind: v.kind.to_owned(),
+            tags: v.tags,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiTagCount {
+    pub name: String,
+    pub count: u64,
+}
+
+impl From<TagCount> for FfiTagCount {
+    fn from(v: TagCount) -> Self {
+        Self {
+            name: v.name,
+            count: v.count as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiEntryList {
+    pub entries: Vec<FfiEntryInfo>,
+    pub folders: Vec<String>,
+    pub tags: Vec<FfiTagCount>,
+    pub tags_read_only: bool,
+}
+
+impl From<EntryList> for FfiEntryList {
+    fn from(v: EntryList) -> Self {
+        Self {
+            entries: v.entries.into_iter().map(Into::into).collect(),
+            folders: v.folders,
+            tags: v.tags.into_iter().map(Into::into).collect(),
+            tags_read_only: v.tags_read_only,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiFileProblem {
+    pub file: String,
+    pub error: FfiError,
+}
+
+impl From<FileProblem> for FfiFileProblem {
+    fn from(v: FileProblem) -> Self {
+        Self {
+            file: v.file,
+            error: v.error.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiWipeReport {
+    pub wiped: u64,
+    pub kept: u64,
+    pub reasons: Vec<String>,
+    pub notes: Vec<String>,
+    pub folders_removed: u64,
+}
+
+impl From<WipeReport> for FfiWipeReport {
+    fn from(v: WipeReport) -> Self {
+        Self {
+            wiped: v.wiped as u64,
+            kept: v.kept as u64,
+            reasons: v.reasons,
+            notes: v.notes,
+            folders_removed: v.folders_removed as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiDeleteReport {
+    pub deleted: u64,
+    pub kept: u64,
+    pub deleted_files: Vec<String>,
+    pub not_deleted: Vec<FfiFileProblem>,
+    pub not_imported: u64,
+}
+
+impl From<DeleteReport> for FfiDeleteReport {
+    fn from(v: DeleteReport) -> Self {
+        Self {
+            deleted: v.deleted as u64,
+            kept: v.kept as u64,
+            deleted_files: v.deleted_files,
+            not_deleted: v.not_deleted.into_iter().map(Into::into).collect(),
+            not_imported: v.not_imported as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiPendingView {
+    pub token: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub mode: Option<String>,
+}
+
+impl From<PendingView> for FfiPendingView {
+    fn from(v: PendingView) -> Self {
+        Self {
+            token: v.token,
+            files: v.files as u64,
+            bytes: v.bytes,
+            mode: v.mode.map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiGrowPendingView {
+    pub token: String,
+    pub current_pages: u32,
+    pub proposed_pages: u32,
+    pub current_bytes: u64,
+    pub proposed_bytes: u64,
+    pub extra_bytes: u64,
+    pub available_bytes: Option<u64>,
+}
+
+impl From<GrowPendingView> for FfiGrowPendingView {
+    fn from(v: GrowPendingView) -> Self {
+        Self {
+            token: v.token,
+            current_pages: v.current_pages,
+            proposed_pages: v.proposed_pages,
+            current_bytes: v.current_bytes,
+            proposed_bytes: v.proposed_bytes,
+            extra_bytes: v.extra_bytes,
+            available_bytes: v.available_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiAddResult {
+    pub added: u64,
+    pub errors: Vec<String>,
+    pub cancelled: bool,
+    pub wipe: Option<FfiWipeReport>,
+    pub pending: Option<FfiPendingView>,
+    pub pending_grow: Option<FfiGrowPendingView>,
+    pub deleted: Option<FfiDeleteReport>,
+    pub problems: Vec<FfiFileProblem>,
+    pub needs_growth: bool,
+}
+
+impl From<AddResult> for FfiAddResult {
+    fn from(v: AddResult) -> Self {
+        Self {
+            added: v.added as u64,
+            errors: v.errors,
+            cancelled: v.cancelled,
+            wipe: v.wipe.map(Into::into),
+            pending: v.pending.map(Into::into),
+            pending_grow: v.pending_grow.map(Into::into),
+            deleted: v.deleted.map(Into::into),
+            problems: v.problems.into_iter().map(Into::into).collect(),
+            needs_growth: v.needs_growth,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum FfiItemRef {
+    Entry { id: String },
+    Folder { path: String },
+}
+
+impl From<FfiItemRef> for ItemRef {
+    fn from(v: FfiItemRef) -> Self {
+        match v {
+            FfiItemRef::Entry { id } => ItemRef::Entry { id },
+            FfiItemRef::Folder { path } => ItemRef::Folder { path },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum FfiOpKind {
+    Move,
+    Copy,
+    Rename,
+}
+
+impl From<FfiOpKind> for OpKind {
+    fn from(v: FfiOpKind) -> Self {
+        match v {
+            FfiOpKind::Move => OpKind::Move,
+            FfiOpKind::Copy => OpKind::Copy,
+            FfiOpKind::Rename => OpKind::Rename,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiOpRequest {
+    pub op: FfiOpKind,
+    pub items: Vec<FfiItemRef>,
+    pub dest: Option<String>,
+    pub new_name: Option<String>,
+}
+
+impl From<FfiOpRequest> for OpRequest {
+    fn from(v: FfiOpRequest) -> Self {
+        Self {
+            op: v.op.into(),
+            items: v.items.into_iter().map(Into::into).collect(),
+            dest: v.dest,
+            new_name: v.new_name,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiConflictInfo {
+    pub from: String,
+    pub target: String,
+    pub kind: String,
+    pub can_replace: bool,
+}
+
+impl From<ConflictInfo> for FfiConflictInfo {
+    fn from(v: ConflictInfo) -> Self {
+        Self {
+            from: v.from,
+            target: v.target,
+            kind: v.kind.to_owned(),
+            can_replace: v.can_replace,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiCaseTwin {
+    pub name: String,
+    pub twin: String,
+}
+
+impl From<CaseTwin> for FfiCaseTwin {
+    fn from(v: CaseTwin) -> Self {
+        Self {
+            name: v.name,
+            twin: v.twin,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiCheckResult {
+    pub count: u64,
+    pub conflicts: Vec<FfiConflictInfo>,
+    pub case_twins: Vec<FfiCaseTwin>,
+}
+
+impl From<CheckResult> for FfiCheckResult {
+    fn from(v: CheckResult) -> Self {
+        Self {
+            count: v.count as u64,
+            conflicts: v.conflicts.into_iter().map(Into::into).collect(),
+            case_twins: v.case_twins.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiItemDone {
+    pub from: String,
+    pub to: String,
+    pub id: String,
+}
+
+impl From<ItemDone> for FfiItemDone {
+    fn from(v: ItemDone) -> Self {
+        Self {
+            from: v.from,
+            to: v.to,
+            id: v.id,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiItemProblem {
+    pub from: String,
+    pub reason: String,
+}
+
+impl From<ItemProblem> for FfiItemProblem {
+    fn from(v: ItemProblem) -> Self {
+        Self {
+            from: v.from,
+            reason: v.reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiUndoItem {
+    pub id: String,
+    pub name: String,
+}
+
+impl From<UndoItem> for FfiUndoItem {
+    fn from(v: UndoItem) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+        }
+    }
+}
+
+impl From<FfiUndoItem> for UndoItem {
+    fn from(v: FfiUndoItem) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiOpResult {
+    pub done: Vec<FfiItemDone>,
+    pub skipped: Vec<FfiItemProblem>,
+    pub failed: Vec<FfiItemProblem>,
+    pub replaced: u64,
+    pub cancelled: bool,
+    pub undo: Option<Vec<FfiUndoItem>>,
+    pub mode: String,
+}
+
+impl From<OpResult> for FfiOpResult {
+    fn from(v: OpResult) -> Self {
+        Self {
+            done: v.done.into_iter().map(Into::into).collect(),
+            skipped: v.skipped.into_iter().map(Into::into).collect(),
+            failed: v.failed.into_iter().map(Into::into).collect(),
+            replaced: v.replaced as u64,
+            cancelled: v.cancelled,
+            undo: v.undo.map(|u| u.into_iter().map(Into::into).collect()),
+            mode: v.mode.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiDeleteResult {
+    pub deleted: u64,
+    pub errors: Vec<String>,
+}
+
+impl From<DeleteResult> for FfiDeleteResult {
+    fn from(v: DeleteResult) -> Self {
+        Self {
+            deleted: v.deleted as u64,
+            errors: v.errors,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiExportRenamed {
+    pub from: String,
+    pub to: String,
+}
+
+impl From<ExportRenamed> for FfiExportRenamed {
+    fn from(v: ExportRenamed) -> Self {
+        Self {
+            from: v.from,
+            to: v.to,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiExportResult {
+    pub dest: String,
+    pub files: u64,
+    pub folders: u64,
+    pub bytes: u64,
+    pub skipped: Vec<FfiItemProblem>,
+    pub renamed: Vec<FfiExportRenamed>,
+    pub cancelled: bool,
+}
+
+impl From<ExportResult> for FfiExportResult {
+    fn from(v: ExportResult) -> Self {
+        Self {
+            dest: v.dest,
+            files: v.files as u64,
+            folders: v.folders as u64,
+            bytes: v.bytes,
+            skipped: v.skipped.into_iter().map(Into::into).collect(),
+            renamed: v.renamed.into_iter().map(Into::into).collect(),
+            cancelled: v.cancelled,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiSaveProblem {
+    pub file: String,
+    pub reason: String,
+}
+
+impl From<SaveProblem> for FfiSaveProblem {
+    fn from(v: SaveProblem) -> Self {
+        Self {
+            file: v.file,
+            reason: v.reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiSaveResult {
+    pub saved: u64,
+    pub bytes: u64,
+    pub folders: u64,
+    pub names: Vec<String>,
+    pub folder: Option<String>,
+    pub failed: Vec<FfiSaveProblem>,
+    pub failed_count: u64,
+    pub cancelled: bool,
+    pub left_partial: u64,
+}
+
+impl From<SaveResult> for FfiSaveResult {
+    fn from(v: SaveResult) -> Self {
+        Self {
+            saved: v.saved as u64,
+            bytes: v.bytes,
+            folders: v.folders as u64,
+            names: v.names,
+            folder: v.folder,
+            failed: v.failed.into_iter().map(Into::into).collect(),
+            failed_count: v.failed_count as u64,
+            cancelled: v.cancelled,
+            left_partial: v.left_partial as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiTagChange {
+    pub changed: u64,
+    pub files: u64,
+    pub tag: String,
+}
+
+impl From<TagChange> for FfiTagChange {
+    fn from(v: TagChange) -> Self {
+        Self {
+            changed: v.changed as u64,
+            files: v.files as u64,
+            tag: v.tag,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiLastVault {
+    pub path: String,
+    pub name: String,
+}
+
+impl From<LastVault> for FfiLastVault {
+    fn from(v: LastVault) -> Self {
+        Self {
+            path: v.path,
+            name: v.name,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiSettingsView {
+    pub auto_lock_minutes: u32,
+    pub lock_when_hidden: bool,
+    pub playback_keeps_unlocked: bool,
+    pub remember_last_vault: bool,
+    pub last_vault: Option<FfiLastVault>,
+    pub wipe_after_import: bool,
+    pub container_grow: String,
+    pub delete_after_import: bool,
+    pub auto_lock_choices: Vec<u32>,
+    pub notice: Option<String>,
+}
+
+impl From<SettingsView> for FfiSettingsView {
+    fn from(v: SettingsView) -> Self {
+        Self {
+            auto_lock_minutes: v.auto_lock_minutes,
+            lock_when_hidden: v.lock_when_hidden,
+            playback_keeps_unlocked: v.playback_keeps_unlocked,
+            remember_last_vault: v.remember_last_vault,
+            last_vault: v.last_vault.map(Into::into),
+            wipe_after_import: v.wipe_after_import,
+            container_grow: match v.container_grow {
+                ContainerGrow::Ask => "ask".into(),
+                ContainerGrow::Auto => "auto".into(),
+            },
+            delete_after_import: v.delete_after_import,
+            auto_lock_choices: v.auto_lock_choices,
+            notice: v.notice,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiSettingsInput {
+    pub auto_lock_minutes: u32,
+    pub lock_when_hidden: bool,
+    pub playback_keeps_unlocked: bool,
+    pub remember_last_vault: bool,
+    pub wipe_after_import: Option<bool>,
+    pub container_grow: Option<String>,
+    pub delete_after_import: Option<bool>,
+}
+
+impl From<FfiSettingsInput> for SettingsInput {
+    fn from(v: FfiSettingsInput) -> Self {
+        Self {
+            auto_lock_minutes: v.auto_lock_minutes,
+            lock_when_hidden: v.lock_when_hidden,
+            playback_keeps_unlocked: v.playback_keeps_unlocked,
+            remember_last_vault: v.remember_last_vault,
+            wipe_after_import: v.wipe_after_import,
+            container_grow: v.container_grow,
+            delete_after_import: v.delete_after_import,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiAppInfo {
+    pub version: String,
+    pub git: String,
+    pub license: String,
+    pub min_password_chars: u64,
+    pub config_file: Option<String>,
+}
+
+impl From<AppInfo> for FfiAppInfo {
+    fn from(v: AppInfo) -> Self {
+        Self {
+            version: v.version.to_owned(),
+            git: v.git.to_owned(),
+            license: v.license.to_owned(),
+            min_password_chars: v.min_password_chars as u64,
+            config_file: v.config_file,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiVaultDetails {
+    pub folder: String,
+    pub algorithm: String,
+    pub kdf_memory_kib: u32,
+    pub kdf_iterations: u32,
+    pub kdf_parallelism: u32,
+    pub strength: Option<String>,
+    pub reserved_bytes: Option<u64>,
+    pub page_count: Option<u32>,
+    pub free_pages: Option<u32>,
+    pub page_size: Option<u32>,
+    pub next_page_count: Option<u32>,
+    pub next_reserved_bytes: Option<u64>,
+}
+
+impl From<VaultDetails> for FfiVaultDetails {
+    fn from(v: VaultDetails) -> Self {
+        Self {
+            folder: v.folder,
+            algorithm: v.algorithm.to_owned(),
+            kdf_memory_kib: v.kdf_memory_kib,
+            kdf_iterations: v.kdf_iterations,
+            kdf_parallelism: v.kdf_parallelism,
+            strength: v.strength.map(str::to_owned),
+            reserved_bytes: v.reserved_bytes,
+            page_count: v.page_count,
+            free_pages: v.free_pages,
+            page_size: v.page_size,
+            next_page_count: v.next_page_count,
+            next_reserved_bytes: v.next_reserved_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiVaultSize {
+    pub bytes: u64,
+    pub files: u64,
+    pub free_bytes: Option<u64>,
+}
+
+impl From<VaultSize> for FfiVaultSize {
+    fn from(v: VaultSize) -> Self {
+        Self {
+            bytes: v.bytes,
+            files: v.files as u64,
+            free_bytes: v.free_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiRekeyResult {
+    pub reencrypted: u64,
+    pub cancelled: bool,
+    pub locked: bool,
+}
+
+impl From<RekeyResult> for FfiRekeyResult {
+    fn from(v: RekeyResult) -> Self {
+        Self {
+            reencrypted: v.reencrypted as u64,
+            cancelled: v.cancelled,
+            locked: v.locked,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiCapacityStatus {
+    pub page_size: u32,
+    pub page_count: u32,
+    pub reserved_bytes: u64,
+    pub payload_per_page: u32,
+    pub free_pages: u32,
+    pub next_page_count: Option<u32>,
+    pub next_reserved_bytes: Option<u64>,
+}
+
+impl From<CapacityStatus> for FfiCapacityStatus {
+    fn from(v: CapacityStatus) -> Self {
+        Self {
+            page_size: v.page_size,
+            page_count: v.page_count,
+            reserved_bytes: v.reserved_bytes,
+            payload_per_page: v.payload_per_page,
+            free_pages: v.free_pages,
+            next_page_count: v.next_page_count,
+            next_reserved_bytes: v.next_reserved_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiCompactionPlan {
+    pub current_pages: u32,
+    pub proposed_pages: u32,
+    pub current_bytes: u64,
+    pub proposed_bytes: u64,
+    pub freed_bytes: u64,
+}
+
+impl From<CompactionPlanDto> for FfiCompactionPlan {
+    fn from(v: CompactionPlanDto) -> Self {
+        Self {
+            current_pages: v.current_pages,
+            proposed_pages: v.proposed_pages,
+            current_bytes: v.current_bytes,
+            proposed_bytes: v.proposed_bytes,
+            freed_bytes: v.freed_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiSlotView {
+    pub authentic: bool,
+    pub generation: Option<u64>,
+    pub reason: Option<String>,
+}
+
+impl From<SlotView> for FfiSlotView {
+    fn from(v: SlotView) -> Self {
+        Self {
+            authentic: v.authentic,
+            generation: v.generation,
+            reason: v.reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiHealthyView {
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+    pub thumbnail_ok: bool,
+}
+
+impl From<HealthyView> for FfiHealthyView {
+    fn from(v: HealthyView) -> Self {
+        Self {
+            name: v.name,
+            kind: v.kind.to_owned(),
+            size: v.size,
+            thumbnail_ok: v.thumbnail_ok,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiIssueView {
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub size: Option<u64>,
+    pub reason: String,
+}
+
+impl From<IssueView> for FfiIssueView {
+    fn from(v: IssueView) -> Self {
+        Self {
+            name: v.name,
+            kind: v.kind.map(str::to_owned),
+            size: v.size,
+            reason: v.reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiPartialView {
+    pub name: String,
+    pub original_size: u64,
+    pub authentic_bytes: u64,
+    pub authentic_pages: u32,
+    pub total_pages: u32,
+    pub reason: String,
+}
+
+impl From<PartialView> for FfiPartialView {
+    fn from(v: PartialView) -> Self {
+        Self {
+            name: v.name,
+            original_size: v.original_size,
+            authentic_bytes: v.authentic_bytes,
+            authentic_pages: v.authentic_pages,
+            total_pages: v.total_pages,
+            reason: v.reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiCheckView {
+    pub header_ok: bool,
+    pub slots: Vec<FfiSlotView>,
+    pub health: Option<String>,
+    pub generation: Option<u64>,
+    pub used_older_generation: bool,
+    pub index_ok: bool,
+    pub index_reason: Option<String>,
+    pub fully_ok: bool,
+    pub healthy: Vec<FfiHealthyView>,
+    pub damaged: Vec<FfiIssueView>,
+    pub partial: Vec<FfiPartialView>,
+}
+
+impl From<CheckView> for FfiCheckView {
+    fn from(v: CheckView) -> Self {
+        Self {
+            header_ok: v.header_ok,
+            slots: v.slots.into_iter().map(Into::into).collect(),
+            health: v.health.map(str::to_owned),
+            generation: v.generation,
+            used_older_generation: v.used_older_generation,
+            index_ok: v.index_ok,
+            index_reason: v.index_reason,
+            fully_ok: v.fully_ok,
+            healthy: v.healthy.into_iter().map(Into::into).collect(),
+            damaged: v.damaged.into_iter().map(Into::into).collect(),
+            partial: v.partial.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiSalvageView {
+    pub dest: String,
+    pub used_older_generation: bool,
+    pub generation: Option<u64>,
+    pub recovered: Vec<FfiHealthyView>,
+    pub partial_recovered: Vec<FfiPartialView>,
+    pub lost: Vec<FfiIssueView>,
+    pub partial_skipped: Vec<FfiPartialView>,
+}
+
+impl From<SalvageView> for FfiSalvageView {
+    fn from(v: SalvageView) -> Self {
+        Self {
+            dest: v.dest,
+            used_older_generation: v.used_older_generation,
+            generation: v.generation,
+            recovered: v.recovered.into_iter().map(Into::into).collect(),
+            partial_recovered: v.partial_recovered.into_iter().map(Into::into).collect(),
+            lost: v.lost.into_iter().map(Into::into).collect(),
+            partial_skipped: v.partial_skipped.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiPresetView {
+    pub id: String,
+    pub label: String,
+    pub memory_mib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+    pub warning: Option<String>,
+    pub memory_warning: Option<String>,
+}
+
+impl From<PresetView> for FfiPresetView {
+    fn from(v: PresetView) -> Self {
+        Self {
+            id: v.id.to_owned(),
+            label: v.label.to_owned(),
+            memory_mib: v.memory_mib,
+            iterations: v.iterations,
+            parallelism: v.parallelism,
+            warning: v.warning.map(str::to_owned),
+            memory_warning: v.memory_warning,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiStrengthChoices {
+    pub presets: Vec<FfiPresetView>,
+    pub default_preset: String,
+}
+
+impl From<StrengthChoices> for FfiStrengthChoices {
+    fn from(v: StrengthChoices) -> Self {
+        Self {
+            presets: v.presets.into_iter().map(Into::into).collect(),
+            default_preset: v.default.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiEstimate {
+    pub id: String,
+    pub millis: u64,
+}
+
+impl From<Estimate> for FfiEstimate {
+    fn from(v: Estimate) -> Self {
+        Self {
+            id: v.id.to_owned(),
+            millis: v.millis,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiQuickPolicy {
+    pub password_every_mins: u32,
+    pub idle_mins: u32,
+    pub max_failures: u32,
+    pub quick_unlocks: u32,
+    pub password_after_app_restart: bool,
+}
+
+impl From<Policy> for FfiQuickPolicy {
+    fn from(v: Policy) -> Self {
+        Self {
+            password_every_mins: v.password_every_mins,
+            idle_mins: v.idle_mins,
+            max_failures: v.max_failures,
+            quick_unlocks: v.quick_unlocks,
+            password_after_app_restart: v.password_after_app_restart,
+        }
+    }
+}
+
+impl From<FfiQuickPolicy> for Policy {
+    fn from(v: FfiQuickPolicy) -> Self {
+        Self {
+            password_every_mins: v.password_every_mins,
+            idle_mins: v.idle_mins,
+            max_failures: v.max_failures,
+            quick_unlocks: v.quick_unlocks,
+            password_after_app_restart: v.password_after_app_restart,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiQuickStatus {
+    pub enabled: bool,
+    pub allowed: bool,
+    pub auto_prompt: bool,
+    pub reason: Option<String>,
+    pub message: String,
+    pub policy: Option<FfiQuickPolicy>,
+    pub preset: Option<String>,
+    pub key_level: Option<String>,
+    pub turned_off: Option<String>,
+}
+
+impl From<Status> for FfiQuickStatus {
+    fn from(v: Status) -> Self {
+        Self {
+            enabled: v.enabled,
+            allowed: v.allowed,
+            auto_prompt: v.auto_prompt,
+            reason: v.reason.map(str::to_owned),
+            message: v.message,
+            policy: v.policy.map(Into::into),
+            preset: v.preset.map(str::to_owned),
+            key_level: v.key_level.map(str::to_owned),
+            turned_off: v.turned_off.map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiQuickPolicyChange {
+    pub needs_password: bool,
+}
+
+impl From<PolicyChange> for FfiQuickPolicyChange {
+    fn from(v: PolicyChange) -> Self {
+        Self {
+            needs_password: v.needs_password,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiMainThreadLag {
+    pub worst_ms: u64,
+    pub waiting_ms: u64,
+    pub events: Vec<String>,
+}
+
+impl From<MainThreadLag> for FfiMainThreadLag {
+    fn from(v: MainThreadLag) -> Self {
+        Self {
+            worst_ms: v.worst_ms,
+            waiting_ms: v.waiting_ms,
+            events: v.events,
+        }
+    }
+}

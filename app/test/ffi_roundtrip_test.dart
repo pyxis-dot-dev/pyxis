@@ -1,0 +1,83 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:pyxis/bridge/api.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/platform/pyxis_loader.dart';
+
+void main() {
+  final hasFfiLib = (Platform.environment['PYXIS_FFI_LIB'] ?? '').isNotEmpty;
+
+  test(
+    'Dart <-> Rust FFI end-to-end vault create, import, raw-byte read, and lock',
+    () async {
+      await initPyxisBridge();
+
+      final root = await Directory.systemTemp.createTemp('pyxis_ffi_dart_');
+      final cfgDir = await Directory('${root.path}/cfg').create();
+      final vaultDir = await Directory('${root.path}/vault').create();
+      final srcDir = await Directory('${root.path}/src').create();
+
+      final app = createApp(configDir: cfgDir.path, dataDir: cfgDir.path);
+      try {
+        final info = app.appInfo();
+        expect(info.version, isNotEmpty);
+
+        final presets = kdfPresets();
+        expect(presets.presets, isNotEmpty);
+
+        final folder = await app.selectFolderPath(path: vaultDir.path);
+        expect(folder.kind, 'empty');
+
+        await app.createVault(
+          password: 'dart-ffi-test-password',
+          strength: 'low',
+          pageSize: 4096,
+          pageCount: 64,
+        );
+
+        final pngBytes = <int>[
+          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00,
+          0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+          0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+          0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63,
+          0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD,
+          0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+          0x42, 0x60, 0x82,
+        ];
+        final imgFile = File('${srcDir.path}/pixel.png');
+        await imgFile.writeAsBytes(pngBytes);
+
+        app.onDragDrop(kind: 'drop', paths: [imgFile.path]);
+        final added = await app.importDropped(prefix: '', wipe: false);
+        expect(added.added.toInt(), 1);
+
+        final listed = await app.listEntries();
+        expect(listed.entries.length, 1);
+        final entry = listed.entries.first;
+        expect(entry.name, 'pixel.png');
+        expect(entry.kind, 'image');
+
+        final full = await app.getImage(id: entry.id);
+        expect(full.mime, 'image/png');
+        expect(full.bytes, pngBytes);
+
+        final thumb = await app.getThumbnail(id: entry.id);
+        expect(thumb.bytes, isNotEmpty);
+
+        await app.lock();
+
+        await expectLater(
+          app.getImage(id: entry.id),
+          throwsA(
+            isA<FfiError>().having((e) => e.code, 'code', 'locked'),
+          ),
+        );
+      } finally {
+        await app.shutdown();
+        await root.delete(recursive: true);
+      }
+    },
+    skip: !hasFfiLib,
+  );
+}
