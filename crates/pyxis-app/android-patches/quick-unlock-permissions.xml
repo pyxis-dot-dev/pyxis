@@ -1,0 +1,8 @@
+    <!-- pyxis-quick-unlock begin -->
+    <!-- Quick unlock with biometrics (QuickUnlockPlugin.kt, docs/BIOMETRIC.md). -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- androidx.biometric also asks for the old USE_FINGERPRINT permission
+         (Android 6 to 8). Pyxis offers quick unlock only on Android 9 and
+         newer, so it is removed: USE_BIOMETRIC is the only one. -->
+    <uses-permission android:name="android.permission.USE_FINGERPRINT" tools:node="remove" />
+    <!-- pyxis-quick-unlock end -->

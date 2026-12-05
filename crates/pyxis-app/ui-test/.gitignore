@@ -1,0 +1,6 @@
+# Test output and local tool folders (not part of the repo)
+screenshots/
+node_modules/
+.venv/
+__pycache__/
+.cache/

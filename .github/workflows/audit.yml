@@ -1,0 +1,74 @@
+# Checks Cargo.lock against the RustSec advisory database
+# (https://rustsec.org): known vulnerabilities, and also crates marked
+# unmaintained, unsound or yanked (`--deny warnings`).
+#
+# Runs weekly (new advisories appear without any change on our side), when
+# Cargo.lock / Cargo.toml or the ignore list change, and by hand. The few
+# advisories we accept are listed, each with its reason, in
+# .cargo/audit.toml (cargo-audit reads that file automatically).
+
+name: Security audit
+
+on:
+  schedule:
+    # Mondays 06:17 UTC (an odd minute: on the hour GitHub is busiest).
+    - cron: "17 6 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - ".cargo/audit.toml"
+      - ".github/workflows/audit.yml"
+  pull_request:
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - ".cargo/audit.toml"
+      - ".github/workflows/audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
+        with:
+          toolchain: stable
+
+      # Caches ~/.cargo/bin, so cargo-audit is only compiled when its
+      # version changes (cargo install skips an installed, same version).
+      - name: Cache cargo-audit
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: cargo-audit
+          cache-bin: "true"
+          # Nothing of ours is built here; only the tool needs caching.
+          cache-targets: "false"
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.22.2 --locked
+
+      - name: cargo audit
+        run: cargo audit --deny warnings

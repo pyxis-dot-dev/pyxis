@@ -1,0 +1,39 @@
+name: Feature Request
+description: Propose an improvement or discuss a larger change before coding
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check `ROADMAP.md` (goals, non-goals, and backlog) before proposing a new feature.
+        For changes to `crates/pyxis-core` or `docs/FORMAT.md`, opening an issue to discuss the design first is strongly encouraged.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Desktop app (`pyxis-app`)
+        - Android (`pyxis-app`)
+        - CLI (`pyxis-cli`)
+        - Core / Format (`pyxis-core`)
+        - Documentation / Tests
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and why does the current behavior fall short?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should this work, including any security, metadata-privacy, or compatibility tradeoffs?
+    validations:
+      required: true

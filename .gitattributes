@@ -1,0 +1,13 @@
+# Line endings: every text file is stored and checked out with LF, on every
+# system. Without this, Git on Windows (core.autocrlf) checks files out with
+# CRLF, which breaks tests that read our own sources and docs byte for byte
+# (e.g. format_doc.rs, ui-test/wipe.test.mjs) and makes rustfmt disagree.
+* text=auto eol=lf
+
+# Binary: never converted, never diffed as text.
+*.png binary
+*.ico binary
+*.icns binary
+# Vault files.
+*.pxh binary
+*.pxc binary

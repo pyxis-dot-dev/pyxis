@@ -1,0 +1,74 @@
+# Security policy
+
+If you find a way to read, change or destroy data in a Pyxis vault that the documentation says is
+protected, please report it privately so it can be fixed before it is made public.
+
+## Status
+
+Pyxis has **not had an independent security audit**. Its building blocks are established RustCrypto
+libraries, but the way Pyxis combines them is its own design and has not been reviewed externally.
+Do not rely on it for data you cannot afford to lose or expose, and keep backups.
+
+## Reporting a vulnerability
+
+Use **GitHub private vulnerability reporting** on this repository ("Security" tab → "Report a
+vulnerability"). Do not open a public issue for security problems.
+
+Include the affected commit, the platform, steps to reproduce or a proof of concept, and what an
+attacker gains. Never include real personal data or real vault passwords.
+
+Reports are handled on a best-effort basis; expect a reply within two weeks.
+There is no bug bounty.
+
+## Supported versions
+
+Only the latest commit on the default branch (`main`) is supported. There are no tagged releases yet.
+The current on-disk format is header version 3 and index version 3 in the container layout
+(`vault.pxh` + `vault.pxc`; see [docs/FORMAT.md](docs/FORMAT.md)).
+
+## In scope
+
+- The vault format and its cryptography (`crates/pyxis-core`): confidentiality of contents and
+  names, integrity of container pages, superblocks, and the header, key derivation and handling, and
+  the parsing of untrusted files.
+- The CLI (`crates/pyxis-cli`) and the desktop/Android app (`crates/pyxis-app`), including:
+  - the file manager: container updates, copy and re-encrypt, `check` / `recover` / `compact`, and
+    export to a folder with hostile-name cleaning;
+  - "Delete originals after import": deleting a file the user didn't choose, deleting an original
+    whose vault copy wasn't verified, or following a symlink or hard link out of the chosen files;
+  - the `pyxis://` protocol and the Linux loopback video server;
+  - tags (in the container index): reading or forging tags without the key, tags appearing in file names or in
+    plain text on disk, or crafted container pages crashing Pyxis or making it destroy data;
+  - error messages that reveal a key, a password or decrypted content;
+  - anything that could write plaintext to disk unexpectedly, or expose decrypted data to other
+    programs or web pages.
+
+## Not considered vulnerabilities (documented limitations)
+
+These are known and described in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md):
+
+- Metadata visible without the password: the reserved capacity of the container file (`vault.pxc`),
+  the algorithm, and the Argon2 parameters (including which strength preset) in `vault.pxh`.
+- Whole-container rollback: replacing `vault.pxc` with an older copy is not detected.
+- A vault created with the "Low" Argon2 preset being cheaper to guess-test (it is documented and
+  warned about).
+- An old `vault.pxh` copy still opening with the old password after `passwd`, and still holding the
+  unchanged master key. (Run `rekey` to replace the key; copies made before a rekey still open their
+  own files with the old password, see the threat model.)
+- "Delete originals after import" leaving recoverable copies on SSDs, journaling or copy-on-write
+  file systems, snapshots, backups, cloud sync or trash folders, and its time-of-check/time-of-use
+  limits against other programs running as you. It is documented as best effort.
+- The app's `settings.json` revealing the path of the last vault folder (documented; can be turned
+  off).
+- Auto-lock not running while the computer is asleep or the app is frozen (it locks on the next tick).
+- Weak passwords being guessable. Only a minimum length of 8 characters is enforced for new
+  passwords.
+- Anything requiring malware, admin/root access or physical access to an **unlocked** machine; keys
+  or decrypted data reaching swap, hibernation files or crash dumps; data held in the webview's
+  memory.
+- Other local programs reaching the Linux loopback port without the secret token (they get 404).
+- Platform and codec issues, such as WebKitGTK behaviour changes or the untested Windows and macOS
+  video paths.
+
+A report showing that one of these is worse than documented (for example, plaintext appearing on
+disk, or the token leaking) **is** in scope.

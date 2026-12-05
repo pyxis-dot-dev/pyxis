@@ -1,0 +1,273 @@
+//! Tests for the single-file format, both algorithms, plus the legacy
+//! fallback. Legacy files are built here in code (no binary fixtures).
+
+use super::*;
+use crate::{derive_key, encrypt as legacy_seal};
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Cheap Argon2 so the tests stay fast.
+const CHEAP: KdfParams = KdfParams {
+    mem_kib: 64,
+    iterations: 1,
+    parallelism: 1,
+};
+const PW: &[u8] = b"test password";
+
+/// A scratch folder that deletes itself.
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Scratch {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pyxis-single-file-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn seal(alg: Algorithm, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encrypt(PW, alg, CHEAP, &mut Cursor::new(data), &mut out).unwrap();
+    out
+}
+
+fn open(blob: &[u8], pw: &[u8]) -> Result<Vec<u8>, SingleFileError> {
+    let mut out = Vec::new();
+    decrypt(pw, &mut Cursor::new(blob), &mut out).map(|()| out)
+}
+
+/// A legacy file: salt | nonce | ciphertext | tag, Argon2 defaults.
+fn legacy(pw: &[u8], salt: [u8; SALT_LEN], data: &[u8]) -> Vec<u8> {
+    let key = derive_key(pw, &salt).unwrap();
+    let mut blob = salt.to_vec();
+    blob.extend_from_slice(&legacy_seal(&key, data));
+    blob
+}
+
+#[test]
+fn round_trip_for_both_algorithms_and_many_sizes() {
+    for alg in Algorithm::ALL {
+        for size in [0usize, 1, 65_535, 65_536, 65_537, 200_000] {
+            let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let blob = seal(alg, &data);
+            assert_eq!(&blob[0..4], MAGIC);
+            assert_eq!(blob[4], FORMAT_VERSION);
+            assert_eq!(blob[5], alg.id());
+            assert_eq!(open(&blob, PW).unwrap(), data, "{alg} {size}");
+            assert!(open(&blob, b"wrong password").is_err());
+        }
+    }
+}
+
+#[test]
+fn the_settings_are_stored_and_used() {
+    let blob = seal(Algorithm::Aes256Gcm, b"x");
+    let p = Prefix::parse(blob[..PREFIX_LEN].try_into().unwrap()).unwrap();
+    assert_eq!(p.kdf, CHEAP);
+    assert_eq!(p.algorithm, Algorithm::Aes256Gcm);
+    // Two files of the same data never look alike (fresh salt each time).
+    assert_ne!(blob, seal(Algorithm::Aes256Gcm, b"x"));
+}
+
+#[test]
+fn every_prefix_byte_and_the_body_are_authenticated() {
+    for alg in Algorithm::ALL {
+        let blob = seal(alg, b"some secret text");
+        for i in 0..blob.len() {
+            let mut bad = blob.clone();
+            bad[i] ^= 0x01;
+            assert!(
+                open(&bad, PW).is_err(),
+                "{alg}: flipping byte {i} went unnoticed"
+            );
+        }
+        // Cut short anywhere: refused.
+        for cut in [PREFIX_LEN, PREFIX_LEN + 10, blob.len() - 1] {
+            assert!(open(&blob[..cut], PW).is_err());
+        }
+    }
+}
+
+#[test]
+fn hostile_settings_are_refused_before_argon2_runs() {
+    let mut p = Prefix {
+        algorithm: Algorithm::DEFAULT,
+        kdf: CHEAP,
+        salt: [0; SALT_LEN],
+    };
+    p.kdf.mem_kib = KdfParams::MAX_MEM_KIB + 1;
+    assert!(Prefix::parse(&p.to_bytes()).is_none());
+    p.kdf = KdfParams {
+        iterations: 0,
+        ..CHEAP
+    };
+    assert!(Prefix::parse(&p.to_bytes()).is_none());
+    let mut bytes = Prefix { kdf: CHEAP, ..p }.to_bytes();
+    bytes[5] = 9; // unknown algorithm
+    assert!(Prefix::parse(&bytes).is_none());
+    // And we never WRITE such settings either.
+    let bad = KdfParams {
+        parallelism: 99,
+        ..CHEAP
+    };
+    let err = encrypt(
+        PW,
+        Algorithm::DEFAULT,
+        bad,
+        &mut Cursor::new(b""),
+        &mut Vec::new(),
+    );
+    assert!(matches!(err, Err(SingleFileError::BadSettings)));
+}
+
+#[test]
+fn new_passwords_must_be_long_enough() {
+    for pw in [&b""[..], b"pw", b"1234567"] {
+        let r = encrypt(
+            pw,
+            Algorithm::DEFAULT,
+            CHEAP,
+            &mut Cursor::new(b"x"),
+            &mut Vec::new(),
+        );
+        assert!(matches!(r, Err(SingleFileError::PasswordTooShort)));
+    }
+}
+
+#[test]
+fn decrypt_file_reads_the_new_format_and_cleans_up_on_failure() {
+    let s = Scratch::new();
+    let enc = s.file("a.pxsf");
+    fs::write(&enc, seal(Algorithm::DEFAULT, b"hello")).unwrap();
+
+    let out = s.file("a.txt");
+    assert_eq!(decrypt_file(PW, &enc, &out).unwrap(), Format::Versioned);
+    assert_eq!(fs::read(&out).unwrap(), b"hello");
+    // Never overwrites.
+    assert!(matches!(
+        decrypt_file(PW, &enc, &out),
+        Err(SingleFileError::Io(_))
+    ));
+    assert_eq!(fs::read(&out).unwrap(), b"hello");
+
+    // Wrong password: an error, and no output file left behind.
+    let out2 = s.file("b.txt");
+    assert!(matches!(
+        decrypt_file(b"wrong password", &enc, &out2),
+        Err(SingleFileError::WrongPasswordOrCorrupted)
+    ));
+    assert!(!out2.exists());
+}
+
+#[test]
+fn old_legacy_files_still_decrypt() {
+    let s = Scratch::new();
+    let enc = s.file("old.bin");
+    // Legacy files may have short passwords: opening never checks length.
+    fs::write(&enc, legacy(b"pw", [7; SALT_LEN], b"made long ago")).unwrap();
+    let out = s.file("old.txt");
+    assert_eq!(decrypt_file(b"pw", &enc, &out).unwrap(), Format::Legacy);
+    assert_eq!(fs::read(&out).unwrap(), b"made long ago");
+    let out2 = s.file("nope.txt");
+    assert!(decrypt_file(b"wrong", &enc, &out2).is_err());
+    assert!(!out2.exists());
+}
+
+#[test]
+fn a_legacy_file_that_happens_to_start_with_the_magic_still_decrypts() {
+    let s = Scratch::new();
+    // Case 1: random-looking bytes after "PXSF": the prefix doesn't parse.
+    let mut salt = [0xAB; SALT_LEN];
+    salt[..4].copy_from_slice(MAGIC);
+    let enc = s.file("lookalike1.bin");
+    fs::write(&enc, legacy(b"pw", salt, b"one")).unwrap();
+    assert_eq!(
+        decrypt_file(b"pw", &enc, &s.file("1.txt")).unwrap(),
+        Format::Legacy
+    );
+
+    // Case 2 (the nasty one): the first 34 bytes form a VALID prefix, so we
+    // try the new format first; it fails to authenticate, and the legacy
+    // fallback must still find the file. The salt supplies bytes 0..16; the
+    // random nonce supplies 16..34, so we retry until its first two bytes
+    // are 0 (the top half of "parallelism = 1").
+    let mut salt = [0u8; SALT_LEN];
+    salt[..4].copy_from_slice(MAGIC);
+    salt[4..].copy_from_slice(&[1, 1, 64, 0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    let key = derive_key(b"pw", &salt).unwrap();
+    let blob = loop {
+        let sealed = legacy_seal(&key, b"two");
+        if sealed[0..2] == [0, 0] {
+            let mut blob = salt.to_vec();
+            blob.extend_from_slice(&sealed);
+            break blob;
+        }
+    };
+    assert!(Prefix::parse(blob[..PREFIX_LEN].try_into().unwrap()).is_some());
+    let enc = s.file("lookalike2.bin");
+    fs::write(&enc, &blob).unwrap();
+    let out = s.file("2.txt");
+    assert_eq!(decrypt_file(b"pw", &enc, &out).unwrap(), Format::Legacy);
+    assert_eq!(fs::read(&out).unwrap(), b"two");
+}
+
+#[test]
+fn a_huge_non_pxsf_file_is_rejected_without_reading_it_all() {
+    // H6: a non-PXSF file bigger than LEGACY_FALLBACK_MAX must not be read
+    // into RAM. A sparse file keeps the test cheap on disk and in memory.
+    let s = Scratch::new();
+    let enc = s.file("huge.bin");
+    let f = fs::File::create(&enc).unwrap();
+    f.set_len(LEGACY_FALLBACK_MAX + 1).unwrap();
+    drop(f);
+    let out = s.file("out.txt");
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        decrypt_file(PW, &enc, &out),
+        Err(SingleFileError::WrongPasswordOrCorrupted)
+    ));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "must reject from the size check, not by reading the whole file"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_pxsf_prefix_with_a_future_version_is_refused() {
+    // H6: a header that looks versioned but with an unknown version is
+    // UnsupportedVersion, not a legacy fallback (which would misread a
+    // future format). Garbage after "PXSF" still falls through (see the
+    // lookalike test above).
+    let s = Scratch::new();
+    let enc = s.file("future.pxsf");
+    let mut bytes = vec![0u8; PREFIX_LEN + 16];
+    bytes[0..4].copy_from_slice(MAGIC);
+    bytes[4] = FORMAT_VERSION + 1;
+    bytes[5] = Algorithm::DEFAULT.id();
+    // Cheap but acceptable Argon2 settings (same shape as a real prefix).
+    bytes[6..10].copy_from_slice(&64u32.to_le_bytes()); // mem_kib
+    bytes[10..14].copy_from_slice(&1u32.to_le_bytes()); // iterations
+    bytes[14..18].copy_from_slice(&1u32.to_le_bytes()); // parallelism
+    fs::write(&enc, &bytes).unwrap();
+    let out = s.file("out.txt");
+    match decrypt_file(PW, &enc, &out) {
+        Err(SingleFileError::UnsupportedVersion(v)) => assert_eq!(v, FORMAT_VERSION + 1),
+        other => panic!("expected UnsupportedVersion, got {other:?}"),
+    }
+    assert!(!out.exists());
+}

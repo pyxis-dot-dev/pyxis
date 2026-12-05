@@ -1,0 +1,27 @@
+[workspace]
+members = ["crates/pyxis-core", "crates/pyxis-cli", "crates/pyxis-app"]
+resolver = "2"
+
+# Shared package metadata. Each crate opts in with `license.workspace = true`.
+# Dual license, the usual choice for Rust projects: users may pick either.
+# See LICENSE-MIT and LICENSE-APACHE.
+[workspace.package]
+license = "MIT OR Apache-2.0"
+
+# Compile dependencies (like Argon2) optimized even in debug builds, so tests
+# stay fast, while our own code stays easy to debug.
+[profile.dev.package."*"]
+opt-level = 3
+
+# Rules shared by every crate (each crate opts in with `[lints] workspace = true`).
+[workspace.lints.rust]
+# This project never needs `unsafe`; the compiler will refuse it.
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Our own crypto core is compiled optimized in debug builds too, otherwise
+# encrypting a big file takes ~40x longer while you develop.
+[profile.dev.package.pyxis-core]
+opt-level = 3

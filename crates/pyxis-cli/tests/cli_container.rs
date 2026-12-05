@@ -1,0 +1,607 @@
+//! CLI tests for container vaults.
+
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_pyxis");
+const PW: &str = "test password one\n";
+
+fn run(args: &[&str], stdin_text: &str) -> Output {
+    let mut child = Command::new(BIN)
+        .arg("--password-stdin")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the CLI binary should start");
+    match child.stdin.take().unwrap().write_all(stdin_text.as_bytes()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        other => other.unwrap(),
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn ok(args: &[&str], stdin_text: &str) -> String {
+    let out = run(args, stdin_text);
+    assert!(
+        out.status.success(),
+        "{args:?} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gpyxis-container-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn id_of(listing: &str, name: &str) -> String {
+    listing
+        .lines()
+        .find(|l| l.ends_with(name))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("{name} not in listing:\n{listing}"))
+        .to_owned()
+}
+
+fn create_container(vault: &Path, algorithm: Option<&str>) {
+    let mut args = vec![
+        "create",
+        s(vault),
+        "--pages",
+        "16",
+        "--page-size",
+        "1024",
+        "--strength",
+        "low",
+    ];
+    if let Some(alg) = algorithm {
+        args.extend(["--algorithm", alg]);
+    }
+    let out = ok(&args, PW);
+    assert!(out.contains("container"), "{out}");
+    assert!(out.contains("16 pages"));
+}
+
+fn round_trip(algorithm: Option<&str>, display_name: &str) {
+    let tmp = scratch(algorithm.unwrap_or("default"));
+    let vault = tmp.join("vault");
+    let data: Vec<u8> = (0..2_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let input = tmp.join("photo.bin");
+    fs::write(&input, &data).unwrap();
+
+    create_container(&vault, algorithm);
+    assert!(vault.join("vault.pxc").is_file());
+    assert_eq!(fs::read(vault.join("vault.pxh")).unwrap()[4], 3);
+
+    let info = ok(&["info", s(&vault)], "");
+    assert!(info.contains(display_name), "{info}");
+    assert!(info.contains("container (version 3)"), "{info}");
+    assert!(info.contains("Key slots:  1"), "{info}");
+    assert!(
+        !info.contains("photo.bin"),
+        "info without unlock must not print secret names:\n{info}"
+    );
+    assert!(
+        info.contains("encrypted; use --check-index") || info.contains("Files:      (encrypted"),
+        "{info}"
+    );
+
+    ok(&["add", s(&vault), s(&input)], PW);
+    let names: Vec<_> = fs::read_dir(&vault)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|n| n == "vault.pxh"
+            || n == "vault.pxc"
+            || n == ".pyxis.lock"
+            || n.ends_with(".pxtmp")),
+        "unexpected file in the vault folder: {names:?}"
+    );
+
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains(display_name), "{listing}");
+    assert!(listing.contains("photo.bin"), "{listing}");
+    let entry_id = id_of(&listing, "photo.bin");
+
+    let extracted = tmp.join("out.bin");
+    ok(&["extract", s(&vault), &entry_id, s(&extracted)], PW);
+    assert_eq!(fs::read(&extracted).unwrap(), data);
+
+    let dest = tmp.join("export");
+    fs::create_dir_all(&dest).unwrap();
+    ok(&["export", s(&vault), "photo.bin", s(&dest)], PW);
+    assert_eq!(fs::read(dest.join("photo.bin")).unwrap(), data);
+
+    let bad = run(
+        &["extract", s(&vault), &entry_id, s(&tmp.join("bad.bin"))],
+        "nope\n",
+    );
+    assert!(!bad.status.success());
+    assert!(!tmp.join("bad.bin").exists());
+
+    let rekeyed = ok(&["rekey", s(&vault)], PW);
+    assert!(
+        rekeyed.contains("Rekeyed") || rekeyed.contains("re-encrypted"),
+        "{rekeyed}"
+    );
+    let extracted_after = tmp.join("out-after-rekey.bin");
+    ok(&["extract", s(&vault), &entry_id, s(&extracted_after)], PW);
+    assert_eq!(fs::read(&extracted_after).unwrap(), data);
+
+    ok(&["rm", s(&vault), "photo.bin"], PW);
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(!listing.contains("photo.bin"), "{listing}");
+    assert!(listing.contains("0 file(s)"), "{listing}");
+
+    ok(
+        &["passwd", s(&vault)],
+        "test password one\ntest password two\n",
+    );
+    let listing = ok(&["list", s(&vault)], "test password two\n");
+    assert!(listing.contains("0 file(s)"), "{listing}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn container_round_trip_xchacha() {
+    round_trip(None, "XChaCha20-Poly1305");
+}
+
+#[test]
+fn container_round_trip_aes() {
+    round_trip(Some("aes256gcm"), "AES-256-GCM");
+}
+
+#[test]
+fn default_create_makes_container_vault() {
+    let tmp = scratch("v1-default");
+    let vault = tmp.join("vault");
+    let out = ok(&["create", s(&vault), "--strength", "low"], PW);
+    assert!(out.contains("container"), "{out}");
+    assert!(vault.join("vault.pxc").is_file());
+    assert!(vault.join("vault.pxh").is_file());
+    assert_eq!(fs::read(vault.join("vault.pxh")).unwrap()[4], 3);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn container_add_without_auto_grow_fails_and_suggests_grow() {
+    let tmp = scratch("full");
+    let vault = tmp.join("vault");
+    ok(
+        &[
+            "create",
+            s(&vault),
+            "--pages",
+            "8",
+            "--page-size",
+            "1024",
+            "--strength",
+            "low",
+        ],
+        PW,
+    );
+    let small = tmp.join("small.bin");
+    fs::write(&small, b"keep-me").unwrap();
+    ok(&["add", s(&vault), s(&small)], PW);
+    assert_eq!(
+        fs::metadata(vault.join("vault.pxc")).unwrap().len(),
+        10 * 1024
+    );
+    let huge = tmp.join("huge.bin");
+    fs::write(&huge, vec![7u8; 20_000]).unwrap();
+    let out = run(&["add", s(&vault), s(&huge)], PW);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("needs to grow") || err.contains("Grow first"),
+        "{err}"
+    );
+    assert!(err.contains("pyxis grow"), "{err}");
+    assert!(err.contains("--auto-grow"), "{err}");
+    // Nothing was added; the reserved file and the first entry stay.
+    assert_eq!(
+        fs::metadata(vault.join("vault.pxc")).unwrap().len(),
+        10 * 1024
+    );
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains("small.bin"), "{listing}");
+    assert!(!listing.contains("huge.bin"), "{listing}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn container_add_auto_grows_and_keeps_existing_files() {
+    let tmp = scratch("autogrow");
+    let vault = tmp.join("vault");
+    ok(
+        &[
+            "create",
+            s(&vault),
+            "--pages",
+            "8",
+            "--page-size",
+            "1024",
+            "--strength",
+            "low",
+        ],
+        PW,
+    );
+    let small = tmp.join("small.bin");
+    fs::write(&small, b"keep-me").unwrap();
+    ok(&["add", s(&vault), s(&small)], PW);
+    let huge = tmp.join("huge.bin");
+    fs::write(&huge, vec![7u8; 20_000]).unwrap();
+    // 20 KiB needs more than 8 pages; --auto-grow snaps to the smallest
+    // fitting bucket (32 pages of 1 KiB, plus two superblock slots).
+    ok(&["add", "--auto-grow", s(&vault), s(&huge)], PW);
+    assert_eq!(
+        fs::metadata(vault.join("vault.pxc")).unwrap().len(),
+        34 * 1024
+    );
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains("small.bin"), "{listing}");
+    assert!(listing.contains("huge.bin"), "{listing}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn container_degraded_refuses_writes() {
+    let tmp = scratch("degraded");
+    let vault = tmp.join("vault");
+    create_container(&vault, None);
+    let input = tmp.join("kept.bin");
+    fs::write(&input, b"data").unwrap();
+    ok(&["add", s(&vault), s(&input)], PW);
+
+    // After the first commit the new generation is in slot 1 (offset = page size).
+    let path = vault.join("vault.pxc");
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.seek(SeekFrom::Start(1024 + 50)).unwrap();
+    let mut b = [0u8; 1];
+    file.read_exact(&mut b).unwrap();
+    b[0] ^= 0xff;
+    file.seek(SeekFrom::Start(1024 + 50)).unwrap();
+    file.write_all(&b).unwrap();
+    drop(file);
+
+    let listing = run(&["list", s(&vault)], PW);
+    assert!(
+        listing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
+
+    let extra = tmp.join("nope.bin");
+    fs::write(&extra, b"x").unwrap();
+    let add = run(&["add", s(&vault), s(&extra)], PW);
+    assert!(!add.status.success());
+    let err = String::from_utf8_lossy(&add.stderr);
+    assert!(
+        err.contains("do not both check out")
+            || err.contains("recovered")
+            || err.contains("uncertain"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&extra).unwrap(), b"x");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn container_busy_is_reported() {
+    let tmp = scratch("busy");
+    let vault = tmp.join("vault");
+    create_container(&vault, None);
+    let _lock = pyxis_core::store::VaultLock::try_exclusive(&vault)
+        .unwrap()
+        .expect("lock should be free");
+    let listing = run(&["list", s(&vault)], PW);
+    assert!(!listing.status.success());
+    let err = String::from_utf8_lossy(&listing.stderr);
+    assert!(err.to_lowercase().contains("already open"), "{err}");
+    drop(_lock);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn container_refuses_unknown_length_special_file() {
+    let tmp = scratch("fifo");
+    let vault = tmp.join("vault");
+    create_container(&vault, None);
+    let fifo = tmp.join("pipe");
+    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    if !status.success() {
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    }
+    let add = run(&["add", s(&vault), s(&fifo)], PW);
+    assert!(!add.status.success());
+    let err = String::from_utf8_lossy(&add.stderr);
+    assert!(
+        err.contains("known size") || err.contains("regular file"),
+        "{err}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn container_mv_cp_and_passwd() {
+    let tmp = scratch("mv-cp");
+    let vault = tmp.join("vault");
+    create_container(&vault, None);
+    let input = tmp.join("photo.bin");
+    let data = b"hello-container-copy";
+    fs::write(&input, data).unwrap();
+    ok(&["add", s(&vault), s(&input)], PW);
+
+    ok(&["mv", s(&vault), "photo.bin", "renamed.bin"], PW);
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains("renamed.bin"), "{listing}");
+    assert!(!listing.contains("photo.bin"), "{listing}");
+
+    let conflict = run(&["mv", s(&vault), "renamed.bin", "renamed.bin"], PW);
+    // same name is a no-op (nothing to do) or success; a second file is needed
+    // for a real conflict. Add a second file, then try to collide.
+    let other = tmp.join("other.bin");
+    fs::write(&other, b"other").unwrap();
+    ok(&["add", s(&vault), s(&other)], PW);
+    let clash = run(&["mv", s(&vault), "other.bin", "renamed.bin"], PW);
+    assert!(!clash.status.success());
+    let err = String::from_utf8_lossy(&clash.stderr);
+    assert!(
+        err.contains("conflict") || err.contains("already exists"),
+        "{err}"
+    );
+
+    ok(&["cp", s(&vault), "renamed.bin", "copy.bin"], PW);
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains("renamed.bin"), "{listing}");
+    assert!(listing.contains("copy.bin"), "{listing}");
+
+    ok(&["rm", s(&vault), "renamed.bin"], PW);
+    let dest = tmp.join("exported");
+    fs::create_dir_all(&dest).unwrap();
+    ok(&["export", s(&vault), "copy.bin", s(&dest)], PW);
+    assert_eq!(fs::read(dest.join("copy.bin")).unwrap(), data);
+
+    ok(
+        &["passwd", s(&vault)],
+        "test password one\ntest password two\n",
+    );
+    let listing = ok(&["list", s(&vault)], "test password two\n");
+    assert!(listing.contains("copy.bin"), "{listing}");
+    let _ = conflict;
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn container_mkdir_and_tags() {
+    let tmp = scratch("mkdir-tags");
+    let vault = tmp.join("vault");
+    create_container(&vault, None);
+    ok(&["mkdir", s(&vault), "album"], PW);
+    ok(&["mkdir", s(&vault), "album/2024"], PW);
+    let input = tmp.join("photo.bin");
+    fs::write(&input, b"hello-tags").unwrap();
+    ok(&["add", s(&vault), s(&input)], PW);
+    ok(&["mv", s(&vault), "photo.bin", "album/2024/photo.bin"], PW);
+
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.lines().any(|l| l.ends_with("album/")), "{listing}");
+    assert!(
+        listing.lines().any(|l| l.ends_with("album/2024/")),
+        "{listing}"
+    );
+    assert!(listing.contains("album/2024/photo.bin"), "{listing}");
+
+    ok(&["tag", "add", s(&vault), "beach", "album"], PW);
+    let tagged = ok(&["list", s(&vault), "--tag", "beach"], PW);
+    assert!(tagged.contains("album/2024/photo.bin"), "{tagged}");
+    assert!(
+        !tagged
+            .lines()
+            .any(|l| l.ends_with("album/") || l.ends_with("album/2024/")),
+        "{tagged}"
+    );
+
+    let tags = ok(&["tag", "list", s(&vault)], PW);
+    assert!(tags.contains("beach"), "{tags}");
+    let one = ok(&["tag", "list", s(&vault), "album/2024/photo.bin"], PW);
+    assert!(one.contains("beach"), "{one}");
+
+    ok(&["mv", s(&vault), "album", "holiday"], PW);
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains("holiday/2024/photo.bin"), "{listing}");
+    assert!(!listing.contains("album/2024/photo.bin"), "{listing}");
+    let tagged = ok(&["list", s(&vault), "--tag", "beach"], PW);
+    assert!(tagged.contains("holiday/2024/photo.bin"), "{tagged}");
+
+    ok(&["rm", "-r", s(&vault), "holiday"], PW);
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(!listing.contains("holiday"), "{listing}");
+    let tags = ok(&["tag", "list", s(&vault)], PW);
+    assert!(
+        tags.contains("0 tag(s)") || tags.contains("0 tag"),
+        "{tags}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn grow_snaps_to_a_bucket_and_reopen_keeps_files() {
+    let tmp = scratch("grow");
+    let vault = tmp.join("vault");
+    create_container(&vault, None);
+    let input = tmp.join("photo.bin");
+    fs::write(&input, b"grow-me").unwrap();
+    ok(&["add", s(&vault), s(&input)], PW);
+
+    let before = fs::metadata(vault.join("vault.pxc")).unwrap().len();
+    assert_eq!(before, 18 * 1024);
+
+    let out = ok(&["grow", s(&vault), "--to-pages", "32"], PW);
+    assert!(out.contains("Grew reserved capacity"), "{out}");
+    assert!(out.contains("32 pages"), "{out}");
+    assert_eq!(
+        fs::metadata(vault.join("vault.pxc")).unwrap().len(),
+        34 * 1024
+    );
+
+    // Every capacity line reports the grown size, never the header's
+    // create-time count (16 pages).
+    let info = ok(&["info", s(&vault)], "");
+    assert!(info.contains("Reserved:   32 pages"), "{info}");
+    assert!(!info.contains("16 pages"), "{info}");
+    assert!(!info.contains("Header:"), "{info}");
+    let info = ok(&["info", s(&vault), "--check-index"], PW);
+    assert!(info.contains("Reserved:   32 pages"), "{info}");
+    assert!(info.contains("Live:       32 pages"), "{info}");
+    assert!(!info.contains("16 pages"), "{info}");
+
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains("photo.bin"), "{listing}");
+
+    // --by also snaps up (16 more 1 KiB pages -> still 32, already there).
+    let again = ok(&["grow", s(&vault), "--to", "32K"], PW);
+    assert!(again.contains("already"), "{again}");
+
+    let by = ok(&["grow", s(&vault), "--by", "16K"], PW);
+    assert!(by.contains("48 pages"), "{by}");
+    assert_eq!(
+        fs::metadata(vault.join("vault.pxc")).unwrap().len(),
+        50 * 1024
+    );
+
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains("photo.bin"), "{listing}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn compact_shrinks_to_bucket_and_reopen_keeps_files() {
+    let tmp = scratch("compact");
+    let vault = tmp.join("vault");
+    create_container(&vault, None);
+    let input = tmp.join("photo.bin");
+    fs::write(&input, b"compact-me").unwrap();
+    ok(&["add", s(&vault), s(&input)], PW);
+
+    // Grow first so there is room to compact down.
+    ok(&["grow", s(&vault), "--to-pages", "48"], PW);
+    assert_eq!(
+        fs::metadata(vault.join("vault.pxc")).unwrap().len(),
+        50 * 1024
+    );
+
+    let out = ok(&["compact", s(&vault)], PW);
+    assert!(out.contains("Compacted reserved capacity"), "{out}");
+    assert!(out.contains("8 pages"), "{out}");
+    assert_eq!(
+        fs::metadata(vault.join("vault.pxc")).unwrap().len(),
+        10 * 1024
+    );
+
+    let info = ok(&["info", s(&vault), "--check-index"], PW);
+    assert!(info.contains("Reserved:   8 pages"), "{info}");
+    assert!(info.contains("Live:       8 pages"), "{info}");
+
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains("photo.bin"), "{listing}");
+    let id = id_of(&listing, "photo.bin");
+    let out_file = tmp.join("out.bin");
+    ok(&["extract", s(&vault), &id, s(&out_file)], PW);
+    assert_eq!(fs::read(&out_file).unwrap(), b"compact-me");
+
+    let again = ok(&["compact", s(&vault)], PW);
+    assert!(again.contains("already as compact as possible"), "{again}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn patch_byte(path: &Path, offset: u64) {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    let mut b = [0u8; 1];
+    file.read_exact(&mut b).unwrap();
+    b[0] ^= 0xff;
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(&b).unwrap();
+}
+
+#[test]
+fn container_check_and_recover() {
+    let tmp = scratch("check-recover");
+    let vault = tmp.join("vault");
+    create_container(&vault, None);
+    let input = tmp.join("photo.bin");
+    fs::write(&input, b"picture-bytes").unwrap();
+    ok(&["add", s(&vault), s(&input)], PW);
+    let keep = tmp.join("keep.bin");
+    fs::write(&keep, b"still-good").unwrap();
+    ok(&["add", s(&vault), s(&keep)], PW);
+
+    let report = ok(&["check", s(&vault)], PW);
+    assert!(report.contains("photo.bin"), "{report}");
+    assert!(report.contains("keep.bin"), "{report}");
+    assert!(report.contains("checked out"), "{report}");
+
+    // Damage the older superblock (slot 0 after two adds is the newest;
+    // slot 1 is the previous generation). Flip slot 1 so the live
+    // generation stays readable and the container opens degraded.
+    patch_byte(&vault.join("vault.pxc"), 1024 + 50);
+    let before = fs::read(vault.join("vault.pxc")).unwrap();
+
+    let checked = run(&["check", s(&vault)], PW);
+    assert!(!checked.status.success());
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert!(out.contains("degraded"), "{out}");
+    assert!(out.contains("photo.bin"), "{out}");
+    assert!(out.contains("keep.bin"), "{out}");
+    assert!(out.contains("recover"), "{out}");
+
+    let dest = tmp.join("recovered");
+    let recovered = ok(&["recover", s(&vault), s(&dest)], PW);
+    assert!(recovered.contains("Recovered"), "{recovered}");
+    assert_eq!(
+        fs::read(vault.join("vault.pxc")).unwrap(),
+        before,
+        "source container was modified"
+    );
+
+    let listing = ok(&["list", s(&dest)], PW);
+    assert!(listing.contains("photo.bin"), "{listing}");
+    assert!(listing.contains("keep.bin"), "{listing}");
+    let id = id_of(&listing, "photo.bin");
+    let out = tmp.join("out.bin");
+    ok(&["extract", s(&dest), &id, s(&out)], PW);
+    assert_eq!(fs::read(&out).unwrap(), b"picture-bytes");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

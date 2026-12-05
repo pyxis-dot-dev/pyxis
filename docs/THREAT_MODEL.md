@@ -1,0 +1,457 @@
+# Pyxis threat model
+
+**Summary.** Pyxis is meant to keep your photos and videos private if someone gets a copy of
+the vault folder (a stolen laptop or USB drive, a cloud sync account, a backup). Without your password
+they should learn very little and be unable to change files without it being noticed. It does **not**
+protect you from someone who controls your computer while the vault is open, and it can't detect every
+kind of meddling with the folder. It has had **no independent security audit**. Keep backups and
+don't rely on it for data you can't afford to lose or expose.
+
+Byte-level details are in [FORMAT.md](FORMAT.md). This document refers to header version **3** and
+index version **3** in the container format (`vault.pxh` + `vault.pxc`).
+
+Contents: [1. Assets](#1-assets) · [2. Vault folder at rest](#2-attacker-with-the-vault-folder-at-rest-offline) ·
+[3. While unlocked](#3-while-the-vault-is-unlocked-runtime) · [4. Out of scope](#4-out-of-scope) ·
+[5. Open source and review](#5-open-source-and-review)
+
+## 1. Assets
+
+* File contents, file names and folder paths stored in a vault.
+* The password and the 32-byte master key derived from it.
+* The integrity of what you see: that a file shown under a name is the file you added under that name.
+
+## 2. Attacker with the vault folder at rest (offline)
+
+This is the main case Pyxis is designed for: the attacker has a copy of the folder, but not your
+password, and Pyxis is not running on a machine they control.
+
+### What is protected
+
+* **Contents** of every file: encrypted with XChaCha20-Poly1305 (default) or AES-256-GCM, in 64 KiB
+  authenticated chunks.
+* **Names and folder paths**: stored inside the encrypted data of each entry, and in the encrypted
+  index. File kind (image/video/other) is derived from the name, so it's hidden too.
+* **Integrity of each file**: any modified, truncated, reordered or appended chunk is detected; an
+  entry renamed to another id, copied from another vault, or marked with the wrong algorithm is refused.
+* **The header**: the Argon2 settings, salt, algorithm id, key slot table and extensions are
+  authenticated (per-slot wrap AAD plus a header MAC keyed from the master key); editing them makes
+  unlocking fail.
+
+### Password guessing
+
+The only way in without breaking the ciphers is guessing the password. Each guess costs one Argon2id
+computation with the parameters in the header. New vaults use **64 MiB, 3 iterations, 1 lane**
+by default ("Balanced"; roughly 0.1 to 0.5 s on a desktop). That is in line with common guidance for interactive logins, but
+an attacker with GPUs or many machines can still try a large number of guesses: a short or common
+password **will** be found. Use a long passphrase (for example several random words). Notes:
+
+* New passwords must have at least 8 characters (`MIN_PASSWORD_CHARS`, the same rule in the core
+  library, the CLI and the app, for `create`, `passwd` and single-file `encrypt`). That only stops the
+  worst mistakes: 8 characters can still be weak, and only the length is checked. Existing vaults and
+  files with shorter passwords still open (the rule is never applied when unlocking).
+* **Strength presets**: Low (19 MiB, 2 passes), Balanced (64 MiB, 3), High (256 MiB, 3),
+  Paranoid (1 GiB, 4), all 1 lane, chosen at creation (`create --strength`, or the app's "Unlock
+  strength") and changeable together with the password (`passwd --strength`, Change password);
+  `rekey` keeps them. New settings below 19 MiB or 2 passes are refused (the OWASP minimum for
+  Argon2id). **Low** makes each guess about 5 times cheaper than Balanced: use it only with a long
+  passphrase. A stronger preset only raises the cost per guess linearly; a longer passphrase raises
+  it exponentially. Changing the strength with `passwd` does not help against an attacker who
+  already has an old header copy (it still has the old settings and the old password).
+* The app's time estimate comes from one real Argon2 run on this computer (on a worker thread, cached
+  for the session) and is scaled per preset; slower devices take longer. Paranoid needs 1 GiB of free
+  memory on every device that opens the vault, and the app warns when a preset needs more than half
+  of this computer's available memory.
+* Parameter limits when reading a header (memory ≥ 8 KiB per lane and ≤ 1 GiB, or ≤ 512 MiB on
+  Android; iterations ≤ 20; lanes ≤ 16; the file itself ≤ 16 KiB) are checked before Argon2 runs and
+  stop a hostile header from exhausting memory, but a header edited up to those limits can still make one unlock
+  attempt slow before it fails.
+
+### What leaks (visible without the password)
+
+* **Reserved capacity**: the on-disk size of the container file (`vault.pxc`), and the create-time
+  `page_size` and `page_count` in `vault.pxh`. Unused pages are filled with real dummy ciphertext so
+  the file count, individual file sizes, names, and tags are hidden.
+* **Timestamps**: file-system times of `vault.pxh` (creation, last password change or rekey) and
+  `vault.pxc` (last write/mutation).
+* **Header fields**: header version (3), flags, algorithm id, the number and types of key slots, each
+  password slot's Argon2 parameters and salt, and any extensions (stored in the clear in `vault.pxh`).
+* **Quick unlock** (if enabled on Android): the presence of `quick.gvq` and `quick.gvs` in the app's
+  private storage shows that quick unlock was enrolled on this device.
+
+### Tampering, deletion and rollback (honest limits)
+
+Pyxis authenticates every container page. There is **no external rollback protection**, so:
+
+| Attack by someone who can write to the folder | Detected? |
+| --- | --- |
+| Modify, truncate, extend or corrupt pages of `vault.pxc` | **Yes**, reported as damaged (integrity check fails) |
+| Edit the header `vault.pxh` (settings, salt, algorithm, add/remove/swap key slots or extensions) | **Yes**, unlock fails (each slot's wrap authenticates the fixed part and that slot; a MAC keyed from the master key covers the whole header and is checked before the key is used) |
+| **Roll back** `vault.pxc` to an older copy | **No** (whole-container rollback is not detected) |
+| Put back an **old `vault.pxh`** after a password change | **No**, and the **old password unlocks it**: the password only locks the master key and `passwd` changes the lock, not the key, so an old header copy + old password still gets the key and decrypts the container. **Mitigated by `rekey`** (below), for everything in the vault from then on |
+| Delete or corrupt quick unlock files | Harmless: quick unlock falls back to requiring the password |
+
+Consequence for password changes: your files are encrypted with the master key, and
+the password is only the lock on that key. `passwd` replaces the lock. Someone who learns your old
+password can't use it on the *current* header, but if they **also** have a copy of the *old* header
+(from a backup, a sync service's history, a stolen laptop image), the old password still opens that
+copy and gives them the unchanged master key. So `passwd` alone is enough **only if** nobody has an old
+header copy. That old copies of a vault open with their old password is expected; what matters is
+that the key inside them still fits the vault.
+
+**`rekey`** (`pyxis rekey`, or Settings → Security in the app) gives the vault a new random master key and re-encrypts every page of the container and the index
+under it (same password; design and crash safety in [FORMAT.md](FORMAT.md) §6.3). After a rekey, an
+old header + old password unwraps only the OLD master key, which opens none of the pages now in the
+vault, nor anything added later. What it honestly can't do:
+
+* **Copies made before the rekey stay readable** with the old key: an attacker who already copied the
+  folder (an older `vault.pxh` + `vault.pxc`) and knows the old
+  password, or has the old master key, can still decrypt those copies. Nothing can take back data
+  they already decrypted.
+* **Old ciphertext isn't securely erased.** Backups, sync-service version history, snapshots, and
+  the disk itself (SSDs and journaling or copy-on-write file systems) may keep the old files.
+* It **keeps the current password**. If the current password leaked, run `passwd` first, then
+  `rekey`. If the attacker can watch you type (malware), neither helps.
+* Rekey refuses a degraded or unreadable container; run `check` / `recover` first. A failed rekey
+  leaves the old vault unchanged.
+* It's also visible: `vault.pxc` and `vault.pxh` get new timestamps and contents.
+
+So: if an old password leaked together with a copy of the old header, run `rekey` (after `passwd` if
+needed) to protect everything from then on, and treat whatever the attacker may already have copied
+as exposed.
+
+### The container index and generation binding
+
+The logical index (`PXCI`) lives encrypted inside `vault.pxc`, authenticated under the master key
+and bound via `vault_id` and the superblock `generation` number (`FORMAT.md` §4.2–§4.3). Every
+mutation writes updated index pages with fresh `R` salts and commits the next superblock generation
+copy-on-write, so an attacker cannot forge index entries or mix an older index blob with a newer
+superblock. As noted above, replacing the **entire** `vault.pxc` with an older genuine copy
+(whole-container rollback) is not detected.
+
+### Single files (`pyxis encrypt` / `decrypt`)
+
+Current single files (`PXSF`, [FORMAT.md](FORMAT.md) §7) get the same chunked authenticated
+encryption as vault entries, with their Argon2 settings and algorithm stored and authenticated, and
+the same parameter limits as a vault header. They hide the contents but **not** the size (exact
+length plus 16 bytes per 64 KiB chunk) or the fact that it is a Pyxis file; the original file name is
+not stored at all. Each file has its own salt, so every file has its own key, and there is no way to
+change a single file's password other than decrypting and encrypting it again. `decrypt` also accepts
+headerless files ([FORMAT.md](FORMAT.md) §7); that fallback can't be abused to weaken a prefixed
+file, because both layouts are authenticated under a password-derived key; a wrong password just
+costs one more Argon2 run.
+
+## 3. While the vault is unlocked (runtime)
+
+When you unlock, the master key and decrypted data exist on your machine. Pyxis reduces this where
+it can, but cannot guarantee it:
+
+* **Keys in RAM**: the master key and derived keys live in `Zeroizing` buffers that are wiped when
+  dropped (on Lock and exit), and AES/GHASH key schedules are wiped too. Memory is **not** locked
+  (no `mlock`), so it can be written to **swap** or a **hibernation** file, and may appear in crash
+  dumps. Use full-disk encryption (including swap) for real protection.
+* **Names in RAM**: the list of names and sizes is held in Rust (the index catalog, ordinary strings
+  not wiped on drop) and in the page's JavaScript state until Lock. The decrypted index buffer is
+  wiped, but intermediate copies made while it grew may not be.
+* **No plaintext on disk from Pyxis itself**: images and videos are decrypted in memory and sent to
+  the window through a private `pyxis://` protocol (`Cache-Control: no-store`). Thumbnails are kept only
+  in RAM (48 MiB budget) and dropped on Lock. Decrypted video chunks are cached in RAM (8 MiB). The
+  only plaintext Pyxis writes is an **export you ask for** (the app writes a temporary
+  `<destination>.gvtmp` and renames it into place; the CLI's `extract`/`decrypt` write the output file
+  directly and delete it on error; permissions follow your system default). Adding files never changes
+  your originals, unless you turn on "Delete originals after import" (see below).
+* **Exporting folders and selections** (app "Export…" for anything but one file, CLI `export`): the
+  decrypted files go into a folder chosen in the system's folder dialog (never a path from the page).
+  Names come from the vault and are treated as hostile (pyxis-core `export.rs`): each part of a name is
+  cleaned on its own (separators `/` `\`, `:*?"<>|`, control characters and NUL, bidi overrides and
+  other invisible characters, slash look-alikes become `_`; trailing dots/spaces are dropped; Windows
+  device names like `CON` or `nul.txt` get a leading `_`; parts are cut to 255 bytes), and an item
+  whose name has nothing safe left (`..`, `.`, empty) is skipped and reported, never "fixed" into a
+  path. Every folder written into is created fresh by the export (an existing folder of the same name
+  becomes "Docs (2)", never reused), and every file is created with create-new (O_EXCL): nothing is
+  overwritten and no symlink is followed. A file that fails half-way (Cancel, Lock/auto-lock, a damaged
+  entry, a full disk) is deleted at once; files finished before stay. At most 100,000 items per export.
+  Limits: another program running as you could swap a just-created folder for a symlink before Pyxis
+  writes into it (no `openat`-style defence); `Ctrl+C` on the CLI leaves the file being written; the
+  exported copies are ordinary files with your default permissions.
+* **The webview** (WebKitGTK on Linux, WebView2 on Windows) holds decrypted images, video frames and
+  decoded pixels in its own memory and possibly GPU memory. Pyxis clears every image/video source on
+  close and Lock so it *can* free them, but can't wipe them.
+* **Linux video server**: WebKitGTK can't play video from `pyxis://`, so on Linux the app starts a small
+  HTTP server for videos. Mitigations: bound to 127.0.0.1 only; random port; started on first video,
+  stopped on Lock, vault switch and exit; a 256-bit random token per unlock in every URL, compared in
+  constant time (wrong token = 404); `Host` must be `127.0.0.1`/`localhost` (DNS rebinding);
+  `Origin`, if sent, must be the app; CORS headers (`Access-Control-Allow-Origin`) only for that
+  app origin, so the page can draw one video frame onto a canvas for a thumbnail (other origins
+  still cannot `fetch()` the body); at most 6 connections, 8 KiB request heads,
+  read timeouts; GET, HEAD and OPTIONS; whitelisted video types; answers sent in authenticated 2 MiB
+  pieces; 401 when locked. Remaining
+  risk: other programs running as your user can reach the port, but need the token, which only the
+  app page receives (and such programs could read the app's memory anyway).
+* **WebKitGTK temp files**: WebKitGTK normally buffers media to a hidden file under `/var/tmp`. It
+  skips this for looping media, so the player always sets the element's `loop` attribute and
+  implements "don't loop" itself. This relies on WebKit internals and should be re-checked after
+  WebKitGTK updates (manual check: [crates/pyxis-app/ui-test/README.md](../crates/pyxis-app/ui-test/README.md),
+  section 6).
+* **H.264 freeze**: with some GStreamer versions, closing an H.264 video can block the page for a few
+  seconds; the viewer is hidden first. This is a usability issue, not a leak.
+* **Auto-lock** (app): after 15 minutes without mouse, keyboard or touch input (choose off/1/5/15/30
+  in Settings), with a 30-second warning. It does everything Lock does, including stopping a video or
+  slideshow. A playing video or slideshow does **not** keep the vault open unless you turn that on;
+  imports and rekeys do (they'd otherwise be cut off). "Lock when the window is minimized or hidden"
+  is off by default. Limits: auto-lock is a page timer, so it only runs while the app runs (a
+  suspended computer locks on the first second after it wakes, not while asleep), and it can't help if
+  someone uses the computer while you're still at it.
+* **Drag and drop** (app): the OS hands dropped paths to the Rust side, which keeps them for at most
+  two minutes and only imports them when the page asks (the page sends only the target folder inside
+  the vault). Tauri also passes the dropped paths to the page as an event; the page ignores them and
+  has no command that takes a path. Drops are refused while locked. Symbolic links are skipped, as with
+  "Add folder".
+* **File manager** (app): the page sends Rust only entry ids and vault names (checked again in
+  Rust; no command takes a path on disk). Dragging items onto a folder uses a private data type whose
+  only content is a random one-time token, so dropping them on another program hands it no names or
+  ids, and a drop that didn't start in the page is ignored; such internal drags never trigger an OS
+  import. Cut/Copy keep the selection in the page's memory only (not the system clipboard) and Lock
+  forgets it, together with "Undo". While a copy runs, Lock is disabled. Copies have no progress
+  or cancel (export and rekey do); if the session ends anyway (quitting), the original is untouched.
+* **Passwords typed into the app** go to Rust and the fields are emptied right after (also when a
+  dialog is cancelled). JavaScript can't wipe its own string copies; Rust wipes its copies
+  (`Zeroizing`). The password strength meter runs locally and sends or stores nothing.
+* **Damaged or hostile files** are parsed defensively: lengths are checked, images are size- and
+  dimension-capped before decoding, SVG and other active formats are not rendered, and decrypted names
+  are shown as text only.
+
+### Deleting originals after import (best-effort wipe)
+
+Optional and off by default: the app's "Delete originals after import (best-effort wipe)" setting
+(Settings → Import; while on, a red sign shows in the toolbar and every import asks first) and the
+CLI's `pyxis add … --wipe-originals` (asks first; `--yes` for scripts).
+Code: `pyxis-core/src/wipe.rs`, app `src/importer.rs`.
+
+**What it does.**
+
+* *Only files you chose.* The list comes from the native file picker, the folder walk or the
+  operating system's drop event, and stays in Rust. With the box ticked the app first only *plans*
+  the import and shows a confirmation with the number of files and the warning below (Cancel has the
+  focus); the page can only answer "yes, that list" with a one-time token. Waiting lists expire after
+  10 minutes and are forgotten on Lock. A file inside the vault's own folder (compared on the real,
+  canonical folders) is refused with wiping on, so picking the vault folder by mistake can't destroy it.
+* *Copy first, verified.* Each source is read through a SHA-256 hasher while it is encrypted; the
+  container data and updated superblock/index are flushed to `vault.pxc`, then decrypted and
+  authenticated in full and compared with the name, length and hash that were read. A mismatch
+  removes the new entry and keeps the original. The encrypted index is committed before any original
+  is touched.
+* *Nothing on Cancel.* Cancel (or Lock) during the import wipes nothing. Cancel during the wipe phase
+  stops between two files; a file being wiped is always finished, never left half-overwritten.
+* *Per file* (`wipe_file`): `lstat`; refuse symlinks, folders, devices/pipes, files whose size,
+  modification time or (Unix) device + inode differ from when the import opened them, and files with
+  more than one hard link (overwriting would destroy the data under the other names too). Open for
+  writing (a read-only file gets owner-write through the open handle, once); compare the opened file
+  with the `lstat` result (device + inode) and stop before writing if they differ; read it once more
+  through that same handle and compare its SHA-256 with what went into the vault (any difference: kept,
+  untouched); rename to
+  `.pyxis-wipe-<random>` in the same folder (done *before* overwriting, so a folder Pyxis may not change
+  is noticed before anything is destroyed); overwrite the whole length once with OS random bytes;
+  fsync; truncate to 0; fsync; fsync the folder (Unix); delete; fsync the folder. Any failure before the
+  overwrite leaves the file as it was (renamed back if needed) and is reported.
+* *Folders.* After a folder import, folders that are now empty are removed with `remove_dir` (which
+  refuses non-empty folders), deepest first, up to and including the folder you picked, never above it.
+* The summary lists N imported, M wiped and K kept, with the reason for each kept file.
+
+**What it does not do (honest limits).**
+
+* On SSDs, journaling or copy-on-write filesystems (btrfs, ZFS, NTFS, ext4 journal), snapshots,
+  backups, cloud sync and trash folders can keep copies. For strong protection use full-disk encryption.
+  In detail: SSDs and flash remap writes (wear levelling), so the old cells keep the data until the drive
+  erases them; copy-on-write file systems (btrfs, ZFS, APFS) write the random bytes elsewhere and old
+  blocks live on, often in snapshots; journals may hold copies of data; and backups, sync clients,
+  editors' temporary files, thumbnail caches and the trash keep their own copies that Pyxis never sees.
+  Pyxis does **not** detect cloud-sync or trash folders.
+* One pass is used on purpose: on any modern disk more passes add nothing, and on SSD/CoW storage no
+  number of passes helps.
+* **Time-of-check / time-of-use.** Rust's standard library has no portable `O_NOFOLLOW`, and the
+  workspace forbids `unsafe`, so the "don't follow links" rule is an `lstat` followed by an identity
+  check of the opened file (device + inode). Another process running as you can still change the
+  file's *contents* between that check and the overwrite (Pyxis would then overwrite and delete its new
+  contents), or swap a folder above it between steps; the rename and delete act on a path, not on the
+  open handle. Anything running as your user can do worse anyway; this protects against accidents
+  and changes made during the import, not against a local attacker.
+* The content check happens just before the overwrite; a change made in the moment between that
+  check and the overwrite is not noticed (and destroyed). The check costs one more read of each file.
+* **Windows**: hard-link counts aren't checked (the standard library has no stable API for them),
+  there is no folder fsync, and the identity check is skipped; the file is opened with
+  `FILE_FLAG_OPEN_REPARSE_POINT` so a symlink/junction itself is opened, not its target. These paths
+  are untested so far.
+* The metadata of the deletion (that a file of that size existed and was removed, the random name in
+  the folder's journal) is not hidden.
+
+### Metadata the app stores
+
+The desktop app keeps one small settings file, `settings.json`, in the app's config folder
+(Linux: `~/.config/dev.pyxis.app/`, Windows: `%APPDATA%\dev.pyxis.app\`; Settings → About shows
+the exact path). Mode `0600` on Unix, written atomically. It holds only:
+
+* the auto-lock choices (minutes, lock-when-hidden, whether playback counts as activity);
+* whether "Delete originals after import" is on (`wipeAfterImport`, off by default);
+* the container growth preference (`containerGrow`: ask or auto);
+* whether to remember the last vault, and, if so, **the path of the last vault folder you unlocked or
+  created** (never a password, key, file name or anything from inside the vault).
+* Android sideload build only: the same, for every vault folder outside the app you opened
+  (`knownVaults`, at most 32 paths, for the start screen's list; dropped when remembering is off).
+
+The path tells anyone who can read your user account's files where your vault is (they could also
+find it by its `vault.pxh` file). Turn "Remember the last vault folder" off, or press "Forget", to
+remove it. A missing, unreadable, oversized or newer-version file is ignored and defaults are used.
+The page's `localStorage` holds view preferences only (slideshow settings, grid/list, sort order,
+search scope, the video player's volume, mute, speed and loop, and whether the folder tree panel is
+shown and how wide it is). Which folders are open in the tree is kept in page memory only and
+forgotten on Lock, because it is made of folder names. If you switch on the **Diagnostics log**
+(Settings → About, off by default), `localStorage` also holds that log: up to 300 lines of UI steps
+(button and dialog ids, a file is only "item"), Rust command names and timings, lifecycle events and
+stalls, plus the switch itself and two small markers. It never holds a name, path, tag, password or
+anything typed; error texts are stripped of names and paths. Switching it off deletes it
+([USER_GUIDE.md](USER_GUIDE.md) §6).
+
+### Quick unlock with biometrics (Android, off by default)
+
+With quick unlock switched on (Settings, password required), a fingerprint can open the vault
+instead of the password, within rules the user picks (details and the full analysis:
+[BIOMETRIC.md](BIOMETRIC.md)). It adds a **second way to the master key** that doesn't go through
+the password and Argon2:
+
+* `quick.gvq` (in the app's private storage, `<app data>/quick/<vault id>/`, never in the vault
+  folder) holds the master key wrapped by a random key, which is wrapped
+  by an Android Keystore AES-256-GCM key (TEE or StrongBox, non-exportable, one strong-biometric
+  match per use, unusable while the phone is locked, destroyed when fingerprints are added or the
+  screen lock is removed). No device-PIN fallback. The file is useless off this phone.
+  The presence of `quick.gvq` and `quick.gvs` is visible to whoever can list the app's private
+  storage (only if the user switched quick unlock on). Files left in a vault folder by older
+  builds are deleted with their Keystore key, and quick unlock has to be switched on again. Those files do not encode how many entries the vault
+  holds or what they are named.
+* Rules decided in Rust and failing closed: the password is needed again after a chosen time
+  (1 hour to 7 days), a chosen idle time, a number of quick unlocks, failed fingerprints, Android's
+  lockout, every phone restart, optionally every app restart, a password change or rekey (the file
+  is bound to the header's hash), and "Lock and require password". Clock changes don't extend
+  anything (monotonic boot clock and wall clock, the larger elapsed time wins).
+* The counters live in `quick.gvs`, authenticated with a separate Keystore HMAC key; a failed check
+  switches quick unlock off. It is kept in app-private storage, so other apps (even with access to
+  shared storage, where a sideloaded build may keep the vault) can't put back an older copy.
+* **What remains:** coercion (a finger can be forced onto the sensor), a rooted phone (it can roll
+  `quick.gvs` back to an older genuine copy, resetting counters and times, and read the key from
+  memory after any unlock), a compromised TEE or biometric stack, and a screen-lock PIN changed to
+  another PIN (not detectable). Quick unlock trades the password's protection for the phone's on
+  this one device; every other copy of the vault still needs the password.
+
+### Android (experimental, tested on one phone so far)
+
+The Android build (docs/ANDROID.md) keeps the same vault format and
+cryptography; what changes is where things live and what the phone may do
+with the window. Rust enforces each rule (`crates/pyxis-app/src/platform.rs`);
+the page only hides the controls.
+
+* **Where vaults live.** Play Store build: only in `<app data>/vaults/<name>`,
+  which other apps can't read without root; any other folder is refused.
+  Sideload build: there, or in any folder on the phone or SD card ("All
+  files access"). Always refused: a symlinked vault folder, and names with
+  path or invisible characters.
+  This is defence in depth, not encryption: on a rooted phone, or one with
+  the bootloader unlocked, assume the files can be copied (they are still
+  encrypted, as on a computer).
+* **Uninstalling deletes the vaults kept inside Pyxis.** App-private storage
+  goes with the app. Sideload build: vaults in other folders stay, and other
+  apps with "All files access" can see and copy their (encrypted) files and
+  folder names. A Play Store build keeps every vault inside Pyxis.
+* **Backups are off.** `android:allowBackup="false"` plus rules that exclude
+  everything from cloud backup and device-to-device transfer, so no copy of
+  a header (with an old password) outlives the vault. Applied by
+  `android-patches/apply-android-patches.sh` to the generated project.
+* **No screenshots.** `FLAG_SECURE` on the window: Android blanks it in
+  screenshots, screen recordings, casting to non-secure displays and the
+  recent-apps thumbnail. It does not stop a camera pointed at the screen,
+  or malware with accessibility or root access.
+* **Locks in the background.** When the app goes to the background
+  (Activity `onPause`: home, app switcher, screen off, a call), Rust locks:
+  the key is wiped and caches cleared, whatever the "lock when hidden"
+  setting says. A rekey past its commit point finishes first (as on a
+  computer), then the page locks. Android may also kill the app in the
+  background; the vault is then simply locked. **One exception:** Add files
+  opens Android's file picker, which is another app's screen and so sends
+  Pyxis to the background. While that picker is open (a ticket taken right
+  before it opens and released when it returns, whatever happens), going
+  to the background doesn't lock, for 5 minutes at most; then a timer locks
+  anyway. After the picker returns, the normal rule applies again. So the
+  key can stay in memory for up to 5 minutes while the picker is on
+  screen; someone who takes the phone during that time sees the picker,
+  not the vault, and Pyxis locks on the next home/app switch after it.
+* **The wipe is meaningless on flash and is off.** Phone storage is flash
+  with wear levelling, usually under file-based encryption; overwriting a
+  file does not reliably erase its old blocks. Pyxis never overwrites
+  originals on Android (the page can't turn the wipe on; Rust forces it
+  off).
+* **Plain delete instead, honestly named.** Android has a separate, off by
+  default setting "Delete originals after import (plain delete, not a
+  secure wipe; flash storage and trash/backups may keep copies)". It asks
+  the app holding each original to delete it, after the same checks as the
+  desktop wipe (synced, decrypted back and compared, nothing before the
+  whole import or after Cancel) plus a re-read of the original that must
+  still match. It is a normal delete: the old blocks, the source app's
+  trash, cloud copies and backups may keep the file. Many apps refuse
+  (Gallery shares); those originals are kept and listed. Rust refuses the
+  option on a computer and the page can't force it (the setting must be on
+  and every import confirmed).
+* **Picked, shared and folder files.** Imports read Android `content://`
+  files through file handles the picker, the folder picker or the share
+  sheet grants (read only, temporary, never made persistent; no storage
+  permission). Their addresses are never stored on disk, logged or shown;
+  they live in memory only as long as the import (or, for shares waiting
+  for an unlock, at most 30 minutes and never across a lock). Shared
+  `file://` addresses and anything served by Pyxis itself are refused, so
+  another app can't make Pyxis import its own private files.
+* **Add folder** walks the picked tree with limits (64 levels, 20,000
+  entries, each folder once) and the same name rules as on a computer; a
+  folder picker open counts like the file picker for the background-lock
+  exception (5 minutes at most).
+* **Memory.** Argon2 "Paranoid" (1 GiB) can't be chosen for a new vault,
+  and before unlocking Pyxis checks that the vault's Argon2 memory plus 64
+  MiB is free, so a phone doesn't kill the app mid-unlock. Decrypted
+  images and video still pass through the WebView's memory, as on a
+  computer; swap is less common on phones, but zram (compressed RAM) is.
+* **Save to device, no network.** Nothing leaves the vault decrypted on
+  Android unless you pick "Save to device…" and confirm the "not
+  encrypted" warning. One file goes through the "Save as" picker; several
+  files, folders or both into one folder you pick (write access, not
+  persisted), where the selected folders and their sub-folders are created
+  fresh (the folder's app picks a free name on a clash; names are cleaned
+  part by part as for Export). Rust
+  opens each new document's file descriptor through the ContentResolver
+  and decrypts into it one page at a time: no temporary or cached copy,
+  never the whole file in memory. A file that fails or is cancelled
+  (Cancel, Lock, leaving the app) is deleted again through
+  `DocumentsContract.deleteDocument`; if the folder's app refuses, the
+  summary says so. After a cancel, folders this save created that are
+  still empty are deleted too; after a failure they stay. The saved copies are ordinary files: other apps, the
+  folder's app (a cloud app may upload them) and backups can read them.
+  Pyxis makes no network requests (the generated manifest keeps Tauri's
+  `INTERNET` permission for development builds).
+
+## 4. Out of scope
+
+Pyxis does not try to protect against:
+
+* malware, spyware or another user with admin/root rights on the machine where you unlock;
+* keyloggers or screen recorders capturing your password or what you view;
+* cold-boot and DMA attacks, or anyone with physical access to the running, unlocked computer;
+* a compromised operating system, webview, GPU driver or media framework (GStreamer, codecs);
+* side channels such as timing measured by local code (Pyxis relies on the RustCrypto crates being
+  constant-time, which they aim to be on supported CPUs);
+* hiding *that* you use Pyxis (the folder layout and magic bytes are recognisable), and coercion
+  (there is no hidden vault / plausible deniability);
+* traffic analysis of sync services (they see file counts, sizes and change times, as above).
+
+## 5. Open source and review
+
+The design follows Kerckhoffs's principle: security depends only on the password and keys, not on
+keeping the code or format secret, so publishing both costs nothing and lets others check them. The
+cryptography comes from widely used RustCrypto crates (`chacha20poly1305`, `aes-gcm`, `argon2`,
+`hkdf`, `sha2`); Pyxis only composes them. The composition (chunking, nonces, AAD, key derivation,
+index) is Pyxis's own and **has not been independently reviewed**. Reports are welcome; see
+[SECURITY.md](../SECURITY.md).

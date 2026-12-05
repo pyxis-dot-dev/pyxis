@@ -1,0 +1,289 @@
+# Pyxis on-disk format
+
+**Summary.** A vault is an ordinary folder. A header file (`vault.pxh`, 175 bytes with one
+password) holds a random *master key*, locked with your password in a key slot. The vault's contents live inside one
+pre-allocated container file (`vault.pxc`), divided into authenticated fixed-size pages. Unused
+pages are filled with real dummy ciphertext so directory listings do not reveal file count or
+individual sizes — only the reserved capacity.
+
+This document describes every byte, so that a compatible reader can be written without reading the
+Rust code.
+
+Status: header version **3**, index version **3**, as implemented in `crates/pyxis-core` (`vault.rs`, `chunked.rs`,
+`cipher.rs`, `store.rs`, `container.rs`, `tags.rs`, `thumbs.rs`, `kdf.rs`, `single_file.rs`, `quick.rs`).
+The test `crates/pyxis-core/tests/format_doc.rs` checks the sizes, offsets and labels below against the code.
+
+Contents:
+- [1. Folder layout](#1-folder-layout)
+- [2. Algorithms](#2-algorithms)
+- [3. `vault.pxh`: the header (version 3)](#3-vaultpxh-the-header-version-3)
+- [4. `vault.pxc`: container structure and page envelope](#4-vaultpxc-container-structure-and-page-envelope)
+- [5. Key derivation summary](#5-key-derivation-summary)
+- [6. Writing safely, capacity growth, compaction and rekey](#6-writing-safely-capacity-growth-compaction-and-rekey)
+- [7. Single files: `pyxis encrypt` / `decrypt` (no vault)](#7-single-files-pyxis-encrypt--decrypt-no-vault)
+- [8. Quick unlock (Android): `quick.gvq` and `quick.gvs` (optional)](#8-quick-unlock-android-quickgvq-and-quickgvs-optional)
+- [9. Versions and compatibility](#9-versions-and-compatibility)
+
+Conventions: `‖` is concatenation. Integers are **little-endian** unless marked **BE** (big-endian).
+"KiB" = 1024 bytes; "MiB" = 1,048,576 bytes. All random bytes come from the operating system's CSPRNG (`OsRng`).
+
+---
+
+## 1. Folder layout
+
+```text
+my-vault/
+  vault.pxh                 header (version 3; 175 bytes with one password slot, at most 16 KiB)
+  vault.pxc                 pre-allocated container file
+  .pyxis.lock               advisory lock, empty, not secret; safe to delete when no program has the vault open
+```
+
+On Android, switching on quick unlock (optional) adds, in the app's private storage and NOT in
+the vault folder (`<app data>/quick/<vault id as 32 hex>/`):
+```text
+  quick.gvq                 wrapped master key for quick unlock (187 bytes, section 8)
+  quick.gvs                 authenticated policy state and counters (section 8)
+```
+
+Temporary files that may appear:
+- `vault.pxh.pxtmp` (during password change)
+- `<name>.<16 random hex>.pxtmp` (atomic writes)
+- `vault.pxc.rekey`, `vault.pxh.rekey`, `vault.pxc.old`, `vault.pxh.old`, `vault.rekey-commit` (during rekey)
+
+---
+
+## 2. Algorithms
+
+The algorithm is chosen once per vault and stored as an id:
+
+| id | AEAD | key | nonce | tag |
+| --- | --- | --- | --- | --- |
+| 1 | XChaCha20-Poly1305 (default) | 32 bytes | 24 bytes | 16 bytes |
+| 2 | AES-256-GCM | 32 bytes | 12 bytes | 16 bytes |
+
+Any other id is refused ("unsupported algorithm"). Every encrypted piece of a vault (header wrap,
+container pages) uses the vault's algorithm; a record whose algorithm byte differs from the header's is
+refused before any decryption.
+
+---
+
+## 3. `vault.pxh`: the header (version 3)
+
+The header is stored in `vault.pxh`. With one password slot and no extensions it is 175 bytes.
+Readers refuse a file larger than **16 KiB** before reading it, and at most **8** key slots.
+
+**Fixed part** (34 bytes):
+
+| offset | size | field |
+| --- | --- | --- |
+| 0 | 4 | magic `PYXH` (`50 59 58 48`) |
+| 4 | 1 | header version = `3` |
+| 5 | 4 | flags (u32). None defined; any set bit is refused ("newer version of Pyxis") |
+| 9 | 1 | algorithm id (1 or 2) |
+| 10 | 16 | vault id (random 16 bytes) |
+| 26 | 4 | page size in bytes (u32 LE) |
+| 30 | 4 | page count (u32 LE, create-time minimum) |
+
+**Key slots**: at offset 34, a slot count (u8, 1..8), then per slot: type (u8), body length
+(u16), body. Types: `1` password, `2` recovery key (reserved), `3` ML-KEM shared key (reserved).
+A slot this version can't use is skipped and kept byte for byte when the header is rewritten for a
+password change; a rekey drops it (it wraps the old master key). At least one usable password slot
+is required.
+
+Password slot body (101 bytes):
+
+| offset | size | field |
+| --- | --- | --- |
+| 0 | 1 | KDF id = `1` (Argon2id) |
+| 1 | 4 | Argon2id memory in KiB (u32) |
+| 5 | 4 | Argon2id iterations (u32) |
+| 9 | 4 | Argon2id parallelism / lanes (u32) |
+| 13 | 16 | Argon2id salt |
+| 29 | 24 | wrap nonce (id 1: 24 random bytes; id 2: 12 random bytes ‖ 12 zero bytes) |
+| 53 | 48 | wrapped master key: 32 bytes ciphertext ‖ 16-byte tag |
+
+```text
+KEK = Argon2id(password, salt, memory, iterations, parallelism, key_len = 32)
+aad = fixed part ‖ slot type ‖ slot length ‖ slot body bytes 0..53
+wrapped_key = AEAD_Encrypt(key = KEK, nonce = wrap_nonce, aad, plaintext = master_key)
+```
+
+Argon2 settings are checked before Argon2 runs: memory at least 8 KiB per lane and at most 1 GiB
+(512 MiB on Android), 1..20 passes, 1..16 lanes. Anything else is refused with a clear error.
+
+**Extensions**: a u32 total length, then records `type (u16) ‖ length (u32) ‖ value`. None are
+defined yet. A type with the top bit set (`0x8000`) is critical: a reader that doesn't know it
+refuses the vault. Other unknown types are skipped and kept.
+
+**MAC** (last 32 bytes): `HMAC-SHA256(key = HKDF-SHA256(ikm = master, info = "pyxis/v1/header-mac"),
+every header byte before the MAC)`. It is checked right after the master key is unwrapped (and
+whenever a container is opened with a stored master key, e.g. quick unlock), before the key is used.
+So the slot table and extensions can't be changed without the master key.
+
+`vault.pxh` is rewritten atomically on password change using a temporary file with suffix `.pxtmp`.
+
+Older header version `2` (130 bytes, one wrap, no MAC) is not read. Opening such a vault fails with
+the unsupported-version error.
+
+---
+
+## 4. `vault.pxc`: container structure and page envelope
+
+`vault.pxc` is at least `(2 + page_count) × page_size` bytes. The first two pages are superblock
+slots; the rest are data pages. Every page is written as real AEAD ciphertext at create time and
+when the file grows (not a sparse hole, not a run of zeros).
+
+### 4.1 Page envelope
+
+Every page and both superblock slots use the same fixed-size envelope:
+
+```text
+R (16 bytes, fresh on every write)  ‖  AEAD ciphertext and tag
+```
+
+Plaintext length is `page_size - 32`.
+
+* `R` is 16 bytes from `OsRng`, stored in the clear as the envelope prefix.
+* Key = `HKDF-SHA256(ikm = master, salt = R, info = "pyxis/v1/container-page" ‖ algorithm id ‖ context)`
+* Context and AAD (the same bytes) = `vault_id ‖ page format 2 ‖ kind (1 byte) ‖ location (u32 LE) ‖ instance (16 bytes)`.
+* The page format byte is fixed at `2` (it was the header version when pages were first written);
+  it does not follow the header version.
+* Nonce = all zeros (each write picks a fresh `R`, so each key encrypts exactly one envelope).
+* Kinds: `0` dummy, `1` file data, `2` index, `3` thumbnail, `4` superblock.
+
+### 4.2 Superblock
+
+Magic `PXSB`, version `1`, then vault id, generation (`u64`), other slot's generation, page size,
+page count, index page references `(page index, instance)`, and the free-map.
+
+A superblock with a higher version than this reader knows is refused as "written by a newer
+version of Pyxis" (not as damaged), even if the other slot is readable.
+
+Two superblock slots sit at page index 0 and 1. Readers authenticate both slots:
+* Both valid and consecutive (`newer = older + 1` and `newer.other_gen = older`): use the newer, health **Clean**.
+* Only one valid: use it, health **Degraded** (read-only; mutations refused until recovered).
+
+### 4.3 Logical index
+
+The index is a blob split over index pages. Version 3:
+
+```text
+"PXCI" ‖ version 3 ‖ vault id (16) ‖ generation (u64, must match the superblock) ‖ entry count (u32)
+per entry:  record length (u32) ‖ fixed fields ‖ TLV fields
+then:       TLV sections until the end of the blob
+TLV = type (u16) ‖ length (u32) ‖ value
+```
+
+Fixed entry fields: id (16), kind (u8: 0 file, 1 empty folder), logical size (u64), name length
+(u16) ‖ UTF-8 relative path, data page count (u32) ‖ `(page index u32, instance 16)` each,
+thumbnail size (u32), thumbnail page count (u32) ‖ `(page index, instance)` each.
+
+No entry field type is defined yet. Section type `1` is the tags table. A type with the top bit set
+(`0x8000`) is critical: an unknown one is refused as "newer version of Pyxis". Other unknown fields
+and sections are skipped (and not kept when the index is rewritten). A higher index version is
+refused the same way.
+
+Versions 1 (entries without record lengths, no tags) and 2 (the same, then the raw tags table) are
+still read; the next commit writes version 3.
+
+Readers return exactly the logical size. Padding inside a page is never returned.
+
+---
+
+## 5. Key derivation summary
+
+| Purpose | Function | Label / Info |
+| --- | --- | --- |
+| Header KEK | Argon2id(password, salt) | — |
+| Header MAC key | HKDF-SHA256(ikm = master) | `pyxis/v1/header-mac` |
+| Container page | HKDF-SHA256(ikm = master, salt = R, info) | `pyxis/v1/container-page` ‖ algorithm id ‖ context |
+| AES-256-GCM subkey | HKDF-SHA256(ikm = master, salt = R, info) | `pyxis/v1/entry-subkey/aes-256-gcm` ‖ `02` ‖ entry id |
+| Single file (§7) | Argon2id(password, salt) | `pyxis/v1/single-file` |
+| Quick unlock (§8) | Hardware Keystore + QUK wrap | `pyxis/v1/quick-unlock` |
+
+---
+
+## 6. Writing safely, capacity growth, compaction and rekey
+
+### 6.1 Atomic writes
+Writes to standalone files use `.pxtmp` temporary files, fsync, and atomic rename.
+
+### 6.2 Capacity growth and compaction
+Live reserved capacity is the authenticated superblock's `page_count`. Growth snaps to a fixed
+page-count ladder (starting at 8, with ~25% steps: 8, 10, 12, 16, 20, 24, 32, ...).
+Compaction (`pyxis compact`) relocates live pages toward the front, commits a new superblock, and
+truncates `vault.pxc` to the bucket boundary.
+
+### 6.3 Master-key rekey
+`pyxis rekey` replaces the master key with a new random one and re-encrypts every page:
+1. **Prepare.** Write a complete new container to `vault.pxc.rekey` and its header to `vault.pxh.rekey`.
+2. **Commit.** Create `vault.rekey-commit`.
+3. **Install.** Rename `vault.pxc` to `vault.pxc.old`, `vault.pxc.rekey` to `vault.pxc`; then `vault.pxh` to `vault.pxh.old`, `vault.pxh.rekey` to `vault.pxh`. (Neither step overwrites an existing path, so it cannot replace an existing file unexpectedly).
+4. **Clean up.** Delete `*.old` files and the commit marker.
+
+### 6.4 Check and recovery
+`pyxis check` verifies the header, superblocks, index, and all referenced pages.
+`pyxis recover DEST` copies all authentic entries into a fresh container at `DEST`.
+
+---
+
+## 7. Single files: `pyxis encrypt` / `decrypt` (no vault)
+
+Prefix length: **34 bytes**.
+Header magic: `PXSF`, format version `1`.
+
+| offset | size | field |
+| --- | --- | --- |
+| 0 | 4 | magic `PXSF` (`50 58 53 46`) |
+| 4 | 1 | format version = `1` |
+| 5 | 1 | algorithm id (1 or 2) |
+| 6 | 4 | Argon2id memory in KiB (u32) |
+| 10 | 4 | Argon2id iterations (u32) |
+| 14 | 4 | Argon2id parallelism / lanes (u32) |
+| 18 | 16 | Argon2id salt |
+
+Offset 34 onwards is a chunked stream:
+- Stream magic `PXCK` (`50 58 43 4B`)
+- Stream algorithm id (1 byte)
+- Chunk size (u32 LE, 65536)
+- 16 random bytes
+- Chunks (each ciphertext + 16-byte tag)
+
+AAD id: `SHA-256("pyxis/v1/single-file" ‖ the 34 prefix bytes)[..16]`.
+Headerless legacy fallback is capped at most 256 MiB.
+
+---
+
+## 8. Quick unlock (Android): `quick.gvq` and `quick.gvs` (optional)
+
+### 8.1 `quick.gvq`: the master key, wrapped twice (187 bytes)
+
+Length: 187 bytes. Magic: `PXQU`.
+
+| offset | size | field |
+| --- | --- | --- |
+| 0 | 4 | magic `PXQU` (`50 58 51 55`) |
+| 4 | 1 | quick format version = 1 |
+| 5 | 1 | vault algorithm id |
+| 6 | 16 | enrollment id |
+| 22 | 32 | SHA-256 of `vault.pxh` when quick unlock was enabled |
+| 54 | 1 | Keystore key level (1 = TEE, 2 = StrongBox) |
+| 55 | 12 | Keystore AES-GCM IV |
+| 67 | 48 | Keystore AES-256-GCM wrapped QUK (32 bytes + 16-byte tag) |
+| 115 | 24 | XChaCha20-Poly1305 nonce |
+| 139 | 48 | XChaCha20-Poly1305(key = QUK, master key) = 32 + 16-byte tag |
+
+AAD: `"pyxis/v1/quick-unlock"` ‖ bytes 0..55.
+
+### 8.2 `quick.gvs`: policy state and counters
+Holds authentication and rate-limiting rules.
+
+---
+
+## 9. Versions and compatibility
+
+* Header version `3`, page format `2`, superblock version `1`, index version `3`.
+* A newer header, superblock or index version, an unknown flag or an unknown critical extension or
+  field is refused with "made by a newer version of Pyxis"; nothing is changed.
+* Header magic `PYXH`, superblock `PXSB`, index `PXCI`.
+* Temp file suffix: `.pxtmp`.

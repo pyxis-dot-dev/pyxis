@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "mobile",
+  "description": "What the app window may do on Android (and iOS, untested). Less than on a computer: Tauri's basic window/event features only, no fullscreen calls (the app is already full screen). The page has no file-system or dialog access of its own: the file picker and every read or write happen in our Rust code. The fs plugin is loaded only so Rust can open the content:// files the picker returns; NONE of its permissions are granted here, so the page can't call it. Images reach the page only through our pyxis:// protocol (see src/media.rs).",
+  "platforms": [
+    "android",
+    "iOS"
+  ],
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}

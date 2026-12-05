@@ -1,0 +1,20 @@
+# Weekly pull requests for outdated dependencies. Each one runs CI like any
+# other pull request; merge only what passes and makes sense.
+# (No npm entry: the UI has no package.json and no npm dependencies.)
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # Tauri's crates move together; one PR instead of five.
+      tauri:
+        patterns:
+          - "tauri*"
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

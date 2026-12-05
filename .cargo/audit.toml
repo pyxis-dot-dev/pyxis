@@ -1,0 +1,24 @@
+# cargo-audit settings (read automatically by `cargo audit` in this folder;
+# used by .github/workflows/audit.yml).
+#
+# Only advisories in Tauri's Linux GUI stack (the GTK 3 bindings that
+# tauri -> muda / tao / wry -> gtk pull in) are accepted here. We can't
+# replace that stack ourselves: Tauri 2 uses GTK 3 on Linux until it moves
+# to something else. Re-check this list whenever Tauri is updated, and
+# delete an entry as soon as `cargo tree -i <crate>` no longer finds it.
+# Never add an advisory for code Pyxis itself depends on for crypto or
+# file handling.
+
+[advisories]
+ignore = [
+    # glib 0.18 (GTK 3 bindings, Linux only): `VariantStrIter` iterators are
+    # unsound. Fixed in glib >= 0.20, which only the GTK 4 bindings use;
+    # Tauri 2's GTK 3 stack is pinned to 0.18. Pyxis never calls glib
+    # itself, and no other crate in Cargo.lock uses `VariantStrIter`
+    # (checked with grep over the downloaded sources).
+    "RUSTSEC-2024-0429",
+    # proc-macro-error 1.0.4: unmaintained. Only a build-time dependency of
+    # glib-macros 0.18 (same GTK 3 stack); it runs at compile time and is
+    # not in the app.
+    "RUSTSEC-2024-0370",
+]

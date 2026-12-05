@@ -1,0 +1,9 @@
+{
+  "name": "pyxis-ui-test",
+  "private": true,
+  "description": "Dev-only tools for the UI tests (not part of the shipped app). `npm ci` here installs axe-core for the accessibility scan in run_ui_tests.py.",
+  "license": "MIT OR Apache-2.0",
+  "devDependencies": {
+    "axe-core": "4.14.0"
+  }
+}

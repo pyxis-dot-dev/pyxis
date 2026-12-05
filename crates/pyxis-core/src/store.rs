@@ -1,0 +1,445 @@
+//! How a vault is laid out on disk, shared by the command-line tool and the app.
+//!
+//! The crypto modules only ever see readers and writers, which keeps them
+//! easy to test. Everything about *where files live* is here, so the CLI and
+//! the desktop app can't drift apart.
+//!
+//! ```text
+//! my-vault/
+//!   vault.pxh          <- the header: wrapped master key + container settings
+//!   vault.pxc          <- the container: superblocks and encrypted pages
+//!   .pyxis.lock        <- advisory lock (not secret; see VaultLock)
+//! ```
+
+use crate::vault::{self, EntryId, Header, ID_LEN, VaultError};
+use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
+use fs4::fs_std::FileExt;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+/// Name of the header file inside a vault folder.
+pub const HEADER_FILE: &str = "vault.pxh";
+/// The encrypted container file (`container.rs`), next to the header.
+pub const CONTAINER_FILE: &str = "vault.pxc";
+/// Advisory lock file at the vault root. It holds no secrets (it is empty).
+/// The operating system's file lock on it is held for as long as a program
+/// has the vault unlocked (the app session, or a CLI command that writes).
+/// A second program then gets a "busy" error instead of writing at the same
+/// time. Safe to delete when no program has the vault open. Readers must
+/// not treat it as an unknown or damaged vault file.
+pub const LOCK_FILE: &str = ".pyxis.lock";
+/// Anything that can go wrong while loading a vault's header.
+#[derive(Debug)]
+pub enum StoreError {
+    Io(io::Error),
+    Vault(VaultError),
+    /// Another program (or this one, via a different handle) holds `.pyxis.lock`.
+    Busy,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Io(e) => write!(f, "{e}"),
+            StoreError::Vault(e) => write!(f, "{e}"),
+            StoreError::Busy => write!(f, "this vault is already open in another program"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<io::Error> for StoreError {
+    fn from(e: io::Error) -> Self {
+        StoreError::Io(e)
+    }
+}
+
+impl From<VaultError> for StoreError {
+    fn from(e: VaultError) -> Self {
+        StoreError::Vault(e)
+    }
+}
+
+/// An exclusive OS advisory lock on `<vault>/.pyxis.lock`.
+///
+/// Hold this for the whole time you may write (an unlocked app session, or
+/// one CLI command). Dropping it closes the file and releases the lock on
+/// both Unix and Windows. The file itself is empty and not secret.
+///
+/// Do not call [`VaultLock::try_exclusive`] again on the same vault while
+/// you already hold a lock in this process: a second attempt is rejected
+/// (the same-process rule is checked by tests, not assumed). Pass `&self`
+/// into [`crate::rekey::recover`] / `rekey_with_held` instead.
+pub struct VaultLock {
+    file: File,
+    /// The vault folder this lock was taken on. Recovery and rekey
+    /// compare it with the path they were given so a lock for vault A
+    /// cannot be used to mutate vault B by mistake.
+    dir: PathBuf,
+    /// Set when the file system has no OS locks (e.g. Android's shared
+    /// storage): the key this lock holds in [`LOCAL_LOCKS`].
+    local: Option<PathBuf>,
+}
+
+/// Fallback for file systems without OS file locks: vault folders locked
+/// by this process. It still stops two sessions in this app from writing
+/// the same vault; it can't see other processes, which on Android (one app,
+/// no CLI) is acceptable.
+static LOCAL_LOCKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// The OS said "this file system can't lock files" (not "someone else
+/// holds it").
+fn locks_unsupported(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    // ENOSYS (38) and EOPNOTSUPP (95) on Linux/Android.
+    cfg!(unix) && matches!(e.raw_os_error(), Some(38) | Some(95))
+}
+
+impl VaultLock {
+    fn open(dir: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(LOCK_FILE))
+    }
+
+    /// Tries to take the exclusive lock without waiting.
+    /// `Ok(None)` means another process already holds it.
+    pub fn try_exclusive(dir: &Path) -> io::Result<Option<Self>> {
+        let file = Self::open(dir)?;
+        // fs4 returns Ok(true) if we got the lock, Ok(false) if someone
+        // else already holds it (no error).
+        match file.try_lock_exclusive() {
+            Ok(true) => Ok(Some(VaultLock {
+                file,
+                dir: dir.to_path_buf(),
+                local: None,
+            })),
+            Ok(false) => Ok(None),
+            Err(e) if locks_unsupported(&e) => Self::try_local(file, dir),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn try_local(file: File, dir: &Path) -> io::Result<Option<Self>> {
+        let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut held = LOCAL_LOCKS.lock().unwrap_or_else(|p| p.into_inner());
+        if held.contains(&key) {
+            return Ok(None);
+        }
+        held.push(key.clone());
+        Ok(Some(VaultLock {
+            file,
+            dir: dir.to_path_buf(),
+            local: Some(key),
+        }))
+    }
+
+    /// The folder this lock was taken on.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for VaultLock {
+    fn drop(&mut self) {
+        // Closing the handle also releases the OS lock; unlocking first
+        // is the documented order on Windows (LockFileEx / UnlockFile).
+        if let Some(key) = self.local.take() {
+            let mut held = LOCAL_LOCKS.lock().unwrap_or_else(|p| p.into_inner());
+            held.retain(|d| d != &key);
+            return;
+        }
+        let _ = self.file.unlock();
+    }
+}
+
+/// Reads and parses `vault.pxh` without running crash recovery and without
+/// taking the vault lock. A read-only command can use this so it never
+/// writes anything; most callers want `load_header` instead.
+pub fn read_header(dir: &Path) -> Result<Header, StoreError> {
+    let bytes = read_header_bytes(&dir.join(HEADER_FILE))?;
+    Ok(Header::from_bytes(&bytes)?)
+}
+
+/// The raw bytes of a header file, refusing anything larger than
+/// [`vault::MAX_HEADER_LEN`] before reading it (and while reading, in case
+/// the file grows), so a huge file can't exhaust memory.
+pub fn read_header_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
+    use std::io::Read;
+    let named =
+        |e: io::Error| io::Error::new(e.kind(), format!("couldn't read {}: {e}", path.display()));
+    let file = File::open(path).map_err(named)?;
+    let limit = vault::MAX_HEADER_LEN as u64;
+    if file.metadata().map_err(named)?.len() > limit {
+        return Err(StoreError::Vault(VaultError::BadHeader));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(named)?;
+    if bytes.len() as u64 > limit {
+        return Err(StoreError::Vault(VaultError::BadHeader));
+    }
+    Ok(bytes)
+}
+
+/// Reads and parses `vault.pxh`. This does not unlock anything yet.
+///
+/// If nothing else holds `.pyxis.lock`, this takes it just long enough to
+/// finish (or undo) a `rekey` that was interrupted by a crash, then
+/// releases it. That is handy for tests and for "open and look" paths that
+/// will not write afterwards.
+///
+/// If the lock is already held, recovery is skipped and the current header
+/// is still returned, so a live writer is not mistaken for a crash.
+/// Callers that are about to unlock or change the vault must use
+/// [`open_exclusive`] and **keep** the returned lock for the whole write.
+///
+/// `pyxis info` should call [`read_header`] instead: this function may
+/// write (recovery) when the lock is free.
+pub fn load_header(dir: &Path) -> Result<Header, StoreError> {
+    match VaultLock::try_exclusive(dir) {
+        Ok(Some(lock)) => {
+            crate::rekey::recover(dir, &lock)?;
+        }
+        Ok(None) => {}
+        // Can't create or take the lock (read-only folder): still allow
+        // reading the header. Recovery would not have been able to write.
+        Err(e)
+            if e.kind() == ErrorKind::PermissionDenied
+                || e.kind() == ErrorKind::ReadOnlyFilesystem => {}
+        Err(e) => return Err(e.into()),
+    }
+    read_header(dir)
+}
+
+/// Takes the exclusive vault lock, runs crash recovery, and returns both
+/// the header and the lock. Keep the lock until you are done writing
+/// (and until an unlocked app session ends).
+///
+/// Returns [`StoreError::Busy`] if another process — or this process via
+/// another handle — already holds the lock.
+pub fn open_exclusive(dir: &Path) -> Result<(VaultLock, Header), StoreError> {
+    let lock = VaultLock::try_exclusive(dir)?.ok_or(StoreError::Busy)?;
+    crate::rekey::recover(dir, &lock)?;
+    let header = read_header(dir)?;
+    Ok((lock, header))
+}
+
+/// Replaces the header safely: write a temporary file, then rename it over the
+/// old one. A rename is a single step, so if the program or computer dies midway
+/// you still have a complete header (old or new), never half of one.
+pub fn write_header_atomic(dir: &Path, header: &Header) -> io::Result<()> {
+    let tmp_path = dir.join(format!("{HEADER_FILE}.pxtmp"));
+    match fs::remove_file(&tmp_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = create_new_file(&tmp_path)?;
+    file.write_all(&header.to_bytes())?;
+    // fsync: make sure the bytes are really on the disk BEFORE the rename
+    // makes them "the" header. Without it, a power cut right after the rename
+    // could leave a renamed-but-empty file on some file systems.
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp_path, dir.join(HEADER_FILE))?;
+    sync_dir(dir);
+    Ok(())
+}
+
+/// Writes `bytes` to `dir/file_name` atomically: readers see either the old
+/// file or the complete new one, never a half-written one.
+///
+/// Step by step:
+/// 1. write everything to a temporary file with a random name
+///    (`<file_name>.<random>.tmp`), so two programs writing at the same time
+///    never write into the same temp file;
+/// 2. `sync_all` (fsync) it, so the data is on the disk, not just in a cache;
+/// 3. rename it over the real name. On one file system a rename is atomic;
+/// 4. fsync the folder, so the rename itself survives a power cut (Unix).
+///
+/// If anything fails, the temp file is removed, so no stray files are left
+/// behind. (If the process is killed between 1 and 3, a temp file does stay;
+/// it is ignored by every reader.)
+pub fn write_file_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp_path = temp_path_for(dir, file_name);
+    let result = (|| {
+        let mut file = create_new_file(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, dir.join(file_name))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result?;
+    sync_dir(dir);
+    Ok(())
+}
+
+/// fsync a folder so a rename inside it is durable. Only possible (and only
+/// needed) on Unix; on Windows opening a folder like a file fails, and NTFS
+/// journals renames anyway. Best effort: an error here doesn't undo the write.
+pub(crate) fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Creates a new file for writing, but refuses to replace one that already exists.
+/// `create_new` makes "check, then create" a single step, so there's no gap
+/// where something else could sneak in, and a typo can't wipe out your data.
+pub fn create_new_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// A fresh temp path for writing `final_name` inside `folder`:
+/// `<final_name>.<16 random hex>.pxtmp`.
+fn temp_path_for(folder: &Path, final_name: &str) -> PathBuf {
+    let mut random = [0u8; 8];
+    OsRng.fill_bytes(&mut random);
+    folder.join(format!("{final_name}.{}.pxtmp", to_hex(&random)))
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Strict parser: exactly 32 lowercase hex digits, nothing else. Because ids
+/// are only ever turned into paths through this check, an id like
+/// `../../something` can never reach outside the vault.
+pub fn from_hex(text: &str) -> Option<EntryId> {
+    if text.len() != ID_LEN * 2 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut id = [0u8; ID_LEN];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_vault() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pyxis-store-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        let id = [0xab; ID_LEN];
+        assert_eq!(from_hex(&to_hex(&id)), Some(id));
+    }
+
+    #[test]
+    fn hex_parser_is_strict() {
+        assert_eq!(from_hex("../../etc/passwd"), None);
+        assert_eq!(from_hex(&"A".repeat(32)), None); // uppercase not accepted
+        assert_eq!(from_hex(&"a".repeat(31)), None); // too short
+        assert_eq!(from_hex(&"a".repeat(33)), None); // too long
+        assert_eq!(from_hex(&"g".repeat(32)), None); // not hex
+    }
+
+    #[test]
+    fn same_process_second_lock_is_rejected() {
+        let dir = scratch_vault();
+        let first = VaultLock::try_exclusive(&dir).unwrap().expect("first lock");
+        let second = VaultLock::try_exclusive(&dir).unwrap();
+        assert!(
+            second.is_none(),
+            "a second exclusive lock in the same process was granted;              nested acquire would be unsafe"
+        );
+        drop(first);
+        let third = VaultLock::try_exclusive(&dir).unwrap();
+        assert!(
+            third.is_some(),
+            "lock should be free after the holder is dropped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// If a second try is rejected, dropping that `None` (or a failed
+    /// attempt's file handle inside `try_exclusive`) must not release the
+    /// first holder's lock.
+    #[test]
+    fn rejected_second_attempt_does_not_release_the_first_lock() {
+        let dir = scratch_vault();
+        let first = VaultLock::try_exclusive(&dir).unwrap().expect("first lock");
+        assert!(VaultLock::try_exclusive(&dir).unwrap().is_none());
+        // The first lock must still be held.
+        assert!(VaultLock::try_exclusive(&dir).unwrap().is_none());
+        drop(first);
+        assert!(VaultLock::try_exclusive(&dir).unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_exclusive_returns_busy_while_held() {
+        let dir = scratch_vault();
+        // No header yet: open_exclusive recovers then reads vault.pxh.
+        // Write a minimal missing-header situation: read_header should fail
+        // after we get the lock, which still proves Busy when held.
+        let first = VaultLock::try_exclusive(&dir).unwrap().expect("first");
+        match open_exclusive(&dir) {
+            Err(StoreError::Busy) => {}
+            _other => panic!("expected Busy, got Ok(...) or a different error"),
+        }
+        drop(first);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod local_lock_tests {
+    use super::*;
+
+    #[test]
+    fn local_fallback_is_exclusive_and_released_on_drop() {
+        let dir = std::env::temp_dir().join(format!("pyxis-local-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = || VaultLock::open(&dir).unwrap();
+        let first = VaultLock::try_local(f(), &dir).unwrap();
+        assert!(first.is_some());
+        assert!(VaultLock::try_local(f(), &dir).unwrap().is_none());
+        drop(first);
+        assert!(VaultLock::try_local(f(), &dir).unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enosys_counts_as_unsupported_but_busy_does_not() {
+        assert!(locks_unsupported(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        #[cfg(unix)]
+        assert!(locks_unsupported(&io::Error::from_raw_os_error(38)));
+        assert!(!locks_unsupported(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+    }
+}

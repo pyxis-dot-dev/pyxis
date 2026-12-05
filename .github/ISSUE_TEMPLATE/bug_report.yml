@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a bug in the Pyxis desktop app, Android build, CLI, or documentation
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug!
+        **Security notice:** If this is a security vulnerability, stop and report it privately via the Security tab (see `SECURITY.md`). Never paste real vault passwords, keys, or personal file names.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component / Platform
+      options:
+        - Desktop app (Linux)
+        - Desktop app (Windows)
+        - Desktop app (macOS)
+        - Android (experimental)
+        - CLI (`pyxis`)
+        - Core / Container format (`pyxis-core`)
+        - Documentation
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Commit hash or build source
+      description: Output of `git rev-parse --short HEAD`, CLI version, or CI workflow run.
+      placeholder: commit or version (e.g. built from source / AppImage / debug APK)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Create or open a test vault...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Error code / technical details (optional)
+      description: Paste any `{code, message}` error or folded technical details (remove any sensitive local paths if needed).
+      render: text

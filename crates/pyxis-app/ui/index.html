@@ -1,0 +1,1097 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Pyxis</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <link rel="stylesheet" href="style.css" />
+    <!-- The phone layout (docs/MOBILE-UI.md). Every rule in it starts with
+         :root[data-platform="android"], so a computer never uses any of it. -->
+    <link rel="stylesheet" href="mobile.css" />
+    <!--
+      One entry point. type="module" lets main.js `import` the other files
+      (browser.js, viewer.js, ...). Module scripts are also deferred: they run
+      after the page is parsed, so every element below already exists.
+      No inline <script> or style="" anywhere: our Content-Security-Policy
+      (default-src 'self') would block them, and that's a good thing.
+    -->
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <!-- Screen 1: choose a folder -->
+    <main id="screen-start" class="screen center">
+      <!-- The Pyxis gem (logo-mark.svg). Decorative: the name next to it says it already. -->
+      <img class="brand-logo" src="logo-mark.svg" alt="" width="104" height="120" draggable="false" />
+      <h1>Pyxis</h1>
+      <p class="muted desktop-only">Open a vault, or create a new one.</p>
+      <!-- Android (platform.js): vaults inside the app, chosen by name
+           (lib.rs mobile_vaults / mobile_choose_vault), and (sideload
+           build, platformInfo.vaultsAnywhere) vault folders anywhere on
+           the device: Where, Open vault…, Move. Hidden on a computer. -->
+      <section id="mobile-vaults" class="mobile-vaults android-only" aria-labelledby="mobile-vaults-title">
+        <h2 id="mobile-vaults-title">Your vaults</h2>
+        <p id="mobile-vaults-none" class="muted small-text hidden">No vaults yet. Create one below.</p>
+        <ul id="mobile-vault-list" class="mobile-vault-list"></ul>
+        <form id="new-vault-form" class="new-vault-form">
+          <label for="new-vault-name">New vault</label>
+          <div class="new-vault-row">
+            <input id="new-vault-name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64" placeholder="Name, e.g. Photos" aria-describedby="new-vault-help" />
+            <button type="submit" id="btn-new-vault">Create</button>
+          </div>
+          <div id="new-vault-where-row" class="new-vault-where hidden">
+            <label for="new-vault-where">Where</label>
+            <select id="new-vault-where">
+              <option value="default">Documents/Pyxis</option>
+              <option value="pick">Choose folder…</option>
+              <option value="app">Inside Pyxis</option>
+            </select>
+          </div>
+          <p id="new-vault-help" class="muted small-text">Saved privately in Pyxis on this device. Uninstalling Pyxis deletes it.</p>
+        </form>
+        <button id="btn-open-vault" type="button" class="hidden">Open vault…</button>
+      </section>
+      <!-- The remembered vault (Settings → "Remember the last vault folder").
+           Only its folder path is stored, in the app's settings file. -->
+      <div id="last-vault" class="last-vault hidden desktop-only">
+        <button id="btn-last-vault" class="primary"></button>
+        <p class="muted small-text">
+          <span id="last-vault-path" class="path"></span>
+          · <button id="btn-forget-vault" class="link small-link" aria-label="Forget the remembered vault folder">Forget</button>
+          · <button id="btn-move-vault" class="link small-link" aria-label="Move the remembered vault to another folder">Move…</button>
+        </p>
+      </div>
+      <button id="btn-pick" class="desktop-only">Open vault…</button>
+      <button id="btn-new" class="desktop-only">New vault…</button>
+      <!-- Android share sheet: how many shared files wait (never their
+           names). Text set by main.js from plaindelete.js sharedBanner. -->
+      <p id="shared-banner" class="shared-banner android-only hidden" role="status"></p>
+      <p id="start-note" class="muted" role="status"></p>
+      <div id="start-error" class="error alert-box" role="alert"></div>
+    </main>
+
+    <!-- Screen 2: password (unlock an existing vault, or create a new one) -->
+    <main id="screen-password" class="screen center hidden">
+      <!-- Screen readers jump by headings: every screen starts with an h1. -->
+      <h1 class="visually-hidden">Pyxis</h1>
+      <h2 id="password-title"></h2>
+      <p id="password-folder" class="muted path"></p>
+      <!-- Android quick unlock (quickui.js): the button shows only when
+           Rust's rules allow it right now; otherwise the note says why the
+           password is needed. Never shown on a computer. -->
+      <div id="quick-box" class="quick-box hidden">
+        <button type="button" id="btn-quick" class="primary hidden">Unlock with fingerprint</button>
+        <p id="quick-note" class="notice small-text hidden" role="status"></p>
+      </div>
+      <form id="password-form">
+        <!-- Visible labels (not just placeholders): a placeholder vanishes as
+             soon as you type, and screen readers don't always read it. -->
+        <label class="field field-left" for="password"><span>Password</span></label>
+        <input id="password" type="password" aria-label="Password" autocomplete="off" autocapitalize="off" spellcheck="false" required aria-describedby="password-error" />
+        <!-- Only when creating; main.js shows or hides the whole block. -->
+        <div id="password-confirm-field" class="field field-left">
+          <label for="password-confirm"><span>Confirm password</span></label>
+          <input id="password-confirm" type="password" aria-label="Confirm password" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        </div>
+        <!-- Phone only (mobile.js): show the password while typing it on a
+             small keyboard. Hidden again on submit, Back and every lock. -->
+        <button type="button" id="pw-show" class="pw-show android-only" aria-pressed="false" aria-controls="password password-confirm"><span class="ico ico-eye" aria-hidden="true"></span> <span id="pw-show-label">Show password</span></button>
+        <!-- Strength hint, only when creating (see strength.js). -->
+        <div id="create-strength" class="strength hidden">
+          <meter id="create-meter" min="0" max="4" low="1.5" high="2.5" optimum="4" value="0" aria-label="Password strength"></meter>
+          <span id="create-strength-label" class="small-text"></span>
+          <p id="create-strength-hint" class="muted small-text"></p>
+        </div>
+        <!-- Only shown when creating a vault. The choice is permanent for
+             that vault; main.js explains each option in one line below. -->
+        <div id="algorithm-field" class="algorithm-field hidden">
+          <!-- Label above the menu, menu full width: the long option text
+               ("XChaCha20-Poly1305 (recommended)") must not be cut off. -->
+          <label class="field field-left">
+            <span>Encryption</span>
+            <select id="algorithm">
+              <option value="xchacha20poly1305">XChaCha20-Poly1305 (recommended)</option>
+              <option value="aes256gcm">AES-256-GCM</option>
+            </select>
+          </label>
+          <p id="algorithm-help" class="muted small-text"></p>
+        </div>
+        <!-- Only shown when creating: how hard the password is to guess-test
+             (Argon2id settings). Filled by kdf.js from Rust's presets. -->
+        <div id="kdf-field" class="algorithm-field hidden">
+          <label class="field field-left">
+            <span>Unlock strength</span>
+            <select id="kdf-strength" aria-describedby="kdf-numbers kdf-help kdf-estimate kdf-warnings"></select>
+          </label>
+          <p id="kdf-numbers" class="small-text"></p>
+          <p id="kdf-help" class="muted small-text"></p>
+          <p id="kdf-estimate" class="muted small-text" role="status"></p>
+          <ul id="kdf-warnings" class="warn-box small-text hidden"></ul>
+        </div>
+        <div id="container-capacity" class="algorithm-field hidden">
+          <label class="field field-left">
+            <span>Reserved capacity</span>
+            <select id="container-preset" aria-describedby="container-capacity-help">
+              <option value="32">32 MiB</option>
+              <option value="64" selected>64 MiB</option>
+              <option value="256">256 MiB</option>
+              <option value="1024">1 GiB</option>
+              <option value="custom">Custom…</option>
+            </select>
+          </label>
+          <div id="container-custom" class="hidden">
+            <label class="field field-left" for="container-pages"><span>Data pages</span></label>
+            <input id="container-pages" type="number" min="8" max="1048576" step="1" value="64" />
+            <label class="field field-left">
+              <span>Page size</span>
+              <select id="container-page-size">
+                <option value="1048576" selected>1 MiB (default)</option>
+                <option value="262144">256 KiB</option>
+                <option value="4194304">4 MiB</option>
+              </select>
+            </label>
+          </div>
+          <p id="container-capacity-help" class="muted small-text"></p>
+        </div>
+        <!-- Errors sit right under the fields, above the buttons, in a
+             red box that is never wider than the form (errors.js fills it). -->
+        <div id="password-error" class="error alert-box" role="alert"></div>
+        <div class="row">
+          <button type="button" id="btn-back">Back</button>
+          <button type="submit" id="btn-password-go" class="primary"></button>
+        </div>
+      </form>
+      <p id="password-status" class="muted"></p>
+    </main>
+
+    <!-- Screen 3: the unlocked vault (file browser) -->
+    <main id="screen-vault" class="screen vault hidden">
+      <!-- Keyboard users: the first Tab lands here. Hidden until focused;
+           Enter jumps straight to the files (a11y.js), past ~15 buttons. -->
+      <button id="skip-to-files" type="button" class="skip-link">Skip to files</button>
+      <h1 class="visually-hidden">Pyxis vault</h1>
+      <!--
+        Layout (style.css "App layout"): the vault screen is exactly one
+        window tall and never scrolls itself. From top to bottom:
+          1. .toolbar   app actions (one row; extras go into "⋯ More" when narrow)
+          2. .navbar    where you are + search, tags, sort and view (one row)
+          3. #status-slot  ONE fixed-height line: the summary, or the
+                        selection actions while something is selected
+          4. #vault-body   side panel + file list; ONLY the file list scrolls
+        Progress and messages float at the bottom (#status-dock), so nothing
+        above the list changes height and the items never jump under the mouse.
+      -->
+      <header class="toolbar">
+        <span class="brand">
+          <img class="brand-mark" src="logo-mark.svg" alt="" width="22" height="25" draggable="false" />
+          <strong>Pyxis</strong>
+        </span>
+        <!-- Only the vault folder's NAME is shown; the full path is the
+             tooltip (and in Settings → About). main.js fills both. -->
+        <span id="vault-folder" class="muted path"></span>
+        <span id="vault-algorithm" class="badge" title="Encryption algorithm of this vault"></span>
+        <!-- Shown only while Settings → Import → "Delete originals after
+             import" is ON: the dangerous state is visible, the safe state is
+             quiet. Clicking it opens Settings. Every import still asks first. -->
+        <button id="wipe-pill" class="wipe-pill small hidden desktop-only" title="Every import will ask whether to delete the originals. Click to change this in Settings.">Wipe originals: ON</button>
+        <!-- The main actions. Items marked .more-able are hidden in a
+             narrow window; the same commands are then in the "⋯ More" menu
+             (toolbarmenu.js), so nothing wraps into a staircase. -->
+        <div class="toolbar-actions">
+          <button id="btn-add" class="primary">Add files…</button>
+          <button id="btn-add-folder" class="more-able">Add folder…</button>
+          <button id="btn-new-folder" class="more-able" title="Create an empty folder here (Ctrl+Shift+N)">New folder…</button>
+          <button id="btn-slideshow" class="more-able" title="Play all images here (and in sub-folders, see settings)">▶&#xFE0E; Slideshow</button>
+          <!-- "⋯ More": only visible in a narrow window. A real menu:
+               Enter/Space/↓ open it, ↑/↓ move, Esc closes (toolbarmenu.js). -->
+          <span class="more-wrap">
+            <button id="btn-more" class="more-button" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu" title="More actions">⋯ More</button>
+            <div id="more-menu" class="more-menu hidden" role="menu" aria-label="More actions">
+              <button class="menu-item" role="menuitem" data-target="btn-add-folder" tabindex="-1">Add folder…</button>
+              <button class="menu-item" role="menuitem" data-target="btn-new-folder" tabindex="-1">New folder…</button>
+              <button class="menu-item" role="menuitem" data-target="btn-slideshow" tabindex="-1">▶&#xFE0E; Slideshow</button>
+            </div>
+          </span>
+        </div>
+        <!-- Settings and Lock never wrap: they keep their top-right spot. -->
+        <div class="toolbar-pin">
+          <!-- Phone only (mobile.js): search and "Sort and view" in the top app bar. -->
+          <button id="m-search" class="icon android-only" aria-label="Search" aria-expanded="false" aria-controls="search"><span class="ico ico-search" aria-hidden="true"></span></button>
+          <button id="m-view" class="icon android-only" aria-label="Sort and view" aria-haspopup="dialog"><span class="ico ico-arrow-up-down" aria-hidden="true"></span></button>
+          <button id="btn-settings" class="icon" title="Settings" aria-label="Settings" aria-haspopup="dialog"><span class="ico ico-settings" aria-hidden="true"></span></button>
+          <button id="btn-lock" class="lock-pin" title="Lock the vault now"><span class="ico ico-lock" aria-hidden="true"></span> Lock</button>
+        </div>
+      </header>
+      <div id="container-note" class="notice small-text hidden" role="status">
+        <p id="container-note-text"></p>
+        <div id="container-recover-actions" class="container-recover-actions hidden">
+          <button type="button" id="btn-check-container" class="small">Check</button>
+          <button type="button" id="btn-recover-container" class="small">Recover to new container…</button>
+        </div>
+        <pre id="container-check-result" class="container-check-result hidden"></pre>
+      </div>
+
+      <nav class="navbar">
+        <!-- Shows or hides the side panel (folder tree + tag browser,
+             treepanel.js). The word "Sidebar" shows in wide windows. -->
+        <button id="btn-tree" class="icon sidebar-toggle" title="Show or hide the sidebar (folders and tags)" aria-label="Sidebar" aria-controls="tree-panel" aria-pressed="true"><span class="ico ico-panel-left" aria-hidden="true"></span><span class="wide-only">Sidebar</span></button>
+        <!-- "Up one folder". Hidden (but keeping its space) at the top level. -->
+        <button id="btn-up" class="icon" title="Up one folder (Backspace or Alt+↑)" aria-label="Up one folder"><span class="ico ico-folder-up" aria-hidden="true"></span></button>
+        <ol id="breadcrumbs" class="breadcrumbs" aria-label="Current folder"></ol>
+        <!-- Phone only: the folder tree, in a sheet (mobile.js). -->
+        <button id="m-folders" class="icon android-only" aria-label="Folder tree" aria-haspopup="dialog"><span class="ico ico-folder-tree" aria-hidden="true"></span></button>
+        <input id="search" type="search" placeholder="Search all files…" autocomplete="off" aria-label="Search" />
+        <select id="search-scope" aria-label="Search where">
+          <option value="all">All files</option>
+          <option value="folder">This folder</option>
+        </select>
+        <!-- The ONE tag control here: opens the side panel on its Tags tab
+             (tagpanel.js), where you pick tags and "Manage tags…" lives.
+             The badge counts the tags you are filtering by. -->
+        <button id="btn-tag-cloud" class="tags-button" title="Browse and filter by tags" aria-controls="tag-browser" aria-pressed="false"><span class="ico ico-tag" aria-hidden="true"></span> Tags<span id="tag-count" class="count-badge hidden"></span></button>
+        <select id="sort-key" aria-label="Sort by">
+          <option value="name">Name</option>
+          <option value="size">Size</option>
+          <option value="type">Type</option>
+        </select>
+        <!-- Sort direction: says what it does ("A→Z", "Small→Big"), so it
+             can't be mistaken for the "Up one folder" arrow. browser.js. -->
+        <button id="sort-dir" class="sort-dir" title="Sort direction" aria-label="Sort ascending">A→Z</button>
+        <div class="segmented" role="group" aria-label="View">
+          <button id="view-grid" class="icon" title="Thumbnail grid" aria-label="Grid view"><span class="ico ico-layout-grid" aria-hidden="true"></span></button>
+          <button id="view-list" class="icon" title="List" aria-label="List view"><span class="ico ico-list" aria-hidden="true"></span></button>
+        </div>
+      </nav>
+
+      <!-- Serious errors stay IN the flow, just above the list, on purpose:
+           they are rare and must not be missed (a floating card could be).
+           Ordinary results float in the dock at the bottom right. -->
+      <!-- Serious errors (main.js showVaultError): a red box with ⚠ that
+           screen readers announce at once (role="alert"), unlike the grey
+           status messages in the dock. It stays until dismissed or the next action.
+           The text goes into #vault-alert-body as TEXT (errors.js). -->
+      <div id="vault-alert" class="alert-box vault-alert hidden" role="alert">
+        <span class="alert-icon" aria-hidden="true">⚠</span>
+        <div id="vault-alert-body" class="alert-body"></div>
+        <button type="button" id="vault-alert-close" class="small" aria-label="Dismiss this error">✕</button>
+      </div>
+      <!-- Opened by the "N damaged files hidden" link in the summary line. -->
+      <p id="damaged-help" class="notice small-text hidden"></p>
+      <!-- Why the tags couldn't be read (damaged, newer Pyxis), if so. Rare,
+           and shown once after unlocking, so it may sit in the flow. -->
+      <p id="tags-note" class="notice small-text hidden" role="status"></p>
+
+      <!-- ONE line of fixed height. Normally the summary ("5 folders · 3
+           files…"); while items are selected (or cut/copied) the selection
+           actions take its place (CSS: #fm-bar visible hides #summary).
+           So selecting never pushes the list down. -->
+      <div id="status-slot" class="status-slot">
+        <!-- Shown while items are selected or something was cut/copied
+             (see filemanager.js). Every button also has a keyboard shortcut. -->
+        <div id="fm-bar" class="fm-bar hidden" role="toolbar" aria-label="Selected items">
+          <!-- aria-live: "3 selected" is read out when the count changes. -->
+          <span id="fm-count" class="small-text" aria-live="polite" aria-atomic="true"></span>
+          <!-- Phone only: no Ctrl+A on a phone (mobile.js). -->
+          <button id="m-select-all" class="small android-only">Select all</button>
+          <button id="fm-rename" class="small" title="Rename (F2)">Rename…</button>
+          <button id="fm-cut" class="small" title="Cut (Ctrl+X)">Cut</button>
+          <button id="fm-copy" class="small" title="Copy (Ctrl+C)">Copy</button>
+          <button id="fm-move" class="small" title="Move the selected items to another folder">Move to…</button>
+          <button id="fm-copyto" class="small" title="Copy the selected items to another folder">Copy to…</button>
+          <button id="fm-export" class="small desktop-only" title="Decrypt and save a copy outside the vault (Ctrl+E)">Export…</button>
+          <button id="fm-save" class="small android-only hidden" title="Save decrypted copies to this device">Save…</button>
+          <button id="fm-tags" class="small" title="Add or remove tags">Tags…</button>
+          <button id="fm-delete" class="small danger" title="Delete (Delete key)">Delete…</button>
+          <button id="fm-clear" class="small" title="Clear the selection (Esc)">Clear</button>
+          <span class="spacer"></span>
+          <span id="fm-clip" class="small-text muted"></span>
+          <button id="fm-paste" class="small hidden" title="Paste here (Ctrl+V)">Paste here</button>
+        </div>
+        <p id="summary" class="muted small-text"></p>
+      </div>
+      <div id="vault-body" class="vault-body">
+        <aside id="tree-panel" class="tree-panel" aria-label="Side panel">
+          <div class="side-main">
+            <!-- Two tabs: the folder tree and the tag browser (tagpanel.js).
+                 Only WHICH tab is open is remembered (localStorage), never a tag. -->
+            <div id="side-tabs" class="side-tabs" role="tablist" aria-label="Side panel">
+              <button id="tab-folders" class="side-tab" role="tab" aria-selected="true" aria-controls="folder-tree" tabindex="0">Folders</button>
+              <button id="tab-tags" class="side-tab" role="tab" aria-selected="false" aria-controls="tag-browser" tabindex="-1">Tags</button>
+            </div>
+            <!-- role=tree: ↑/↓ move, →/← open/close, Enter opens the folder.
+                 Only the rows in view exist (#tree-rows); #tree-spacer is as
+                 tall as all of them so the scrollbar is right. -->
+            <div id="folder-tree" class="folder-tree" role="tree" aria-label="Folders" tabindex="0">
+              <div id="tree-spacer" class="tree-spacer">
+                <div id="tree-rows" class="tree-rows" role="presentation"></div>
+              </div>
+            </div>
+            <!-- The tag browser: a cloud of every tag (bigger = used more).
+                 Everything about tags is here: pick tags to filter, choose
+                 how several tags combine, and "Manage tags…" (rename/delete). -->
+            <section id="tag-browser" class="tag-browser hidden" role="tabpanel" aria-labelledby="tab-tags">
+              <div class="tag-browser-head">
+                <input id="tag-search" type="search" placeholder="Find a tag…" autocomplete="off" spellcheck="false" aria-label="Find a tag" />
+                <!-- tags.js: hidden while the vault has no tags. -->
+                <button id="btn-tags" class="link small-link hidden" title="Rename or delete tags" aria-haspopup="dialog">Manage tags…</button>
+              </div>
+              <!-- Same words as the tag bar: "Match: all | any". -->
+              <div class="match-row small-text">
+                <span id="tag-mode-label" class="muted">Match:</span>
+                <div class="segmented tag-mode" role="group" aria-labelledby="tag-mode-label">
+                  <button id="tag-mode-and" class="small" aria-pressed="true" title="Show files that have ALL the chosen tags">all</button>
+                  <button id="tag-mode-or" class="small" aria-pressed="false" title="Show files that have ANY of the chosen tags">any</button>
+                </div>
+              </div>
+              <!-- The count ("12 tags · showing 200") sits ABOVE the cloud,
+                   so it is seen before scrolling through hundreds of chips. -->
+              <p id="tag-cloud-note" class="muted small-text" role="status"></p>
+              <ul id="tag-cloud" class="tag-cloud" aria-label="Tags (click to show their files)"></ul>
+              <button id="tag-more" class="small hidden"></button>
+            </section>
+          </div>
+          <div id="tree-resizer" class="tree-resizer" role="separator" aria-orientation="vertical" aria-label="Resize the sidebar (← →)" aria-controls="tree-panel" tabindex="0"></div>
+        </aside>
+        <!-- The right-hand column: the tag bar (only in the tag view) and
+             the file list, which is the ONE part of the screen that scrolls. -->
+        <div class="file-column">
+          <!-- Shown while files are filtered by tags (tagpanel.js): which tags,
+               all/any, and the way back to the folder. It appears exactly when
+               the list is replaced by the tag view, so it moves nothing the
+               user was pointing at. -->
+          <div id="tag-bar" class="tag-bar hidden" role="region" aria-label="Tag filter">
+            <span id="tag-bar-label" class="small-text"></span>
+            <span id="tag-bar-chips" class="tag-bar-chips"></span>
+            <span id="tag-bar-mode" class="match-row small-text hidden">
+              <span id="tag-bar-mode-label" class="muted">Match:</span>
+              <span class="segmented" role="group" aria-labelledby="tag-bar-mode-label">
+                <button id="tag-bar-and" class="small" aria-pressed="true" title="Show files that have ALL the chosen tags">all</button>
+                <button id="tag-bar-or" class="small" aria-pressed="false" title="Show files that have ANY of the chosen tags">any</button>
+              </span>
+            </span>
+            <button id="tag-bar-clear" class="small">Clear</button>
+          </div>
+          <!-- Press on empty space here and drag to select with a rectangle
+               (rubberband.js). This box scrolls (overflow: auto). -->
+          <div id="file-area" class="file-area">
+            <!-- role=listbox: arrow keys move between items, Ctrl/Shift select. -->
+            <div id="grid" class="grid" role="listbox" aria-multiselectable="true" aria-label="Folders and files"></div>
+            <table id="file-table" class="hidden" role="grid" aria-multiselectable="true" aria-label="Folders and files">
+              <thead>
+                <tr><th class="kind-col"><span class="visually-hidden">Kind</span></th><th>Name</th><th>Type</th><th class="num">Size</th></tr>
+              </thead>
+              <tbody id="file-rows"></tbody>
+            </table>
+            <!-- Empty folder / empty vault / no results (browser.js fills the
+                 words and decides which of the buttons show). -->
+            <div id="empty-note" class="empty-state hidden">
+              <!-- The drawn folder icon (icons/folder.svg, style.css P7), not an
+                   emoji: it looks the same on every system. -->
+              <div class="empty-icon" aria-hidden="true"></div>
+              <p id="empty-title" class="empty-title"></p>
+              <p id="empty-text" class="muted small-text"></p>
+              <div class="row wrap">
+                <button type="button" id="empty-add" class="primary hidden">Add files…</button>
+                <button type="button" id="empty-add-folder" class="hidden">Add folder…</button>
+                <button type="button" id="empty-clear-search" class="hidden">Clear search</button>
+                <button type="button" id="empty-clear-tags" class="hidden">Clear tags</button>
+              </div>
+            </div>
+            <!-- The rubber-band rectangle (rubberband.js). It lives INSIDE the
+                 scrolling list, in list coordinates, so it scrolls with the items. -->
+            <div id="band" class="band hidden" aria-hidden="true"></div>
+            <!-- Extra space when the selection bar is up (mobile.css #file-end).
+                 A sibling after the grid, so showing it does not move the cards. -->
+            <div id="file-end"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Progress and messages float over the bottom of the window instead
+           of pushing the list down. The file list has extra bottom padding so
+           its last row can still be scrolled clear of them. -->
+      <div id="status-dock" class="status-dock">
+        <div id="progress-box" class="dock-card hidden">
+          <div class="progress-head">
+            <div id="progress-label"></div>
+            <button id="btn-cancel" class="small" aria-label="Cancel the running operation">Cancel</button>
+          </div>
+          <progress id="progress" max="100" value="0" aria-labelledby="progress-label"></progress>
+        </div>
+        <!-- The result of the last action ("Added 3 files."). Hidden while
+             empty (CSS :empty); ✕ empties it (toolbarmenu.js). -->
+        <!-- "Moved 3 files. [Undo] [✕]" (filemanager.js). -->
+        <div id="undo-toast" class="toast hidden" role="status">
+          <span id="undo-text"></span>
+          <button id="undo-btn" class="small">Undo</button>
+          <button id="undo-close" class="small icon-small" title="Dismiss" aria-label="Dismiss"><span class="ico ico-x" aria-hidden="true"></span></button>
+        </div>
+        <div id="message-card" class="dock-card message-card">
+          <p id="vault-message" class="muted" role="status"></p>
+          <button id="message-close" class="small" aria-label="Dismiss the message" title="Dismiss">✕</button>
+        </div>
+      </div>
+      <!-- The right-click menu (filemanager.js). Inside the vault screen's
+           <main> so it belongs to a landmark; position: fixed keeps it
+           above everything at the pointer. -->
+      <div id="context-menu" class="context-menu hidden" role="menu" aria-label="Actions"></div>
+      <!-- Phone only (mobile.js, docs/MOBILE-UI.md): the bottom navigation.
+           Import is the raised round button in the middle. While items are
+           selected the selection bar (#fm-bar) takes its place. -->
+      <nav id="m-nav" class="m-nav android-only" aria-label="Main">
+        <button type="button" id="m-nav-files" class="m-tab" aria-current="page"><span class="ico ico-files" aria-hidden="true"></span><span class="m-tab-label">Files</span></button>
+        <button type="button" id="m-nav-tags" class="m-tab" aria-haspopup="dialog"><span class="ico ico-tags" aria-hidden="true"></span><span class="m-tab-label">Tags</span><span id="m-tag-count" class="count-badge hidden"></span></button>
+        <button type="button" id="m-fab" class="m-tab m-fab" aria-haspopup="dialog"><span class="m-fab-circle"><span class="ico ico-plus" aria-hidden="true"></span></span><span class="m-tab-label">Import</span></button>
+        <button type="button" id="m-nav-settings" class="m-tab" aria-haspopup="dialog"><span class="ico ico-settings" aria-hidden="true"></span><span class="m-tab-label">Settings</span></button>
+      </nav>
+    </main>
+
+    <!-- The image viewer: a full-window overlay above the browser -->
+    <section id="viewer" class="viewer hidden" role="dialog" aria-modal="true" aria-label="Image and video viewer" tabindex="-1">
+      <div id="stage" class="stage">
+        <!-- Pictures (<img class="layer">) are added here by viewer.js: the
+             current one and its neighbours, see "slides" there. -->
+        <!-- Videos play here (see video.js). No `controls` attribute: we draw
+             our own controls below so they match the viewer and can't offer
+             "download" or "picture in picture". -->
+        <video id="player" class="player hidden" preload="metadata" playsinline disablepictureinpicture></video>
+        <!-- With reduced motion the ring stops turning and "Loading…" shows instead (style.css). -->
+        <div id="viewer-spinner" class="spinner hidden" role="status" aria-label="Loading"></div>
+        <div id="viewer-error" class="viewer-error hidden" role="alert">
+          <p id="viewer-error-title">This image couldn't be shown.</p>
+          <p id="viewer-error-detail" class="muted"></p>
+        </div>
+      </div>
+
+      <div id="ss-timer" class="ss-timer hidden"><div id="ss-timer-fill" class="ss-timer-fill"></div></div>
+
+      <header class="viewer-bar chrome">
+        <!-- .bar-main wraps in a narrow window; .bar-pin never does, so
+             fullscreen / lock / close stay in the same top-right spot. -->
+        <div class="bar-main">
+          <span id="viewer-counter" class="counter"></span>
+          <span id="viewer-name" class="viewer-name"></span>
+          <!-- Zoom: − 78% + is one group, the fit modes another (style.css). -->
+          <button id="v-zoom-out" class="icon img-only zoom-group-start" title="Zoom out (−)" aria-label="Zoom out">−</button>
+          <span id="v-zoom-level" class="zoom-level img-only" title="Current zoom" aria-label="Current zoom">100%</span>
+          <button id="v-zoom-in" class="icon img-only zoom-group-end" title="Zoom in (+)" aria-label="Zoom in">+</button>
+          <!-- Fit / 1:1 / Fill: one group (role=group), next to but apart from the zoom read-out. -->
+          <span class="segmented view-modes img-only" role="group" aria-label="Image size">
+            <button id="v-fit" class="mode img-only mode-first" title="Fit to window (0)">Fit</button>
+            <!-- "1:1", not "100%": the zoom readout next to it is already a percentage. -->
+            <button id="v-actual" class="mode img-only" title="Actual size (1)" aria-label="1:1 (actual size)">1:1</button>
+            <button id="v-fill" class="mode img-only mode-last" title="Fill window (2)">Fill</button>
+          </span>
+          <button id="v-rot-left" class="icon img-only" title="Rotate left (Shift+R)" aria-label="Rotate left"><span class="ico ico-rotate-ccw" aria-hidden="true"></span></button>
+          <button id="v-rot-right" class="icon img-only" title="Rotate right (R)" aria-label="Rotate right"><span class="ico ico-rotate-cw" aria-hidden="true"></span></button>
+          <button id="v-info" class="icon" title="Info (I)" aria-label="Info" aria-controls="info-panel"><span class="ico ico-info" aria-hidden="true"></span></button>
+          <button id="v-play" class="icon img-only" title="Slideshow (Space)" aria-label="Start slideshow"><span class="ico ico-play" aria-hidden="true"></span></button>
+          <button id="v-settings" class="icon img-only" title="Slideshow settings" aria-label="Slideshow settings" aria-haspopup="dialog"><span class="ico ico-settings" aria-hidden="true"></span></button>
+        </div>
+        <div class="bar-pin">
+          <button id="v-fullscreen" class="icon desktop-only" title="Fullscreen (F)" aria-label="Fullscreen"><span class="ico ico-maximize" aria-hidden="true"></span></button>
+          <button id="v-lock" class="icon" title="Lock the vault now" aria-label="Lock the vault"><span class="ico ico-lock" aria-hidden="true"></span></button>
+          <button id="v-close" class="icon" title="Close (Esc)" aria-label="Close the viewer"><span class="ico ico-x" aria-hidden="true"></span></button>
+        </div>
+      </header>
+
+      <button id="v-prev" class="nav-arrow prev chrome" title="Previous (←)" aria-label="Previous"><span class="ico ico-chevron-left" aria-hidden="true"></span></button>
+      <button id="v-next" class="nav-arrow next chrome" title="Next (→)" aria-label="Next"><span class="ico ico-chevron-right" aria-hidden="true"></span></button>
+
+      <aside id="info-panel" class="info-panel hidden" aria-label="Image information">
+        <h3>Info</h3>
+        <dl id="info-list"></dl>
+      </aside>
+
+      <!-- Phone only: the picture actions sit at the bottom, in thumb reach
+           (mobile.js moves the rotate / info / slideshow buttons here). -->
+      <div id="m-viewer-actions" class="m-viewer-actions chrome android-only" role="toolbar" aria-label="Picture actions"></div>
+
+      <div id="filmstrip" class="filmstrip chrome" role="group" aria-label="Images in this folder"></div>
+
+      <!-- Video controls (only while a video is shown) -->
+      <div id="vc" class="vc chrome hidden">
+        <div class="vc-seek">
+          <div id="vc-buffered" class="vc-buffered"></div>
+          <input id="vc-seek" type="range" min="0" max="1000" step="1" value="0" aria-label="Seek" />
+        </div>
+        <div class="vc-row">
+          <button id="vc-play" class="icon" title="Play / pause (Space or K)" aria-label="Play">▶&#xFE0E;</button>
+          <button id="vc-back" class="icon" title="Back 10 s (J)" aria-label="−10s: back 10 seconds">−10s</button>
+          <button id="vc-fwd" class="icon" title="Forward 10 s (L)" aria-label="+10s: forward 10 seconds">+10s</button>
+          <span id="vc-time" class="vc-time">0:00 / 0:00</span>
+          <span class="spacer"></span>
+          <button id="vc-mute" class="icon" title="Mute (M)" aria-label="Mute" aria-pressed="false">🔊&#xFE0E;</button>
+          <input id="vc-volume" type="range" min="0" max="1" step="0.05" aria-label="Volume" />
+          <select id="vc-speed" title="Playback speed" aria-label="Playback speed"></select>
+          <button id="vc-loop" class="icon" title="Loop this video" aria-pressed="false"><span aria-hidden="true">⟳</span> Loop</button>
+        </div>
+      </div>
+
+      <!-- Slideshow controls (only while a slideshow runs) -->
+      <div id="ss-controls" class="ss-controls chrome hidden" role="toolbar" aria-label="Slideshow">
+        <span id="ss-counter" class="counter"></span>
+        <span class="sep"></span>
+        <button id="ss-prev" class="icon" title="Previous (←)" aria-label="Previous"><span class="ico ico-chevron-left" aria-hidden="true"></span></button>
+        <button id="ss-toggle" class="icon" title="Pause / play (Space)" aria-label="Pause">❚❚</button>
+        <button id="ss-next" class="icon" title="Next (→)" aria-label="Next"><span class="ico ico-chevron-right" aria-hidden="true"></span></button>
+        <button id="ss-shuffle" class="icon" title="Shuffle on/off (S)" aria-label="Shuffle" aria-pressed="false"><span class="ico ico-shuffle" aria-hidden="true"></span></button>
+        <span class="sep"></span>
+        <button id="ss-slower" class="icon" title="Slower: more seconds per image" aria-label="Slower">−</button>
+        <span id="ss-speed" class="speed" aria-live="polite"></span>
+        <button id="ss-faster" class="icon" title="Faster: fewer seconds per image" aria-label="Faster">+</button>
+        <span class="sep"></span>
+        <button id="ss-settings" class="icon" title="Slideshow settings" aria-label="Slideshow settings" aria-haspopup="dialog"><span class="ico ico-settings" aria-hidden="true"></span></button>
+        <button id="ss-fullscreen" class="icon desktop-only" title="Fullscreen (F)" aria-label="Fullscreen"><span class="ico ico-maximize" aria-hidden="true"></span></button>
+        <button id="ss-lock" class="icon" title="Lock the vault now" aria-label="Lock the vault"><span class="ico ico-lock" aria-hidden="true"></span></button>
+        <button id="ss-exit" title="Exit slideshow (Esc)">Exit</button>
+      </div>
+      <div id="ss-caption" class="ss-caption hidden"></div>
+      <div id="ss-notice" class="ss-notice hidden" role="status"></div>
+    </section>
+
+    <!-- Slideshow settings. <dialog> gives us focus trapping and Esc for free. -->
+    <dialog id="ss-dialog" class="dialog" aria-labelledby="ss-dialog-title">
+      <form id="ss-form" method="dialog">
+        <h3 id="ss-dialog-title">Slideshow settings</h3>
+
+        <label class="field">
+          <span>Seconds per image</span>
+          <span class="inline">
+            <input id="ss-interval" type="number" min="1" max="120" step="1" required />
+            <span id="ss-presets" class="presets"></span>
+          </span>
+        </label>
+
+        <div class="columns">
+        <div class="column">
+        <fieldset class="field">
+          <legend>Scope</legend>
+          <label class="check"><input id="ss-recursive" type="checkbox" /> Include subfolders</label>
+          <label class="field-row">
+            <span>Start from</span>
+            <select id="ss-start">
+              <option value="current">Current image</option>
+              <option value="beginning">First image</option>
+            </select>
+          </label>
+        </fieldset>
+
+        <fieldset class="field">
+          <legend>Order</legend>
+          <label class="field-row">
+            <span>Order</span>
+            <select id="ss-order">
+              <option value="sequential">By folder and name</option>
+              <option value="shuffle">Shuffle</option>
+            </select>
+          </label>
+          <label class="check"><input id="ss-loop" type="checkbox" /> Loop continuously</label>
+        </fieldset>
+
+        <fieldset class="field">
+          <legend>Behavior</legend>
+          <label class="check"><input id="ss-pause-blur" type="checkbox" /> Pause when window loses focus</label>
+          <label class="check"><input id="ss-pause-nav" type="checkbox" /> Pause on manual navigation</label>
+        </fieldset>
+        </div>
+        <div class="column">
+
+        <fieldset class="field">
+          <legend>Appearance</legend>
+          <label class="field-row">
+            <span>Transition</span>
+            <select id="ss-transition">
+              <option value="crossfade">Crossfade</option>
+              <option value="none">None</option>
+            </select>
+          </label>
+          <!-- A slider in seconds (the setting is stored in ms; see motion.js). -->
+          <label class="field-row">
+            <span>Fade length</span>
+            <span class="range-field">
+              <input id="ss-fade" type="range" min="0" max="3" step="0.1" aria-describedby="ss-motion-note" />
+              <output id="ss-fade-out" for="ss-fade" class="range-out"></output>
+            </span>
+          </label>
+          <p id="ss-motion-note" class="muted small-text hidden">Reduced motion is active: images switch without fading.</p>
+          <label class="field-row">
+            <span>Image fit</span>
+            <select id="ss-fit">
+              <option value="fit">Fit whole image</option>
+              <option value="fill">Fill screen</option>
+            </select>
+          </label>
+          <label class="field-row">
+            <span>Caption</span>
+            <select id="ss-caption-mode">
+              <option value="name">File name</option>
+              <option value="path">Folder path</option>
+              <option value="none">None</option>
+            </select>
+          </label>
+          <label class="check"><input id="ss-show-progress" type="checkbox" /> Show timer bar</label>
+        </fieldset>
+        </div>
+        </div>
+
+        <div class="row end">
+          <button type="button" id="ss-reset">Defaults</button>
+          <span class="spacer"></span>
+          <button type="button" id="ss-cancel">Cancel</button>
+          <button type="submit" id="ss-save" class="primary">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Drag and drop: shown while files are dragged over the window. -->
+    <div id="drop-overlay" class="drop-overlay hidden desktop-only" aria-hidden="true">
+      <div class="drop-box"><p id="drop-text"></p></div>
+    </div>
+
+    <!-- Auto-lock warning (see autolock.js). -->
+    <div id="autolock-toast" class="toast hidden" role="alert">
+      <span id="autolock-text"></span>
+      <button id="autolock-stay" class="small">Stay unlocked</button>
+    </div>
+
+    <!-- File manager pieces (filemanager.js). -->
+
+    <!-- While dragging files onto a folder (dragfeedback.js): the target in
+         words at the bottom, and a small tip just above the hovered folder. -->
+    <div id="drag-status" class="drag-status hidden" role="status" aria-live="polite"></div>
+    <div id="drag-tip" class="drag-tip hidden" aria-hidden="true"></div>
+
+
+    <!-- Phone only (mobile.js): bottom sheets. Import (the round button),
+         "Sort and view" and the folder tree / tag browser (moved in from
+         the desktop side panel). Each is a <dialog>: focus stays inside,
+         Esc and Back close it. -->
+    <dialog id="m-import-sheet" class="dialog m-sheet android-only" aria-labelledby="m-import-title">
+      <h3 id="m-import-title">Import</h3>
+      <div class="m-sheet-list">
+        <button type="button" class="m-sheet-item" data-target="btn-add"><span class="ico ico-image-plus" aria-hidden="true"></span> Add files…</button>
+        <button type="button" class="m-sheet-item" data-target="btn-add-folder"><span class="ico ico-folder-input" aria-hidden="true"></span> Add folder…</button>
+        <button type="button" class="m-sheet-item" data-target="btn-new-folder"><span class="ico ico-folder-plus" aria-hidden="true"></span> New folder…</button>
+      </div>
+      <div class="row end">
+        <button type="button" class="m-sheet-close">Cancel</button>
+      </div>
+    </dialog>
+    <dialog id="m-view-sheet" class="dialog m-sheet android-only" aria-labelledby="m-view-title">
+      <h3 id="m-view-title">Sort and view</h3>
+      <div id="m-view-slot" class="m-view-slot">
+        <label for="sort-key" class="m-slot-label">Sort by</label>
+      </div>
+      <div class="m-sheet-list">
+        <button type="button" class="m-sheet-item" data-target="btn-slideshow"><span class="ico ico-play" aria-hidden="true"></span> Slideshow</button>
+      </div>
+      <div class="row end">
+        <button type="button" class="m-sheet-close primary">Done</button>
+      </div>
+    </dialog>
+    <dialog id="m-browse-sheet" class="dialog m-sheet m-tall android-only" aria-label="Folders and tags">
+      <div id="m-browse-slot" class="m-browse-slot"></div>
+      <div class="row end">
+        <button type="button" id="m-browse-done" class="m-sheet-close primary">Done</button>
+      </div>
+    </dialog>
+
+    <!-- New folder / Rename: one text field. -->
+    <dialog id="name-dialog" class="dialog narrow" aria-labelledby="name-title">
+      <form id="name-form">
+        <h3 id="name-title">Rename</h3>
+        <label class="field"><span id="name-label">New name</span>
+          <input id="name-input" type="text" autocomplete="off" spellcheck="false" aria-describedby="name-error name-hint" /></label>
+        <p id="name-hint" class="muted small-text"></p>
+        <p id="name-error" class="error" role="alert"></p>
+        <div class="row end">
+          <button type="button" id="name-cancel">Cancel</button>
+          <button type="submit" id="name-ok" class="primary">Rename</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Tags… for the selected items (tags.js). -->
+    <dialog id="tag-dialog" class="dialog narrow" aria-labelledby="tag-title">
+      <form id="tag-form">
+        <h3 id="tag-title">Tags</h3>
+        <p id="tag-for" class="muted small-text"></p>
+        <ul id="tag-current" class="tag-list" aria-label="Tags on the selected files"></ul>
+        <label class="field"><span>Add a tag</span>
+          <input id="tag-input" type="text" list="tag-suggestions" autocomplete="off" spellcheck="false" aria-describedby="tag-error tag-hint" /></label>
+        <datalist id="tag-suggestions"></datalist>
+        <p id="tag-hint" class="muted small-text">Encrypted inside the vault, never in file names. Max 48 chars, case-insensitive (“Beach” = “beach”). Preserved when moving, copying, or renaming.</p>
+        <p id="tag-status" class="muted small-text" role="status"></p>
+        <p id="tag-error" class="error" role="alert"></p>
+        <div class="row end">
+          <button type="button" id="tag-close">Close</button>
+          <button type="submit" id="tag-add" class="primary">Add tag</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Manage tags: rename or delete a tag on every file (tags.js). -->
+    <dialog id="tags-dialog" class="dialog narrow" aria-labelledby="tags-title">
+      <form id="tags-form" method="dialog">
+        <h3 id="tags-title">Manage tags</h3>
+        <p class="muted small-text">Updates or removes a tag across all tagged files without modifying the files themselves.</p>
+        <ul id="tags-all" class="tag-list" aria-labelledby="tags-title"></ul>
+        <p id="tags-status" class="muted small-text" role="status"></p>
+        <p id="tags-error" class="error" role="alert"></p>
+        <div class="row end">
+          <button type="button" id="tags-close">Close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Move to… / Copy to…: pick a folder in a tree. -->
+    <dialog id="picker-dialog" class="dialog narrow" aria-labelledby="picker-title">
+      <form id="picker-form">
+        <h3 id="picker-title">Move to…</h3>
+        <ul id="picker-tree" class="picker-tree" role="tree" aria-labelledby="picker-title"></ul>
+        <p id="picker-hint" class="muted small-text" role="status"></p>
+        <p id="picker-error" class="error" role="alert"></p>
+        <div class="row end">
+          <button type="button" id="picker-cancel">Cancel</button>
+          <button type="submit" id="picker-ok" class="primary">Move here</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- A name is taken: Replace / Keep both / Skip (optionally for all). -->
+    <dialog id="conflict-dialog" class="dialog narrow" aria-labelledby="conflict-title">
+      <form id="conflict-form" method="dialog">
+        <h3 id="conflict-title">Name already in use</h3>
+        <p id="conflict-text"></p>
+        <p id="conflict-from" class="muted small-text path"></p>
+        <!-- "Existing: 300 B · This one: 1.2 KB" when both sizes are known. -->
+        <p id="conflict-sizes" class="small-text hidden"></p>
+        <label id="conflict-all-row" class="check"><input id="conflict-all" type="checkbox" /> <span id="conflict-all-label">Do this for all conflicts</span></label>
+        <div class="row end wrap">
+          <button value="cancel" id="conflict-cancel">Cancel all</button>
+          <button value="skip" id="conflict-skip">Skip</button>
+          <button value="keepBoth" id="conflict-keep">Keep both</button>
+          <button value="replace" id="conflict-replace" class="danger">Replace</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Delete: always asks, lists what goes. -->
+    <dialog id="delete-dialog" class="dialog narrow" aria-labelledby="delete-title">
+      <form id="delete-form" method="dialog">
+        <h3 id="delete-title">Delete</h3>
+        <p id="delete-text"></p>
+        <!-- The first few names (as TEXT, filemanager.js), then "…and N more". -->
+        <ul id="delete-names" class="delete-names small-text" aria-label="Items to delete"></ul>
+        <p id="delete-more" class="muted small-text hidden"></p>
+        <p class="muted small-text">Permanently deletes the encrypted files. Copies in backups stay.</p>
+        <div class="row end">
+          <button value="cancel" id="delete-cancel">Cancel</button>
+          <button value="delete" id="delete-ok" class="primary danger-fill">Delete</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="recover-dialog" class="dialog narrow" aria-labelledby="recover-title">
+      <form id="recover-form" method="dialog">
+        <h3 id="recover-title">Recover to a new container</h3>
+        <p class="muted small-text">Copies all intact files into a new container with a fresh master key. This vault remains unchanged.</p>
+        <label id="recover-dest-wrap" class="desktop-only">Destination folder
+          <input id="recover-dest" type="text" readonly />
+        </label>
+        <button type="button" id="recover-browse" class="desktop-only">Choose folder…</button>
+        <label id="recover-name-wrap" class="android-only">Name for the new vault
+          <input id="recover-name" type="text" autocomplete="off" />
+        </label>
+        <label>Password for the new container
+          <input id="recover-password" type="password" autocomplete="new-password" />
+        </label>
+        <label>Confirm password
+          <input id="recover-password-confirm" type="password" autocomplete="new-password" />
+        </label>
+        <label class="check"><input type="checkbox" id="recover-include-partial" /> Include verified pages from partially damaged files</label>
+        <p id="recover-error" class="error" role="alert"></p>
+        <div class="row end wrap">
+          <button value="cancel" id="recover-cancel">Cancel</button>
+          <button value="ok" id="recover-ok" class="primary">Recover</button>
+        </div>
+      </form>
+    </dialog>
+
+        <!-- "Delete originals after import": always asks, Cancel has the focus.
+         Rust holds the file list; this only shows the count. -->
+    <!-- Yes/no questions (grow, compact). Our own dialog: window.confirm
+         doesn't wait on a computer (see askConfirm in container.js). -->
+    <dialog id="confirm-dialog" class="dialog narrow" aria-labelledby="confirm-text">
+      <form method="dialog">
+        <p id="confirm-text"></p>
+        <div class="row end wrap">
+          <button value="cancel" id="confirm-cancel">Cancel</button>
+          <button value="ok" id="confirm-ok" class="primary">OK</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="wipe-dialog" class="dialog narrow" aria-labelledby="wipe-title">
+      <form id="wipe-form" method="dialog">
+        <h3 id="wipe-title">Delete the originals?</h3>
+        <p id="wipe-text"></p>
+        <p id="wipe-warning" class="warn-box small-text"></p>
+        <p class="muted small-text">Originals are deleted only after their encrypted copies are verified. Modified files, symlinks, and hard-linked files are kept. Cancelling keeps all originals.</p>
+        <div class="row end wrap">
+          <button value="cancel" id="wipe-cancel">Cancel</button>
+          <button value="keep" id="wipe-keep">Import, keep originals</button>
+          <button value="wipe" id="wipe-ok" class="primary danger-fill">Import and delete originals</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Android: "Delete originals after import (plain delete)". Asked when
+         the setting is switched on, and for every import with it on (with
+         the counts). Rust holds the file list; this only shows numbers. -->
+    <dialog id="orig-delete-dialog" class="dialog narrow" aria-labelledby="orig-delete-title">
+      <form id="orig-delete-form" method="dialog">
+        <h3 id="orig-delete-title">Delete the originals?</h3>
+        <p id="orig-delete-text"></p>
+        <p id="orig-delete-warning" class="warn-box small-text"></p>
+        <p id="orig-delete-steps" class="muted small-text">Each original is deleted only after its encrypted copy is verified and unchanged. Cancelling keeps all originals.</p>
+        <div class="row end wrap">
+          <button value="cancel" id="orig-delete-cancel">Cancel</button>
+          <button value="keep" id="orig-delete-keep">Import, keep originals</button>
+          <button value="delete" id="orig-delete-ok" class="primary danger-fill">Import and delete originals</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Android share sheet: import the waiting shared files into the vault
+         that is open now. -->
+    <dialog id="shared-dialog" class="dialog narrow" aria-labelledby="shared-title">
+      <form id="shared-form" method="dialog">
+        <h3 id="shared-title">Import shared files</h3>
+        <p id="shared-text"></p>
+        <label class="field-row" for="shared-folder"><span>Destination folder</span>
+          <select id="shared-folder"></select>
+        </label>
+        <p id="shared-note" class="muted small-text">To use another vault: tap Discard, lock, open that vault, and share the files again. Shared files expire after 30 minutes or on lock.</p>
+        <div class="row end wrap">
+          <button value="discard" id="shared-discard">Discard</button>
+          <button value="import" id="shared-import" class="primary">Import</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Settings (gear button). Changes are saved as soon as you make them. -->
+    <dialog id="settings-dialog" class="dialog scroll-hint" aria-labelledby="settings-title">
+      <form id="settings-form" method="dialog">
+        <h3 id="settings-title">Settings</h3>
+        <p id="settings-notice" class="notice hidden" role="status"></p>
+        <div class="columns">
+        <div class="column">
+        <fieldset class="field">
+          <legend>Auto-lock</legend>
+          <label class="field-row">
+            <span>Lock after</span>
+            <select id="set-autolock" aria-describedby="autolock-help"></select>
+          </label>
+          <label class="check desktop-only"><input id="set-lock-hidden" type="checkbox" /> Lock when minimized</label>
+          <p class="muted small-text android-only">Always locks when you leave the app.</p>
+          <label class="check"><input id="set-playback" type="checkbox" /> Stay unlocked while media plays</label>
+          <p id="autolock-help" class="muted small-text" title="Idle means no mouse, keyboard or touch. Imports and rekeys never lock.">Warns 30 seconds before.</p>
+        </fieldset>
+        <fieldset class="field">
+          <legend>Privacy</legend>
+          <label class="check"><input id="set-remember" type="checkbox" aria-describedby="remember-help" /> Remember last vault</label>
+          <p id="remember-help" class="muted small-text">Saves the folder path only.</p>
+          <div class="field-row">
+            <span id="set-remembered" class="muted small-text path"></span>
+            <button type="button" id="set-forget" class="small">Forget</button>
+          </div>
+        </fieldset>
+        <fieldset class="field android-only">
+          <legend>Import</legend>
+          <label class="check"><input id="set-delete" type="checkbox" aria-describedby="delete-help" /> Delete originals after import</label>
+          <p id="delete-help" class="muted small-text">Asks every time. Not a secure wipe, and some apps refuse.</p>
+        </fieldset>
+        <fieldset class="field desktop-only">
+          <legend>Import</legend>
+          <label class="check"><input id="set-wipe" type="checkbox" aria-describedby="wipe-help" /> Delete originals after import</label>
+          <p id="wipe-help" class="muted small-text">Asks every time. Copies may survive on SSDs.</p>
+        </fieldset>
+        <fieldset class="field">
+          <legend>Container growth</legend>
+          <label class="check"><input type="radio" name="container-grow" id="set-grow-ask" value="ask" aria-describedby="container-grow-help" /> Ask first (default)</label>
+          <label class="check"><input type="radio" name="container-grow" id="set-grow-auto" value="auto" aria-describedby="container-grow-help" /> Grow automatically</label>
+          <p id="container-grow-help" class="muted small-text">Anyone can see the file get bigger.</p>
+        </fieldset>
+        <fieldset class="field">
+          <legend>Slideshow</legend>
+          <button type="button" id="set-slideshow">Slideshow settings…</button>
+        </fieldset>
+        </div>
+        <div class="column">
+        <fieldset class="field">
+          <legend>Security</legend>
+          <button type="button" id="set-change-password">Change password…</button>
+          <button type="button" id="set-rekey" title="Re-encrypts every file: takes about as long as copying the whole vault">Rekey (slow)…</button>
+          <details class="more">
+            <summary class="small-text">Which one?</summary>
+            <p class="muted small-text">Change password: instant. Rekey: re-encrypts everything with a new key. Use it if an old password may have leaked.</p>
+          </details>
+        </fieldset>
+        <!-- Android only (quickui.js): off by default. -->
+        <fieldset id="quick-settings" class="field hidden">
+          <legend>Quick unlock</legend>
+          <p id="quick-status" class="small-text" role="status"></p>
+          <div class="row wrap start">
+            <button type="button" id="quick-on">Turn on…</button>
+            <button type="button" id="quick-rules" class="hidden">Change rules…</button>
+            <button type="button" id="quick-off" class="hidden">Turn off</button>
+            <button type="button" id="quick-lock" class="hidden">Require password now</button>
+          </div>
+          <p class="muted small-text">The password is still needed regularly and after restarts.</p>
+        </fieldset>
+        <fieldset class="field">
+          <legend>Shortcuts</legend>
+          <details>
+            <summary class="small-text">Show</summary>
+            <dl id="shortcut-list" class="about"></dl>
+          </details>
+        </fieldset>
+        <fieldset class="field">
+          <legend>About</legend>
+          <dl id="about-list" class="about"></dl>
+          <p class="muted small-text">Limits: <code>docs/THREAT_MODEL.md</code></p>
+          <!-- diag.js: UI steps and timings only, never names. Off by default. -->
+          <label class="check"><input id="set-diag" type="checkbox" aria-describedby="set-diag-hint" /> Diagnostics log</label>
+          <p id="set-diag-hint" class="muted small-text">Keeps a log of taps, buttons, dialogs and timings on this device to help find freezes. No file names, contents, tags or passwords.</p>
+          <details id="diag-box" class="more" hidden>
+            <summary class="small-text">Diagnostics</summary>
+            <p class="muted small-text">Recent steps and timings.</p>
+            <textarea id="diag-log" class="diag-log" rows="10" readonly aria-label="Diagnostics log"></textarea>
+            <div class="row wrap start">
+              <button type="button" id="diag-copy" class="small">Copy</button>
+              <button type="button" id="diag-clear" class="small">Clear</button>
+            </div>
+          </details>
+        </fieldset>
+        </div>
+        </div>
+        <div class="row end">
+          <button type="submit" id="settings-close" class="primary">Close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Quick unlock: switch on (password + fingerprint) or change the rules. -->
+    <dialog id="quick-dialog" class="dialog narrow scroll-hint" aria-labelledby="quick-title">
+      <form id="quick-form">
+        <h3 id="quick-title">Turn on quick unlock</h3>
+        <p id="quick-tradeoff" class="warn-box small-text"></p>
+        <label class="field field-left"><span>Rules</span>
+          <select id="quick-preset" aria-describedby="quick-preset-help">
+            <option value="strict">Strict</option>
+            <option value="balanced">Balanced (recommended)</option>
+            <option value="relaxed">Relaxed</option>
+            <option value="custom">Custom</option>
+          </select></label>
+        <p id="quick-preset-help" class="muted small-text"></p>
+        <fieldset id="quick-custom" class="field">
+          <legend>Require password again</legend>
+          <label class="field field-left"><span>Time since last password entry</span>
+            <select id="quick-every"></select></label>
+          <label class="field field-left"><span>Idle time without unlocking</span>
+            <select id="quick-idle"></select></label>
+          <label class="field field-left"><span>Failed biometric attempts</span>
+            <select id="quick-tries"></select></label>
+          <label class="field field-left"><span>Maximum quick unlocks</span>
+            <select id="quick-count"></select></label>
+          <label class="check"><input id="quick-restart" type="checkbox" /> When Pyxis closes</label>
+          <p class="muted small-text">Always required after a restart, biometric or screen-lock changes, a password change, or "Require password now".</p>
+        </fieldset>
+        <label class="check"><input id="quick-auto" type="checkbox" /> Prompt for fingerprint automatically on unlock screen</label>
+        <div id="quick-password-field" class="field field-left">
+          <label for="quick-password"><span>Vault password</span></label>
+          <input id="quick-password" type="password" autocomplete="off" aria-describedby="quick-password-help quick-error" />
+          <p id="quick-password-help" class="muted small-text"></p>
+        </div>
+        <div id="quick-error" class="error alert-box" role="alert"></div>
+        <div class="row">
+          <button type="button" id="quick-cancel">Cancel</button>
+          <button type="submit" id="quick-save" class="primary">Turn on</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Change password -->
+    <dialog id="pw-dialog" class="dialog narrow scroll-hint" aria-labelledby="pw-title">
+      <form id="pw-form">
+        <h3 id="pw-title">Change password</h3>
+        <div id="pw-fields" class="field">
+          <label class="field"><span>Current password</span>
+            <input id="pw-current" type="password" autocomplete="off" required /></label>
+          <label class="field"><span>New password</span>
+            <input id="pw-new" type="password" autocomplete="off" required aria-describedby="pw-hint" /></label>
+          <label class="field"><span>Confirm new password</span>
+            <input id="pw-confirm" type="password" autocomplete="off" required /></label>
+          <div class="strength">
+            <meter id="pw-meter" min="0" max="4" low="1.5" high="2.5" optimum="4" value="0" aria-label="Password strength"></meter>
+            <span id="pw-strength-label" class="small-text"></span>
+          </div>
+          <p id="pw-hint" class="muted small-text"></p>
+          <p class="muted small-text">Updates only the vault header—files are not re-encrypted.</p>
+          <!-- Optional: a new Argon2 strength with the new password (kdf.js). -->
+          <label class="field"><span>Unlock strength</span>
+            <select id="pw-kdf" aria-describedby="pw-kdf-numbers pw-kdf-help pw-kdf-estimate pw-kdf-warnings"></select></label>
+          <p id="pw-kdf-numbers" class="small-text"></p>
+          <p id="pw-kdf-help" class="muted small-text"></p>
+          <p id="pw-kdf-estimate" class="muted small-text"></p>
+          <ul id="pw-kdf-warnings" class="warn-box small-text hidden"></ul>
+          <!-- Optional: replace the master key right after (see keytext.js). -->
+          <label class="check"><input id="pw-also-rekey" type="checkbox" aria-describedby="pw-rekey-help pw-rekey-size" /> Also rekey the vault's master key afterward</label>
+          <p id="pw-rekey-help" class="muted small-text"></p>
+          <p id="pw-rekey-size" class="muted small-text"></p>
+        </div>
+        <div id="pw-done" class="hidden" role="status">
+          <p><strong id="pw-done-title"></strong></p>
+          <p id="pw-done-text" class="muted small-text"></p>
+        </div>
+        <p id="pw-status" class="muted small-text" role="status"></p>
+        <p id="pw-error" class="error alert-box" role="alert"></p>
+        <div class="row end">
+          <button type="button" id="pw-cancel">Cancel</button>
+          <button type="button" id="pw-rekey" class="hidden">Rekey…</button>
+          <button type="submit" id="pw-submit" class="primary">Change password</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Rekey -->
+    <dialog id="rekey-dialog" class="dialog narrow scroll-hint" aria-labelledby="rekey-title">
+      <form id="rekey-form">
+        <h3 id="rekey-title">Rekey: new master key</h3>
+        <p class="small-text">Generates a new master key and re-encrypts every file. Your password stays the same.</p>
+        <details class="more">
+          <summary class="small-text">When to rekey</summary>
+          <p class="muted small-text">Changing your password only re-locks the existing master key. Rekeying replaces the master key itself so old header backups and old passwords can no longer decrypt current files.</p>
+        </details>
+        <p id="rekey-size" class="muted small-text"></p>
+        <ul class="warn-list small-text">
+          <li>Close any other Pyxis windows or CLI sessions using this vault.</li>
+          <li>Keep Pyxis open—rekeying takes about as long as copying the entire vault.</li>
+          <li>Crash-safe: if interrupted, the vault reopens cleanly in either its old or new state.</li>
+          <li>Cancel works until the new key is activated; Lock is disabled during the switch.</li>
+          <li>Pre-rekey backups remain accessible with their old key and password.</li>
+          <li>The unlock strength (Argon2 settings) stays the same; use Change password to adjust it.</li>
+        </ul>
+        <label class="field"><span>Password (to confirm)</span>
+          <input id="rekey-password" type="password" autocomplete="off" required /></label>
+        <p id="rekey-error" class="error alert-box" role="alert"></p>
+        <div class="row end">
+          <button type="button" id="rekey-cancel">Cancel</button>
+          <button type="submit" id="rekey-start" class="primary">Start rekey</button>
+        </div>
+      </form>
+    </dialog>
+
+  </body>
+</html>
