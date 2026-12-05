@@ -1,15 +1,19 @@
-# Builds a signed Android APK by hand (Actions tab -> "Android APK" ->
+# Builds a signed Flutter Android ARM64 APK on demand (Actions tab -> "Android APK" ->
 # "Run workflow"). Never runs on its own.
 #
 # Signing: if the four ANDROID_KEYSTORE_* secrets are set, the APK is signed
-# with that key, so updates install over each other. Without them it is
-# signed with a throwaway key made for this run (uninstall before installing
-# the next one). Kept as a workflow artifact for 7 days; nothing is published.
+# with that key so updates install over each other. Without them it is signed
+# with a throwaway key made for this run.
 
 name: Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      play_store:
+        description: "Build Play Store variant (omit all-files storage permissions)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,44 +45,40 @@ jobs:
           toolchain: stable
           targets: aarch64-linux-android
 
-      - name: Cache the Rust build and tauri-cli
+      - name: Cache Rust build and cargo-ndk
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           shared-key: android-apk
           cache-bin: "true"
 
-      - name: Install tauri-cli
-        run: cargo install tauri-cli --version "^2.12" --locked
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
 
-      # The runner already has the Android SDK, an NDK and JDK 21.
-      - name: Set up Java 21 and the Android NDK
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@270793b18a556a46542362a669d08c2792074285  # v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Set up Java 21 and Android NDK
         run: |
           set -euo pipefail
           echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
           ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
           test -d "$ndk" || { echo "::error::No Android NDK on this runner"; exit 1; }
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
           echo "NDK_HOME=$ndk" >> "$GITHUB_ENV"
           bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
           echo "BUILD_TOOLS=$bt" >> "$GITHUB_ENV"
           echo "Using NDK $(basename "$ndk"), build-tools $(basename "$bt")"
 
-      # gen/android is committed; the patch script only adds what's missing.
-      - name: Apply Pyxis Android patches
-        working-directory: crates/pyxis-app
-        run: android-patches/apply-android-patches.sh
-
-      - name: Build the APK (release, unsigned)
-        working-directory: crates/pyxis-app
-        run: cargo tauri android build --apk --target aarch64
-
-      - name: Check the UI is embedded (no dev-server proxy)
+      - name: Build Flutter Android ARM64 release APK
+        working-directory: app
+        env:
+          PYXIS_PLAY_STORE: ${{ inputs.play_store && '1' || '0' }}
         run: |
-          set -euo pipefail
-          apk=crates/pyxis-app/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
-          rm -rf "$RUNNER_TEMP/apkcheck" && mkdir -p "$RUNNER_TEMP/apkcheck"
-          unzip -q -o "$apk" 'lib/arm64-v8a/libpyxis_app_lib.so' -d "$RUNNER_TEMP/apkcheck"
-          n="$(strings "$RUNNER_TEMP/apkcheck/lib/arm64-v8a/libpyxis_app_lib.so" | grep -c 'Failed to request' || true)"
-          test "$n" = 0 || { echo "::error::APK library is a dev build"; exit 1; }
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
 
       - name: Align and sign
         env:
@@ -88,7 +88,7 @@ jobs:
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          in=crates/pyxis-app/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+          in=app/build/app/outputs/flutter-apk/app-release.apk
           ks="$RUNNER_TEMP/release.jks"
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > "$ks"

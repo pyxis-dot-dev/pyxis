@@ -1,18 +1,9 @@
-# Continuous integration: formatting, lints, Rust tests and the Node tests
-# on Linux and Windows, plus the headless UI scenarios on Linux.
-#
-# Free-tier friendly: public or private repos get free Linux/Windows minutes
-# (private repos have a monthly quota; Windows minutes count double), runs
-# are cancelled when a newer push arrives, every job has a timeout, and the
-# Rust build is cached. No secrets are used anywhere.
-#
-# Every third-party action is pinned to a full commit SHA (checked with
-# `git ls-remote` against the tag named in the comment); Dependabot
-# (.github/dependabot.yml) proposes updates.
+# Continuous integration: formatting, lints, Rust workspace tests (including
+# LAWS.md proptests), Flutter analyze & tests (with live FFI + libmpv), and
+# Android ARM64 cross-compilation checks.
 
 name: CI
 
-# Changes that only touch documentation don't need a run.
 on:
   push:
     branches: [main]
@@ -20,42 +11,34 @@ on:
   pull_request:
     paths-ignore: ["docs/**", "**/*.md"]
 
-# The token GitHub gives this workflow may only read the repository.
 permissions:
   contents: read
 
-# One run per branch / pull request: a new push cancels the old run.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  # Incremental builds only help on a developer machine; in CI they just
-  # make the cache bigger.
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
 
 jobs:
   rust:
-    name: Rust + Node (${{ matrix.os }})
+    name: Rust (${{ matrix.os }})
     strategy:
-      # Let Linux finish even if Windows fails (and the other way round).
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
-        # The same shell on both systems, so every `run:` below means the
-        # same thing on Windows (Git Bash) and Linux.
         shell: bash
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          # Don't leave the token in .git/config for later steps.
           persist-credentials: false
 
       - name: Install Rust (stable, with rustfmt and clippy)
@@ -64,17 +47,12 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
 
-      # What Tauri 2 needs to compile on Linux (WebKitGTK 4.1, GTK 3, libsoup 3,
-      # the tray icon library, SVG icons). Windows needs nothing extra: WebView2
-      # and the MSVC tools are on GitHub's Windows images.
-      - name: Install Linux system libraries for Tauri
+      - name: Install Linux desktop libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config file patchelf \
-            libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev \
-            libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+            build-essential pkg-config libgtk-3-dev
 
       - name: Cache the Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
@@ -86,26 +64,13 @@ jobs:
       - name: cargo clippy (warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: cargo test
+      - name: cargo test --workspace
         run: cargo test --workspace
 
-      - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
-        with:
-          node-version: "24"
-
-      # Pure JavaScript logic (no browser). The glob is expanded by bash.
-      - name: Node tests
-        run: node --test crates/pyxis-app/ui-test/*.test.mjs
-
-  ui:
-    # The real UI files in headless Chrome against a fake backend
-    # (crates/pyxis-app/ui-test/README.md). Separate job: if it's ever
-    # flaky it can be left out of the required checks without losing the
-    # Rust results.
-    name: UI scenarios (headless Chrome)
+  flutter:
+    name: Flutter + Live FFI (Linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -115,67 +80,52 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: crates/pyxis-app/ui-test/requirements.txt
+          toolchain: stable
 
-      - name: Install Playwright and Pillow
-        run: python -m pip install -r crates/pyxis-app/ui-test/requirements.txt
-
-      # The script uses /usr/bin/google-chrome when it exists (it does on
-      # GitHub's Ubuntu images); otherwise Playwright's own Chromium.
-      # ffmpeg makes the small test video; without it the video scenarios
-      # are skipped, so it's installed if missing.
-      - name: Browser and ffmpeg
+      - name: Install Linux Flutter and libmpv dependencies
         run: |
-          if [ ! -x /usr/bin/google-chrome ]; then
-            python -m playwright install --with-deps chromium
-          fi
-          if ! command -v ffmpeg >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
+            libmpv-dev mpv
 
-      # Dev-only: axe-core for the accessibility scan in the UI scenarios
-      # (pinned by ui-test/package-lock.json; never part of the app).
-      - name: Install axe-core
-        run: npm ci --prefix crates/pyxis-app/ui-test --no-audit --no-fund
+      - name: Cache the Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
 
-      - name: Run the UI scenarios
-        run: python crates/pyxis-app/ui-test/run_ui_tests.py
+      - name: Build pyxis-ffi shared library
+        run: cargo build -p pyxis-ffi
 
-      # Screenshots (and FAIL-<name>.png for a failing scenario) help to
-      # see what went wrong. Kept for 7 days only.
-      - name: Upload screenshots
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@270793b18a556a46542362a669d08c2792074285  # v2
         with:
-          name: ui-screenshots
-          path: crates/pyxis-app/ui-test/screenshots/
-          retention-days: 7
-          if-no-files-found: ignore
+          channel: stable
+          cache: true
+
+      - name: flutter pub get
+        working-directory: app
+        run: flutter pub get
+
+      - name: flutter analyze
+        working-directory: app
+        run: flutter analyze
+
+      - name: flutter test (including live FFI + libmpv tests)
+        working-directory: app
+        env:
+          PYXIS_FFI_LIB: ${{ github.workspace }}/target/debug/libpyxis_ffi.so
+        run: flutter test
+
+      - name: flutter build linux (debug smoke check)
+        working-directory: app
+        run: flutter build linux --debug
 
   android:
-    # The experimental Android build (docs/ANDROID.md): does the Rust code still COMPILE
-    # for a phone? `cargo check` for aarch64-linux-android, pyxis-core and
-    # the app library, with the NDK that GitHub's Ubuntu image already has
-    # ($ANDROID_NDK_LATEST_HOME). No APK, no emulator: those need the
-    # generated Gradle project (gen/android) and take far longer.
-    #
-    # Non-blocking (continue-on-error) on purpose, while Android is experimental:
-    #   - it depends on the runner's preinstalled NDK, which GitHub updates
-    #     on its own schedule, so it can break without any change here;
-    #   - nothing Android is released yet, so a red mark here must not stop
-    #     desktop work. The step summary still shows when it fails.
-    # Make it blocking (remove continue-on-error) once Android is a real
-    # target.
-    name: Android cargo check (non-blocking)
+    name: Android Rust FFI check
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    continue-on-error: true
     defaults:
       run:
         shell: bash
@@ -197,8 +147,6 @@ jobs:
         with:
           key: android
 
-      # Build scripts (ring, zstd...) compile C with the NDK's clang for
-      # API level 24 (Android 7, Tauri's minimum).
       - name: Point Cargo at the NDK
         run: |
           ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
@@ -218,5 +166,5 @@ jobs:
       - name: cargo check pyxis-core (Android)
         run: cargo check --target aarch64-linux-android -p pyxis-core
 
-      - name: cargo clippy pyxis-app library (Android, warnings are errors)
-        run: cargo clippy --target aarch64-linux-android -p pyxis-app --lib -- -D warnings
+      - name: cargo clippy pyxis-ffi library (Android, warnings are errors)
+        run: cargo clippy --target aarch64-linux-android -p pyxis-ffi --lib -- -D warnings

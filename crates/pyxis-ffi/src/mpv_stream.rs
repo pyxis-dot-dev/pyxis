@@ -232,7 +232,7 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
         let got = decrypted.len().min(to_read as usize);
         // SAFETY: `buf` has capacity at least `nbytes >= got`.
         unsafe {
-            std::ptr::copy_nonoverlapping(decrypted.as_ptr(), buf as *mut u8, got);
+            std::ptr::copy_nonoverlapping(decrypted.as_ptr(), buf.cast::<u8>(), got);
         }
         state.pos = state.pos.saturating_add(got as u64);
         got as i64

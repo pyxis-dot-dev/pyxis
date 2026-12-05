@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs the same checks as CI, locally. Works on Linux and on Windows (Git Bash).
-#   ./test.sh          all checks for this system
-#   ./test.sh --quick  skip the UI scenarios and Android check
+# Runs the same checks as CI, locally. Works on Linux and Windows (Git Bash).
+#   ./test.sh          all checks (Rust + Flutter + optional Android check)
+#   ./test.sh --quick  Rust fmt/clippy/test + Flutter analyze/test (skip Android check)
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -20,14 +20,24 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
 [ $windows -eq 0 ] && step "fmt" cargo fmt --all -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 step "tests" cargo test --workspace
-step "node tests" bash -c 'node --test crates/pyxis-app/ui-test/*.test.mjs'
 
-# Python for the UI scenarios: $PYXIS_PYTHON, else ~/.venvs/pyxis if present, else python.
-py="${PYXIS_PYTHON:-python}"
-[ -z "${PYXIS_PYTHON:-}" ] && [ -x "$HOME/.venvs/pyxis/bin/python" ] && py="$HOME/.venvs/pyxis/bin/python"
+if command -v flutter >/dev/null 2>&1; then
+  step "pyxis-ffi build" cargo build -p pyxis-ffi
+  target_dir="${CARGO_TARGET_DIR:-$(pwd)/target}"
+  if [ $windows -eq 1 ]; then
+    ffi_lib="$target_dir/debug/pyxis_ffi.dll"
+  elif [ "$(uname -s)" = "Darwin" ]; then
+    ffi_lib="$target_dir/debug/libpyxis_ffi.dylib"
+  else
+    ffi_lib="$target_dir/debug/libpyxis_ffi.so"
+  fi
+  step "flutter analyze" bash -c 'cd app && flutter analyze'
+  step "flutter test" bash -c "cd app && PYXIS_FFI_LIB=\"$ffi_lib\" flutter test"
+else
+  echo -e "\n==> flutter: skipped (flutter not on PATH)"
+fi
 
 if [ $quick -eq 0 ] && [ $windows -eq 0 ]; then
-  step "UI scenarios" "$py" crates/pyxis-app/ui-test/run_ui_tests.py
   if rustup target list --installed 2>/dev/null | grep -q aarch64-linux-android \
      && [ -n "${ANDROID_NDK_HOME:-${NDK_HOME:-}}" ]; then
     ndk="${ANDROID_NDK_HOME:-$NDK_HOME}"
@@ -37,7 +47,7 @@ if [ $quick -eq 0 ] && [ $windows -eq 0 ]; then
     export AR_aarch64_linux_android="$bin/llvm-ar"
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
     step "android core" cargo check --target aarch64-linux-android -p pyxis-core
-    step "android clippy" cargo clippy --target aarch64-linux-android -p pyxis-app --lib -- -D warnings
+    step "android clippy" cargo clippy --target aarch64-linux-android -p pyxis-ffi --lib -- -D warnings
   else
     echo -e "\n==> android: skipped (needs the aarch64-linux-android target and ANDROID_NDK_HOME)"
   fi
