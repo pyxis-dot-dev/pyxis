@@ -18,6 +18,7 @@ use crate::dto::{
     PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
+use crate::mpv_stream;
 use crate::providers::{FfiEventSink, build_providers};
 use flutter_rust_bridge::frb;
 use pyxis_service::panel::DragDropKind;
@@ -34,6 +35,13 @@ use std::time::Instant;
 pub struct PyxisHandle {
     service: Arc<AppService>,
     events: Arc<FfiEventSink>,
+    mpv_reg_id: u64,
+}
+
+impl Drop for PyxisHandle {
+    fn drop(&mut self) {
+        mpv_stream::unregister_service(self.mpv_reg_id);
+    }
 }
 
 /// Initializes the Rust backend, loads settings, and returns an opaque handle.
@@ -51,7 +59,12 @@ pub fn create_app(config_dir: Option<String>, data_dir: Option<String>) -> Pyxis
     );
     let service = AppService::new(providers);
     service.load_settings();
-    PyxisHandle { service, events }
+    let mpv_reg_id = mpv_stream::register_service(&service);
+    PyxisHandle {
+        service,
+        events,
+        mpv_reg_id,
+    }
 }
 
 /// Returns the Argon2 strength presets without running any benchmark.
@@ -133,11 +146,29 @@ impl PyxisHandle {
 
     /// Cleanly locks the vault, stops the loopback video server, and drops the event sink.
     pub fn shutdown(&self) {
+        mpv_stream::unregister_service(self.mpv_reg_id);
         let ending = self.service.begin_end_session();
         self.service.forget_picked_folder();
         ending.finish(&self.service, DrainOps::Yes);
         self.service.stop_video_server();
         self.events.clear_sink();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mpv_registry_id(&self) -> u64 {
+        self.mpv_reg_id
+    }
+
+    /// Registers the in-memory `pyxis://` custom stream protocol on a `libmpv`
+    /// instance (`mpv_stream_cb_add_ro`). Decrypted chunks flow straight from
+    /// `pyxis-core` into `libmpv` RAM with zero temp files and zero sockets.
+    #[frb(sync)]
+    pub fn attach_mpv_stream_protocol(
+        &self,
+        mpv_handle_addr: u64,
+        add_ro_fn_addr: u64,
+    ) -> Result<(), FfiError> {
+        mpv_stream::attach_protocol(self.mpv_reg_id, mpv_handle_addr, add_ro_fn_addr)
     }
 
     // ---- Platform, folders & vaults ----------------------------------------

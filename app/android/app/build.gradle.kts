@@ -10,7 +10,7 @@ val isPlayStoreBuild: Boolean =
 
 android {
     namespace = "dev.pyxis.app"
-    compileSdk = 35
+    compileSdk = 36
     ndkVersion = "27.2.12479018"
 
     compileOptions {
@@ -51,11 +51,9 @@ android {
     }
 }
 
-// Merge sideload all-files permissions manifest unless building for Play Store.
-if (!isPlayStoreBuild) {
-    android.sourceSets.getByName("debug").manifest.srcFile("src/sideload/AndroidManifest.xml")
-    android.sourceSets.getByName("profile").manifest.srcFile("src/sideload/AndroidManifest.xml")
-    android.sourceSets.getByName("release").manifest.srcFile("src/sideload/AndroidManifest.xml")
+// Strip sideload all-files permissions manifest when building for Play Store.
+if (isPlayStoreBuild) {
+    android.sourceSets.getByName("release").manifest.srcFile("src/playstore/AndroidManifest.xml")
 }
 
 kotlin {

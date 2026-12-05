@@ -9,6 +9,7 @@ import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `media_reply_to_bytes`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`
 
 /// Initializes the Rust backend, loads settings, and returns an opaque handle.
 ///
@@ -38,6 +39,14 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   });
 
   FfiAppInfo appInfo();
+
+  /// Registers the in-memory `pyxis://` custom stream protocol on a `libmpv`
+  /// instance (`mpv_stream_cb_add_ro`). Decrypted chunks flow straight from
+  /// `pyxis-core` into `libmpv` RAM with zero temp files and zero sockets.
+  void attachMpvStreamProtocol({
+    required BigInt mpvHandleAddr,
+    required BigInt addRoFnAddr,
+  });
 
   void cancelOperation();
 

@@ -6,8 +6,14 @@
     <!-- androidx.biometric pulls legacy USE_FINGERPRINT (Android 6-8); Pyxis requires Android 9+. -->
     <uses-permission android:name="android.permission.USE_FINGERPRINT" tools:node="remove" />
 
-    <!-- Localhost loopback video stream (Phase 3 Step 3a; removed in Step 3b). -->
-    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Vaults anywhere on the device (sideload build, docs/ANDROID.md).
+         Removed by src/playstore/AndroidManifest.xml when PYXIS_PLAY_STORE=1. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+
+    <!-- No INTERNET permission in release builds: Pyxis is 100% offline and video
+         streams directly in memory via libmpv mpv_stream_cb_add_ro. -->
 
     <application
         android:label="Pyxis"
@@ -18,8 +24,7 @@
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:requestLegacyExternalStorage="${pyxisLegacyExternalStorage}"
-        android:usesCleartextTraffic="false"
-        android:networkSecurityConfig="@xml/network_security_config">
+        android:usesCleartextTraffic="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"

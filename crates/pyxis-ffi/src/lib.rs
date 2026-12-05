@@ -5,4 +5,5 @@ pub mod android_jni;
 pub mod api;
 pub mod dto;
 mod frb_generated;
+mod mpv_stream;
 mod providers;
