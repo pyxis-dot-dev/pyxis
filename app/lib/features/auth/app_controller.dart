@@ -98,6 +98,17 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
+  void setError(Object raw) {
+    error = PyxisUiError.from(raw);
+    notifyListeners();
+  }
+
+  void discardSharedFiles() {
+    backend.discardShared();
+    sharedWaitingCount = 0;
+    notifyListeners();
+  }
+
   void setStatusBanner(String? message) {
     statusBanner = message;
     notifyListeners();

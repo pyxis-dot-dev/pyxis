@@ -1,0 +1,167 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/features/browser/vault_shell.dart';
+import 'package:pyxis/features/browser/vault_tree.dart';
+
+import 'fake_backend.dart';
+
+void main() {
+  final sampleList = FfiEntryList(
+    entries: [
+      FfiEntryInfo(
+        id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        name: 'img10.jpg',
+        size: BigInt.from(2000),
+        kind: 'image',
+        tags: const ['Beach'],
+      ),
+      FfiEntryInfo(
+        id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        name: 'img2.jpg',
+        size: BigInt.from(500),
+        kind: 'image',
+        tags: const ['Beach', 'Family'],
+      ),
+      FfiEntryInfo(
+        id: 'cccccccccccccccccccccccccccccccc',
+        name: 'Trips/Paris/eiffel.jpg',
+        size: BigInt.from(4000),
+        kind: 'image',
+        tags: const ['Travel'],
+      ),
+      FfiEntryInfo(
+        id: 'dddddddddddddddddddddddddddddddd',
+        name: 'Trips/clip.mp4',
+        size: BigInt.from(9000),
+        kind: 'video',
+        tags: const [],
+      ),
+    ],
+    folders: const ['EmptyDir', 'Trips/Paris'],
+    tags: [
+      FfiTagCount(name: 'Beach', count: BigInt.from(2)),
+      FfiTagCount(name: 'Family', count: BigInt.from(1)),
+      FfiTagCount(name: 'Travel', count: BigInt.from(1)),
+    ],
+    tagsReadOnly: false,
+  );
+
+  group('Slice 2 vault_tree pure logic', () {
+    test('lists top-level folders first (including empty folders) then natural-sorted files', () {
+      final items = listBrowserItems(list: sampleList, folder: '');
+      expect(items.map((i) => i.name).toList(), [
+        'EmptyDir',
+        'Trips',
+        'img2.jpg',
+        'img10.jpg',
+      ]);
+      expect(items[0].isFolder, isTrue);
+      expect(items[0].fileCount, 0);
+      expect(items[1].isFolder, isTrue);
+      expect(items[1].fileCount, 2);
+    });
+
+    test('nested folder listing, breadcrumbs, and parentFolderOf work accurately', () {
+      final items = listBrowserItems(list: sampleList, folder: 'Trips');
+      expect(items.map((i) => i.name).toList(), ['Paris', 'clip.mp4']);
+      expect(
+        breadcrumbsOf('Trips/Paris').map((c) => c.label).toList(),
+        ['Vault', 'Trips', 'Paris'],
+      );
+      expect(parentFolderOf('Trips/Paris'), 'Trips');
+      expect(parentFolderOf('Trips'), '');
+    });
+
+    test('search and tag filters work case-insensitively across whole vault or folder', () {
+      final bySearch = listBrowserItems(
+        list: sampleList,
+        folder: '',
+        search: 'EIFFEL',
+        searchWholeVault: true,
+      );
+      expect(bySearch.length, 1);
+      expect(bySearch.first.name, 'eiffel.jpg');
+
+      final byTag = listBrowserItems(
+        list: sampleList,
+        folder: '',
+        activeTags: {'beach', 'family'},
+      );
+      expect(byTag.map((i) => i.name).toList(), ['img2.jpg']);
+    });
+
+    test('imagesInScope respects recursive vs folder-only and path order', () {
+      final topOnly = imagesInScope(sampleList, folder: '', recursive: false);
+      expect(topOnly.map((e) => e.name).toList(), ['img2.jpg', 'img10.jpg']);
+
+      final recursive = imagesInScope(sampleList, folder: '', recursive: true);
+      expect(recursive.map((e) => e.name).toList(), [
+        'img2.jpg',
+        'img10.jpg',
+        'Trips/Paris/eiffel.jpg',
+      ]);
+    });
+  });
+
+  group('Slice 2 VaultShell widget tests', () {
+    testWidgets('navigates folders, filters by search, selects and deletes entries', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      final backend = FakePyxisBackend(
+        initialEntries: sampleList.entries,
+        initialFolders: sampleList.folders,
+      );
+      final app = PyxisAppController(backend);
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      final browser = BrowserController(app);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: ListenableBuilder(
+            listenable: Listenable.merge([app, browser]),
+            builder: (_, _) => VaultShell(app: app, browser: browser),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Desktop sidebar + top-level files visible.
+      expect(find.text('img2.jpg'), findsOneWidget);
+      expect(find.text('img10.jpg'), findsOneWidget);
+
+      // Search narrows results.
+      await tester.enterText(find.byType(TextField).first, 'eiffel');
+      await tester.pumpAndSettle();
+      expect(find.text('eiffel.jpg'), findsOneWidget);
+      expect(find.text('img2.jpg'), findsNothing);
+
+      // Clear search and select an item -> bulk action bar appears -> delete works.
+      browser.setSearch('');
+      await tester.pumpAndSettle();
+      browser.toggleSelect('e:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+      await tester.pumpAndSettle();
+      expect(find.text('1 selected'), findsOneWidget);
+
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('img2.jpg'), findsNothing);
+      expect(find.text('img10.jpg'), findsOneWidget);
+
+      browser.dispose();
+      app.dispose();
+    });
+  });
+}

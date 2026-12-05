@@ -1,0 +1,730 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
+import 'package:pyxis/core/format.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/features/browser/browser_dialogs.dart';
+import 'package:pyxis/features/browser/browser_sidebar.dart';
+import 'package:pyxis/features/browser/vault_tree.dart';
+
+/// Main unlocked vault screen combining adaptive desktop/mobile navigation,
+/// search/sort/view controls, import/share/progress banners, bulk file actions,
+/// and the customizable grid/list content body.
+class VaultShell extends StatefulWidget {
+  const VaultShell({
+    super.key,
+    required this.app,
+    required this.browser,
+    this.onOpenImage,
+    this.onOpenVideo,
+    this.onStartSlideshow,
+    this.onOpenSettings,
+    this.onOpenContainerTools,
+    this.galleryBuilder,
+  });
+
+  final PyxisAppController app;
+  final BrowserController browser;
+  final void Function(FfiEntryInfo entry)? onOpenImage;
+  final void Function(FfiEntryInfo entry)? onOpenVideo;
+  final VoidCallback? onStartSlideshow;
+  final VoidCallback? onOpenSettings;
+  final VoidCallback? onOpenContainerTools;
+  final Widget Function(BuildContext context, List<BrowserItem> items)? galleryBuilder;
+
+  @override
+  State<VaultShell> createState() => _VaultShellState();
+}
+
+class _VaultShellState extends State<VaultShell> {
+  final TextEditingController _searchCtrl = TextEditingController();
+  final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _onAddFiles() async {
+    final res = await widget.browser.startAddFiles();
+    if (!mounted) return;
+    await handlePendingImportResult(context, widget.browser, res);
+  }
+
+  Future<void> _onAddFolder() async {
+    final res = await widget.browser.startAddFolder();
+    if (!mounted) return;
+    await handlePendingImportResult(context, widget.browser, res);
+  }
+
+  Future<void> _onImportShared() async {
+    final res = await widget.browser.startImportShared();
+    if (!mounted) return;
+    await handlePendingImportResult(context, widget.browser, res);
+  }
+
+  void _onActivateItem(BrowserItem item) {
+    if (item.isFolder) {
+      widget.browser.navigateTo(item.path);
+      return;
+    }
+    final entry = item.entry!;
+    if (entry.kind == 'image') {
+      widget.onOpenImage?.call(entry);
+    } else if (entry.kind == 'video') {
+      widget.onOpenVideo?.call(entry);
+    } else {
+      widget.browser.toggleSelect(item.selectionKey);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = widget.app;
+    final browser = widget.browser;
+    final isMobile = PyxisBreakpoints.isMobile(context);
+    final items = browser.visibleItems;
+    final features = app.vaultInfo?.features;
+    final readOnly = app.vaultInfo?.readOnly ?? false;
+    final crumbs = breadcrumbsOf(browser.currentFolder);
+
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => app.autoLock.recordActivity(),
+      child: Scaffold(
+        key: _scaffoldKey,
+        drawer: isMobile
+            ? Drawer(
+                backgroundColor: PyxisColors.panel,
+                child: SafeArea(
+                  child: BrowserSidebar(
+                    browser: browser,
+                    onNavigateDone: () => Navigator.of(context).pop(),
+                  ),
+                ),
+              )
+            : null,
+        appBar: AppBar(
+          leading: IconButton(
+            icon: const PyxisIcon('panel-left', size: 20),
+            tooltip: isMobile ? 'Folders & tags' : 'Toggle sidebar',
+            onPressed: () {
+              if (isMobile) {
+                _scaffoldKey.currentState?.openDrawer();
+              } else {
+                browser.toggleSidebar();
+              }
+            },
+          ),
+          titleSpacing: 4,
+          title: Row(
+            children: [
+              const PyxisLogo(size: 24),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  app.pendingFolder?.path ?? 'Vault',
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                ),
+              ),
+              if (readOnly) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: PyxisColors.warning.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: PyxisColors.warning.withValues(alpha: 0.5),
+                    ),
+                  ),
+                  child: const Text(
+                    'Read-only',
+                    style: TextStyle(fontSize: 11, color: PyxisColors.warning),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            if (!readOnly && (features?.import_ ?? true))
+              PopupMenuButton<String>(
+                tooltip: 'Add to vault',
+                icon: const PyxisIcon('plus', size: 20),
+                onSelected: (v) {
+                  if (v == 'files') unawaited(_onAddFiles());
+                  if (v == 'folder') unawaited(_onAddFolder());
+                  if (v == 'mkdir') unawaited(showNewFolderDialog(context, browser));
+                },
+                itemBuilder: (_) => [
+                  const PopupMenuItem(value: 'files', child: Text('Add files…')),
+                  if (app.platformInfo.addFolder)
+                    const PopupMenuItem(value: 'folder', child: Text('Add folder…')),
+                  if (features?.folders ?? true)
+                    const PopupMenuItem(value: 'mkdir', child: Text('New folder…')),
+                ],
+              ),
+            if (widget.onStartSlideshow != null)
+              IconButton(
+                icon: const PyxisIcon('play', size: 19),
+                tooltip: 'Start slideshow',
+                onPressed: widget.onStartSlideshow,
+              ),
+            if (widget.onOpenContainerTools != null)
+              IconButton(
+                icon: const PyxisIcon('info', size: 19),
+                tooltip: 'Vault info & maintenance',
+                onPressed: widget.onOpenContainerTools,
+              ),
+            if (widget.onOpenSettings != null)
+              IconButton(
+                icon: const PyxisIcon('settings', size: 19),
+                tooltip: 'Settings',
+                onPressed: widget.onOpenSettings,
+              ),
+            IconButton(
+              icon: const PyxisIcon('lock', size: 19, color: PyxisColors.accent),
+              tooltip: 'Lock vault',
+              onPressed: () => unawaited(app.lockVault()),
+            ),
+          ],
+        ),
+        body: Stack(
+          children: [
+            Column(
+              children: [
+                // Auto-lock countdown warning
+                ListenableBuilder(
+                  listenable: app.autoLock,
+                  builder: (_, _) {
+                    if (!app.autoLock.isWarning) return const SizedBox.shrink();
+                    return Material(
+                      color: PyxisColors.warning.withValues(alpha: 0.16),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Locking in ${app.autoLock.countdownText} due to inactivity.',
+                                style: const TextStyle(color: PyxisColors.warning),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: app.autoLock.recordActivity,
+                              child: const Text('Stay unlocked'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                // Progress bar
+                if (app.progress != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    color: PyxisColors.panel,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                app.progress!.label,
+                                style: const TextStyle(fontSize: 13),
+                              ),
+                              const SizedBox(height: 4),
+                              LinearProgressIndicator(value: app.progress!.fraction),
+                            ],
+                          ),
+                        ),
+                        if (app.progress!.cancellable) ...[
+                          const SizedBox(width: 12),
+                          OutlinedButton(
+                            onPressed: app.cancelOperation,
+                            child: const Text('Cancel'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                // Android shared inbox waiting banner
+                if (app.sharedWaitingCount > 0)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    color: PyxisColors.accent.withValues(alpha: 0.14),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '${plural(app.sharedWaitingCount, 'shared file')} ready to encrypt into this folder.',
+                          ),
+                        ),
+                        FilledButton(
+                          onPressed: _onImportShared,
+                          child: const Text('Import here'),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: app.discardSharedFiles,
+                          child: const Text('Discard'),
+                        ),
+                      ],
+                    ),
+                  ),
+                // Error or toast banner
+                if (app.error != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                    child: PyxisErrorBanner(
+                      error: app.error!,
+                      onDismiss: app.clearError,
+                    ),
+                  ),
+                if (browser.toast != null)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 6,
+                    ),
+                    color: PyxisColors.panel2,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            browser.toast!,
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                        ),
+                        if (browser.lastUndo != null)
+                          TextButton(
+                            onPressed: browser.undoLast,
+                            child: const Text('Undo'),
+                          ),
+                        IconButton(
+                          icon: const PyxisIcon('x', size: 15),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => browser.setToast(null),
+                        ),
+                      ],
+                    ),
+                  ),
+                // Sub-toolbar: breadcrumbs, search, sort, view mode
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  decoration: const BoxDecoration(
+                    border: Border(bottom: BorderSide(color: PyxisColors.line)),
+                  ),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      // Breadcrumbs
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (var i = 0; i < crumbs.length; i++) ...[
+                            if (i > 0)
+                              const Padding(
+                                padding: EdgeInsets.symmetric(horizontal: 2),
+                                child: PyxisIcon(
+                                  'chevron-right',
+                                  size: 14,
+                                  color: PyxisColors.muted,
+                                ),
+                              ),
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 6),
+                                minimumSize: const Size(0, 32),
+                              ),
+                              onPressed: () => browser.navigateTo(crumbs[i].path),
+                              child: Text(
+                                crumbs[i].label,
+                                style: TextStyle(
+                                  color: i == crumbs.length - 1
+                                      ? PyxisColors.text
+                                      : PyxisColors.muted,
+                                  fontWeight: i == crumbs.length - 1
+                                      ? FontWeight.w600
+                                      : FontWeight.w400,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      // Search field
+                      SizedBox(
+                        width: isMobile ? 180 : 240,
+                        child: TextField(
+                          controller: _searchCtrl,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            hintText: browser.searchWholeVault
+                                ? 'Search vault…'
+                                : 'Search folder…',
+                            prefixIcon: const Padding(
+                              padding: EdgeInsets.all(10),
+                              child: PyxisIcon('search', size: 15, color: PyxisColors.muted),
+                            ),
+                            suffixIcon: browser.searchQuery.isNotEmpty
+                                ? IconButton(
+                                    icon: const PyxisIcon('x', size: 14),
+                                    onPressed: () {
+                                      _searchCtrl.clear();
+                                      browser.setSearch('');
+                                    },
+                                  )
+                                : null,
+                          ),
+                          onChanged: browser.setSearch,
+                        ),
+                      ),
+                      // Sort menu
+                      PopupMenuButton<SortKey>(
+                        tooltip: 'Sort',
+                        onSelected: browser.setSort,
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(value: SortKey.name, child: Text('Sort by Name')),
+                          PopupMenuItem(value: SortKey.size, child: Text('Sort by Size')),
+                          PopupMenuItem(value: SortKey.type, child: Text('Sort by Type')),
+                        ],
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: PyxisColors.panel,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: PyxisColors.line),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const PyxisIcon('arrow-up-down', size: 14),
+                              const SizedBox(width: 6),
+                              Text(
+                                '${browser.sortKey.name} ${browser.sortDir == SortDir.asc ? '↑' : '↓'}',
+                                style: const TextStyle(fontSize: 13),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      // Grid / List toggle
+                      SegmentedButton<ViewMode>(
+                        showSelectedIcon: false,
+                        segments: const [
+                          ButtonSegment(
+                            value: ViewMode.grid,
+                            icon: PyxisIcon('layout-grid', size: 15),
+                            tooltip: 'Grid view',
+                          ),
+                          ButtonSegment(
+                            value: ViewMode.list,
+                            icon: PyxisIcon('list', size: 15),
+                            tooltip: 'List view',
+                          ),
+                        ],
+                        selected: {browser.viewMode},
+                        onSelectionChanged: (s) => browser.setViewMode(s.first),
+                      ),
+                    ],
+                  ),
+                ),
+                // Selection action bar
+                if (browser.hasSelection)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    color: PyxisColors.panel2,
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          '${browser.selectionCount} selected',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        TextButton(
+                          onPressed: browser.selectAllVisible,
+                          child: const Text('Select all'),
+                        ),
+                        if (!readOnly && browser.selectionCount == 1 && (features?.rename ?? true))
+                          OutlinedButton.icon(
+                            icon: const PyxisIcon('pencil', size: 14),
+                            label: const Text('Rename'),
+                            onPressed: () {
+                              final selected = browser.selectedItems;
+                              if (selected.length == 1) {
+                                unawaited(
+                                  showRenameDialog(context, browser, selected.first),
+                                );
+                              }
+                            },
+                          ),
+                        if (!readOnly && (features?.moveCopy ?? true)) ...[
+                          OutlinedButton.icon(
+                            icon: const PyxisIcon('folder-input', size: 14),
+                            label: const Text('Move'),
+                            onPressed: () => unawaited(
+                              showMoveOrCopyDialog(
+                                context,
+                                browser,
+                                op: FfiOpKind.move,
+                              ),
+                            ),
+                          ),
+                          OutlinedButton.icon(
+                            icon: const PyxisIcon('copy', size: 14),
+                            label: const Text('Copy'),
+                            onPressed: () => unawaited(
+                              showMoveOrCopyDialog(
+                                context,
+                                browser,
+                                op: FfiOpKind.copy,
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (!readOnly && (features?.tags ?? true))
+                          OutlinedButton.icon(
+                            icon: const PyxisIcon('tag', size: 14),
+                            label: const Text('Tag'),
+                            onPressed: () => unawaited(
+                              showAddTagDialog(context, browser),
+                            ),
+                          ),
+                        if (app.platformInfo.export_ || app.platformInfo.saveToDevice)
+                          OutlinedButton.icon(
+                            icon: const PyxisIcon('folder-up', size: 14),
+                            label: Text(
+                              app.platformInfo.saveToDevice ? 'Save to device' : 'Export',
+                            ),
+                            onPressed: browser.exportSelected,
+                          ),
+                        if (!readOnly && (features?.delete ?? true))
+                          OutlinedButton.icon(
+                            icon: const PyxisIcon(
+                              'trash-2',
+                              size: 14,
+                              color: PyxisColors.danger,
+                            ),
+                            label: const Text(
+                              'Delete',
+                              style: TextStyle(color: PyxisColors.danger),
+                            ),
+                            onPressed: () => unawaited(
+                              showDeleteConfirmDialog(context, browser),
+                            ),
+                          ),
+                        IconButton(
+                          icon: const PyxisIcon('x', size: 16),
+                          tooltip: 'Clear selection',
+                          onPressed: browser.clearSelection,
+                        ),
+                      ],
+                    ),
+                  ),
+                // Main body: desktop sidebar + browser content
+                Expanded(
+                  child: Row(
+                    children: [
+                      if (!isMobile && browser.sidebarVisible)
+                        BrowserSidebar(browser: browser),
+                      Expanded(
+                        child: items.isEmpty
+                            ? _EmptyBrowserView(
+                                hasFilters: browser.searchQuery.isNotEmpty ||
+                                    browser.activeTags.isNotEmpty,
+                                onClearFilters: () {
+                                  _searchCtrl.clear();
+                                  browser.setSearch('');
+                                  browser.clearTagFilters();
+                                },
+                                onAddFiles: !readOnly ? _onAddFiles : null,
+                              )
+                            : (widget.galleryBuilder != null
+                                ? widget.galleryBuilder!(context, items)
+                                : _DefaultItemList(
+                                    items: items,
+                                    browser: browser,
+                                    onActivate: _onActivateItem,
+                                  )),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            // Drag-and-drop overlay
+            if (app.dropOverlayVisible)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: Container(
+                    color: PyxisColors.overlay,
+                    alignment: Alignment.center,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 28,
+                        vertical: 22,
+                      ),
+                      decoration: BoxDecoration(
+                        color: PyxisColors.panel,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: app.dropAccepted
+                              ? PyxisColors.accent
+                              : PyxisColors.danger,
+                          width: 2,
+                        ),
+                      ),
+                      child: Text(
+                        app.dropAccepted
+                            ? 'Drop files to encrypt into "${browser.currentFolder.isEmpty ? 'Vault' : browser.currentFolder}"'
+                            : 'Unlock the vault before dropping files.',
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyBrowserView extends StatelessWidget {
+  const _EmptyBrowserView({
+    required this.hasFilters,
+    required this.onClearFilters,
+    this.onAddFiles,
+  });
+
+  final bool hasFilters;
+  final VoidCallback onClearFilters;
+  final VoidCallback? onAddFiles;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            PyxisIcon(
+              hasFilters ? 'search' : 'folder',
+              size: 40,
+              color: PyxisColors.muted,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              hasFilters ? 'No matching files.' : 'This folder is empty.',
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            if (hasFilters)
+              OutlinedButton(
+                onPressed: onClearFilters,
+                child: const Text('Clear filters'),
+              )
+            else if (onAddFiles != null)
+              FilledButton.icon(
+                onPressed: onAddFiles,
+                icon: const PyxisIcon('plus', size: 16, color: PyxisColors.onAccent),
+                label: const Text('Add files…'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DefaultItemList extends StatelessWidget {
+  const _DefaultItemList({
+    required this.items,
+    required this.browser,
+    required this.onActivate,
+  });
+
+  final List<BrowserItem> items;
+  final BrowserController browser;
+  final void Function(BrowserItem item) onActivate;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView.separated(
+      itemCount: items.length,
+      separatorBuilder: (_, _) => const Divider(height: 1),
+      itemBuilder: (context, idx) {
+        final item = items[idx];
+        final selected = browser.selectedKeys.contains(item.selectionKey);
+        final iconName = item.isFolder
+            ? 'folder-fill'
+            : switch (item.entry!.kind) {
+                'image' => 'image',
+                'video' => 'film',
+                _ => 'file',
+              };
+        return ListTile(
+          selected: selected,
+          selectedTileColor: PyxisColors.accent.withValues(alpha: 0.14),
+          leading: PyxisIcon(
+            iconName,
+            size: 20,
+            color: selected ? PyxisColors.accent : PyxisColors.muted,
+          ),
+          title: Text(item.name, overflow: TextOverflow.ellipsis),
+          subtitle: item.isFolder
+              ? Text(plural(item.fileCount, 'file'))
+              : Text(
+                  '${formatSize(item.entry!.size.toInt())}'
+                  '${item.entry!.tags.isNotEmpty ? ' · ${item.entry!.tags.join(', ')}' : ''}',
+                  style: const TextStyle(color: PyxisColors.muted, fontSize: 12),
+                ),
+          trailing: Checkbox(
+            value: selected,
+            onChanged: (_) => browser.toggleSelect(item.selectionKey),
+          ),
+          onTap: () => onActivate(item),
+          onLongPress: () => browser.toggleSelect(item.selectionKey),
+        );
+      },
+    );
+  }
+}
