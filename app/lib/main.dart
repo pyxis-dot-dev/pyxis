@@ -5,7 +5,19 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:pyxis/bridge/api.dart';
 import 'package:pyxis/bridge/dto.dart';
-import 'package:pyxis/media/media_session.dart';
+import 'package:pyxis/core/backend.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/auth/auth_screens.dart';
+import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/features/browser/vault_shell.dart';
+import 'package:pyxis/features/browser/vault_tree.dart';
+import 'package:pyxis/features/container/container_screen.dart';
+import 'package:pyxis/features/diagnostics/diagnostics_screen.dart';
+import 'package:pyxis/features/player/video_player_screen.dart';
+import 'package:pyxis/features/settings/settings_screen.dart';
+import 'package:pyxis/features/viewer/gallery_view.dart';
+import 'package:pyxis/features/viewer/photo_viewer.dart';
 import 'package:pyxis/platform/android_channel.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
 
@@ -17,86 +29,135 @@ Future<void> main() async {
       ? await PyxisAndroidChannel.getAppFilesDir()
       : null;
   final handle = createApp(configDir: androidDir, dataDir: androidDir);
-  runApp(PyxisApp(handle: handle));
+  runApp(PyxisApp(backend: FfiPyxisBackend(handle)));
 }
 
 class PyxisApp extends StatefulWidget {
-  const PyxisApp({super.key, this.handle});
+  const PyxisApp({super.key, required this.backend});
 
-  final PyxisHandle? handle;
+  final PyxisBackend backend;
 
   @override
   State<PyxisApp> createState() => _PyxisAppState();
 }
 
 class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
-  StreamSubscription<PyxisEvent>? _eventSub;
-  MediaSession? _mediaSession;
-  FfiAppInfo? _appInfo;
-  FfiPlatformInfo? _platformInfo;
-  String? _statusNote;
+  late final PyxisAppController _app;
+  late final BrowserController _browser;
+  AppScreen _lastScreen = AppScreen.start;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    final handle = widget.handle;
-    if (handle != null) {
-      _appInfo = handle.appInfo();
-      _platformInfo = handle.platformInfo();
-      _mediaSession = MediaSession(handle: handle);
-      _eventSub = handle.subscribeEvents().listen(_onEvent);
-      PyxisAndroidChannel.setOnShareReceived(() {
-        unawaited(handle.onAppResumed());
-      });
-    }
+    _app = PyxisAppController(widget.backend);
+    _browser = BrowserController(_app);
+    _app.addListener(_onScreenChanged);
+    PyxisAndroidChannel.setOnShareReceived(() {
+      unawaited(_app.onAppResumed());
+    });
   }
 
-  void _onEvent(PyxisEvent event) {
-    if (!mounted) return;
-    event.when(
-      progress: (label, done, total, cancellable) {
-        setState(() => _statusNote = '$label ($done / $total)');
-      },
-      windowHidden: () {},
-      lockedInBackground: () {
-        unawaited(_mediaSession?.onVaultLocked());
-        setState(() => _statusNote = 'Locked in background.');
-      },
-      fileDrop: (phase, count, accepted) {},
-      sharedWaiting: (count) {
-        setState(() => _statusNote = '$count shared file(s) waiting.');
-      },
-    );
+  void _onScreenChanged() {
+    if (_lastScreen == AppScreen.vault && _app.screen != AppScreen.vault) {
+      _browser.resetOnLock();
+    }
+    _lastScreen = _app.screen;
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final handle = widget.handle;
-    if (handle == null) return;
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      unawaited(handle.onAppPaused());
+      unawaited(_app.onAppPaused());
     } else if (state == AppLifecycleState.resumed) {
-      unawaited(handle.onAppResumed());
+      unawaited(_app.onAppResumed());
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    unawaited(_eventSub?.cancel());
-    final media = _mediaSession;
-    _mediaSession = null;
-    if (media != null) {
-      unawaited(media.dispose());
-    }
-    final handle = widget.handle;
-    if (handle != null) {
-      unawaited(handle.shutdown());
-    }
+    _app.removeListener(_onScreenChanged);
+    _browser.dispose();
+    _app.dispose();
+    unawaited(widget.backend.shutdown());
     super.dispose();
+  }
+
+  void _push(BuildContext context, Widget page) {
+    unawaited(
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page)),
+    );
+  }
+
+  void _openImageViewer(
+    BuildContext context, {
+    FfiEntryInfo? entry,
+    bool startSlideshow = false,
+  }) {
+    final images = imagesInScope(
+      _browser.entryList,
+      folder: _browser.currentFolder,
+      recursive: _browser.searchWholeVault && _browser.searchQuery.isNotEmpty,
+    );
+    if (images.isEmpty) return;
+    final idx = entry == null
+        ? 0
+        : images.indexWhere((e) => e.id == entry.id).clamp(0, images.length - 1);
+    _push(
+      context,
+      PhotoViewerScreen(
+        app: _app,
+        images: images,
+        initialIndex: idx,
+        autoStartSlideshow: startSlideshow,
+        onExportEntry: _app.platformInfo.export_
+            ? (e) async {
+                final dest = await _app.backend.exportEntry(e.id);
+                if (dest != null) {
+                  _browser.setToast('Exported to $dest.');
+                }
+              }
+            : null,
+      ),
+    );
+  }
+
+  void _openVideoPlayer(BuildContext context, FfiEntryInfo entry) {
+    _push(
+      context,
+      VideoPlayerScreen(
+        app: _app,
+        entry: entry,
+        onExportEntry: _app.platformInfo.export_
+            ? (e) async {
+                final dest = await _app.backend.exportEntry(e.id);
+                if (dest != null) {
+                  _browser.setToast('Exported to $dest.');
+                }
+              }
+            : null,
+      ),
+    );
+  }
+
+  void _openSettings(BuildContext context) {
+    _push(
+      context,
+      SettingsScreen(
+        app: _app,
+        onOpenDiagnostics: () => _push(context, DiagnosticsScreen(app: _app)),
+      ),
+    );
+  }
+
+  void _openContainerTools(BuildContext context, {bool recoveryOnly = false}) {
+    _push(
+      context,
+      ContainerScreen(app: _app, recoveryOnly: recoveryOnly),
+    );
   }
 
   @override
@@ -104,38 +165,38 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     return MaterialApp(
       title: 'Pyxis',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark(useMaterial3: true),
-      home: Scaffold(
-        appBar: AppBar(title: const Text('Pyxis')),
-        body: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 480),
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Pyxis Vault',
-                    style: Theme.of(context).textTheme.headlineMedium,
-                  ),
-                  const SizedBox(height: 12),
-                  if (_appInfo != null)
-                    Text(
-                      'Version ${_appInfo!.version} (${_appInfo!.git}) — ${_appInfo!.license}',
-                    ),
-                  if (_platformInfo != null)
-                    Text('Platform: ${_platformInfo!.platform}'),
-                  if (_statusNote != null) ...[
-                    const SizedBox(height: 12),
-                    Text(_statusNote!),
-                  ],
-                ],
-              ),
+      theme: buildPyxisTheme(),
+      home: ListenableBuilder(
+        listenable: Listenable.merge([_app, _browser]),
+        builder: (context, _) => switch (_app.screen) {
+          AppScreen.start => StartScreen(
+            controller: _app,
+            onOpenSettings: () => _openSettings(context),
+          ),
+          AppScreen.unlock => UnlockScreen(
+            controller: _app,
+            onOpenRecover: () =>
+                _openContainerTools(context, recoveryOnly: true),
+          ),
+          AppScreen.create => CreateVaultScreen(controller: _app),
+          AppScreen.vault => VaultShell(
+            app: _app,
+            browser: _browser,
+            onOpenImage: (e) => _openImageViewer(context, entry: e),
+            onOpenVideo: (e) => _openVideoPlayer(context, e),
+            onStartSlideshow: () =>
+                _openImageViewer(context, startSlideshow: true),
+            onOpenSettings: () => _openSettings(context),
+            onOpenContainerTools: () => _openContainerTools(context),
+            galleryBuilder: (ctx, items) => VaultGalleryView(
+              app: _app,
+              browser: _browser,
+              items: items,
+              onOpenImage: (e) => _openImageViewer(ctx, entry: e),
+              onOpenVideo: (e) => _openVideoPlayer(ctx, e),
             ),
           ),
-        ),
+        },
       ),
     );
   }

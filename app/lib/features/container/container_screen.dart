@@ -1,0 +1,461 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
+import 'package:pyxis/core/format.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+
+/// Vault container details, reserved-capacity growth, compaction, integrity
+/// check, and damaged-container recovery/salvage wizard.
+class ContainerScreen extends StatefulWidget {
+  const ContainerScreen({
+    super.key,
+    required this.app,
+    this.recoveryOnly = false,
+  });
+
+  final PyxisAppController app;
+  final bool recoveryOnly;
+
+  @override
+  State<ContainerScreen> createState() => _ContainerScreenState();
+}
+
+class _ContainerScreenState extends State<ContainerScreen> {
+  FfiVaultDetails? _details;
+  FfiCompactionPlan? _compactionPlan;
+  FfiCheckView? _checkReport;
+  FfiSalvageView? _salvageReport;
+  PyxisUiError? _error;
+  String? _status;
+  bool _loading = false;
+  bool _includePartial = false;
+  final TextEditingController _recoverPassCtrl = TextEditingController();
+  final TextEditingController _recoverNameCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.recoveryOnly) {
+      unawaited(_loadDetails());
+    }
+  }
+
+  @override
+  void dispose() {
+    _recoverPassCtrl.clear();
+    _recoverPassCtrl.dispose();
+    _recoverNameCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadDetails() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final details = await widget.app.backend.vaultDetails();
+      final compact = await widget.app.backend.containerCompactionPlan();
+      if (mounted) {
+        setState(() {
+          _details = details;
+          _compactionPlan = compact;
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = PyxisUiError.from(e));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _growContainer() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final cap = await widget.app.backend.growContainer();
+      await widget.app.refreshVault();
+      await _loadDetails();
+      if (mounted) {
+        setState(
+          () => _status =
+              'Container grown to ${formatSize(cap.reservedBytes.toInt())} (${cap.freePages} free pages).',
+        );
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = PyxisUiError.from(e));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _compactContainer() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final compacted = await widget.app.backend.compactContainer();
+      await widget.app.refreshVault();
+      await _loadDetails();
+      if (mounted) {
+        setState(
+          () => _status = compacted != null
+              ? 'Compacted container: freed ${formatSize(compacted.freedBytes.toInt())}.'
+              : 'Container is already at its smallest capacity bucket.',
+        );
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = PyxisUiError.from(e));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _runCheck() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final report = await widget.app.backend.checkContainer();
+      if (mounted) setState(() => _checkReport = report);
+    } catch (e) {
+      if (mounted) setState(() => _error = PyxisUiError.from(e));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _runRecover() async {
+    final pass = _recoverPassCtrl.text;
+    if (pass.isEmpty) {
+      setState(
+        () => _error = PyxisUiError(
+          code: 'invalid-input',
+          message: 'Enter a password for the recovered vault.',
+        ),
+      );
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      String? dest;
+      if (widget.app.platformInfo.platform == 'android') {
+        final name = _recoverNameCtrl.text.trim();
+        if (name.isEmpty) {
+          throw PyxisUiError(
+            code: 'invalid-input',
+            message: 'Enter a name for the recovered vault.',
+          );
+        }
+        dest = widget.app.backend.recoverDestFromName(name);
+      } else {
+        dest = await widget.app.backend.pickRecoverDest();
+      }
+      if (dest == null || dest.isEmpty) return;
+      final salvage = await widget.app.backend.recoverContainer(
+        dest: dest,
+        password: pass,
+        includePartial: _includePartial,
+      );
+      _recoverPassCtrl.clear();
+      if (mounted) {
+        setState(() {
+          _salvageReport = salvage;
+          _status =
+              'Recovered ${plural(salvage.recovered.length, 'file')} to ${salvage.dest}.';
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = PyxisUiError.from(e));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final details = _details;
+    final compact = _compactionPlan;
+    final readOnly = widget.app.vaultInfo?.readOnly ?? false;
+    final isAndroid = widget.app.platformInfo.platform == 'android';
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          widget.recoveryOnly
+              ? 'Check & Recover Vault'
+              : 'Vault Info & Maintenance',
+        ),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          if (_loading) const LinearProgressIndicator(),
+          if (_error != null) ...[
+            PyxisErrorBanner(
+              error: _error!,
+              onDismiss: () => setState(() => _error = null),
+            ),
+            const SizedBox(height: 14),
+          ],
+          if (_status != null) ...[
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: PyxisColors.success.withValues(alpha: 0.12),
+                border: Border.all(
+                  color: PyxisColors.success.withValues(alpha: 0.45),
+                ),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                _status!,
+                style: const TextStyle(color: PyxisColors.success),
+              ),
+            ),
+            const SizedBox(height: 14),
+          ],
+          if (!widget.recoveryOnly && details != null) ...[
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Vault details',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 10),
+                    _InfoRow('Folder', details.folder, monospace: true),
+                    _InfoRow('Cipher', details.algorithm),
+                    _InfoRow(
+                      'Argon2id KDF',
+                      '${details.kdfMemoryKib ~/ 1024} MiB · ${details.kdfIterations} passes · ${details.kdfParallelism} lane(s)'
+                          '${details.strength != null ? ' (${details.strength})' : ''}',
+                    ),
+                    if (details.reservedBytes != null)
+                      _InfoRow(
+                        'Reserved container size',
+                        formatSize(details.reservedBytes!.toInt()),
+                      ),
+                    if (details.pageCount != null && details.freePages != null)
+                      _InfoRow(
+                        'Container pages',
+                        '${details.freePages} free of ${details.pageCount} (${formatSize(details.pageSize ?? 0)} / page)',
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Container capacity',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        if (details.nextReservedBytes != null)
+                          OutlinedButton(
+                            onPressed: (_loading || readOnly) ? null : _growContainer,
+                            child: Text(
+                              'Grow to ${formatSize(details.nextReservedBytes!.toInt())}',
+                            ),
+                          ),
+                        OutlinedButton(
+                          onPressed: (_loading || readOnly || compact == null)
+                              ? null
+                              : _compactContainer,
+                          child: Text(
+                            compact != null
+                                ? 'Compact (save ${formatSize(compact.freedBytes.toInt())})'
+                                : 'Compact (already minimal)',
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+          ],
+          // Integrity check card
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Integrity check',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Verifies the vault header, both superblock slots, encrypted index, and every authenticated page.',
+                    style: TextStyle(color: PyxisColors.muted, fontSize: 13),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton(
+                    onPressed: _loading ? null : _runCheck,
+                    child: const Text('Run integrity check'),
+                  ),
+                  if (_checkReport != null) ...[
+                    const SizedBox(height: 14),
+                    _InfoRow(
+                      'Overall status',
+                      _checkReport!.fullyOk ? 'Healthy (all authentic)' : 'Issues found',
+                    ),
+                    _InfoRow('Header', _checkReport!.headerOk ? 'OK' : 'Damaged'),
+                    _InfoRow('Index', _checkReport!.indexOk ? 'OK' : 'Damaged'),
+                    _InfoRow(
+                      'Healthy files',
+                      '${_checkReport!.healthy.length}',
+                    ),
+                    _InfoRow(
+                      'Partial files',
+                      '${_checkReport!.partial.length}',
+                    ),
+                    _InfoRow(
+                      'Damaged files',
+                      '${_checkReport!.damaged.length}',
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          // Recovery / salvage card
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Recover into a new vault',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Copies all authentic files from this container into a brand-new encrypted vault without modifying the original.',
+                    style: TextStyle(color: PyxisColors.muted, fontSize: 13),
+                  ),
+                  const SizedBox(height: 12),
+                  if (isAndroid) ...[
+                    TextField(
+                      controller: _recoverNameCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'New recovered vault name',
+                        hintText: 'Recovered',
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  TextField(
+                    controller: _recoverPassCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Password for the new recovered vault',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: _includePartial,
+                    onChanged: (v) =>
+                        setState(() => _includePartial = v ?? false),
+                    title: const Text('Include partially authentic files'),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton(
+                    onPressed: _loading ? null : _runRecover,
+                    child: Text(
+                      isAndroid
+                          ? 'Recover into new vault'
+                          : 'Choose destination & recover…',
+                    ),
+                  ),
+                  if (_salvageReport != null) ...[
+                    const SizedBox(height: 12),
+                    _InfoRow('Destination', _salvageReport!.dest, monospace: true),
+                    _InfoRow(
+                      'Recovered',
+                      '${_salvageReport!.recovered.length}',
+                    ),
+                    _InfoRow(
+                      'Partial recovered',
+                      '${_salvageReport!.partialRecovered.length}',
+                    ),
+                    _InfoRow('Lost', '${_salvageReport!.lost.length}'),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InfoRow extends StatelessWidget {
+  const _InfoRow(this.label, this.value, {this.monospace = false});
+
+  final String label;
+  final String value;
+  final bool monospace;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 150,
+            child: Text(
+              label,
+              style: const TextStyle(color: PyxisColors.muted, fontSize: 13),
+            ),
+          ),
+          Expanded(
+            child: SelectableText(
+              value,
+              style: TextStyle(
+                fontFamily: monospace ? 'monospace' : null,
+                fontSize: 13,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

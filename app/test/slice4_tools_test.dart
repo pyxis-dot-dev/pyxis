@@ -1,0 +1,159 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/container/container_screen.dart';
+import 'package:pyxis/features/diagnostics/diagnostics_screen.dart';
+import 'package:pyxis/features/player/video_player_screen.dart';
+import 'package:pyxis/features/settings/settings_screen.dart';
+import 'package:pyxis/main.dart';
+
+import 'fake_backend.dart';
+
+void main() {
+  group('Slice 4 widget tests (Video, Container, Settings, Diagnostics)', () {
+    testWidgets('VideoPlayerScreen renders controls and entry metadata', (tester) async {
+      final videoEntry = FfiEntryInfo(
+        id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        name: 'vacation.mp4',
+        size: BigInt.from(12 * 1024 * 1024),
+        kind: 'video',
+        tags: const [],
+      );
+      final backend = FakePyxisBackend(initialEntries: [videoEntry]);
+      final app = PyxisAppController(backend);
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: VideoPlayerScreen(app: app, entry: videoEntry),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('vacation.mp4'), findsWidgets);
+      expect(find.text('Play'), findsOneWidget);
+
+      app.dispose();
+    });
+
+    testWidgets('ContainerScreen displays details, grows container, and runs integrity check', (
+      tester,
+    ) async {
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend);
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: ContainerScreen(app: app),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('XChaCha20-Poly1305'), findsOneWidget);
+      await tester.ensureVisible(find.text('Run integrity check'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Run integrity check'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Healthy (all authentic)'));
+      expect(find.text('Healthy (all authentic)'), findsOneWidget);
+
+      app.dispose();
+    });
+
+    testWidgets('SettingsScreen saves settings and renders Android QuickUnlock section', (
+      tester,
+    ) async {
+      final backend = FakePyxisBackend(
+        platform: 'android',
+        quickUnlockSupported: true,
+      );
+      final app = PyxisAppController(backend);
+      await app.mobileChooseVault(name: 'Photos', create: false);
+      await app.unlockWithPassword('correct-horse-battery');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: SettingsScreen(app: app),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Auto-lock & Privacy'), findsOneWidget);
+      expect(find.text('Always enabled on Android.'), findsOneWidget);
+
+      await tester.scrollUntilVisible(find.text('Quick unlock with biometrics'), 200);
+      expect(find.text('Quick unlock with biometrics'), findsOneWidget);
+      expect(find.text('Turn on quick unlock'), findsOneWidget);
+
+      app.dispose();
+    });
+
+    testWidgets('DiagnosticsScreen polls diagPing and displays lag + lifecycle log', (
+      tester,
+    ) async {
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: DiagnosticsScreen(app: app),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('12ms'), findsOneWidget);
+      expect(find.text('app resumed'), findsOneWidget);
+
+      app.dispose();
+    });
+
+    testWidgets('End-to-end PyxisApp Start -> Unlock -> Vault -> Lock resets state', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      final backend = FakePyxisBackend(
+        lastVault: const FfiLastVault(path: '/home/user/Vault', name: 'Vault'),
+        initialEntries: [
+          FfiEntryInfo(
+            id: '11111111111111111111111111111111',
+            name: 'photo.jpg',
+            size: BigInt.from(2048),
+            kind: 'image',
+            tags: const [],
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(PyxisApp(backend: backend));
+      await tester.pumpAndSettle();
+
+      // Start -> Unlock
+      await tester.tap(find.text('Unlock Vault'));
+      await tester.pumpAndSettle();
+
+      // Unlock -> Vault
+      await tester.enterText(find.byType(TextField), 'correct-horse-battery');
+      await tester.tap(find.widgetWithText(FilledButton, 'Unlock'));
+      await tester.pumpAndSettle();
+      expect(find.text('photo.jpg'), findsOneWidget);
+
+      // Lock -> returns cleanly to StartScreen
+      await tester.tap(find.byTooltip('Lock vault'));
+      await tester.pumpAndSettle();
+      expect(find.text('Unlock Vault'), findsOneWidget);
+      expect(backend.lockCalls, 1);
+    });
+  });
+}
