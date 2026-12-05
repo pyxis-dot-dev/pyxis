@@ -1,0 +1,377 @@
+import 'dart:typed_data';
+
+import 'package:pyxis/bridge/api.dart';
+import 'package:pyxis/bridge/dto.dart';
+
+/// Abstract contract over `PyxisHandle` so UI slices can be tested cleanly in
+/// headless Flutter widget tests without loading the native shared library.
+abstract class PyxisBackend {
+  PyxisHandle? get rawHandle;
+
+  Stream<PyxisEvent> subscribeEvents();
+  FfiAppInfo appInfo();
+  FfiPlatformInfo platformInfo();
+  FfiStrengthChoices kdfPresets();
+  Future<List<FfiEstimate>> kdfBenchmark();
+
+  FfiSettingsView getSettings();
+  Future<FfiSettingsView> saveSettings(FfiSettingsInput input);
+  Future<FfiSettingsView> forgetLastVault();
+
+  Future<FfiFolderInfo?> pickFolder();
+  Future<FfiFolderInfo?> pickVault();
+  Future<FfiFolderInfo> selectFolderPath(String path);
+  Future<FfiFolderInfo> openLastVault();
+  Future<FfiFolderInfo> openKnownVault(String path);
+  Future<List<FfiVaultEntry>> mobileVaults();
+  Future<FfiFolderInfo> mobileChooseVault({
+    required String name,
+    required bool create,
+    String? place,
+  });
+  Future<FfiMoveResult?> moveVault(String vault);
+
+  Future<void> createVault({
+    required String password,
+    String? algorithm,
+    String? strength,
+    int? pageSize,
+    int? pageCount,
+  });
+  Future<void> unlock(String password);
+  Future<void> lock();
+  void cancelOperation();
+
+  Future<FfiVaultInfo> vaultInfo();
+  Future<FfiEntryList> listEntries();
+  Future<MediaBytes> getThumbnail(String id);
+  Future<MediaBytes> getImage(String id);
+  Future<String?> videoSource();
+  Future<String?> videoProblem(String id);
+  Future<void> saveVideoThumb(String id, Uint8List bytes);
+  Future<bool> generateVideoThumb(String id);
+
+  Future<FfiAddResult> addFiles({required String prefix, bool? wipe, bool? delete});
+  Future<FfiAddResult> addFolder({required String prefix, bool? wipe, bool? delete});
+  Future<FfiAddResult> importDropped({required String prefix, bool? wipe, bool? delete});
+  Future<FfiAddResult> confirmImport({required String token, required bool wipe, bool? delete});
+  Future<FfiAddResult> confirmContainerGrow(String token);
+  void discardImport(String token);
+  Future<int> sharedWaiting();
+  Future<FfiAddResult> importShared({required String prefix, bool? delete});
+  void discardShared();
+
+  Future<String?> exportEntry(String id);
+  Future<FfiSaveResult?> saveToDevice(List<FfiItemRef> items);
+
+  Future<FfiCheckResult> fmCheck(FfiOpRequest request);
+  Future<FfiOpResult> fmApply(FfiOpRequest request, Map<String, String>? decisions);
+  Future<FfiOpResult> fmUndo(List<FfiUndoItem> items);
+  Future<String> fmMkdir(String path);
+  Future<FfiDeleteResult> fmDelete(List<FfiItemRef> items);
+  Future<FfiExportResult?> fmExport(List<FfiItemRef> items);
+
+  Future<FfiTagChange> tagsAdd(List<FfiItemRef> items, String tag);
+  Future<FfiTagChange> tagsRemove(List<FfiItemRef> items, String tag);
+  Future<FfiTagChange> tagsRename(String from, String to);
+  Future<FfiTagChange> tagsDelete(String tag);
+
+  Future<FfiVaultSize> vaultSize();
+  Future<FfiVaultDetails> vaultDetails();
+  Future<FfiCapacityStatus> growContainer({int? pageCount});
+  Future<FfiCompactionPlan?> containerCompactionPlan();
+  Future<FfiCompactionPlan?> compactContainer();
+  Future<FfiCheckView> checkContainer();
+  Future<String?> pickRecoverDest();
+  String recoverDestFromName(String name);
+  Future<FfiSalvageView> recoverContainer({
+    required String dest,
+    required String password,
+    required bool includePartial,
+  });
+  Future<void> changePassword({
+    required String currentPassword,
+    required String newPassword,
+    String? strength,
+  });
+  Future<FfiRekeyResult> rekeyVault(String password);
+
+  Future<FfiQuickStatus> quickStatus();
+  Future<void> quickUnlock();
+  Future<void> quickEnable({
+    required String password,
+    String? preset,
+    FfiQuickPolicy? policy,
+    required bool autoPrompt,
+  });
+  Future<FfiQuickPolicyChange> quickSetPolicy({
+    String? preset,
+    FfiQuickPolicy? policy,
+    required bool autoPrompt,
+    String? password,
+  });
+  Future<void> quickDisable();
+  Future<void> quickLockRequirePassword();
+
+  Future<void> onAppPaused();
+  Future<int> onAppResumed();
+  void onWindowHidden();
+  void onDragDrop(String kind, List<String> paths);
+  void recordWatchdogProbe(int delayMs);
+  Future<FfiMainThreadLag> diagPing();
+  Future<void> shutdown();
+}
+
+/// Production backend backed by `flutter_rust_bridge` [PyxisHandle].
+class FfiPyxisBackend implements PyxisBackend {
+  FfiPyxisBackend(this._handle);
+
+  final PyxisHandle _handle;
+
+  @override
+  PyxisHandle get rawHandle => _handle;
+
+  @override
+  Stream<PyxisEvent> subscribeEvents() => _handle.subscribeEvents();
+  @override
+  FfiAppInfo appInfo() => _handle.appInfo();
+  @override
+  FfiPlatformInfo platformInfo() => _handle.platformInfo();
+  @override
+  FfiStrengthChoices kdfPresets() => kdfPresetsFn();
+  @override
+  Future<List<FfiEstimate>> kdfBenchmark() => _handle.kdfBenchmark();
+  @override
+  FfiSettingsView getSettings() => _handle.getSettings();
+  @override
+  Future<FfiSettingsView> saveSettings(FfiSettingsInput input) =>
+      _handle.saveSettings(settings: input);
+  @override
+  Future<FfiSettingsView> forgetLastVault() => _handle.forgetLastVault();
+  @override
+  Future<FfiFolderInfo?> pickFolder() => _handle.pickFolder();
+  @override
+  Future<FfiFolderInfo?> pickVault() => _handle.pickVault();
+  @override
+  Future<FfiFolderInfo> selectFolderPath(String path) =>
+      _handle.selectFolderPath(path: path);
+  @override
+  Future<FfiFolderInfo> openLastVault() => _handle.openLastVault();
+  @override
+  Future<FfiFolderInfo> openKnownVault(String path) =>
+      _handle.openKnownVault(path: path);
+  @override
+  Future<List<FfiVaultEntry>> mobileVaults() => _handle.mobileVaults();
+  @override
+  Future<FfiFolderInfo> mobileChooseVault({
+    required String name,
+    required bool create,
+    String? place,
+  }) => _handle.mobileChooseVault(name: name, create: create, place: place);
+  @override
+  Future<FfiMoveResult?> moveVault(String vault) =>
+      _handle.moveVault(vault: vault);
+  @override
+  Future<void> createVault({
+    required String password,
+    String? algorithm,
+    String? strength,
+    int? pageSize,
+    int? pageCount,
+  }) => _handle.createVault(
+    password: password,
+    algorithm: algorithm,
+    strength: strength,
+    pageSize: pageSize,
+    pageCount: pageCount,
+  );
+  @override
+  Future<void> unlock(String password) => _handle.unlock(password: password);
+  @override
+  Future<void> lock() => _handle.lock();
+  @override
+  void cancelOperation() => _handle.cancelOperation();
+  @override
+  Future<FfiVaultInfo> vaultInfo() => _handle.vaultInfo();
+  @override
+  Future<FfiEntryList> listEntries() => _handle.listEntries();
+  @override
+  Future<MediaBytes> getThumbnail(String id) => _handle.getThumbnail(id: id);
+  @override
+  Future<MediaBytes> getImage(String id) => _handle.getImage(id: id);
+  @override
+  Future<String?> videoSource() => _handle.videoSource();
+  @override
+  Future<String?> videoProblem(String id) => _handle.videoProblem(id: id);
+  @override
+  Future<void> saveVideoThumb(String id, Uint8List bytes) =>
+      _handle.saveVideoThumb(id: id, bytes: bytes);
+  @override
+  Future<bool> generateVideoThumb(String id) =>
+      _handle.generateVideoThumb(id: id);
+  @override
+  Future<FfiAddResult> addFiles({
+    required String prefix,
+    bool? wipe,
+    bool? delete,
+  }) => _handle.addFiles(prefix: prefix, wipe: wipe, delete: delete);
+  @override
+  Future<FfiAddResult> addFolder({
+    required String prefix,
+    bool? wipe,
+    bool? delete,
+  }) => _handle.addFolder(prefix: prefix, wipe: wipe, delete: delete);
+  @override
+  Future<FfiAddResult> importDropped({
+    required String prefix,
+    bool? wipe,
+    bool? delete,
+  }) => _handle.importDropped(prefix: prefix, wipe: wipe, delete: delete);
+  @override
+  Future<FfiAddResult> confirmImport({
+    required String token,
+    required bool wipe,
+    bool? delete,
+  }) => _handle.confirmImport(token: token, wipe: wipe, delete: delete);
+  @override
+  Future<FfiAddResult> confirmContainerGrow(String token) =>
+      _handle.confirmContainerGrow(token: token);
+  @override
+  void discardImport(String token) => _handle.discardImport(token: token);
+  @override
+  Future<int> sharedWaiting() async => (await _handle.sharedWaiting()).toInt();
+  @override
+  Future<FfiAddResult> importShared({required String prefix, bool? delete}) =>
+      _handle.importShared(prefix: prefix, delete: delete);
+  @override
+  void discardShared() => _handle.discardShared();
+  @override
+  Future<String?> exportEntry(String id) => _handle.exportEntry(id: id);
+  @override
+  Future<FfiSaveResult?> saveToDevice(List<FfiItemRef> items) =>
+      _handle.saveToDevice(items: items);
+  @override
+  Future<FfiCheckResult> fmCheck(FfiOpRequest request) =>
+      _handle.fmCheck(request: request);
+  @override
+  Future<FfiOpResult> fmApply(
+    FfiOpRequest request,
+    Map<String, String>? decisions,
+  ) => _handle.fmApply(request: request, decisions: decisions);
+  @override
+  Future<FfiOpResult> fmUndo(List<FfiUndoItem> items) =>
+      _handle.fmUndo(items: items);
+  @override
+  Future<String> fmMkdir(String path) => _handle.fmMkdir(path: path);
+  @override
+  Future<FfiDeleteResult> fmDelete(List<FfiItemRef> items) =>
+      _handle.fmDelete(items: items);
+  @override
+  Future<FfiExportResult?> fmExport(List<FfiItemRef> items) =>
+      _handle.fmExport(items: items);
+  @override
+  Future<FfiTagChange> tagsAdd(List<FfiItemRef> items, String tag) =>
+      _handle.tagsAdd(items: items, tag: tag);
+  @override
+  Future<FfiTagChange> tagsRemove(List<FfiItemRef> items, String tag) =>
+      _handle.tagsRemove(items: items, tag: tag);
+  @override
+  Future<FfiTagChange> tagsRename(String from, String to) =>
+      _handle.tagsRename(from: from, to: to);
+  @override
+  Future<FfiTagChange> tagsDelete(String tag) => _handle.tagsDelete(tag: tag);
+  @override
+  Future<FfiVaultSize> vaultSize() => _handle.vaultSize();
+  @override
+  Future<FfiVaultDetails> vaultDetails() => _handle.vaultDetails();
+  @override
+  Future<FfiCapacityStatus> growContainer({int? pageCount}) =>
+      _handle.growContainer(pageCount: pageCount);
+  @override
+  Future<FfiCompactionPlan?> containerCompactionPlan() =>
+      _handle.containerCompactionPlan();
+  @override
+  Future<FfiCompactionPlan?> compactContainer() => _handle.compactContainer();
+  @override
+  Future<FfiCheckView> checkContainer() => _handle.checkContainer();
+  @override
+  Future<String?> pickRecoverDest() => _handle.pickRecoverDest();
+  @override
+  String recoverDestFromName(String name) =>
+      _handle.recoverDestFromName(name: name);
+  @override
+  Future<FfiSalvageView> recoverContainer({
+    required String dest,
+    required String password,
+    required bool includePartial,
+  }) => _handle.recoverContainer(
+    dest: dest,
+    password: password,
+    includePartial: includePartial,
+  );
+  @override
+  Future<void> changePassword({
+    required String currentPassword,
+    required String newPassword,
+    String? strength,
+  }) => _handle.changePassword(
+    currentPassword: currentPassword,
+    newPassword: newPassword,
+    strength: strength,
+  );
+  @override
+  Future<FfiRekeyResult> rekeyVault(String password) =>
+      _handle.rekeyVault(password: password);
+  @override
+  Future<FfiQuickStatus> quickStatus() => _handle.quickStatus();
+  @override
+  Future<void> quickUnlock() => _handle.quickUnlock();
+  @override
+  Future<void> quickEnable({
+    required String password,
+    String? preset,
+    FfiQuickPolicy? policy,
+    required bool autoPrompt,
+  }) => _handle.quickEnable(
+    password: password,
+    preset: preset,
+    policy: policy,
+    autoPrompt: autoPrompt,
+  );
+  @override
+  Future<FfiQuickPolicyChange> quickSetPolicy({
+    String? preset,
+    FfiQuickPolicy? policy,
+    required bool autoPrompt,
+    String? password,
+  }) => _handle.quickSetPolicy(
+    preset: preset,
+    policy: policy,
+    autoPrompt: autoPrompt,
+    password: password,
+  );
+  @override
+  Future<void> quickDisable() => _handle.quickDisable();
+  @override
+  Future<void> quickLockRequirePassword() =>
+      _handle.quickLockRequirePassword();
+  @override
+  Future<void> onAppPaused() => _handle.onAppPaused();
+  @override
+  Future<int> onAppResumed() async => (await _handle.onAppResumed()).toInt();
+  @override
+  void onWindowHidden() => _handle.onWindowHidden();
+  @override
+  void onDragDrop(String kind, List<String> paths) =>
+      _handle.onDragDrop(kind: kind, paths: paths);
+  @override
+  void recordWatchdogProbe(int delayMs) =>
+      _handle.recordWatchdogProbe(delayMs: BigInt.from(delayMs));
+  @override
+  Future<FfiMainThreadLag> diagPing() => _handle.diagPing();
+  @override
+  Future<void> shutdown() => _handle.shutdown();
+}
+
+/// Wrapper so [FfiPyxisBackend] can invoke the top-level generated `kdfPresets()`.
+FfiStrengthChoices kdfPresetsFn() => kdfPresets();

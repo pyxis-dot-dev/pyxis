@@ -1,0 +1,141 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+/// Offered in Settings, in minutes (0 = off). Same list as Rust `config.rs`.
+const List<int> kAutoLockChoices = [0, 1, 5, 15, 30];
+
+/// Show the "locking soon" warning this long before locking (30 seconds).
+const int kWarnMs = 30000;
+
+enum IdlePhase { off, idle, warn, lock }
+
+class IdleSnapshot {
+  const IdleSnapshot(this.phase, this.leftMs);
+  final IdlePhase phase;
+  final int leftMs;
+}
+
+/// Pure auto-lock phase calculation (ported verbatim from `ui/idle.js`).
+IdleSnapshot idlePhase(int nowMs, int lastActivityMs, int minutes) {
+  if (minutes <= 0) return const IdleSnapshot(IdlePhase.off, -1);
+  final limit = minutes * 60000;
+  // Backward clock jump counts as activity: never lock due to negative idle time.
+  final idle = nowMs > lastActivityMs ? nowMs - lastActivityMs : 0;
+  final leftMs = limit - idle;
+  if (leftMs <= 0) return const IdleSnapshot(IdlePhase.lock, 0);
+  final warnThreshold = kWarnMs < (limit ~/ 2) ? kWarnMs : (limit ~/ 2);
+  if (leftMs <= warnThreshold) return IdleSnapshot(IdlePhase.warn, leftMs);
+  return IdleSnapshot(IdlePhase.idle, leftMs);
+}
+
+/// Whether the clock should be kept awake right now (ported from `ui/idle.js`).
+bool keepsAwake({
+  required bool busy,
+  required bool playing,
+  required bool playbackKeepsUnlocked,
+}) {
+  return busy || (playing && playbackKeepsUnlocked);
+}
+
+/// `"0:42"` style countdown text.
+String formatCountdown(int ms) {
+  final seconds = ms <= 0 ? 0 : (ms + 999) ~/ 1000;
+  final mins = seconds ~/ 60;
+  final secs = (seconds % 60).toString().padLeft(2, '0');
+  return '$mins:$secs';
+}
+
+/// Manages the 1-second idle auto-lock countdown while a vault is unlocked.
+class AutoLockController extends ChangeNotifier {
+  AutoLockController({
+    required this.onAutoLock,
+    int Function()? nowMs,
+  }) : _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch);
+
+  final Future<void> Function() onAutoLock;
+  final int Function() _nowMs;
+
+  Timer? _timer;
+  bool _unlocked = false;
+  int _minutes = 15;
+  bool _busy = false;
+  bool _playing = false;
+  bool _playbackKeepsUnlocked = true;
+  int _lastActivityMs = 0;
+  IdleSnapshot _snapshot = const IdleSnapshot(IdlePhase.off, -1);
+
+  IdleSnapshot get snapshot => _snapshot;
+  bool get isWarning => _snapshot.phase == IdlePhase.warn;
+  String get countdownText =>
+      _snapshot.leftMs >= 0 ? formatCountdown(_snapshot.leftMs) : '';
+
+  void configure({
+    required int autoLockMinutes,
+    required bool playbackKeepsUnlocked,
+  }) {
+    _minutes = autoLockMinutes;
+    _playbackKeepsUnlocked = playbackKeepsUnlocked;
+    tick();
+  }
+
+  void setUnlocked(bool unlocked) {
+    _unlocked = unlocked;
+    _timer?.cancel();
+    _timer = null;
+    if (unlocked) {
+      _lastActivityMs = _nowMs();
+      _snapshot = idlePhase(_lastActivityMs, _lastActivityMs, _minutes);
+      _timer = Timer.periodic(const Duration(seconds: 1), (_) => tick());
+    } else {
+      _snapshot = const IdleSnapshot(IdlePhase.off, -1);
+    }
+    notifyListeners();
+  }
+
+  void setBusy(bool busy) {
+    _busy = busy;
+    if (busy) recordActivity();
+  }
+
+  void setPlaying(bool playing) {
+    _playing = playing;
+    if (playing && _playbackKeepsUnlocked) recordActivity();
+  }
+
+  void recordActivity() {
+    if (!_unlocked) return;
+    _lastActivityMs = _nowMs();
+    final next = idlePhase(_lastActivityMs, _lastActivityMs, _minutes);
+    if (next.phase != _snapshot.phase || next.leftMs != _snapshot.leftMs) {
+      _snapshot = next;
+      notifyListeners();
+    }
+  }
+
+  /// Evaluates the countdown at the current clock time (public for unit tests).
+  void tick() {
+    if (!_unlocked) return;
+    final now = _nowMs();
+    if (keepsAwake(
+      busy: _busy,
+      playing: _playing,
+      playbackKeepsUnlocked: _playbackKeepsUnlocked,
+    )) {
+      _lastActivityMs = now;
+    }
+    final next = idlePhase(now, _lastActivityMs, _minutes);
+    _snapshot = next;
+    notifyListeners();
+    if (next.phase == IdlePhase.lock) {
+      setUnlocked(false);
+      unawaited(onAutoLock());
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+}

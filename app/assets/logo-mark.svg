@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="86 66 340 392" width="340" height="392" role="img" aria-label="Pyxis">
+<!-- The Pyxis gem without the dark app tile and glow, so it sits cleanly on any
+     background. Details are simplified for small sizes: slightly bolder facet
+     seams and a larger keyhole, with the tiny star dots left out. -->
+<defs>
+<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1e1b4b"/><stop offset="1" stop-color="#0b0e16"/></linearGradient>
+</defs>
+<polygon points="256,262 256,74 418.8,168" fill="#5eead4"/>
+<polygon points="256,262 418.8,168 418.8,356" fill="#a78bfa"/>
+<polygon points="256,262 418.8,356 256,450" fill="#8b5cf6"/>
+<polygon points="256,262 256,450 93.2,356" fill="#6d28d9"/>
+<polygon points="256,262 93.2,356 93.2,168" fill="#0d9488"/>
+<polygon points="256,262 93.2,168 256,74" fill="#2dd4bf"/>
+<g stroke="#0e121b" stroke-opacity="0.35" stroke-width="6" stroke-linecap="round">
+<line x1="256" y1="262" x2="256" y2="74"/><line x1="256" y1="262" x2="418.8" y2="168"/>
+<line x1="256" y1="262" x2="418.8" y2="356"/><line x1="256" y1="262" x2="256" y2="450"/>
+<line x1="256" y1="262" x2="93.2" y2="356"/><line x1="256" y1="262" x2="93.2" y2="168"/>
+</g>
+<path d="M232,276 A58,58 0 1 1 280,276 L300,356 H212 Z" fill="url(#sky)"/>
+<path d="M256,196 Q261,222 288,228 Q261,234 256,262 Q251,234 224,228 Q251,222 256,196 Z" fill="#e6e9f2"/>
+</svg>

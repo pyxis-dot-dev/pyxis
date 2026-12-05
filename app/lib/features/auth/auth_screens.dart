@@ -1,0 +1,759 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
+import 'package:pyxis/core/kdf_text.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+
+/// Start screen: Desktop vault/folder picker + Remembered last vault, or
+/// Android vault list + New/Open/Move vault controls.
+class StartScreen extends StatefulWidget {
+  const StartScreen({
+    super.key,
+    required this.controller,
+    this.onOpenSettings,
+  });
+
+  final PyxisAppController controller;
+  final VoidCallback? onOpenSettings;
+
+  @override
+  State<StartScreen> createState() => _StartScreenState();
+}
+
+class _StartScreenState extends State<StartScreen> {
+  final TextEditingController _newNameCtrl = TextEditingController();
+  String _mobilePlace = 'app';
+
+  @override
+  void dispose() {
+    _newNameCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _showCreateMobileVaultDialog() async {
+    _newNameCtrl.clear();
+    _mobilePlace = 'app';
+    final platform = widget.controller.platformInfo;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('New vault'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: _newNameCtrl,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: 'Vault name',
+                  hintText: 'Photos',
+                ),
+                onSubmitted: (_) => Navigator.of(ctx).pop(true),
+              ),
+              if (platform.vaultsAnywhere) ...[
+                const SizedBox(height: 14),
+                const Text(
+                  'Where to keep it',
+                  style: TextStyle(color: PyxisColors.muted, fontSize: 13),
+                ),
+                const SizedBox(height: 6),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'app', label: Text('Inside Pyxis')),
+                    ButtonSegment(value: 'folder', label: Text('Choose folder')),
+                  ],
+                  selected: {_mobilePlace},
+                  onSelectionChanged: (s) =>
+                      setDialogState(() => _mobilePlace = s.first),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Continue'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed == true) {
+      final name = _newNameCtrl.text.trim();
+      if (name.isNotEmpty) {
+        await widget.controller.mobileChooseVault(
+          name: name,
+          create: true,
+          place: _mobilePlace,
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final isAndroid = c.platformInfo.platform == 'android';
+    final lastVault = c.settings.lastVault;
+
+    return Scaffold(
+      appBar: AppBar(
+        actions: [
+          if (widget.onOpenSettings != null)
+            IconButton(
+              icon: const PyxisIcon('settings', size: 20),
+              tooltip: 'Settings & About',
+              onPressed: widget.onOpenSettings,
+            ),
+        ],
+      ),
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const PyxisLogo(size: 72),
+                const SizedBox(height: 14),
+                const Text(
+                  'Pyxis',
+                  style: TextStyle(
+                    fontSize: 32,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.5,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'Encrypted local photo and video vault',
+                  style: TextStyle(color: PyxisColors.muted),
+                  textAlign: TextAlign.center,
+                ),
+                if (c.statusBanner != null) ...[
+                  const SizedBox(height: 16),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: PyxisColors.panel,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: PyxisColors.line),
+                    ),
+                    child: Text(
+                      c.statusBanner!,
+                      style: const TextStyle(color: PyxisColors.text, fontSize: 13),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                ],
+                if (c.error != null) ...[
+                  const SizedBox(height: 16),
+                  PyxisErrorBanner(error: c.error!, onDismiss: c.clearError),
+                ],
+                const SizedBox(height: 24),
+                if (!isAndroid) ...[
+                  if (lastVault != null) ...[
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: c.busy ? null : c.openLastVault,
+                        icon: const PyxisIcon(
+                          'lock',
+                          size: 18,
+                          color: PyxisColors.onAccent,
+                        ),
+                        label: Text('Unlock ${lastVault.name}'),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            lastVault.path,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 12,
+                              color: PyxisColors.muted,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: c.busy ? null : c.forgetLastVault,
+                          child: const Text('Forget'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+                  Row(
+                    children: [
+                      Expanded(
+                        child: lastVault == null
+                            ? FilledButton.icon(
+                                onPressed: c.busy ? null : c.pickExistingVault,
+                                icon: const PyxisIcon(
+                                  'folder',
+                                  size: 18,
+                                  color: PyxisColors.onAccent,
+                                ),
+                                label: const Text('Open vault…'),
+                              )
+                            : OutlinedButton.icon(
+                                onPressed: c.busy ? null : c.pickExistingVault,
+                                icon: const PyxisIcon('folder', size: 18),
+                                label: const Text('Open vault…'),
+                              ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: c.busy ? null : c.pickFolderForNewOrExisting,
+                          icon: const PyxisIcon('folder-plus', size: 18),
+                          label: const Text('New vault…'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ] else ...[
+                  if (c.mobileVaults.isNotEmpty) ...[
+                    Card(
+                      child: Column(
+                        children: [
+                          for (final v in c.mobileVaults)
+                            ListTile(
+                              leading: const PyxisIcon('lock', size: 18),
+                              title: Text(v.name),
+                              subtitle: Text(
+                                v.place,
+                                style: const TextStyle(
+                                  color: PyxisColors.muted,
+                                  fontSize: 12,
+                                ),
+                              ),
+                              trailing: c.platformInfo.vaultsAnywhere
+                                  ? IconButton(
+                                      icon: const PyxisIcon('folder-input', size: 18),
+                                      tooltip: 'Move vault…',
+                                      onPressed: c.busy
+                                          ? null
+                                          : () => c.moveMobileVault(v.path ?? v.name),
+                                    )
+                                  : null,
+                              onTap: c.busy
+                                  ? null
+                                  : () {
+                                      if (v.path != null) {
+                                        unawaited(c.openKnownVault(v.path!));
+                                      } else {
+                                        unawaited(
+                                          c.mobileChooseVault(
+                                            name: v.name,
+                                            create: false,
+                                          ),
+                                        );
+                                      }
+                                    },
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: c.busy ? null : _showCreateMobileVaultDialog,
+                      icon: const PyxisIcon(
+                        'plus',
+                        size: 18,
+                        color: PyxisColors.onAccent,
+                      ),
+                      label: const Text('New vault'),
+                    ),
+                  ),
+                  if (c.platformInfo.vaultsAnywhere) ...[
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: c.busy ? null : c.pickFolderForNewOrExisting,
+                        icon: const PyxisIcon('folder', size: 18),
+                        label: const Text('Open folder on device…'),
+                      ),
+                    ),
+                  ],
+                ],
+                const SizedBox(height: 28),
+                Text(
+                  'v${c.appInfo.version} (${c.appInfo.git}) · Offline encrypted storage',
+                  style: const TextStyle(color: PyxisColors.muted, fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Unlock screen: passphrase entry + Android QuickUnlock biometric option +
+/// recovery trigger.
+class UnlockScreen extends StatefulWidget {
+  const UnlockScreen({
+    super.key,
+    required this.controller,
+    this.onOpenRecover,
+  });
+
+  final PyxisAppController controller;
+  final VoidCallback? onOpenRecover;
+
+  @override
+  State<UnlockScreen> createState() => _UnlockScreenState();
+}
+
+class _UnlockScreenState extends State<UnlockScreen> {
+  final TextEditingController _passwordCtrl = TextEditingController();
+  bool _obscure = true;
+  bool _autoPrompted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_maybeAutoPrompt);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeAutoPrompt());
+  }
+
+  void _maybeAutoPrompt() {
+    if (_autoPrompted || !mounted) return;
+    final qs = widget.controller.quickStatus;
+    if (qs != null && qs.enabled && qs.allowed && qs.autoPrompt && !widget.controller.busy) {
+      _autoPrompted = true;
+      unawaited(widget.controller.unlockWithBiometrics());
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_maybeAutoPrompt);
+    _passwordCtrl.clear();
+    _passwordCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final password = _passwordCtrl.text;
+    if (password.isEmpty || widget.controller.busy) return;
+    final ok = await widget.controller.unlockWithPassword(password);
+    if (!mounted) return;
+    if (ok || widget.controller.error?.code == 'wrong-password') {
+      _passwordCtrl.clear();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final folder = c.pendingFolder;
+    final qs = c.quickStatus;
+
+    return Scaffold(
+      appBar: AppBar(
+        leading: IconButton(
+          icon: const PyxisIcon('arrow-left', size: 20),
+          tooltip: 'Back',
+          onPressed: c.busy ? null : c.backToStart,
+        ),
+        title: const Text('Unlock vault'),
+      ),
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 400),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Center(child: PyxisLogo(size: 52)),
+                const SizedBox(height: 16),
+                if (folder != null) ...[
+                  Text(
+                    folder.path,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 13,
+                      color: PyxisColors.muted,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                ],
+                if (qs != null && qs.turnedOff != null) ...[
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: PyxisColors.warning.withValues(alpha: 0.12),
+                      border: Border.all(
+                        color: PyxisColors.warning.withValues(alpha: 0.45),
+                      ),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      qs.turnedOff!,
+                      style: const TextStyle(color: PyxisColors.warning, fontSize: 13),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (qs != null && qs.enabled) ...[
+                  if (qs.allowed) ...[
+                    FilledButton.icon(
+                      onPressed: c.busy ? null : c.unlockWithBiometrics,
+                      icon: const PyxisIcon(
+                        'fingerprint',
+                        size: 20,
+                        color: PyxisColors.onAccent,
+                      ),
+                      label: const Text('Quick unlock with biometrics'),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  if (qs.message.isNotEmpty) ...[
+                    Text(
+                      qs.message,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: PyxisColors.muted, fontSize: 13),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+                ],
+                TextField(
+                  controller: _passwordCtrl,
+                  autofocus: qs == null || !qs.allowed,
+                  obscureText: _obscure,
+                  enabled: !c.busy,
+                  decoration: InputDecoration(
+                    labelText: 'Password',
+                    suffixIcon: IconButton(
+                      icon: PyxisIcon(_obscure ? 'eye' : 'eye-off', size: 18),
+                      tooltip: _obscure ? 'Show password' : 'Hide password',
+                      onPressed: () => setState(() => _obscure = !_obscure),
+                    ),
+                  ),
+                  onSubmitted: (_) => _submit(),
+                ),
+                const SizedBox(height: 14),
+                FilledButton(
+                  onPressed: c.busy ? null : _submit,
+                  child: c.busy
+                      ? const SizedBox(
+                          height: 18,
+                          width: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: PyxisColors.onAccent,
+                          ),
+                        )
+                      : const Text('Unlock'),
+                ),
+                if (c.error != null) ...[
+                  const SizedBox(height: 14),
+                  PyxisErrorBanner(error: c.error!, onDismiss: c.clearError),
+                ],
+                if (widget.onOpenRecover != null) ...[
+                  const SizedBox(height: 18),
+                  TextButton(
+                    onPressed: c.busy ? null : widget.onOpenRecover,
+                    child: const Text('Check or recover damaged vault…'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Reusable Argon2 KDF strength selector with real parameters, timing estimate,
+/// and memory warnings (shared by Create Vault and Change Password).
+class KdfStrengthPicker extends StatelessWidget {
+  const KdfStrengthPicker({
+    super.key,
+    required this.choices,
+    required this.selectedId,
+    required this.onChanged,
+    this.estimatesMs,
+    this.enabled = true,
+  });
+
+  final FfiStrengthChoices choices;
+  final String selectedId;
+  final ValueChanged<String> onChanged;
+  final Map<String, int>? estimatesMs;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    final selected = choices.presets.firstWhere(
+      (p) => p.id == selectedId,
+      orElse: () => choices.presets.first,
+    );
+    final warnings = presetWarnings(selected);
+    final estimate = estimatesMs?[selected.id];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        DropdownButtonFormField<String>(
+          initialValue: selected.id,
+          isExpanded: true,
+          decoration: const InputDecoration(labelText: 'Unlock strength (Argon2id)'),
+          items: [
+            for (final p in choices.presets)
+              DropdownMenuItem(
+                value: p.id,
+                child: Text(
+                  presetLabel(p, choices.defaultPreset),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+          ],
+          onChanged: enabled
+              ? (value) {
+                  if (value != null) onChanged(value);
+                }
+              : null,
+        ),
+        const SizedBox(height: 6),
+        Text(
+          presetNumbers(selected),
+          style: const TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 12,
+            color: PyxisColors.muted,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          kPresetHelp[selected.id] ?? '',
+          style: const TextStyle(color: PyxisColors.muted, fontSize: 13),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          estimateText(estimate),
+          style: const TextStyle(color: PyxisColors.muted, fontSize: 12),
+        ),
+        for (final w in warnings) ...[
+          const SizedBox(height: 6),
+          Text(
+            w,
+            style: const TextStyle(color: PyxisColors.warning, fontSize: 13),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// Create new vault screen: passphrase + confirmation, cipher choice, Argon2
+/// strength picker with live benchmarks, and initial container size.
+class CreateVaultScreen extends StatefulWidget {
+  const CreateVaultScreen({super.key, required this.controller});
+
+  final PyxisAppController controller;
+
+  @override
+  State<CreateVaultScreen> createState() => _CreateVaultScreenState();
+}
+
+class _CreateVaultScreenState extends State<CreateVaultScreen> {
+  final TextEditingController _passwordCtrl = TextEditingController();
+  final TextEditingController _confirmCtrl = TextEditingController();
+  bool _obscure = true;
+  String _algorithm = 'xchacha20-poly1305';
+  late String _strength;
+  String? _localError;
+
+  @override
+  void initState() {
+    super.initState();
+    _strength = widget.controller.strengthChoices.defaultPreset;
+  }
+
+  @override
+  void dispose() {
+    _passwordCtrl.clear();
+    _confirmCtrl.clear();
+    _passwordCtrl.dispose();
+    _confirmCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final minChars = widget.controller.appInfo.minPasswordChars.toInt();
+    final pass = _passwordCtrl.text;
+    if (pass.runes.length < minChars) {
+      setState(
+        () => _localError = 'Use at least $minChars characters for the vault password.',
+      );
+      return;
+    }
+    if (pass != _confirmCtrl.text) {
+      setState(() => _localError = 'The two passwords do not match.');
+      return;
+    }
+    setState(() => _localError = null);
+    final ok = await widget.controller.createVault(
+      password: pass,
+      algorithm: _algorithm,
+      strength: _strength,
+    );
+    if (ok && mounted) {
+      _passwordCtrl.clear();
+      _confirmCtrl.clear();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final folder = c.pendingFolder;
+    final minChars = c.appInfo.minPasswordChars.toInt();
+
+    return Scaffold(
+      appBar: AppBar(
+        leading: IconButton(
+          icon: const PyxisIcon('arrow-left', size: 20),
+          tooltip: 'Back',
+          onPressed: c.busy ? null : c.backToStart,
+        ),
+        title: const Text('Create new vault'),
+      ),
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (folder != null) ...[
+                  Text(
+                    folder.path,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 13,
+                      color: PyxisColors.muted,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                ],
+                TextField(
+                  controller: _passwordCtrl,
+                  autofocus: true,
+                  obscureText: _obscure,
+                  enabled: !c.busy,
+                  decoration: InputDecoration(
+                    labelText: 'New password (min $minChars characters)',
+                    suffixIcon: IconButton(
+                      icon: PyxisIcon(_obscure ? 'eye' : 'eye-off', size: 18),
+                      tooltip: _obscure ? 'Show password' : 'Hide password',
+                      onPressed: () => setState(() => _obscure = !_obscure),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _confirmCtrl,
+                  obscureText: _obscure,
+                  enabled: !c.busy,
+                  decoration: const InputDecoration(labelText: 'Confirm password'),
+                  onSubmitted: (_) => _submit(),
+                ),
+                const SizedBox(height: 16),
+                DropdownButtonFormField<String>(
+                  initialValue: _algorithm,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Encryption cipher'),
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'xchacha20-poly1305',
+                      child: Text(
+                        'XChaCha20-Poly1305 (default)',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem(
+                      value: 'aes-256-gcm',
+                      child: Text(
+                        'AES-256-GCM',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                  onChanged: c.busy
+                      ? null
+                      : (v) {
+                          if (v != null) setState(() => _algorithm = v);
+                        },
+                ),
+                const SizedBox(height: 16),
+                KdfStrengthPicker(
+                  choices: c.strengthChoices,
+                  selectedId: _strength,
+                  estimatesMs: c.kdfEstimatesMs,
+                  enabled: !c.busy,
+                  onChanged: (v) => setState(() => _strength = v),
+                ),
+                if (_localError != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    _localError!,
+                    style: const TextStyle(color: PyxisColors.danger),
+                  ),
+                ],
+                if (c.error != null) ...[
+                  const SizedBox(height: 12),
+                  PyxisErrorBanner(error: c.error!, onDismiss: c.clearError),
+                ],
+                const SizedBox(height: 18),
+                FilledButton(
+                  onPressed: c.busy ? null : _submit,
+                  child: c.busy
+                      ? const SizedBox(
+                          height: 18,
+                          width: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: PyxisColors.onAccent,
+                          ),
+                        )
+                      : const Text('Create vault'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

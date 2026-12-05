@@ -1,0 +1,670 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:pyxis/bridge/api.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/backend.dart';
+
+/// Pure-Dart fake [PyxisBackend] for fast, deterministic Flutter widget tests.
+class FakePyxisBackend implements PyxisBackend {
+  FakePyxisBackend({
+    this.platform = 'desktop',
+    this.quickUnlockSupported = false,
+    this.lastVault,
+    List<FfiEntryInfo>? initialEntries,
+    List<String>? initialFolders,
+  }) : entries = List<FfiEntryInfo>.from(initialEntries ?? const []),
+       folders = List<String>.from(initialFolders ?? const []);
+
+  final String platform;
+  final bool quickUnlockSupported;
+  final StreamController<PyxisEvent> events = StreamController<PyxisEvent>.broadcast();
+
+  FfiLastVault? lastVault;
+  String? selectedPath;
+  String? password = 'correct-horse-battery';
+  bool unlocked = false;
+  bool readOnly = false;
+  List<FfiEntryInfo> entries;
+  List<String> folders;
+  List<FfiVaultEntry> mobileVaultList = const [];
+  FfiQuickStatus? fakeQuickStatus;
+  FfiError? nextError;
+  int lockCalls = 0;
+  int quickLockCalls = 0;
+  int cancelCalls = 0;
+
+  FfiSettingsView _settings = FfiSettingsView(
+    autoLockMinutes: 15,
+    lockWhenHidden: false,
+    playbackKeepsUnlocked: true,
+    rememberLastVault: true,
+    lastVault: null,
+    wipeAfterImport: false,
+    containerGrow: 'ask',
+    deleteAfterImport: false,
+    autoLockChoices: Uint32List.fromList([0, 1, 5, 15, 30]),
+    notice: null,
+  );
+
+  @override
+  PyxisHandle? get rawHandle => null;
+
+  @override
+  Stream<PyxisEvent> subscribeEvents() => events.stream;
+
+  @override
+  FfiAppInfo appInfo() => FfiAppInfo(
+    version: '0.1.0',
+    git: 'test123',
+    license: 'MIT OR Apache-2.0',
+    minPasswordChars: BigInt.from(8),
+    configFile: '/tmp/settings.json',
+  );
+
+  @override
+  FfiPlatformInfo platformInfo() => FfiPlatformInfo(
+    platform: platform,
+    folderPicker: platform == 'desktop',
+    addFolder: true,
+    dropImport: platform == 'desktop',
+    export_: platform == 'desktop',
+    wipeOriginals: platform == 'desktop',
+    deleteOriginals: platform == 'android',
+    alwaysLockInBackground: platform == 'android',
+    saveToDevice: platform == 'android',
+    vaultsAnywhere: true,
+    quickUnlock: quickUnlockSupported,
+  );
+
+  @override
+  FfiStrengthChoices kdfPresets() => const FfiStrengthChoices(
+    presets: [
+      FfiPresetView(
+        id: 'low',
+        label: 'Low',
+        memoryMib: 16,
+        iterations: 2,
+        parallelism: 1,
+        warning: 'Low uses little memory.',
+        memoryWarning: null,
+      ),
+      FfiPresetView(
+        id: 'balanced',
+        label: 'Balanced',
+        memoryMib: 64,
+        iterations: 3,
+        parallelism: 1,
+        warning: null,
+        memoryWarning: null,
+      ),
+      FfiPresetView(
+        id: 'high',
+        label: 'High',
+        memoryMib: 256,
+        iterations: 3,
+        parallelism: 1,
+        warning: null,
+        memoryWarning: null,
+      ),
+    ],
+    defaultPreset: 'balanced',
+  );
+
+  @override
+  Future<List<FfiEstimate>> kdfBenchmark() async => [
+    FfiEstimate(id: 'low', millis: BigInt.from(50)),
+    FfiEstimate(id: 'balanced', millis: BigInt.from(400)),
+    FfiEstimate(id: 'high', millis: BigInt.from(1600)),
+  ];
+
+  @override
+  FfiSettingsView getSettings() => FfiSettingsView(
+    autoLockMinutes: _settings.autoLockMinutes,
+    lockWhenHidden: _settings.lockWhenHidden,
+    playbackKeepsUnlocked: _settings.playbackKeepsUnlocked,
+    rememberLastVault: _settings.rememberLastVault,
+    lastVault: lastVault,
+    wipeAfterImport: _settings.wipeAfterImport,
+    containerGrow: _settings.containerGrow,
+    deleteAfterImport: _settings.deleteAfterImport,
+    autoLockChoices: _settings.autoLockChoices,
+    notice: _settings.notice,
+  );
+
+  @override
+  Future<FfiSettingsView> saveSettings(FfiSettingsInput input) async {
+    _settings = FfiSettingsView(
+      autoLockMinutes: input.autoLockMinutes,
+      lockWhenHidden: input.lockWhenHidden,
+      playbackKeepsUnlocked: input.playbackKeepsUnlocked,
+      rememberLastVault: input.rememberLastVault,
+      lastVault: input.rememberLastVault ? lastVault : null,
+      wipeAfterImport: input.wipeAfterImport ?? _settings.wipeAfterImport,
+      containerGrow: input.containerGrow ?? _settings.containerGrow,
+      deleteAfterImport: input.deleteAfterImport ?? _settings.deleteAfterImport,
+      autoLockChoices: _settings.autoLockChoices,
+      notice: null,
+    );
+    return getSettings();
+  }
+
+  @override
+  Future<FfiSettingsView> forgetLastVault() async {
+    lastVault = null;
+    return getSettings();
+  }
+
+  @override
+  Future<FfiFolderInfo?> pickFolder() async {
+    selectedPath = '/tmp/new-vault';
+    return const FfiFolderInfo(path: '/tmp/new-vault', kind: 'empty');
+  }
+
+  @override
+  Future<FfiFolderInfo?> pickVault() async {
+    selectedPath = '/tmp/my-vault';
+    return const FfiFolderInfo(path: '/tmp/my-vault', kind: 'vault');
+  }
+
+  @override
+  Future<FfiFolderInfo> selectFolderPath(String path) async {
+    selectedPath = path;
+    return FfiFolderInfo(path: path, kind: 'vault');
+  }
+
+  @override
+  Future<FfiFolderInfo> openLastVault() async {
+    final last = lastVault;
+    if (last == null) {
+      throw const FfiError(
+        code: 'not-found',
+        message: 'No remembered vault.',
+        hint: '',
+        detail: '',
+      );
+    }
+    selectedPath = last.path;
+    return FfiFolderInfo(path: last.path, kind: 'vault');
+  }
+
+  @override
+  Future<FfiFolderInfo> openKnownVault(String path) async {
+    selectedPath = path;
+    return FfiFolderInfo(path: path, kind: 'vault');
+  }
+
+  @override
+  Future<List<FfiVaultEntry>> mobileVaults() async => mobileVaultList;
+
+  @override
+  Future<FfiFolderInfo> mobileChooseVault({
+    required String name,
+    required bool create,
+    String? place,
+  }) async {
+    selectedPath = '/data/vaults/$name';
+    return FfiFolderInfo(path: selectedPath!, kind: create ? 'empty' : 'vault');
+  }
+
+  @override
+  Future<FfiMoveResult?> moveVault(String vault) async =>
+      const FfiMoveResult(path: '/sdcard/Pyxis/Photos', place: 'Device storage', oldLeft: false);
+
+  @override
+  Future<void> createVault({
+    required String password,
+    String? algorithm,
+    String? strength,
+    int? pageSize,
+    int? pageCount,
+  }) async {
+    if (nextError != null) {
+      final err = nextError!;
+      nextError = null;
+      throw err;
+    }
+    this.password = password;
+    unlocked = true;
+  }
+
+  @override
+  Future<void> unlock(String password) async {
+    if (nextError != null) {
+      final err = nextError!;
+      nextError = null;
+      throw err;
+    }
+    if (password != this.password) {
+      throw const FfiError(
+        code: 'wrong-password',
+        message: 'Wrong password.',
+        hint: 'Check Caps Lock and try again.',
+        detail: '',
+      );
+    }
+    unlocked = true;
+  }
+
+  @override
+  Future<void> lock() async {
+    lockCalls++;
+    unlocked = false;
+  }
+
+  @override
+  void cancelOperation() {
+    cancelCalls++;
+  }
+
+  @override
+  Future<FfiVaultInfo> vaultInfo() async => FfiVaultInfo(
+    algorithm: 'XChaCha20-Poly1305',
+    algorithmId: 1,
+    readOnly: readOnly,
+    warning: null,
+    reservedBytes: BigInt.from(16 * 1024 * 1024),
+    pageSize: 65536,
+    pageCount: 256,
+    freePages: 200,
+    payloadPerPage: 65472,
+    features: FfiVaultFeatures(
+      rename: !readOnly,
+      moveCopy: !readOnly,
+      folders: !readOnly,
+      tags: !readOnly,
+      rekey: !readOnly,
+      grow: !readOnly,
+      import_: !readOnly,
+      delete: !readOnly,
+      export_: true,
+    ),
+  );
+
+  @override
+  Future<FfiEntryList> listEntries() async {
+    final tagCounts = <String, int>{};
+    for (final e in entries) {
+      for (final t in e.tags) {
+        tagCounts[t] = (tagCounts[t] ?? 0) + 1;
+      }
+    }
+    return FfiEntryList(
+      entries: List<FfiEntryInfo>.from(entries),
+      folders: List<String>.from(folders),
+      tags: tagCounts.entries
+          .map((kv) => FfiTagCount(name: kv.key, count: BigInt.from(kv.value)))
+          .toList(),
+      tagsReadOnly: readOnly,
+    );
+  }
+
+  @override
+  Future<MediaBytes> getThumbnail(String id) async =>
+      MediaBytes(bytes: Uint8List(0), mime: 'image/png');
+
+  @override
+  Future<MediaBytes> getImage(String id) async =>
+      MediaBytes(bytes: Uint8List(0), mime: 'image/png');
+
+  @override
+  Future<String?> videoSource() async => null;
+
+  @override
+  Future<String?> videoProblem(String id) async => null;
+
+  @override
+  Future<void> saveVideoThumb(String id, Uint8List bytes) async {}
+
+  @override
+  Future<bool> generateVideoThumb(String id) async => false;
+
+  @override
+  Future<FfiAddResult> addFiles({required String prefix, bool? wipe, bool? delete}) async =>
+      FfiAddResult(
+        added: BigInt.one,
+        errors: const [],
+        cancelled: false,
+        wipe: null,
+        pending: null,
+        pendingGrow: null,
+        deleted: null,
+        problems: const [],
+        needsGrowth: false,
+      );
+
+  @override
+  Future<FfiAddResult> addFolder({required String prefix, bool? wipe, bool? delete}) =>
+      addFiles(prefix: prefix, wipe: wipe, delete: delete);
+
+  @override
+  Future<FfiAddResult> importDropped({required String prefix, bool? wipe, bool? delete}) =>
+      addFiles(prefix: prefix, wipe: wipe, delete: delete);
+
+  @override
+  Future<FfiAddResult> confirmImport({required String token, required bool wipe, bool? delete}) =>
+      addFiles(prefix: '', wipe: wipe, delete: delete);
+
+  @override
+  Future<FfiAddResult> confirmContainerGrow(String token) =>
+      addFiles(prefix: '');
+
+  @override
+  void discardImport(String token) {}
+
+  @override
+  Future<int> sharedWaiting() async => 0;
+
+  @override
+  Future<FfiAddResult> importShared({required String prefix, bool? delete}) =>
+      addFiles(prefix: prefix, delete: delete);
+
+  @override
+  void discardShared() {}
+
+  @override
+  Future<String?> exportEntry(String id) async => '/tmp/exported';
+
+  @override
+  Future<FfiSaveResult?> saveToDevice(List<FfiItemRef> items) async => null;
+
+  @override
+  Future<FfiCheckResult> fmCheck(FfiOpRequest request) async => FfiCheckResult(
+    count: BigInt.from(request.items.length),
+    conflicts: const [],
+    caseTwins: const [],
+  );
+
+  @override
+  Future<FfiOpResult> fmApply(FfiOpRequest request, Map<String, String>? decisions) async {
+    if (request.op == FfiOpKind.rename &&
+        request.items.length == 1 &&
+        request.newName != null) {
+      final item = request.items.first;
+      item.when(
+        entry: (id) {
+          final idx = entries.indexWhere((e) => e.id == id);
+          if (idx >= 0) {
+            final cur = entries[idx];
+            final slash = cur.name.lastIndexOf('/');
+            final prefix = slash >= 0 ? cur.name.substring(0, slash + 1) : '';
+            entries[idx] = FfiEntryInfo(
+              id: cur.id,
+              name: '$prefix${request.newName}',
+              size: cur.size,
+              kind: cur.kind,
+              tags: cur.tags,
+            );
+          }
+        },
+        folder: (path) {},
+      );
+    }
+    return FfiOpResult(
+      done: const [],
+      skipped: const [],
+      failed: const [],
+      replaced: BigInt.zero,
+      cancelled: false,
+      undo: const [],
+      mode: 'instant',
+    );
+  }
+
+  @override
+  Future<FfiOpResult> fmUndo(List<FfiUndoItem> items) async => FfiOpResult(
+    done: const [],
+    skipped: const [],
+    failed: const [],
+    replaced: BigInt.zero,
+    cancelled: false,
+    undo: null,
+    mode: 'instant',
+  );
+
+  @override
+  Future<String> fmMkdir(String path) async {
+    if (!folders.contains(path)) folders.add(path);
+    return path;
+  }
+
+  @override
+  Future<FfiDeleteResult> fmDelete(List<FfiItemRef> items) async {
+    var count = 0;
+    for (final item in items) {
+      item.when(
+        entry: (id) {
+          final before = entries.length;
+          entries.removeWhere((e) => e.id == id);
+          count += before - entries.length;
+        },
+        folder: (path) {
+          folders.removeWhere((f) => f == path || f.startsWith('$path/'));
+          final before = entries.length;
+          entries.removeWhere((e) => e.name.startsWith('$path/'));
+          count += before - entries.length;
+        },
+      );
+    }
+    return FfiDeleteResult(deleted: BigInt.from(count), errors: const []);
+  }
+
+  @override
+  Future<FfiExportResult?> fmExport(List<FfiItemRef> items) async => FfiExportResult(
+    dest: '/tmp/export',
+    files: BigInt.from(items.length),
+    folders: BigInt.zero,
+    bytes: BigInt.from(1024),
+    skipped: const [],
+    renamed: const [],
+    cancelled: false,
+  );
+
+  @override
+  Future<FfiTagChange> tagsAdd(List<FfiItemRef> items, String tag) async {
+    var changed = 0;
+    for (final item in items) {
+      item.when(
+        entry: (id) {
+          final idx = entries.indexWhere((e) => e.id == id);
+          if (idx >= 0 && !entries[idx].tags.contains(tag)) {
+            final cur = entries[idx];
+            entries[idx] = FfiEntryInfo(
+              id: cur.id,
+              name: cur.name,
+              size: cur.size,
+              kind: cur.kind,
+              tags: [...cur.tags, tag],
+            );
+            changed++;
+          }
+        },
+        folder: (_) {},
+      );
+    }
+    return FfiTagChange(
+      changed: BigInt.from(changed),
+      files: BigInt.from(items.length),
+      tag: tag,
+    );
+  }
+
+  @override
+  Future<FfiTagChange> tagsRemove(List<FfiItemRef> items, String tag) async =>
+      FfiTagChange(changed: BigInt.one, files: BigInt.one, tag: tag);
+
+  @override
+  Future<FfiTagChange> tagsRename(String from, String to) async =>
+      FfiTagChange(changed: BigInt.one, files: BigInt.one, tag: to);
+
+  @override
+  Future<FfiTagChange> tagsDelete(String tag) async =>
+      FfiTagChange(changed: BigInt.one, files: BigInt.one, tag: tag);
+
+  @override
+  Future<FfiVaultSize> vaultSize() async => FfiVaultSize(
+    bytes: BigInt.from(16 * 1024 * 1024),
+    files: BigInt.from(entries.length),
+    freeBytes: BigInt.from(10 * 1024 * 1024 * 1024),
+  );
+
+  @override
+  Future<FfiVaultDetails> vaultDetails() async => FfiVaultDetails(
+    folder: selectedPath ?? '/tmp/my-vault',
+    algorithm: 'XChaCha20-Poly1305',
+    kdfMemoryKib: 65536,
+    kdfIterations: 3,
+    kdfParallelism: 1,
+    strength: 'Balanced',
+    reservedBytes: BigInt.from(16 * 1024 * 1024),
+    pageCount: 256,
+    freePages: 200,
+    pageSize: 65536,
+    nextPageCount: 512,
+    nextReservedBytes: BigInt.from(32 * 1024 * 1024),
+  );
+
+  @override
+  Future<FfiCapacityStatus> growContainer({int? pageCount}) async => FfiCapacityStatus(
+    pageSize: 65536,
+    pageCount: pageCount ?? 512,
+    reservedBytes: BigInt.from(32 * 1024 * 1024),
+    payloadPerPage: 65472,
+    freePages: 456,
+    nextPageCount: 1024,
+    nextReservedBytes: BigInt.from(64 * 1024 * 1024),
+  );
+
+  @override
+  Future<FfiCompactionPlan?> containerCompactionPlan() async => null;
+
+  @override
+  Future<FfiCompactionPlan?> compactContainer() async => null;
+
+  @override
+  Future<FfiCheckView> checkContainer() async => FfiCheckView(
+    headerOk: true,
+    slots: [
+      FfiSlotView(authentic: true, generation: BigInt.from(4), reason: null),
+      FfiSlotView(authentic: true, generation: BigInt.from(3), reason: null),
+    ],
+    health: 'clean',
+    generation: BigInt.from(4),
+    usedOlderGeneration: false,
+    indexOk: true,
+    indexReason: null,
+    fullyOk: true,
+    healthy: const [],
+    damaged: const [],
+    partial: const [],
+  );
+
+  @override
+  Future<String?> pickRecoverDest() async => '/tmp/recovered';
+
+  @override
+  String recoverDestFromName(String name) => '/data/vaults/$name';
+
+  @override
+  Future<FfiSalvageView> recoverContainer({
+    required String dest,
+    required String password,
+    required bool includePartial,
+  }) async => FfiSalvageView(
+    dest: dest,
+    usedOlderGeneration: false,
+    generation: BigInt.from(4),
+    recovered: const [],
+    partialRecovered: const [],
+    lost: const [],
+    partialSkipped: const [],
+  );
+
+  @override
+  Future<void> changePassword({
+    required String currentPassword,
+    required String newPassword,
+    String? strength,
+  }) async {
+    password = newPassword;
+  }
+
+  @override
+  Future<FfiRekeyResult> rekeyVault(String password) async => FfiRekeyResult(
+    reencrypted: BigInt.from(entries.length),
+    cancelled: false,
+    locked: false,
+  );
+
+  @override
+  Future<FfiQuickStatus> quickStatus() async =>
+      fakeQuickStatus ??
+      const FfiQuickStatus(
+        enabled: false,
+        allowed: false,
+        autoPrompt: false,
+        reason: null,
+        message: 'Quick unlock is off.',
+        policy: null,
+        preset: null,
+        keyLevel: null,
+        turnedOff: null,
+      );
+
+  @override
+  Future<void> quickUnlock() async {
+    unlocked = true;
+  }
+
+  @override
+  Future<void> quickEnable({
+    required String password,
+    String? preset,
+    FfiQuickPolicy? policy,
+    required bool autoPrompt,
+  }) async {}
+
+  @override
+  Future<FfiQuickPolicyChange> quickSetPolicy({
+    String? preset,
+    FfiQuickPolicy? policy,
+    required bool autoPrompt,
+    String? password,
+  }) async => const FfiQuickPolicyChange(needsPassword: false);
+
+  @override
+  Future<void> quickDisable() async {}
+
+  @override
+  Future<void> quickLockRequirePassword() async {
+    quickLockCalls++;
+    unlocked = false;
+  }
+
+  @override
+  Future<void> onAppPaused() async {}
+
+  @override
+  Future<int> onAppResumed() async => 0;
+
+  @override
+  void onWindowHidden() {}
+
+  @override
+  void onDragDrop(String kind, List<String> paths) {}
+
+  @override
+  void recordWatchdogProbe(int delayMs) {}
+
+  @override
+  Future<FfiMainThreadLag> diagPing() async => FfiMainThreadLag(
+    worstMs: BigInt.from(12),
+    waitingMs: BigInt.zero,
+    events: const ['app resumed'],
+  );
+
+  @override
+  Future<void> shutdown() async {
+    await events.close();
+  }
+}
