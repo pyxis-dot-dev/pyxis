@@ -1,33 +1,30 @@
 # Pyxis on a phone: the mobile UI
 
-Status: the phone UI is tested in headless Chrome with the fake backend at five sizes and has been
-used on one phone. It has not been checked systematically on real phones; see "Not verified" at the
-end.
+Status: the phone UI is implemented in Flutter (`app/lib/`) and verified with automated Flutter
+widget and invariant tests. Real-device QA across multiple phones is still needed; see "Not
+verified" at the end.
 
-**Summary.** On Android, Pyxis looks and works like a phone app. There is a bar at the
-top with the vault's name, search and Lock, and a bar at the bottom with Files, Tags, Import and
-Settings. Menus and dialogs slide up from the bottom. The Back button or gesture closes whatever is
-on top, one step at a time. The viewer fills the screen and works with swipes, pinches and taps. On
-a computer, the desktop layout is unchanged.
+**Summary.** On Android (and narrow screens), Pyxis looks and works like a phone app. There is a
+bar at the top with the vault's name, search and Lock, and a bar at the bottom with Files, Tags,
+Import and Settings. Menus and dialogs slide up from the bottom. The Back button or gesture closes
+whatever is on top, one step at a time (via Flutter `PopScope`). The viewer fills the screen and
+works with swipes, pinches and taps. On desktop, the sidebar layout is preserved.
 
 ## 1. Scope and rules
 
-* **Android only.** Every rule lives in `ui/mobile.css`, under `:root[data-platform="android"]`.
-  Every behaviour lives in `ui/mobile.js` (plus small hooks), and runs only when `isAndroid()`.
-  `data-platform` comes from Rust (`platform_info`). The desktop page, its tests and its
-  screenshots are unchanged.
+* **Adaptive Flutter UI.** `platformInfo()` comes from Rust (`crates/pyxis-service/src/platform.rs`).
+  Narrow/Android layouts use bottom navigation, modal bottom sheets, and drawer/sheet browsers,
+  while wide desktop windows show the persistent folder-tree sidebar and toolbar.
 * **Security rules stay as they are:**
-  * Rust enforces every policy.
-  * The CSP (`tauri.conf.json`) is unchanged: no inline scripts or styles.
-  * Names are set as text, never as HTML.
-  * `localStorage` keeps view preferences only (and the opt-in Diagnostics log). No key holds names or paths.
-  * Locking in the background is unchanged.
+  * Rust enforces every policy (`crates/pyxis-service`).
+  * No WebView, no HTML injection surface, and no network access (`INTERNET` permission removed).
+  * View preferences and the opt-in Diagnostics log hold zero vault names, paths, tags, or secrets.
+  * Locking in the background is enforced directly by Rust via `MainActivity.onPause` → JNI.
 * **Accessibility:**
-  * axe is clean on every main screen.
-  * Every control has a name.
-  * Focus moves into a sheet when it opens and back when it closes.
-  * Reduced motion turns slides and fades off.
-  * Text uses `rem`, so the system font size (tested at 200%) scales it.
+  * WCAG AA/AAA contrast invariants are enforced in `app/test/security_and_invariants_test.dart`.
+  * Every control has tooltips / semantic labels and minimum 44–48 dp touch targets.
+  * Flutter's native `MediaQuery` scales text automatically with system font size and respects
+    `disableAnimations` / reduced motion.
 
 ## 2. Principles
 
@@ -85,11 +82,9 @@ a computer, the desktop layout is unchanged.
 
   Export is not offered on Android; Rust refuses it. "Save…" (files and folders) saves decrypted
   copies through Android's pickers after a "not encrypted" warning (`src/devicesave.rs`).
-* **Back handling:** while the vault or the password screen is open, `mobile.js` keeps one extra
-  browser-history entry. The Android Back button or gesture moves back through the WebView history
-  (Tauri's default when no back-button listener is registered), so the page sees a `popstate`. It
-  then does the next step from rule 5, and adds the entry again. The order of steps is a pure
-  function, `backAction` in `ui/mobilenav.js`, tested with Node.
+* **Back handling:** handled natively by Flutter's `PopScope` and `Navigator`: Back closes any
+  open modal sheet/dialog or viewer first, exits selection mode or search/tag filter, moves up a
+  folder, and at the top level of the vault locks it before returning to the start screen.
 
 ## 4. Screens and states
 
@@ -169,11 +164,9 @@ a computer, the desktop layout is unchanged.
 
 ## 9. Not verified (needs checks on real phones)
 
-* How the gestures feel (tap vs swipe thresholds, double-tap timing, swipe down).
-* The Back button and gesture. This assumes Tauri's default `goBack()` and that Android WebView
-  doesn't skip history entries added without a user gesture. If it does skip them, Back leaves
-  Pyxis, which locks it, so this fails safe.
-* The on-screen keyboard and `visualViewport` resizing.
+* How the gestures feel (tap vs swipe thresholds, double-tap timing, pinch zoom).
+* Android system Back gesture / button flow across sheets, viewer, selection mode, and vault lock.
+* On-screen keyboard inset handling across diverse Android OEM keyboards.
 * Safe areas on phones with a notch, and the gesture bar.
 * Large system font sizes and display sizes.
 * Scrolling a 5,000-item folder on a mid-range phone.

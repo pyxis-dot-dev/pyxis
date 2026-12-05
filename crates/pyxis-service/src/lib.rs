@@ -2,10 +2,10 @@
 //! operations, import/export/wipe/delete flows, media/video serving, quick
 //! unlock orchestration, and settings persistence.
 //!
-//! UI shells (`pyxis-app` for Tauri, `pyxis-ffi` for Flutter) supply OS
-//! capabilities through [`providers::HostProviders`] and delegate all vault
-//! logic here. Master keys never leave Rust memory: they live inside
-//! [`Session`] behind `Zeroizing` buffers and are wiped on Lock or drop.
+//! The Flutter FFI shell (`pyxis-ffi`) supplies OS capabilities through
+//! [`providers::HostProviders`] and delegates all vault logic here. Master
+//! keys never leave Rust memory: they live inside [`Session`] behind
+//! `Zeroizing` buffers and are wiped on Lock or drop.
 
 use pyxis_core::container::Container;
 use pyxis_core::problem::Problem;

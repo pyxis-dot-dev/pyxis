@@ -15,10 +15,12 @@ container (`vault.pxc`). File contents, file names, folder structure, tags, and 
 encrypted with a master key that only your password can unlock. You can copy or back up a vault
 folder anywhere; a directory listing shows reserved capacity rather than the file count.
 
-Pyxis includes a **desktop app** (Tauri 2) with an in-memory photo viewer and streaming video player
-(nothing is decrypted to disk while you view), an **experimental Android build**, and a
-**command-line tool (`pyxis`)**. It is written in Rust with `unsafe` code forbidden across the
-workspace.
+Pyxis includes a **cross-platform app** (Flutter + `flutter_rust_bridge` v2) with an in-memory photo
+viewer and direct in-memory streaming video player (`libmpv` via `media_kit` — nothing is decrypted
+to disk while you view), an **experimental Android build**, and a **command-line tool (`pyxis`)**.
+The Rust core and service layers forbid `unsafe` code (`pyxis-core`, `pyxis-cli`, `pyxis-service`);
+only the narrow `pyxis-ffi` C/JNI bridge uses `unsafe` for `libmpv` custom stream callbacks and
+Android JNI.
 
 > **Status: pre-release, not independently audited.** The cryptographic primitives come from
 > well-known RustCrypto crates, but Pyxis's own design and composition have had **no independent
@@ -44,10 +46,10 @@ workspace.
 
 | Target | Status | Notes |
 | --- | --- | --- |
-| **Linux (desktop)** | Tested | Native builds and AppImage/deb workflows; video uses WebKitGTK + GStreamer |
-| **Windows (desktop)** | CI-tested, runtime untested | Compiled and unit-tested in CI; real WebView2, drag-and-drop, video, and wipe paths are not yet verified on hardware |
-| **macOS (desktop)** | Untested | Cross-platform Tauri/Rust codebase, not built or tested on macOS |
-| **Android** | Experimental | Phone-first UI, Storage Access Framework, share sheet, optional biometrics; tested on one device |
+| **Linux (desktop)** | Tested | Native Flutter Linux bundle + Rust `pyxis-ffi` library; video uses `media_kit` (`libmpv`) with in-memory `mpv_stream_cb_add_ro` streaming |
+| **Windows (desktop)** | CI-tested, runtime untested | Compiled and unit-tested in CI; real desktop runtime, video, and wipe paths are not yet verified on hardware |
+| **macOS (desktop)** | CI-configured, runtime untested | Cross-platform Flutter + Rust codebase; not yet verified on macOS hardware |
+| **Android** | Experimental | Phone-first Flutter UI, Storage Access Framework, share sheet, optional biometrics, `media_kit` (`libmpv`) streaming, zero `INTERNET` permission |
 | **CLI (`pyxis`)** | Tested | Linux and Windows tested in CI; full vault and single-file operations |
 
 ## Features
@@ -74,15 +76,16 @@ workspace.
 - **Standalone single-file mode:** Encrypt or decrypt individual files outside a vault (`pyxis
   encrypt` / `decrypt`).
 
-### Desktop app (Tauri)
+### Desktop & cross-platform app (Flutter + Rust)
 
 - **Browser & navigation:** Grid and list views, natural sorting, folder/vault-wide search, a
-  resizable keyboard-accessible folder tree sidebar, breadcrumbs, and rubber-band selection.
-  On the desktop, folders with more than 120 items use a windowed (virtualized) grid or list so
-  only nearby items are in the page.
+  keyboard-accessible folder tree sidebar, breadcrumbs, and rubber-band (marquee) selection.
+  Large folders render smoothly via Flutter's lazy sliver/builder grid and list views.
 - **In-memory viewer & video player:** Image viewer with zoom, pan, rotate, fullscreen, info panel,
-  and slideshow; streaming HTTP Range video player that decrypts only requested chunks. Pyxis writes
-  plaintext to disk only when you explicitly **export**.
+  and slideshow; streaming `libmpv` (`media_kit`) video player reading authenticated decrypted
+  chunks directly from `pyxis-core` in memory via `mpv_stream_cb_add_ro` (`pyxis://`). Bounded RAM
+  media caches are zero-wiped on eviction and Lock. Pyxis writes plaintext to disk only when you
+  explicitly **export**.
 - **File management:** New folder, rename (`F2`), move (drag-and-drop with hover preview, cut/paste,
   "Move to…"), copy, duplicate, delete (confirmation listing affected items), conflict resolution
   (replace / keep both / skip), and single-step undo of the last move/rename.
@@ -121,37 +124,28 @@ workspace.
 Downloading GitHub Actions artifacts requires repository access (and signing in to GitHub).
 Authorized maintainers or fork owners can trigger manual builds from the **Actions** tab:
 
-- **Desktop installers (`.AppImage`, `.deb`, `.msi`, setup `.exe`):** Run the **Release build**
+- **Desktop bundles (Linux tar.gz, Windows zip, macOS zip):** Run the **Release build**
   workflow (`.github/workflows/release-build.yml`) and download artifacts within 7 days.
 - **Android APK (`pyxis-android-arm64.apk`):** Run the **Android APK** workflow
   (`.github/workflows/android-apk.yml`).
 
-> **Unsigned installers:** Desktop CI installers are **unsigned** (Windows SmartScreen will warn:
-> *More info → Run anyway*). The AppImage bundles Ubuntu's WebKitGTK and GStreamer plugins
-> (`bundle.linux.appimage.bundleMediaFramework`) so video works across distributions. If video
-> misbehaves on non-Ubuntu Linux (such as Arch), build natively from source below.
+> **Unsigned installers:** Desktop CI bundles are **unsigned** (Windows SmartScreen / macOS
+> Gatekeeper will warn).
 
 ### Option B: Building from source
 
 #### 1. Prerequisites
 
 - **Rust** stable **1.85 or newer** (2024 edition): <https://rustup.rs>.
-- **Desktop app only:** Tauri 2 system libraries (see Tauri's
-  [prerequisites](https://v2.tauri.app/start/prerequisites/) and `.github/workflows/ci.yml` for the
-  exact Debian/Ubuntu apt packages).
-- **Desktop video on Linux:** GStreamer plugins (e.g. on Arch:
-  `sudo pacman -S gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav`; without
-  `gst-libav`, VP9/WebM and Theora play, while H.264 MP4 does not).
+- **Flutter SDK** (stable, Dart 3.10+): <https://docs.flutter.dev/get-started/install>.
+- **Desktop app on Linux:** GTK 3 / CMake / Ninja / Clang / `libmpv-dev` (see
+  `.github/workflows/ci.yml` for the exact Debian/Ubuntu apt packages).
 - **Desktop video thumbnails (optional):** `ffmpeg` on `PATH` (without it, video cards keep the `▶`
-  icon; playback does not need `ffmpeg`). `ffmpeg` reads the decrypted stream from Pyxis's local
-  loopback server and returns one JPEG on stdout—no plaintext temp files are written. If `ffprobe`
-  is also on `PATH` (often installed with `ffmpeg`), it is used to pick a better thumbnail
-  timestamp; without it, fixed seek points are tried. A missing `ffprobe` is looked up again later,
-  so installing it while the app is running is picked up.
-- **Tauri CLI (for desktop/Android builds):**
-  ```bash
-  cargo install tauri-cli --version "^2.12" --locked
-  ```
+  icon; playback uses `libmpv` and does not need `ffmpeg`). `ffmpeg` reads the decrypted stream
+  from a short-lived local loopback grant and returns one JPEG on stdout—no plaintext temp files
+  are written. If `ffprobe` is also on `PATH` (often installed with `ffmpeg`), it is used to pick a
+  better thumbnail timestamp; without it, fixed seek points are tried. A missing `ffprobe` is
+  looked up again later, so installing it while the app is running is picked up.
 
 #### 2. Build, run, and test
 
@@ -161,26 +155,18 @@ cargo install --path crates/pyxis-cli
 
 # Or build the entire workspace and run checks
 cargo build --workspace
-./test.sh --quick                 # fmt, clippy, cargo test (including the laws in LAWS.md), and Node unit tests
-./test.sh                         # full suite including Playwright UI scenarios (fails if Playwright is missing)
+./test.sh --quick                 # fmt, clippy, cargo test (including the laws in LAWS.md), flutter analyze & flutter test
+./test.sh                         # full suite including Android cross-compilation checks
 # Optional longer law run before a release (see LAWS.md):
 # PYXIS_LAWS_CASES=10000 cargo test -p pyxis-core --lib laws::
 
-# Run or bundle the desktop app
-cd crates/pyxis-app
-cargo tauri dev                   # development window
-# Linux AppImage: NO_STRIP avoids a known linuxdeploy strip failure on newer
-# libraries. APPIMAGE_EXTRACT_AND_RUN=1 is needed where FUSE is unavailable
-# (CI sets both). Bundles land in <repo root>/target/release/bundle/appimage/
-# (or $CARGO_TARGET_DIR/release/bundle/ if that variable is set).
-NO_STRIP=true cargo tauri build --bundles appimage
-# NO_STRIP=true cargo tauri build  # default bundles (AppImage and .deb on Linux)
-cargo tauri build --no-bundle     # native binary only (recommended on Arch Linux)
+# Run or bundle the Flutter desktop app
+cd app
+flutter run -d linux              # or -d windows / -d macos
+flutter build linux --release     # native Linux bundle under app/build/linux/x64/release/bundle/
 ```
 
-For headless Chrome UI testing setup, see
-[crates/pyxis-app/ui-test/README.md](crates/pyxis-app/ui-test/README.md). For Android builds, see
-[docs/ANDROID.md](docs/ANDROID.md).
+For Android builds, see [docs/ANDROID.md](docs/ANDROID.md).
 
 ## CLI quick start
 
@@ -258,12 +244,12 @@ Key constraints (see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and
   timestamps, algorithm id, and Argon2 parameters (`vault.pxh`).
 - **No external rollback protection:** replacing the entire `vault.pxc` (or restoring an old
   `vault.pxh` after `passwd`) is not detected.
-- **Runtime exposure:** while unlocked, keys and decrypted names/media live in RAM (including the
-  OS webview's memory/GPU buffers, which Rust cannot zeroize) and may reach swap or hibernation
-  files. Local malware running as your user is out of scope.
+- **Runtime exposure:** while unlocked, keys and decrypted names/media live in RAM (including
+  Flutter's image/GPU texture buffers and `libmpv` decoder buffers, which Rust cannot zeroize) and
+  may reach swap or hibernation files. Local malware running as your user is out of scope.
 - **Best-effort wipe limits** on SSDs, CoW/journaling filesystems, snapshots, and sync folders.
-- **Windows and macOS** desktop runtime paths (WebView2 video, drag-and-drop, wipe) are untested on
-  real hardware.
+- **Windows and macOS** desktop runtime paths (video, drag-and-drop, wipe) are untested on real
+  hardware.
 - **Android support is experimental:** tested on one device; desktop export and overwrite-wipe are
   disabled by design ("Save to device" saves files and folders through Android's pickers) (optional plain delete asks the source provider). Quick unlock with biometrics
   trades password strength for device hardware security within strict expiry rules.
@@ -283,24 +269,26 @@ Key constraints (see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting policy, scope, and non-vulnerabilities |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Local checks, CI workflows, code & format rules |
 | [ROADMAP.md](ROADMAP.md) | Architecture, status, benchmarks, known limitations, and backlog |
-| [crates/pyxis-app/ui-test/README.md](crates/pyxis-app/ui-test/README.md) | Automated UI tests and manual QA checklists |
 
 ## Project layout
 
 - `crates/pyxis-core`: cryptography, container format (`vault.pxh` / `vault.pxc`), single-file
-  crypto (`PXSF`), wipe, tags, and error codes (no UI).
-- `crates/pyxis-cli`: the `pyxis` command-line tool.
-- `crates/pyxis-app`: the Tauri 2 desktop and Android app (`src/` Rust backend, `ui/` plain
-  HTML/CSS/JS ES modules with no build step). On Linux, a locked-down `127.0.0.1` loopback server
-  streams video to WebKitGTK (`ROADMAP.md` §5).
+  crypto (`PXSF`), wipe, tags, and error codes (no UI, `unsafe_code = "forbid"`).
+- `crates/pyxis-cli`: the `pyxis` command-line tool (`unsafe_code = "forbid"`).
+- `crates/pyxis-service`: UI-agnostic Rust application service layer (sessions, import/export/wipe,
+  media/thumbnails, quick unlock orchestration, platform policy traits; `unsafe_code = "forbid"`).
+- `crates/pyxis-ffi`: `flutter_rust_bridge` v2 bindings, in-memory `libmpv` `mpv_stream_cb_add_ro`
+  video streaming (`pyxis://`), and direct Rust ↔ Kotlin JNI for Android Keystore/SAF.
+- `app/`: Flutter desktop & Android UI (`lib/`, `test/`, `assets/`, plus directly owned native
+  `android/`, `linux/`, `windows/`, `macos/` projects).
 
 ## License
 
 Dual-licensed under either [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT License](LICENSE-MIT) at your option. Copyright 2026 pyxis-dev.
 
-Line icons in `crates/pyxis-app/ui/icons/` are from [Lucide](https://lucide.dev) (ISC license; see
-[LICENSE-lucide.txt](crates/pyxis-app/ui/icons/LICENSE-lucide.txt)).
+Line icons in `app/assets/icons/` are from [Lucide](https://lucide.dev) (ISC license; see
+[LICENSE-lucide.txt](app/assets/icons/LICENSE-lucide.txt)).
 
 Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in
 this project shall be dual-licensed as above, without any additional terms or conditions.

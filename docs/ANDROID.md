@@ -1,19 +1,17 @@
 # Pyxis on Android (experimental)
 
-Status: **experimental**. The Rust code compiles for Android and enforces
-the Android rules below; the page has a phone layout. A debug APK has been
-used on one phone, where the main features (unlocking, browsing, Add files,
-Add folder, the share sheet and quick unlock) appear to work. It has not
-been checked systematically or on other phones; see "Checks still needed".
+Status: **experimental**. The Rust core/service/FFI crates and Flutter UI compile for Android
+(`arm64-v8a`) and enforce every Android rule below. Real-device verification across multiple
+phones is still needed; see "Checks still needed".
 
 iOS is not planned (it needs a Mac and a paid developer account).
 
 ## What is different on Android
 
-Rust enforces every rule (`crates/pyxis-app/src/platform.rs`); the page only
+Rust enforces every rule (`crates/pyxis-service/src/platform.rs`); the Flutter UI only
 hides the controls that would lead to an error. The rules are plain
 functions with unit tests that run on any computer
-(`cargo test -p pyxis-app platform`).
+(`cargo test -p pyxis-service platform`).
 
 | Topic | Computer | Android |
 | --- | --- | --- |
@@ -40,16 +38,16 @@ none of `/ \ : * ? " < > |`, no control, text-direction or invisible
 characters. A vault folder that is a symlink is refused. In the Play Store
 build, so is anything but a folder directly in `<app data>/vaults`.
 
-Error codes (pyxis-core `problem.rs`, mirrored in `ui/errors.js`):
+Error codes (pyxis-core `problem.rs`, mirrored in `app/lib/core/errors.dart`):
 `not-on-this-device` ("That isn't available on this device.") and
 `not-enough-memory`, both saying what to do instead; for the plain delete,
 `delete-not-allowed` (the app holding the original refused) and
 `original-changed` (it changed after the import, so it was kept).
 
-Media responses from the `pyxis://` protocol carry `Cache-Control: no-store`
-(as on a computer). The Linux-only loopback video server is never started on
-Android; videos play through `pyxis://` with HTTP Range requests, as on
-Windows.
+Images and thumbnails are returned directly from Rust to Flutter as raw bytes in RAM (never
+written to disk and zero-wiped on cache eviction or Lock). Videos stream directly from `pyxis-core`
+to `libmpv` (`media_kit`) in memory via `mpv_stream_cb_add_ro` (`pyxis://`). No HTTP server is
+started on Android, and `INTERNET` is completely absent from `AndroidManifest.xml`.
 
 ## Vaults anywhere (sideload build)
 
@@ -89,19 +87,17 @@ opens it with the password.
 
 Google Play allows "All files access" only for a few kinds of apps. A Play
 Store build keeps vaults inside Pyxis (as before) and hides Where, Open
-vault… and Move. One switch, used in two places:
+vault… and Move. Set `PYXIS_PLAY_STORE=1` when building the APK:
 
 ```sh
-PYXIS_PLAY_STORE=1 crates/pyxis-app/android-patches/apply-android-patches.sh
-cargo tauri android build --features play-store
+cd app
+PYXIS_PLAY_STORE=1 flutter build apk --release --target-platform android-arm64
 ```
 
-The first leaves the permissions and `requestLegacyExternalStorage` out of
-the manifest (and removes them if a sideload build put them there); the
-second is the Cargo feature `play-store` (`ANDROID_ALL_FILES` in
-`platform.rs`). Run the script without the variable to go back. A sideload
-APK built from an unpatched manifest says "This build of Pyxis can't use
-folders outside the app." instead of failing later.
+`app/android/app/build.gradle.kts` automatically overlays `src/playstore/AndroidManifest.xml`
+(which strips `MANAGE_EXTERNAL_STORAGE`, `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, and
+`requestLegacyExternalStorage` via `tools:node="remove"`) and passes `--features play-store` to
+`cargo ndk` (`ANDROID_ALL_FILES` in `crates/pyxis-service/src/platform.rs`).
 
 ## Going to the background, and the file picker
 
@@ -128,40 +124,37 @@ Without an exception, Add files could never work. The rule, in Rust
   Store build, Open vault… and Choose folder… are hidden and refused.
 - Shares don't touch the guard: a file shared to Pyxis brings it to the
   front (`Resumed`), which neither takes nor releases a ticket.
-- The page ignores `visibilitychange` on Android (the picker hides it too);
-  Rust decides and tells it with `locked-in-background`.
+- The Flutter UI defers background locking on Android to Rust: `MainActivity.onPause` notifies
+  `PyxisBridge` / `PyxisHandle::lock_in_background` directly, and Rust emits `locked-in-background`
+  over the FFI event stream when a lock occurs.
 
-Picked files are opened by Rust through tauri-plugin-fs (a file descriptor
-from Android's ContentResolver). Each one gets the last part of its
-`content://` address as its name when that decodes to a valid name with an
-extension, else `imported-<UTC time>-<n>.<ext>` (the extension from the
-file's first bytes). A file that can't be opened, can only be read as a
-stream, or gets an unusable name is listed on its own ("Picked file 2:
-…") with the usual error code, message and hint; `content://` addresses
-are removed from the technical detail. "Opening picked files…" shows
-progress before the import's own progress.
+Picked files are opened directly by Rust through the Kotlin JNI bridge (`PyxisBridge.kt` →
+`ContentResolver.openFileDescriptor`; file descriptors never pass through Dart). Each one gets the
+last part of its `content://` address as its name when that decodes to a valid name with an
+extension, else `imported-<UTC time>-<n>.<ext>` (the extension from the file's first bytes). A file
+that can't be opened, can only be read as a stream, or gets an unusable name is listed on its own
+("Picked file 2: …") with the usual error code, message and hint; `content://` addresses are
+removed from the technical detail. "Opening picked files…" shows progress before the import's own
+progress.
 
 ## Add folder (Storage Access Framework)
 
 Android has no folder paths for other apps' files. "Add folder…" opens
-Android's folder picker (ACTION_OPEN_DOCUMENT_TREE) through Pyxis's own
-small Kotlin plugin (`android-patches/PyxisPlugin.kt`, `pickTree`), with a
-picker ticket around it like Add files. The grant is read-only and is never
+Android's folder picker (`ACTION_OPEN_DOCUMENT_TREE`) through `PyxisPlugin.kt`
+(directly owned in `app/android/app/src/main/kotlin/dev/pyxis/app/`), invoked by Rust via JNI with
+a picker ticket around it like Add files. The grant is read-only and is never
 made persistent (`takePersistableUriPermission` is not called), so it ends
 with the app.
 
-Rust walks the tree (`src/tree.rs`, unit-tested with a fake tree), asking
-Kotlin for one folder listing at a time (`listChildren`,
-DocumentsContract). The rules are the desktop's (`import.rs`
-`plan_folder_import`): every file becomes `<folder you are in>/<picked
-folder>/<path inside it>`, every name passes `clean_entry_path` (a display
-name with `/` in it is refused, not turned into folders), an explicit stack
-instead of recursion, at most 64 levels and 20,000 entries, each folder
-listed once (no cycles), virtual documents (e.g. online documents with no
-bytes of their own) skipped. Each file is opened only when the importer
-reaches it, so a big folder never holds thousands of open files. Problems
-are listed per file with code, message and hint, by vault name, never by
-address.
+Rust walks the tree (`crates/pyxis-service/src/tree.rs`, unit-tested with a fake tree), asking
+Kotlin via JNI for one folder listing at a time (`listChildren`, `DocumentsContract`). The rules
+are the desktop's (`import.rs` `plan_folder_import`): every file becomes `<folder you are
+in>/<picked folder>/<path inside it>`, every name passes `clean_entry_path` (a display name with
+`/` in it is refused, not turned into folders), an explicit stack instead of recursion, at most 64
+levels and 20,000 entries, each folder listed once (no cycles), virtual documents (e.g. online
+documents with no bytes of their own) skipped. Each file is opened only when the importer reaches
+it, so a big folder never holds thousands of open files. Problems are listed per file with code,
+message and hint, by vault name, never by address.
 
 ## Share sheet ("Share → Pyxis")
 
@@ -239,186 +232,89 @@ fingerprints, a new fingerprint, a password change and "Lock and require
 password", and after the chosen time, idle time and number of quick
 unlocks. The unlock screen says why when the password is needed. Requires
 Android 9 or later and a strong biometric (fingerprint; most face unlocks
-are not "strong"). The manifest gets `USE_BIOMETRIC` only (the
-`androidx.biometric` library's `USE_FINGERPRINT` is removed), between
-`pyxis-quick-unlock` markers added by `apply-android-patches.sh`, which also
-adds the `androidx.biometric:biometric:1.1.0` dependency and copies
-`QuickUnlockPlugin.kt`. Design, trade-offs and the phone checklist:
-[BIOMETRIC.md](BIOMETRIC.md).
+are not "strong"). The manifest (`app/android/app/src/main/AndroidManifest.xml`) declares `USE_BIOMETRIC` only
+(`USE_FINGERPRINT` is stripped via `tools:node="remove"`), `build.gradle.kts` includes
+`androidx.biometric:biometric:1.1.0`, and `QuickUnlockPlugin.kt` is directly owned in
+`app/android/app/src/main/kotlin/dev/pyxis/app/` and called directly from Rust via JNI
+(`crates/pyxis-ffi/src/android_jni.rs`) so wrapped Keystore secrets never enter Dart. Design,
+trade-offs and the phone checklist: [BIOMETRIC.md](BIOMETRIC.md).
 
 ## The phone layout
 
 The full design (principles, navigation, screens, gestures, decisions) is
 [MOBILE-UI.md](MOBILE-UI.md). In short:
 
-`ui/platform.js` asks Rust (`platform_info`) and sets
-`<html data-platform="android">`. Every phone rule is scoped to that (most of
-them in `ui/mobile.css`; a Node test checks every selector), and
-`ui/mobile.js` runs only then, so a computer looks and behaves exactly as
-before.
+The Flutter UI asks Rust (`platformInfo()`) and adapts its layout for Android and narrow screens
+(`app/lib/features/browser/vault_shell.dart`, `app/lib/features/viewer/photo_viewer.dart`,
+`app/lib/features/auth/auth_screens.dart`).
 
 - A top app bar (the vault's name, Search, Sort and view, Lock) and a
-  bottom navigation: Files, Tags, Import (a raised round button: Add files,
-  Add folder, New folder) and Settings.
-- A grid of big square thumbnails (two columns on a phone, more on a
-  tablet) or a list. The breadcrumbs scroll sideways; the folder tree and
-  the tag browser are in a sheet.
-- Tap opens a folder, image or video. A long press (500 ms) selects and
-  starts selection mode; then taps select or unselect. A selection bar
-  replaces the bottom navigation: Select all, Clear, Move, Copy to, Tags,
-  Delete, Rename, Cut, Copy, Save (no Export).
-- Every item has a visible "⋯" button for its menu, which opens as a
-  bottom sheet (no right-click or hover on a phone). The rubber band never
-  starts from a finger.
-- Every dialog is a bottom sheet; Settings and the long forms are full
-  screen. Touch targets are at least 44px everywhere (tested), safe-area
-  padding (notch, gesture bar), no long-press text selection, no rubber band.
-- **Back** goes one step back: it closes a sheet or dialog (like Cancel),
-  the item menu or the viewer, ends selection mode, clears a search or tag
-  filter, goes up a folder, and at the top of the vault **locks** it. On the
-  start screen it leaves Pyxis. This uses one browser-history entry (Tauri
-  moves the WebView back when Back is pressed); no new permission.
-- Viewer: edge to edge; a tap shows or hides the bars; swipe left or right
-  for next / previous (when not zoomed in), pinch or double-tap to zoom,
-  swipe down to close. Rotate and slideshow are at the bottom; big video
-  controls with a thumb-sized seek bar.
-- The unlock and create screens have Show password, big fields and the
-  fingerprint button first; the layout makes room for the on-screen
-  keyboard (`visualViewport`).
-- The gesture and Back rules are pure functions in `ui/touch.js`,
-  `ui/gestures.js` and `ui/mobilenav.js` (Node tests). The UI scenarios
-  `android_*` and `phone_*` run the real page with touch at 390x844,
-  360x740, 844x390 and 800x1280, with axe-core, the 44px check, 200% text,
-  reduced motion and a 5,000-item folder.
+  bottom navigation bar: Files, Tags, Import (Add files, Add folder, New folder) and Settings.
+- A responsive grid of square thumbnails or a list, horizontally scrollable breadcrumbs, and a
+  drawer/sheet for the folder tree and tags.
+- Tap opens a folder, image or video. A long press selects and starts selection mode; then taps
+  select or unselect.
+- Every dialog and menu respects safe areas (`SafeArea`), 44–48 dp touch targets, WCAG AA/AAA
+  contrast (`app/test/security_and_invariants_test.dart`), and step-by-step Back navigation via
+  Flutter's `PopScope`.
 
-## Building it yourself (Arch Linux)
-
-Everything below is free. Versions are the ones the current build was made with.
+## Building it yourself (Linux)
 
 ### 1. Tools
 
-```bash
-sudo pacman -S jdk21-openjdk android-tools android-udev rustup
-rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
-# Arch's cargo-tauri package is 2.11.x; the project needs 2.12 or newer:
-cargo install tauri-cli --version "^2.12" --locked
-```
+- **Rust** stable 1.85+ with `rustup target add aarch64-linux-android` and `cargo install cargo-ndk`
+- **Flutter SDK** (stable)
+- **OpenJDK 21** and Android SDK/NDK (`platforms;android-36`, `build-tools;36.0.0`, `ndk;27.2.12479018`)
 
-The Android SDK command-line tools: download "Command line tools only" from
-<https://developer.android.com/studio#command-line-tools-only>, unpack to
-`~/Android/Sdk/cmdline-tools/latest`, then:
+### 2. Directly owned Android project
 
-```bash
-export JAVA_HOME=/usr/lib/jvm/java-21-openjdk
-export ANDROID_HOME="$HOME/Android/Sdk"
-export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-yes | sdkmanager --licenses
-sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "ndk;30.0.16248370"
-export NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
-```
+`app/android/` is directly owned in the repository (no patch script required):
 
-### 2. Generate the Android project (once)
+- `MainActivity.kt` extends `FlutterFragmentActivity`, sets `FLAG_SECURE` before `super.onCreate`
+  (no screenshots, screen recording, casting to non-secure displays, or recent-apps thumbnail),
+  captures share-sheet intents into `SharedInbox`, and registers `PyxisAndroidHost` with Rust via
+  JNI (`PyxisBridge.kt`);
+- `PyxisPlugin.kt` and `QuickUnlockPlugin.kt` live directly beside `MainActivity.kt`;
+- `AndroidManifest.xml` has `android:allowBackup="false"`, `res/xml/backup_rules.xml`,
+  `res/xml/data_extraction_rules.xml`, share-sheet intent filters, `USE_BIOMETRIC`, and **no**
+  `INTERNET` permission;
+- `app/android/app/build.gradle.kts` invokes `cargo ndk -t arm64-v8a` automatically to compile
+  `libpyxis_ffi.so` into `jniLibs/arm64-v8a/` before packaging.
 
-```bash
-cd crates/pyxis-app
-cargo tauri android init --ci
-android-patches/apply-android-patches.sh
-```
-
-`init` writes `crates/pyxis-app/gen/android` (Gradle project, Kotlin
-`MainActivity`, manifest). The patch script then adds Pyxis's hardening and
-Android parts, and is safe to run again (it only changes what isn't patched
-yet):
-
-- `MainActivity.kt` with `FLAG_SECURE` (no screenshots, screen recording,
-  casting to non-secure displays, or recent-apps thumbnail of the window)
-  and the share sheet hand-over;
-- `PyxisPlugin.kt` next to it: Pyxis's small Tauri plugin (folder picker,
-  folder listings, shared files, plain delete), registered from Rust;
-- the share-sheet intent filters on `MainActivity` (no new permission);
-- `android:allowBackup="false"`, `res/xml/backup_rules.xml` (Android 6 to
-  11) and `res/xml/data_extraction_rules.xml` (Android 12+), both
-  excluding everything from cloud backup and device-to-device transfer.
-
-`gen/android` is already committed in the repository. Run the patch script again whenever `gen/android`
-is regenerated or updated: the repository's `.gitignore` lets `crates/pyxis-app/gen/android` through
-(launcher icons included) while still ignoring `gen/schemas`, and the `.gitignore` files `init` writes
-leave out `build/`, `.gradle`, `local.properties` and the copied native libraries.
-
-### 3. Build and install a debug APK
+### 3. Build and install a debug or release APK
 
 ```bash
-cd crates/pyxis-app
-cargo tauri android build --debug --apk --target aarch64
-adb install -r gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+cd app
+flutter build apk --debug --target-platform android-arm64
+adb install -r build/app/outputs/flutter-apk/app-debug.apk
+
+# Release APK (add PYXIS_PLAY_STORE=1 for Play Store build without All files access):
+flutter build apk --release --target-platform android-arm64
 ```
-
-Or `cargo tauri android dev` with the phone connected (USB debugging on).
-A release APK needs your own signing key (`keytool`), see Tauri's
-"Android code signing" guide; nothing in this repository is signed.
-
-The native library in the APK must come from `cargo tauri android build`
-(with or without `--debug`). The Tauri CLI turns on the
-`tauri/custom-protocol` Cargo feature for packaged builds. Pyxis leaves
-that feature off in `Cargo.toml` (`default = []`) so `cargo tauri dev`
-can still load the UI from a development server.
-
-Do not replace `libpyxis_app_lib.so` in a finished APK with a library
-from a plain `cargo build --target aarch64-linux-android`, even
-`--release`. That command does not enable
-`tauri/custom-protocol`. On Android, Tauri then compiles in development
-mode and proxies WebView requests for `https://tauri.localhost` to a
-development server instead of serving the embedded UI from
-`frontendDist` (`./ui`). With no server running, startup fails with
-"Failed to request tauri.localhost" (or another "Failed to request …"
-error). The UI files can still be present inside the `.so` and still
-not be served.
-
-To make a smaller test APK (for example to send it as a chat
-attachment), let the Tauri CLI build it in release mode and only shrink
-what the CLI produced:
-
-```sh
-cd crates/pyxis-app
-cargo tauri android build --apk --target aarch64
-# output: gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
-```
-
-Then, on that APK only: `llvm-strip --strip-unneeded` the CLI-built
-`lib/arm64-v8a/libpyxis_app_lib.so` (keep it stored, uncompressed), run
-`zipalign -P 16 4`, and sign it with `apksigner`. Never swap in a
-library from any other build. To check a library, look for the
-development proxy: `strings libpyxis_app_lib.so | grep -c "Failed to
-request"` must print 0 for an APK build.
 
 ### 4. What CI checks and builds
 
-- `.github/workflows/ci.yml`, job "Android cargo check (non-blocking)":
-  `cargo check` of `pyxis-core` and `cargo clippy -D warnings` of the app
-  library for `aarch64-linux-android`, with the NDK GitHub's Ubuntu image
-  already has. It is `continue-on-error` while Android is experimental: the
-  runner's NDK changes on GitHub's schedule, and nothing Android is released
-  yet.
-- `.github/workflows/android-apk.yml` (manual `workflow_dispatch`): runs
-  `apply-android-patches.sh`, builds a release APK for `aarch64`, verifies the
-  UI is embedded (not a dev-server proxy), `zipalign`s and signs `pyxis-android-arm64.apk`
-  (using `ANDROID_KEYSTORE_*` secrets if set, or a throwaway key otherwise),
-  and uploads it as an artifact for 7 days.
+- `.github/workflows/ci.yml`, job "Android cross-check (aarch64-linux-android)":
+  `cargo check -p pyxis-core` and `cargo clippy -p pyxis-ffi --lib -- -D warnings` for
+  `aarch64-linux-android`.
+- `.github/workflows/android-apk.yml` (manual `workflow_dispatch`): builds a release ARM64 APK
+  (`flutter build apk --release --target-platform android-arm64`), optionally with
+  `PYXIS_PLAY_STORE=1`, signs `pyxis-android-arm64.apk` (using `ANDROID_KEYSTORE_*` secrets if
+  set, or a throwaway key otherwise), and uploads it as an artifact for 7 days.
 
 ## Checks still needed (on real phones)
 
-These have not been checked systematically, or not on more than one phone:
+These have not been checked systematically across real Android devices:
 
-- The app starts, the WebView loads `pyxis://` images and plays video with
-  Range requests (codecs depend on the phone).
-- Android's file picker returns `content://` files that Rust can open
-  through tauri-plugin-fs (`src/mobile.rs`); big videos import without
-  running out of memory; names come out sensibly
+- The app starts, decodes thumbnails/images in memory, and plays video via `libmpv`
+  `mpv_stream_cb_add_ro` (`pyxis://`) with hardware/software decoding.
+- Android's file picker returns `content://` files opened directly in Rust via JNI; big videos
+  import without running out of memory; names come out sensibly
   (`imported-<UTC time>-<n>.<ext>` when the provider hides the name).
 - The picker exception: Add files with the vault unlocked doesn't lock it,
   pressing Back in the picker doesn't either, and home or the app switcher
   after the picker has returned does lock.
-- The Kotlin bridge (`PyxisPlugin.kt`) on more devices. Add folder: the tree
+- The Kotlin JNI bridge (`PyxisBridge.kt` / `PyxisPlugin.kt`) on more devices. Add folder: the tree
   picker opens and returns, listings work on the phone's own storage, an SD
   card and a cloud provider (Drive), the structure is kept, virtual
   documents are skipped; Add folder doesn't lock the vault.
@@ -429,23 +325,18 @@ These have not been checked systematically, or not on more than one phone:
 - Plain delete, per provider: files from a picked folder (Files app,
   Downloads, SD card) are deleted; Gallery/MediaStore shares are refused and
   listed with the hint; cloud providers may refuse or move to their trash.
-- `WindowEvent::Suspended` (Activity `onPause`) arrives on every way of
-  leaving the app (home, app switcher, screen off, a phone call), and the
-  vault locks each time.
+- `MainActivity.onPause` arrives on every way of leaving the app (home, app switcher, screen off, a
+  phone call), and the vault locks each time.
 - `FLAG_SECURE` blanks the recent-apps thumbnail and screenshots.
 - Quick unlock (BIOMETRIC.md §5): the Keystore key is created in the TEE
   or StrongBox; the prompt appears over Pyxis without locking the vault;
   the failure limit closes the prompt; a reboot, a new fingerprint and a
   lockout are detected; removing `USE_FINGERPRINT` doesn't break the
-  prompt on Android 9 (believed fine: Android 9+ accepts `USE_BIOMETRIC`).
+  prompt on Android 9.
 - The free-memory check uses `/proc/meminfo` `MemAvailable`; Android may
   report more or less than it will really give an app.
-- Pinch zoom and swipe feel right; the 44px targets and safe-area padding
-  look right on a phone with a notch and gesture navigation.
-- The phone UI (MOBILE-UI.md §9): the Back button and back gesture reach
-  the page (Tauri's default `goBack()`), double tap and swipe down feel
-  right, the on-screen keyboard leaves the password field visible, large
-  system font sizes, and scrolling a 5,000-item folder on a mid-range phone.
+- Pinch zoom, swipe, 44–48 dp targets, safe-area padding, and `PopScope` Back navigation on a
+  phone with a notch and gesture navigation.
 - Vaults anywhere: the "All files access" screen opens and returns;
   creating in Documents/Pyxis, on an SD card and in a picked folder; Open
   vault…; Move (inside Pyxis → phone, phone → SD card, and back); a move
@@ -458,8 +349,4 @@ These have not been checked systematically, or not on more than one phone:
 
 - No desktop Export, drag and drop or wipe on Android. "Save to device"
   saves files and folders through Android's pickers instead.
-- Folder listings run on Android's main thread (a very large folder may
-  stutter the UI while it is walked).
-- The generated manifest keeps Tauri's `INTERNET` permission (used by
-  `cargo tauri android dev`); Pyxis makes no network requests.
-  Removing it for release builds is a possible later hardening.
+- Folder listings via `DocumentsContract` can still be slow on very large SAF trees.

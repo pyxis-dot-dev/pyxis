@@ -1,8 +1,0 @@
-    <!-- pyxis-all-files begin -->
-    <!-- Vaults anywhere on the device (sideload build, docs/ANDROID.md).
-         Left out of a Play Store build (PYXIS_PLAY_STORE=1). Android 11+:
-         "All files access"; Android 10 and older: the storage permission. -->
-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
-    <!-- pyxis-all-files end -->

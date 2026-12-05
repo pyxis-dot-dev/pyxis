@@ -1,4 +1,0 @@
-# For run_ui_tests.py only (not needed to build or use Pyxis).
-# Pinned so CI runs are repeatable; update together with a local test run.
-playwright==1.64.1
-pillow==13.0.0

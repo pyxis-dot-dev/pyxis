@@ -150,15 +150,19 @@ it can, but cannot guarantee it:
   (no `mlock`), so it can be written to **swap** or a **hibernation** file, and may appear in crash
   dumps. Use full-disk encryption (including swap) for real protection.
 * **Names in RAM**: the list of names and sizes is held in Rust (the index catalog, ordinary strings
-  not wiped on drop) and in the page's JavaScript state until Lock. The decrypted index buffer is
+  not wiped on drop) and in the Flutter UI's Dart state until Lock. The decrypted index buffer is
   wiped, but intermediate copies made while it grew may not be.
-* **No plaintext on disk from Pyxis itself**: images and videos are decrypted in memory and sent to
-  the window through a private `pyxis://` protocol (`Cache-Control: no-store`). Thumbnails are kept only
-  in RAM (48 MiB budget) and dropped on Lock. Decrypted video chunks are cached in RAM (8 MiB). The
-  only plaintext Pyxis writes is an **export you ask for** (the app writes a temporary
-  `<destination>.gvtmp` and renames it into place; the CLI's `extract`/`decrypt` write the output file
-  directly and delete it on error; permissions follow your system default). Adding files never changes
-  your originals, unless you turn on "Delete originals after import" (see below).
+* **No plaintext on disk from Pyxis itself**: images and thumbnails are decrypted in memory and
+  returned directly from Rust to Flutter over FFI as raw bytes (`get_thumbnail` / `get_image`).
+  Thumbnails are kept only in bounded RAM caches (48 MiB in Rust, bounded LRU in Dart whose
+  `Uint8List` buffers are zero-filled on eviction and Lock) and dropped on Lock. Videos stream
+  directly in memory from `pyxis-core` into `libmpv` (`media_kit`) via `mpv_stream_cb_add_ro`
+  (`pyxis://`, ≤ 256 KiB authenticated chunk reads into `Zeroizing` scratch buffers), cutting off
+  immediately when `session.closed` is raised on Lock. The only plaintext Pyxis writes is an
+  **export you ask for** (the app writes a temporary `<destination>.gvtmp` and renames it into
+  place; the CLI's `extract`/`decrypt` write the output file directly and delete it on error;
+  permissions follow your system default). Adding files never changes your originals, unless you
+  turn on "Delete originals after import" (see below).
 * **Exporting folders and selections** (app "Export…" for anything but one file, CLI `export`): the
   decrypted files go into a folder chosen in the system's folder dialog (never a path from the page).
   Names come from the vault and are treated as hostile (pyxis-core `export.rs`): each part of a name is
@@ -173,27 +177,17 @@ it can, but cannot guarantee it:
   Limits: another program running as you could swap a just-created folder for a symlink before Pyxis
   writes into it (no `openat`-style defence); `Ctrl+C` on the CLI leaves the file being written; the
   exported copies are ordinary files with your default permissions.
-* **The webview** (WebKitGTK on Linux, WebView2 on Windows) holds decrypted images, video frames and
-  decoded pixels in its own memory and possibly GPU memory. Pyxis clears every image/video source on
-  close and Lock so it *can* free them, but can't wipe them.
-* **Linux video server**: WebKitGTK can't play video from `pyxis://`, so on Linux the app starts a small
-  HTTP server for videos. Mitigations: bound to 127.0.0.1 only; random port; started on first video,
-  stopped on Lock, vault switch and exit; a 256-bit random token per unlock in every URL, compared in
-  constant time (wrong token = 404); `Host` must be `127.0.0.1`/`localhost` (DNS rebinding);
-  `Origin`, if sent, must be the app; CORS headers (`Access-Control-Allow-Origin`) only for that
-  app origin, so the page can draw one video frame onto a canvas for a thumbnail (other origins
-  still cannot `fetch()` the body); at most 6 connections, 8 KiB request heads,
-  read timeouts; GET, HEAD and OPTIONS; whitelisted video types; answers sent in authenticated 2 MiB
-  pieces; 401 when locked. Remaining
-  risk: other programs running as your user can reach the port, but need the token, which only the
-  app page receives (and such programs could read the app's memory anyway).
-* **WebKitGTK temp files**: WebKitGTK normally buffers media to a hidden file under `/var/tmp`. It
-  skips this for looping media, so the player always sets the element's `loop` attribute and
-  implements "don't loop" itself. This relies on WebKit internals and should be re-checked after
-  WebKitGTK updates (manual check: [crates/pyxis-app/ui-test/README.md](../crates/pyxis-app/ui-test/README.md),
-  section 6).
-* **H.264 freeze**: with some GStreamer versions, closing an H.264 video can block the page for a few
-  seconds; the viewer is hidden first. This is a usability issue, not a leak.
+* **Flutter & `libmpv` memory**: Flutter's image/GPU texture cache and `libmpv` decoder buffers
+  hold decoded pixels and video frames in RAM/VRAM while open. Pyxis evicts and clears Flutter's
+  `ImageCache`, zero-fills its Dart byte LRU cache, and disposes `media_kit` players on close and
+  Lock so memory can be freed, but cannot wipe GPU or third-party decoder allocations.
+* **Desktop `ffmpeg` thumbnail helper (loopback)**: Video playback uses `mpv_stream_cb_add_ro`
+  in memory and never opens a socket. On desktop only, optional `ffmpeg` video thumbnail generation
+  uses a short-lived `127.0.0.1` loopback server (`crates/pyxis-service/src/loopback.rs`) so
+  `ffmpeg` can HTTP-Range-seek non-faststart MP4s without writing a plaintext temp file to disk.
+  Mitigations: bound to `127.0.0.1` only, random port, stopped on Lock/vault switch/exit, 256-bit
+  per-unlock random token compared in constant time, 180-second single-video grant, strict `Host`
+  check, connection/header/timeout caps, and immediate 401 cutoff on Lock. Never started on Android.
 * **Auto-lock** (app): after 15 minutes without mouse, keyboard or touch input (choose off/1/5/15/30
   in Settings), with a 30-second warning. It does everything Lock does, including stopping a video or
   slideshow. A playing video or slideshow does **not** keep the vault open unless you turn that on;
@@ -213,9 +207,10 @@ it can, but cannot guarantee it:
   import. Cut/Copy keep the selection in the page's memory only (not the system clipboard) and Lock
   forgets it, together with "Undo". While a copy runs, Lock is disabled. Copies have no progress
   or cancel (export and rekey do); if the session ends anyway (quitting), the original is untouched.
-* **Passwords typed into the app** go to Rust and the fields are emptied right after (also when a
-  dialog is cancelled). JavaScript can't wipe its own string copies; Rust wipes its copies
-  (`Zeroizing`). The password strength meter runs locally and sends or stores nothing.
+* **Passwords typed into the app** go to Rust over FFI and the text controllers are cleared right
+  after (also when a dialog is cancelled). Dart can't wipe its own immutable `String` copies; Rust
+  wipes its copies (`Zeroizing`). The password strength meter runs locally and sends or stores
+  nothing.
 * **Damaged or hostile files** are parsed defensively: lengths are checked, images are size- and
   dimension-capped before decoding, SVG and other active formats are not rendered, and decrypted names
   are shown as text only.
@@ -341,12 +336,14 @@ the password and Argon2:
   another PIN (not detectable). Quick unlock trades the password's protection for the phone's on
   this one device; every other copy of the vault still needs the password.
 
-### Android (experimental, tested on one phone so far)
+### Android (experimental)
 
 The Android build (docs/ANDROID.md) keeps the same vault format and
 cryptography; what changes is where things live and what the phone may do
-with the window. Rust enforces each rule (`crates/pyxis-app/src/platform.rs`);
-the page only hides the controls.
+with the window. Rust enforces each rule (`crates/pyxis-service/src/platform.rs`);
+the Flutter UI only hides the controls. Android Keystore and SAF file descriptors are bridged
+directly between Rust and Kotlin via JNI (`crates/pyxis-ffi/src/android_jni.rs`) and never pass
+through Dart.
 
 * **Where vaults live.** Play Store build: only in `<app data>/vaults/<name>`,
   which other apps can't read without root; any other folder is refused.
@@ -361,9 +358,9 @@ the page only hides the controls.
   apps with "All files access" can see and copy their (encrypted) files and
   folder names. A Play Store build keeps every vault inside Pyxis.
 * **Backups are off.** `android:allowBackup="false"` plus rules that exclude
-  everything from cloud backup and device-to-device transfer, so no copy of
-  a header (with an old password) outlives the vault. Applied by
-  `android-patches/apply-android-patches.sh` to the generated project.
+  everything from cloud backup and device-to-device transfer, committed directly in
+  `app/android/app/src/main/AndroidManifest.xml` and `res/xml/`, so no copy of
+  a header (with an old password) outlives the vault.
 * **No screenshots.** `FLAG_SECURE` on the window: Android blanks it in
   screenshots, screen recordings, casting to non-secure displays and the
   recent-apps thumbnail. It does not stop a camera pointed at the screen,
@@ -413,16 +410,16 @@ the page only hides the controls.
 * **Memory.** Argon2 "Paranoid" (1 GiB) can't be chosen for a new vault,
   and before unlocking Pyxis checks that the vault's Argon2 memory plus 64
   MiB is free, so a phone doesn't kill the app mid-unlock. Decrypted
-  images and video still pass through the WebView's memory, as on a
+  images and video pass through Flutter's texture cache and `libmpv` decoder memory, as on a
   computer; swap is less common on phones, but zram (compressed RAM) is.
-* **Save to device, no network.** Nothing leaves the vault decrypted on
+* **Save to device, zero network permission.** Nothing leaves the vault decrypted on
   Android unless you pick "Save to device…" and confirm the "not
   encrypted" warning. One file goes through the "Save as" picker; several
   files, folders or both into one folder you pick (write access, not
   persisted), where the selected folders and their sub-folders are created
   fresh (the folder's app picks a free name on a clash; names are cleaned
   part by part as for Export). Rust
-  opens each new document's file descriptor through the ContentResolver
+  opens each new document's file descriptor directly via Kotlin JNI (`ContentResolver`)
   and decrypts into it one page at a time: no temporary or cached copy,
   never the whole file in memory. A file that fails or is cancelled
   (Cancel, Lock, leaving the app) is deleted again through
@@ -430,8 +427,8 @@ the page only hides the controls.
   summary says so. After a cancel, folders this save created that are
   still empty are deleted too; after a failure they stay. The saved copies are ordinary files: other apps, the
   folder's app (a cloud app may upload them) and backups can read them.
-  Pyxis makes no network requests (the generated manifest keeps Tauri's
-  `INTERNET` permission for development builds).
+  Pyxis makes no network requests and declares **no** `INTERNET` permission in
+  `AndroidManifest.xml`.
 
 ## 4. Out of scope
 
@@ -440,7 +437,7 @@ Pyxis does not try to protect against:
 * malware, spyware or another user with admin/root rights on the machine where you unlock;
 * keyloggers or screen recorders capturing your password or what you view;
 * cold-boot and DMA attacks, or anyone with physical access to the running, unlocked computer;
-* a compromised operating system, webview, GPU driver or media framework (GStreamer, codecs);
+* a compromised operating system, Flutter runtime, GPU driver or media decoder (`libmpv`/FFmpeg codecs);
 * side channels such as timing measured by local code (Pyxis relies on the RustCrypto crates being
   constant-time, which they aim to be on supported CPUs);
 * hiding *that* you use Pyxis (the folder layout and magic bytes are recognisable), and coercion
