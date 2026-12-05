@@ -32,7 +32,7 @@ const MAX_JSON: usize = 4096;
 const MAC_LABEL: &[u8] = b"pyxis/v1/quick-state";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct QuickState {
+pub struct QuickState {
     /// Must equal the enrollment id in quick.gvq.
     pub enrollment: [u8; ENROLLMENT_LEN],
     pub policy: Policy,
@@ -51,7 +51,7 @@ struct Json {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum StateError {
+pub enum StateError {
     /// Wrong magic/version/length, bad JSON, bad values, or a failed MAC.
     Damaged,
     /// The Keystore couldn't compute the MAC.
@@ -64,7 +64,7 @@ fn mac_input(body: &[u8]) -> Vec<u8> {
     input
 }
 
-pub(crate) fn encode(state: &QuickState, ks: &dyn Keystore) -> Result<Vec<u8>, StateError> {
+pub fn encode(state: &QuickState, ks: &dyn Keystore) -> Result<Vec<u8>, StateError> {
     let json = serde_json::to_vec(&Json {
         enrollment: to_hex(&state.enrollment),
         policy: state.policy,
@@ -85,7 +85,7 @@ pub(crate) fn encode(state: &QuickState, ks: &dyn Keystore) -> Result<Vec<u8>, S
 }
 
 /// Checks the MAC FIRST, then parses strictly. Any problem = `Damaged`.
-pub(crate) fn decode(bytes: &[u8], ks: &dyn Keystore) -> Result<QuickState, StateError> {
+pub fn decode(bytes: &[u8], ks: &dyn Keystore) -> Result<QuickState, StateError> {
     use subtle::ConstantTimeEq;
     if bytes.len() < 7 + 32 || &bytes[0..4] != MAGIC || bytes[4] != VERSION {
         return Err(StateError::Damaged);

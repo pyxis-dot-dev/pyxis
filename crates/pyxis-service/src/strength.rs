@@ -1,52 +1,50 @@
 //! Argon2 "strength" choice at vault creation (and at a password change).
 //!
-//! The page shows four presets (pyxis-core `kdf::Strength`): Low, Balanced,
+//! The UI shows four presets (pyxis-core `kdf::Strength`): Low, Balanced,
 //! High, Paranoid, each with its real numbers (memory, passes, lanes) and a
 //! time estimate measured on THIS computer, plus warnings (Low is weak;
 //! Paranoid needs 1 GiB on every device; little free memory here).
 //!
-//! The page only ever sends a preset NAME back ("high"), never raw numbers:
+//! The UI only ever sends a preset NAME back ("high"), never raw numbers:
 //! the floors and ceilings are enforced in pyxis-core either way
-//! (`kdf::acceptable_for_new`), and a page bug can't invent settings.
+//! (`kdf::acceptable_for_new`), and a UI bug can't invent settings.
 //!
 //! The benchmark runs ONE real Argon2 derivation with the Balanced settings
 //! on a worker thread (never the UI thread), and the result is cached in
-//! `AppState` for the rest of the app's run: it hardly changes, and running
-//! Argon2 again every time the screen opens would waste a second each time.
+//! `AppService` for the rest of the app's run.
 
-use crate::{AppError, AppState, blocking, guard};
+use crate::errors::AppError;
 use pyxis_core::kdf::{self, Strength};
 use serde::Serialize;
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
 
 /// One preset, as the strength picker shows it.
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PresetView {
-    /// "low", "balanced", "high", "paranoid": what the page sends back.
-    id: &'static str,
-    label: &'static str,
-    memory_mib: u32,
-    iterations: u32,
-    parallelism: u32,
+pub struct PresetView {
+    /// "low", "balanced", "high", "paranoid": what the UI sends back.
+    pub id: &'static str,
+    pub label: &'static str,
+    pub memory_mib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
     /// The preset's own warning (Low, Paranoid), if any.
-    warning: Option<&'static str>,
+    pub warning: Option<&'static str>,
     /// "This computer has only N MiB free" if the preset needs more than
     /// half of the free memory right now (Linux only; None elsewhere).
-    memory_warning: Option<String>,
+    pub memory_warning: Option<String>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct StrengthChoices {
-    presets: Vec<PresetView>,
+pub struct StrengthChoices {
+    pub presets: Vec<PresetView>,
     /// The preselected preset.
-    default: &'static str,
+    pub default: &'static str,
 }
 
-/// Parses the page's preset name. `None` (an older page) = Balanced.
-pub(crate) fn parse_strength(name: Option<&str>) -> Result<Strength, AppError> {
+/// Parses the UI's preset name. `None` (an older caller) = Balanced.
+pub fn parse_strength(name: Option<&str>) -> Result<Strength, AppError> {
     match name {
         None => Ok(Strength::Balanced),
         Some(text) => Strength::parse(text).ok_or_else(|| {
@@ -59,8 +57,7 @@ pub(crate) fn parse_strength(name: Option<&str>) -> Result<Strength, AppError> {
 }
 
 /// The presets with their numbers and warnings. Instant: no Argon2 here.
-#[tauri::command]
-pub(crate) fn kdf_presets() -> StrengthChoices {
+pub fn kdf_presets() -> StrengthChoices {
     let free = kdf::available_memory_kib();
     StrengthChoices {
         presets: Strength::ALL
@@ -85,35 +82,20 @@ pub(crate) fn kdf_presets() -> StrengthChoices {
 }
 
 /// Estimated unlock time of one preset on this computer.
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Estimate {
-    id: &'static str,
-    millis: u64,
+pub struct Estimate {
+    pub id: &'static str,
+    pub millis: u64,
 }
 
-/// Measures Balanced once (cached for this run) and estimates the others
-/// from it (see `kdf::estimate`). Runs on a worker thread.
-#[tauri::command]
-pub(crate) async fn kdf_benchmark(app: AppHandle) -> Result<Vec<Estimate>, AppError> {
-    let cached = *guard(&app.state::<AppState>().benchmark);
-    let measured = match cached {
-        Some(d) => d,
-        None => {
-            let d = blocking(|| {
-                kdf::benchmark(&Strength::Balanced.params()).map_err(|e| {
-                    AppError::from(format!("Couldn't measure this computer's speed ({e})."))
-                })
-            })
-            .await?;
-            *guard(&app.state::<AppState>().benchmark) = Some(d);
-            d
-        }
-    };
-    Ok(estimates(measured))
+/// Runs one Balanced Argon2 benchmark on the current (worker) thread.
+pub fn measure_balanced() -> Result<Duration, AppError> {
+    kdf::benchmark(&Strength::Balanced.params())
+        .map_err(|e| AppError::from(format!("Couldn't measure this computer's speed ({e}).")))
 }
 
-fn estimates(measured: Duration) -> Vec<Estimate> {
+pub fn estimates(measured: Duration) -> Vec<Estimate> {
     let base = Strength::Balanced.params();
     Strength::ALL
         .into_iter()

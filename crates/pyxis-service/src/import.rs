@@ -56,7 +56,6 @@ pub struct ImportItem {
 pub struct OpenedFile(std::sync::Arc<std::sync::Mutex<Option<fs::File>>>);
 
 impl OpenedFile {
-    #[cfg_attr(not(mobile), allow(dead_code))] // used by src/mobile.rs
     pub fn new(file: fs::File) -> OpenedFile {
         OpenedFile(std::sync::Arc::new(std::sync::Mutex::new(Some(file))))
     }
@@ -82,10 +81,10 @@ impl Eq for OpenedFile {}
 /// (`{code, message, hint, detail}`), plus which file: a label such as
 /// "Picked file 2" (Android: the `content://` address is never shown).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct FileProblem {
-    pub(crate) file: String,
+pub struct FileProblem {
+    pub file: String,
     #[serde(flatten)]
-    pub(crate) error: crate::errors::AppError,
+    pub error: crate::errors::AppError,
 }
 
 /// The plan for an import, plus everything we decided to leave out and why.
@@ -100,7 +99,7 @@ pub struct ImportPlan {
     pub roots: Vec<PathBuf>,
     /// Files left out with an explained error (Android picker: couldn't be
     /// opened or read). Empty on a computer.
-    pub(crate) problems: Vec<FileProblem>,
+    pub problems: Vec<FileProblem>,
 }
 
 /// Joins the folder the user is looking at (`prefix`, "" = top level) with a

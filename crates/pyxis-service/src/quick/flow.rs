@@ -24,9 +24,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Prefix of every quick-unlock Keystore alias ("pyxis-quick-<32 hex>").
-pub(crate) const ALIAS_PREFIX: &str = "pyxis-quick-";
+pub const ALIAS_PREFIX: &str = "pyxis-quick-";
 
-pub(crate) fn alias_for(enrollment: &[u8; quick::ENROLLMENT_LEN]) -> String {
+pub fn alias_for(enrollment: &[u8; quick::ENROLLMENT_LEN]) -> String {
     format!("{ALIAS_PREFIX}{}", to_hex(enrollment))
 }
 
@@ -35,7 +35,7 @@ pub(crate) fn alias_for(enrollment: &[u8; quick::ENROLLMENT_LEN]) -> String {
 /// never in the vault folder, which can be shared storage where another
 /// app could put back an older copy of the counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Place {
+pub struct Place {
     /// The vault folder (only `vault.pxh` is read from it).
     pub vault: PathBuf,
     /// The app-private folder for this vault's quick-unlock files.
@@ -46,7 +46,7 @@ impl Place {
     /// `root` is the app-private quick-unlock folder. The vault id comes
     /// from `vault.pxh`, so a moved vault keeps its quick unlock and a
     /// rekey (same id, new header) is still noticed.
-    pub(crate) fn new(root: &Path, vault: &Path) -> Result<Place, AppError> {
+    pub fn new(root: &Path, vault: &Path) -> Result<Place, AppError> {
         let header = store::read_header(vault).map_err(AppError::of)?;
         Ok(Place {
             vault: vault.to_path_buf(),
@@ -55,7 +55,7 @@ impl Place {
     }
 
     /// Quick unlock is (or was, before the move to app storage) set up.
-    pub(crate) fn is_set_up(&self) -> bool {
+    pub fn is_set_up(&self) -> bool {
         self.files.join(QUICK_FILE).exists() || legacy::present(&self.vault)
     }
 }
@@ -89,7 +89,7 @@ mod legacy {
 
 /// Why quick unlock was switched off by Pyxis itself (shown once).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TurnedOff {
+pub enum TurnedOff {
     /// The phone's fingerprints / screen lock changed (Keystore key invalid).
     Invalidated,
     /// The state file or quick.gvq didn't verify (damaged or edited).
@@ -101,7 +101,7 @@ pub(crate) enum TurnedOff {
 }
 
 impl TurnedOff {
-    pub(crate) fn message(self) -> &'static str {
+    pub fn message(self) -> &'static str {
         match self {
             TurnedOff::Invalidated => {
                 "Quick unlock was turned off: the phone's fingerprints or screen lock changed. \
@@ -126,7 +126,7 @@ impl TurnedOff {
 /// What the page shows (unlock screen and Settings). No secrets.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Status {
+pub struct Status {
     /// Quick unlock is set up for this vault.
     pub enabled: bool,
     /// The fingerprint button may be shown now.
@@ -147,7 +147,7 @@ pub(crate) struct Status {
 }
 
 impl Status {
-    pub(crate) fn off(turned_off: Option<TurnedOff>) -> Status {
+    pub fn off(turned_off: Option<TurnedOff>) -> Status {
         Status {
             enabled: false,
             allowed: false,
@@ -227,7 +227,7 @@ fn remove(dir: &Path, name: &str) {
 
 /// Switches quick unlock off for this vault: the Keystore key (from the
 /// blob's enrollment id, if readable) and both files go.
-pub(crate) fn disable(p: &Place, ks: &dyn Keystore) {
+pub fn disable(p: &Place, ks: &dyn Keystore) {
     legacy::remove_all(&p.vault, ks);
     if let Ok(Some(bytes)) = read_optional(&p.files, QUICK_FILE)
         && let Ok(blob) = QuickBlob::from_bytes(&bytes)
@@ -241,7 +241,7 @@ pub(crate) fn disable(p: &Place, ks: &dyn Keystore) {
 
 /// The Keystore alias in one app-private quick-unlock folder (for
 /// `Keystore::purge`).
-pub(crate) fn alias_in(files: &Path) -> Option<String> {
+pub fn alias_in(files: &Path) -> Option<String> {
     let bytes = read_optional(files, QUICK_FILE).ok()??;
     QuickBlob::from_bytes(&bytes)
         .ok()
@@ -269,7 +269,7 @@ fn allowed_line(policy: &Policy, d: Decision) -> String {
 
 /// The status for the page. Unusable files are cleaned up here (fail
 /// closed), and `turned_off` says why.
-pub(crate) fn status(p: &Place, ks: &dyn Keystore, now: &Now, password_here: bool) -> Status {
+pub fn status(p: &Place, ks: &dyn Keystore, now: &Now, password_here: bool) -> Status {
     let (blob, st) = match load(p, ks) {
         Ok(None) => return Status::off(None),
         Ok(Some(pair)) => pair,
@@ -318,7 +318,7 @@ fn turned_off_error(why: TurnedOff) -> AppError {
 /// (the caller ran Argon2 on it). Replaces an earlier setup. On any
 /// failure nothing is left behind (no file, no Keystore key).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn enable(
+pub fn enable(
     p: &Place,
     key: &VaultKey,
     ks: &dyn Keystore,
@@ -411,7 +411,7 @@ fn prompt_error(e: KsError) -> AppError {
 /// Unlocks with the fingerprint, if the rules allow it now. Every outcome
 /// is recorded in the state file BEFORE returning (a success that can't be
 /// recorded is not a success: the count must not be bypassable).
-pub(crate) fn unlock(
+pub fn unlock(
     p: &Place,
     ks: &dyn Keystore,
     now: &Now,
@@ -495,7 +495,7 @@ pub(crate) fn unlock(
 
 /// After a PASSWORD unlock: fresh marks (time, counts, sticky marks), same
 /// rules. Nothing to do if quick unlock is off; unusable files are removed.
-pub(crate) fn password_typed(p: &Place, ks: &dyn Keystore, now: &Now) -> Result<(), AppError> {
+pub fn password_typed(p: &Place, ks: &dyn Keystore, now: &Now) -> Result<(), AppError> {
     match load(p, ks) {
         Ok(None) => Ok(()),
         Ok(Some((_, mut st))) => {
@@ -510,7 +510,7 @@ pub(crate) fn password_typed(p: &Place, ks: &dyn Keystore, now: &Now) -> Result<
 }
 
 /// On lock: the idle time counts from now.
-pub(crate) fn used(p: &Place, ks: &dyn Keystore, now: &Now) -> Result<(), AppError> {
+pub fn used(p: &Place, ks: &dyn Keystore, now: &Now) -> Result<(), AppError> {
     if let Ok(Some((_, mut st))) = load(p, ks) {
         // Never move "last used" backwards (or into another boot).
         if st.marks.boot.same_as(&now.boot) && now.at.mono_ms >= st.marks.last_used.mono_ms {
@@ -522,7 +522,7 @@ pub(crate) fn used(p: &Place, ks: &dyn Keystore, now: &Now) -> Result<(), AppErr
 }
 
 /// "Lock and require password".
-pub(crate) fn require_password(p: &Place, ks: &dyn Keystore) -> Result<(), AppError> {
+pub fn require_password(p: &Place, ks: &dyn Keystore) -> Result<(), AppError> {
     match load(p, ks) {
         Ok(Some((_, mut st))) => {
             st.marks.sticky = Some(Sticky::Manual);
@@ -539,7 +539,7 @@ pub(crate) fn require_password(p: &Place, ks: &dyn Keystore) -> Result<(), AppEr
 /// The answer of `change_policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PolicyChange {
+pub struct PolicyChange {
     /// The new rules are looser: send them again with the password.
     pub needs_password: bool,
 }
@@ -547,7 +547,7 @@ pub(crate) struct PolicyChange {
 /// New rules (and the auto-prompt switch). Stricter rules apply at once;
 /// looser ones only with `password_checked` (the caller verified the
 /// password), which also counts as typing it.
-pub(crate) fn change_policy(
+pub fn change_policy(
     p: &Place,
     ks: &dyn Keystore,
     policy: Policy,

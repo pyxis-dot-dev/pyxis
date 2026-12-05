@@ -1,0 +1,30 @@
+[package]
+name = "pyxis-service"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pyxis-core = { version = "0.1.0", path = "../pyxis-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1.9.1"
+httparse = "1.10"
+subtle = "2.6"
+getrandom = "0.3"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "std", "time"] }
+
+[features]
+default = []
+# Play Store build switch (forwarded from the host shell).
+play-store = []
+
+[dev-dependencies]
+tempfile = "3.27.0"

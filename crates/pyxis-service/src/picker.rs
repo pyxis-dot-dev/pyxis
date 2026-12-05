@@ -25,20 +25,17 @@
 //! clear when the last one returns, and the grace time runs from the FIRST
 //! one, so nesting can't stretch it.
 
-// Only Android/iOS consult the guard (computers have no Suspended event).
-#![cfg_attr(not(mobile), allow(dead_code))]
-
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a picker may keep the vault unlocked in the background. Long
 /// enough to browse for a photo, short enough that a phone left with the
 /// picker open still locks.
-pub(crate) const PICKER_GRACE: Duration = Duration::from_secs(5 * 60);
+pub const PICKER_GRACE: Duration = Duration::from_secs(5 * 60);
 
 /// What to do with a `Suspended` event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OnSuspend {
+pub enum OnSuspend {
     /// Lock now (no picker open, or it has been open too long).
     Lock,
     /// A picker is open: don't lock now. If the picker hasn't returned by
@@ -62,12 +59,12 @@ struct State {
 
 /// Shared by the commands that open a picker and the window-event handler.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct PickerGuard(Arc<Mutex<State>>);
+pub struct PickerGuard(Arc<Mutex<State>>);
 
 /// Held while one picker is open; dropping it ends that picker's guard.
 #[derive(Debug)]
 #[must_use = "the guard ends as soon as the ticket is dropped"]
-pub(crate) struct PickerTicket(Arc<Mutex<State>>);
+pub struct PickerTicket(Arc<Mutex<State>>);
 
 impl PickerGuard {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -75,11 +72,11 @@ impl PickerGuard {
     }
 
     /// A picker is about to open.
-    pub(crate) fn begin(&self) -> PickerTicket {
+    pub fn begin(&self) -> PickerTicket {
         self.begin_at(Instant::now())
     }
 
-    pub(crate) fn begin_at(&self, now: Instant) -> PickerTicket {
+    pub fn begin_at(&self, now: Instant) -> PickerTicket {
         let mut s = self.state();
         if s.open == 0 {
             s.since = Some(now);
@@ -98,7 +95,7 @@ impl PickerGuard {
     }
 
     /// The app went to the background at `now`.
-    pub(crate) fn on_suspend(&self, now: Instant) -> OnSuspend {
+    pub fn on_suspend(&self, now: Instant) -> OnSuspend {
         let mut s = self.state();
         if !within_grace(&s, now) {
             return OnSuspend::Lock;
@@ -113,7 +110,7 @@ impl PickerGuard {
     /// The timer from [`OnSuspend::Skip`] ran out at `now`: true if the
     /// skipped lock must be done now (the same picker is still open, a
     /// `Suspended` was skipped, and its grace time is over).
-    pub(crate) fn expired(&self, now: Instant, generation: u64) -> bool {
+    pub fn expired(&self, now: Instant, generation: u64) -> bool {
         let s = self.state();
         s.open > 0 && s.generation == generation && s.skipped && !within_grace(&s, now)
     }

@@ -31,11 +31,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Android: where a new vault goes by default, on the phone's storage.
-#[cfg(target_os = "android")]
-pub(crate) const DEFAULT_PLACE: &str = "Documents/Pyxis";
+pub const DEFAULT_PLACE: &str = "Documents/Pyxis";
 
 /// The temporary folder a move copies into (hidden, recognisable).
-pub(crate) const MOVE_TEMP_PREFIX: &str = ".pyxis-moving-";
+pub const MOVE_TEMP_PREFIX: &str = ".pyxis-moving-";
 
 /// What a vault folder holds, in copy order (`vault.pxh` last).
 const VAULT_FILES: [&str; 4] = [CONTAINER_FILE, QUICK_FILE, QUICK_STATE_FILE, HEADER_FILE];
@@ -47,7 +46,7 @@ const FREE_MARGIN: u64 = 16 * 1024 * 1024;
 
 /// How a move went.
 #[derive(Debug)]
-pub(crate) struct Moved {
+pub struct Moved {
     pub dest: PathBuf,
     /// Some old files couldn't be deleted (the copy is complete anyway).
     pub old_left: bool,
@@ -60,7 +59,7 @@ fn err(problem: Problem, message: impl Into<String>) -> AppError {
 /// Moves the vault folder `src` into `parent` (as `parent/<same name>`).
 /// `free` tells the free bytes at a folder, if known. `progress(done,
 /// total)` counts copied bytes.
-pub(crate) fn move_vault(
+pub fn move_vault(
     src: &Path,
     parent: &Path,
     free: &dyn Fn(&Path) -> Option<u64>,
@@ -263,8 +262,7 @@ fn sync_dir(dir: &Path) {
 /// Only the phone's own storage (`primary`, or `home` = its Documents) and
 /// SD cards / USB drives (`XXXX-XXXX`) of the system's storage provider
 /// have one; anything else (Downloads, Drive, other apps) is refused.
-#[cfg(any(target_os = "android", test))]
-pub(crate) fn tree_path(uri: &str, doc_id: &str, primary: &Path) -> Result<PathBuf, AppError> {
+pub fn tree_path(uri: &str, doc_id: &str, primary: &Path) -> Result<PathBuf, AppError> {
     const TREE: &str = "content://com.android.externalstorage.documents/tree/";
     let refuse = || {
         err(
@@ -294,7 +292,7 @@ pub(crate) fn tree_path(uri: &str, doc_id: &str, primary: &Path) -> Result<PathB
 }
 
 /// Where a vault folder is, shortly ("Documents/Pyxis", "SD card/Vaults").
-pub(crate) fn short_place(dir: &Path) -> String {
+pub fn short_place(dir: &Path) -> String {
     let parent = dir.parent().unwrap_or(dir);
     let text = parent.to_string_lossy();
     let parts: Vec<&str> = text.split('/').filter(|p| !p.is_empty()).collect();

@@ -29,24 +29,24 @@
 use std::time::{Duration, Instant};
 
 /// The most files one share (or several shares before unlocking) may hold.
-pub(crate) const MAX_SHARED: usize = 500;
+pub const MAX_SHARED: usize = 500;
 
 /// At most this many bytes of shared files are imported at a time (a
 /// sanity cap; the vault's disk is the real limit).
-pub(crate) const MAX_SHARED_BYTES: u64 = 32 << 30;
+pub const MAX_SHARED_BYTES: u64 = 32 << 30;
 
 /// Longer addresses than this are not real shares.
-pub(crate) const MAX_URI_CHARS: usize = 4096;
+pub const MAX_URI_CHARS: usize = 4096;
 
 /// How long shared files wait for the vault to be unlocked.
-pub(crate) const SHARED_VALID_FOR: Duration = Duration::from_secs(30 * 60);
+pub const SHARED_VALID_FOR: Duration = Duration::from_secs(30 * 60);
 
 /// Pyxis's own package / authority prefix (tauri.conf.json identifier).
-pub(crate) const OWN_AUTHORITY: &str = "dev.pyxis.app";
+pub const OWN_AUTHORITY: &str = "dev.pyxis.app";
 
 /// Why an address was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     NotContent,
     OwnFile,
     TooLong,
@@ -55,7 +55,7 @@ pub(crate) enum Refusal {
 }
 
 /// Is `uri` something we accept from another app?
-pub(crate) fn check_shared_uri(uri: &str) -> Result<(), Refusal> {
+pub fn check_shared_uri(uri: &str) -> Result<(), Refusal> {
     if uri.chars().count() > MAX_URI_CHARS {
         return Err(Refusal::TooLong);
     }
@@ -83,14 +83,14 @@ pub(crate) fn check_shared_uri(uri: &str) -> Result<(), Refusal> {
 
 /// What `accept` did with a batch.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct Accepted {
+pub struct Accepted {
     pub added: usize,
     pub refused: usize,
 }
 
 /// Shared files waiting for an unlocked vault (memory only).
 #[derive(Debug, Default)]
-pub(crate) struct SharedInbox {
+pub struct SharedInbox {
     uris: Vec<String>,
     /// When the oldest waiting file arrived.
     since: Option<Instant>,
@@ -98,7 +98,7 @@ pub(crate) struct SharedInbox {
 
 impl SharedInbox {
     /// Adds a batch from Android at `now`.
-    pub(crate) fn accept(&mut self, uris: Vec<String>, now: Instant) -> Accepted {
+    pub fn accept(&mut self, uris: Vec<String>, now: Instant) -> Accepted {
         self.expire(now);
         let mut out = Accepted::default();
         for uri in uris {
@@ -128,20 +128,20 @@ impl SharedInbox {
     }
 
     /// How many files are waiting at `now`.
-    pub(crate) fn count(&mut self, now: Instant) -> usize {
+    pub fn count(&mut self, now: Instant) -> usize {
         self.expire(now);
         self.uris.len()
     }
 
     /// Takes the whole list (it is used at most once).
-    pub(crate) fn take(&mut self, now: Instant) -> Vec<String> {
+    pub fn take(&mut self, now: Instant) -> Vec<String> {
         self.expire(now);
         self.since = None;
         std::mem::take(&mut self.uris)
     }
 
     /// Forgets everything (lock, "Discard").
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.uris.clear();
         self.since = None;
     }

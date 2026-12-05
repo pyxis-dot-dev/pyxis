@@ -38,18 +38,18 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// Android's MIME type for a folder (DocumentsContract.Document.MIME_TYPE_DIR).
-pub(crate) const DIR_MIME: &str = "vnd.android.document/directory";
+pub const DIR_MIME: &str = "vnd.android.document/directory";
 
 /// DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT.
-pub(crate) const FLAG_VIRTUAL_DOCUMENT: u32 = 1 << 9;
+pub const FLAG_VIRTUAL_DOCUMENT: u32 = 1 << 9;
 
 /// The most files and folders one Add folder looks at.
-pub(crate) const MAX_TREE_ENTRIES: usize = 20_000;
+pub const MAX_TREE_ENTRIES: usize = 20_000;
 
 /// One entry of a folder listing, as Kotlin reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DocChild {
+pub struct DocChild {
     /// The document id (unique within the tree).
     pub id: String,
     /// Its `content://` address (opened later, never shown).
@@ -65,13 +65,13 @@ pub(crate) struct DocChild {
 }
 
 /// Lists one folder of the picked tree.
-pub(crate) trait Lister {
+pub trait Lister {
     fn children(&mut self, folder_id: &str) -> Result<Vec<DocChild>, AppError>;
 }
 
 /// The limits of one walk (the constants above; tests use smaller ones).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Limits {
+pub struct Limits {
     pub max_depth: usize,
     pub max_entries: usize,
 }
@@ -95,7 +95,7 @@ fn problem(file: &str, kind: Problem, message: impl Into<String>) -> FileProblem
 /// Walks the picked tree (root folder `root_id`, called `root_name`) and
 /// plans an import into `prefix`. `seen` is called with the number of
 /// entries looked at so far (for the progress bar).
-pub(crate) fn plan_tree_import(
+pub fn plan_tree_import(
     root_id: &str,
     root_name: &str,
     prefix: &str,

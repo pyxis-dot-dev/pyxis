@@ -41,7 +41,7 @@ use std::io::{self, Write};
 
 /// One thing to save: a file, or (a folder's marker) just its folder.
 #[derive(Debug, Clone)]
-pub(crate) struct Job {
+pub struct Job {
     pub id: EntryId,
     /// Folders to create under the picked one, outermost first, each a
     /// cleaned plain name ("Trip", "day1"). Empty = straight into it.
@@ -61,10 +61,10 @@ impl Job {
 }
 
 /// The MIME type of a folder (DocumentsContract.Document.MIME_TYPE_DIR).
-pub(crate) const MIME_DIR: &str = "vnd.android.document/directory";
+pub const MIME_DIR: &str = "vnd.android.document/directory";
 
 /// A new document, opened for writing.
-pub(crate) struct Created<W> {
+pub struct Created<W> {
     /// The name it got (the provider may have changed it), for the summary.
     pub shown: String,
     /// What `discard` needs to delete it again (Android: its address,
@@ -75,7 +75,7 @@ pub(crate) struct Created<W> {
 
 /// Where decrypted files go. `dir` is a folder made by `make_dir`, `None`
 /// = the picked folder (or the picked file).
-pub(crate) trait Target {
+pub trait Target {
     type Out: Write;
     /// Creates a new, empty document for `name` (a plain file name).
     fn create(
@@ -96,7 +96,7 @@ pub(crate) trait Target {
 /// A file (or folder, ending in "/") that wasn't saved.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SaveProblem {
+pub struct SaveProblem {
     pub file: String,
     pub reason: String,
 }
@@ -104,7 +104,7 @@ pub(crate) struct SaveProblem {
 /// What the page shows afterwards.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SaveResult {
+pub struct SaveResult {
     /// Files saved.
     pub saved: usize,
     pub bytes: u64,
@@ -125,11 +125,11 @@ pub(crate) struct SaveResult {
 }
 
 /// Longest lists sent to the page.
-pub(crate) const MAX_LISTED: usize = 50;
+pub const MAX_LISTED: usize = 50;
 
 /// The MIME type suggested to the picker, from the name's extension.
 /// Unknown types are saved as plain bytes; the name keeps its extension.
-pub(crate) fn mime_for(name: &str) -> &'static str {
+pub fn mime_for(name: &str) -> &'static str {
     if let Some(mime) = crate::media::image_mime(name) {
         return mime;
     }
@@ -158,7 +158,7 @@ pub(crate) fn mime_for(name: &str) -> &'static str {
 /// Is this selection exactly one file (the "Save as" picker)? Anything
 /// else (several items, any folder) goes into a picked folder. Also
 /// checks every id and folder name (`sources`).
-pub(crate) fn is_single_file(items: &[ItemRef]) -> Result<bool, AppError> {
+pub fn is_single_file(items: &[ItemRef]) -> Result<bool, AppError> {
     let srcs = sources(items)?;
     Ok(matches!(srcs.as_slice(), [Source::Entry(_)]))
 }
@@ -169,7 +169,7 @@ pub(crate) fn is_single_file(items: &[ItemRef]) -> Result<bool, AppError> {
 /// part is cleaned on its own; a folder's marker only makes its folder.
 /// A file listed twice (selected and inside a selected folder) is saved
 /// once.
-pub(crate) fn plan_jobs(found: Vec<ExportJob>) -> Vec<Job> {
+pub fn plan_jobs(found: Vec<ExportJob>) -> Vec<Job> {
     let mut seen = HashSet::new();
     let mut jobs = Vec::new();
     for job in found {
@@ -203,7 +203,7 @@ pub(crate) fn plan_jobs(found: Vec<ExportJob>) -> Vec<Job> {
 
 /// Flushes and syncs a document's file descriptor. A pipe (some cloud
 /// apps hand one out) can't be synced: that is fine, closing it ends it.
-pub(crate) fn finish_file(mut file: std::fs::File) -> io::Result<()> {
+pub fn finish_file(mut file: std::fs::File) -> io::Result<()> {
     file.flush()?;
     match file.sync_all() {
         Ok(()) => Ok(()),
@@ -262,7 +262,7 @@ impl Dirs {
 /// that can't be made fails the files inside it). Cancel or Lock stops
 /// after deleting the file in progress, then deletes the folders this
 /// save made that are still empty.
-pub(crate) fn save_all<T: Target>(
+pub fn save_all<T: Target>(
     target: &mut T,
     jobs: &[Job],
     mut write: impl FnMut(&Job, &mut T::Out, u64) -> Result<u64, AppError>,
@@ -362,116 +362,190 @@ pub(crate) fn save_all<T: Target>(
     (result, last_error)
 }
 
-// ---- The command (Android) -------------------------------------------------------
+// ---- Provider-backed Target & AppService entry point -----------------------
 
-/// "Save to device…": one file through the "Save as" picker; several
-/// files, folders or both into a folder the user picks. `None` = the user
-/// backed out of the picker. Android only; a computer is refused (it has
-/// Export).
-#[tauri::command]
-pub(crate) async fn save_to_device(
-    app: tauri::AppHandle,
-    items: Vec<ItemRef>,
-) -> Result<Option<SaveResult>, AppError> {
-    crate::Platform::CURRENT.check(crate::Feature::SaveToDevice)?;
-    let single = is_single_file(&items)?;
-    crate::panel::ensure_not_rekeying(&app)?;
-    #[cfg(target_os = "android")]
-    return android::save(app, sources(&items)?, single).await;
-    #[cfg(not(target_os = "android"))]
-    {
-        drop((app, single));
-        Err(AppError::kind(Problem::NotOnThisDevice))
+/// Where "Save to device" writes on Android via [`crate::providers::FilePickerProvider`].
+pub struct DocTarget {
+    picker: std::sync::Arc<dyn crate::providers::FilePickerProvider>,
+    single: Option<(String, String)>,
+    tree: Option<String>,
+    folder: Option<String>,
+}
+
+impl DocTarget {
+    pub fn single(
+        picker: std::sync::Arc<dyn crate::providers::FilePickerProvider>,
+        (uri, name): (String, String),
+    ) -> Self {
+        DocTarget {
+            picker,
+            single: Some((uri, name)),
+            tree: None,
+            folder: None,
+        }
+    }
+
+    pub fn folder(
+        picker: std::sync::Arc<dyn crate::providers::FilePickerProvider>,
+        tree: String,
+        name: String,
+    ) -> Self {
+        DocTarget {
+            picker,
+            single: None,
+            tree: Some(tree),
+            folder: Some(name),
+        }
+    }
+
+    pub fn discard_unused(&mut self) {
+        if let Some((uri, _)) = self.single.take() {
+            self.picker.discard_document(&uri);
+        }
+    }
+
+    pub fn folder_name(&self) -> Option<String> {
+        self.folder.clone()
     }
 }
 
-#[cfg(target_os = "android")]
-mod android {
-    use super::*;
-    use crate::mobile::{self, DocTarget};
-    use crate::{AppState, Tracked, blocking, current_session, reset_cancel, same_open_session};
-    use std::sync::atomic::Ordering;
-    use tauri::{AppHandle, Manager};
+impl Target for DocTarget {
+    type Out = std::fs::File;
 
-    pub(super) async fn save(
-        app: AppHandle,
-        srcs: Vec<Source>,
-        single: bool,
-    ) -> Result<Option<SaveResult>, AppError> {
-        // The vault open *before* the picker: if it is locked (or another
-        // one unlocked) meanwhile, nothing is written.
-        let expected = current_session(&app).ok_or_else(AppError::locked)?;
-        let for_names = expected.clone();
-        // The same folder walk as Export (files.rs).
-        let jobs =
-            blocking(move || Ok(plan_jobs(crate::files::export_jobs(&for_names, &srcs)?))).await?;
+    fn create(
+        &mut self,
+        dir: Option<&str>,
+        name: &str,
+        mime: &str,
+    ) -> Result<Created<Self::Out>, AppError> {
+        let (uri, shown) = match (&self.tree, self.single.take()) {
+            (_, Some((uri, shown))) => {
+                let shown = if shown.is_empty() {
+                    name.to_owned()
+                } else {
+                    shown
+                };
+                (uri, shown)
+            }
+            (Some(tree), None) => self.picker.create_document(tree, dir, name, mime)?,
+            (None, None) => {
+                return Err(AppError::with(
+                    Problem::Other,
+                    "Only one file can be saved here.",
+                ));
+            }
+        };
+        match self.picker.open_content_write(&uri) {
+            Ok(out) => Ok(Created {
+                shown,
+                key: uri,
+                out,
+            }),
+            Err(e) => {
+                self.picker.discard_document(&uri);
+                Err(e)
+            }
+        }
+    }
 
-        // The picker is another app's screen: the ticket keeps that from
-        // locking the vault until it returns (picker.rs).
-        let ticket = app.state::<AppState>().picker.begin();
+    fn make_dir(&mut self, dir: Option<&str>, name: &str) -> Result<String, AppError> {
+        let Some(tree) = &self.tree else {
+            return Err(AppError::with(
+                Problem::Other,
+                "Pick a folder to save folders.",
+            ));
+        };
+        let (uri, _shown) = self.picker.create_document(tree, dir, name, MIME_DIR)?;
+        Ok(uri)
+    }
+
+    fn finish(&mut self, out: Self::Out) -> io::Result<()> {
+        finish_file(out)
+    }
+
+    fn discard(&mut self, key: &str) -> bool {
+        self.picker.discard_document(key)
+    }
+}
+
+impl crate::AppService {
+    /// Android "Save to device…": one file through the "Save as" picker; several
+    /// files, folders or both into a folder the user picks. `None` = the user
+    /// backed out of the picker. Android only; a computer is refused (it has
+    /// Export).
+    pub fn save_to_device(&self, items: Vec<ItemRef>) -> Result<Option<SaveResult>, AppError> {
+        use std::sync::atomic::Ordering;
+        crate::Platform::CURRENT.check(crate::Feature::SaveToDevice)?;
+        let single = is_single_file(&items)?;
+        self.ensure_not_rekeying()?;
+        if !cfg!(target_os = "android") {
+            return Err(AppError::kind(Problem::NotOnThisDevice));
+        }
+        let srcs = sources(&items)?;
+        let expected = self.current_session().ok_or_else(AppError::locked)?;
+        let jobs = plan_jobs(crate::files::export_jobs(&expected, &srcs)?);
+
+        let ticket = self.picker.begin();
         let picked = match (single, jobs.first().and_then(|j| j.file.as_deref())) {
-            (true, Some(name)) => mobile::pick_save_file(&app, name, mime_for(name))
-                .map(|uri| uri.map(|uri| DocTarget::single(&app, uri))),
-            _ => mobile::pick_save_folder(&app)
-                .map(|tree| tree.map(|(tree, name)| DocTarget::folder(&app, tree, name))),
+            (true, Some(name)) => self
+                .providers
+                .picker
+                .pick_save_document(name, mime_for(name))
+                .map(|uri| uri.map(|uri| DocTarget::single(self.providers.picker.clone(), uri))),
+            _ => self.providers.picker.pick_save_tree().map(|tree| {
+                tree.map(|(tree, name)| {
+                    DocTarget::folder(self.providers.picker.clone(), tree, name)
+                })
+            }),
         };
         drop(ticket);
         let Some(mut target) = picked? else {
             return Ok(None);
         };
-        if let Err(e) = same_open_session(&app, &expected) {
-            // A picked file is an empty new document: don't leave it.
-            target.discard_unused();
-            return Err(e);
-        }
+        let session = match self.same_open_session(&expected) {
+            Ok(session) => session,
+            Err(e) => {
+                target.discard_unused();
+                return Err(e);
+            }
+        };
 
-        let cancel = reset_cancel(&app);
+        let cancel = self.reset_cancel();
         let total: u64 = jobs
             .iter()
             .filter(|j| j.file.is_some())
             .map(|j| j.size)
             .sum();
-        blocking(move || {
-            let session = match same_open_session(&app, &expected) {
-                Ok(session) => session,
-                Err(e) => {
-                    target.discard_unused();
-                    return Err(e);
-                }
-            };
-            let closed = session.closed.clone();
-            let (mut result, last_error) = save_all(
-                &mut target,
-                &jobs,
-                |job, out, done| {
-                    // Straight into the document's descriptor: no buffer of
-                    // our own (pyxis-core hands over one page at a time).
-                    let mut out = Tracked::new(
-                        out,
-                        &app,
-                        "Decrypting…",
-                        done,
-                        total,
-                        cancel.clone(),
-                        Some(&session),
-                    );
-                    Ok(session.container_export(&job.id, &mut out)?.1)
-                },
-                || cancel.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst),
-            );
-            if single && result.saved == 0 && !result.cancelled {
-                target.discard_unused();
-                if let Some(e) = last_error {
-                    return Err(e);
-                }
+        let closed = session.closed.clone();
+        let events = self.providers.events.clone();
+        let (mut result, last_error) = save_all(
+            &mut target,
+            &jobs,
+            |job, out, done| {
+                let mut out = crate::Tracked::new(
+                    out,
+                    events.clone(),
+                    "Decrypting…",
+                    done,
+                    total,
+                    cancel.clone(),
+                    Some(&session),
+                );
+                Ok(session.container_export(&job.id, &mut out)?.1)
+            },
+            || cancel.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst),
+        );
+        if single && result.saved == 0 && !result.cancelled {
+            target.discard_unused();
+            if let Some(e) = last_error {
+                return Err(e);
             }
-            if result.cancelled {
-                target.discard_unused();
-            }
-            result.folder = target.folder_name();
-            Ok(Some(result))
-        })
-        .await
+        }
+        if result.cancelled {
+            target.discard_unused();
+        }
+        result.folder = target.folder_name();
+        Ok(Some(result))
     }
 }
 

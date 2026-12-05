@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// What happens to the originals after an import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum After {
+pub enum After {
     /// Nothing (the normal case).
     Keep,
     /// Computers: overwrite, then delete ("best-effort wipe").
@@ -60,7 +60,7 @@ pub(crate) enum After {
 }
 
 /// What the import loop needs from its surroundings.
-pub(crate) trait Hooks {
+pub trait Hooks {
     /// Wraps the source reader (the app adds progress + Cancel here).
     fn wrap<'a>(
         &mut self,
@@ -92,7 +92,7 @@ pub(crate) trait Hooks {
 }
 
 /// A file that was imported and verified, and may be wiped.
-pub(crate) struct Candidate {
+pub struct Candidate {
     pub item: ImportItem,
     /// What the original looked like when it was opened for the import.
     pub stamp: FileStamp,
@@ -102,7 +102,7 @@ pub(crate) struct Candidate {
 
 /// What the import loop did.
 #[derive(Default)]
-pub(crate) struct Imported {
+pub struct Imported {
     pub added: usize,
     pub errors: Vec<String>,
     pub cancelled: bool,
@@ -115,7 +115,7 @@ pub(crate) struct Imported {
 /// What the wipe phase did. Sent to the page inside `AddResult`.
 #[derive(Serialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WipeReport {
+pub struct WipeReport {
     /// Originals overwritten and deleted.
     pub wiped: usize,
     /// Originals NOT deleted (import failed, check failed, changed, Cancel...).
@@ -145,7 +145,7 @@ fn push_needs_growth(out: &mut Imported, first_line: String, left: usize) {
 /// (= the user asked to delete the originals), every entry is also
 /// re-checked, and the verified ones come back as `candidates` for the wipe
 /// or the plain delete.
-pub(crate) fn import_into_session(
+pub fn import_into_session(
     session: &Session,
     items: &[ImportItem],
     after: After,
@@ -562,7 +562,7 @@ fn inside_vault(dir: &Path, source: &Path) -> bool {
 /// `import_cancelled`: Cancel was pressed during the import, so nothing
 /// is wiped at all (the user stopped the operation; deleting part of
 /// their originals would be a surprise).
-pub(crate) fn wipe_originals(
+pub fn wipe_originals(
     candidates: &[Candidate],
     roots: &[PathBuf],
     items_total: usize,
@@ -653,7 +653,7 @@ pub(crate) fn wipe_originals(
 /// What the plain delete (Android) did. Sent to the page inside `AddResult`.
 #[derive(Serialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DeleteReport {
+pub struct DeleteReport {
     /// Originals deleted (plain delete, not a wipe).
     pub deleted: usize,
     /// Originals NOT deleted, for any reason (import failed, check failed,
@@ -670,7 +670,7 @@ pub(crate) struct DeleteReport {
 
 /// The app holding the originals (Android: ContentResolver through
 /// Kotlin). A fake in the tests.
-pub(crate) trait Originals {
+pub trait Originals {
     /// Opens the original again, to check it before deleting it.
     fn reopen(&mut self, item: &ImportItem) -> Result<Box<dyn Read>, AppError>;
     /// Asks for all of them to be deleted at once. One result per item,
@@ -681,7 +681,7 @@ pub(crate) trait Originals {
 /// Android's plain delete of verified imports (see the module docs).
 /// `items_total` = how many files the user chose. `import_cancelled`:
 /// Cancel during the import means NOTHING is deleted.
-pub(crate) fn delete_originals(
+pub fn delete_originals(
     candidates: &[Candidate],
     items_total: usize,
     import_cancelled: bool,

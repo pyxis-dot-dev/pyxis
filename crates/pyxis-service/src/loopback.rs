@@ -133,7 +133,7 @@ fn is_dev_server_origin(origin: &str) -> bool {
 /// If `origin` is our app page, return that same string (to echo as
 /// `Access-Control-Allow-Origin`). Anything else is `None`: we never
 /// reflect an unknown origin.
-pub(crate) fn cors_allow_origin(origin: Option<&str>) -> Option<&str> {
+pub fn cors_allow_origin(origin: Option<&str>) -> Option<&str> {
     let origin = origin?;
     if RELEASE_ORIGINS.contains(&origin) {
         return Some(origin);
@@ -147,7 +147,7 @@ pub(crate) fn cors_allow_origin(origin: Option<&str>) -> Option<&str> {
 
 /// Adds CORS headers so the app page can read this response (canvas
 /// thumbnail). Other origins are unchanged.
-pub(crate) fn apply_cors(reply: Reply, origin: Option<&str>) -> Reply {
+pub fn apply_cors(reply: Reply, origin: Option<&str>) -> Reply {
     match cors_allow_origin(origin) {
         Some(allowed) => reply
             .with_header("Access-Control-Allow-Origin", allowed.to_owned())
@@ -158,7 +158,7 @@ pub(crate) fn apply_cors(reply: Reply, origin: Option<&str>) -> Reply {
 
 /// CORS preflight (`OPTIONS`) for a hidden `<video crossOrigin>` that may
 /// send a `Range` header. Never decrypts anything.
-pub(crate) fn cors_preflight(origin: Option<&str>) -> Reply {
+pub fn cors_preflight(origin: Option<&str>) -> Reply {
     if cors_allow_origin(origin).is_none() {
         return Reply::error(403, "forbidden");
     }
@@ -244,7 +244,7 @@ struct Grant {
 
 /// A URL for one video, valid until dropped (or until it expires). Its
 /// token can't open any other video and is useless after the grab.
-#[cfg(any(desktop, test))]
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
 pub struct ThumbUrl {
     url: Zeroizing<String>,
     shared: Arc<Shared>,
@@ -252,14 +252,14 @@ pub struct ThumbUrl {
     key: u64,
 }
 
-#[cfg(any(desktop, test))]
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
 impl ThumbUrl {
     pub fn as_str(&self) -> &str {
         &self.url
     }
 }
 
-#[cfg(any(desktop, test))]
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
 impl Drop for ThumbUrl {
     fn drop(&mut self) {
         let mut grants = crate::guard(&self.shared.grants);
@@ -358,7 +358,7 @@ impl LoopbackServer {
     /// A URL for `id` only, with its own token that stops working when the
     /// returned value is dropped or after `valid_for`. For `ffmpeg`, whose
     /// arguments other local programs can see; the page keeps `base_url`.
-    #[cfg(any(desktop, test))]
+    #[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
     pub fn thumb_url(&self, id: &EntryId, valid_for: Duration) -> io::Result<ThumbUrl> {
         let token = new_token()?;
         let url = Zeroizing::new(format!(

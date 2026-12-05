@@ -21,7 +21,7 @@
 //! couple of later timestamps, then give up and leave the ▶ tile. The
 //! bytes are sealed through the same path as `save_video_thumb`.
 
-#![cfg_attr(not(desktop), allow(dead_code))]
+#![cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 
 use pyxis_core::thumbs::THUMB_MAX_IMAGE;
 use std::collections::HashMap;

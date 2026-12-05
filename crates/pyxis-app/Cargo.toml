@@ -23,27 +23,10 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
-# Reading/writing the small settings file (src/config.rs). Already in our
-# dependency tree (Tauri uses it for every command), MIT/Apache-2.0.
 serde_json = "1"
 pyxis-core = { version = "0.1.0", path = "../pyxis-core" }
+pyxis-service = { version = "0.1.0", path = "../pyxis-service" }
 zeroize = "1.9.1"
-# Video streaming on Linux (see src/loopback.rs). All three were already in
-# our dependency tree (used by Tauri and the RustCrypto crates):
-#   httparse: the HTTP request parser used by hyper (MIT/Apache-2.0)
-#   subtle:   constant-time comparison for the secret token (BSD-3-Clause)
-#   getrandom: the OS's secure random generator for the token (MIT/Apache-2.0)
-httparse = "1.10"
-subtle = "2.6"
-getrandom = "0.3"
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
-
-# Free disk space for the rekey hint (src/panel.rs `free_space`). A safe
-# wrapper around the OS call `statvfs`, so we need no `unsafe` code. Already
-# in our dependency tree (via tempfile), MIT/Apache-2.0. Unix only; on
-# Windows the app simply doesn't show the free-space number.
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["fs", "std", "time"] }
 
 # Android/iOS only: opening the `content://` files the picker returns
 # (src/mobile.rs). Already in our dependency tree (tauri-plugin-dialog uses
@@ -53,23 +36,7 @@ rustix = { version = "1", default-features = false, features = ["fs", "std", "ti
 tauri-plugin-fs = "2"
 
 [features]
-# default stays empty on purpose. Packaged desktop and Android builds get
-# `tauri/custom-protocol` from the Tauri CLI (`cargo tauri build` /
-# `cargo tauri android build`). That feature serves the embedded UI from
-# frontendDist. `cargo tauri dev` leaves it off so the UI can load from
-# the development server. Do not ship an Android libpyxis_app_lib.so from
-# a raw `cargo build --target aarch64-linux-android`: without the
-# feature, Android proxies https://tauri.localhost to a missing dev
-# server and shows "Failed to request tauri.localhost". See docs/ANDROID.md.
 default = []
-# Play Store build switch (docs/ANDROID.md, "Play Store build"). OFF (the
-# sideload build): Android vaults may live anywhere on the device, with
-# "All files access" (MANAGE_EXTERNAL_STORAGE). ON: vaults stay in the
-# app's private storage as before, and the page hides Where / Open / Move.
-# Pair it with PYXIS_PLAY_STORE=1 for apply-android-patches.sh, which then
-# leaves the permission out of the manifest. An opt-out feature because
-# `cargo tauri android build --features` can only turn features on.
-play-store = []
-
-[dev-dependencies]
-tempfile = "3.27.0"
+# Play Store build switch (docs/ANDROID.md, "Play Store build"). Forwarded to
+# pyxis-service so platform::ANDROID_ALL_FILES reflects the build switch.
+play-store = ["pyxis-service/play-store"]

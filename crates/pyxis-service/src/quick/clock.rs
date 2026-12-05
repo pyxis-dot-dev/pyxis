@@ -20,7 +20,7 @@ fn boot_id() -> Option<String> {
 }
 
 /// Now. `boot_count` comes from Kotlin (Settings.Global.BOOT_COUNT).
-pub(crate) fn now(boot_count: Option<u64>) -> Now {
+pub fn now(boot_count: Option<u64>) -> Now {
     let wall_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

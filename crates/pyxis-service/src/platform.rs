@@ -48,14 +48,14 @@ use std::path::{Path, PathBuf};
 /// The kind of device we run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Platform {
+pub enum Platform {
     Desktop,
     Android,
 }
 
 /// Something only some platforms may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Feature {
+pub enum Feature {
     /// Choosing a vault folder anywhere on the disk.
     FolderPicker,
     /// "Add folder…": importing a whole folder tree.
@@ -78,29 +78,29 @@ pub(crate) enum Feature {
 
 /// Extra free memory we want on top of Argon2's own, for the app itself
 /// and the page (64 MiB). Only used on Android.
-pub(crate) const UNLOCK_HEADROOM_KIB: u64 = 64 * 1024;
+pub const UNLOCK_HEADROOM_KIB: u64 = 64 * 1024;
 
 /// The longest vault name on Android (in characters).
-pub(crate) const MAX_VAULT_NAME_CHARS: usize = 64;
+pub const MAX_VAULT_NAME_CHARS: usize = 64;
 
 /// The folder (inside the app's data folder) that holds the vaults on Android.
-pub(crate) const VAULTS_DIR: &str = "vaults";
+pub const VAULTS_DIR: &str = "vaults";
 
 /// Android sideload build: vaults may live anywhere on the device ("All
 /// files access"). Off in a Play Store build (Cargo feature `play-store`),
 /// where vaults stay in the app's private storage.
-pub(crate) const ANDROID_ALL_FILES: bool = !cfg!(feature = "play-store");
+pub const ANDROID_ALL_FILES: bool = !cfg!(feature = "play-store");
 
 impl Platform {
     /// What this build runs on.
-    pub(crate) const CURRENT: Platform = if cfg!(target_os = "android") {
+    pub const CURRENT: Platform = if cfg!(target_os = "android") {
         Platform::Android
     } else {
         Platform::Desktop
     };
 
     /// May this platform do `feature`?
-    pub(crate) const fn allows(self, feature: Feature) -> bool {
+    pub const fn allows(self, feature: Feature) -> bool {
         match self {
             // Everything as before; the plain delete is Android's.
             Platform::Desktop => {
@@ -117,7 +117,7 @@ impl Platform {
     }
 
     /// `Ok` if allowed, else the plain-language error the page shows.
-    pub(crate) fn check(self, feature: Feature) -> Result<(), AppError> {
+    pub fn check(self, feature: Feature) -> Result<(), AppError> {
         if self.allows(feature) {
             return Ok(());
         }
@@ -163,20 +163,20 @@ impl Platform {
 
     /// Whether "delete the originals" really happens for a request of
     /// `requested`. Always false on Android, whatever the page asks.
-    pub(crate) const fn effective_wipe(self, requested: bool) -> bool {
+    pub const fn effective_wipe(self, requested: bool) -> bool {
         requested && self.allows(Feature::WipeOriginals)
     }
 
     /// Whether the plain delete (Android) really happens: the page asked
     /// for it for this import, the user's setting is on, and the platform
     /// offers it. Never on a computer, never with the setting off.
-    pub(crate) const fn effective_delete(self, requested: bool, setting: bool) -> bool {
+    pub const fn effective_delete(self, requested: bool, setting: bool) -> bool {
         requested && setting && self.allows(Feature::DeleteOriginals)
     }
 
     /// May vaults live in any folder? A computer: always. Android: unless
     /// this is a Play Store build (see [`ANDROID_ALL_FILES`]).
-    pub(crate) const fn vaults_anywhere(self) -> bool {
+    pub const fn vaults_anywhere(self) -> bool {
         match self {
             Platform::Desktop => true,
             Platform::Android => ANDROID_ALL_FILES,
@@ -184,17 +184,17 @@ impl Platform {
     }
 
     /// Lock whenever the app goes to the background, whatever the setting?
-    pub(crate) const fn always_lock_in_background(self) -> bool {
+    pub const fn always_lock_in_background(self) -> bool {
         matches!(self, Platform::Android)
     }
 
     /// Check the vault's Argon2 memory against free memory before unlocking?
-    pub(crate) const fn checks_unlock_memory(self) -> bool {
+    pub const fn checks_unlock_memory(self) -> bool {
         matches!(self, Platform::Android)
     }
 
     /// May a NEW vault use this strength preset?
-    pub(crate) fn check_new_vault_strength(self, strength: Strength) -> Result<(), AppError> {
+    pub fn check_new_vault_strength(self, strength: Strength) -> Result<(), AppError> {
         if self == Platform::Android && strength == Strength::Paranoid {
             return Err(AppError::from(pyxis_core::problem::Explained {
                 problem: Problem::NotOnThisDevice,
@@ -209,7 +209,7 @@ impl Platform {
     }
 
     /// May this platform offer `strength` in the picker at all?
-    pub(crate) fn offers_strength(self, strength: Strength) -> bool {
+    pub fn offers_strength(self, strength: Strength) -> bool {
         self.check_new_vault_strength(strength).is_ok()
     }
 
@@ -217,11 +217,7 @@ impl Platform {
     /// Android: only `<root>/<valid name>` (no symlink), where `root` is the
     /// app's `vaults` folder, or (sideload build) also any absolute folder
     /// that isn't a symlink.
-    pub(crate) fn check_vault_location(
-        self,
-        root: Option<&Path>,
-        dir: &Path,
-    ) -> Result<(), AppError> {
+    pub fn check_vault_location(self, root: Option<&Path>, dir: &Path) -> Result<(), AppError> {
         match self {
             Platform::Desktop => Ok(()),
             Platform::Android => check_android_location(self.vaults_anywhere(), root, dir),
@@ -231,7 +227,7 @@ impl Platform {
 
 /// Android's rule for [`Platform::check_vault_location`]; `anywhere` is
 /// the build switch, a parameter so both builds are tested.
-pub(crate) fn check_android_location(
+pub fn check_android_location(
     anywhere: bool,
     root: Option<&Path>,
     dir: &Path,
@@ -272,7 +268,7 @@ pub(crate) fn check_android_location(
 /// It becomes ONE folder name under the app's `vaults` folder, so it must
 /// not be able to climb out ("..", "/") or hide (".name"), and it must be
 /// a normal, printable name of reasonable length.
-pub(crate) fn validate_vault_name(name: &str) -> Result<&str, AppError> {
+pub fn validate_vault_name(name: &str) -> Result<&str, AppError> {
     let bad = |message: &str| Err(AppError::with(Problem::InvalidInput, message.to_owned()));
     let name = name.trim();
     if name.is_empty() {
@@ -299,17 +295,14 @@ pub(crate) fn validate_vault_name(name: &str) -> Result<&str, AppError> {
 }
 
 /// `<app data>/vaults/<name>` for a checked name.
-pub(crate) fn vault_dir(root: &Path, name: &str) -> Result<PathBuf, AppError> {
+pub fn vault_dir(root: &Path, name: &str) -> Result<PathBuf, AppError> {
     Ok(root.join(validate_vault_name(name)?))
 }
 
 /// Before unlocking on Android: does the vault's Argon2 memory fit in free
 /// memory (plus [`UNLOCK_HEADROOM_KIB`])? Unknown free memory = allowed
 /// (we can't tell; the unlock may still work).
-pub(crate) fn check_unlock_memory(
-    needed_kib: u32,
-    available_kib: Option<u64>,
-) -> Result<(), AppError> {
+pub fn check_unlock_memory(needed_kib: u32, available_kib: Option<u64>) -> Result<(), AppError> {
     let Some(available) = available_kib else {
         return Ok(());
     };
@@ -340,8 +333,7 @@ pub(crate) fn check_unlock_memory(
 /// extension guessed from the file's first bytes (`ext`), so the viewer
 /// still knows it is an image or a video. `stamp` ([`utc_stamp`]) keeps a
 /// second import from getting the same names as the first.
-#[cfg_attr(not(mobile), allow(dead_code))] // used by src/mobile.rs
-pub(crate) fn name_for_picked(uri: &str, index: usize, ext: Option<&str>, stamp: &str) -> String {
+pub fn name_for_picked(uri: &str, index: usize, ext: Option<&str>, stamp: &str) -> String {
     let last = uri
         .rsplit('/')
         .next()
@@ -369,8 +361,7 @@ pub(crate) fn name_for_picked(uri: &str, index: usize, ext: Option<&str>, stamp:
 /// Error text with every `content://…` address replaced by "(picked
 /// file)": those addresses can show other file names and are never shown
 /// or logged (see src/mobile.rs). Android's errors often quote them.
-#[cfg_attr(not(mobile), allow(dead_code))] // used by src/mobile.rs
-pub(crate) fn scrub_content_uris(text: &str) -> String {
+pub fn scrub_content_uris(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("content://") {
@@ -389,8 +380,7 @@ pub(crate) fn scrub_content_uris(text: &str) -> String {
 /// "20261031-115930" (UTC) for seconds since 1970: the time part of the
 /// fallback names above. UTC because the phone's time zone isn't known to
 /// Rust without another dependency; it only has to be unique and sortable.
-#[cfg_attr(not(mobile), allow(dead_code))] // used by src/mobile.rs
-pub(crate) fn utc_stamp(unix_secs: u64) -> String {
+pub fn utc_stamp(unix_secs: u64) -> String {
     let days = unix_secs / 86_400;
     let secs = unix_secs % 86_400;
     // Howard Hinnant's days-to-civil algorithm (proleptic Gregorian).
@@ -412,8 +402,7 @@ pub(crate) fn utc_stamp(unix_secs: u64) -> String {
 }
 
 /// A file extension from the first bytes of common photo and video formats.
-#[cfg_attr(not(mobile), allow(dead_code))] // used by src/mobile.rs
-pub(crate) fn ext_from_magic(head: &[u8]) -> Option<&'static str> {
+pub fn ext_from_magic(head: &[u8]) -> Option<&'static str> {
     let at = |offset: usize, bytes: &[u8]| head.get(offset..offset + bytes.len()) == Some(bytes);
     if at(0, &[0xFF, 0xD8, 0xFF]) {
         Some("jpg")
@@ -439,7 +428,6 @@ pub(crate) fn ext_from_magic(head: &[u8]) -> Option<&'static str> {
 }
 
 /// "%3A" -> ":" (invalid escapes are kept as they are).
-#[cfg_attr(not(mobile), allow(dead_code))] // used by src/mobile.rs
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -463,7 +451,7 @@ fn percent_decode(text: &str) -> String {
 /// only for LOOKS; the commands enforce the rules themselves.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PlatformInfo {
+pub struct PlatformInfo {
     pub platform: Platform,
     pub folder_picker: bool,
     pub add_folder: bool,
@@ -485,7 +473,7 @@ pub(crate) struct PlatformInfo {
 }
 
 impl PlatformInfo {
-    pub(crate) fn of(p: Platform) -> PlatformInfo {
+    pub fn of(p: Platform) -> PlatformInfo {
         PlatformInfo {
             platform: p,
             folder_picker: p.allows(Feature::FolderPicker),

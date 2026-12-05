@@ -1,0 +1,2498 @@
+//! Pyxis application service layer: Tauri-free session management, container
+//! operations, import/export/wipe/delete flows, media/video serving, quick
+//! unlock orchestration, and settings persistence.
+//!
+//! UI shells (`pyxis-app` for Tauri, `pyxis-ffi` for Flutter) supply OS
+//! capabilities through [`providers::HostProviders`] and delegate all vault
+//! logic here. Master keys never leave Rust memory: they live inside
+//! [`Session`] behind `Zeroizing` buffers and are wiped on Lock or drop.
+
+use pyxis_core::container::Container;
+use pyxis_core::problem::Problem;
+use pyxis_core::store::{self, HEADER_FILE};
+use pyxis_core::tags::{self, Tags};
+use pyxis_core::vault::{self, Algorithm, VaultKey};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+pub mod config;
+pub mod contain;
+pub mod devicesave;
+pub mod errors;
+pub mod files;
+pub mod import;
+pub mod importer;
+pub mod loopback;
+pub mod media;
+pub mod panel;
+pub mod picker;
+pub mod platform;
+pub mod providers;
+pub mod quick;
+pub mod relocate;
+pub mod share;
+pub mod strength;
+pub mod tagcmds;
+pub mod tree;
+pub mod video;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod vidthumb;
+pub mod watchdog;
+
+pub use errors::AppError;
+pub use platform::{Feature, Platform};
+pub use providers::{
+    BiometricProvider, EventSink, FilePickerProvider, HostProviders, KeystoreProvider, PickedEntry,
+    PickedTreeInfo, PlatformPathsProvider, ShareProvider,
+};
+use pyxis_core::MIN_PASSWORD_CHARS;
+
+/// How many images may be decrypted/decoded at the same time.
+pub const DECODE_SLOTS: usize = 3;
+
+/// How many full-size pictures (the viewer) may be decrypted at the same time.
+pub const FULL_SLOTS: usize = 2;
+
+/// How many video range requests may be decrypted at the same time.
+pub const VIDEO_SLOTS: usize = 3;
+
+/// A drop that the UI hasn't asked to import within this time is forgotten.
+pub const DROP_VALID_FOR: Duration = Duration::from_secs(120);
+
+/// A confirmation dialog left open longer than this has to be redone.
+pub const PENDING_IMPORT_VALID_FOR: Duration = Duration::from_secs(600);
+
+/// The header file's extension, for the open dialog's filter.
+pub const HEADER_EXT: &str = "pxh";
+
+/// The UI's words for a grow step.
+pub const GROW_LABEL: &str = "Growing vault…";
+pub const GROW_SYNC_LABEL: &str = "Saving the larger vault…";
+
+/// How long a desktop thumbnail's one-video URL works at most.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const THUMB_URL_VALID_FOR: Duration = Duration::from_secs(180);
+
+// ---- Shared state ----------------------------------------------------------
+
+/// An unlocked vault: where it is, the key that opens its files, and RAM-only
+/// caches of thumbnails and of recently decrypted video chunks.
+pub struct Session {
+    pub dir: PathBuf,
+    /// The master key + the vault's algorithm. Wiped when dropped.
+    pub key: VaultKey,
+    pub thumbs: Mutex<media::ThumbCache>,
+    /// Why a video last failed ("damaged" / "unsupported").
+    pub video_problems: Mutex<HashMap<vault::EntryId, &'static str>>,
+    /// Raised by Lock (and when another vault is opened).
+    pub closed: Arc<AtomicBool>,
+    /// The bytes of vault.pxh when this session started (or when WE last changed it).
+    header: Mutex<Vec<u8>>,
+    /// Exclusive OS lock on `.pyxis.lock`, held while this session is unlocked.
+    pub(crate) lock: Mutex<Option<store::VaultLock>>,
+    /// The open container (`vault.pxc`). `None` after `release_container`.
+    pub container: RwLock<Option<Container>>,
+    /// Image previews waiting to be written into a container in a batch.
+    pub pending_image_thumbs: Mutex<HashMap<vault::EntryId, Arc<Zeroizing<Vec<u8>>>>>,
+    /// True while a background flush of `pending_image_thumbs` is scheduled.
+    pub image_thumb_persist_scheduled: AtomicBool,
+}
+
+impl Session {
+    pub fn new(dir: PathBuf, key: VaultKey, lock: store::VaultLock, container: Container) -> Self {
+        Self::with_optional_lock(dir, key, Some(lock), Some(container))
+    }
+
+    fn with_optional_lock(
+        dir: PathBuf,
+        key: VaultKey,
+        lock: Option<store::VaultLock>,
+        container: Option<Container>,
+    ) -> Self {
+        Session {
+            thumbs: Mutex::new(media::ThumbCache::new(media::THUMB_CACHE_BYTES)),
+            video_problems: Mutex::new(HashMap::new()),
+            closed: Arc::new(AtomicBool::new(false)),
+            header: Mutex::new(fs::read(dir.join(HEADER_FILE)).unwrap_or_default()),
+            lock: Mutex::new(lock),
+            container: RwLock::new(container),
+            pending_image_thumbs: Mutex::new(HashMap::new()),
+            image_thumb_persist_scheduled: AtomicBool::new(false),
+            dir,
+            key,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_for_tests(dir: PathBuf, key: VaultKey) -> Self {
+        let lock = store::VaultLock::try_exclusive(&dir).ok().flatten();
+        Self::with_optional_lock(dir, key, lock, None)
+    }
+
+    /// Moves the OS lock out of this session.
+    pub fn take_lock(&self) -> Option<store::VaultLock> {
+        guard(&self.lock).take()
+    }
+
+    /// Is the vault on disk still the one we unlocked?
+    pub fn check_on_disk(&self) -> Result<(), AppError> {
+        let path = self.dir.join(HEADER_FILE);
+        let expected = guard(&self.header);
+        if expected.len() < 4096 {
+            let mut buf = [0u8; 4096];
+            match fs::File::open(&path).and_then(|mut f| {
+                let mut len = 0usize;
+                while len <= expected.len() {
+                    match f.read(&mut buf[len..expected.len() + 1]) {
+                        Ok(0) => break,
+                        Ok(n) => len += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(len)
+            }) {
+                Ok(len) if len == expected.len() && &buf[..len] == expected.as_slice() => {
+                    return Ok(());
+                }
+                Ok(_) => {
+                    return Err(AppError::with(
+                        Problem::VaultChanged,
+                        "The vault was changed by another program while it was open here (its \
+                         password was changed or it was rekeyed).",
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(AppError::with(
+                        Problem::VaultChanged,
+                        "The vault's folder (or its key file, vault.pxh) is gone. It may have been \
+                         moved, renamed or deleted, or its drive was disconnected.",
+                    ));
+                }
+                Err(e) => return Err(AppError::of(e)),
+            }
+        }
+        match fs::read(path) {
+            Ok(bytes) if bytes == *expected => Ok(()),
+            Ok(_) => Err(AppError::with(
+                Problem::VaultChanged,
+                "The vault was changed by another program while it was open here (its \
+                 password was changed or it was rekeyed).",
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(AppError::with(
+                Problem::VaultChanged,
+                "The vault's folder (or its key file, vault.pxh) is gone. It may have been \
+                 moved, renamed or deleted, or its drive was disconnected.",
+            )),
+            Err(e) => Err(AppError::of(e)),
+        }
+    }
+
+    /// We changed vault.pxh ourselves (change password): remember the new bytes.
+    pub fn header_rewritten(&self, bytes: Vec<u8>) {
+        *guard(&self.header) = bytes;
+    }
+
+    /// Changes the tags with `f` and saves them in the container index.
+    pub fn change_tags<T>(
+        &self,
+        f: impl FnOnce(&mut Tags) -> Result<T, tags::TagError>,
+    ) -> Result<T, AppError> {
+        self.container_update_tags(f)
+    }
+
+    /// Builds `EntryList` for the UI in one shared container read pass.
+    pub fn entry_list(&self) -> Result<EntryList, AppError> {
+        let (mut entries, folders, tags) = self.with_list_and_tags(|listed, tags| {
+            let mut entries = Vec::with_capacity(listed.len());
+            let mut folders = Vec::new();
+            for e in listed {
+                if e.kind == pyxis_core::container::EntryKind::Folder {
+                    folders.push(e.name);
+                } else {
+                    let kind = media::kind_of(&e.name);
+                    entries.push(EntryInfo {
+                        id: store::to_hex(&e.id),
+                        name: e.name,
+                        size: e.size,
+                        kind,
+                        tags: tags.get(&e.id).to_vec(),
+                    });
+                }
+            }
+            let all_tags = tags
+                .all()
+                .into_iter()
+                .map(|(name, count)| TagCount { name, count })
+                .collect::<Vec<_>>();
+            (entries, folders, all_tags)
+        })?;
+        entries.sort_by(|a, b| cmp_ignore_case(&a.name, &b.name));
+        Ok(EntryList {
+            entries,
+            folders,
+            tags,
+            tags_read_only: self.is_read_only(),
+        })
+    }
+
+    /// Ends this session: in-flight requests stop, and RAM caches are emptied.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        guard(&self.thumbs).clear();
+        guard(&self.video_problems).clear();
+        guard(&self.pending_image_thumbs).clear();
+    }
+}
+
+/// Top-level application service shared across all commands (Tauri or Flutter/FFI).
+pub struct AppService {
+    pub(crate) providers: HostProviders,
+    /// The folder the user just picked, waiting for a password.
+    pub(crate) pending: Mutex<Option<PathBuf>>,
+    /// Set while a vault is unlocked.
+    pub(crate) session: Mutex<Option<Arc<Session>>>,
+    /// The cancel token for the operation that is running now.
+    pub(crate) cancel: Mutex<Arc<AtomicBool>>,
+    /// Limits parallel image decoding.
+    pub decode_slots: media::Semaphore,
+    /// Limits parallel full-size picture requests.
+    pub full_slots: media::Semaphore,
+    /// Limits parallel video range requests.
+    pub video_slots: media::Semaphore,
+    /// The 127.0.0.1 video server (loopback.rs).
+    pub(crate) video_server: Mutex<Option<loopback::LoopbackServer>>,
+    /// The app's preferences (config.rs).
+    pub(crate) settings: Mutex<config::Settings>,
+    /// How loading the settings went.
+    pub(crate) settings_note: Mutex<config::LoadNote>,
+    /// Where settings.json lives.
+    pub(crate) config_dir: Mutex<Option<PathBuf>>,
+    /// True while a rekey runs.
+    pub(crate) rekeying: AtomicBool,
+    /// The app went to the background during a rekey: lock when it ends.
+    pub(crate) lock_after_rekey: AtomicBool,
+    /// Writers take a read lock; rekey / lock drain take a write lock.
+    pub(crate) session_ops: RwLock<()>,
+    /// Paths from the last drag-and-drop.
+    pub(crate) dropped: Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>,
+    /// An import waiting for container grow and/or "delete originals?" confirmation.
+    pub(crate) pending_import: Mutex<Option<PendingImport>>,
+    /// Cached Balanced Argon2 benchmark for this run.
+    pub(crate) benchmark: Mutex<Option<Duration>>,
+    /// Set while a system picker is open (Android).
+    pub picker: picker::PickerGuard,
+    /// Android share sheet inbox (memory only).
+    pub(crate) shared: Mutex<share::SharedInbox>,
+    /// Memory-only quick-unlock runtime state.
+    pub(crate) quick: Arc<quick::QuickRuntime>,
+    /// Main-thread lag watchdog state.
+    pub watchdog: Arc<watchdog::Watchdog>,
+}
+
+impl Default for AppService {
+    fn default() -> Self {
+        Self::new_raw(HostProviders::default())
+    }
+}
+
+impl AppService {
+    pub fn new(providers: HostProviders) -> Arc<Self> {
+        Arc::new(Self::new_raw(providers))
+    }
+
+    fn new_raw(providers: HostProviders) -> Self {
+        AppService {
+            providers,
+            pending: Mutex::new(None),
+            session: Mutex::new(None),
+            cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            decode_slots: media::Semaphore::new(DECODE_SLOTS),
+            full_slots: media::Semaphore::new(FULL_SLOTS),
+            video_slots: media::Semaphore::new(VIDEO_SLOTS),
+            video_server: Mutex::new(None),
+            settings: Mutex::new(config::Settings::default()),
+            settings_note: Mutex::new(config::LoadNote::Missing),
+            config_dir: Mutex::new(None),
+            rekeying: AtomicBool::new(false),
+            lock_after_rekey: AtomicBool::new(false),
+            session_ops: RwLock::new(()),
+            dropped: Mutex::new(None),
+            pending_import: Mutex::new(None),
+            benchmark: Mutex::new(None),
+            picker: picker::PickerGuard::default(),
+            shared: Mutex::new(share::SharedInbox::default()),
+            quick: Arc::new(quick::QuickRuntime::default()),
+            watchdog: Arc::new(watchdog::Watchdog::default()),
+        }
+    }
+
+    pub fn diag_ping(&self) -> watchdog::MainThreadLag {
+        self.watchdog.take()
+    }
+}
+
+/// Locks a mutex, recovering from poison.
+pub fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn rw_read<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn rw_write<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---- Data sent to the UI ---------------------------------------------------
+
+#[derive(Serialize, Clone, Debug)]
+pub struct FolderInfo {
+    pub path: String,
+    /// "vault" (has a header), "empty" (can become a vault) or "other".
+    pub kind: &'static str,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultInfo {
+    /// e.g. "AES-256-GCM"
+    pub algorithm: &'static str,
+    /// 1 or 2, as stored in the header
+    pub algorithm_id: u8,
+    pub read_only: bool,
+    pub warning: Option<String>,
+    pub reserved_bytes: Option<u64>,
+    pub page_size: Option<u32>,
+    pub page_count: Option<u32>,
+    pub free_pages: Option<u32>,
+    pub payload_per_page: Option<u32>,
+    pub features: contain::VaultFeatures,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct EntryInfo {
+    pub id: String,
+    /// The full path inside the vault, e.g. "Trip/day1/img.jpg".
+    pub name: String,
+    pub size: u64,
+    /// "image", "video" or "other", decided in one place: `media::kind_of`.
+    pub kind: &'static str,
+    /// This file's tags (display form, sorted ignoring case).
+    pub tags: Vec<String>,
+}
+
+/// One tag and how many files carry it (for the tag filter list).
+#[derive(Serialize, Clone, Debug)]
+pub struct TagCount {
+    pub name: String,
+    pub count: usize,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryList {
+    pub entries: Vec<EntryInfo>,
+    pub folders: Vec<String>,
+    pub tags: Vec<TagCount>,
+    pub tags_read_only: bool,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AddResult {
+    pub added: usize,
+    pub errors: Vec<String>,
+    pub cancelled: bool,
+    pub wipe: Option<importer::WipeReport>,
+    pub pending: Option<PendingView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_grow: Option<GrowPendingView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<importer::DeleteReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<import::FileProblem>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_growth: bool,
+}
+
+/// What the confirmation dialog shows. Counts only, never paths.
+#[derive(Serialize)]
+pub struct PendingView {
+    pub token: String,
+    pub files: usize,
+    pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<&'static str>,
+}
+
+/// An import waiting for the user to confirm growing the container and/or
+/// "delete originals".
+pub(crate) struct PendingImport {
+    pub(crate) token: String,
+    pub(crate) at: std::time::Instant,
+    pub(crate) plan: import::ImportPlan,
+    pub(crate) delete: bool,
+    pub(crate) wipe: bool,
+    pub(crate) grow_to: Option<u32>,
+}
+
+/// What the "this vault needs to grow" prompt shows. Sizes only, no paths.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrowPendingView {
+    pub token: String,
+    pub current_pages: u32,
+    pub proposed_pages: u32,
+    pub current_bytes: u64,
+    pub proposed_bytes: u64,
+    pub extra_bytes: u64,
+    pub available_bytes: Option<u64>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Progress {
+    pub label: String,
+    pub done: u64,
+    pub total: u64,
+    /// Can the Cancel button stop this right now?
+    pub cancellable: bool,
+}
+
+/// One vault on the Android start screen.
+#[derive(Serialize, Clone, Debug)]
+pub struct VaultEntry {
+    pub name: String,
+    pub place: String,
+    pub path: Option<String>,
+}
+
+/// What the UI gets after "Move vault…".
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveResult {
+    pub path: String,
+    pub place: String,
+    pub old_left: bool,
+}
+
+// ---- Progress reporting and cancelling -------------------------------------
+
+pub fn grow_progress_event(p: pyxis_core::container::GrowProgress) -> Progress {
+    if p.syncing {
+        Progress {
+            label: GROW_SYNC_LABEL.into(),
+            done: 0,
+            total: 0,
+            cancellable: false,
+        }
+    } else {
+        Progress {
+            label: GROW_LABEL.into(),
+            done: p.written.min(p.total),
+            total: p.total,
+            cancellable: false,
+        }
+    }
+}
+
+pub fn grow_progress_reporter(events: Arc<dyn EventSink>) -> pyxis_core::container::GrowProgressFn {
+    Arc::new(move |p| {
+        events.progress(grow_progress_event(p));
+    })
+}
+
+fn replace_cancel_token(slot: &Mutex<Arc<AtomicBool>>) -> Arc<AtomicBool> {
+    let token = Arc::new(AtomicBool::new(false));
+    *guard(slot) = token.clone();
+    token
+}
+
+fn operation_should_stop(cancel: &AtomicBool, closed: Option<&AtomicBool>) -> bool {
+    cancel.load(Ordering::SeqCst) || closed.is_some_and(|c| c.load(Ordering::SeqCst))
+}
+
+fn cancelled_error() -> io::Error {
+    io::Error::other("cancelled")
+}
+
+/// Wraps a reader or writer and reports progress via [`EventSink`], checking
+/// cancel and session-closed flags on every read/write.
+pub struct Tracked<T> {
+    inner: T,
+    events: Arc<dyn EventSink>,
+    label: String,
+    total: u64,
+    done: u64,
+    last_sent: u64,
+    cancel: Arc<AtomicBool>,
+    closed: Option<Arc<AtomicBool>>,
+}
+
+impl<T> Tracked<T> {
+    pub fn new(
+        inner: T,
+        events: Arc<dyn EventSink>,
+        label: &str,
+        base: u64,
+        total: u64,
+        cancel: Arc<AtomicBool>,
+        session: Option<&Session>,
+    ) -> Self {
+        let tracked = Tracked {
+            inner,
+            events,
+            label: label.to_owned(),
+            total,
+            done: base,
+            last_sent: base,
+            cancel,
+            closed: session.map(|s| s.closed.clone()),
+        };
+        tracked.send();
+        tracked
+    }
+
+    fn send(&self) {
+        self.events.progress(Progress {
+            label: self.label.clone(),
+            done: self.done,
+            total: self.total,
+            cancellable: true,
+        });
+    }
+
+    fn advance(&mut self, bytes: usize) {
+        self.done += bytes as u64;
+        if self.done - self.last_sent >= 256 * 1024 || self.done >= self.total {
+            self.last_sent = self.done;
+            self.send();
+        }
+    }
+
+    fn check_cancel(&self) -> io::Result<()> {
+        if operation_should_stop(self.cancel.as_ref(), self.closed.as_deref()) {
+            Err(cancelled_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<R: Read> Read for Tracked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.check_cancel()?;
+        let n = self.inner.read(buf)?;
+        self.advance(n);
+        Ok(n)
+    }
+}
+
+impl<W: Write> Write for Tracked<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check_cancel()?;
+        let n = self.inner.write(buf)?;
+        self.advance(n);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+// ---- Small helpers ---------------------------------------------------------
+
+/// What kind of folder is this?
+pub fn classify(dir: &Path) -> Result<&'static str, AppError> {
+    if dir.join(HEADER_FILE).is_file() {
+        return Ok("vault");
+    }
+    let mut entries = fs::read_dir(dir).map_err(|e| format!("couldn't read the folder: {e}"))?;
+    Ok(if entries.next().is_none() {
+        "empty"
+    } else {
+        "other"
+    })
+}
+
+/// Turns the id text from the UI into a real id.
+pub fn parse_id(text: &str) -> Result<vault::EntryId, AppError> {
+    store::from_hex(text).ok_or_else(|| AppError::from("That isn't a valid file id."))
+}
+
+/// A decrypted file name is only used as a suggestion in the save dialog,
+/// and we strip any folder parts from it first.
+pub fn safe_file_name(name: &str) -> String {
+    safe_file_name_for(name, cfg!(windows))
+}
+
+fn safe_file_name_for(name: &str, windows: bool) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
+    if last.is_empty() || last == "." || last == ".." {
+        return "file".to_string();
+    }
+    if !windows {
+        return last.to_string();
+    }
+    let cleaned: String = last
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_end_matches(['.', ' ']);
+    if cleaned.is_empty() {
+        return "file".to_string();
+    }
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        format!("_{cleaned}")
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// A temp file next to `dest` for an export, with a random part so its
+/// name can't be predicted: `<dest>.<32 hex>.gvtmp`.
+pub fn export_temp_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(format!(".{}.gvtmp", store::to_hex(&vault::new_entry_id())));
+    PathBuf::from(name)
+}
+
+/// The dropdown value from the UI -> an algorithm.
+pub fn parse_algorithm(name: Option<&str>) -> Result<Algorithm, AppError> {
+    match name {
+        None => Ok(Algorithm::DEFAULT),
+        Some(name) => Algorithm::from_short_name(name)
+            .ok_or_else(|| AppError::from(format!("Unknown encryption algorithm \"{name}\"."))),
+    }
+}
+
+/// The vault folder for a picked header file.
+pub fn vault_dir_of_header(file: &Path) -> Result<PathBuf, AppError> {
+    let name = file.file_name().and_then(|n| n.to_str());
+    if name != Some(HEADER_FILE) {
+        return Err(AppError::with(
+            Problem::NotAVault,
+            format!("Choose the vault's {HEADER_FILE} file."),
+        ));
+    }
+    let dir = file
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .ok_or_else(|| AppError::kind(Problem::NotAVault))?
+        .to_path_buf();
+    if !dir.join(store::CONTAINER_FILE).is_file() {
+        return Err(AppError::with(
+            Problem::NotAVault,
+            format!(
+                "{} is missing next to {HEADER_FILE}.",
+                store::CONTAINER_FILE
+            ),
+        ));
+    }
+    Ok(dir)
+}
+
+pub fn is_full_picture(path: &str) -> bool {
+    path.starts_with("/full/")
+}
+
+pub fn video_id(path: &str) -> Option<vault::EntryId> {
+    let path = path.split_once('?').map_or(path, |(p, _)| p);
+    let path = path.split_once('#').map_or(path, |(p, _)| p);
+    store::from_hex(path.strip_prefix("/video/")?)
+}
+
+pub fn protocol_host_ok(host: Option<&str>) -> bool {
+    matches!(host, Some(h) if h.eq_ignore_ascii_case("localhost") || h.eq_ignore_ascii_case("pyxis.localhost"))
+}
+
+fn summarize(mut errors: Vec<String>, max: usize) -> Vec<String> {
+    if errors.len() > max {
+        let more = errors.len() - max;
+        errors.truncate(max);
+        errors.push(format!("…and {more} more"));
+    }
+    errors
+}
+
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Whether `end_current_session` should wait for in-flight session ops.
+#[derive(Clone, Copy)]
+pub enum DrainOps {
+    Yes,
+    No,
+}
+
+/// Handle for the drain half of ending a session.
+#[must_use = "finish the lock drain (wait for writers and release the OS lock)"]
+pub struct SessionEnd {
+    session: Option<Arc<Session>>,
+}
+
+impl SessionEnd {
+    pub fn finish(self, service: &AppService, drain: DrainOps) {
+        let _ops = match drain {
+            DrainOps::Yes => Some(rw_write(&service.session_ops)),
+            DrainOps::No => None,
+        };
+        if let Some(session) = self.session {
+            drop(session.take_lock());
+        }
+    }
+}
+
+/// Wait briefly so a grid of new image previews can be written in one
+/// container commit, then flush the queue off the request path.
+pub fn schedule_image_thumb_persist(session: Arc<Session>) {
+    if !session.has_pending_image_thumbs() {
+        return;
+    }
+    if session
+        .image_thumb_persist_scheduled
+        .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("pyxis-thumb-flush".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            session.persist_queued_image_thumbs();
+            session
+                .image_thumb_persist_scheduled
+                .store(false, Ordering::SeqCst);
+            if session.has_pending_image_thumbs() && !session.closed.load(Ordering::SeqCst) {
+                schedule_image_thumb_persist(session);
+            }
+        });
+}
+
+fn session_from_key(
+    dir: PathBuf,
+    key: VaultKey,
+    lock: store::VaultLock,
+) -> Result<Session, AppError> {
+    let container = Container::open(&dir, key.duplicate(), &lock).map_err(AppError::of)?;
+    Ok(Session::new(dir, key, lock, container))
+}
+
+fn confirm_video_entry(session: &Session, id: &vault::EntryId) -> Result<(), AppError> {
+    let (name, _) = session.container_meta(id)?;
+    if media::kind_of(&name) != "video" {
+        return Err(AppError::from("only videos can have a video thumbnail"));
+    }
+    Ok(())
+}
+
+fn seal_video_thumb(
+    session: &Session,
+    id: &vault::EntryId,
+    bytes: Vec<u8>,
+) -> Result<(), AppError> {
+    if session.closed.load(Ordering::SeqCst) {
+        return Err(AppError::locked());
+    }
+    let mime =
+        pyxis_core::thumbs::classify_image(&bytes).map_err(|e| AppError::from(format!("{e}")))?;
+    confirm_video_entry(session, id)?;
+    session.container_set_thumbnail(id, &bytes)?;
+    guard(&session.thumbs).insert(*id, media::Thumb::new(bytes, mime));
+    Ok(())
+}
+
+// ---- AppService core methods -----------------------------------------------
+
+impl AppService {
+    pub fn emit_progress(&self, label: String, done: u64, total: u64) {
+        self.providers.events.progress(Progress {
+            label,
+            done,
+            total,
+            cancellable: true,
+        });
+    }
+
+    pub fn current_session(&self) -> Option<Arc<Session>> {
+        guard(&self.session).clone()
+    }
+
+    pub fn with_session<T>(
+        &self,
+        f: impl FnOnce(&Session) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        match self.current_session() {
+            Some(s) => f(&s),
+            None => Err(AppError::locked()),
+        }
+    }
+
+    pub fn with_checked_session<T>(
+        &self,
+        f: impl FnOnce(&Session) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let _hold = rw_read(&self.session_ops);
+        self.ensure_not_rekeying()?;
+        self.with_session(|session| {
+            session.check_on_disk()?;
+            f(session)
+        })
+    }
+
+    pub fn reset_cancel(&self) -> Arc<AtomicBool> {
+        replace_cancel_token(&self.cancel)
+    }
+
+    pub fn same_open_session(&self, expected: &Arc<Session>) -> Result<Arc<Session>, AppError> {
+        match self.current_session() {
+            Some(s) if Arc::ptr_eq(&s, expected) && !s.closed.load(Ordering::SeqCst) => Ok(s),
+            Some(_) => Err(AppError::with(
+                Problem::VaultChanged,
+                "The vault was locked or switched while a file dialog was open. Nothing was changed.",
+            )),
+            None => Err(AppError::locked()),
+        }
+    }
+
+    pub fn stop_video_server(&self) {
+        let server = guard(&self.video_server).take();
+        if let Some(server) = server {
+            server.stop();
+        }
+    }
+
+    fn apply_container_grow_from_settings(&self, session: &Session) {
+        let auto = guard(&self.settings).container_grow == config::ContainerGrow::Auto;
+        session.set_auto_grow(auto);
+    }
+
+    pub(crate) fn apply_container_grow_setting(&self, auto: bool) {
+        if let Some(session) = self.current_session() {
+            session.set_auto_grow(auto);
+        }
+    }
+
+    fn install_session(&self, session: Session, drain: DrainOps) {
+        self.apply_container_grow_from_settings(&session);
+        session.set_grow_progress(Some(grow_progress_reporter(self.providers.events.clone())));
+        self.end_current_session(drain);
+        let _ = self.reset_cancel();
+        *guard(&self.session) = Some(Arc::new(session));
+    }
+
+    pub(crate) fn start_session(
+        &self,
+        dir: PathBuf,
+        key: VaultKey,
+        lock: store::VaultLock,
+        drain: DrainOps,
+    ) -> Result<(), AppError> {
+        let session = session_from_key(dir, key, lock)?;
+        self.install_session(session, drain);
+        Ok(())
+    }
+
+    pub(crate) fn release_if_already_open(&self, dir: &Path) {
+        if self.current_session().is_some_and(|s| s.dir == dir) {
+            self.end_current_session(DrainOps::Yes);
+        }
+    }
+
+    /// Immediately fail-closed half of Lock / vault switch.
+    pub fn begin_end_session(&self) -> SessionEnd {
+        guard(&self.cancel).store(true, Ordering::SeqCst);
+        let session = guard(&self.session).take();
+        if let Some(ref session) = session {
+            guard(&self.shared).clear();
+            session.close();
+            self.quick_on_lock(&session.dir);
+        }
+        *guard(&self.dropped) = None;
+        *guard(&self.pending_import) = None;
+        self.stop_video_server();
+        SessionEnd { session }
+    }
+
+    pub fn end_current_session(&self, drain: DrainOps) {
+        self.begin_end_session().finish(self, drain);
+    }
+
+    pub fn forget_picked_folder(&self) {
+        *guard(&self.pending) = None;
+    }
+
+    /// Synchronous lock (fail-closed immediately, then drain writers and drop OS lock).
+    pub fn lock(&self) {
+        let ending = self.begin_end_session();
+        self.forget_picked_folder();
+        ending.finish(self, DrainOps::Yes);
+    }
+
+    /// Android/iOS: the app went to the background.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn lock_in_background(self: &Arc<Self>) {
+        if self.current_session().is_none() {
+            return;
+        }
+        if let picker::OnSuspend::Skip {
+            deadline,
+            generation,
+        } = self.picker.on_suspend(std::time::Instant::now())
+        {
+            let svc = Arc::clone(self);
+            std::thread::spawn(move || {
+                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+                if svc.picker.expired(std::time::Instant::now(), generation) {
+                    svc.lock_now_in_background();
+                }
+            });
+            return;
+        }
+        self.lock_now_in_background();
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn lock_now_in_background(&self) {
+        if self.current_session().is_none() {
+            return;
+        }
+        if self.rekeying.load(Ordering::SeqCst) {
+            self.lock_after_rekey.store(true, Ordering::SeqCst);
+            if self.rekeying.load(Ordering::SeqCst) {
+                self.providers.events.window_hidden();
+                return;
+            }
+            self.lock_after_rekey.store(false, Ordering::SeqCst);
+        }
+        let ending = self.begin_end_session();
+        self.forget_picked_folder();
+        self.providers.events.locked_in_background();
+        // Spawn drain off the calling (UI) thread; fail-closed work already ran.
+        let session = ending.session;
+        std::thread::spawn(move || {
+            if let Some(session) = session {
+                drop(session.take_lock());
+            }
+        });
+    }
+
+    /// Android: `<app data>/vaults`. `None` on desktop.
+    pub fn vaults_root(&self) -> Result<Option<PathBuf>, AppError> {
+        if Platform::CURRENT != Platform::Android {
+            return Ok(None);
+        }
+        let data = self.providers.paths.app_data_dir()?;
+        Ok(Some(data.join(platform::VAULTS_DIR)))
+    }
+
+    pub fn check_vault_location(&self, dir: &Path) -> Result<(), AppError> {
+        let root = self.vaults_root()?;
+        Platform::CURRENT.check_vault_location(root.as_deref(), dir)
+    }
+
+    /// Sets the pending vault folder directly (used by headless/FFI callers and tests).
+    pub fn set_pending_folder(&self, dir: PathBuf) -> Result<FolderInfo, AppError> {
+        self.check_vault_location(&dir)?;
+        let kind = classify(&dir)?;
+        *guard(&self.pending) = Some(dir.clone());
+        Ok(FolderInfo {
+            path: dir.display().to_string(),
+            kind,
+        })
+    }
+
+    /// "New vault…": native folder picker.
+    pub fn pick_folder(&self) -> Result<Option<FolderInfo>, AppError> {
+        Platform::CURRENT.check(Feature::FolderPicker)?;
+        let Some(path) = self.providers.picker.pick_folder(None)? else {
+            return Ok(None);
+        };
+        let kind = classify(&path)?;
+        *guard(&self.pending) = Some(path.clone());
+        Ok(Some(FolderInfo {
+            path: path.display().to_string(),
+            kind,
+        }))
+    }
+
+    /// "Open vault…": native header picker (or folder picker on Android sideload).
+    pub fn pick_vault(&self) -> Result<Option<FolderInfo>, AppError> {
+        #[cfg(target_os = "android")]
+        if Platform::CURRENT.vaults_anywhere() {
+            let Some(dir) = self.providers.picker.pick_real_folder()? else {
+                return Ok(None);
+            };
+            self.check_vault_location(&dir)?;
+            if classify(&dir)? != "vault" {
+                return Err(AppError::with(
+                    Problem::InvalidInput,
+                    "That folder isn't a vault.",
+                ));
+            }
+            *guard(&self.pending) = Some(dir.clone());
+            return Ok(Some(FolderInfo {
+                path: dir.display().to_string(),
+                kind: "vault",
+            }));
+        }
+        Platform::CURRENT.check(Feature::FolderPicker)?;
+        let Some(file) =
+            self.providers
+                .picker
+                .pick_file(Some("Open vault"), "Pyxis vault", &[HEADER_EXT])?
+        else {
+            return Ok(None);
+        };
+        let dir = vault_dir_of_header(&file)?;
+        *guard(&self.pending) = Some(dir.clone());
+        Ok(Some(FolderInfo {
+            path: dir.display().to_string(),
+            kind: "vault",
+        }))
+    }
+
+    pub fn platform_info(&self) -> platform::PlatformInfo {
+        platform::PlatformInfo::of(Platform::CURRENT)
+    }
+
+    pub fn mobile_vaults(&self) -> Result<Vec<VaultEntry>, AppError> {
+        let Some(root) = self.vaults_root()? else {
+            return Ok(Vec::new());
+        };
+        let known = if Platform::CURRENT.vaults_anywhere() {
+            guard(&self.settings).known_vaults.clone()
+        } else {
+            Vec::new()
+        };
+        let mut names = Vec::new();
+        let listing = match fs::read_dir(&root) {
+            Ok(listing) => Some(listing),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(AppError::of(e)),
+        };
+        for item in listing.into_iter().flatten().flatten() {
+            let path = item.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if platform::check_android_location(false, Some(&root), &path).is_ok()
+                && path.join(HEADER_FILE).is_file()
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        let mut out: Vec<VaultEntry> = names
+            .into_iter()
+            .map(|name| VaultEntry {
+                name,
+                place: String::new(),
+                path: None,
+            })
+            .collect();
+        for text in known {
+            let dir = PathBuf::from(&text);
+            if dir.parent() == Some(root.as_path()) || !dir.join(HEADER_FILE).is_file() {
+                continue;
+            }
+            out.push(VaultEntry {
+                name: dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                place: relocate::short_place(&dir),
+                path: Some(text),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn open_known_vault(&self, path: String) -> Result<FolderInfo, AppError> {
+        let dir = PathBuf::from(&path);
+        if !guard(&self.settings).is_known(&dir) {
+            return Err("That vault isn't on the list any more.".into());
+        }
+        self.check_vault_location(&dir)?;
+        if classify(&dir).ok() != Some("vault") {
+            return Err(AppError::with(
+                Problem::NotFound,
+                "That vault isn't there any more.",
+            ));
+        }
+        *guard(&self.pending) = Some(dir.clone());
+        Ok(FolderInfo {
+            path: dir.display().to_string(),
+            kind: "vault",
+        })
+    }
+
+    pub fn move_vault(&self, vault: String) -> Result<Option<MoveResult>, AppError> {
+        if !Platform::CURRENT.vaults_anywhere() {
+            return Err(AppError::with(
+                Problem::NotOnThisDevice,
+                "Moving vaults isn't available in this version.",
+            ));
+        }
+        if self.current_session().is_some() {
+            return Err("Lock the vault first.".into());
+        }
+        let src = if Path::new(&vault).is_absolute() {
+            let dir = PathBuf::from(&vault);
+            if !guard(&self.settings).is_known(&dir) {
+                return Err("That vault isn't on the list any more.".into());
+            }
+            dir
+        } else {
+            let root = self
+                .vaults_root()?
+                .ok_or("That vault isn't on the list any more.")?;
+            platform::vault_dir(&root, &vault)?
+        };
+        self.check_vault_location(&src)?;
+        #[cfg(target_os = "android")]
+        let parent = self.providers.picker.pick_real_folder()?;
+        #[cfg(not(target_os = "android"))]
+        let parent = self.providers.picker.pick_folder(Some("Move vault to"))?;
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        if self.current_session().is_some() {
+            return Err("Lock the vault first.".into());
+        }
+        let label = "Moving the vault…".to_owned();
+        let moved = relocate::move_vault(&src, &parent, &panel::free_space, &mut |done, total| {
+            self.emit_progress(label.clone(), done, total);
+        })?;
+        {
+            let mut s = guard(&self.settings);
+            s.vault_moved(&src, &moved.dest);
+            if Platform::CURRENT == Platform::Android {
+                s.remember_known(&moved.dest);
+            }
+        }
+        self.save_settings_now();
+        Ok(Some(MoveResult {
+            path: moved.dest.display().to_string(),
+            place: relocate::short_place(&moved.dest),
+            old_left: moved.old_left,
+        }))
+    }
+
+    pub fn mobile_choose_vault(
+        &self,
+        name: String,
+        create: bool,
+        place: Option<String>,
+    ) -> Result<FolderInfo, AppError> {
+        let Some(app_root) = self.vaults_root()? else {
+            return Err(AppError::with(
+                Problem::NotOnThisDevice,
+                "Choose the vault folder with \"Choose folder…\" on a computer.",
+            ));
+        };
+        let place = if create && Platform::CURRENT.vaults_anywhere() {
+            place.filter(|p| p != "app")
+        } else {
+            None
+        };
+        #[cfg(target_os = "android")]
+        let root = match place.as_deref() {
+            None => app_root,
+            Some("default") => self
+                .providers
+                .picker
+                .ensure_all_files()?
+                .join(relocate::DEFAULT_PLACE),
+            Some("pick") => match self.providers.picker.pick_real_folder()? {
+                Some(dir) => dir,
+                None => return Err("No folder chosen.".into()),
+            },
+            Some(_) => return Err("That place isn't one of the choices.".into()),
+        };
+        #[cfg(not(target_os = "android"))]
+        let root = {
+            if place.is_some() {
+                return Err("That place isn't one of the choices.".into());
+            }
+            app_root
+        };
+        let in_app = place.is_none();
+        let dir = platform::vault_dir(&root, &name)?;
+        if create {
+            fs::create_dir_all(&root).map_err(AppError::of)?;
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(AppError::of(e)),
+            }
+        }
+        if in_app {
+            Platform::CURRENT.check_vault_location(Some(&root), &dir)?;
+        } else {
+            self.check_vault_location(&dir)?;
+        }
+        let kind = classify(&dir)?;
+        if create && kind != "empty" {
+            return Err(AppError::with(
+                Problem::AlreadyExists,
+                format!("There is already a vault called \"{name}\"."),
+            ));
+        }
+        *guard(&self.pending) = Some(dir.clone());
+        Ok(FolderInfo {
+            path: if in_app {
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                dir.display().to_string()
+            },
+            kind,
+        })
+    }
+
+    /// Turns the picked empty folder into a new vault and unlocks it.
+    pub fn create_vault(
+        &self,
+        password: String,
+        algorithm: Option<String>,
+        strength: Option<String>,
+        page_size: Option<u32>,
+        page_count: Option<u32>,
+    ) -> Result<(), AppError> {
+        let password = Zeroizing::new(password);
+        let algorithm = parse_algorithm(algorithm.as_deref())?;
+        let strength = strength::parse_strength(strength.as_deref())?;
+        Platform::CURRENT.check_new_vault_strength(strength)?;
+        if !pyxis_core::new_password_ok(password.as_bytes()) {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                format!(
+                    "Use at least {MIN_PASSWORD_CHARS} characters. A long phrase is better than a short complicated word."
+                ),
+            ));
+        }
+
+        let dir = guard(&self.pending).clone().ok_or("Pick a folder first.")?;
+        self.check_vault_location(&dir)?;
+        if classify(&dir)? != "empty" {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "A new vault needs an empty folder. Choose an empty folder, or make a new one in the folder picker.",
+            ));
+        }
+
+        let page_size = page_size.unwrap_or(pyxis_core::container::DEFAULT_PAGE_SIZE);
+        let page_count = page_count.unwrap_or(64);
+        pyxis_core::container::validate_create_params(page_size, page_count)
+            .map_err(AppError::of)?;
+        let cancel = self.reset_cancel();
+        let mut last_sent = 0u32;
+        let (_header, key, lock, container) = pyxis_core::container::Container::create_with(
+            &dir,
+            password.as_bytes(),
+            algorithm,
+            strength.params(),
+            page_size,
+            page_count,
+            &mut |done, total| {
+                if done == total || done.saturating_sub(last_sent) >= 8 {
+                    last_sent = done;
+                    self.providers.events.progress(Progress {
+                        label: format!("Allocating reserved space… {done}/{total}"),
+                        done: done as u64,
+                        total: total as u64,
+                        cancellable: true,
+                    });
+                }
+            },
+            &|| cancel.load(Ordering::SeqCst),
+        )
+        .map_err(AppError::of)?;
+        self.remember_vault(&dir);
+        self.install_session(Session::new(dir, key, lock, container), DrainOps::Yes);
+        Ok(())
+    }
+
+    /// Unlocks the picked vault folder with the password.
+    pub fn unlock(&self, password: String) -> Result<(), AppError> {
+        let password = Zeroizing::new(password);
+        self.ensure_not_rekeying()?;
+        let dir = guard(&self.pending).clone().ok_or("Pick a folder first.")?;
+        self.check_vault_location(&dir)?;
+        self.release_if_already_open(&dir);
+        let (lock, header) = store::open_exclusive(&dir).map_err(AppError::of)?;
+        if Platform::CURRENT.checks_unlock_memory() {
+            platform::check_unlock_memory(
+                header.kdf().mem_kib,
+                pyxis_core::kdf::available_memory_kib(),
+            )?;
+        }
+        let key = vault::unlock(&header, password.as_bytes()).map_err(AppError::of)?;
+        self.quick_on_password_typed(&dir);
+        self.remember_vault(&dir);
+        self.start_session(dir, key, lock, DrainOps::Yes)?;
+        Ok(())
+    }
+
+    /// Where the UI should load videos from (Linux loopback URL, or `None`).
+    pub fn video_source(&self) -> Result<Option<String>, AppError> {
+        let Some(session) = self.current_session() else {
+            return Err(AppError::locked());
+        };
+        if !cfg!(target_os = "linux") {
+            return Ok(None);
+        }
+        Ok(Some(self.ensure_video_server(&session)?))
+    }
+
+    /// Always starts and returns the loopback server base URL for the open session
+    /// (also used by Flutter Phase 3a video parity across platforms).
+    pub fn loopback_video_base_url(&self) -> Result<String, AppError> {
+        let Some(session) = self.current_session() else {
+            return Err(AppError::locked());
+        };
+        self.ensure_video_server(&session)
+    }
+
+    fn ensure_video_server(&self, session: &Arc<Session>) -> Result<String, AppError> {
+        self.with_video_server(session, |s| Ok(s.base_url()))
+    }
+
+    fn with_video_server<T>(
+        &self,
+        session: &Arc<Session>,
+        f: impl FnOnce(&loopback::LoopbackServer) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        let mut server = guard(&self.video_server);
+        if !matches!(&*server, Some(s) if s.serves(session)) {
+            if let Some(old) = server.take() {
+                old.stop();
+            }
+            let started = loopback::LoopbackServer::start(
+                Arc::downgrade(session),
+                loopback::Limits::default(),
+            )
+            .map_err(|e| format!("couldn't start the video server: {e}"))?;
+            *server = Some(started);
+        }
+        if session.closed.load(Ordering::SeqCst) {
+            if let Some(s) = server.take() {
+                s.stop();
+            }
+            return Err(AppError::locked());
+        }
+        let s = server
+            .as_ref()
+            .ok_or_else(|| AppError::from("the video server did not start"))?;
+        f(s)
+    }
+
+    pub fn video_problem(&self, id: &str) -> Result<Option<&'static str>, AppError> {
+        let id = parse_id(id)?;
+        self.with_session(|session| Ok(guard(&session.video_problems).get(&id).copied()))
+    }
+
+    pub fn save_video_thumb(&self, id: &str, bytes: Vec<u8>) -> Result<(), AppError> {
+        let id = parse_id(id)?;
+        self.ensure_not_rekeying()?;
+        self.with_checked_session(|session| seal_video_thumb(session, &id, bytes))
+    }
+
+    pub fn generate_video_thumb(&self, id: &str) -> Result<bool, AppError> {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = id;
+            Ok(false)
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let id = parse_id(id)?;
+            self.ensure_not_rekeying()?;
+            let session = self.current_session().ok_or_else(AppError::locked)?;
+            self.with_checked_session(|s| confirm_video_entry(s, &id))?;
+            let Some(ffmpeg) = vidthumb::find_ffmpeg() else {
+                vidthumb::log_missing_once();
+                return Ok(false);
+            };
+            let url = self.with_video_server(&session, |s| {
+                s.thumb_url(&id, THUMB_URL_VALID_FOR)
+                    .map_err(|e| AppError::from(format!("couldn't start the video server: {e}")))
+            })?;
+            let cancel = guard(&self.cancel).clone();
+            let closed = session.closed.clone();
+            let hex = store::to_hex(&id);
+            if closed.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            let grabbed = vidthumb::grab_from_url(
+                &ffmpeg,
+                url.as_str(),
+                vidthumb::DEFAULT_TIMEOUT,
+                &cancel,
+                &closed,
+            );
+            drop(url);
+            match grabbed {
+                Ok(bytes) => {
+                    self.with_checked_session(|s| {
+                        let id = store::from_hex(&hex)
+                            .ok_or_else(|| AppError::from("That isn't a valid file id."))?;
+                        seal_video_thumb(s, &id, bytes)
+                    })?;
+                    Ok(true)
+                }
+                Err(vidthumb::GrabError::Missing) => {
+                    vidthumb::log_missing_once();
+                    Ok(false)
+                }
+                Err(vidthumb::GrabError::Cancelled) => Ok(false),
+                Err(_) => Ok(false),
+            }
+        }
+    }
+
+    pub fn cancel_operation(&self) {
+        guard(&self.cancel).store(true, Ordering::SeqCst);
+    }
+
+    pub fn vault_info(&self) -> Result<VaultInfo, AppError> {
+        self.with_session(|session| {
+            let algorithm = session.key.algorithm();
+            let cap = session.capacity_status();
+            let warning = if session.is_read_only() {
+                Some(
+                    "This container's two superblock copies do not both check out. The vault is open read-only. Check which files are still authentic, or recover them into a new container."
+                        .into(),
+                )
+            } else {
+                None
+            };
+            Ok(VaultInfo {
+                algorithm: algorithm.display_name(),
+                algorithm_id: algorithm.id(),
+                read_only: session.is_read_only(),
+                warning,
+                reserved_bytes: cap.as_ref().map(|c| c.reserved_bytes),
+                page_size: cap.as_ref().map(|c| c.page_size),
+                page_count: cap.as_ref().map(|c| c.page_count),
+                free_pages: cap.as_ref().map(|c| c.free_pages),
+                payload_per_page: cap.as_ref().map(|c| c.payload_per_page),
+                features: session.features(),
+            })
+        })
+    }
+
+    pub fn list_entries(&self) -> Result<EntryList, AppError> {
+        self.ensure_not_rekeying()?;
+        self.with_checked_session(|session| {
+            let list = session.entry_list()?;
+            if session.closed.load(Ordering::SeqCst) {
+                return Err(AppError::locked());
+            }
+            Ok(list)
+        })
+    }
+
+    /// Decrypts a single image or thumbnail directly in memory for FFI/UI callers.
+    pub fn answer_protocol(&self, path: &str, range: Option<&str>) -> media::Reply {
+        if self.rekeying.load(Ordering::SeqCst) {
+            return media::Reply::error(503, "busy");
+        }
+        if path.starts_with("/video/") {
+            let Some(id) = video_id(path) else {
+                return media::Reply::error(400, "bad request");
+            };
+            let _permit = self.video_slots.acquire();
+            let session = self.current_session();
+            return video::serve(session.as_deref(), &id, range);
+        }
+        let _permit = if is_full_picture(path) {
+            self.full_slots.acquire()
+        } else {
+            self.decode_slots.acquire()
+        };
+        let session = self.current_session();
+        let reply = media::serve(session.as_deref(), path);
+        if let Some(session) = session {
+            schedule_image_thumb_persist(session);
+        }
+        reply
+    }
+
+    /// Lets the user pick files and encrypts each one into `prefix`.
+    pub fn add_files(
+        &self,
+        prefix: String,
+        wipe: Option<bool>,
+        delete: Option<bool>,
+    ) -> Result<AddResult, AppError> {
+        import::check_prefix(&prefix)?;
+        self.ensure_not_rekeying()?;
+        let expected = self.current_session().ok_or_else(AppError::locked)?;
+        let ticket = self.picker.begin();
+        let picked = self.providers.picker.pick_files()?;
+        drop(ticket);
+        let Some(picked) = picked else {
+            return Ok(AddResult::default());
+        };
+        self.same_open_session(&expected)?;
+
+        let plan = self.plan_picked_entries(picked, &prefix);
+        self.start_import(plan, wipe.unwrap_or(false), delete.unwrap_or(false))
+    }
+
+    fn plan_picked_entries(&self, picked: Vec<PickedEntry>, prefix: &str) -> import::ImportPlan {
+        let mut uris = Vec::new();
+        let mut paths = Vec::new();
+        for entry in picked {
+            match entry {
+                PickedEntry::Path(p) => paths.push(p),
+                PickedEntry::ContentUri(u) => uris.push(u),
+            }
+        }
+        if !uris.is_empty() {
+            return self.plan_opened_uris(uris, prefix, "Picked file", None);
+        }
+        desktop_plan_picked_paths(paths, prefix)
+    }
+
+    /// Lets the user pick a folder and imports everything inside it.
+    pub fn add_folder(
+        &self,
+        prefix: String,
+        wipe: Option<bool>,
+        delete: Option<bool>,
+    ) -> Result<AddResult, AppError> {
+        Platform::CURRENT.check(Feature::AddFolder)?;
+        import::check_prefix(&prefix)?;
+        self.ensure_not_rekeying()?;
+        let expected = self.current_session().ok_or_else(AppError::locked)?;
+        #[cfg(target_os = "android")]
+        let plan = {
+            let ticket = self.picker.begin();
+            let picked = self.providers.picker.pick_tree();
+            drop(ticket);
+            let Some(picked) = picked? else {
+                return Ok(AddResult::default());
+            };
+            let mut lister = ProviderTreeLister {
+                picker: self.providers.picker.as_ref(),
+                tree: picked.uri,
+            };
+            tree::plan_tree_import(
+                &picked.root_id,
+                &picked.name,
+                &prefix,
+                &mut lister,
+                tree::Limits::default(),
+                &mut |n| {
+                    if n % 50 == 1 {
+                        self.emit_progress(format!("Looking through the folder… ({n})"), 0, 1);
+                    }
+                },
+            )?
+        };
+        #[cfg(not(target_os = "android"))]
+        let plan = {
+            let Some(root) = self.providers.picker.pick_folder(None)? else {
+                return Ok(AddResult::default());
+            };
+            import::plan_folder_import(&root, &prefix)?
+        };
+        self.same_open_session(&expected)?;
+        self.start_import(plan, wipe.unwrap_or(false), delete.unwrap_or(false))
+    }
+
+    pub fn pull_shared(&self) -> usize {
+        let uris = self.providers.share.take_shared_uris();
+        let now = std::time::Instant::now();
+        let mut inbox = guard(&self.shared);
+        if !uris.is_empty() {
+            inbox.accept(uris, now);
+        }
+        inbox.count(now)
+    }
+
+    pub fn shared_waiting(&self) -> usize {
+        self.pull_shared()
+    }
+
+    pub fn import_shared(
+        &self,
+        prefix: String,
+        delete: Option<bool>,
+    ) -> Result<AddResult, AppError> {
+        import::check_prefix(&prefix)?;
+        self.ensure_not_rekeying()?;
+        if self.current_session().is_none() {
+            return Err(AppError::locked());
+        }
+        let _ = self.pull_shared();
+        let uris = guard(&self.shared).take(std::time::Instant::now());
+        if uris.is_empty() {
+            return Err("The shared files are no longer waiting; please share them again.".into());
+        }
+        let accepted: Vec<String> = uris
+            .into_iter()
+            .filter(|u| share::check_shared_uri(u).is_ok())
+            .collect();
+        let plan = self.plan_opened_uris(
+            accepted,
+            &prefix,
+            "Shared file",
+            Some(share::MAX_SHARED_BYTES),
+        );
+        self.start_import(plan, false, delete.unwrap_or(false))
+    }
+
+    pub fn discard_shared(&self) {
+        guard(&self.shared).clear();
+    }
+
+    fn plan_opened_uris(
+        &self,
+        uris: Vec<String>,
+        prefix: &str,
+        what: &str,
+        max_bytes: Option<u64>,
+    ) -> import::ImportPlan {
+        let mut plan = import::ImportPlan::default();
+        let mut bytes = 0u64;
+        let total = uris.len() as u64;
+        let stamp = platform::utc_stamp(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        );
+        for (n, uri) in uris.into_iter().enumerate() {
+            let number = n + 1;
+            self.emit_progress("Opening picked files…".into(), n as u64, total);
+            let mut file = match self.providers.picker.open_content_read(&uri) {
+                Ok(file) => file,
+                Err(mut error) => {
+                    if error.hint.is_empty() || error.code == "other" {
+                        error.hint = "Pick it again. If it is stored in another app (cloud \
+                                      storage, a messenger), save it to the phone first, then \
+                                      pick that copy."
+                            .into();
+                    }
+                    error.message = platform::scrub_content_uris(&error.message);
+                    error.detail = platform::scrub_content_uris(&error.detail);
+                    plan.problems.push(import::FileProblem {
+                        file: format!("{what} {number}"),
+                        error,
+                    });
+                    continue;
+                }
+            };
+            let mut head = [0u8; 16];
+            let read = file.read(&mut head).unwrap_or(0);
+            let ext = if file.seek(SeekFrom::Start(0)).is_ok() {
+                platform::ext_from_magic(&head[..read])
+            } else {
+                let mut error = AppError::with(
+                    Problem::NotOnThisDevice,
+                    "It can only be read as a stream, so Pyxis can't import it.",
+                );
+                error.hint = "Save it to the phone first (for example to Downloads), then pick \
+                              that copy."
+                    .into();
+                plan.problems.push(import::FileProblem {
+                    file: format!("{what} {number}"),
+                    error,
+                });
+                continue;
+            };
+            let file_name = platform::name_for_picked(&uri, number, ext, &stamp);
+            let Some(name) = import::join_prefix(prefix, &file_name) else {
+                plan.problems.push(import::FileProblem {
+                    file: format!("{what} {number}"),
+                    error: AppError::with(
+                        Problem::InvalidInput,
+                        format!("The name \"{file_name}\" can't be used in the vault."),
+                    ),
+                });
+                continue;
+            };
+            let meta = file.metadata().ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let size_known = meta.is_some();
+            if let Some(max) = max_bytes {
+                bytes = bytes.saturating_add(size);
+                if bytes > max {
+                    plan.problems.push(import::FileProblem {
+                        file: format!("{what} {number}"),
+                        error: AppError::with(
+                            Problem::InvalidInput,
+                            format!(
+                                "Shared files are imported up to {} GiB at a time; this one was left out.",
+                                max >> 30
+                            ),
+                        ),
+                    });
+                    continue;
+                }
+            }
+            plan.items.push(import::ImportItem {
+                source: PathBuf::from(format!("picked-{number}")),
+                name,
+                size,
+                size_known,
+                opened: Some(import::OpenedFile::new(file)),
+                origin: Some(uri),
+            });
+        }
+        self.emit_progress("Opening picked files…".into(), total, total);
+        plan
+    }
+
+    fn delete_wanted(&self, requested: bool) -> bool {
+        let setting = guard(&self.settings).delete_after_import;
+        Platform::CURRENT.effective_delete(requested, setting)
+    }
+
+    fn park_if_growth_needed(
+        &self,
+        plan: import::ImportPlan,
+        wipe: bool,
+        delete: bool,
+    ) -> Result<Option<AddResult>, AppError> {
+        if plan.items.is_empty() {
+            return Ok(None);
+        }
+        self.with_checked_session(|session| {
+            if session.auto_grow() {
+                return Ok(None);
+            }
+            let sizes: Vec<u64> = plan.items.iter().map(|i| i.size).collect();
+            let Some(g) = session.growth_for_import(&sizes)? else {
+                return Ok(None);
+            };
+            let token = store::to_hex(&vault::new_entry_id());
+            let view = GrowPendingView {
+                token: token.clone(),
+                current_pages: g.current_pages,
+                proposed_pages: g.proposed_pages,
+                current_bytes: g.current_bytes(),
+                proposed_bytes: g.proposed_bytes(),
+                extra_bytes: g.extra_bytes,
+                available_bytes: g.available_bytes,
+            };
+            *guard(&self.pending_import) = Some(PendingImport {
+                token,
+                at: std::time::Instant::now(),
+                plan,
+                delete,
+                wipe,
+                grow_to: Some(g.proposed_pages),
+            });
+            Ok(Some(AddResult {
+                pending_grow: Some(view),
+                ..AddResult::default()
+            }))
+        })
+    }
+
+    pub fn confirm_container_grow(&self, token: String) -> Result<AddResult, AppError> {
+        self.ensure_not_rekeying()?;
+        let waiting = {
+            let mut slot = guard(&self.pending_import);
+            match slot.take() {
+                Some(p) if p.token == token && p.at.elapsed() < PENDING_IMPORT_VALID_FOR => p,
+                other => {
+                    *slot = other;
+                    return Err(
+                        "That import is no longer waiting; please choose the files again.".into(),
+                    );
+                }
+            }
+        };
+        let Some(pages) = waiting.grow_to else {
+            return Err("That import is not waiting for the container to grow.".into());
+        };
+        self.with_checked_session(|session| session.container_grow(Some(pages)))?;
+        if waiting.wipe || waiting.delete {
+            let token = store::to_hex(&vault::new_entry_id());
+            let view = PendingView {
+                token: token.clone(),
+                files: waiting.plan.items.len(),
+                bytes: waiting.plan.items.iter().map(|i| i.size).sum(),
+                mode: waiting.delete.then_some("delete"),
+            };
+            *guard(&self.pending_import) = Some(PendingImport {
+                token,
+                at: std::time::Instant::now(),
+                plan: waiting.plan,
+                delete: waiting.delete,
+                wipe: waiting.wipe,
+                grow_to: None,
+            });
+            return Ok(AddResult {
+                pending: Some(view),
+                ..AddResult::default()
+            });
+        }
+        let plan = waiting.plan;
+        let cancel = self.reset_cancel();
+        self.with_checked_session(|session| {
+            Ok(self.run_import(session, plan, importer::After::Keep, &cancel))
+        })
+    }
+
+    pub fn start_import(
+        &self,
+        plan: import::ImportPlan,
+        wipe: bool,
+        delete: bool,
+    ) -> Result<AddResult, AppError> {
+        let wipe = Platform::CURRENT.effective_wipe(wipe);
+        if delete {
+            Platform::CURRENT.check(Feature::DeleteOriginals)?;
+        }
+        let delete = !wipe && self.delete_wanted(delete);
+        if let Some(result) = self.park_if_growth_needed(plan.clone(), wipe, delete)? {
+            return Ok(result);
+        }
+        if (wipe || delete) && !plan.items.is_empty() {
+            let token = store::to_hex(&vault::new_entry_id());
+            let view = PendingView {
+                token: token.clone(),
+                files: plan.items.len(),
+                bytes: plan.items.iter().map(|i| i.size).sum(),
+                mode: delete.then_some("delete"),
+            };
+            *guard(&self.pending_import) = Some(PendingImport {
+                token,
+                at: std::time::Instant::now(),
+                plan,
+                delete,
+                wipe,
+                grow_to: None,
+            });
+            return Ok(AddResult {
+                pending: Some(view),
+                ..AddResult::default()
+            });
+        }
+        let cancel = self.reset_cancel();
+        self.with_checked_session(|session| {
+            Ok(self.run_import(session, plan, importer::After::Keep, &cancel))
+        })
+    }
+
+    pub fn confirm_import(
+        &self,
+        token: String,
+        wipe: bool,
+        delete: Option<bool>,
+    ) -> Result<AddResult, AppError> {
+        let wipe = Platform::CURRENT.effective_wipe(wipe);
+        self.ensure_not_rekeying()?;
+        let waiting = {
+            let mut slot = guard(&self.pending_import);
+            match slot.take() {
+                Some(p)
+                    if p.token == token
+                        && p.at.elapsed() < PENDING_IMPORT_VALID_FOR
+                        && p.grow_to.is_none() =>
+                {
+                    p
+                }
+                other => {
+                    *slot = other;
+                    return Err(
+                        "That import is no longer waiting; please choose the files again.".into(),
+                    );
+                }
+            }
+        };
+        let (plan, parked_for_delete, parked_for_wipe) =
+            (waiting.plan, waiting.delete, waiting.wipe);
+        let after = if wipe && parked_for_wipe {
+            importer::After::Wipe
+        } else if parked_for_delete && self.delete_wanted(delete.unwrap_or(false)) {
+            importer::After::Delete
+        } else {
+            importer::After::Keep
+        };
+        let cancel = self.reset_cancel();
+        self.with_checked_session(|session| Ok(self.run_import(session, plan, after, &cancel)))
+    }
+
+    pub fn discard_import(&self, token: &str) {
+        let mut waiting = guard(&self.pending_import);
+        if waiting.as_ref().is_some_and(|p| p.token == token) {
+            *waiting = None;
+        }
+    }
+
+    fn run_import(
+        &self,
+        session: &Session,
+        plan: import::ImportPlan,
+        after: importer::After,
+        cancel: &Arc<AtomicBool>,
+    ) -> AddResult {
+        let wipe = after == importer::After::Wipe;
+        let mut hooks = ServiceHooks {
+            service: self,
+            session,
+            cancel,
+            last_sent: None,
+        };
+        let imported = importer::import_into_session(session, &plan.items, after, &mut hooks);
+        let report = wipe.then(|| {
+            let mut r = importer::wipe_originals(
+                &imported.candidates,
+                &plan.roots,
+                plan.items.len(),
+                imported.cancelled,
+                &mut hooks,
+            );
+            r.reasons = summarize(std::mem::take(&mut r.reasons), 20);
+            r.notes = summarize(std::mem::take(&mut r.notes), 20);
+            r
+        });
+        let deleted = (after == importer::After::Delete).then(|| {
+            let mut originals = ServiceOriginals { service: self };
+            let mut r = importer::delete_originals(
+                &imported.candidates,
+                plan.items.len(),
+                imported.cancelled,
+                &mut originals,
+                &mut hooks,
+            );
+            r.deleted_files.truncate(200);
+            r.not_deleted.truncate(50);
+            r
+        });
+        let mut errors = plan.skipped;
+        errors.extend(imported.errors);
+        let mut problems = plan.problems;
+        problems.truncate(20);
+        AddResult {
+            added: imported.added,
+            errors: summarize(errors, 20),
+            cancelled: imported.cancelled
+                || (after != importer::After::Keep && importer::Hooks::stopped(&hooks)),
+            wipe: report,
+            pending: None,
+            pending_grow: None,
+            deleted,
+            problems,
+            needs_growth: imported.needs_growth,
+        }
+    }
+
+    /// Decrypts one file and saves it where the user chooses.
+    pub fn export_entry(&self, id: &str) -> Result<Option<String>, AppError> {
+        Platform::CURRENT.check(Feature::Export)?;
+        let id = parse_id(id)?;
+        self.ensure_not_rekeying()?;
+        let expected = self.current_session().ok_or_else(AppError::locked)?;
+
+        let name = {
+            if expected.closed.load(Ordering::SeqCst) {
+                return Err(AppError::locked());
+            }
+            expected.container_meta(&id)?.0
+        };
+
+        let Some(dest) = self.providers.picker.save_file(&safe_file_name(&name))? else {
+            return Ok(None);
+        };
+        self.same_open_session(&expected)?;
+
+        let shown = dest.display().to_string();
+        let cancel = self.reset_cancel();
+        let session = self.same_open_session(&expected)?;
+        let tmp = export_temp_path(&dest);
+
+        let result = {
+            let (_, size) = session.container_meta(&id)?;
+            let out = store::create_new_file(&tmp).map_err(AppError::of)?;
+            let mut out = Tracked::new(
+                BufWriter::new(out),
+                self.providers.events.clone(),
+                "Decrypting…",
+                0,
+                size,
+                cancel,
+                Some(&session),
+            );
+            let written = session.container_export(&id, &mut out);
+            let flushed = written.and_then(|_| out.flush().map_err(AppError::of));
+            drop(out);
+            flushed.map(|_| ())
+        };
+
+        match result.and_then(|()| fs::rename(&tmp, &dest).map_err(AppError::of)) {
+            Ok(()) => Ok(Some(shown)),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+}
+
+fn desktop_plan_picked_paths(picked: Vec<PathBuf>, prefix: &str) -> import::ImportPlan {
+    let mut plan = import::ImportPlan::default();
+    for path in picked {
+        let file_name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+        match file_name.and_then(|n| import::join_prefix(prefix, &n)) {
+            Some(name) => {
+                let meta = fs::metadata(&path).ok();
+                plan.items.push(import::ImportItem {
+                    source: path,
+                    name,
+                    size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                    size_known: meta.is_some(),
+                    opened: None,
+                    origin: None,
+                });
+            }
+            None => plan
+                .skipped
+                .push(format!("{}: name not allowed", path.display())),
+        }
+    }
+    plan
+}
+
+#[cfg(target_os = "android")]
+struct ProviderTreeLister<'a> {
+    picker: &'a dyn FilePickerProvider,
+    tree: String,
+}
+
+#[cfg(target_os = "android")]
+impl tree::Lister for ProviderTreeLister<'_> {
+    fn children(&mut self, folder_id: &str) -> Result<Vec<tree::DocChild>, AppError> {
+        self.picker.list_tree_children(&self.tree, folder_id)
+    }
+}
+
+struct ServiceHooks<'s> {
+    service: &'s AppService,
+    session: &'s Session,
+    cancel: &'s Arc<AtomicBool>,
+    last_sent: Option<(String, u64)>,
+}
+
+impl importer::Hooks for ServiceHooks<'_> {
+    fn wrap<'a>(
+        &mut self,
+        input: Box<dyn Read + 'a>,
+        label: &str,
+        base: u64,
+        total: u64,
+    ) -> Box<dyn Read + 'a> {
+        Box::new(Tracked::new(
+            input,
+            self.service.providers.events.clone(),
+            label,
+            base,
+            total,
+            self.cancel.clone(),
+            Some(self.session),
+        ))
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst) || self.session.closed.load(Ordering::SeqCst)
+    }
+
+    fn open_origin(&mut self, uri: &str) -> Result<std::fs::File, String> {
+        self.service
+            .providers
+            .picker
+            .open_content_read(uri)
+            .map_err(|e| e.message)
+    }
+
+    fn wiping(&mut self, label: &str, done: u64, total: u64) {
+        let fresh = match &self.last_sent {
+            Some((last_label, last_done)) => {
+                last_label != label || done.saturating_sub(*last_done) >= 4 * 1024 * 1024
+            }
+            None => true,
+        };
+        if fresh || done >= total {
+            self.last_sent = Some((label.to_owned(), done));
+            self.service.providers.events.progress(Progress {
+                label: label.to_owned(),
+                done,
+                total,
+                cancellable: true,
+            });
+        }
+    }
+}
+
+struct ServiceOriginals<'a> {
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    service: &'a AppService,
+}
+
+impl importer::Originals for ServiceOriginals<'_> {
+    fn reopen(&mut self, item: &import::ImportItem) -> Result<Box<dyn Read>, AppError> {
+        #[cfg(target_os = "android")]
+        if let Some(uri) = item.origin.as_deref() {
+            return Ok(Box::new(
+                self.service.providers.picker.open_content_read(uri)?,
+            ));
+        }
+        let _ = item;
+        Err(Platform::CURRENT
+            .check(Feature::DeleteOriginals)
+            .err()
+            .unwrap_or_else(|| AppError::kind(Problem::NotFound)))
+    }
+
+    fn delete_all(&mut self, items: &[&import::ImportItem]) -> Vec<Result<(), AppError>> {
+        let refused = || {
+            Platform::CURRENT
+                .check(Feature::DeleteOriginals)
+                .err()
+                .unwrap_or_else(|| AppError::kind(Problem::NotFound))
+        };
+        #[cfg(target_os = "android")]
+        {
+            let uris: Vec<&str> = items.iter().filter_map(|i| i.origin.as_deref()).collect();
+            if uris.len() == items.len() {
+                let _ticket = self.service.picker.begin();
+                return self
+                    .service
+                    .providers
+                    .picker
+                    .delete_content_documents(&uris);
+            }
+        }
+        items.iter().map(|_| Err(refused())).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grow_progress_becomes_a_percent_then_an_open_bar() {
+        use pyxis_core::container::GrowProgress;
+        let p = grow_progress_event(GrowProgress {
+            written: 42,
+            total: 100,
+            syncing: false,
+        });
+        assert_eq!((p.label.as_str(), p.done, p.total), (GROW_LABEL, 42, 100));
+        assert!(!p.cancellable, "a grow is not cancelled half-way");
+        let p = grow_progress_event(GrowProgress {
+            written: 100,
+            total: 100,
+            syncing: true,
+        });
+        assert_eq!((p.label.as_str(), p.done, p.total), (GROW_SYNC_LABEL, 0, 0));
+        let p = grow_progress_event(GrowProgress {
+            written: 120,
+            total: 100,
+            syncing: false,
+        });
+        assert_eq!(p.done, 100);
+    }
+
+    #[test]
+    fn full_pictures_queue_apart_from_thumbnails() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert!(is_full_picture(&format!("/full/{id}")));
+        assert!(!is_full_picture(&format!("/thumb/{id}")));
+        assert!(!is_full_picture(&format!("/video/{id}")));
+        assert!(!is_full_picture("/fullx/0"));
+        let state = AppService::default();
+        let thumbs: Vec<_> = (0..DECODE_SLOTS)
+            .map(|_| state.decode_slots.acquire())
+            .collect();
+        let full = state.full_slots.acquire();
+        drop(full);
+        drop(thumbs);
+    }
+
+    #[test]
+    fn export_names_are_safe_on_every_system() {
+        use super::safe_file_name_for as name;
+        for windows in [false, true] {
+            assert_eq!(name("a/b/../photo.jpg", windows), "photo.jpg");
+            assert_eq!(name("..", windows), "file");
+            assert_eq!(name("dir\\x.png", windows), "x.png");
+        }
+        assert_eq!(name("CON", false), "CON");
+        assert_eq!(name("CON", true), "_CON");
+        assert_eq!(name("com1.txt", true), "_com1.txt");
+        assert_eq!(name("Lpt9 .log", true), "_Lpt9 .log");
+        assert_eq!(name("console.txt", true), "console.txt");
+        assert_eq!(name("a:b?.jpg", true), "a_b_.jpg");
+        assert_eq!(name("notes. . ", true), "notes");
+        assert_eq!(name("...", true), "file");
+    }
+
+    #[test]
+    fn export_temp_names_are_unpredictable() {
+        let dest = std::path::Path::new("/x/photo.jpg");
+        let (a, b) = (super::export_temp_path(dest), super::export_temp_path(dest));
+        assert_ne!(a, b);
+        let a = a.to_string_lossy().into_owned();
+        assert!(
+            a.starts_with("/x/photo.jpg.") && a.ends_with(".gvtmp"),
+            "{a}"
+        );
+    }
+
+    #[test]
+    fn an_import_waiting_to_grow_reaches_the_page_under_the_names_it_reads() {
+        let result = super::AddResult {
+            pending_grow: Some(super::GrowPendingView {
+                token: "t".into(),
+                current_pages: 8,
+                proposed_pages: 16,
+                current_bytes: 1,
+                proposed_bytes: 2,
+                extra_bytes: 1,
+                available_bytes: Some(3),
+            }),
+            needs_growth: true,
+            ..super::AddResult::default()
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["pendingGrow"]["proposedPages"], 16, "{json}");
+        assert_eq!(json["pendingGrow"]["token"], "t");
+        assert_eq!(json["needsGrowth"], true);
+        assert!(json.get("pending_grow").is_none());
+        let plain = serde_json::to_value(super::AddResult::default()).unwrap();
+        assert!(plain.get("pendingGrow").is_none() && plain.get("needsGrowth").is_none());
+    }
+
+    #[test]
+    fn the_pyxis_protocol_answers_only_its_own_hosts() {
+        for ok in ["localhost", "pyxis.localhost", "PYXIS.localhost"] {
+            assert!(super::protocol_host_ok(Some(ok)), "{ok}");
+        }
+        for bad in [
+            None,
+            Some(""),
+            Some("evil.example"),
+            Some("pyxis.localhost.evil"),
+        ] {
+            assert!(!super::protocol_host_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn algorithm_choice_from_the_page() {
+        assert_eq!(parse_algorithm(None), Ok(Algorithm::XChaCha20Poly1305));
+        assert_eq!(
+            parse_algorithm(Some("xchacha20poly1305")),
+            Ok(Algorithm::XChaCha20Poly1305)
+        );
+        assert_eq!(parse_algorithm(Some("aes256gcm")), Ok(Algorithm::Aes256Gcm));
+        for bad in ["", "AES", "aes-256-gcm", "rot13"] {
+            assert!(parse_algorithm(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    fn session(dir: &Path, alg: Algorithm) -> Session {
+        Session::new_for_tests(
+            dir.to_path_buf(),
+            VaultKey::new(alg, Zeroizing::new([9u8; 32])),
+        )
+    }
+
+    #[test]
+    fn an_open_vault_is_picked_by_its_header_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pxh = dir.path().join(HEADER_FILE);
+        fs::write(&pxh, b"h").unwrap();
+        assert!(vault_dir_of_header(&pxh).is_err(), "container file missing");
+        fs::write(dir.path().join(store::CONTAINER_FILE), b"c").unwrap();
+        assert_eq!(vault_dir_of_header(&pxh).unwrap(), dir.path());
+        assert!(vault_dir_of_header(&dir.path().join("other.pxh")).is_err());
+    }
+
+    #[test]
+    fn a_vault_changed_or_moved_away_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(HEADER_FILE), b"header v1").unwrap();
+        let s = session(dir.path(), Algorithm::DEFAULT);
+        assert_eq!(s.check_on_disk(), Ok(()));
+        fs::write(dir.path().join(HEADER_FILE), b"header v2").unwrap();
+        let e = s.check_on_disk().unwrap_err();
+        assert_eq!(e.code, "vault-changed");
+        assert!(e.message.contains("another program"), "{e:?}");
+        s.header_rewritten(b"header v2".to_vec());
+        assert_eq!(s.check_on_disk(), Ok(()));
+        fs::remove_file(dir.path().join(HEADER_FILE)).unwrap();
+        let e = s.check_on_disk().unwrap_err();
+        assert_eq!(e.code, "vault-changed");
+        assert!(e.message.contains("is gone"), "{e:?}");
+        assert!(
+            !e.message.contains(&dir.path().display().to_string()),
+            "no paths"
+        );
+    }
+
+    #[test]
+    fn minting_a_cancel_token_leaves_the_previous_one_cancelled() {
+        let slot = Mutex::new(Arc::new(AtomicBool::new(false)));
+        let first = guard(&slot).clone();
+        first.store(true, Ordering::SeqCst);
+        let second = replace_cancel_token(&slot);
+        assert!(first.load(Ordering::SeqCst), "old token stays cancelled");
+        assert!(!second.load(Ordering::SeqCst), "new token starts clear");
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "a new operation must not share the old token"
+        );
+    }
+
+    #[test]
+    fn an_operation_stops_if_cancelled_or_if_the_vault_is_locked() {
+        let cancel = AtomicBool::new(false);
+        let closed = AtomicBool::new(false);
+        assert!(!operation_should_stop(&cancel, Some(&closed)));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(operation_should_stop(&cancel, Some(&closed)));
+        cancel.store(false, Ordering::SeqCst);
+        closed.store(true, Ordering::SeqCst);
+        assert!(operation_should_stop(&cancel, Some(&closed)));
+        assert!(
+            operation_should_stop(&cancel, None) == cancel.load(Ordering::SeqCst),
+            "no session means only the cancel token applies"
+        );
+    }
+
+    #[test]
+    fn a_session_holds_the_vault_lock_until_it_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), Algorithm::DEFAULT);
+        assert!(
+            store::VaultLock::try_exclusive(dir.path())
+                .unwrap()
+                .is_none(),
+            "an unlocked session should hold the exclusive lock"
+        );
+        drop(s);
+        assert!(
+            store::VaultLock::try_exclusive(dir.path())
+                .unwrap()
+                .is_some(),
+            "dropping the session should release the lock"
+        );
+    }
+
+    #[test]
+    fn close_marks_the_session_locked_without_releasing_the_os_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), Algorithm::DEFAULT);
+        let id = vault::new_entry_id();
+        guard(&s.thumbs).insert(id, media::Thumb::new(b"preview".to_vec(), "image/jpeg"));
+        assert!(!s.closed.load(Ordering::SeqCst));
+        s.close();
+        assert!(
+            s.closed.load(Ordering::SeqCst),
+            "close must mark the session unusable"
+        );
+        assert!(
+            guard(&s.thumbs).get(&id).is_none(),
+            "RAM thumbnail cache must be empty after close"
+        );
+        assert!(
+            store::VaultLock::try_exclusive(dir.path())
+                .unwrap()
+                .is_none(),
+            "close() must not drop the OS lock; finish/take_lock does that"
+        );
+        drop(s.take_lock());
+        assert!(
+            store::VaultLock::try_exclusive(dir.path())
+                .unwrap()
+                .is_some(),
+            "take_lock after close is what releases the vault"
+        );
+    }
+
+    #[test]
+    fn take_lock_hands_the_os_lock_over_without_releasing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), Algorithm::DEFAULT);
+        let lock = s.take_lock().expect("first test session holds the lock");
+        assert!(s.take_lock().is_none(), "lock can be taken only once");
+        assert!(
+            store::VaultLock::try_exclusive(dir.path())
+                .unwrap()
+                .is_none(),
+            "the transferred lock must still be held (no gap for a second opener)"
+        );
+        drop(lock);
+        assert!(
+            store::VaultLock::try_exclusive(dir.path())
+                .unwrap()
+                .is_some(),
+            "dropping the transferred lock releases the vault"
+        );
+    }
+
+    #[test]
+    fn a_second_in_process_session_does_not_steal_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = session(dir.path(), Algorithm::DEFAULT);
+        let second = session(dir.path(), Algorithm::DEFAULT);
+        assert!(
+            second.take_lock().is_none(),
+            "a second test session on the same folder must not take the OS lock"
+        );
+        assert!(
+            first.take_lock().is_some(),
+            "the first session should still hold it"
+        );
+    }
+}

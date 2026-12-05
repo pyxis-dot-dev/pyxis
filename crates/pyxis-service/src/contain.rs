@@ -8,7 +8,7 @@
 //! container API. A degraded container is opened read-only.
 
 use crate::errors::AppError;
-use crate::{Session, guard};
+use crate::{AppService, Session, guard};
 use pyxis_core::container::{
     self, CheckReport, CompactionPlan, Container, ContainerError, EntryKind, GrowthPlan,
     PartialEntry, SalvageReport, SuperblockHealth, next_capacity_pages, reserved_file_len,
@@ -19,15 +19,13 @@ use serde::Serialize;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use tauri::AppHandle;
-use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
 
 /// What the page may offer for this vault. Unsupported actions are
 /// disabled in the UI and refused here if something calls them anyway.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct VaultFeatures {
+pub struct VaultFeatures {
     pub rename: bool,
     pub move_copy: bool,
     pub folders: bool,
@@ -60,7 +58,7 @@ impl VaultFeatures {
 /// bytes: some must stay free so the encrypted index can be rewritten.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CapacityStatus {
+pub struct CapacityStatus {
     pub page_size: u32,
     pub page_count: u32,
     pub reserved_bytes: u64,
@@ -75,7 +73,7 @@ pub(crate) struct CapacityStatus {
 /// Numbers the page needs to prompt before compacting a container.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CompactionPlanDto {
+pub struct CompactionPlanDto {
     pub current_pages: u32,
     pub proposed_pages: u32,
     pub current_bytes: u64,
@@ -98,24 +96,24 @@ impl From<CompactionPlan> for CompactionPlanDto {
 impl Session {
     /// Drops the open `vault.pxc` handle. Needed before a rekey install
     /// so Windows can rename the live file.
-    pub(crate) fn release_container(&self) {
+    pub fn release_container(&self) {
         let _ = crate::rw_write(&self.container).take();
     }
 
-    pub(crate) fn container_health(&self) -> Option<SuperblockHealth> {
+    pub fn container_health(&self) -> Option<SuperblockHealth> {
         self.with_container(|c| c.health())
     }
 
     /// Degraded containers are opened read-only until recovered into a new container.
-    pub(crate) fn is_read_only(&self) -> bool {
+    pub fn is_read_only(&self) -> bool {
         self.container_health() == Some(SuperblockHealth::Degraded)
     }
 
-    pub(crate) fn features(&self) -> VaultFeatures {
+    pub fn features(&self) -> VaultFeatures {
         VaultFeatures::of(self.is_read_only())
     }
 
-    pub(crate) fn capacity_status(&self) -> Option<CapacityStatus> {
+    pub fn capacity_status(&self) -> Option<CapacityStatus> {
         self.with_container(|c| {
             let params = c.params().clone();
             let next =
@@ -132,7 +130,7 @@ impl Session {
         })
     }
 
-    pub(crate) fn require_mutable(&self) -> Result<(), AppError> {
+    pub fn require_mutable(&self) -> Result<(), AppError> {
         if self.is_read_only() {
             Err(AppError::of(ContainerError::UncertainState))
         } else {
@@ -175,7 +173,7 @@ impl Session {
         f(lock)
     }
 
-    pub(crate) fn container_apply(
+    pub fn container_apply(
         &self,
         changes: container::ContainerChanges,
     ) -> Result<container::ContainerOutcome, AppError> {
@@ -186,7 +184,7 @@ impl Session {
         self.with_held_lock(|lock| self.with_container_mut_res(|c| c.apply_changes(lock, changes)))
     }
 
-    pub(crate) fn container_change_password(
+    pub fn container_change_password(
         &self,
         old_password: &[u8],
         new_password: &[u8],
@@ -203,7 +201,7 @@ impl Session {
         })
     }
 
-    pub(crate) fn forget_media(&self, id: &EntryId) {
+    pub fn forget_media(&self, id: &EntryId) {
         guard(&self.thumbs).remove(id);
         guard(&self.video_problems).remove(id);
         guard(&self.pending_image_thumbs).remove(id);
@@ -211,7 +209,7 @@ impl Session {
 
     /// Queue a freshly made image preview for a later batched write.
     /// Missing lock, a read-only container, or a closed session skip this.
-    pub(crate) fn queue_container_image_thumb(
+    pub fn queue_container_image_thumb(
         &self,
         id: EntryId,
         image: std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>,
@@ -228,13 +226,13 @@ impl Session {
         guard(&self.pending_image_thumbs).insert(id, image);
     }
 
-    pub(crate) fn has_pending_image_thumbs(&self) -> bool {
+    pub fn has_pending_image_thumbs(&self) -> bool {
         !guard(&self.pending_image_thumbs).is_empty()
     }
 
     /// Write queued image previews in as few commits as will fit, without
     /// growing the container or prompting. Failures are skipped silently.
-    pub(crate) fn persist_queued_image_thumbs(&self) {
+    pub fn persist_queued_image_thumbs(&self) {
         loop {
             if self.closed.load(Ordering::SeqCst) || self.is_read_only() {
                 guard(&self.pending_image_thumbs).clear();
@@ -260,7 +258,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn container_list(&self) -> Result<Vec<container::ListedEntry>, AppError> {
+    pub fn container_list(&self) -> Result<Vec<container::ListedEntry>, AppError> {
         self.with_container(|c| c.list())
             .ok_or_else(|| AppError::from("The vault's container is not open."))
     }
@@ -270,14 +268,14 @@ impl Session {
         self.with_container(|c| c.generation()).unwrap()
     }
 
-    pub(crate) fn container_meta(&self, id: &EntryId) -> Result<(String, u64), AppError> {
+    pub fn container_meta(&self, id: &EntryId) -> Result<(String, u64), AppError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
         self.with_container_res(|c| c.meta(id))
     }
 
-    pub(crate) fn container_read(&self, id: &EntryId) -> Result<Vec<u8>, AppError> {
+    pub fn container_read(&self, id: &EntryId) -> Result<Vec<u8>, AppError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -288,7 +286,7 @@ impl Session {
         Ok(bytes)
     }
 
-    pub(crate) fn container_read_range(
+    pub fn container_read_range(
         &self,
         id: &EntryId,
         start: u64,
@@ -304,7 +302,7 @@ impl Session {
         Ok(bytes)
     }
 
-    pub(crate) fn container_export<W: Write>(
+    pub fn container_export<W: Write>(
         &self,
         id: &EntryId,
         writer: &mut W,
@@ -323,7 +321,7 @@ impl Session {
         Ok((name, written))
     }
 
-    pub(crate) fn container_add_from_reader<R: Read>(
+    pub fn container_add_from_reader<R: Read>(
         &self,
         name: &str,
         size: u64,
@@ -338,7 +336,7 @@ impl Session {
         })
     }
 
-    pub(crate) fn container_add_batch(
+    pub fn container_add_batch(
         &self,
         source: &mut dyn pyxis_core::container::BatchAddSource,
     ) -> Result<pyxis_core::container::BatchAddOutcome, AppError> {
@@ -349,7 +347,7 @@ impl Session {
         self.with_held_lock(|lock| self.with_container_mut_res(|c| c.add_batch(lock, source)))
     }
 
-    pub(crate) fn container_delete(&self, id: &EntryId) -> Result<(), AppError> {
+    pub fn container_delete(&self, id: &EntryId) -> Result<(), AppError> {
         self.require_mutable()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -359,7 +357,7 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn container_thumbnail(&self, id: &EntryId) -> Result<Option<Vec<u8>>, AppError> {
+    pub fn container_thumbnail(&self, id: &EntryId) -> Result<Option<Vec<u8>>, AppError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -370,11 +368,7 @@ impl Session {
         Ok(bytes)
     }
 
-    pub(crate) fn container_set_thumbnail(
-        &self,
-        id: &EntryId,
-        image: &[u8],
-    ) -> Result<(), AppError> {
+    pub fn container_set_thumbnail(&self, id: &EntryId, image: &[u8]) -> Result<(), AppError> {
         self.require_mutable()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -388,7 +382,7 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn container_mkdir(&self, path: &str) -> Result<EntryId, AppError> {
+    pub fn container_mkdir(&self, path: &str) -> Result<EntryId, AppError> {
         self.require_mutable()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -399,10 +393,7 @@ impl Session {
     /// Grow the reserved file to `page_count` (snapped up to a bucket), or
     /// to the next bucket when `None`. The same writes work on Android
     /// (vaults live in app-private storage as regular files).
-    pub(crate) fn container_grow(
-        &self,
-        page_count: Option<u32>,
-    ) -> Result<CapacityStatus, AppError> {
+    pub fn container_grow(&self, page_count: Option<u32>) -> Result<CapacityStatus, AppError> {
         self.require_mutable()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -419,7 +410,7 @@ impl Session {
 
     /// Plan a compaction to the smallest bucket ladder that fits current entries.
     /// Returns `None` if the container is already as compact as possible.
-    pub(crate) fn container_compaction_plan(&self) -> Result<Option<CompactionPlanDto>, AppError> {
+    pub fn container_compaction_plan(&self) -> Result<Option<CompactionPlanDto>, AppError> {
         self.with_container_res(|c| {
             let plan = c.compaction_plan()?;
             Ok(plan.map(CompactionPlanDto::from))
@@ -428,7 +419,7 @@ impl Session {
 
     /// Compact the container to the smallest bucket that fits its contents,
     /// rewriting live pages toward the front and truncating trailing space.
-    pub(crate) fn container_compact(&self) -> Result<Option<CompactionPlanDto>, AppError> {
+    pub fn container_compact(&self) -> Result<Option<CompactionPlanDto>, AppError> {
         self.require_mutable()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -442,19 +433,19 @@ impl Session {
     }
 
     /// Where grow progress goes (auto-grow during an import, or Grow…).
-    pub(crate) fn set_grow_progress(&self, f: Option<pyxis_core::container::GrowProgressFn>) {
+    pub fn set_grow_progress(&self, f: Option<pyxis_core::container::GrowProgressFn>) {
         let _ = self.with_container_mut(|c| c.set_grow_progress(f));
     }
 
-    pub(crate) fn set_auto_grow(&self, enabled: bool) {
+    pub fn set_auto_grow(&self, enabled: bool) {
         let _ = self.with_container_mut(|c| c.set_auto_grow(enabled));
     }
 
-    pub(crate) fn auto_grow(&self) -> bool {
+    pub fn auto_grow(&self) -> bool {
         self.with_container(|c| c.auto_grow()).unwrap_or(false)
     }
 
-    pub(crate) fn growth_for_import(&self, sizes: &[u64]) -> Result<Option<GrowthPlan>, AppError> {
+    pub fn growth_for_import(&self, sizes: &[u64]) -> Result<Option<GrowthPlan>, AppError> {
         self.with_container_res(|c| c.growth_needed_for_files(sizes))
     }
 
@@ -463,7 +454,7 @@ impl Session {
         self.set_auto_grow(false);
     }
 
-    pub(crate) fn container_update_tags<T>(
+    pub fn container_update_tags<T>(
         &self,
         f: impl FnOnce(&mut pyxis_core::tags::Tags) -> Result<T, pyxis_core::tags::TagError>,
     ) -> Result<T, AppError> {
@@ -474,7 +465,7 @@ impl Session {
         self.with_held_lock(|lock| self.with_container_mut_res(|c| c.update_tags(lock, f)))
     }
 
-    pub(crate) fn with_list_and_tags<T>(
+    pub fn with_list_and_tags<T>(
         &self,
         f: impl FnOnce(Vec<container::ListedEntry>, &pyxis_core::tags::Tags) -> T,
     ) -> Result<T, AppError> {
@@ -482,7 +473,7 @@ impl Session {
             .ok_or_else(|| AppError::from("The vault's container is not open."))
     }
 
-    pub(crate) fn container_check(
+    pub fn container_check(
         &self,
         progress: &mut dyn FnMut(u32, u32),
         should_stop: &dyn Fn() -> bool,
@@ -490,7 +481,7 @@ impl Session {
         self.with_container_mut_res(|c| c.check(progress, should_stop))
     }
 
-    pub(crate) fn container_salvage(
+    pub fn container_salvage(
         &self,
         dest: &Path,
         password: &[u8],
@@ -514,7 +505,7 @@ impl Session {
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SlotView {
+pub struct SlotView {
     pub authentic: bool,
     pub generation: Option<u64>,
     pub reason: Option<String>,
@@ -522,7 +513,7 @@ pub(crate) struct SlotView {
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct HealthyView {
+pub struct HealthyView {
     pub name: String,
     pub kind: &'static str,
     pub size: u64,
@@ -531,7 +522,7 @@ pub(crate) struct HealthyView {
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct IssueView {
+pub struct IssueView {
     pub name: Option<String>,
     pub kind: Option<&'static str>,
     pub size: Option<u64>,
@@ -540,7 +531,7 @@ pub(crate) struct IssueView {
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PartialView {
+pub struct PartialView {
     pub name: String,
     pub original_size: u64,
     pub authentic_bytes: u64,
@@ -551,7 +542,7 @@ pub(crate) struct PartialView {
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CheckView {
+pub struct CheckView {
     pub header_ok: bool,
     pub slots: [SlotView; 2],
     pub health: Option<&'static str>,
@@ -567,7 +558,7 @@ pub(crate) struct CheckView {
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SalvageView {
+pub struct SalvageView {
     pub dest: String,
     pub used_older_generation: bool,
     pub generation: Option<u64>,
@@ -671,18 +662,16 @@ fn salvage_view(report: SalvageReport) -> SalvageView {
     }
 }
 
-/// Authenticate the open container's header, both superblock copies, the
-/// index and every referenced page. Changes nothing.
-#[tauri::command]
-pub(crate) async fn check_container(app: AppHandle) -> Result<CheckView, AppError> {
-    crate::panel::ensure_not_rekeying(&app)?;
-    let cancel = crate::reset_cancel(&app);
-    crate::blocking(move || {
-        crate::with_session(&app, |session| {
+impl AppService {
+    /// Authenticate the open container's header, both superblock copies, the
+    /// index and every referenced page. Changes nothing.
+    pub fn check_container(&self) -> Result<CheckView, AppError> {
+        self.ensure_not_rekeying()?;
+        let cancel = self.reset_cancel();
+        self.with_session(|session| {
             let mut progress = |done: u32, total: u32| {
                 if !session.closed.load(Ordering::SeqCst) {
-                    crate::emit_progress(
-                        &app,
+                    self.emit_progress(
                         format!("Checking… {done}/{total}"),
                         u64::from(done),
                         u64::from(total.max(1)),
@@ -696,61 +685,54 @@ pub(crate) async fn check_container(app: AppHandle) -> Result<CheckView, AppErro
             }
             Ok(check_view(report))
         })
-    })
-    .await
-}
-
-/// Native "choose an empty folder" for a recovered container. Does not
-/// change the folder picked on the start screen.
-#[tauri::command]
-pub(crate) async fn pick_recover_dest(app: AppHandle) -> Result<Option<String>, AppError> {
-    crate::platform::Platform::CURRENT.check(crate::platform::Feature::FolderPicker)?;
-    crate::panel::ensure_not_rekeying(&app)?;
-    let Some(picked) = crate::blocking_pick_folder(app.dialog().file()) else {
-        return Ok(None);
-    };
-    let path = picked.into_path().map_err(AppError::of)?;
-    let kind = crate::classify(&path)?;
-    if kind != "empty" {
-        return Err(AppError::from(
-            "Pick an empty folder for the recovered container. An existing vault is never overwritten.",
-        ));
     }
-    Ok(Some(path.display().to_string()))
-}
 
-/// Android: turn a new vault name into a path under the app's vaults folder.
-#[tauri::command]
-pub(crate) fn recover_dest_from_name(app: AppHandle, name: String) -> Result<String, AppError> {
-    let Some(root) = crate::vaults_root(&app)? else {
-        return Err(AppError::from(
-            "On a computer, pick an empty folder for the recovered container.",
-        ));
-    };
-    let dir = crate::platform::vault_dir(&root, &name)?;
-    Ok(dir.display().to_string())
-}
-
-/// Copy every fully authenticated entry into a new container at `dest`.
-/// The open (source) vault is not changed.
-#[tauri::command]
-pub(crate) async fn recover_container(
-    app: AppHandle,
-    dest: String,
-    password: String,
-    include_partial: bool,
-) -> Result<SalvageView, AppError> {
-    crate::panel::ensure_not_rekeying(&app)?;
-    let password = Zeroizing::new(password);
-    if !pyxis_core::new_password_ok(password.as_bytes()) {
-        return Err(AppError::of(
-            pyxis_core::vault::VaultError::PasswordTooShort,
-        ));
+    /// Native "choose an empty folder" for a recovered container. Does not
+    /// change the folder picked on the start screen.
+    pub fn pick_recover_dest(&self) -> Result<Option<String>, AppError> {
+        crate::platform::Platform::CURRENT.check(crate::platform::Feature::FolderPicker)?;
+        self.ensure_not_rekeying()?;
+        let Some(path) = self.providers.picker.pick_folder(None)? else {
+            return Ok(None);
+        };
+        let kind = crate::classify(&path)?;
+        if kind != "empty" {
+            return Err(AppError::from(
+                "Pick an empty folder for the recovered container. An existing vault is never overwritten.",
+            ));
+        }
+        Ok(Some(path.display().to_string()))
     }
-    let dest = PathBuf::from(dest);
-    let cancel = crate::reset_cancel(&app);
-    crate::blocking(move || {
-        crate::with_session(&app, |session| {
+
+    /// Android: turn a new vault name into a path under the app's vaults folder.
+    pub fn recover_dest_from_name(&self, name: &str) -> Result<String, AppError> {
+        let Some(root) = self.vaults_root()? else {
+            return Err(AppError::from(
+                "On a computer, pick an empty folder for the recovered container.",
+            ));
+        };
+        let dir = crate::platform::vault_dir(&root, name)?;
+        Ok(dir.display().to_string())
+    }
+
+    /// Copy every fully authenticated entry into a new container at `dest`.
+    /// The open (source) vault is not changed.
+    pub fn recover_container(
+        &self,
+        dest: String,
+        password: String,
+        include_partial: bool,
+    ) -> Result<SalvageView, AppError> {
+        self.ensure_not_rekeying()?;
+        let password = Zeroizing::new(password);
+        if !pyxis_core::new_password_ok(password.as_bytes()) {
+            return Err(AppError::of(
+                pyxis_core::vault::VaultError::PasswordTooShort,
+            ));
+        }
+        let dest = PathBuf::from(dest);
+        let cancel = self.reset_cancel();
+        self.with_session(|session| {
             if dest == session.dir {
                 return Err(AppError::from(
                     "The recovery destination must be a different folder from this vault.",
@@ -758,8 +740,7 @@ pub(crate) async fn recover_container(
             }
             let mut progress = |done: u32, total: u32| {
                 if !session.closed.load(Ordering::SeqCst) {
-                    crate::emit_progress(
-                        &app,
+                    self.emit_progress(
                         format!("Recovering… {done}/{total}"),
                         u64::from(done),
                         u64::from(total.max(1)),
@@ -779,8 +760,7 @@ pub(crate) async fn recover_container(
             }
             Ok(salvage_view(report))
         })
-    })
-    .await
+    }
 }
 
 #[cfg(test)]

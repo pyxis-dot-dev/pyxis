@@ -157,7 +157,7 @@ test("builtin dev-server origin is allowed only in debug builds, without setting
   // is absent; setting it with no beforeDevCommand makes `cargo tauri dev` wait
   // for an external server that nobody starts.
   const conf = readFileSync(new URL("../tauri.conf.json", import.meta.url), "utf8");
-  const loopback = readFileSync(new URL("../src/loopback.rs", import.meta.url), "utf8");
+  const loopback = readFileSync(new URL("../../pyxis-service/src/loopback.rs", import.meta.url), "utf8");
   assert.doesNotMatch(conf, /"devUrl"/);
   assert.match(loopback, /"tauri:\/\/localhost"/);
   assert.match(loopback, /"http:\/\/tauri\.localhost"/);

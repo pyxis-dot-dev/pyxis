@@ -15,24 +15,18 @@
 //!    except the exported files themselves.
 
 use crate::AppError;
-use crate::panel::ensure_not_rekeying;
-use crate::{
-    Session, blocking, current_session, guard, parse_id, reset_cancel, same_open_session,
-    with_checked_session,
-};
+use crate::{AppService, Session, guard, parse_id};
 use pyxis_core::container::{ContainerChanges, ContainerError};
 use pyxis_core::ops::{self, Decision, Source};
 use pyxis_core::store;
 use pyxis_core::vault::EntryId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use tauri::AppHandle;
-use tauri_plugin_dialog::DialogExt;
 
 /// One selected item, as the page names it.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum ItemRef {
+pub enum ItemRef {
     /// A file, by its entry id.
     Entry { id: String },
     /// A folder, by its vault path ("Trip/day1").
@@ -42,7 +36,7 @@ pub(crate) enum ItemRef {
 /// What the page wants done.
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum OpKind {
+pub enum OpKind {
     Move,
     Copy,
     Rename,
@@ -50,19 +44,19 @@ pub(crate) enum OpKind {
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct OpRequest {
-    op: OpKind,
-    items: Vec<ItemRef>,
+pub struct OpRequest {
+    pub op: OpKind,
+    pub items: Vec<ItemRef>,
     /// Move/copy: the destination folder ("" = top level).
     #[serde(default)]
-    dest: Option<String>,
+    pub dest: Option<String>,
     /// Rename: the new name (one part, no "/").
     #[serde(default)]
-    new_name: Option<String>,
+    pub new_name: Option<String>,
 }
 
 /// Turns the page's items into core `Source`s, checking every one.
-pub(crate) fn sources(items: &[ItemRef]) -> Result<Vec<Source>, AppError> {
+pub fn sources(items: &[ItemRef]) -> Result<Vec<Source>, AppError> {
     if items.is_empty() {
         return Err("Nothing is selected.".into());
     }
@@ -84,78 +78,71 @@ pub(crate) fn sources(items: &[ItemRef]) -> Result<Vec<Source>, AppError> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ConflictInfo {
+pub struct ConflictInfo {
     /// The item's current name (the page answers per item by this).
-    from: String,
+    pub from: String,
     /// The name it would get.
-    target: String,
+    pub target: String,
     /// "exists", "sameTarget", "folderInTheWay" or "fileInTheWay".
-    kind: &'static str,
+    pub kind: &'static str,
     /// Only a file can replace a file.
-    can_replace: bool,
+    pub can_replace: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CaseTwin {
-    name: String,
-    twin: String,
+pub struct CaseTwin {
+    pub name: String,
+    pub twin: String,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CheckResult {
+pub struct CheckResult {
     /// How many entries would change (a folder counts all its files).
-    count: usize,
-    conflicts: Vec<ConflictInfo>,
+    pub count: usize,
+    pub conflicts: Vec<ConflictInfo>,
     /// Names that differ from an existing one only in upper/lower case.
-    case_twins: Vec<CaseTwin>,
+    pub case_twins: Vec<CaseTwin>,
 }
 
-/// Step 1 of every move/copy/rename: what would happen, and which names
-/// clash. Changes nothing.
-#[tauri::command]
-pub(crate) async fn fm_check(app: AppHandle, request: OpRequest) -> Result<CheckResult, AppError> {
-    ensure_not_rekeying(&app)?;
-    blocking(move || with_checked_session(&app, |session| container_check(session, &request))).await
-}
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ItemDone {
-    from: String,
-    to: String,
+pub struct ItemDone {
+    pub from: String,
+    pub to: String,
     /// The entry's id afterwards (new for copies and re-encrypted moves).
-    id: String,
+    pub id: String,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ItemProblem {
-    from: String,
-    reason: String,
+pub struct ItemProblem {
+    pub from: String,
+    pub reason: String,
 }
 
 /// One id and the name it had before, for "Undo".
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct UndoItem {
-    id: String,
-    name: String,
+pub struct UndoItem {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct OpResult {
-    done: Vec<ItemDone>,
-    skipped: Vec<ItemProblem>,
-    failed: Vec<ItemProblem>,
+pub struct OpResult {
+    pub done: Vec<ItemDone>,
+    pub skipped: Vec<ItemProblem>,
+    pub failed: Vec<ItemProblem>,
     /// Existing files deleted because the user chose "Replace".
-    replaced: usize,
-    cancelled: bool,
+    pub replaced: usize,
+    pub cancelled: bool,
     /// For a move/rename: how to put every name back. None for copies.
-    undo: Option<Vec<UndoItem>>,
+    pub undo: Option<Vec<UndoItem>>,
     /// "instant" for a move/rename, "reencrypt" for a copy.
-    mode: &'static str,
+    pub mode: &'static str,
 }
 
 fn parse_decision(text: &str) -> Option<Decision> {
@@ -184,68 +171,75 @@ fn forget_cached(session: &Session, ids: &[EntryId]) {
     }
 }
 
-/// Step 2: does it. `decisions` answers each conflict by the item's current
-/// name ("replace", "keepBoth", "skip"); unanswered conflicts are skipped.
-#[tauri::command]
-pub(crate) async fn fm_apply(
-    app: AppHandle,
-    request: OpRequest,
-    decisions: Option<HashMap<String, String>>,
-) -> Result<OpResult, AppError> {
-    ensure_not_rekeying(&app)?;
-    let mut answers = HashMap::new();
-    for (from, text) in decisions.unwrap_or_default() {
-        let d = parse_decision(&text).ok_or("Unknown conflict choice.")?;
-        answers.insert(from, d);
-    }
-    blocking(move || {
-        with_checked_session(&app, |session| container_apply(session, &request, &answers))
-    })
-    .await
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteResult {
+    /// Entry files removed (a folder counts every file in it).
+    pub deleted: usize,
+    pub errors: Vec<String>,
 }
 
-/// "Undo" of the last instant move/rename: gives each id back its old name.
-/// Refused (nothing changes) if one of those names was taken meanwhile.
-#[tauri::command]
-pub(crate) async fn fm_undo(app: AppHandle, items: Vec<UndoItem>) -> Result<OpResult, AppError> {
-    ensure_not_rekeying(&app)?;
-    let mut wanted = Vec::with_capacity(items.len());
-    for item in &items {
-        wanted.push((parse_id(&item.id)?, item.name.clone()));
+impl AppService {
+    /// Step 1 of every move/copy/rename: what would happen, and which names
+    /// clash. Changes nothing.
+    pub fn fm_check(&self, request: OpRequest) -> Result<CheckResult, AppError> {
+        self.ensure_not_rekeying()?;
+        self.with_checked_session(|session| container_check(session, &request))
     }
-    blocking(move || with_checked_session(&app, |session| container_undo(session, &wanted))).await
-}
-/// "New folder": creates `path` (a full vault path) as an empty folder.
-#[tauri::command]
-pub(crate) async fn fm_mkdir(app: AppHandle, path: String) -> Result<String, AppError> {
-    ensure_not_rekeying(&app)?;
-    blocking(move || {
-        with_checked_session(&app, |session| {
+
+    /// Step 2: does it. `decisions` answers each conflict by the item's current
+    /// name ("replace", "keepBoth", "skip"); unanswered conflicts are skipped.
+    pub fn fm_apply(
+        &self,
+        request: OpRequest,
+        decisions: Option<HashMap<String, String>>,
+    ) -> Result<OpResult, AppError> {
+        self.ensure_not_rekeying()?;
+        let mut answers = HashMap::new();
+        for (from, text) in decisions.unwrap_or_default() {
+            let d = parse_decision(&text).ok_or("Unknown conflict choice.")?;
+            answers.insert(from, d);
+        }
+        self.with_checked_session(|session| container_apply(session, &request, &answers))
+    }
+
+    /// "Undo" of the last instant move/rename: gives each id back its old name.
+    /// Refused (nothing changes) if one of those names was taken meanwhile.
+    pub fn fm_undo(&self, items: Vec<UndoItem>) -> Result<OpResult, AppError> {
+        self.ensure_not_rekeying()?;
+        let mut wanted = Vec::with_capacity(items.len());
+        for item in &items {
+            wanted.push((parse_id(&item.id)?, item.name.clone()));
+        }
+        self.with_checked_session(|session| container_undo(session, &wanted))
+    }
+
+    /// "New folder": creates `path` (a full vault path) as an empty folder.
+    pub fn fm_mkdir(&self, path: String) -> Result<String, AppError> {
+        self.ensure_not_rekeying()?;
+        self.with_checked_session(|session| {
             session.container_mkdir(&path)?;
             Ok(path.clone())
         })
-    })
-    .await
-}
+    }
 
-#[derive(Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DeleteResult {
-    /// Entry files removed (a folder counts every file in it).
-    deleted: usize,
-    errors: Vec<String>,
-}
+    /// Deletes the selected files and folders. A folder and everything in it go
+    /// in one container commit.
+    pub fn fm_delete(&self, items: Vec<ItemRef>) -> Result<DeleteResult, AppError> {
+        self.ensure_not_rekeying()?;
+        let srcs = sources(&items)?;
+        self.with_checked_session(|session| delete_items(session, &srcs))
+    }
 
-/// Deletes the selected files and folders (the page asked for confirmation
-/// first). A folder and everything in it go in one container commit.
-#[tauri::command]
-pub(crate) async fn fm_delete(
-    app: AppHandle,
-    items: Vec<ItemRef>,
-) -> Result<DeleteResult, AppError> {
-    ensure_not_rekeying(&app)?;
-    let srcs = sources(&items)?;
-    blocking(move || with_checked_session(&app, |session| delete_items(session, &srcs))).await
+    /// Exports folders and/or several files into a folder chosen via the native
+    /// folder dialog. Returns `None` if the user closed the dialog.
+    pub fn fm_export(&self, items: Vec<ItemRef>) -> Result<Option<ExportResult>, AppError> {
+        crate::Platform::CURRENT.check(crate::Feature::Export)?;
+        self.ensure_not_rekeying()?;
+        let srcs = sources(&items)?;
+        let expected = self.current_session().ok_or_else(AppError::locked)?;
+        export_container_entries(self, expected, srcs)
+    }
 }
 
 fn delete_items(session: &Session, srcs: &[Source]) -> Result<DeleteResult, AppError> {
@@ -307,52 +301,28 @@ fn delete_items(session: &Session, srcs: &[Source]) -> Result<DeleteResult, AppE
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ExportRenamed {
-    from: String,
-    to: String,
+pub struct ExportRenamed {
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ExportResult {
+pub struct ExportResult {
     /// The folder the user picked (to show "Exported to …").
-    dest: String,
-    files: usize,
-    folders: usize,
-    bytes: u64,
-    skipped: Vec<ItemProblem>,
+    pub dest: String,
+    pub files: usize,
+    pub folders: usize,
+    pub bytes: u64,
+    pub skipped: Vec<ItemProblem>,
     /// Items saved under a different name (cleaned, or " (2)").
-    renamed: Vec<ExportRenamed>,
-    cancelled: bool,
-}
-
-/// Exports folders and/or several files into a folder the user picks with
-/// the system's folder dialog. (One single file still uses `export_entry`
-/// and its save dialog.)
-///
-/// Security: the page sends only ids and vault folder names (checked by
-/// `sources`); the destination comes from the native dialog, never from
-/// the page. Each file is written with create-new (nothing is overwritten)
-/// under a cleaned file name, and a file that fails half-way is deleted.
-/// Returns None if the user closed the dialog.
-#[tauri::command]
-pub(crate) async fn fm_export(
-    app: AppHandle,
-    items: Vec<ItemRef>,
-) -> Result<Option<ExportResult>, AppError> {
-    crate::Platform::CURRENT.check(crate::Feature::Export)?;
-    ensure_not_rekeying(&app)?;
-    let srcs = sources(&items)?;
-    // Remember which vault was open *before* the folder dialog. If the
-    // user locks (or unlocks a different vault) while it is up, we
-    // refuse rather than write plaintext into a folder for the wrong one.
-    let expected = current_session(&app).ok_or_else(AppError::locked)?;
-    export_container_entries(app, expected, srcs).await
+    pub renamed: Vec<ExportRenamed>,
+    pub cancelled: bool,
 }
 
 /// One file to decrypt out of the vault, found by [`export_jobs`].
 #[derive(Debug, Clone)]
-pub(crate) struct ExportJob {
+pub struct ExportJob {
     pub id: EntryId,
     /// Its full name in the vault ("Trip/day1/a.jpg").
     pub name: String,
@@ -365,7 +335,7 @@ pub(crate) struct ExportJob {
 /// The vault's folder walk for Export (and Android's Save to device): each
 /// selected file, and every entry inside each selected folder, in order.
 /// A folder that isn't in the vault is an error.
-pub(crate) fn export_jobs(session: &Session, srcs: &[Source]) -> Result<Vec<ExportJob>, AppError> {
+pub fn export_jobs(session: &Session, srcs: &[Source]) -> Result<Vec<ExportJob>, AppError> {
     if session.closed.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(AppError::locked());
     }
@@ -406,85 +376,79 @@ pub(crate) fn export_jobs(session: &Session, srcs: &[Source]) -> Result<Vec<Expo
     Ok(jobs)
 }
 
-async fn export_container_entries(
-    app: AppHandle,
+fn export_container_entries(
+    service: &AppService,
     expected: std::sync::Arc<Session>,
     srcs: Vec<Source>,
 ) -> Result<Option<ExportResult>, AppError> {
     use std::fs;
     use std::io::Write;
-    let session_for_plan = expected.clone();
-    let jobs = blocking(move || {
-        Ok(export_jobs(&session_for_plan, &srcs)?
-            .into_iter()
-            .map(|j| (j.id, j.name, j.size))
-            .collect::<Vec<_>>())
-    })
-    .await?;
+    let jobs: Vec<_> = export_jobs(&expected, &srcs)?
+        .into_iter()
+        .map(|j| (j.id, j.name, j.size))
+        .collect();
 
-    let Some(picked) =
-        crate::blocking_pick_folder(app.dialog().file().set_title("Export to folder"))
+    let Some(dest) = service
+        .providers
+        .picker
+        .pick_folder(Some("Export to folder"))?
     else {
         return Ok(None);
     };
-    let dest = picked.into_path().map_err(AppError::of)?;
-    same_open_session(&app, &expected)?;
-    let cancel = reset_cancel(&app);
+    service.same_open_session(&expected)?;
+    let cancel = service.reset_cancel();
     let shown = dest.display().to_string();
-    blocking(move || {
-        let session = same_open_session(&app, &expected)?;
-        let mut files = 0usize;
-        let mut bytes = 0u64;
-        let mut skipped = Vec::new();
-        let mut cancelled = false;
-        for (id, name, size) in jobs {
-            if cancel.load(std::sync::atomic::Ordering::SeqCst)
-                || session.closed.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                cancelled = true;
-                break;
-            }
-            let dest_file = dest.join(crate::safe_file_name(&name));
-            // symlink_metadata: a dangling symlink counts as taken too.
-            if fs::symlink_metadata(&dest_file).is_ok() {
-                skipped.push(ItemProblem {
-                    from: name,
-                    reason: "a file with that name already exists".into(),
-                });
-                continue;
-            }
-            let tmp = crate::export_temp_path(&dest_file);
-            let result = (|| {
-                let out = store::create_new_file(&tmp).map_err(AppError::of)?;
-                let mut out = std::io::BufWriter::new(out);
-                session.container_export(&id, &mut out)?;
-                out.flush().map_err(AppError::of)?;
-                drop(out);
-                fs::rename(&tmp, &dest_file).map_err(AppError::of)?;
-                Ok::<(), AppError>(())
-            })();
-            if let Err(e) = result {
-                let _ = fs::remove_file(&tmp);
-                skipped.push(ItemProblem {
-                    from: name,
-                    reason: e.message,
-                });
-                continue;
-            }
-            files += 1;
-            bytes = bytes.saturating_add(size);
+    let session = service.same_open_session(&expected)?;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut skipped = Vec::new();
+    let mut cancelled = false;
+    for (id, name, size) in jobs {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst)
+            || session.closed.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            cancelled = true;
+            break;
         }
-        Ok(Some(ExportResult {
-            dest: shown,
-            files,
-            folders: 0,
-            bytes,
-            skipped,
-            renamed: Vec::new(),
-            cancelled,
-        }))
-    })
-    .await
+        let dest_file = dest.join(crate::safe_file_name(&name));
+        // symlink_metadata: a dangling symlink counts as taken too.
+        if fs::symlink_metadata(&dest_file).is_ok() {
+            skipped.push(ItemProblem {
+                from: name,
+                reason: "a file with that name already exists".into(),
+            });
+            continue;
+        }
+        let tmp = crate::export_temp_path(&dest_file);
+        let result = (|| {
+            let out = store::create_new_file(&tmp).map_err(AppError::of)?;
+            let mut out = std::io::BufWriter::new(out);
+            session.container_export(&id, &mut out)?;
+            out.flush().map_err(AppError::of)?;
+            drop(out);
+            fs::rename(&tmp, &dest_file).map_err(AppError::of)?;
+            Ok::<(), AppError>(())
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_file(&tmp);
+            skipped.push(ItemProblem {
+                from: name,
+                reason: e.message,
+            });
+            continue;
+        }
+        files += 1;
+        bytes = bytes.saturating_add(size);
+    }
+    Ok(Some(ExportResult {
+        dest: shown,
+        files,
+        folders: 0,
+        bytes,
+        skipped,
+        renamed: Vec::new(),
+        cancelled,
+    }))
 }
 
 fn container_entries(

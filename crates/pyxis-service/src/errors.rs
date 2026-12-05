@@ -27,7 +27,7 @@ use std::fmt;
 /// Numbers the page needs to prompt before growing a container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct GrowthNeeded {
+pub struct GrowthNeeded {
     pub current_pages: u32,
     pub proposed_pages: u32,
     pub page_size: u32,
@@ -38,7 +38,7 @@ pub(crate) struct GrowthNeeded {
 }
 
 impl GrowthNeeded {
-    pub(crate) fn from_plan(plan: &GrowthPlan) -> GrowthNeeded {
+    pub fn from_plan(plan: &GrowthPlan) -> GrowthNeeded {
         GrowthNeeded {
             current_pages: plan.current_pages,
             proposed_pages: plan.proposed_pages,
@@ -52,7 +52,7 @@ impl GrowthNeeded {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct AppError {
+pub struct AppError {
     /// Stable machine-readable kind ("wrong-password", "disk-full", ...).
     pub code: &'static str,
     /// What happened, in a sentence or two.
@@ -69,7 +69,7 @@ pub(crate) struct AppError {
 impl AppError {
     /// Explains a typed error (io, vault, ops, tags...): see problem.rs.
     /// Takes the error by value so it fits `.map_err(AppError::of)`.
-    pub(crate) fn of<E: Error + 'static>(e: E) -> AppError {
+    pub fn of<E: Error + 'static>(e: E) -> AppError {
         let growth = (&e as &dyn Error)
             .downcast_ref::<ContainerError>()
             .and_then(|c| match c {
@@ -82,17 +82,17 @@ impl AppError {
     }
 
     /// The standard text of one kind of problem.
-    pub(crate) fn kind(problem: Problem) -> AppError {
+    pub fn kind(problem: Problem) -> AppError {
         AppError::from(Explained::new(problem, ""))
     }
 
     /// A kind with our own message (and its standard hint).
-    pub(crate) fn with(problem: Problem, message: impl Into<String>) -> AppError {
+    pub fn with(problem: Problem, message: impl Into<String>) -> AppError {
         AppError::from(Explained::with_message(problem, message, ""))
     }
 
     /// "The vault is locked." Used by every command that needs a session.
-    pub(crate) fn locked() -> AppError {
+    pub fn locked() -> AppError {
         AppError::kind(Problem::VaultLocked)
     }
 }

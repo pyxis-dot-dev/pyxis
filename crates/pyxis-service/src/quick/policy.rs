@@ -28,18 +28,18 @@ const MIN: u64 = 60 * 1000;
 
 /// "Password again after" choices, in minutes (1 h, 12 h, 24 h, 3 d, 7 d).
 /// No "never": 7 days is the maximum.
-pub(crate) const PASSWORD_EVERY: [u32; 5] = [60, 720, 1440, 4320, 10080];
+pub const PASSWORD_EVERY: [u32; 5] = [60, 720, 1440, 4320, 10080];
 /// Idle choices, in minutes.
-pub(crate) const IDLE: [u32; 4] = [5, 15, 60, 240];
+pub const IDLE: [u32; 4] = [5, 15, 60, 240];
 /// Failed fingerprint tries in a row before the password is needed.
-pub(crate) const FAILURES: [u32; 4] = [1, 2, 3, 5];
+pub const FAILURES: [u32; 4] = [1, 2, 3, 5];
 /// Quick unlocks between two password unlocks.
-pub(crate) const COUNTS: [u32; 3] = [5, 10, 25];
+pub const COUNTS: [u32; 3] = [5, 10, 25];
 
 /// The rules. Stored (authenticated) in the state file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Policy {
+pub struct Policy {
     pub password_every_mins: u32,
     pub idle_mins: u32,
     pub max_failures: u32,
@@ -49,39 +49,39 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
-    pub(crate) const STRICT: Policy = Policy {
+    pub const STRICT: Policy = Policy {
         password_every_mins: 60,
         idle_mins: 15,
         max_failures: 3,
         quick_unlocks: 5,
         password_after_app_restart: true,
     };
-    pub(crate) const BALANCED: Policy = Policy {
+    pub const BALANCED: Policy = Policy {
         password_every_mins: 1440,
         idle_mins: 60,
         max_failures: 3,
         quick_unlocks: 10,
         password_after_app_restart: false,
     };
-    pub(crate) const RELAXED: Policy = Policy {
+    pub const RELAXED: Policy = Policy {
         password_every_mins: 10080,
         idle_mins: 240,
         max_failures: 3,
         quick_unlocks: 25,
         password_after_app_restart: false,
     };
-    pub(crate) const DEFAULT: Policy = Policy::BALANCED;
+    pub const DEFAULT: Policy = Policy::BALANCED;
 
     /// Every value is one of the offered choices (anything else, e.g. from
     /// a damaged or edited file or a buggy page, is refused).
-    pub(crate) fn is_valid(&self) -> bool {
+    pub fn is_valid(&self) -> bool {
         PASSWORD_EVERY.contains(&self.password_every_mins)
             && IDLE.contains(&self.idle_mins)
             && FAILURES.contains(&self.max_failures)
             && COUNTS.contains(&self.quick_unlocks)
     }
 
-    pub(crate) fn preset(name: &str) -> Option<Policy> {
+    pub fn preset(name: &str) -> Option<Policy> {
         match name {
             "strict" => Some(Policy::STRICT),
             "balanced" => Some(Policy::BALANCED),
@@ -91,7 +91,7 @@ impl Policy {
     }
 
     /// "strict", "balanced", "relaxed" or "custom".
-    pub(crate) fn preset_name(&self) -> &'static str {
+    pub fn preset_name(&self) -> &'static str {
         if *self == Policy::STRICT {
             "strict"
         } else if *self == Policy::BALANCED {
@@ -106,7 +106,7 @@ impl Policy {
     /// True if `self` allows anything `old` didn't (a longer time, more
     /// tries or unlocks, or no password after an app restart). Loosening
     /// needs the password; tightening doesn't.
-    pub(crate) fn loosens(&self, old: &Policy) -> bool {
+    pub fn loosens(&self, old: &Policy) -> bool {
         self.password_every_mins > old.password_every_mins
             || self.idle_mins > old.idle_mins
             || self.max_failures > old.max_failures
@@ -118,7 +118,7 @@ impl Policy {
 /// A moment on both clocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Stamp {
+pub struct Stamp {
     /// Milliseconds on the monotonic boot clock (CLOCK_BOOTTIME).
     pub mono_ms: u64,
     /// Seconds since 1970 on the wall clock (can be changed by the user).
@@ -129,7 +129,7 @@ pub(crate) struct Stamp {
 /// are unknown (now or saved), a restart is assumed (fail closed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Boot {
+pub struct Boot {
     /// /proc/sys/kernel/random/boot_id (if readable).
     pub boot_id: Option<String>,
     /// Settings.Global.BOOT_COUNT (from Kotlin, if available).
@@ -139,7 +139,7 @@ pub(crate) struct Boot {
 impl Boot {
     /// Same boot? Needs at least one id known on both sides, and every id
     /// known on both sides must be equal.
-    pub(crate) fn same_as(&self, other: &Boot) -> bool {
+    pub fn same_as(&self, other: &Boot) -> bool {
         let mut compared = false;
         if let (Some(a), Some(b)) = (&self.boot_id, &other.boot_id) {
             if a != b {
@@ -159,7 +159,7 @@ impl Boot {
 
 /// The time now, as the caller read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Now {
+pub struct Now {
     pub at: Stamp,
     pub boot: Boot,
 }
@@ -167,7 +167,7 @@ pub(crate) struct Now {
 /// Something that requires the password until the next password unlock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Sticky {
+pub enum Sticky {
     /// "Lock and require password".
     Manual,
     /// Android's biometric lockout (too many tries at the system level).
@@ -177,7 +177,7 @@ pub(crate) enum Sticky {
 /// What the state file remembers between unlocks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Marks {
+pub struct Marks {
     /// When the password was last typed (unlock, or switching quick unlock on).
     pub password_at: Stamp,
     /// When the vault was last unlocked or locked (idle counts from here).
@@ -193,7 +193,7 @@ pub(crate) struct Marks {
 
 impl Marks {
     /// Fresh marks: the password was typed just now.
-    pub(crate) fn after_password(now: &Now) -> Marks {
+    pub fn after_password(now: &Now) -> Marks {
         Marks {
             password_at: now.at,
             last_used: now.at,
@@ -207,7 +207,7 @@ impl Marks {
 
 /// Why the password is needed (the first rule that applies).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reason {
+pub enum Reason {
     Manual,
     Lockout,
     Restarted,
@@ -220,7 +220,7 @@ pub(crate) enum Reason {
 
 /// The answer of `decide`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Decision {
+pub enum Decision {
     /// Quick unlock may be offered. The numbers are for the status line.
     Allowed {
         /// Until the "since the password" limit (ms).
@@ -241,7 +241,7 @@ fn elapsed_ms(from: &Stamp, now: &Stamp) -> u64 {
 
 /// Decides. `password_in_this_process`: the password was typed since Pyxis
 /// started (needed for `password_after_app_restart`).
-pub(crate) fn decide(
+pub fn decide(
     policy: &Policy,
     marks: &Marks,
     now: &Now,
@@ -288,7 +288,7 @@ pub(crate) fn decide(
 }
 
 /// "1 hour", "12 hours", "3 days", "15 minutes".
-pub(crate) fn duration_label(mins: u32) -> String {
+pub fn duration_label(mins: u32) -> String {
     let plural = |n: u32, unit: &str| {
         if n == 1 {
             format!("1 {unit}")
@@ -306,7 +306,7 @@ pub(crate) fn duration_label(mins: u32) -> String {
 }
 
 /// A short "in 3 h 20 min" style text for a remaining time.
-pub(crate) fn remaining_label(ms: u64) -> String {
+pub fn remaining_label(ms: u64) -> String {
     let mins = ms.div_ceil(MIN);
     if mins >= 48 * 60 {
         format!("{} days", mins / (24 * 60))
@@ -324,7 +324,7 @@ pub(crate) fn remaining_label(ms: u64) -> String {
 
 impl Reason {
     /// The plain-language line above the password field.
-    pub(crate) fn message(self, policy: &Policy) -> String {
+    pub fn message(self, policy: &Policy) -> String {
         match self {
             Reason::Manual => "Password needed: you chose \"Require password now\".".into(),
             Reason::Lockout => {
@@ -362,7 +362,7 @@ impl Reason {
     }
 
     /// A stable word for the page and the tests.
-    pub(crate) fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Reason::Manual => "manual",
             Reason::Lockout => "lockout",

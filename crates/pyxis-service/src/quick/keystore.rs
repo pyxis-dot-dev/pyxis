@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 /// Can this phone do quick unlock right now?
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Device {
+pub struct Device {
     /// "ok", or why not: "too-old" (before Android 9), "no-hardware",
     /// "none-enrolled", "no-screen-lock", "hw-unavailable",
     /// "security-update", "unavailable".
@@ -23,12 +23,12 @@ pub(crate) struct Device {
 }
 
 impl Device {
-    pub(crate) fn ok(&self) -> bool {
+    pub fn ok(&self) -> bool {
         self.status == "ok"
     }
 
     /// A sentence for the user.
-    pub(crate) fn why_not(&self) -> &'static str {
+    pub fn why_not(&self) -> &'static str {
         match self.status.as_str() {
             "ok" => "",
             "too-old" => "Quick unlock needs Android 9 or newer.",
@@ -47,13 +47,13 @@ impl Device {
 
 /// The Keystore's answer to sealing the QUK.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Sealed {
+pub struct Sealed {
     pub iv: [u8; KEYSTORE_IV_LEN],
     pub sealed: [u8; KEYSTORE_SEALED_LEN],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum KsError {
+pub enum KsError {
     /// The user pressed "Use password" / Back, or the prompt timed out.
     Cancelled,
     /// The fingerprint didn't match (as often as Rust allowed this time).
@@ -73,12 +73,12 @@ pub(crate) enum KsError {
 
 /// What a prompt returned, plus how many non-matching tries it saw.
 #[derive(Debug)]
-pub(crate) struct Prompted<T> {
+pub struct Prompted<T> {
     pub result: Result<T, KsError>,
     pub failures: u32,
 }
 
-pub(crate) trait Keystore {
+pub trait Keystore {
     fn device(&self) -> Device;
     /// Makes a NEW hardware key under `alias` (replacing any old one):
     /// AES-256-GCM, biometric-strong per use, invalidated by new

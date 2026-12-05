@@ -1,16 +1,10 @@
-//! The real Keystore: calls into QuickUnlockPlugin.kt (copied into
-//! gen/android by apply-android-patches.sh). Kotlin creates and uses the
-//! hardware key and shows BiometricPrompt; it decides nothing else.
-//!
-//! Secrets cross the bridge as hex text: the QUK on its way in (seal) and
-//! out (open). Kotlin wipes its byte arrays; the JSON strings on both sides
-//! can't be wiped reliably (docs/BIOMETRIC.md, "What remains").
+//! Tauri Android Keystore bridge calling into `QuickUnlockPlugin.kt`.
 
-use super::keystore::{Device, Keystore, KsError, Prompted, Sealed};
-use super::{from_hex, to_hex};
-use crate::AppError;
 use pyxis_core::problem::Problem;
 use pyxis_core::quick::KeyLevel;
+use pyxis_service::errors::AppError;
+use pyxis_service::quick::keystore::{Device, Keystore, KsError, Prompted, Sealed};
+use pyxis_service::quick::{from_hex, to_hex};
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{PluginHandle, TauriPlugin};
 use tauri::{AppHandle, Manager, Wry};
@@ -29,8 +23,8 @@ pub(crate) fn plugin() -> TauriPlugin<Wry> {
         .build()
 }
 
-pub(crate) struct AndroidKeystore<'a> {
-    pub app: &'a AppHandle,
+pub(crate) struct AndroidKeystore {
+    pub app: AppHandle,
 }
 
 #[derive(Deserialize, Default)]
@@ -80,7 +74,7 @@ fn args(alias: &str) -> Args<'_> {
     }
 }
 
-impl AndroidKeystore<'_> {
+impl AndroidKeystore {
     fn call(&self, command: &str, args: &Args<'_>) -> Result<Reply, AppError> {
         let bridge = self.app.try_state::<QuickBridge>().ok_or_else(|| {
             AppError::with(
@@ -125,7 +119,7 @@ fn fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
     from_hex(hex)?.try_into().ok()
 }
 
-impl Keystore for AndroidKeystore<'_> {
+impl Keystore for AndroidKeystore {
     fn device(&self) -> Device {
         match self.call("quickDevice", &args("")) {
             Ok(r) => Device {
@@ -187,7 +181,6 @@ impl Keystore for AndroidKeystore<'_> {
         a.iv = to_hex(&sealed.iv);
         a.sealed = to_hex(&sealed.sealed);
         a.max_failures = max_failures;
-        // Errors come back with a failure count too, so call directly.
         let mut reply = match self.call("quickOpen", &a) {
             Ok(r) => r,
             Err(e) => {

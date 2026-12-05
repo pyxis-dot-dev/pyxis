@@ -54,7 +54,7 @@ pub const THUMB_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
 /// The lowercase extension of the *last* path part ("Trip/IMG.JPG" -> "jpg").
 /// Shared with `video.rs`, so images and videos are recognised the same way.
-pub(crate) fn extension(name: &str) -> Option<String> {
+pub fn extension(name: &str) -> Option<String> {
     let last = name.rsplit('/').next()?;
     let (stem, ext) = last.rsplit_once('.')?;
     // ".jpg" alone is a hidden file called ".jpg", not a JPEG without a name.
@@ -66,7 +66,7 @@ pub(crate) fn extension(name: &str) -> Option<String> {
 
 /// The image types we serve, with their MIME type. This list is the *only*
 /// way something gets served as an image. Note what's missing: `svg`.
-pub(crate) fn image_mime(name: &str) -> Option<&'static str> {
+pub fn image_mime(name: &str) -> Option<&'static str> {
     Some(match extension(name)?.as_str() {
         "jpg" | "jpeg" | "jfif" => "image/jpeg",
         "png" => "image/png",
@@ -102,14 +102,14 @@ pub struct Thumb {
 }
 
 impl Thumb {
-    pub(crate) fn new(bytes: Vec<u8>, mime: &'static str) -> Self {
+    pub fn new(bytes: Vec<u8>, mime: &'static str) -> Self {
         Self {
             bytes: Arc::new(Zeroizing::new(bytes)),
             mime,
         }
     }
 
-    pub(crate) fn from_zeroizing(bytes: Zeroizing<Vec<u8>>, mime: &'static str) -> Self {
+    pub fn from_zeroizing(bytes: Zeroizing<Vec<u8>>, mime: &'static str) -> Self {
         Self {
             bytes: Arc::new(bytes),
             mime,
@@ -279,6 +279,11 @@ impl ThumbCache {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 }
 
