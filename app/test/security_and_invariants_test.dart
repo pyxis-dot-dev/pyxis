@@ -10,6 +10,7 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/auth_screens.dart';
 import 'package:pyxis/main.dart';
+import 'package:pyxis/media/video_controller.dart';
 
 import 'fake_backend.dart';
 
@@ -130,12 +131,26 @@ void main() {
       expect(plugin, contains('Arrays.fill(secret, 0)'));
     });
 
-    test('PyxisVideoController disables libmpv disk cache and avoids TempFile loadlist', () {
+    test('PyxisVideoController hardens libmpv (no disk cache, narrow protocols, demuxer pinning)', () {
       final videoCtrl = File('lib/media/video_controller.dart').readAsStringSync();
+      expect(videoCtrl, contains("protocolWhitelist: ['http', 'tcp']"));
       expect(videoCtrl, contains("'cache-on-disk': 'no'"));
       expect(videoCtrl, contains("'save-position-on-quit': 'no'"));
+      expect(videoCtrl, contains("'load-unsafe-playlists': 'no'"));
+      expect(videoCtrl, contains("'sub-auto': 'no'"));
+      expect(videoCtrl, contains("'audio-file-auto': 'no'"));
+      expect(videoCtrl, contains("'demuxer-lavf-o': 'protocol_whitelist=http,tcp'"));
+      expect(videoCtrl, contains("'demuxer-max-bytes': '33554432'"));
+      expect(videoCtrl, contains("'demuxer-max-back-bytes': '16777216'"));
+      expect(videoCtrl, contains("'demuxer-lavf-format'"));
       expect(videoCtrl, contains('await p.add(Media(uri))'));
       expect(videoCtrl.contains('.open(Media('), isFalse);
+
+      expect(PyxisVideoController.demuxerFormatForName('clip.avi'), equals('avi'));
+      expect(PyxisVideoController.demuxerFormatForName('RETRO.AVI'), equals('avi'));
+      expect(PyxisVideoController.demuxerFormatForName('clip.mp4'), equals(''));
+      expect(PyxisVideoController.demuxerFormatForName('clip.mkv'), equals(''));
+      expect(PyxisVideoController.demuxerFormatForName(null), equals(''));
     });
 
     test('Android release R8/ProGuard keeps Rust JNI host classes and methods', () {

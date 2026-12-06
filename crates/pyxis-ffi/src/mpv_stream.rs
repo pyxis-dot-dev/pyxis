@@ -177,6 +177,12 @@ unsafe extern "C" fn pyxis_open_fn(
             note_video_problem(&session, &id, "unsupported");
             return MPV_ERROR_LOADING_FAILED;
         }
+        if let Err(problem) = video::validate_video_container(&session, &id, &name, size) {
+            if !session.closed.load(Ordering::SeqCst) {
+                note_video_problem(&session, &id, problem);
+            }
+            return MPV_ERROR_LOADING_FAILED;
+        }
 
         let cookie = Box::new(MpvStreamCookie {
             session,
@@ -480,6 +486,190 @@ mod tests {
         assert_eq!(
             app.video_problem(entry_id).unwrap().as_deref(),
             Some("unsupported")
+        );
+
+        app.shutdown();
+    }
+
+    fn minimal_valid_avi(tail_len: usize) -> Vec<u8> {
+        let mut avih = vec![0u8; 56];
+        avih[24..28].copy_from_slice(&2u32.to_le_bytes()); // streams
+        avih[32..36].copy_from_slice(&1280u32.to_le_bytes()); // width
+        avih[36..40].copy_from_slice(&720u32.to_le_bytes()); // height
+
+        let mut hdrl = Vec::new();
+        hdrl.extend_from_slice(b"hdrl");
+        hdrl.extend_from_slice(b"avih");
+        hdrl.extend_from_slice(&(avih.len() as u32).to_le_bytes());
+        hdrl.extend_from_slice(&avih);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"AVI ");
+        body.extend_from_slice(b"LIST");
+        body.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
+        body.extend_from_slice(&hdrl);
+        if tail_len > 0 {
+            let tail: Vec<u8> = (0..tail_len).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+            body.extend_from_slice(b"JUNK");
+            body.extend_from_slice(&(tail.len() as u32).to_le_bytes());
+            body.extend_from_slice(&tail);
+            if tail.len() % 2 == 1 {
+                body.push(0);
+            }
+        }
+
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn valid_avi_opens_seeks_and_reads_via_stream_callbacks() {
+        let cfg = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+
+        let app = create_app(
+            Some(cfg.path().to_string_lossy().into_owned()),
+            Some(cfg.path().to_string_lossy().into_owned()),
+        );
+        app.select_folder_path(vault.path().to_string_lossy().into_owned())
+            .unwrap();
+        app.create_vault(
+            "mpv-stream-test-pass".into(),
+            None,
+            Some("low".into()),
+            Some(4096),
+            Some(64),
+        )
+        .unwrap();
+
+        let payload = minimal_valid_avi(24 * 1024);
+        let avi_path = src.path().join("retro.avi");
+        fs::write(&avi_path, &payload).unwrap();
+        app.on_drag_drop("drop".into(), vec![avi_path.to_string_lossy().into_owned()]);
+        app.import_dropped(String::new(), Some(false), None)
+            .unwrap();
+
+        let entry_id = app.list_entries().unwrap().entries[0].id.clone();
+        let uri = CString::new(format!("pyxis://{entry_id}")).unwrap();
+        let mut info = MpvStreamCbInfo {
+            cookie: std::ptr::null_mut(),
+            read_fn: None,
+            seek_fn: None,
+            size_fn: None,
+            close_fn: None,
+            cancel_fn: None,
+        };
+        let reg_ptr = app.mpv_registry_id() as usize as *mut c_void;
+
+        // SAFETY: Exercising our own C ABI callbacks with valid pointers.
+        unsafe {
+            assert_eq!(
+                pyxis_open_fn(reg_ptr, uri.as_ptr() as *mut c_char, &mut info),
+                MPV_ERROR_SUCCESS
+            );
+            assert!(!info.cookie.is_null());
+
+            let size_fn = info.size_fn.unwrap();
+            let seek_fn = info.seek_fn.unwrap();
+            let read_fn = info.read_fn.unwrap();
+            let close_fn = info.close_fn.unwrap();
+
+            assert_eq!(size_fn(info.cookie), payload.len() as i64);
+
+            // Simulate AVI demuxer seeking to tail (idx1 lookup) and reading back.
+            let tail_off = payload.len() - 512;
+            assert_eq!(seek_fn(info.cookie, tail_off as i64), tail_off as i64);
+            let mut tail_buf = vec![0u8; 512];
+            assert_eq!(
+                read_fn(
+                    info.cookie,
+                    tail_buf.as_mut_ptr() as *mut c_char,
+                    tail_buf.len() as u64
+                ),
+                512
+            );
+            assert_eq!(&tail_buf[..], &payload[tail_off..]);
+
+            // Seek back to start and verify RIFF/AVI magic.
+            assert_eq!(seek_fn(info.cookie, 0), 0);
+            let mut head = vec![0u8; 12];
+            assert_eq!(
+                read_fn(
+                    info.cookie,
+                    head.as_mut_ptr() as *mut c_char,
+                    head.len() as u64
+                ),
+                12
+            );
+            assert_eq!(&head[0..4], b"RIFF");
+            assert_eq!(&head[8..12], b"AVI ");
+
+            close_fn(info.cookie);
+        }
+
+        assert_eq!(app.video_problem(entry_id).unwrap(), None);
+        app.shutdown();
+    }
+
+    #[test]
+    fn spoofed_avi_is_refused_with_invalid_avi_problem() {
+        let cfg = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+
+        let app = create_app(
+            Some(cfg.path().to_string_lossy().into_owned()),
+            Some(cfg.path().to_string_lossy().into_owned()),
+        );
+        app.select_folder_path(vault.path().to_string_lossy().into_owned())
+            .unwrap();
+        app.create_vault(
+            "mpv-stream-test-pass".into(),
+            None,
+            Some("low".into()),
+            Some(4096),
+            Some(64),
+        )
+        .unwrap();
+
+        // A fake `.avi` carrying an M3U8 playlist / HTML payload must be rejected
+        // before libmpv receives any bytes.
+        let fake_path = src.path().join("spoofed.avi");
+        fs::write(
+            &fake_path,
+            b"#EXTM3U\n#EXTINF:10,\nhttps://evil.example/exfil\n".repeat(4),
+        )
+        .unwrap();
+        app.on_drag_drop(
+            "drop".into(),
+            vec![fake_path.to_string_lossy().into_owned()],
+        );
+        app.import_dropped(String::new(), Some(false), None)
+            .unwrap();
+
+        let entry_id = app.list_entries().unwrap().entries[0].id.clone();
+        let uri = CString::new(format!("pyxis://{entry_id}")).unwrap();
+        let mut info = MpvStreamCbInfo {
+            cookie: std::ptr::null_mut(),
+            read_fn: None,
+            seek_fn: None,
+            size_fn: None,
+            close_fn: None,
+            cancel_fn: None,
+        };
+        let reg_ptr = app.mpv_registry_id() as usize as *mut c_void;
+
+        // SAFETY: Valid pointers for open callback test.
+        let rc = unsafe { pyxis_open_fn(reg_ptr, uri.as_ptr() as *mut c_char, &mut info) };
+        assert_eq!(rc, MPV_ERROR_LOADING_FAILED);
+        assert!(info.cookie.is_null());
+        assert_eq!(
+            app.video_problem(entry_id).unwrap().as_deref(),
+            Some("invalid-avi")
         );
 
         app.shutdown();

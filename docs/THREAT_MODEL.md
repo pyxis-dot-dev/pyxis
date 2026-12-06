@@ -214,6 +214,20 @@ it can, but cannot guarantee it:
 * **Damaged or hostile files** are parsed defensively: lengths are checked, images are size- and
   dimension-capped before decoding, SVG and other active formats are not rendered, and decrypted names
   are shown as text only.
+* **Hardened `.avi` video playback**: `.avi` entries stream strictly in memory via `mpv_stream_cb_add_ro`
+  (`pyxis://`) like other videos, with extra container hardening because legacy RIFF/AVI demuxers and
+  FFmpeg probing have a larger attack surface. Before any bytes reach `libmpv` or the desktop `ffmpeg`
+  thumbnail helper, Rust's pure-Rust (`unsafe`-forbidden) validator (`crates/pyxis-service/src/avi.rs`)
+  reads at most the first 16 KiB and verifies a well-formed `RIFF`/`AVI ` header, bounded `LIST hdrl`
+  and `avih` chunk, and sane stream count (1–32) and dimensions (≤ 16,384 × 16,384), rejecting spoofed
+  or polyglot files (`invalid-avi`) up front. `libmpv` is configured with a narrowed protocol whitelist
+  (`http,tcp`, stripping `media_kit`'s default `allowed_extensions=ALL` and blocking `file`/`https`/
+  `tls`/`concat`/`crypto`), `load-unsafe-playlists=no`, `sub-auto=no`, `audio-file-auto=no`, bounded
+  in-memory demuxer buffers (32 MiB forward / 16 MiB back), and explicit demuxer pinning
+  (`demuxer-lavf-format=avi` in `libmpv` and `-f avi` in `ffmpeg`) so `.avi` streams cannot trigger
+  playlist or arbitrary format probing. **Honest limit:** codecs inside a valid `.avi` container
+  (MPEG-4 ASP, DivX, Xvid, MJPEG, H.264, etc.) are still decoded in-process by native `libmpv`/FFmpeg
+  decoders, which remain part of the runtime trust boundary (§4).
 
 ### Deleting originals after import (best-effort wipe)
 

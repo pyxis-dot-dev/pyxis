@@ -54,8 +54,11 @@ class PyxisVideoController extends ChangeNotifier {
 
     final player = Player(
       configuration: const PlayerConfiguration(
-        // Never write watch-later or shader cache files to disk.
+        // Never write watch-later or shader cache files to disk, and narrow
+        // media_kit's broad default protocol whitelist down to loopback HTTP
+        // fallback only (primary playback streams in RAM via `pyxis://`).
         osc: false,
+        protocolWhitelist: ['http', 'tcp'],
       ),
     );
     _player = player;
@@ -112,6 +115,15 @@ class PyxisVideoController extends ChangeNotifier {
           'gpu-shader-cache': 'no',
           'ytdl': 'no',
           'load-scripts': 'no',
+          'load-unsafe-playlists': 'no',
+          'sub-auto': 'no',
+          'audio-file-auto': 'no',
+          // Strip media_kit's default `allowed_extensions=ALL` and wide lavf
+          // protocol whitelist so crafted containers cannot probe playlists
+          // or dereference external files/URLs.
+          'demuxer-lavf-o': 'protocol_whitelist=http,tcp',
+          'demuxer-max-bytes': '33554432',
+          'demuxer-max-back-bytes': '16777216',
         }.entries) {
           await platform.setProperty(
             entry.key,
@@ -162,8 +174,22 @@ class PyxisVideoController extends ChangeNotifier {
     }
   }
 
+  /// Returns the explicit `demuxer-lavf-format` value to pin for [fileName],
+  /// or `''` to restore auto-probing for other supported containers.
+  @visibleForTesting
+  static String demuxerFormatForName(String? fileName) {
+    if (fileName != null && fileName.toLowerCase().endsWith('.avi')) {
+      return 'avi';
+    }
+    return '';
+  }
+
   /// Opens and plays vault video [entryId].
-  Future<void> openEntry(String entryId, {bool autoPlay = true}) async {
+  Future<void> openEntry(
+    String entryId, {
+    String? fileName,
+    bool autoPlay = true,
+  }) async {
     if (_disposed) return;
     await ensureReady();
     if (_disposed || _player == null) return;
@@ -192,6 +218,12 @@ class PyxisVideoController extends ChangeNotifier {
     final p = _player!;
     await p.stop();
     await p.pause();
+    if (p.platform is NativePlayer) {
+      await (p.platform as NativePlayer).setProperty(
+        'demuxer-lavf-format',
+        demuxerFormatForName(fileName),
+      );
+    }
     await p.add(Media(uri));
     if (autoPlay) {
       await p.jump(0);
@@ -231,7 +263,16 @@ class PyxisVideoController extends ChangeNotifier {
     _errorMessage = null;
     notifyListeners();
     try {
-      await _player?.stop();
+      final p = _player;
+      if (p != null) {
+        await p.stop();
+        if (p.platform is NativePlayer) {
+          await (p.platform as NativePlayer).setProperty(
+            'demuxer-lavf-format',
+            '',
+          );
+        }
+      }
     } catch (_) {
       // Best-effort stop during lock teardown.
     }

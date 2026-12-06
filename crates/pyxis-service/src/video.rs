@@ -65,9 +65,11 @@
 //! which the unit tests at the bottom check directly.
 
 use crate::Session;
+use crate::avi;
 use crate::media::{Reply, extension};
 use pyxis_core::vault::EntryId;
 use std::sync::atomic::Ordering;
+use zeroize::Zeroizing;
 
 /// The most decrypted bytes we put into one response. The player asks again
 /// for whatever it still needs, so this only limits memory per request, not
@@ -89,11 +91,36 @@ pub fn video_mime(name: &str) -> Option<&'static str> {
         "ogv" => "video/ogg",
         "mov" => "video/quicktime",
         "mkv" => "video/x-matroska",
-        // Not here on purpose: "avi" and anything else. The browser tile still
-        // says "video" (`media::kind_of`), but playing it gives a clear
-        // "can't play this format" message and the user can export it instead.
+        "avi" => "video/x-msvideo",
         _ => return None,
     })
+}
+
+/// Performs pre-stream container header validation for formats that require
+/// structural verification in Rust before bytes reach `libmpv` or `ffmpeg`.
+///
+/// For `.avi` entries, reads the authenticated initial header window (up to
+/// `AVI_HEADER_PEEK_BYTES`) and verifies RIFF/`AVI `/`LIST hdrl`/`avih` bounds.
+pub fn validate_video_container(
+    session: &Session,
+    id: &EntryId,
+    name: &str,
+    total: u64,
+) -> Result<(), &'static str> {
+    if extension(name).as_deref() != Some("avi") {
+        return Ok(());
+    }
+    if total < avi::MIN_AVI_BYTES {
+        return Err("invalid-avi");
+    }
+    let peek_len = total.min(avi::AVI_HEADER_PEEK_BYTES);
+    let head = match session.container_read_range(id, 0, peek_len) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(_) => return Err("damaged"),
+    };
+    avi::validate_avi_header(&head, total)
+        .map(|_| ())
+        .map_err(|_| "invalid-avi")
 }
 
 // ---- Parsing the Range header ---------------------------------------------------
@@ -275,6 +302,17 @@ pub fn plan(
         note_problem(session, id, "unsupported");
         return Err(Reply::error(415, "not a supported video type"));
     };
+    if let Err(problem) = validate_video_container(session, id, &name, total) {
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(Reply::error(401, "the vault is locked"));
+        }
+        note_problem(session, id, problem);
+        return Err(if problem == "damaged" {
+            Reply::error(422, "the file failed its integrity check")
+        } else {
+            Reply::error(415, "not a valid AVI video")
+        });
+    }
     finish_plan(mime, total, range, cap)
 }
 
@@ -630,7 +668,22 @@ mod tests {
             let id = add(&s, name, b"0123456789", CS);
             assert_eq!(serve(Some(&s), &id, None).content_type, mime, "{name}");
         }
-        for name in ["a.avi", "page.html", "x.svg", "notes.txt", "photo.jpg"] {
+        // Valid RIFF/AVI header is accepted with video/x-msvideo.
+        let valid_avi = avi::minimal_avi_bytes(1280, 720, 2);
+        let avi_id = add(&s, "clip.avi", &valid_avi, CS);
+        let avi_reply = serve(Some(&s), &avi_id, None);
+        assert_eq!(avi_reply.status, 200);
+        assert_eq!(avi_reply.content_type, "video/x-msvideo");
+        assert_eq!(avi_reply.body, valid_avi);
+
+        // Spoofed/non-RIFF .avi and non-video extensions are refused with 415.
+        for name in [
+            "spoofed.avi",
+            "page.html",
+            "x.svg",
+            "notes.txt",
+            "photo.jpg",
+        ] {
             let id = add(&s, name, b"<html><script>alert(1)</script>", CS);
             assert_eq!(serve(Some(&s), &id, None).status, 415, "{name}");
         }

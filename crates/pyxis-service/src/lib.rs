@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+pub mod avi;
 pub mod config;
 pub mod contain;
 pub mod devicesave;
@@ -1450,7 +1451,12 @@ impl AppService {
             let id = parse_id(id)?;
             self.ensure_not_rekeying()?;
             let session = self.current_session().ok_or_else(AppError::locked)?;
-            self.with_checked_session(|s| confirm_video_entry(s, &id))?;
+            let (entry_name, _) = self.with_checked_session(|s| {
+                confirm_video_entry(s, &id)?;
+                s.container_meta(&id)
+            })?;
+            let forced_format =
+                (media::extension(&entry_name).as_deref() == Some("avi")).then_some("avi");
             let Some(ffmpeg) = vidthumb::find_ffmpeg() else {
                 vidthumb::log_missing_once();
                 return Ok(false);
@@ -1465,9 +1471,10 @@ impl AppService {
             if closed.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
                 return Ok(false);
             }
-            let grabbed = vidthumb::grab_from_url(
+            let grabbed = vidthumb::grab_from_url_with_format(
                 &ffmpeg,
                 url.as_str(),
+                forced_format,
                 vidthumb::DEFAULT_TIMEOUT,
                 &cancel,
                 &closed,

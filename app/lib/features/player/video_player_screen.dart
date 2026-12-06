@@ -79,7 +79,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       setState(() => _problemNote = null);
     }
     try {
-      await video.openEntry(target.id, autoPlay: true);
+      await video.openEntry(
+        target.id,
+        fileName: target.name,
+        autoPlay: true,
+      );
     } catch (e) {
       if (mounted && seq == _openSeq) {
         setState(() => _problemNote = PyxisUiError.from(e).toString());
@@ -128,6 +132,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   String _describeProblem(String code) => switch (code) {
         'damaged' => 'This video failed its integrity check and cannot be played.',
         'unsupported' => 'This file type is not a supported video format.',
+        'invalid-avi' =>
+          'This .avi file has an invalid or unsupported header and cannot be played safely.',
         _ => 'Video playback reported an error ($code).',
       };
 

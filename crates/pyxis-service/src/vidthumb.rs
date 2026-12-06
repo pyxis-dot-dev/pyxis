@@ -74,6 +74,16 @@ pub enum GrabError {
 /// there is no output path. Protocols are locked down to http/tcp/pipe
 /// so a mistaken path cannot become a file read or write.
 pub fn grab_args(url: &str, seek_secs: f64) -> Vec<String> {
+    grab_args_with_format(url, seek_secs, None)
+}
+
+/// Same as [`grab_args`], optionally pinning FFmpeg's input demuxer (`-f <fmt>`,
+/// e.g. `Some("avi")` for `.avi` entries so FFmpeg cannot auto-probe another demuxer).
+pub fn grab_args_with_format(
+    url: &str,
+    seek_secs: f64,
+    forced_format: Option<&str>,
+) -> Vec<String> {
     let seek = if seek_secs.is_finite() && seek_secs > 0.0 {
         format!("{seek_secs:.3}")
     } else {
@@ -82,7 +92,7 @@ pub fn grab_args(url: &str, seek_secs: f64) -> Vec<String> {
     // Even height (`-2`) keeps the mjpeg encoder happy; the width is
     // capped at MAX_SIDE and shrunk to preserve aspect ratio.
     let vf = format!("scale={MAX_SIDE}:-2:force_original_aspect_ratio=decrease");
-    vec![
+    let mut args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
@@ -91,6 +101,12 @@ pub fn grab_args(url: &str, seek_secs: f64) -> Vec<String> {
         "http,tcp,pipe".into(),
         "-ss".into(),
         seek,
+    ];
+    if let Some(fmt) = forced_format {
+        args.push("-f".into());
+        args.push(fmt.to_string());
+    }
+    args.extend([
         "-i".into(),
         url.to_string(),
         "-an".into(),
@@ -105,23 +121,36 @@ pub fn grab_args(url: &str, seek_secs: f64) -> Vec<String> {
         "-c:v".into(),
         "mjpeg".into(),
         "-".into(),
-    ]
+    ]);
+    args
 }
 
 /// `ffprobe` arguments to read the duration of the same URL.
 pub fn probe_args(url: &str) -> Vec<String> {
-    vec![
+    probe_args_with_format(url, None)
+}
+
+/// Same as [`probe_args`], optionally pinning FFprobe's input demuxer (`-f <fmt>`).
+pub fn probe_args_with_format(url: &str, forced_format: Option<&str>) -> Vec<String> {
+    let mut args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
         "-protocol_whitelist".into(),
         "http,tcp,pipe".into(),
+    ];
+    if let Some(fmt) = forced_format {
+        args.push("-f".into());
+        args.push(fmt.to_string());
+    }
+    args.extend([
         "-show_entries".into(),
         "format=duration".into(),
         "-of".into(),
         "default=nokey=1:noprint_wrappers=1".into(),
         url.to_string(),
-    ]
+    ]);
+    args
 }
 
 /// Seek points: ~10% (capped), then 25% and 50% if those are later.
@@ -324,11 +353,24 @@ pub fn grab_from_url(
     cancel: &AtomicBool,
     closed: &AtomicBool,
 ) -> Result<Vec<u8>, GrabError> {
+    grab_from_url_with_format(ffmpeg, url, None, timeout, cancel, closed)
+}
+
+/// Grab one non-black JPEG from the loopback URL, optionally pinning FFmpeg's
+/// input demuxer (`forced_format`, e.g. `Some("avi")`).
+pub fn grab_from_url_with_format(
+    ffmpeg: &Path,
+    url: &str,
+    forced_format: Option<&str>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    closed: &AtomicBool,
+) -> Result<Vec<u8>, GrabError> {
     let _permit = acquire_slot(cancel, closed)?;
     if stopped(cancel, closed) {
         return Err(GrabError::Cancelled);
     }
-    let duration = probe_duration(ffmpeg, url, timeout, cancel, closed);
+    let duration = probe_duration(ffmpeg, url, forced_format, timeout, cancel, closed);
     let mut saw_black = false;
     for seek in seek_times(duration) {
         if stopped(cancel, closed) {
@@ -336,7 +378,7 @@ pub fn grab_from_url(
         }
         match run_capped(RunConfig {
             program: ffmpeg,
-            args: &grab_args(url, seek),
+            args: &grab_args_with_format(url, seek, forced_format),
             timeout,
             max_stdout: THUMB_MAX_IMAGE,
             cancel,
@@ -366,6 +408,7 @@ pub fn grab_from_url(
 fn probe_duration(
     ffmpeg: &Path,
     url: &str,
+    forced_format: Option<&str>,
     timeout: Duration,
     cancel: &AtomicBool,
     closed: &AtomicBool,
@@ -373,7 +416,7 @@ fn probe_duration(
     let probe = find_ffprobe(ffmpeg)?;
     let bytes = run_capped(RunConfig {
         program: &probe,
-        args: &probe_args(url),
+        args: &probe_args_with_format(url, forced_format),
         timeout: timeout.min(Duration::from_secs(10)),
         max_stdout: 4096,
         cancel,
@@ -556,6 +599,18 @@ mod tests {
         let probe = probe_args("http://127.0.0.1:9/v/token/video/ab");
         assert!(probe.contains(&"format=duration".to_string()));
         assert_eq!(probe.last().unwrap(), "http://127.0.0.1:9/v/token/video/ab");
+
+        let avi_grab =
+            grab_args_with_format("http://127.0.0.1:9/v/token/video/ab", 1.0, Some("avi"));
+        let f_pos = avi_grab.iter().position(|a| a == "-f").expect("-f");
+        let i_pos = avi_grab.iter().position(|a| a == "-i").expect("-i");
+        assert!(
+            f_pos < i_pos && avi_grab[f_pos + 1] == "avi",
+            "{avi_grab:?}"
+        );
+        let avi_probe = probe_args_with_format("http://127.0.0.1:9/v/token/video/ab", Some("avi"));
+        let pf_pos = avi_probe.iter().position(|a| a == "-f").expect("-f");
+        assert_eq!(avi_probe[pf_pos + 1], "avi");
     }
 
     #[test]

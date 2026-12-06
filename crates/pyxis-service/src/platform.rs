@@ -412,6 +412,8 @@ pub fn ext_from_magic(head: &[u8]) -> Option<&'static str> {
         Some("gif")
     } else if at(0, b"RIFF") && at(8, b"WEBP") {
         Some("webp")
+    } else if at(0, b"RIFF") && at(8, b"AVI ") {
+        Some("avi")
     } else if at(0, b"BM") {
         Some("bmp")
     } else if at(4, b"ftypheic") || at(4, b"ftypheix") || at(4, b"ftypmif1") {
@@ -770,6 +772,7 @@ mod tests {
         assert_eq!(ext_from_magic(b"\x89PNG\r\n\x1a\n...."), Some("png"));
         assert_eq!(ext_from_magic(b"GIF89a"), Some("gif"));
         assert_eq!(ext_from_magic(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
+        assert_eq!(ext_from_magic(b"RIFF\x80\0\0\0AVI LIST"), Some("avi"));
         assert_eq!(ext_from_magic(b"\0\0\0\x18ftypmp42"), Some("mp4"));
         assert_eq!(ext_from_magic(b"\0\0\0\x18ftypheic"), Some("heic"));
         assert_eq!(ext_from_magic(b"\0\0\0\x14ftypqt  "), Some("mov"));
