@@ -25,7 +25,7 @@ class StartScreen extends StatefulWidget {
 
 class _StartScreenState extends State<StartScreen> {
   final TextEditingController _newNameCtrl = TextEditingController();
-  String _mobilePlace = 'app';
+  String _mobilePlace = 'default';
 
   @override
   void dispose() {
@@ -35,8 +35,8 @@ class _StartScreenState extends State<StartScreen> {
 
   Future<void> _showCreateMobileVaultDialog() async {
     _newNameCtrl.clear();
-    _mobilePlace = 'app';
     final platform = widget.controller.platformInfo;
+    _mobilePlace = platform.vaultsAnywhere ? 'default' : 'app';
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -57,19 +57,38 @@ class _StartScreenState extends State<StartScreen> {
               ),
               if (platform.vaultsAnywhere) ...[
                 const SizedBox(height: 14),
-                const Text(
-                  'Where to keep it',
-                  style: TextStyle(color: PyxisColors.muted, fontSize: 13),
-                ),
-                const SizedBox(height: 6),
-                SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(value: 'app', label: Text('Inside Pyxis')),
-                    ButtonSegment(value: 'folder', label: Text('Choose folder')),
+                DropdownButtonFormField<String>(
+                  initialValue: _mobilePlace,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Where to keep it',
+                  ),
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'default',
+                      child: Text(
+                        'Documents/Pyxis (default)',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem(
+                      value: 'pick',
+                      child: Text(
+                        'Choose folder…',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem(
+                      value: 'app',
+                      child: Text(
+                        'Inside Pyxis (app storage)',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ],
-                  selected: {_mobilePlace},
-                  onSelectionChanged: (s) =>
-                      setDialogState(() => _mobilePlace = s.first),
+                  onChanged: (v) {
+                    if (v != null) setDialogState(() => _mobilePlace = v);
+                  },
                 ),
               ],
             ],
@@ -291,9 +310,9 @@ class _StartScreenState extends State<StartScreen> {
                     SizedBox(
                       width: double.infinity,
                       child: OutlinedButton.icon(
-                        onPressed: c.busy ? null : c.pickFolderForNewOrExisting,
+                        onPressed: c.busy ? null : c.pickExistingVault,
                         icon: const PyxisIcon('folder', size: 18),
-                        label: const Text('Open folder on device…'),
+                        label: const Text('Open vault from folder…'),
                       ),
                     ),
                   ],
@@ -589,7 +608,7 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
   final TextEditingController _passwordCtrl = TextEditingController();
   final TextEditingController _confirmCtrl = TextEditingController();
   bool _obscure = true;
-  String _algorithm = 'xchacha20-poly1305';
+  String _algorithm = 'xchacha20poly1305';
   late String _strength;
   String? _localError;
 
@@ -696,14 +715,14 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                   decoration: const InputDecoration(labelText: 'Encryption cipher'),
                   items: const [
                     DropdownMenuItem(
-                      value: 'xchacha20-poly1305',
+                      value: 'xchacha20poly1305',
                       child: Text(
                         'XChaCha20-Poly1305 (default)',
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
                     DropdownMenuItem(
-                      value: 'aes-256-gcm',
+                      value: 'aes256gcm',
                       child: Text(
                         'AES-256-GCM',
                         overflow: TextOverflow.ellipsis,

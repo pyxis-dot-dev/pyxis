@@ -164,5 +164,58 @@ void main() {
 
       controller.dispose();
     });
+
+    testWidgets('Android StartScreen opens vault from folder via pickVault and creates vault in external folder', (tester) async {
+      final backend = FakePyxisBackend(platform: 'android');
+      final controller = PyxisAppController(backend);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: ListenableBuilder(
+            listenable: controller,
+            builder: (_, _) => switch (controller.screen) {
+              AppScreen.start => StartScreen(controller: controller),
+              AppScreen.unlock => UnlockScreen(controller: controller),
+              AppScreen.create => CreateVaultScreen(controller: controller),
+              AppScreen.vault => const Scaffold(body: Text('MOBILE_UNLOCKED')),
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open existing vault from any device folder (calls pickVault, NOT pickFolder).
+      expect(find.text('Open vault from folder…'), findsOneWidget);
+      await tester.tap(find.text('Open vault from folder…'));
+      await tester.pumpAndSettle();
+      expect(find.text('Unlock vault'), findsOneWidget);
+
+      // Go back and create a new vault using valid place + AES-256-GCM algorithm ID.
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('New vault'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'PhoneVault');
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(find.text('Create new vault'), findsOneWidget);
+
+      // Switch cipher to AES-256-GCM and submit.
+      await tester.tap(find.text('XChaCha20-Poly1305 (default)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('AES-256-GCM').last);
+      await tester.pumpAndSettle();
+
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(0), 'mobile-strong-passphrase');
+      await tester.enterText(fields.at(1), 'mobile-strong-passphrase');
+      await tester.tap(find.widgetWithText(FilledButton, 'Create vault'));
+      await tester.pumpAndSettle();
+      expect(find.text('MOBILE_UNLOCKED'), findsOneWidget);
+
+      controller.dispose();
+    });
   });
 }

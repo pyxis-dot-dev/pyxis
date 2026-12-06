@@ -31,6 +31,7 @@ void main() {
 
         await app.createVault(
           password: 'dart-ffi-test-password',
+          algorithm: 'xchacha20poly1305',
           strength: 'low',
           pageSize: 4096,
           pageCount: 64,
@@ -73,6 +74,19 @@ void main() {
             isA<FfiError>().having((e) => e.code, 'code', 'locked'),
           ),
         );
+
+        // Also verify AES-256-GCM algorithm string is accepted by Rust FFI.
+        final aesVaultDir = await Directory('${root.path}/vault_aes').create();
+        final aesFolder = await app.selectFolderPath(path: aesVaultDir.path);
+        expect(aesFolder.kind, 'empty');
+        await app.createVault(
+          password: 'dart-ffi-aes-password',
+          algorithm: 'aes256gcm',
+          strength: 'low',
+          pageSize: 4096,
+          pageCount: 64,
+        );
+        await app.lock();
       } finally {
         await app.shutdown();
         await root.delete(recursive: true);

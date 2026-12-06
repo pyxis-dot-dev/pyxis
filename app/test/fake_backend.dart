@@ -157,6 +157,14 @@ class FakePyxisBackend implements PyxisBackend {
 
   @override
   Future<FfiFolderInfo?> pickFolder() async {
+    if (platform == 'android') {
+      throw const FfiError(
+        code: 'not-on-this-device',
+        message: "On Android, vaults are kept inside Pyxis itself; you can't choose a folder.",
+        hint: '',
+        detail: '',
+      );
+    }
     selectedPath = '/tmp/new-vault';
     return const FfiFolderInfo(path: '/tmp/new-vault', kind: 'empty');
   }
@@ -203,7 +211,15 @@ class FakePyxisBackend implements PyxisBackend {
     required bool create,
     String? place,
   }) async {
-    selectedPath = '/data/vaults/$name';
+    if (place != null && place != 'app' && place != 'default' && place != 'pick') {
+      throw const FfiError(
+        code: 'other',
+        message: "That place isn't one of the choices.",
+        hint: '',
+        detail: '',
+      );
+    }
+    selectedPath = place == 'app' ? '/data/vaults/$name' : '/storage/emulated/0/Documents/Pyxis/$name';
     return FfiFolderInfo(path: selectedPath!, kind: create ? 'empty' : 'vault');
   }
 
@@ -223,6 +239,16 @@ class FakePyxisBackend implements PyxisBackend {
       final err = nextError!;
       nextError = null;
       throw err;
+    }
+    if (algorithm != null &&
+        algorithm != 'xchacha20poly1305' &&
+        algorithm != 'aes256gcm') {
+      throw FfiError(
+        code: 'invalid-input',
+        message: 'Unknown encryption algorithm: $algorithm',
+        hint: '',
+        detail: '',
+      );
     }
     this.password = password;
     unlocked = true;
