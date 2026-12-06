@@ -13,15 +13,24 @@ import 'fake_backend.dart';
 
 void main() {
   group('Slice 4 widget tests (Video, Container, Settings, Diagnostics)', () {
-    testWidgets('VideoPlayerScreen renders controls and entry metadata', (tester) async {
-      final videoEntry = FfiEntryInfo(
-        id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        name: 'vacation.mp4',
-        size: BigInt.from(12 * 1024 * 1024),
-        kind: 'video',
-        tags: const [],
-      );
-      final backend = FakePyxisBackend(initialEntries: [videoEntry]);
+    testWidgets('VideoPlayerScreen renders controls, toggles fullscreen, and swipes between videos', (tester) async {
+      final videos = [
+        FfiEntryInfo(
+          id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          name: 'vacation.mp4',
+          size: BigInt.from(12 * 1024 * 1024),
+          kind: 'video',
+          tags: const [],
+        ),
+        FfiEntryInfo(
+          id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          name: 'sunset_clip.mp4',
+          size: BigInt.from(8 * 1024 * 1024),
+          kind: 'video',
+          tags: const [],
+        ),
+      ];
+      final backend = FakePyxisBackend(initialEntries: videos);
       final app = PyxisAppController(backend);
       await app.pickExistingVault();
       await app.unlockWithPassword('correct-horse-battery');
@@ -29,12 +38,18 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildPyxisTheme(),
-          home: VideoPlayerScreen(app: app, entry: videoEntry),
+          home: VideoPlayerScreen(
+            app: app,
+            entry: videos.first,
+            videos: videos,
+            initialIndex: 0,
+          ),
         ),
       );
       await tester.pumpAndSettle();
 
       expect(find.text('vacation.mp4'), findsWidgets);
+      expect(find.textContaining('1 / 2'), findsOneWidget);
       expect(find.text('Play'), findsOneWidget);
       expect(find.byTooltip('Fullscreen (F)'), findsWidgets);
 
@@ -46,6 +61,18 @@ void main() {
       await tester.tap(find.byTooltip('Exit fullscreen (F)').first);
       await tester.pumpAndSettle();
       expect(find.byTooltip('Fullscreen (F)'), findsWidgets);
+
+      // Swipe left to advance to the second video.
+      await tester.drag(find.byType(PageView), const Offset(-500, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('sunset_clip.mp4'), findsWidgets);
+      expect(find.textContaining('2 / 2'), findsOneWidget);
+
+      // Tap Previous video chevron to return to the first video.
+      await tester.tap(find.byTooltip('Previous video (P)'));
+      await tester.pumpAndSettle();
+      expect(find.text('vacation.mp4'), findsWidgets);
+      expect(find.textContaining('1 / 2'), findsOneWidget);
 
       app.dispose();
     });

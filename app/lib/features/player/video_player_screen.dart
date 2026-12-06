@@ -11,18 +11,23 @@ import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/media/video_controller.dart';
 
 /// Encrypted video player screen backed by `PyxisVideoController` (`media_kit`
-/// + direct in-memory `mpv_stream_cb_add_ro` decryption), with native
-/// fullscreen toggle, auto-hiding overlay HUD, and in-memory thumbnail capture.
+/// + direct in-memory `mpv_stream_cb_add_ro` decryption), with smooth
+/// `PageView` swiping between videos, native fullscreen toggle, auto-hiding
+/// overlay HUD, and in-memory thumbnail capture.
 class VideoPlayerScreen extends StatefulWidget {
   const VideoPlayerScreen({
     super.key,
     required this.app,
     required this.entry,
+    this.videos,
+    this.initialIndex,
     this.onExportEntry,
   });
 
   final PyxisAppController app;
   final FfiEntryInfo entry;
+  final List<FfiEntryInfo>? videos;
+  final int? initialIndex;
   final Future<void> Function(FfiEntryInfo entry)? onExportEntry;
 
   @override
@@ -31,43 +36,93 @@ class VideoPlayerScreen extends StatefulWidget {
 
 class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   final FocusNode _focusNode = FocusNode();
+  late final List<FfiEntryInfo> _videos;
+  late final PageController _pageCtrl;
+  late int _currentIndex;
+
   PyxisVideoController? _video;
   double _volume = 100.0;
   bool _isFullscreen = false;
   bool _hudVisible = true;
   bool _capturingThumb = false;
+  int _openSeq = 0;
   Timer? _hudHideTimer;
   Timer? _statusTimer;
   String? _problemNote;
   String? _statusMessage;
 
+  FfiEntryInfo get _currentEntry => _videos[_currentIndex];
+
   @override
   void initState() {
     super.initState();
+    final provided = widget.videos;
+    _videos = (provided != null && provided.isNotEmpty) ? provided : [widget.entry];
+    final resolvedIdx = widget.initialIndex ??
+        _videos.indexWhere((e) => e.id == widget.entry.id);
+    _currentIndex = resolvedIdx.clamp(0, _videos.length - 1);
+    _pageCtrl = PageController(initialPage: _currentIndex);
+
     widget.app.addListener(_onAppChanged);
     final video = widget.app.mediaSession?.video;
     _video = video;
     if (video != null) {
       video.addListener(_onVideoChanged);
-      unawaited(_openVideo(video));
+      unawaited(_openVideo(video, _currentEntry));
     }
     _scheduleHudAutoHide();
   }
 
-  Future<void> _openVideo(PyxisVideoController video) async {
+  Future<void> _openVideo(PyxisVideoController video, FfiEntryInfo target) async {
+    final seq = ++_openSeq;
+    if (mounted) {
+      setState(() => _problemNote = null);
+    }
     try {
-      await video.openEntry(widget.entry.id, autoPlay: true);
+      await video.openEntry(target.id, autoPlay: true);
     } catch (e) {
-      if (mounted) {
+      if (mounted && seq == _openSeq) {
         setState(() => _problemNote = PyxisUiError.from(e).toString());
       }
     }
+    if (seq != _openSeq) return;
     try {
-      final problem = await widget.app.backend.videoProblem(widget.entry.id);
-      if (problem != null && mounted) {
+      final problem = await widget.app.backend.videoProblem(target.id);
+      if (problem != null && mounted && seq == _openSeq) {
         setState(() => _problemNote = _describeProblem(problem));
       }
     } catch (_) {}
+  }
+
+  void _onPageChanged(int page) {
+    if (page == _currentIndex || page < 0 || page >= _videos.length) return;
+    widget.app.autoLock.recordActivity();
+    setState(() {
+      _currentIndex = page;
+      _problemNote = null;
+      _statusMessage = null;
+    });
+    _showHudTemporarily();
+    final video = _video;
+    if (video != null) {
+      unawaited(_openVideo(video, _currentEntry));
+    }
+  }
+
+  void _goToIndex(int target) {
+    if (target < 0 || target >= _videos.length || target == _currentIndex) return;
+    widget.app.autoLock.recordActivity();
+    if (_pageCtrl.hasClients) {
+      unawaited(
+        _pageCtrl.animateToPage(
+          target,
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOutCubic,
+        ),
+      );
+    } else {
+      _onPageChanged(target);
+    }
   }
 
   String _describeProblem(String code) => switch (code) {
@@ -168,6 +223,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   Future<void> _captureThumbnail() async {
     final video = _video;
     if (video == null || _capturingThumb) return;
+    final entry = _currentEntry;
     setState(() => _capturingThumb = true);
     _showHudTemporarily();
     try {
@@ -177,12 +233,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         return;
       }
       try {
-        await widget.app.backend.saveVideoThumb(widget.entry.id, bytes);
+        await widget.app.backend.saveVideoThumb(entry.id, bytes);
       } finally {
         // Wipe temporary screenshot buffer in RAM.
         bytes.fillRange(0, bytes.length, 0);
       }
-      widget.app.notifyThumbUpdated(widget.entry.id);
+      widget.app.notifyThumbUpdated(entry.id);
       _showStatus('Saved current frame as thumbnail.');
     } catch (e) {
       _showStatus(PyxisUiError.from(e).message);
@@ -195,6 +251,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     widget.app.autoLock.recordActivity();
     final key = event.logicalKey;
+    final keys = HardwareKeyboard.instance.logicalKeysPressed;
+    final shift = keys.contains(LogicalKeyboardKey.shiftLeft) ||
+        keys.contains(LogicalKeyboardKey.shiftRight);
+
     if (key == LogicalKeyboardKey.escape) {
       if (_isFullscreen) {
         unawaited(_toggleFullscreen());
@@ -212,6 +272,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       _showHudTemporarily();
       return KeyEventResult.handled;
     }
+    if (key == LogicalKeyboardKey.pageDown ||
+        key == LogicalKeyboardKey.keyN ||
+        (shift && key == LogicalKeyboardKey.arrowRight)) {
+      _goToIndex(_currentIndex + 1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.pageUp ||
+        key == LogicalKeyboardKey.keyP ||
+        (shift && key == LogicalKeyboardKey.arrowLeft)) {
+      _goToIndex(_currentIndex - 1);
+      return KeyEventResult.handled;
+    }
     if (key == LogicalKeyboardKey.arrowRight && _video != null) {
       unawaited(_seekBy(const Duration(seconds: 5)));
       return KeyEventResult.handled;
@@ -225,6 +297,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   @override
   void dispose() {
+    _openSeq++;
     _hudHideTimer?.cancel();
     _statusTimer?.cancel();
     unawaited(_exitFullscreenIfNeeded());
@@ -235,12 +308,71 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       video.removeListener(_onVideoChanged);
       unawaited(video.stopOnLock());
     }
+    _pageCtrl.dispose();
     _focusNode.dispose();
     super.dispose();
   }
 
+  Widget _buildVideoPage(FfiEntryInfo pageEntry, bool isActive, VideoController? vc) {
+    final media = widget.app.mediaSession;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _toggleHud,
+        onDoubleTap: _toggleFullscreen,
+        child: Center(
+          child: isActive && vc != null
+              ? Video(controller: vc, controls: NoVideoControls)
+              : Stack(
+                  fit: StackFit.expand,
+                  alignment: Alignment.center,
+                  children: [
+                    if (media != null)
+                      Image(
+                        image: media.thumbnailProvider(
+                          pageEntry.id,
+                          cacheBuster: widget.app.thumbVersion(pageEntry.id),
+                        ),
+                        fit: BoxFit.contain,
+                        gaplessPlayback: true,
+                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                      ),
+                    Center(
+                      child: Container(
+                        padding: const EdgeInsets.all(20),
+                        decoration: BoxDecoration(
+                          color: PyxisColors.overlay,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const PyxisIcon(
+                              'film',
+                              size: 40,
+                              color: PyxisColors.muted,
+                            ),
+                            const SizedBox(height: 10),
+                            Text(
+                              pageEntry.name,
+                              style: const TextStyle(color: PyxisColors.muted),
+                              textAlign: TextAlign.center,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final entry = _currentEntry;
     final video = _video;
     final vc = video?.videoController;
     final pos = video?.position ?? Duration.zero;
@@ -250,6 +382,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     final isWide = MediaQuery.sizeOf(context).width >= 560;
     final topPad = MediaQuery.paddingOf(context).top;
     final bottomPad = MediaQuery.paddingOf(context).bottom;
+    final hasPrev = _currentIndex > 0;
+    final hasNext = _currentIndex + 1 < _videos.length;
 
     return PopScope(
       canPop: !_isFullscreen,
@@ -268,33 +402,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
             onHover: (_) => _showHudTemporarily(),
             child: Stack(
               children: [
-                // Full-bleed video surface
+                // Full-bleed swipeable PageView of videos
                 Positioned.fill(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: _toggleHud,
-                    onDoubleTap: _toggleFullscreen,
-                    child: Center(
-                      child: vc != null
-                          ? Video(controller: vc, controls: NoVideoControls)
-                          : Container(
-                              padding: const EdgeInsets.all(24),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const PyxisIcon(
-                                    'film',
-                                    size: 48,
-                                    color: PyxisColors.muted,
-                                  ),
-                                  const SizedBox(height: 12),
-                                  Text(
-                                    widget.entry.name,
-                                    style: const TextStyle(color: PyxisColors.muted),
-                                  ),
-                                ],
-                              ),
-                            ),
+                  child: PageView.builder(
+                    controller: _pageCtrl,
+                    physics: const BouncingScrollPhysics(),
+                    itemCount: _videos.length,
+                    onPageChanged: _onPageChanged,
+                    itemBuilder: (context, index) => _buildVideoPage(
+                      _videos[index],
+                      index == _currentIndex,
+                      vc,
                     ),
                   ),
                 ),
@@ -337,7 +455,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Text(
-                                    widget.entry.name,
+                                    entry.name,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
                                       fontSize: 15,
@@ -345,7 +463,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                     ),
                                   ),
                                   Text(
-                                    '${formatSize(widget.entry.size.toInt())}'
+                                    '${_videos.length > 1 ? '${_currentIndex + 1} / ${_videos.length} · ' : ''}'
+                                    '${formatSize(entry.size.toInt())}'
                                     '${video != null ? (video.usesInMemoryStream ? ' · In-memory stream' : ' · Local stream') : ''}',
                                     style: const TextStyle(
                                       fontSize: 11,
@@ -372,7 +491,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                 icon: const PyxisIcon('folder-up', size: 19),
                                 tooltip: 'Export',
                                 onPressed: () =>
-                                    unawaited(widget.onExportEntry!(widget.entry)),
+                                    unawaited(widget.onExportEntry!(entry)),
                               ),
                             IconButton(
                               icon: PyxisIcon(
@@ -390,6 +509,56 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                     ),
                   ),
                 ),
+
+                // Left / Right previous & next video buttons
+                if (_videos.length > 1) ...[
+                  if (hasPrev)
+                    Positioned(
+                      left: 10,
+                      top: 0,
+                      bottom: 0,
+                      child: IgnorePointer(
+                        ignoring: !_hudVisible,
+                        child: AnimatedOpacity(
+                          opacity: _hudVisible ? 1.0 : 0.0,
+                          duration: const Duration(milliseconds: 180),
+                          child: Center(
+                            child: IconButton.filledTonal(
+                              style: IconButton.styleFrom(
+                                backgroundColor: PyxisColors.overlay,
+                              ),
+                              icon: const PyxisIcon('chevron-left', size: 22),
+                              tooltip: 'Previous video (P)',
+                              onPressed: () => _goToIndex(_currentIndex - 1),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (hasNext)
+                    Positioned(
+                      right: 10,
+                      top: 0,
+                      bottom: 0,
+                      child: IgnorePointer(
+                        ignoring: !_hudVisible,
+                        child: AnimatedOpacity(
+                          opacity: _hudVisible ? 1.0 : 0.0,
+                          duration: const Duration(milliseconds: 180),
+                          child: Center(
+                            child: IconButton.filledTonal(
+                              style: IconButton.styleFrom(
+                                backgroundColor: PyxisColors.overlay,
+                              ),
+                              icon: const PyxisIcon('chevron-right', size: 22),
+                              tooltip: 'Next video (N)',
+                              onPressed: () => _goToIndex(_currentIndex + 1),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
 
                 // Error / status banners (always visible when present)
                 if (_problemNote != null ||

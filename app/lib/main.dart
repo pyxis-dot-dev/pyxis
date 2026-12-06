@@ -134,11 +134,21 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   }
 
   void _openVideoPlayer(BuildContext context, FfiEntryInfo entry) {
+    final scoped = _browser.visibleItems
+        .where((item) => !item.isFolder && item.entry!.kind == 'video')
+        .map((item) => item.entry!)
+        .toList();
+    final videos = scoped.isEmpty ? [entry] : scoped;
+    final idx = videos
+        .indexWhere((e) => e.id == entry.id)
+        .clamp(0, videos.length - 1);
     _push(
       context,
       VideoPlayerScreen(
         app: _app,
         entry: entry,
+        videos: videos,
+        initialIndex: idx,
         onExportEntry: _app.platformInfo.export_
             ? (e) async {
                 final dest = await _app.backend.exportEntry(e.id);
