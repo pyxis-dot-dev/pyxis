@@ -9,6 +9,7 @@ import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/auth_screens.dart';
+import 'package:pyxis/features/browser/archive_dialogs.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/vault_shell.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
@@ -129,6 +130,19 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
 
   bool _imageViewerOpen = false;
   bool _videoPlayerOpen = false;
+  bool _archiveDialogOpen = false;
+
+  void _openArchiveDialog(BuildContext context, FfiEntryInfo entry) {
+    if (_archiveDialogOpen) return;
+    _archiveDialogOpen = true;
+    unawaited(
+      showExtractDialog(
+        context,
+        _browser,
+        entry,
+      ).whenComplete(() => _archiveDialogOpen = false),
+    );
+  }
 
   void _openImageViewer(
     BuildContext context, {
@@ -253,6 +267,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
             browser: _browser,
             onOpenImage: (e) => _openImageViewer(context, entry: e),
             onOpenVideo: (e) => _openVideoPlayer(context, e),
+            onOpenArchive: (e) => _openArchiveDialog(context, e),
             onStartSlideshow: () =>
                 _openImageViewer(context, startSlideshow: true),
             onOpenSettings: () => _openSettings(context),
@@ -263,6 +278,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               items: items,
               onOpenImage: (e) => _openImageViewer(ctx, entry: e),
               onOpenVideo: (e) => _openVideoPlayer(ctx, e),
+              onOpenArchive: (e) => _openArchiveDialog(ctx, e),
             ),
           ),
         },

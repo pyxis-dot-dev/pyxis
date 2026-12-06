@@ -66,10 +66,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiCompactionPlan dco_decode_box_autoadd_ffi_compaction_plan(dynamic raw);
 
   @protected
+  FfiCreateArchiveRequest dco_decode_box_autoadd_ffi_create_archive_request(
+    dynamic raw,
+  );
+
+  @protected
   FfiDeleteReport dco_decode_box_autoadd_ffi_delete_report(dynamic raw);
 
   @protected
   FfiExportResult dco_decode_box_autoadd_ffi_export_result(dynamic raw);
+
+  @protected
+  FfiExtractRequest dco_decode_box_autoadd_ffi_extract_request(dynamic raw);
 
   @protected
   FfiFolderInfo dco_decode_box_autoadd_ffi_folder_info(dynamic raw);
@@ -114,6 +122,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiAppInfo dco_decode_ffi_app_info(dynamic raw);
 
   @protected
+  FfiArchiveFormat dco_decode_ffi_archive_format(dynamic raw);
+
+  @protected
+  FfiArchiveInspection dco_decode_ffi_archive_inspection(dynamic raw);
+
+  @protected
+  FfiArchiveIssue dco_decode_ffi_archive_issue(dynamic raw);
+
+  @protected
   FfiCapacityStatus dco_decode_ffi_capacity_status(dynamic raw);
 
   @protected
@@ -129,7 +146,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiCompactionPlan dco_decode_ffi_compaction_plan(dynamic raw);
 
   @protected
+  FfiCompressionLevel dco_decode_ffi_compression_level(dynamic raw);
+
+  @protected
   FfiConflictInfo dco_decode_ffi_conflict_info(dynamic raw);
+
+  @protected
+  FfiConflictMode dco_decode_ffi_conflict_mode(dynamic raw);
+
+  @protected
+  FfiCreateArchiveRequest dco_decode_ffi_create_archive_request(dynamic raw);
+
+  @protected
+  FfiCreateArchiveResult dco_decode_ffi_create_archive_result(dynamic raw);
 
   @protected
   FfiDeleteReport dco_decode_ffi_delete_report(dynamic raw);
@@ -154,6 +183,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiExportResult dco_decode_ffi_export_result(dynamic raw);
+
+  @protected
+  FfiExtractRequest dco_decode_ffi_extract_request(dynamic raw);
+
+  @protected
+  FfiExtractResult dco_decode_ffi_extract_result(dynamic raw);
 
   @protected
   FfiFileProblem dco_decode_ffi_file_problem(dynamic raw);
@@ -274,6 +309,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
+  List<FfiArchiveIssue> dco_decode_list_ffi_archive_issue(dynamic raw);
 
   @protected
   List<FfiCaseTwin> dco_decode_list_ffi_case_twin(dynamic raw);
@@ -466,12 +504,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  FfiCreateArchiveRequest sse_decode_box_autoadd_ffi_create_archive_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FfiDeleteReport sse_decode_box_autoadd_ffi_delete_report(
     SseDeserializer deserializer,
   );
 
   @protected
   FfiExportResult sse_decode_box_autoadd_ffi_export_result(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiExtractRequest sse_decode_box_autoadd_ffi_extract_request(
     SseDeserializer deserializer,
   );
 
@@ -538,6 +586,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiAppInfo sse_decode_ffi_app_info(SseDeserializer deserializer);
 
   @protected
+  FfiArchiveFormat sse_decode_ffi_archive_format(SseDeserializer deserializer);
+
+  @protected
+  FfiArchiveInspection sse_decode_ffi_archive_inspection(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiArchiveIssue sse_decode_ffi_archive_issue(SseDeserializer deserializer);
+
+  @protected
   FfiCapacityStatus sse_decode_ffi_capacity_status(
     SseDeserializer deserializer,
   );
@@ -557,7 +616,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  FfiCompressionLevel sse_decode_ffi_compression_level(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FfiConflictInfo sse_decode_ffi_conflict_info(SseDeserializer deserializer);
+
+  @protected
+  FfiConflictMode sse_decode_ffi_conflict_mode(SseDeserializer deserializer);
+
+  @protected
+  FfiCreateArchiveRequest sse_decode_ffi_create_archive_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiCreateArchiveResult sse_decode_ffi_create_archive_result(
+    SseDeserializer deserializer,
+  );
 
   @protected
   FfiDeleteReport sse_decode_ffi_delete_report(SseDeserializer deserializer);
@@ -582,6 +659,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiExportResult sse_decode_ffi_export_result(SseDeserializer deserializer);
+
+  @protected
+  FfiExtractRequest sse_decode_ffi_extract_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiExtractResult sse_decode_ffi_extract_result(SseDeserializer deserializer);
 
   @protected
   FfiFileProblem sse_decode_ffi_file_problem(SseDeserializer deserializer);
@@ -708,6 +793,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
+  List<FfiArchiveIssue> sse_decode_list_ffi_archive_issue(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<FfiCaseTwin> sse_decode_list_ffi_case_twin(SseDeserializer deserializer);
@@ -957,6 +1047,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_ffi_create_archive_request(
+    FfiCreateArchiveRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_ffi_delete_report(
     FfiDeleteReport self,
     SseSerializer serializer,
@@ -965,6 +1061,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ffi_export_result(
     FfiExportResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_extract_request(
+    FfiExtractRequest self,
     SseSerializer serializer,
   );
 
@@ -1041,6 +1143,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_ffi_app_info(FfiAppInfo self, SseSerializer serializer);
 
   @protected
+  void sse_encode_ffi_archive_format(
+    FfiArchiveFormat self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_archive_inspection(
+    FfiArchiveInspection self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_archive_issue(
+    FfiArchiveIssue self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_ffi_capacity_status(
     FfiCapacityStatus self,
     SseSerializer serializer,
@@ -1065,8 +1185,32 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_ffi_compression_level(
+    FfiCompressionLevel self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_ffi_conflict_info(
     FfiConflictInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_conflict_mode(
+    FfiConflictMode self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_create_archive_request(
+    FfiCreateArchiveRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_create_archive_result(
+    FfiCreateArchiveResult self,
     SseSerializer serializer,
   );
 
@@ -1103,6 +1247,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_ffi_export_result(
     FfiExportResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_extract_request(
+    FfiExtractRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_extract_result(
+    FfiExtractResult self,
     SseSerializer serializer,
   );
 
@@ -1282,6 +1438,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_ffi_archive_issue(
+    List<FfiArchiveIssue> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_ffi_case_twin(

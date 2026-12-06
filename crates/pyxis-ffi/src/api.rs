@@ -9,13 +9,14 @@
 //!   `flutter_rust_bridge`'s worker pool.
 
 use crate::dto::{
-    FfiAddResult, FfiAppInfo, FfiCapacityStatus, FfiCheckResult, FfiCheckView, FfiCompactionPlan,
-    FfiDeleteResult, FfiEntryList, FfiError, FfiEstimate, FfiExportResult, FfiFolderInfo,
-    FfiItemRef, FfiMainThreadLag, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPlatformInfo,
-    FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiSalvageView,
-    FfiSaveResult, FfiSettingsInput, FfiSettingsView, FfiStrengthChoices, FfiTagChange,
-    FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes,
-    PyxisEvent,
+    FfiAddResult, FfiAppInfo, FfiArchiveInspection, FfiCapacityStatus, FfiCheckResult,
+    FfiCheckView, FfiCompactionPlan, FfiCreateArchiveRequest, FfiCreateArchiveResult,
+    FfiDeleteResult, FfiEntryList, FfiError, FfiEstimate, FfiExportResult, FfiExtractRequest,
+    FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMoveResult, FfiOpRequest,
+    FfiOpResult, FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus,
+    FfiRekeyResult, FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView,
+    FfiStrengthChoices, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo,
+    FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -466,6 +467,39 @@ impl PyxisHandle {
             .map_err(Into::into)
     }
 
+    // ---- In-vault archives (ZIP / 7z / RAR) --------------------------------
+
+    pub fn inspect_archive(
+        &self,
+        entry_id: String,
+        password: Option<String>,
+    ) -> Result<FfiArchiveInspection, FfiError> {
+        self.service
+            .inspect_archive(entry_id, password.map(zeroize::Zeroizing::new))
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn extract_archive(
+        &self,
+        request: FfiExtractRequest,
+    ) -> Result<FfiExtractResult, FfiError> {
+        self.service
+            .extract_archive(request.into())
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn create_archive(
+        &self,
+        request: FfiCreateArchiveRequest,
+    ) -> Result<FfiCreateArchiveResult, FfiError> {
+        self.service
+            .create_archive(request.into())
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
     pub fn tags_add(&self, items: Vec<FfiItemRef>, tag: String) -> Result<FfiTagChange, FfiError> {
         self.service
             .tags_add(items.into_iter().map(Into::into).collect(), tag)
@@ -777,6 +811,40 @@ mod tests {
             .unwrap();
         app.unlock("test-passphrase-123".into()).unwrap();
         assert_eq!(app.list_entries().unwrap().entries.len(), 1);
+
+        // Archive round-trip over FFI (7z with encrypted headers).
+        let packed = app
+            .create_archive(FfiCreateArchiveRequest {
+                items: vec![FfiItemRef::Entry {
+                    id: entry.id.clone(),
+                }],
+                dest_folder: String::new(),
+                archive_name: "ffi_pack".into(),
+                format: crate::dto::FfiArchiveFormat::SevenZ,
+                level: crate::dto::FfiCompressionLevel::Fast,
+                password: Some("ffi-arch-pw".into()),
+                encrypt_headers: true,
+                delete_originals: false,
+            })
+            .unwrap();
+        assert_eq!(packed.files_archived, 1);
+        assert_eq!(packed.name, "ffi_pack.7z");
+
+        let insp = app.inspect_archive(packed.entry_id.clone(), None).unwrap();
+        assert!(insp.encrypted);
+        assert!(insp.header_encrypted);
+
+        let ext = app
+            .extract_archive(FfiExtractRequest {
+                entry_id: packed.entry_id,
+                dest_folder: "Restored".into(),
+                create_subfolder: true,
+                password: Some("ffi-arch-pw".into()),
+                conflict_mode: crate::dto::FfiConflictMode::KeepBoth,
+                delete_archive: false,
+            })
+            .unwrap();
+        assert_eq!(ext.extracted_files, 1);
 
         app.shutdown();
     }

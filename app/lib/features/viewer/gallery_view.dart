@@ -53,6 +53,7 @@ class VaultGalleryView extends StatefulWidget {
     required this.items,
     this.onOpenImage,
     this.onOpenVideo,
+    this.onOpenArchive,
   });
 
   final PyxisAppController app;
@@ -60,6 +61,7 @@ class VaultGalleryView extends StatefulWidget {
   final List<BrowserItem> items;
   final void Function(FfiEntryInfo entry)? onOpenImage;
   final void Function(FfiEntryInfo entry)? onOpenVideo;
+  final void Function(FfiEntryInfo entry)? onOpenArchive;
 
   @override
   State<VaultGalleryView> createState() => _VaultGalleryViewState();
@@ -134,6 +136,8 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
       widget.onOpenImage?.call(entry);
     } else if (entry.kind == 'video') {
       widget.onOpenVideo?.call(entry);
+    } else if (entry.kind == 'archive' && widget.onOpenArchive != null) {
+      widget.onOpenArchive!(entry);
     } else {
       widget.browser.toggleSelect(item.selectionKey);
     }
@@ -599,6 +603,7 @@ class _TileThumb extends StatelessWidget {
         media != null && (entry.kind == 'image' || entry.kind == 'video');
 
     if (!canThumb) {
+      final isArchive = entry.kind == 'archive';
       return Container(
         color: PyxisColors.panel2,
         alignment: Alignment.center,
@@ -607,9 +612,11 @@ class _TileThumb extends StatelessWidget {
               ? 'film'
               : entry.kind == 'image'
                   ? 'image'
-                  : 'file',
+                  : isArchive
+                      ? 'archive'
+                      : 'file',
           size: iconSize,
-          color: PyxisColors.muted,
+          color: isArchive ? PyxisColors.accent : PyxisColors.muted,
         ),
       );
     }

@@ -95,6 +95,69 @@ class FfiAppInfo {
           configFile == other.configFile;
 }
 
+enum FfiArchiveFormat { zip, sevenZ, rar }
+
+class FfiArchiveInspection {
+  final FfiArchiveFormat format;
+  final bool encrypted;
+  final bool headerEncrypted;
+  final BigInt entryCount;
+  final BigInt totalUncompressedBytes;
+  final List<String> sampleNames;
+  final bool truncatedSample;
+
+  const FfiArchiveInspection({
+    required this.format,
+    required this.encrypted,
+    required this.headerEncrypted,
+    required this.entryCount,
+    required this.totalUncompressedBytes,
+    required this.sampleNames,
+    required this.truncatedSample,
+  });
+
+  @override
+  int get hashCode =>
+      format.hashCode ^
+      encrypted.hashCode ^
+      headerEncrypted.hashCode ^
+      entryCount.hashCode ^
+      totalUncompressedBytes.hashCode ^
+      sampleNames.hashCode ^
+      truncatedSample.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiArchiveInspection &&
+          runtimeType == other.runtimeType &&
+          format == other.format &&
+          encrypted == other.encrypted &&
+          headerEncrypted == other.headerEncrypted &&
+          entryCount == other.entryCount &&
+          totalUncompressedBytes == other.totalUncompressedBytes &&
+          sampleNames == other.sampleNames &&
+          truncatedSample == other.truncatedSample;
+}
+
+class FfiArchiveIssue {
+  final String name;
+  final String reason;
+
+  const FfiArchiveIssue({required this.name, required this.reason});
+
+  @override
+  int get hashCode => name.hashCode ^ reason.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiArchiveIssue &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          reason == other.reason;
+}
+
 class FfiCapacityStatus {
   final int pageSize;
   final int pageCount;
@@ -274,6 +337,8 @@ class FfiCompactionPlan {
           freedBytes == other.freedBytes;
 }
 
+enum FfiCompressionLevel { store, fast, normal, max }
+
 class FfiConflictInfo {
   final String from;
   final String target;
@@ -300,6 +365,102 @@ class FfiConflictInfo {
           target == other.target &&
           kind == other.kind &&
           canReplace == other.canReplace;
+}
+
+enum FfiConflictMode { keepBoth, skip, replace }
+
+class FfiCreateArchiveRequest {
+  final List<FfiItemRef> items;
+  final String destFolder;
+  final String archiveName;
+  final FfiArchiveFormat format;
+  final FfiCompressionLevel level;
+  final String? password;
+  final bool encryptHeaders;
+  final bool deleteOriginals;
+
+  const FfiCreateArchiveRequest({
+    required this.items,
+    required this.destFolder,
+    required this.archiveName,
+    required this.format,
+    required this.level,
+    this.password,
+    required this.encryptHeaders,
+    required this.deleteOriginals,
+  });
+
+  @override
+  int get hashCode =>
+      items.hashCode ^
+      destFolder.hashCode ^
+      archiveName.hashCode ^
+      format.hashCode ^
+      level.hashCode ^
+      password.hashCode ^
+      encryptHeaders.hashCode ^
+      deleteOriginals.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiCreateArchiveRequest &&
+          runtimeType == other.runtimeType &&
+          items == other.items &&
+          destFolder == other.destFolder &&
+          archiveName == other.archiveName &&
+          format == other.format &&
+          level == other.level &&
+          password == other.password &&
+          encryptHeaders == other.encryptHeaders &&
+          deleteOriginals == other.deleteOriginals;
+}
+
+class FfiCreateArchiveResult {
+  final String entryId;
+  final String name;
+  final FfiArchiveFormat format;
+  final BigInt size;
+  final BigInt filesArchived;
+  final BigInt foldersArchived;
+  final BigInt originalsDeleted;
+  final bool cancelled;
+
+  const FfiCreateArchiveResult({
+    required this.entryId,
+    required this.name,
+    required this.format,
+    required this.size,
+    required this.filesArchived,
+    required this.foldersArchived,
+    required this.originalsDeleted,
+    required this.cancelled,
+  });
+
+  @override
+  int get hashCode =>
+      entryId.hashCode ^
+      name.hashCode ^
+      format.hashCode ^
+      size.hashCode ^
+      filesArchived.hashCode ^
+      foldersArchived.hashCode ^
+      originalsDeleted.hashCode ^
+      cancelled.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiCreateArchiveResult &&
+          runtimeType == other.runtimeType &&
+          entryId == other.entryId &&
+          name == other.name &&
+          format == other.format &&
+          size == other.size &&
+          filesArchived == other.filesArchived &&
+          foldersArchived == other.foldersArchived &&
+          originalsDeleted == other.originalsDeleted &&
+          cancelled == other.cancelled;
 }
 
 class FfiDeleteReport {
@@ -526,6 +687,92 @@ class FfiExportResult {
           skipped == other.skipped &&
           renamed == other.renamed &&
           cancelled == other.cancelled;
+}
+
+class FfiExtractRequest {
+  final String entryId;
+  final String destFolder;
+  final bool createSubfolder;
+  final String? password;
+  final FfiConflictMode conflictMode;
+  final bool deleteArchive;
+
+  const FfiExtractRequest({
+    required this.entryId,
+    required this.destFolder,
+    required this.createSubfolder,
+    this.password,
+    required this.conflictMode,
+    required this.deleteArchive,
+  });
+
+  @override
+  int get hashCode =>
+      entryId.hashCode ^
+      destFolder.hashCode ^
+      createSubfolder.hashCode ^
+      password.hashCode ^
+      conflictMode.hashCode ^
+      deleteArchive.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiExtractRequest &&
+          runtimeType == other.runtimeType &&
+          entryId == other.entryId &&
+          destFolder == other.destFolder &&
+          createSubfolder == other.createSubfolder &&
+          password == other.password &&
+          conflictMode == other.conflictMode &&
+          deleteArchive == other.deleteArchive;
+}
+
+class FfiExtractResult {
+  final FfiArchiveFormat format;
+  final String destFolder;
+  final BigInt extractedFiles;
+  final BigInt createdFolders;
+  final List<FfiArchiveIssue> skipped;
+  final List<FfiArchiveIssue> failed;
+  final bool cancelled;
+  final bool archiveDeleted;
+
+  const FfiExtractResult({
+    required this.format,
+    required this.destFolder,
+    required this.extractedFiles,
+    required this.createdFolders,
+    required this.skipped,
+    required this.failed,
+    required this.cancelled,
+    required this.archiveDeleted,
+  });
+
+  @override
+  int get hashCode =>
+      format.hashCode ^
+      destFolder.hashCode ^
+      extractedFiles.hashCode ^
+      createdFolders.hashCode ^
+      skipped.hashCode ^
+      failed.hashCode ^
+      cancelled.hashCode ^
+      archiveDeleted.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiExtractResult &&
+          runtimeType == other.runtimeType &&
+          format == other.format &&
+          destFolder == other.destFolder &&
+          extractedFiles == other.extractedFiles &&
+          createdFolders == other.createdFolders &&
+          skipped == other.skipped &&
+          failed == other.failed &&
+          cancelled == other.cancelled &&
+          archiveDeleted == other.archiveDeleted;
 }
 
 class FfiFileProblem {

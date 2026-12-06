@@ -3,6 +3,10 @@
 //! No keys, passphrases, vault handles, or plaintext paths outside user-chosen
 //! vault/export destinations appear in outbound DTOs.
 
+use pyxis_service::archive::{
+    ArchiveFormat, ArchiveInspection, ArchiveIssue, CompressionLevel, ConflictMode,
+    CreateArchiveRequest, CreateArchiveResult, ExtractRequest, ExtractResult,
+};
 use pyxis_service::config::ContainerGrow;
 use pyxis_service::contain::{
     CapacityStatus, CheckView, CompactionPlanDto, HealthyView, IssueView, PartialView, SalvageView,
@@ -1204,6 +1208,215 @@ impl From<MainThreadLag> for FfiMainThreadLag {
             worst_ms: v.worst_ms,
             waiting_ms: v.waiting_ms,
             events: v.events,
+        }
+    }
+}
+
+// ---- In-vault archives (ZIP / 7z / RAR) ------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfiArchiveFormat {
+    Zip,
+    SevenZ,
+    Rar,
+}
+
+impl From<ArchiveFormat> for FfiArchiveFormat {
+    fn from(v: ArchiveFormat) -> Self {
+        match v {
+            ArchiveFormat::Zip => Self::Zip,
+            ArchiveFormat::SevenZ => Self::SevenZ,
+            ArchiveFormat::Rar => Self::Rar,
+        }
+    }
+}
+
+impl From<FfiArchiveFormat> for ArchiveFormat {
+    fn from(v: FfiArchiveFormat) -> Self {
+        match v {
+            FfiArchiveFormat::Zip => Self::Zip,
+            FfiArchiveFormat::SevenZ => Self::SevenZ,
+            FfiArchiveFormat::Rar => Self::Rar,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfiCompressionLevel {
+    Store,
+    Fast,
+    Normal,
+    Max,
+}
+
+impl From<FfiCompressionLevel> for CompressionLevel {
+    fn from(v: FfiCompressionLevel) -> Self {
+        match v {
+            FfiCompressionLevel::Store => Self::Store,
+            FfiCompressionLevel::Fast => Self::Fast,
+            FfiCompressionLevel::Normal => Self::Normal,
+            FfiCompressionLevel::Max => Self::Max,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfiConflictMode {
+    KeepBoth,
+    Skip,
+    Replace,
+}
+
+impl From<FfiConflictMode> for ConflictMode {
+    fn from(v: FfiConflictMode) -> Self {
+        match v {
+            FfiConflictMode::KeepBoth => Self::KeepBoth,
+            FfiConflictMode::Skip => Self::Skip,
+            FfiConflictMode::Replace => Self::Replace,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiArchiveIssue {
+    pub name: String,
+    pub reason: String,
+}
+
+impl From<ArchiveIssue> for FfiArchiveIssue {
+    fn from(v: ArchiveIssue) -> Self {
+        Self {
+            name: v.name,
+            reason: v.reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiArchiveInspection {
+    pub format: FfiArchiveFormat,
+    pub encrypted: bool,
+    pub header_encrypted: bool,
+    pub entry_count: u64,
+    pub total_uncompressed_bytes: u64,
+    pub sample_names: Vec<String>,
+    pub truncated_sample: bool,
+}
+
+impl From<ArchiveInspection> for FfiArchiveInspection {
+    fn from(v: ArchiveInspection) -> Self {
+        Self {
+            format: v.format.into(),
+            encrypted: v.encrypted,
+            header_encrypted: v.header_encrypted,
+            entry_count: v.entry_count as u64,
+            total_uncompressed_bytes: v.total_uncompressed_bytes,
+            sample_names: v.sample_names,
+            truncated_sample: v.truncated_sample,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiExtractRequest {
+    pub entry_id: String,
+    pub dest_folder: String,
+    pub create_subfolder: bool,
+    pub password: Option<String>,
+    pub conflict_mode: FfiConflictMode,
+    pub delete_archive: bool,
+}
+
+impl From<FfiExtractRequest> for ExtractRequest {
+    fn from(v: FfiExtractRequest) -> Self {
+        Self {
+            entry_id: v.entry_id,
+            dest_folder: v.dest_folder,
+            create_subfolder: v.create_subfolder,
+            password: v.password.map(zeroize::Zeroizing::new),
+            conflict_mode: v.conflict_mode.into(),
+            delete_archive: v.delete_archive,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiExtractResult {
+    pub format: FfiArchiveFormat,
+    pub dest_folder: String,
+    pub extracted_files: u64,
+    pub created_folders: u64,
+    pub skipped: Vec<FfiArchiveIssue>,
+    pub failed: Vec<FfiArchiveIssue>,
+    pub cancelled: bool,
+    pub archive_deleted: bool,
+}
+
+impl From<ExtractResult> for FfiExtractResult {
+    fn from(v: ExtractResult) -> Self {
+        Self {
+            format: v.format.into(),
+            dest_folder: v.dest_folder,
+            extracted_files: v.extracted_files as u64,
+            created_folders: v.created_folders as u64,
+            skipped: v.skipped.into_iter().map(Into::into).collect(),
+            failed: v.failed.into_iter().map(Into::into).collect(),
+            cancelled: v.cancelled,
+            archive_deleted: v.archive_deleted,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiCreateArchiveRequest {
+    pub items: Vec<FfiItemRef>,
+    pub dest_folder: String,
+    pub archive_name: String,
+    pub format: FfiArchiveFormat,
+    pub level: FfiCompressionLevel,
+    pub password: Option<String>,
+    pub encrypt_headers: bool,
+    pub delete_originals: bool,
+}
+
+impl From<FfiCreateArchiveRequest> for CreateArchiveRequest {
+    fn from(v: FfiCreateArchiveRequest) -> Self {
+        Self {
+            items: v.items.into_iter().map(Into::into).collect(),
+            dest_folder: v.dest_folder,
+            archive_name: v.archive_name,
+            format: v.format.into(),
+            level: v.level.into(),
+            password: v.password.map(zeroize::Zeroizing::new),
+            encrypt_headers: v.encrypt_headers,
+            delete_originals: v.delete_originals,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiCreateArchiveResult {
+    pub entry_id: String,
+    pub name: String,
+    pub format: FfiArchiveFormat,
+    pub size: u64,
+    pub files_archived: u64,
+    pub folders_archived: u64,
+    pub originals_deleted: u64,
+    pub cancelled: bool,
+}
+
+impl From<CreateArchiveResult> for FfiCreateArchiveResult {
+    fn from(v: CreateArchiveResult) -> Self {
+        Self {
+            entry_id: v.entry_id,
+            name: v.name,
+            format: v.format.into(),
+            size: v.size,
+            files_archived: v.files_archived as u64,
+            folders_archived: v.folders_archived as u64,
+            originals_deleted: v.originals_deleted as u64,
+            cancelled: v.cancelled,
         }
     }
 }

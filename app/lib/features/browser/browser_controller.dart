@@ -476,4 +476,70 @@ class BrowserController extends ChangeNotifier {
       if (msg.isNotEmpty) setToast(msg);
     }
   }
+
+  // ---- In-vault archives (ZIP / 7z / RAR) --------------------------------
+
+  Future<FfiArchiveInspection> inspectArchive(
+    String entryId, {
+    String? password,
+  }) {
+    app.autoLock.recordActivity();
+    return app.backend.inspectArchive(entryId, password: password);
+  }
+
+  Future<FfiCreateArchiveResult> createArchive(FfiCreateArchiveRequest request) async {
+    app.clearError();
+    app.autoLock.recordActivity();
+    try {
+      final res = await app.backend.createArchive(request);
+      app.progress = null;
+      if (!res.cancelled) {
+        clearSelection();
+        await app.refreshVault();
+        final deletedSuffix = res.originalsDeleted > BigInt.zero
+            ? ' · deleted ${plural(res.originalsDeleted.toInt(), 'original')}'
+            : '';
+        setToast(
+          'Created "${res.name}" (${formatSize(res.size.toInt())}, '
+          '${plural(res.filesArchived.toInt(), 'file')})$deletedSuffix.',
+        );
+      } else {
+        setToast('Compression cancelled.');
+      }
+      return res;
+    } catch (e) {
+      app.progress = null;
+      rethrow;
+    }
+  }
+
+  Future<FfiExtractResult> extractArchive(FfiExtractRequest request) async {
+    app.clearError();
+    app.autoLock.recordActivity();
+    try {
+      final res = await app.backend.extractArchive(request);
+      app.progress = null;
+      clearSelection();
+      await app.refreshVault();
+      if (res.cancelled) {
+        setToast(
+          'Extraction cancelled (${plural(res.extractedFiles.toInt(), 'file')} extracted).',
+        );
+      } else {
+        final destLabel = res.destFolder.isEmpty ? 'vault root' : '"${res.destFolder}/"';
+        final skippedSuffix = res.skipped.isNotEmpty
+            ? ' (${res.skipped.length} skipped)'
+            : '';
+        final deletedSuffix = res.archiveDeleted ? ' · archive deleted' : '';
+        setToast(
+          'Extracted ${plural(res.extractedFiles.toInt(), 'file')} into '
+          '$destLabel$skippedSuffix$deletedSuffix.',
+        );
+      }
+      return res;
+    } catch (e) {
+      app.progress = null;
+      rethrow;
+    }
+  }
 }

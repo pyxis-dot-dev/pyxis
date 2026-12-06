@@ -1,0 +1,1309 @@
+//! Secure in-vault archive compression and extraction (`.zip`, `.7z`, `.rar`)
+//! with password support.
+//!
+//! Security invariants:
+//! - Pure Rust (`unsafe_code = "forbid"`).
+//! - Zero plaintext temporary files on disk: vault entries stream directly via
+//!   [`VaultEntryReader`], and archive output / extracted members use
+//!   [`ArchiveScratch`] (`Zeroizing` RAM <= 32 MiB, ephemeral-key
+//!   XChaCha20-Poly1305 encrypted scratch pages > 32 MiB).
+//! - Passwords are held in `Zeroizing<String>`, never logged or stored.
+//! - Hostile archive defenses: zip-slip / traversal rejection, symlink &
+//!   special-node skipping, entry-count/depth/size/ratio/decoder-memory caps,
+//!   and immediate cancellation on Cancel or vault Lock.
+
+pub mod guard;
+pub mod rar_codec;
+pub mod reader;
+pub mod scratch;
+pub mod sevenz_codec;
+pub mod zip_codec;
+
+use self::guard::{
+    ArchiveLimits, CopyAbort, ExtractBudget, clean_archive_filename, copy_bounded,
+    sanitize_member_path,
+};
+use self::reader::VaultEntryReader;
+use self::scratch::{ArchiveScratch, cleanup_stale_scratch_files};
+use crate::errors::AppError;
+use crate::files::{ItemRef, sources};
+use crate::{AppService, Session, import, media, parse_id};
+use pyxis_core::container::{EntryKind, ListedEntry};
+use pyxis_core::ops::{self, Source};
+use pyxis_core::store;
+use pyxis_core::vault::{EntryId, clean_entry_path};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use zeroize::Zeroizing;
+
+/// Maximum number of preview entry names returned by [`AppService::inspect_archive`].
+pub const SAMPLE_NAME_LIMIT: usize = 200;
+
+/// Supported archive formats inside the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchiveFormat {
+    Zip,
+    #[serde(rename = "7z")]
+    SevenZ,
+    Rar,
+}
+
+impl ArchiveFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+            Self::Rar => "rar",
+        }
+    }
+
+    pub fn from_ext(ext: &str) -> Option<Self> {
+        match ext.to_ascii_lowercase().as_str() {
+            "zip" => Some(Self::Zip),
+            "7z" => Some(Self::SevenZ),
+            "rar" => Some(Self::Rar),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let ext = media::extension(name)?;
+        Self::from_ext(&ext)
+    }
+
+    /// Sniffs the format from the archive's leading magic bytes.
+    pub fn from_magic(head: &[u8]) -> Option<Self> {
+        if head.len() >= 4
+            && (&head[..4] == b"PK\x03\x04"
+                || &head[..4] == b"PK\x05\x06"
+                || &head[..4] == b"PK\x07\x08")
+        {
+            return Some(Self::Zip);
+        }
+        if head.len() >= 6 && &head[..6] == b"7z\xBC\xAF\x27\x1C" {
+            return Some(Self::SevenZ);
+        }
+        if head.len() >= 7
+            && (&head[..7] == b"Rar!\x1A\x07\x00"
+                || (head.len() >= 8 && &head[..8] == b"Rar!\x1A\x07\x01\x00"))
+        {
+            return Some(Self::Rar);
+        }
+        None
+    }
+}
+
+/// Compression strength for creating archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompressionLevel {
+    Store,
+    Fast,
+    #[default]
+    Normal,
+    Max,
+}
+
+/// How to handle an extracted file whose destination name already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConflictMode {
+    #[default]
+    KeepBoth,
+    Skip,
+    Replace,
+}
+
+/// Metadata preview returned by [`AppService::inspect_archive`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveInspection {
+    pub format: ArchiveFormat,
+    pub encrypted: bool,
+    pub header_encrypted: bool,
+    pub entry_count: usize,
+    pub total_uncompressed_bytes: u64,
+    pub sample_names: Vec<String>,
+    pub truncated_sample: bool,
+}
+
+/// One skipped or failed member reported in [`ExtractResult`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveIssue {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Parameters for [`AppService::extract_archive`].
+#[derive(Debug, Clone)]
+pub struct ExtractRequest {
+    pub entry_id: String,
+    pub dest_folder: String,
+    pub create_subfolder: bool,
+    pub password: Option<Zeroizing<String>>,
+    pub conflict_mode: ConflictMode,
+    pub delete_archive: bool,
+}
+
+/// Outcome of [`AppService::extract_archive`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractResult {
+    pub format: ArchiveFormat,
+    pub dest_folder: String,
+    pub extracted_files: usize,
+    pub created_folders: usize,
+    pub skipped: Vec<ArchiveIssue>,
+    pub failed: Vec<ArchiveIssue>,
+    pub cancelled: bool,
+    pub archive_deleted: bool,
+}
+
+/// Parameters for [`AppService::create_archive`].
+#[derive(Debug, Clone)]
+pub struct CreateArchiveRequest {
+    pub items: Vec<ItemRef>,
+    pub dest_folder: String,
+    pub archive_name: String,
+    pub format: ArchiveFormat,
+    pub level: CompressionLevel,
+    pub password: Option<Zeroizing<String>>,
+    pub encrypt_headers: bool,
+    pub delete_originals: bool,
+}
+
+/// Outcome of [`AppService::create_archive`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateArchiveResult {
+    pub entry_id: String,
+    pub name: String,
+    pub format: ArchiveFormat,
+    pub size: u64,
+    pub files_archived: usize,
+    pub folders_archived: usize,
+    pub originals_deleted: usize,
+    pub cancelled: bool,
+}
+
+/// One vault file or explicit empty folder collected for archive creation.
+#[derive(Debug, Clone)]
+pub struct SourceItem {
+    pub archive_path: String,
+    pub entry: Option<(EntryId, u64)>,
+}
+
+/// Shared extraction sink used by all three codecs.
+pub struct ExtractContext<'a> {
+    service: &'a AppService,
+    session: Arc<Session>,
+    dest_root: String,
+    conflict_mode: ConflictMode,
+    spill_dir: PathBuf,
+    budget: ExtractBudget,
+    existing_files: HashMap<String, EntryId>,
+    existing_folders: HashSet<String>,
+    created_folders_set: HashSet<String>,
+    pub extracted_files: usize,
+    pub created_folders: usize,
+    pub skipped: Vec<ArchiveIssue>,
+    pub failed: Vec<ArchiveIssue>,
+    total_items: usize,
+    done_items: usize,
+}
+
+impl<'a> ExtractContext<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        service: &'a AppService,
+        session: Arc<Session>,
+        dest_root: String,
+        conflict_mode: ConflictMode,
+        spill_dir: PathBuf,
+        limits: ArchiveLimits,
+        compressed_read: Arc<AtomicU64>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, AppError> {
+        let listed = session.container_list()?;
+        let mut existing_files = HashMap::new();
+        let mut existing_folders = HashSet::new();
+        for e in listed {
+            if let Some(folder) = folder_entry_path(&e) {
+                if !folder.is_empty() {
+                    record_folder_ancestors(folder, &mut existing_folders);
+                }
+            } else {
+                let parent = ops::parent(&e.name);
+                if !parent.is_empty() {
+                    record_folder_ancestors(parent, &mut existing_folders);
+                }
+                existing_files.insert(e.name, e.id);
+            }
+        }
+        let closed = Arc::clone(&session.closed);
+        Ok(Self {
+            service,
+            session,
+            dest_root,
+            conflict_mode,
+            spill_dir,
+            budget: ExtractBudget {
+                limits,
+                total_extracted: 0,
+                compressed_read,
+                cancel,
+                closed,
+            },
+            existing_files,
+            existing_folders,
+            created_folders_set: HashSet::new(),
+            extracted_files: 0,
+            created_folders: 0,
+            skipped: Vec::new(),
+            failed: Vec::new(),
+            total_items: 0,
+            done_items: 0,
+        })
+    }
+
+    pub fn limits(&self) -> ArchiveLimits {
+        self.budget.limits
+    }
+
+    pub fn compressed_read(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.budget.compressed_read)
+    }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.budget.cancel)
+    }
+
+    pub fn closed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.budget.closed)
+    }
+
+    pub fn spill_dir(&self) -> &Path {
+        &self.spill_dir
+    }
+
+    pub fn set_total_items(&mut self, total: usize) {
+        self.total_items = total;
+        self.service
+            .emit_progress(format!("Extracting (0/{total})…"), 0, total.max(1) as u64);
+    }
+
+    pub fn advance_progress(&mut self) {
+        self.done_items += 1;
+        let total = self.total_items.max(self.done_items).max(1);
+        self.service.emit_progress(
+            format!("Extracting ({}/{total})…", self.done_items),
+            self.done_items as u64,
+            total as u64,
+        );
+    }
+
+    pub fn check_active(&self) -> Result<(), AppError> {
+        if self.budget.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        if self.budget.cancel.load(Ordering::SeqCst) {
+            return Err(AppError::from("Cancelled."));
+        }
+        Ok(())
+    }
+
+    pub fn note_skipped(&mut self, raw_name: &str, reason: &str) {
+        self.skipped.push(ArchiveIssue {
+            name: raw_name.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+
+    pub fn commit_dir(&mut self, raw_name: &str) -> Result<(), AppError> {
+        self.check_active()?;
+        let rel = match sanitize_member_path(raw_name, self.budget.limits.max_depth) {
+            Ok(p) => p,
+            Err(reason) => {
+                self.note_skipped(raw_name, reason);
+                return Ok(());
+            }
+        };
+        let target = ops::join(&self.dest_root, &rel);
+        if self.existing_files.contains_key(&target) {
+            self.note_skipped(raw_name, "a file with that name already exists");
+            return Ok(());
+        }
+        if self.existing_folders.contains(&target) || self.created_folders_set.contains(&target) {
+            return Ok(());
+        }
+        let clean =
+            clean_entry_path(&target).ok_or_else(|| AppError::from("Unsafe folder path."))?;
+        match self.session.container_mkdir(&clean) {
+            Ok(_) => {
+                record_folder_ancestors(&clean, &mut self.existing_folders);
+                self.created_folders_set.insert(clean);
+                self.created_folders += 1;
+                Ok(())
+            }
+            Err(err) => {
+                if err.code == "vault-full" || err.code == "locked" {
+                    return Err(err);
+                }
+                self.failed.push(ArchiveIssue {
+                    name: raw_name.to_string(),
+                    reason: err.message,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    pub fn commit_reader(&mut self, raw_name: &str, reader: &mut dyn Read) -> Result<(), AppError> {
+        self.check_active()?;
+        let rel = match sanitize_member_path(raw_name, self.budget.limits.max_depth) {
+            Ok(p) => p,
+            Err(reason) => {
+                self.note_skipped(raw_name, reason);
+                return Ok(());
+            }
+        };
+
+        let mut scratch = ArchiveScratch::with_threshold(
+            self.spill_dir.clone(),
+            self.budget.limits.max_member_bytes,
+            self.budget.limits.spill_threshold_bytes,
+        );
+        match copy_bounded(reader, &mut scratch, &mut self.budget) {
+            Ok(_) => {}
+            Err(CopyAbort::Locked) => return Err(AppError::locked()),
+            Err(CopyAbort::Cancelled) => return Err(AppError::from("Cancelled.")),
+            Err(
+                abort @ (CopyAbort::MemberTooLarge
+                | CopyAbort::TotalTooLarge
+                | CopyAbort::CompressionBomb),
+            ) => return Err(AppError::from(abort.message())),
+            Err(CopyAbort::Io(e)) => {
+                let msg = e.to_string();
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("password")
+                    || lower.contains("decrypt")
+                    || lower.contains("authentication")
+                {
+                    return Err(AppError::from("Wrong archive password."));
+                }
+                return Err(AppError::from(format!("Archive read failed: {msg}")));
+            }
+        }
+
+        self.commit_scratch(&rel, &mut scratch)
+    }
+
+    pub fn commit_scratch(
+        &mut self,
+        rel_path: &str,
+        scratch: &mut ArchiveScratch,
+    ) -> Result<(), AppError> {
+        self.check_active()?;
+        let desired = ops::join(&self.dest_root, rel_path);
+        let desired =
+            clean_entry_path(&desired).ok_or_else(|| AppError::from("Unsafe file path."))?;
+
+        // Refuse if a folder sits at the exact file path or a file blocks a parent folder.
+        if self.existing_folders.contains(&desired) {
+            self.note_skipped(rel_path, "a folder with that name already exists");
+            return Ok(());
+        }
+        let parent = ops::parent(&desired);
+        if !parent.is_empty() && self.existing_files.contains_key(parent) {
+            self.note_skipped(rel_path, "a file blocks this folder path");
+            return Ok(());
+        }
+
+        let final_name = if let Some(&existing_id) = self.existing_files.get(&desired) {
+            match self.conflict_mode {
+                ConflictMode::Skip => {
+                    self.note_skipped(rel_path, "already exists");
+                    return Ok(());
+                }
+                ConflictMode::Replace => {
+                    self.session.container_delete(&existing_id)?;
+                    self.existing_files.remove(&desired);
+                    desired
+                }
+                ConflictMode::KeepBoth => {
+                    find_free_entry_name(&desired, &self.existing_files, &self.existing_folders)
+                }
+            }
+        } else {
+            desired
+        };
+
+        let size = scratch.len();
+        scratch
+            .rewind_for_read()
+            .map_err(|e| AppError::from(e.to_string()))?;
+        let new_id = self
+            .session
+            .container_add_from_reader(&final_name, size, scratch)?;
+
+        let final_parent = ops::parent(&final_name);
+        if !final_parent.is_empty() {
+            record_folder_ancestors(final_parent, &mut self.existing_folders);
+        }
+        self.existing_files.insert(final_name, new_id);
+        self.extracted_files += 1;
+        Ok(())
+    }
+}
+
+fn folder_entry_path(e: &ListedEntry) -> Option<&str> {
+    if e.kind == EntryKind::Folder {
+        Some(e.name.as_str())
+    } else if ops::is_folder_marker(&e.name) {
+        Some(ops::parent(&e.name))
+    } else {
+        None
+    }
+}
+
+fn record_folder_ancestors(folder: &str, set: &mut HashSet<String>) {
+    let mut cur = folder;
+    while !cur.is_empty() {
+        set.insert(cur.to_string());
+        cur = ops::parent(cur);
+    }
+}
+
+fn find_free_entry_name(
+    desired: &str,
+    files: &HashMap<String, EntryId>,
+    folders: &HashSet<String>,
+) -> String {
+    let parent = ops::parent(desired);
+    let leaf = ops::leaf(desired);
+    for n in 2..=100_000u32 {
+        let candidate = ops::join(parent, &ops::with_number(leaf, n));
+        if !files.contains_key(&candidate) && !folders.contains(&candidate) {
+            return candidate;
+        }
+    }
+    desired.to_string()
+}
+
+fn find_free_folder_name(
+    parent: &str,
+    stem: &str,
+    files: &HashSet<String>,
+    folders: &HashSet<String>,
+) -> String {
+    let base = ops::join(parent, stem);
+    if !files.contains(&base) && !folders.contains(&base) {
+        return base;
+    }
+    for n in 2..=100_000u32 {
+        let candidate = ops::join(parent, &format!("{stem} ({n})"));
+        if !files.contains(&candidate) && !folders.contains(&candidate) {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn archive_stem(name: &str) -> String {
+    let leaf = ops::leaf(name);
+    let stem = match leaf.rfind('.') {
+        Some(dot) if dot > 0 => &leaf[..dot],
+        _ => leaf,
+    };
+    let clean = stem.trim();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "Extracted".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+fn detect_entry_format(
+    session: &Session,
+    id: &EntryId,
+    name: &str,
+) -> Result<ArchiveFormat, AppError> {
+    let head = session.container_read_range(id, 0, 16)?;
+    let by_magic = ArchiveFormat::from_magic(&head);
+    let by_ext = ArchiveFormat::from_name(name);
+
+    match (by_magic, by_ext) {
+        (Some(m), Some(e)) if m == e => Ok(m),
+        (Some(m), None) => Ok(m),
+        (Some(m), Some(_)) => Ok(m),
+        (None, Some(_)) => Err(AppError::from(
+            "This file does not have a valid ZIP, 7z, or RAR archive header.",
+        )),
+        (None, None) => Err(AppError::from(
+            "Unsupported archive format. Supported formats are ZIP, 7z, and RAR.",
+        )),
+    }
+}
+
+/// Collects vault files and explicit empty folders for archiving, stripping the
+/// common parent prefix so archive member paths stay clean and relative.
+fn collect_archive_sources(
+    session: &Session,
+    srcs: &[Source],
+    max_entries: usize,
+) -> Result<(Vec<SourceItem>, usize, usize), AppError> {
+    let listed = session.container_list()?;
+    let by_id: HashMap<EntryId, (String, u64, bool)> = listed
+        .iter()
+        .map(|e| {
+            (
+                e.id,
+                (e.name.clone(), e.size, folder_entry_path(e).is_some()),
+            )
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut files_count = 0usize;
+    let mut folders_count = 0usize;
+
+    for src in srcs {
+        match src {
+            Source::Entry(id) => {
+                let Some((name, size, is_folder)) = by_id.get(id) else {
+                    return Err(AppError::from("Selected file no longer exists."));
+                };
+                if *is_folder {
+                    continue;
+                }
+                let leaf = ops::leaf(name).to_string();
+                let mut rel = leaf.clone();
+                if seen_paths.contains(&rel) {
+                    for n in 2..=100_000u32 {
+                        let cand = ops::with_number(&leaf, n);
+                        if !seen_paths.contains(&cand) {
+                            rel = cand;
+                            break;
+                        }
+                    }
+                }
+                seen_paths.insert(rel.clone());
+                out.push(SourceItem {
+                    archive_path: rel,
+                    entry: Some((*id, *size)),
+                });
+                files_count += 1;
+            }
+            Source::Folder(folder_path) => {
+                let prefix = format!("{folder_path}/");
+                let root_leaf = ops::leaf(folder_path);
+                let mut had_any_file = false;
+                let mut explicit_empty_dirs: Vec<String> = Vec::new();
+
+                for e in &listed {
+                    if let Some(dir_path) = folder_entry_path(e) {
+                        if let Some(sub) = dir_path.strip_prefix(&prefix) {
+                            let rel = if sub.is_empty() {
+                                root_leaf.to_string()
+                            } else {
+                                format!("{root_leaf}/{sub}")
+                            };
+                            explicit_empty_dirs.push(rel);
+                        }
+                        continue;
+                    }
+                    let Some(rest) = e.name.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    had_any_file = true;
+                    let rel = format!("{root_leaf}/{rest}");
+                    if seen_paths.insert(rel.clone()) {
+                        out.push(SourceItem {
+                            archive_path: rel,
+                            entry: Some((e.id, e.size)),
+                        });
+                        files_count += 1;
+                    }
+                    if out.len() > max_entries {
+                        return Err(AppError::from(format!(
+                            "Selection has too many items (maximum is {max_entries})."
+                        )));
+                    }
+                }
+
+                for dir_rel in explicit_empty_dirs {
+                    let dir_prefix = format!("{dir_rel}/");
+                    let has_child = seen_paths.iter().any(|p| p.starts_with(&dir_prefix));
+                    if !has_child && seen_paths.insert(dir_rel.clone()) {
+                        out.push(SourceItem {
+                            archive_path: dir_rel,
+                            entry: None,
+                        });
+                        folders_count += 1;
+                    }
+                }
+                if !had_any_file && seen_paths.insert(root_leaf.to_string()) {
+                    out.push(SourceItem {
+                        archive_path: root_leaf.to_string(),
+                        entry: None,
+                    });
+                    folders_count += 1;
+                }
+            }
+        }
+        if out.len() > max_entries {
+            return Err(AppError::from(format!(
+                "Selection has too many items (maximum is {max_entries})."
+            )));
+        }
+    }
+
+    if out.is_empty() {
+        return Err(AppError::from("Nothing selected to compress."));
+    }
+    Ok((out, files_count, folders_count))
+}
+
+impl AppService {
+    /// Directory where ephemeral encrypted archive scratch files spill if > 32 MiB.
+    pub(crate) fn archive_scratch_dir(&self) -> PathBuf {
+        let base = self
+            .providers
+            .paths
+            .app_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("pyxis"));
+        let dir = base.join("scratch");
+        cleanup_stale_scratch_files(&dir);
+        dir
+    }
+
+    /// Inspects a vault archive (`.zip`, `.7z`, or `.rar`) without extracting it.
+    pub fn inspect_archive(
+        &self,
+        entry_id: String,
+        password: Option<Zeroizing<String>>,
+    ) -> Result<ArchiveInspection, AppError> {
+        self.inspect_archive_with_limits(entry_id, password, ArchiveLimits::default())
+    }
+
+    pub(crate) fn inspect_archive_with_limits(
+        &self,
+        entry_id: String,
+        password: Option<Zeroizing<String>>,
+        limits: ArchiveLimits,
+    ) -> Result<ArchiveInspection, AppError> {
+        let id = parse_id(&entry_id)?;
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        let (name, size) = session.container_meta(&id)?;
+        let format = detect_entry_format(&session, &id, &name)?;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        let reader = VaultEntryReader::new(session, id, size, cancel, bytes_read);
+
+        let res = catch_unwind(AssertUnwindSafe(move || match format {
+            ArchiveFormat::Zip => zip_codec::inspect(reader, limits),
+            ArchiveFormat::SevenZ => {
+                sevenz_codec::inspect(reader, password.as_deref().map(String::as_str), limits)
+            }
+            ArchiveFormat::Rar => {
+                rar_codec::inspect(reader, password.as_deref().map(String::as_bytes), limits)
+            }
+        }));
+        match res {
+            Ok(inner) => inner,
+            Err(_) => Err(AppError::from(
+                "This archive appears damaged and could not be inspected safely.",
+            )),
+        }
+    }
+
+    /// Extracts a vault archive directly into the unlocked vault (zero plaintext on disk).
+    pub fn extract_archive(&self, req: ExtractRequest) -> Result<ExtractResult, AppError> {
+        self.extract_archive_with_limits(req, ArchiveLimits::default())
+    }
+
+    pub(crate) fn extract_archive_with_limits(
+        &self,
+        req: ExtractRequest,
+        limits: ArchiveLimits,
+    ) -> Result<ExtractResult, AppError> {
+        self.ensure_not_rekeying()?;
+        if !req.dest_folder.is_empty() {
+            import::check_prefix(&req.dest_folder)?;
+        }
+        let id = parse_id(&req.entry_id)?;
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        session.require_mutable()?;
+        let (name, size) = session.container_meta(&id)?;
+        let format = detect_entry_format(&session, &id, &name)?;
+
+        let cancel = self.reset_cancel();
+        let compressed_read = Arc::new(AtomicU64::new(0));
+        let spill_dir = self.archive_scratch_dir();
+
+        // Compute extraction root folder (optionally creating an auto-numbered subfolder).
+        let dest_root = if req.create_subfolder {
+            let listed = session.container_list()?;
+            let mut files = HashSet::new();
+            let mut folders = HashSet::new();
+            for e in listed {
+                if let Some(folder) = folder_entry_path(&e) {
+                    record_folder_ancestors(folder, &mut folders);
+                } else {
+                    files.insert(e.name.clone());
+                    record_folder_ancestors(ops::parent(&e.name), &mut folders);
+                }
+            }
+            let stem = archive_stem(&name);
+            let folder = find_free_folder_name(&req.dest_folder, &stem, &files, &folders);
+            session.container_mkdir(&folder)?;
+            folder
+        } else {
+            req.dest_folder.clone()
+        };
+
+        let reader = VaultEntryReader::new(
+            Arc::clone(&session),
+            id,
+            size,
+            Arc::clone(&cancel),
+            Arc::clone(&compressed_read),
+        );
+
+        let mut ctx = ExtractContext::new(
+            self,
+            Arc::clone(&session),
+            dest_root.clone(),
+            req.conflict_mode,
+            spill_dir,
+            limits,
+            compressed_read,
+            Arc::clone(&cancel),
+        )?;
+
+        let pw = req.password;
+        let run = catch_unwind(AssertUnwindSafe(|| match format {
+            ArchiveFormat::Zip => {
+                zip_codec::extract(reader, pw.as_deref().map(String::as_bytes), &mut ctx)
+            }
+            ArchiveFormat::SevenZ => {
+                sevenz_codec::extract(reader, pw.as_deref().map(String::as_str), &mut ctx)
+            }
+            ArchiveFormat::Rar => {
+                rar_codec::extract(reader, pw.as_deref().map(String::as_bytes), &mut ctx)
+            }
+        }));
+
+        // Clear progress bar on finish/cancel/error.
+        self.emit_progress(String::new(), 0, 0);
+
+        let outcome = match run {
+            Ok(res) => res,
+            Err(_) => Err(AppError::from(
+                "This archive appears damaged and could not be extracted safely.",
+            )),
+        };
+
+        let cancelled = match outcome {
+            Ok(()) => false,
+            Err(err) if err.message == "Cancelled." => true,
+            Err(err) => return Err(err),
+        };
+
+        let mut archive_deleted = false;
+        if req.delete_archive
+            && !cancelled
+            && ctx.failed.is_empty()
+            && (ctx.extracted_files > 0 || ctx.created_folders > 0)
+            && !session.closed.load(Ordering::SeqCst)
+            && session.container_delete(&id).is_ok()
+        {
+            archive_deleted = true;
+        }
+
+        Ok(ExtractResult {
+            format,
+            dest_folder: dest_root,
+            extracted_files: ctx.extracted_files,
+            created_folders: ctx.created_folders,
+            skipped: ctx.skipped,
+            failed: ctx.failed,
+            cancelled,
+            archive_deleted,
+        })
+    }
+
+    /// Creates a new `.zip`, `.7z`, or `.rar` archive directly inside the vault.
+    pub fn create_archive(
+        &self,
+        req: CreateArchiveRequest,
+    ) -> Result<CreateArchiveResult, AppError> {
+        self.create_archive_with_limits(req, ArchiveLimits::default())
+    }
+
+    pub(crate) fn create_archive_with_limits(
+        &self,
+        req: CreateArchiveRequest,
+        limits: ArchiveLimits,
+    ) -> Result<CreateArchiveResult, AppError> {
+        self.ensure_not_rekeying()?;
+        if !req.dest_folder.is_empty() {
+            import::check_prefix(&req.dest_folder)?;
+        }
+        let leaf_name =
+            clean_archive_filename(&req.archive_name, req.format.ext()).map_err(AppError::from)?;
+        let srcs = sources(&req.items)?;
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        session.require_mutable()?;
+
+        let (source_items, files_archived, folders_archived) =
+            collect_archive_sources(&session, &srcs, limits.max_entries)?;
+
+        // Pick a non-clashing destination entry name inside `dest_folder`.
+        let listed = session.container_list()?;
+        let mut existing_files = HashMap::new();
+        let mut existing_folders = HashSet::new();
+        for e in listed {
+            if let Some(folder) = folder_entry_path(&e) {
+                record_folder_ancestors(folder, &mut existing_folders);
+            } else {
+                record_folder_ancestors(ops::parent(&e.name), &mut existing_folders);
+                existing_files.insert(e.name, e.id);
+            }
+        }
+        let desired = ops::join(&req.dest_folder, &leaf_name);
+        let final_name =
+            if existing_files.contains_key(&desired) || existing_folders.contains(&desired) {
+                find_free_entry_name(&desired, &existing_files, &existing_folders)
+            } else {
+                desired
+            };
+
+        let cancel = self.reset_cancel();
+        let spill_dir = self.archive_scratch_dir();
+        let mut scratch = ArchiveScratch::with_threshold(
+            spill_dir,
+            limits.max_create_bytes,
+            limits.spill_threshold_bytes,
+        );
+
+        self.emit_progress(
+            format!("Compressing (0/{})…", source_items.len()),
+            0,
+            source_items.len().max(1) as u64,
+        );
+
+        let pw = req.password;
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            let mut on_progress = |done: usize, total: usize| {
+                self.emit_progress(
+                    format!("Compressing ({done}/{total})…"),
+                    done as u64,
+                    total.max(1) as u64,
+                );
+            };
+            match req.format {
+                ArchiveFormat::Zip => zip_codec::create(
+                    &session,
+                    &source_items,
+                    req.level,
+                    pw.as_ref(),
+                    &cancel,
+                    &mut scratch,
+                    &mut on_progress,
+                ),
+                ArchiveFormat::SevenZ => sevenz_codec::create(
+                    &session,
+                    &source_items,
+                    req.level,
+                    pw.as_ref(),
+                    req.encrypt_headers,
+                    &cancel,
+                    &mut scratch,
+                    &mut on_progress,
+                ),
+                ArchiveFormat::Rar => rar_codec::create(
+                    &session,
+                    &source_items,
+                    req.level,
+                    pw.as_ref(),
+                    req.encrypt_headers,
+                    &cancel,
+                    &mut scratch,
+                    &mut on_progress,
+                ),
+            }
+        }));
+
+        let outcome = match run {
+            Ok(res) => res,
+            Err(_) => {
+                self.emit_progress(String::new(), 0, 0);
+                return Err(AppError::from("Archive compression failed unexpectedly."));
+            }
+        };
+
+        match outcome {
+            Ok(()) => {}
+            Err(err) if err.message == "Cancelled." => {
+                self.emit_progress(String::new(), 0, 0);
+                return Ok(CreateArchiveResult {
+                    entry_id: String::new(),
+                    name: final_name,
+                    format: req.format,
+                    size: 0,
+                    files_archived: 0,
+                    folders_archived: 0,
+                    originals_deleted: 0,
+                    cancelled: true,
+                });
+            }
+            Err(err) => {
+                self.emit_progress(String::new(), 0, 0);
+                return Err(err);
+            }
+        }
+
+        if session.closed.load(Ordering::SeqCst) {
+            self.emit_progress(String::new(), 0, 0);
+            return Err(AppError::locked());
+        }
+        if cancel.load(Ordering::SeqCst) {
+            self.emit_progress(String::new(), 0, 0);
+            return Ok(CreateArchiveResult {
+                entry_id: String::new(),
+                name: final_name,
+                format: req.format,
+                size: 0,
+                files_archived: 0,
+                folders_archived: 0,
+                originals_deleted: 0,
+                cancelled: true,
+            });
+        }
+
+        self.emit_progress("Saving archive to vault…".into(), 1, 1);
+        let archive_size = scratch.len();
+        scratch
+            .rewind_for_read()
+            .map_err(|e| AppError::from(e.to_string()))?;
+        let new_id = session.container_add_from_reader(&final_name, archive_size, &mut scratch)?;
+        drop(scratch);
+
+        // Only delete originals inside the vault AFTER the new archive is durably committed.
+        let mut originals_deleted = 0usize;
+        if req.delete_originals
+            && !session.closed.load(Ordering::SeqCst)
+            && let Ok(del) = self.fm_delete(req.items)
+        {
+            originals_deleted = del.deleted;
+        }
+
+        self.emit_progress(String::new(), 0, 0);
+
+        Ok(CreateArchiveResult {
+            entry_id: store::to_hex(&new_id),
+            name: final_name,
+            format: req.format,
+            size: archive_size,
+            files_archived,
+            folders_archived,
+            originals_deleted,
+            cancelled: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::{HostProviders, StaticPathsProvider};
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    fn unlocked_service() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppService>) {
+        let cfg = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let providers = HostProviders {
+            paths: Arc::new(StaticPathsProvider {
+                config_dir: Some(cfg.path().to_path_buf()),
+                data_dir: Some(cfg.path().to_path_buf()),
+            }),
+            ..HostProviders::default()
+        };
+        let svc = AppService::new(providers);
+        *crate::guard(&svc.pending) = Some(vault.path().to_path_buf());
+        svc.create_vault(
+            "archive-test-pass".into(),
+            None,
+            Some("low".into()),
+            Some(4096),
+            Some(512),
+        )
+        .unwrap();
+        (cfg, vault, svc)
+    }
+
+    fn add_bytes(svc: &AppService, name: &str, data: &[u8]) -> String {
+        let s = svc.current_session().unwrap();
+        let mut cursor = Cursor::new(data);
+        let id = s
+            .container_add_from_reader(name, data.len() as u64, &mut cursor)
+            .unwrap();
+        store::to_hex(&id)
+    }
+
+    fn read_by_name(svc: &AppService, name: &str) -> Vec<u8> {
+        let s = svc.current_session().unwrap();
+        let entry = s
+            .container_list()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("missing vault entry {name}"));
+        s.container_read(&entry.id).unwrap()
+    }
+
+    #[test]
+    fn round_trip_zip_7z_and_rar_plain_and_password_encrypted() {
+        let (_cfg, _vault, svc) = unlocked_service();
+        let hello = b"Hello from Pyxis encrypted vault! \xF0\x9F\x94\x90".repeat(200);
+        let nested = b"Nested subfolder payload bytes 0123456789".repeat(120);
+        let empty = b"";
+
+        let id1 = add_bytes(&svc, "notes.txt", &hello);
+        let _id2 = add_bytes(&svc, "Trip/day1/journal.txt", &nested);
+        let id3 = add_bytes(&svc, "empty.bin", empty);
+
+        let items = vec![
+            ItemRef::Entry { id: id1 },
+            ItemRef::Folder {
+                path: "Trip".into(),
+            },
+            ItemRef::Entry { id: id3 },
+        ];
+
+        for (format, pw) in [
+            (ArchiveFormat::Zip, None),
+            (ArchiveFormat::Zip, Some("zip-secret-pass!")),
+            (ArchiveFormat::SevenZ, None),
+            (ArchiveFormat::SevenZ, Some("7z-secret-pass!")),
+            (ArchiveFormat::Rar, None),
+            (ArchiveFormat::Rar, Some("rar-secret-pass!")),
+        ] {
+            let label = format!(
+                "bundle_{}_{}",
+                format.ext(),
+                if pw.is_some() { "enc" } else { "plain" }
+            );
+            let created = svc
+                .create_archive(CreateArchiveRequest {
+                    items: items.clone(),
+                    dest_folder: String::new(),
+                    archive_name: label.clone(),
+                    format,
+                    level: CompressionLevel::Fast,
+                    password: pw.map(|p| Zeroizing::new(p.to_string())),
+                    encrypt_headers: true,
+                    delete_originals: false,
+                })
+                .unwrap();
+
+            assert!(!created.cancelled);
+            assert_eq!(created.format, format);
+            assert_eq!(created.files_archived, 3);
+            assert!(created.size > 0);
+            assert!(created.name.ends_with(&format!(".{}", format.ext())));
+
+            // Inspect without password first.
+            let insp = svc.inspect_archive(created.entry_id.clone(), None).unwrap();
+            assert_eq!(insp.format, format);
+            if pw.is_some() {
+                assert!(insp.encrypted, "{label} should report encrypted");
+                if format != ArchiveFormat::Zip {
+                    assert!(
+                        insp.header_encrypted,
+                        "{label} should encrypt headers for {:?}",
+                        format
+                    );
+                }
+                // Wrong password must fail cleanly.
+                let wrong = svc.extract_archive(ExtractRequest {
+                    entry_id: created.entry_id.clone(),
+                    dest_folder: "WrongOut".into(),
+                    create_subfolder: true,
+                    password: Some(Zeroizing::new("definitely-wrong-pw".into())),
+                    conflict_mode: ConflictMode::KeepBoth,
+                    delete_archive: false,
+                });
+                assert!(wrong.is_err(), "{label} accepted wrong password!");
+            } else {
+                assert!(!insp.encrypted);
+                assert_eq!(insp.entry_count, 3);
+            }
+
+            // Extract with the right password into a clean folder.
+            let out_parent = format!("Out_{label}");
+            let extracted = svc
+                .extract_archive(ExtractRequest {
+                    entry_id: created.entry_id.clone(),
+                    dest_folder: out_parent.clone(),
+                    create_subfolder: true,
+                    password: pw.map(|p| Zeroizing::new(p.to_string())),
+                    conflict_mode: ConflictMode::KeepBoth,
+                    delete_archive: false,
+                })
+                .unwrap();
+
+            assert!(!extracted.cancelled);
+            assert!(
+                extracted.skipped.is_empty(),
+                "{label} skipped: {:?}",
+                extracted.skipped
+            );
+            assert!(
+                extracted.failed.is_empty(),
+                "{label} failed: {:?}",
+                extracted.failed
+            );
+            assert_eq!(extracted.extracted_files, 3, "{label}");
+
+            let root = &extracted.dest_folder;
+            assert_eq!(read_by_name(&svc, &format!("{root}/notes.txt")), hello);
+            assert_eq!(
+                read_by_name(&svc, &format!("{root}/Trip/day1/journal.txt")),
+                nested
+            );
+            assert_eq!(read_by_name(&svc, &format!("{root}/empty.bin")), empty);
+        }
+    }
+
+    #[test]
+    fn zip_slip_symlink_and_bomb_are_blocked() {
+        let (_cfg, _vault, svc) = unlocked_service();
+
+        // Craft a malicious ZIP with traversal, symlink, and one valid file.
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.start_file("C:\\Windows\\evil.dll", opts).unwrap();
+            zw.write_all(b"evil2").unwrap();
+            zw.add_symlink("link.txt", "/etc/passwd", opts).unwrap();
+            zw.start_file("safe/good.txt", opts).unwrap();
+            zw.write_all(b"harmless").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_id = add_bytes(&svc, "hostile.zip", buf.get_ref());
+        let res = svc
+            .extract_archive(ExtractRequest {
+                entry_id: zip_id,
+                dest_folder: "Quarantine".into(),
+                create_subfolder: true,
+                password: None,
+                conflict_mode: ConflictMode::KeepBoth,
+                delete_archive: false,
+            })
+            .unwrap();
+        assert_eq!(res.extracted_files, 1);
+        assert_eq!(res.skipped.len(), 3);
+        assert_eq!(
+            read_by_name(&svc, &format!("{}/safe/good.txt", res.dest_folder)),
+            b"harmless"
+        );
+
+        // Craft a tiny high-ratio zero-filled ZIP bomb (256 KiB of zeros -> ~300 bytes).
+        let mut bomb = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut bomb);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("bomb.bin", opts).unwrap();
+            zw.write_all(&vec![0u8; 512 * 1024]).unwrap();
+            zw.finish().unwrap();
+        }
+        let bomb_id = add_bytes(&svc, "bomb.zip", bomb.get_ref());
+        let tight = ArchiveLimits {
+            ratio_check_min_bytes: 32 * 1024,
+            max_expansion_ratio: 50,
+            ..ArchiveLimits::default()
+        };
+        let err = svc
+            .extract_archive_with_limits(
+                ExtractRequest {
+                    entry_id: bomb_id,
+                    dest_folder: "BombOut".into(),
+                    create_subfolder: true,
+                    password: None,
+                    conflict_mode: ConflictMode::KeepBoth,
+                    delete_archive: false,
+                },
+                tight,
+            )
+            .unwrap_err();
+        assert!(
+            err.message.to_ascii_lowercase().contains("bomb")
+                || err.message.to_ascii_lowercase().contains("ratio"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn delete_originals_and_delete_archive_work_only_after_commit() {
+        let (_cfg, _vault, svc) = unlocked_service();
+        let id = add_bytes(&svc, "secret.txt", b"delete-after-pack-me");
+
+        let created = svc
+            .create_archive(CreateArchiveRequest {
+                items: vec![ItemRef::Entry { id }],
+                dest_folder: String::new(),
+                archive_name: "packed".into(),
+                format: ArchiveFormat::SevenZ,
+                level: CompressionLevel::Fast,
+                password: Some(Zeroizing::new("pw123456".into())),
+                encrypt_headers: true,
+                delete_originals: true,
+            })
+            .unwrap();
+        assert_eq!(created.originals_deleted, 1);
+
+        let s = svc.current_session().unwrap();
+        assert!(
+            s.container_list()
+                .unwrap()
+                .iter()
+                .all(|e| e.name != "secret.txt")
+        );
+
+        let extracted = svc
+            .extract_archive(ExtractRequest {
+                entry_id: created.entry_id,
+                dest_folder: String::new(),
+                create_subfolder: false,
+                password: Some(Zeroizing::new("pw123456".into())),
+                conflict_mode: ConflictMode::KeepBoth,
+                delete_archive: true,
+            })
+            .unwrap();
+        assert!(extracted.archive_deleted);
+        assert_eq!(read_by_name(&svc, "secret.txt"), b"delete-after-pack-me");
+        assert!(
+            s.container_list()
+                .unwrap()
+                .iter()
+                .all(|e| e.name != "packed.7z")
+        );
+    }
+}

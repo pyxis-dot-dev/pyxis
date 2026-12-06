@@ -6,6 +6,7 @@ import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/browser/archive_dialogs.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/browser_dialogs.dart';
 import 'package:pyxis/features/browser/browser_sidebar.dart';
@@ -21,6 +22,7 @@ class VaultShell extends StatefulWidget {
     required this.browser,
     this.onOpenImage,
     this.onOpenVideo,
+    this.onOpenArchive,
     this.onStartSlideshow,
     this.onOpenSettings,
     this.onOpenContainerTools,
@@ -31,6 +33,7 @@ class VaultShell extends StatefulWidget {
   final BrowserController browser;
   final void Function(FfiEntryInfo entry)? onOpenImage;
   final void Function(FfiEntryInfo entry)? onOpenVideo;
+  final void Function(FfiEntryInfo entry)? onOpenArchive;
   final VoidCallback? onStartSlideshow;
   final VoidCallback? onOpenSettings;
   final VoidCallback? onOpenContainerTools;
@@ -78,6 +81,12 @@ class _VaultShellState extends State<VaultShell> {
       widget.onOpenImage?.call(entry);
     } else if (entry.kind == 'video') {
       widget.onOpenVideo?.call(entry);
+    } else if (entry.kind == 'archive') {
+      if (widget.onOpenArchive != null) {
+        widget.onOpenArchive!(entry);
+      } else {
+        unawaited(showExtractDialog(context, widget.browser, entry));
+      }
     } else {
       widget.browser.toggleSelect(item.selectionKey);
     }
@@ -523,6 +532,35 @@ class _VaultShellState extends State<VaultShell> {
                               showAddTagDialog(context, browser),
                             ),
                           ),
+                        if (!readOnly && browser.selectionCount >= 1)
+                          OutlinedButton.icon(
+                            icon: const PyxisIcon('archive', size: 14),
+                            label: const Text('Compress'),
+                            onPressed: () => unawaited(
+                              showCompressDialog(context, browser),
+                            ),
+                          ),
+                        if (!readOnly &&
+                            browser.selectionCount == 1 &&
+                            browser.selectedItems.length == 1 &&
+                            !browser.selectedItems.first.isFolder &&
+                            browser.selectedItems.first.entry!.kind == 'archive')
+                          OutlinedButton.icon(
+                            icon: const PyxisIcon('folder-up', size: 14),
+                            label: const Text('Extract'),
+                            onPressed: () {
+                              final selected = browser.selectedItems;
+                              if (selected.length == 1 && !selected.first.isFolder) {
+                                unawaited(
+                                  showExtractDialog(
+                                    context,
+                                    browser,
+                                    selected.first.entry!,
+                                  ),
+                                );
+                              }
+                            },
+                          ),
                         if (app.platformInfo.export_ || app.platformInfo.saveToDevice)
                           OutlinedButton.icon(
                             icon: const PyxisIcon('folder-up', size: 14),
@@ -699,6 +737,7 @@ class _DefaultItemList extends StatelessWidget {
             : switch (item.entry!.kind) {
                 'image' => 'image',
                 'video' => 'film',
+                'archive' => 'archive',
                 _ => 'file',
               };
         return ListTile(

@@ -71,6 +71,10 @@ abstract class PyxisBackend {
   Future<FfiDeleteResult> fmDelete(List<FfiItemRef> items);
   Future<FfiExportResult?> fmExport(List<FfiItemRef> items);
 
+  Future<FfiArchiveInspection> inspectArchive(String entryId, {String? password});
+  Future<FfiExtractResult> extractArchive(FfiExtractRequest request);
+  Future<FfiCreateArchiveResult> createArchive(FfiCreateArchiveRequest request);
+
   Future<FfiTagChange> tagsAdd(List<FfiItemRef> items, String tag);
   Future<FfiTagChange> tagsRemove(List<FfiItemRef> items, String tag);
   Future<FfiTagChange> tagsRename(String from, String to);
@@ -269,6 +273,18 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<FfiExportResult?> fmExport(List<FfiItemRef> items) =>
       _handle.fmExport(items: items);
+  @override
+  Future<FfiArchiveInspection> inspectArchive(
+    String entryId, {
+    String? password,
+  }) => _handle.inspectArchive(entryId: entryId, password: password);
+  @override
+  Future<FfiExtractResult> extractArchive(FfiExtractRequest request) =>
+      _handle.extractArchive(request: request);
+  @override
+  Future<FfiCreateArchiveResult> createArchive(
+    FfiCreateArchiveRequest request,
+  ) => _handle.createArchive(request: request);
   @override
   Future<FfiTagChange> tagsAdd(List<FfiItemRef> items, String tag) =>
       _handle.tagsAdd(items: items, tag: tag);

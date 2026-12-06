@@ -70,6 +70,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiCompactionPlan?> containerCompactionPlan();
 
+  Future<FfiCreateArchiveResult> createArchive({
+    required FfiCreateArchiveRequest request,
+  });
+
   Future<void> createVault({
     required String password,
     String? algorithm,
@@ -86,6 +90,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   void discardShared();
 
   Future<String?> exportEntry({required String id});
+
+  Future<FfiExtractResult> extractArchive({required FfiExtractRequest request});
 
   Future<FfiOpResult> fmApply({
     required FfiOpRequest request,
@@ -123,6 +129,11 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   });
 
   Future<FfiAddResult> importShared({required String prefix, bool? delete});
+
+  Future<FfiArchiveInspection> inspectArchive({
+    required String entryId,
+    String? password,
+  });
 
   Future<List<FfiEstimate>> kdfBenchmark();
 

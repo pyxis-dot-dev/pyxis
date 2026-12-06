@@ -1,0 +1,418 @@
+//! Pure-Rust RAR codec (`rars`: RAR5 AES-256 creation + RAR1.3/4/5/7 extraction).
+
+use super::guard::{
+    ArchiveLimits, CopyAbort, MAX_HEADER_BYTES, is_unix_special, is_unix_symlink,
+    sanitize_member_path,
+};
+use super::reader::VaultEntryReader;
+use super::scratch::ArchiveScratch;
+use super::{
+    ArchiveFormat, ArchiveInspection, CompressionLevel, ExtractContext, SAMPLE_NAME_LIMIT,
+    SourceItem,
+};
+use crate::{AppError, Session};
+use rars::{
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, EntryReader, EntrySource,
+    Error as RarError, ErrorKind as RarErrorKind, ExtractionDecision, ReadCancellation,
+    WriteCancellation, WriterResources,
+};
+use std::cell::RefCell;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use zeroize::Zeroizing;
+
+fn map_rar_error(err: RarError, had_password: bool) -> AppError {
+    match err.kind() {
+        RarErrorKind::PasswordRequired => AppError::from("This archive is password-protected."),
+        RarErrorKind::BadPassword => {
+            if had_password {
+                AppError::from("Wrong archive password.")
+            } else {
+                AppError::from("This archive is password-protected.")
+            }
+        }
+        RarErrorKind::Cancelled => AppError::from("Cancelled."),
+        RarErrorKind::ResourceLimit => {
+            AppError::from("Archive exceeded a safety resource limit (possible archive bomb).")
+        }
+        _ => {
+            let msg = err.to_string();
+            if msg.contains("Vault was locked") {
+                AppError::locked()
+            } else if msg.contains("Cancelled.") {
+                AppError::from("Cancelled.")
+            } else {
+                AppError::from(format!("RAR error: {msg}"))
+            }
+        }
+    }
+}
+
+fn build_read_options<'a>(
+    password: Option<&'a [u8]>,
+    cancel_token: &'a ReadCancellation,
+    limits: ArchiveLimits,
+) -> ArchiveReadOptions<'a> {
+    let mut opts = ArchiveReadOptions::with_optional_password(password)
+        .with_cancellation(cancel_token)
+        .with_max_header_count((limits.max_entries as u64).saturating_add(64))
+        .with_max_header_bytes(MAX_HEADER_BYTES)
+        .with_max_reader_workspace_bytes((limits.max_decoder_mem_kib as u64) * 1024);
+    opts.rar50_dictionary_size_limit = Some((limits.max_decoder_mem_kib as u64) * 1024);
+    opts.max_member_output_bytes = Some(limits.max_member_bytes);
+    opts.max_total_output_bytes = Some(limits.max_total_extract_bytes);
+    // Keep RAR3 arbitrary VM programs disabled (defense in depth).
+    opts.allow_rar3_vm_programs = false;
+    opts.threads = Some(1);
+    opts
+}
+
+pub fn inspect(
+    reader: VaultEntryReader,
+    password: Option<&[u8]>,
+    limits: ArchiveLimits,
+) -> Result<ArchiveInspection, AppError> {
+    let cancel_token = ReadCancellation::new();
+    let had_password = password.is_some_and(|p| !p.is_empty());
+    let opts = build_read_options(password.filter(|p| !p.is_empty()), &cancel_token, limits);
+
+    let archive = match ArchiveReader::read_reader_with_options(reader, opts) {
+        Ok(a) => a,
+        Err(err) if !had_password && err.kind() == RarErrorKind::PasswordRequired => {
+            return Ok(ArchiveInspection {
+                format: ArchiveFormat::Rar,
+                encrypted: true,
+                header_encrypted: true,
+                entry_count: 0,
+                total_uncompressed_bytes: 0,
+                sample_names: Vec::new(),
+                truncated_sample: false,
+            });
+        }
+        Err(err) => return Err(map_rar_error(err, had_password)),
+    };
+
+    let mut count = 0usize;
+    let mut encrypted = false;
+    let mut total_uncompressed: u64 = 0;
+    let mut sample_names = Vec::new();
+    let mut truncated_sample = false;
+
+    for member in archive.members() {
+        count += 1;
+        if count > limits.max_entries {
+            return Err(AppError::from(format!(
+                "Archive has too many entries (more than {}).",
+                limits.max_entries
+            )));
+        }
+        if member.meta.is_encrypted {
+            encrypted = true;
+        }
+        total_uncompressed = total_uncompressed.saturating_add(member.meta.unpacked_size);
+        if sample_names.len() < SAMPLE_NAME_LIMIT {
+            sample_names.push(member.meta.name_lossy());
+        } else {
+            truncated_sample = true;
+        }
+    }
+
+    Ok(ArchiveInspection {
+        format: ArchiveFormat::Rar,
+        encrypted,
+        header_encrypted: false,
+        entry_count: count,
+        total_uncompressed_bytes: total_uncompressed,
+        sample_names,
+        truncated_sample,
+    })
+}
+
+/// Captures one RAR member into `ArchiveScratch` while enforcing Pyxis's
+/// expansion-ratio, size, lock, and cancel budgets. Commits into the vault only
+/// when `rars` calls `flush()` after checksum verification succeeds.
+struct VerifiedRarMemberWriter {
+    rel_path: String,
+    scratch: ArchiveScratch,
+    member_written: u64,
+    total_extracted: Arc<AtomicU64>,
+    compressed_read: Arc<AtomicU64>,
+    limits: ArchiveLimits,
+    cancel: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    ready_slot: Rc<RefCell<Option<(String, ArchiveScratch)>>>,
+}
+
+impl Write for VerifiedRarMemberWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Vault was locked.",
+            ));
+        }
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled."));
+        }
+        let n = buf.len() as u64;
+        self.member_written = self
+            .member_written
+            .checked_add(n)
+            .ok_or_else(|| io::Error::other(CopyAbort::MemberTooLarge.message()))?;
+        if self.member_written > self.limits.max_member_bytes {
+            return Err(io::Error::other(CopyAbort::MemberTooLarge.message()));
+        }
+
+        let new_total = self
+            .total_extracted
+            .fetch_add(n, Ordering::Relaxed)
+            .saturating_add(n);
+        if new_total > self.limits.max_total_extract_bytes {
+            return Err(io::Error::other(CopyAbort::TotalTooLarge.message()));
+        }
+        if new_total >= self.limits.ratio_check_min_bytes {
+            let compressed = self.compressed_read.load(Ordering::Relaxed).max(1);
+            let allowed = compressed.saturating_mul(self.limits.max_expansion_ratio);
+            if new_total > allowed {
+                return Err(io::Error::other(CopyAbort::CompressionBomb.message()));
+            }
+        }
+
+        self.scratch.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.scratch.flush()?;
+        let empty =
+            ArchiveScratch::with_threshold(PathBuf::new(), 0, self.limits.spill_threshold_bytes);
+        let completed = std::mem::replace(&mut self.scratch, empty);
+        *self.ready_slot.borrow_mut() = Some((self.rel_path.clone(), completed));
+        Ok(())
+    }
+}
+
+pub fn extract(
+    reader: VaultEntryReader,
+    password: Option<&[u8]>,
+    ctx: &mut ExtractContext<'_>,
+) -> Result<(), AppError> {
+    let cancel_token = ReadCancellation::new();
+    let had_password = password.is_some_and(|p| !p.is_empty());
+    let limits = ctx.limits();
+    let opts = build_read_options(password.filter(|p| !p.is_empty()), &cancel_token, limits);
+
+    let archive = ArchiveReader::read_reader_with_options(reader, opts)
+        .map_err(|e| map_rar_error(e, had_password))?;
+
+    let count = archive.members().count();
+    if count > limits.max_entries {
+        return Err(AppError::from(format!(
+            "Archive has too many entries ({count}; maximum is {}).",
+            limits.max_entries
+        )));
+    }
+    ctx.set_total_items(count);
+
+    let ready_slot: Rc<RefCell<Option<(String, ArchiveScratch)>>> = Rc::new(RefCell::new(None));
+    let total_extracted = Arc::new(AtomicU64::new(0));
+    let compressed_read = ctx.compressed_read();
+    let cancel = ctx.cancel_flag();
+    let closed = ctx.closed_flag();
+    let spill_dir = ctx.spill_dir().to_path_buf();
+
+    let mut extract_opts =
+        build_read_options(password.filter(|p| !p.is_empty()), &cancel_token, limits);
+    // Allow skipping unsafe/symlink members in solid archives safely within our byte cap.
+    extract_opts.solid_skip_budget = Some(limits.max_total_extract_bytes);
+
+    let mut fatal: Option<AppError> = None;
+
+    let flush_pending = |ctx: &mut ExtractContext<'_>,
+                         slot: &Rc<RefCell<Option<(String, ArchiveScratch)>>>|
+     -> Result<(), AppError> {
+        if let Some((rel_path, mut scratch)) = slot.borrow_mut().take() {
+            ctx.commit_scratch(&rel_path, &mut scratch)?;
+            ctx.advance_progress();
+        }
+        Ok(())
+    };
+
+    let outcome = archive.extract_with_control(extract_opts, |member| {
+        if let Err(err) = flush_pending(ctx, &ready_slot) {
+            fatal = Some(err);
+            return Ok(ExtractionDecision::Stop);
+        }
+        if let Err(err) = ctx.check_active() {
+            cancel_token.cancel();
+            fatal = Some(err);
+            return Ok(ExtractionDecision::Stop);
+        }
+
+        let raw_name = member.meta.name_lossy();
+        if member.meta.is_redirection {
+            ctx.note_skipped(&raw_name, "link or redirection skipped for safety");
+            ctx.advance_progress();
+            return Ok(ExtractionDecision::Skip);
+        }
+        if member.meta.host_os == Some(1) || member.meta.host_os == Some(3) {
+            let mode = member.meta.file_attr as u32;
+            if is_unix_symlink(mode) {
+                ctx.note_skipped(&raw_name, "symbolic link skipped for safety");
+                ctx.advance_progress();
+                return Ok(ExtractionDecision::Skip);
+            }
+            if is_unix_special(mode) {
+                ctx.note_skipped(&raw_name, "special filesystem node skipped");
+                ctx.advance_progress();
+                return Ok(ExtractionDecision::Skip);
+            }
+        }
+
+        if member.meta.is_directory {
+            if let Err(err) = ctx.commit_dir(&raw_name) {
+                fatal = Some(err);
+                return Ok(ExtractionDecision::Stop);
+            }
+            ctx.advance_progress();
+            return Ok(ExtractionDecision::Skip);
+        }
+
+        if member.meta.is_encrypted && !had_password {
+            fatal = Some(AppError::from("This archive is password-protected."));
+            return Ok(ExtractionDecision::Stop);
+        }
+
+        let rel_path = match sanitize_member_path(&raw_name, limits.max_depth) {
+            Ok(p) => p,
+            Err(reason) => {
+                ctx.note_skipped(&raw_name, reason);
+                ctx.advance_progress();
+                return Ok(ExtractionDecision::Skip);
+            }
+        };
+
+        let scratch = ArchiveScratch::with_threshold(
+            spill_dir.clone(),
+            limits.max_member_bytes,
+            limits.spill_threshold_bytes,
+        );
+        let writer = VerifiedRarMemberWriter {
+            rel_path,
+            scratch,
+            member_written: 0,
+            total_extracted: Arc::clone(&total_extracted),
+            compressed_read: Arc::clone(&compressed_read),
+            limits,
+            cancel: Arc::clone(&cancel),
+            closed: Arc::clone(&closed),
+            ready_slot: Rc::clone(&ready_slot),
+        };
+        Ok(ExtractionDecision::Extract(Box::new(writer)))
+    });
+
+    if let Some(err) = fatal {
+        return Err(err);
+    }
+    outcome.map_err(|e| map_rar_error(e, had_password))?;
+    flush_pending(ctx, &ready_slot)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create(
+    session: &Arc<Session>,
+    sources: &[SourceItem],
+    level: CompressionLevel,
+    password: Option<&Zeroizing<String>>,
+    encrypt_headers: bool,
+    cancel: &Arc<AtomicBool>,
+    out: &mut ArchiveScratch,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<(), AppError> {
+    let pw_vec = password
+        .filter(|p| !p.is_empty())
+        .map(|p| p.as_bytes().to_vec());
+    let has_pw = pw_vec.is_some();
+
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .solid(false)
+        .password(pw_vec)
+        .header_encryption(has_pw && encrypt_headers);
+
+    match level {
+        CompressionLevel::Store => {
+            builder = builder.store(true);
+        }
+        CompressionLevel::Fast => {
+            builder = builder
+                .compression_level(Some(1))
+                .dictionary_size(Some(1024 * 1024));
+        }
+        CompressionLevel::Normal => {
+            builder = builder
+                .compression_level(Some(3))
+                .dictionary_size(Some(4 * 1024 * 1024));
+        }
+        CompressionLevel::Max => {
+            builder = builder
+                .compression_level(Some(5))
+                .dictionary_size(Some(8 * 1024 * 1024));
+        }
+    }
+
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let total = sources.len();
+
+    for (idx, item) in sources.iter().enumerate() {
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(AppError::from("Cancelled."));
+        }
+
+        let name_bytes = item.archive_path.as_bytes().to_vec();
+        match item.entry {
+            None => {
+                builder
+                    .add_directory(name_bytes, None, None)
+                    .map_err(|e| map_rar_error(e, has_pw))?;
+            }
+            Some((id, size)) => {
+                let s = Arc::clone(session);
+                let c = Arc::clone(cancel);
+                let br = Arc::clone(&bytes_read);
+                let source = EntrySource::from_opener(size, move || {
+                    let reader: Box<dyn EntryReader> = Box::new(VaultEntryReader::new(
+                        Arc::clone(&s),
+                        id,
+                        size,
+                        Arc::clone(&c),
+                        Arc::clone(&br),
+                    ));
+                    Ok(reader)
+                });
+                builder
+                    .add_source(name_bytes, source, None, None)
+                    .map_err(|e| map_rar_error(e, has_pw))?;
+            }
+        }
+        on_progress(idx + 1, total);
+    }
+
+    let write_cancel = WriteCancellation::new();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let mem_budget: u64 = 64 * 1024 * 1024;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let mem_budget: u64 = 128 * 1024 * 1024;
+    let resources = WriterResources::new(mem_budget).with_cancellation(write_cancel);
+    builder
+        .write_to(out, &resources, None)
+        .map_err(|e| map_rar_error(e, has_pw))?;
+
+    Ok(())
+}

@@ -151,6 +151,8 @@ pub fn mime_for(name: &str) -> &'static str {
         Some("pdf") => "application/pdf",
         Some("txt") => "text/plain",
         Some("zip") => "application/zip",
+        Some("7z") => "application/x-7z-compressed",
+        Some("rar") => "application/vnd.rar",
         _ => "application/octet-stream",
     }
 }

@@ -689,6 +689,109 @@ class FakePyxisBackend implements PyxisBackend {
     events: const ['app resumed'],
   );
 
+  FfiArchiveInspection? fakeArchiveInspection;
+  String? fakeArchivePassword;
+  FfiCreateArchiveRequest? lastCreateArchiveRequest;
+  FfiExtractRequest? lastExtractRequest;
+
+  @override
+  Future<FfiArchiveInspection> inspectArchive(
+    String entryId, {
+    String? password,
+  }) async {
+    if (fakeArchivePassword != null &&
+        password != null &&
+        password.isNotEmpty &&
+        password != fakeArchivePassword) {
+      throw const FfiError(
+        code: 'other',
+        message: 'Wrong archive password.',
+        hint: '',
+        detail: '',
+      );
+    }
+    if (fakeArchiveInspection != null) {
+      if (fakeArchiveInspection!.headerEncrypted &&
+          password != null &&
+          password == fakeArchivePassword) {
+        return FfiArchiveInspection(
+          format: fakeArchiveInspection!.format,
+          encrypted: true,
+          headerEncrypted: false,
+          entryCount: BigInt.from(2),
+          totalUncompressedBytes: BigInt.from(2048),
+          sampleNames: const ['doc.txt', 'photo.jpg'],
+          truncatedSample: false,
+        );
+      }
+      return fakeArchiveInspection!;
+    }
+    return FfiArchiveInspection(
+      format: FfiArchiveFormat.zip,
+      encrypted: false,
+      headerEncrypted: false,
+      entryCount: BigInt.from(2),
+      totalUncompressedBytes: BigInt.from(1024),
+      sampleNames: const ['a.txt', 'b.txt'],
+      truncatedSample: false,
+    );
+  }
+
+  @override
+  Future<FfiExtractResult> extractArchive(FfiExtractRequest request) async {
+    lastExtractRequest = request;
+    if (fakeArchivePassword != null &&
+        request.password != fakeArchivePassword) {
+      throw const FfiError(
+        code: 'other',
+        message: 'Wrong archive password.',
+        hint: '',
+        detail: '',
+      );
+    }
+    return FfiExtractResult(
+      format: fakeArchiveInspection?.format ?? FfiArchiveFormat.zip,
+      destFolder: request.createSubfolder
+          ? (request.destFolder.isEmpty
+              ? 'extracted'
+              : '${request.destFolder}/extracted')
+          : request.destFolder,
+      extractedFiles: BigInt.from(2),
+      createdFolders: BigInt.one,
+      skipped: const [],
+      failed: const [],
+      cancelled: false,
+      archiveDeleted: request.deleteArchive,
+    );
+  }
+
+  @override
+  Future<FfiCreateArchiveResult> createArchive(
+    FfiCreateArchiveRequest request,
+  ) async {
+    lastCreateArchiveRequest = request;
+    final ext = switch (request.format) {
+      FfiArchiveFormat.zip => 'zip',
+      FfiArchiveFormat.sevenZ => '7z',
+      FfiArchiveFormat.rar => 'rar',
+    };
+    final name = request.archiveName.endsWith('.$ext')
+        ? request.archiveName
+        : '${request.archiveName}.$ext';
+    return FfiCreateArchiveResult(
+      entryId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      name: name,
+      format: request.format,
+      size: BigInt.from(4096),
+      filesArchived: BigInt.from(request.items.length),
+      foldersArchived: BigInt.zero,
+      originalsDeleted: request.deleteOriginals
+          ? BigInt.from(request.items.length)
+          : BigInt.zero,
+      cancelled: false,
+    );
+  }
+
   @override
   Future<void> shutdown() async {
     await events.close();

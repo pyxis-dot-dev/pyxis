@@ -424,6 +424,12 @@ pub fn ext_from_magic(head: &[u8]) -> Option<&'static str> {
         Some("mp4")
     } else if at(0, &[0x1A, 0x45, 0xDF, 0xA3]) {
         Some("webm")
+    } else if at(0, b"PK\x03\x04") || at(0, b"PK\x05\x06") {
+        Some("zip")
+    } else if at(0, b"7z\xBC\xAF\x27\x1C") {
+        Some("7z")
+    } else if at(0, b"Rar!\x1A\x07") {
+        Some("rar")
     } else {
         None
     }

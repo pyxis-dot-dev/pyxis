@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+pub mod archive;
 pub mod avi;
 pub mod config;
 pub mod contain;

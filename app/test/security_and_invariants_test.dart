@@ -86,6 +86,15 @@ void main() {
         );
       }
     });
+
+    test('archive dialogs clear password controllers on submit and dispose, with delete off by default', () {
+      final dialogs = File('lib/features/browser/archive_dialogs.dart').readAsStringSync();
+      expect(dialogs, contains('_passCtrl.clear()'));
+      expect(dialogs, contains('_confirmCtrl.clear()'));
+      expect(dialogs, contains('bool _deleteOriginals = false;'));
+      expect(dialogs, contains('bool _deleteArchive = false;'));
+      expect(dialogs, contains('not encrypt filenames'));
+    });
   });
 
   group('Android hardening invariants (replacing apply-android-patches.sh)', () {

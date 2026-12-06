@@ -80,14 +80,15 @@ pub fn image_mime(name: &str) -> Option<&'static str> {
     })
 }
 
-/// "image", "video" or "other". Rust decides this so the page and the
-/// protocol can never disagree about what counts as an image.
+/// "image", "video", "archive" or "other". Rust decides this so the page and
+/// the protocol can never disagree about what counts as an image or archive.
 pub fn kind_of(name: &str) -> &'static str {
     if image_mime(name).is_some() {
         return "image";
     }
     match extension(name).as_deref() {
         Some("mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "ogv") => "video",
+        Some("zip" | "7z" | "rar") => "archive",
         _ => "other",
     }
 }

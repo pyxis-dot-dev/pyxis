@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -2004564806;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1632300249;
 
 // Section: executor
 
@@ -623,6 +623,57 @@ fn wire__crate__api__PyxisHandle_container_compaction_plan_impl(
         },
     )
 }
+fn wire__crate__api__PyxisHandle_create_archive_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "PyxisHandle_create_archive",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>,
+            >>::sse_decode(&mut deserializer);
+            let api_request = <crate::dto::FfiCreateArchiveRequest>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::dto::FfiError>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok =
+                        crate::api::PyxisHandle::create_archive(&*api_that_guard, api_request)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__PyxisHandle_create_vault_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -876,6 +927,57 @@ fn wire__crate__api__PyxisHandle_export_entry_impl(
                     let api_that_guard = api_that_guard.unwrap();
                     let output_ok =
                         crate::api::PyxisHandle::export_entry(&*api_that_guard, api_id)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__PyxisHandle_extract_archive_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "PyxisHandle_extract_archive",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>,
+            >>::sse_decode(&mut deserializer);
+            let api_request = <crate::dto::FfiExtractRequest>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::dto::FfiError>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok =
+                        crate::api::PyxisHandle::extract_archive(&*api_that_guard, api_request)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -1596,6 +1698,61 @@ fn wire__crate__api__PyxisHandle_import_shared_impl(
                         &*api_that_guard,
                         api_prefix,
                         api_delete,
+                    )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__PyxisHandle_inspect_archive_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "PyxisHandle_inspect_archive",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>,
+            >>::sse_decode(&mut deserializer);
+            let api_entry_id = <String>::sse_decode(&mut deserializer);
+            let api_password = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::dto::FfiError>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = crate::api::PyxisHandle::inspect_archive(
+                        &*api_that_guard,
+                        api_entry_id,
+                        api_password,
                     )?;
                     std::result::Result::Ok(output_ok)
                 })())
@@ -3966,6 +4123,53 @@ impl SseDecode for crate::dto::FfiAppInfo {
     }
 }
 
+impl SseDecode for crate::dto::FfiArchiveFormat {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::dto::FfiArchiveFormat::Zip,
+            1 => crate::dto::FfiArchiveFormat::SevenZ,
+            2 => crate::dto::FfiArchiveFormat::Rar,
+            _ => unreachable!("Invalid variant for FfiArchiveFormat: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::dto::FfiArchiveInspection {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_format = <crate::dto::FfiArchiveFormat>::sse_decode(deserializer);
+        let mut var_encrypted = <bool>::sse_decode(deserializer);
+        let mut var_headerEncrypted = <bool>::sse_decode(deserializer);
+        let mut var_entryCount = <u64>::sse_decode(deserializer);
+        let mut var_totalUncompressedBytes = <u64>::sse_decode(deserializer);
+        let mut var_sampleNames = <Vec<String>>::sse_decode(deserializer);
+        let mut var_truncatedSample = <bool>::sse_decode(deserializer);
+        return crate::dto::FfiArchiveInspection {
+            format: var_format,
+            encrypted: var_encrypted,
+            header_encrypted: var_headerEncrypted,
+            entry_count: var_entryCount,
+            total_uncompressed_bytes: var_totalUncompressedBytes,
+            sample_names: var_sampleNames,
+            truncated_sample: var_truncatedSample,
+        };
+    }
+}
+
+impl SseDecode for crate::dto::FfiArchiveIssue {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_reason = <String>::sse_decode(deserializer);
+        return crate::dto::FfiArchiveIssue {
+            name: var_name,
+            reason: var_reason,
+        };
+    }
+}
+
 impl SseDecode for crate::dto::FfiCapacityStatus {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -4062,6 +4266,20 @@ impl SseDecode for crate::dto::FfiCompactionPlan {
     }
 }
 
+impl SseDecode for crate::dto::FfiCompressionLevel {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::dto::FfiCompressionLevel::Store,
+            1 => crate::dto::FfiCompressionLevel::Fast,
+            2 => crate::dto::FfiCompressionLevel::Normal,
+            3 => crate::dto::FfiCompressionLevel::Max,
+            _ => unreachable!("Invalid variant for FfiCompressionLevel: {}", inner),
+        };
+    }
+}
+
 impl SseDecode for crate::dto::FfiConflictInfo {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -4074,6 +4292,67 @@ impl SseDecode for crate::dto::FfiConflictInfo {
             target: var_target,
             kind: var_kind,
             can_replace: var_canReplace,
+        };
+    }
+}
+
+impl SseDecode for crate::dto::FfiConflictMode {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::dto::FfiConflictMode::KeepBoth,
+            1 => crate::dto::FfiConflictMode::Skip,
+            2 => crate::dto::FfiConflictMode::Replace,
+            _ => unreachable!("Invalid variant for FfiConflictMode: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::dto::FfiCreateArchiveRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_items = <Vec<crate::dto::FfiItemRef>>::sse_decode(deserializer);
+        let mut var_destFolder = <String>::sse_decode(deserializer);
+        let mut var_archiveName = <String>::sse_decode(deserializer);
+        let mut var_format = <crate::dto::FfiArchiveFormat>::sse_decode(deserializer);
+        let mut var_level = <crate::dto::FfiCompressionLevel>::sse_decode(deserializer);
+        let mut var_password = <Option<String>>::sse_decode(deserializer);
+        let mut var_encryptHeaders = <bool>::sse_decode(deserializer);
+        let mut var_deleteOriginals = <bool>::sse_decode(deserializer);
+        return crate::dto::FfiCreateArchiveRequest {
+            items: var_items,
+            dest_folder: var_destFolder,
+            archive_name: var_archiveName,
+            format: var_format,
+            level: var_level,
+            password: var_password,
+            encrypt_headers: var_encryptHeaders,
+            delete_originals: var_deleteOriginals,
+        };
+    }
+}
+
+impl SseDecode for crate::dto::FfiCreateArchiveResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_entryId = <String>::sse_decode(deserializer);
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_format = <crate::dto::FfiArchiveFormat>::sse_decode(deserializer);
+        let mut var_size = <u64>::sse_decode(deserializer);
+        let mut var_filesArchived = <u64>::sse_decode(deserializer);
+        let mut var_foldersArchived = <u64>::sse_decode(deserializer);
+        let mut var_originalsDeleted = <u64>::sse_decode(deserializer);
+        let mut var_cancelled = <bool>::sse_decode(deserializer);
+        return crate::dto::FfiCreateArchiveResult {
+            entry_id: var_entryId,
+            name: var_name,
+            format: var_format,
+            size: var_size,
+            files_archived: var_filesArchived,
+            folders_archived: var_foldersArchived,
+            originals_deleted: var_originalsDeleted,
+            cancelled: var_cancelled,
         };
     }
 }
@@ -4200,6 +4479,50 @@ impl SseDecode for crate::dto::FfiExportResult {
             skipped: var_skipped,
             renamed: var_renamed,
             cancelled: var_cancelled,
+        };
+    }
+}
+
+impl SseDecode for crate::dto::FfiExtractRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_entryId = <String>::sse_decode(deserializer);
+        let mut var_destFolder = <String>::sse_decode(deserializer);
+        let mut var_createSubfolder = <bool>::sse_decode(deserializer);
+        let mut var_password = <Option<String>>::sse_decode(deserializer);
+        let mut var_conflictMode = <crate::dto::FfiConflictMode>::sse_decode(deserializer);
+        let mut var_deleteArchive = <bool>::sse_decode(deserializer);
+        return crate::dto::FfiExtractRequest {
+            entry_id: var_entryId,
+            dest_folder: var_destFolder,
+            create_subfolder: var_createSubfolder,
+            password: var_password,
+            conflict_mode: var_conflictMode,
+            delete_archive: var_deleteArchive,
+        };
+    }
+}
+
+impl SseDecode for crate::dto::FfiExtractResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_format = <crate::dto::FfiArchiveFormat>::sse_decode(deserializer);
+        let mut var_destFolder = <String>::sse_decode(deserializer);
+        let mut var_extractedFiles = <u64>::sse_decode(deserializer);
+        let mut var_createdFolders = <u64>::sse_decode(deserializer);
+        let mut var_skipped = <Vec<crate::dto::FfiArchiveIssue>>::sse_decode(deserializer);
+        let mut var_failed = <Vec<crate::dto::FfiArchiveIssue>>::sse_decode(deserializer);
+        let mut var_cancelled = <bool>::sse_decode(deserializer);
+        let mut var_archiveDeleted = <bool>::sse_decode(deserializer);
+        return crate::dto::FfiExtractResult {
+            format: var_format,
+            dest_folder: var_destFolder,
+            extracted_files: var_extractedFiles,
+            created_folders: var_createdFolders,
+            skipped: var_skipped,
+            failed: var_failed,
+            cancelled: var_cancelled,
+            archive_deleted: var_archiveDeleted,
         };
     }
 }
@@ -4900,6 +5223,18 @@ impl SseDecode for Vec<String> {
     }
 }
 
+impl SseDecode for Vec<crate::dto::FfiArchiveIssue> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::dto::FfiArchiveIssue>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::dto::FfiCaseTwin> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -5468,91 +5803,94 @@ fn pde_ffi_dispatcher_primary_impl(
             rust_vec_len,
             data_len,
         ),
-        12 => wire__crate__api__PyxisHandle_create_vault_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__PyxisHandle_diag_ping_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__PyxisHandle_export_entry_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__PyxisHandle_fm_apply_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__PyxisHandle_fm_check_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__PyxisHandle_fm_delete_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__PyxisHandle_fm_export_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__PyxisHandle_fm_mkdir_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__PyxisHandle_fm_undo_impl(port, ptr, rust_vec_len, data_len),
-        23 => {
+        12 => wire__crate__api__PyxisHandle_create_archive_impl(port, ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__PyxisHandle_create_vault_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__PyxisHandle_diag_ping_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__PyxisHandle_export_entry_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__PyxisHandle_extract_archive_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__PyxisHandle_fm_apply_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__PyxisHandle_fm_check_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__PyxisHandle_fm_delete_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__PyxisHandle_fm_export_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__PyxisHandle_fm_mkdir_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__PyxisHandle_fm_undo_impl(port, ptr, rust_vec_len, data_len),
+        25 => {
             wire__crate__api__PyxisHandle_forget_last_vault_impl(port, ptr, rust_vec_len, data_len)
         }
-        24 => wire__crate__api__PyxisHandle_generate_video_thumb_impl(
+        26 => wire__crate__api__PyxisHandle_generate_video_thumb_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        25 => wire__crate__api__PyxisHandle_get_image_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__PyxisHandle_get_thumbnail_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__PyxisHandle_grow_container_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__PyxisHandle_import_dropped_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__PyxisHandle_import_shared_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__PyxisHandle_kdf_benchmark_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__PyxisHandle_list_entries_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__PyxisHandle_lock_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__PyxisHandle_mobile_choose_vault_impl(
+        27 => wire__crate__api__PyxisHandle_get_image_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__PyxisHandle_get_thumbnail_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__PyxisHandle_grow_container_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__PyxisHandle_import_dropped_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__PyxisHandle_import_shared_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__PyxisHandle_inspect_archive_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__PyxisHandle_kdf_benchmark_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__PyxisHandle_list_entries_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__PyxisHandle_lock_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__PyxisHandle_mobile_choose_vault_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        35 => wire__crate__api__PyxisHandle_mobile_vaults_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__PyxisHandle_move_vault_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__PyxisHandle_on_app_paused_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__PyxisHandle_on_app_resumed_impl(port, ptr, rust_vec_len, data_len),
-        41 => {
+        38 => wire__crate__api__PyxisHandle_mobile_vaults_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__PyxisHandle_move_vault_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__PyxisHandle_on_app_paused_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__PyxisHandle_on_app_resumed_impl(port, ptr, rust_vec_len, data_len),
+        44 => {
             wire__crate__api__PyxisHandle_open_known_vault_impl(port, ptr, rust_vec_len, data_len)
         }
-        42 => wire__crate__api__PyxisHandle_open_last_vault_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__PyxisHandle_pick_folder_impl(port, ptr, rust_vec_len, data_len),
-        44 => {
+        45 => wire__crate__api__PyxisHandle_open_last_vault_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__PyxisHandle_pick_folder_impl(port, ptr, rust_vec_len, data_len),
+        47 => {
             wire__crate__api__PyxisHandle_pick_recover_dest_impl(port, ptr, rust_vec_len, data_len)
         }
-        45 => wire__crate__api__PyxisHandle_pick_vault_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__PyxisHandle_quick_disable_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__PyxisHandle_quick_enable_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__PyxisHandle_quick_lock_require_password_impl(
+        48 => wire__crate__api__PyxisHandle_pick_vault_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__PyxisHandle_quick_disable_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__PyxisHandle_quick_enable_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__PyxisHandle_quick_lock_require_password_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        50 => {
+        53 => {
             wire__crate__api__PyxisHandle_quick_set_policy_impl(port, ptr, rust_vec_len, data_len)
         }
-        51 => wire__crate__api__PyxisHandle_quick_status_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__PyxisHandle_quick_unlock_impl(port, ptr, rust_vec_len, data_len),
-        54 => {
+        54 => wire__crate__api__PyxisHandle_quick_status_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__PyxisHandle_quick_unlock_impl(port, ptr, rust_vec_len, data_len),
+        57 => {
             wire__crate__api__PyxisHandle_recover_container_impl(port, ptr, rust_vec_len, data_len)
         }
-        56 => wire__crate__api__PyxisHandle_rekey_vault_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__PyxisHandle_save_settings_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__PyxisHandle_save_to_device_impl(port, ptr, rust_vec_len, data_len),
-        59 => {
+        59 => wire__crate__api__PyxisHandle_rekey_vault_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__PyxisHandle_save_settings_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__PyxisHandle_save_to_device_impl(port, ptr, rust_vec_len, data_len),
+        62 => {
             wire__crate__api__PyxisHandle_save_video_thumb_impl(port, ptr, rust_vec_len, data_len)
         }
-        60 => {
+        63 => {
             wire__crate__api__PyxisHandle_select_folder_path_impl(port, ptr, rust_vec_len, data_len)
         }
-        61 => wire__crate__api__PyxisHandle_shared_waiting_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__PyxisHandle_shutdown_impl(port, ptr, rust_vec_len, data_len),
-        63 => {
+        64 => wire__crate__api__PyxisHandle_shared_waiting_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__PyxisHandle_shutdown_impl(port, ptr, rust_vec_len, data_len),
+        66 => {
             wire__crate__api__PyxisHandle_subscribe_events_impl(port, ptr, rust_vec_len, data_len)
         }
-        64 => wire__crate__api__PyxisHandle_tags_add_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__PyxisHandle_tags_delete_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__PyxisHandle_tags_remove_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__PyxisHandle_tags_rename_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__PyxisHandle_unlock_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__PyxisHandle_vault_details_impl(port, ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__PyxisHandle_vault_info_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__PyxisHandle_vault_size_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__PyxisHandle_video_problem_impl(port, ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__PyxisHandle_video_source_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__PyxisHandle_tags_add_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__PyxisHandle_tags_delete_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__PyxisHandle_tags_remove_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__PyxisHandle_tags_rename_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__PyxisHandle_unlock_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__PyxisHandle_vault_details_impl(port, ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__PyxisHandle_vault_info_impl(port, ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__PyxisHandle_vault_size_impl(port, ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__PyxisHandle_video_problem_impl(port, ptr, rust_vec_len, data_len),
+        76 => wire__crate__api__PyxisHandle_video_source_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -5572,18 +5910,18 @@ fn pde_ffi_dispatcher_sync_impl(
             data_len,
         ),
         5 => wire__crate__api__PyxisHandle_cancel_operation_impl(ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__PyxisHandle_discard_import_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__PyxisHandle_discard_shared_impl(ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__PyxisHandle_get_settings_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__PyxisHandle_on_drag_drop_impl(ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__PyxisHandle_on_window_hidden_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__PyxisHandle_platform_info_impl(ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__PyxisHandle_record_watchdog_probe_impl(ptr, rust_vec_len, data_len),
-        55 => {
+        15 => wire__crate__api__PyxisHandle_discard_import_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__PyxisHandle_discard_shared_impl(ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__PyxisHandle_get_settings_impl(ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__PyxisHandle_on_drag_drop_impl(ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__PyxisHandle_on_window_hidden_impl(ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__PyxisHandle_platform_info_impl(ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__PyxisHandle_record_watchdog_probe_impl(ptr, rust_vec_len, data_len),
+        58 => {
             wire__crate__api__PyxisHandle_recover_dest_from_name_impl(ptr, rust_vec_len, data_len)
         }
-        74 => wire__crate__api__create_app_impl(ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__kdf_presets_impl(ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__create_app_impl(ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__kdf_presets_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -5644,6 +5982,69 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FfiAppInfo {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiAppInfo {}
 impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiAppInfo> for crate::dto::FfiAppInfo {
     fn into_into_dart(self) -> crate::dto::FfiAppInfo {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiArchiveFormat {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Zip => 0.into_dart(),
+            Self::SevenZ => 1.into_dart(),
+            Self::Rar => 2.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiArchiveFormat {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiArchiveFormat>
+    for crate::dto::FfiArchiveFormat
+{
+    fn into_into_dart(self) -> crate::dto::FfiArchiveFormat {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiArchiveInspection {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.format.into_into_dart().into_dart(),
+            self.encrypted.into_into_dart().into_dart(),
+            self.header_encrypted.into_into_dart().into_dart(),
+            self.entry_count.into_into_dart().into_dart(),
+            self.total_uncompressed_bytes.into_into_dart().into_dart(),
+            self.sample_names.into_into_dart().into_dart(),
+            self.truncated_sample.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::dto::FfiArchiveInspection
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiArchiveInspection>
+    for crate::dto::FfiArchiveInspection
+{
+    fn into_into_dart(self) -> crate::dto::FfiArchiveInspection {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiArchiveIssue {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.name.into_into_dart().into_dart(),
+            self.reason.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiArchiveIssue {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiArchiveIssue>
+    for crate::dto::FfiArchiveIssue
+{
+    fn into_into_dart(self) -> crate::dto::FfiArchiveIssue {
         self
     }
 }
@@ -5750,6 +6151,29 @@ impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiCompactionPlan>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiCompressionLevel {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Store => 0.into_dart(),
+            Self::Fast => 1.into_dart(),
+            Self::Normal => 2.into_dart(),
+            Self::Max => 3.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::dto::FfiCompressionLevel
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiCompressionLevel>
+    for crate::dto::FfiCompressionLevel
+{
+    fn into_into_dart(self) -> crate::dto::FfiCompressionLevel {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::dto::FfiConflictInfo {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -5766,6 +6190,79 @@ impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiConflictInfo>
     for crate::dto::FfiConflictInfo
 {
     fn into_into_dart(self) -> crate::dto::FfiConflictInfo {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiConflictMode {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::KeepBoth => 0.into_dart(),
+            Self::Skip => 1.into_dart(),
+            Self::Replace => 2.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiConflictMode {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiConflictMode>
+    for crate::dto::FfiConflictMode
+{
+    fn into_into_dart(self) -> crate::dto::FfiConflictMode {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiCreateArchiveRequest {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.items.into_into_dart().into_dart(),
+            self.dest_folder.into_into_dart().into_dart(),
+            self.archive_name.into_into_dart().into_dart(),
+            self.format.into_into_dart().into_dart(),
+            self.level.into_into_dart().into_dart(),
+            self.password.into_into_dart().into_dart(),
+            self.encrypt_headers.into_into_dart().into_dart(),
+            self.delete_originals.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::dto::FfiCreateArchiveRequest
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiCreateArchiveRequest>
+    for crate::dto::FfiCreateArchiveRequest
+{
+    fn into_into_dart(self) -> crate::dto::FfiCreateArchiveRequest {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiCreateArchiveResult {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.entry_id.into_into_dart().into_dart(),
+            self.name.into_into_dart().into_dart(),
+            self.format.into_into_dart().into_dart(),
+            self.size.into_into_dart().into_dart(),
+            self.files_archived.into_into_dart().into_dart(),
+            self.folders_archived.into_into_dart().into_dart(),
+            self.originals_deleted.into_into_dart().into_dart(),
+            self.cancelled.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::dto::FfiCreateArchiveResult
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiCreateArchiveResult>
+    for crate::dto::FfiCreateArchiveResult
+{
+    fn into_into_dart(self) -> crate::dto::FfiCreateArchiveResult {
         self
     }
 }
@@ -5917,6 +6414,52 @@ impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiExportResult>
     for crate::dto::FfiExportResult
 {
     fn into_into_dart(self) -> crate::dto::FfiExportResult {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiExtractRequest {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.entry_id.into_into_dart().into_dart(),
+            self.dest_folder.into_into_dart().into_dart(),
+            self.create_subfolder.into_into_dart().into_dart(),
+            self.password.into_into_dart().into_dart(),
+            self.conflict_mode.into_into_dart().into_dart(),
+            self.delete_archive.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiExtractRequest {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiExtractRequest>
+    for crate::dto::FfiExtractRequest
+{
+    fn into_into_dart(self) -> crate::dto::FfiExtractRequest {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiExtractResult {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.format.into_into_dart().into_dart(),
+            self.dest_folder.into_into_dart().into_dart(),
+            self.extracted_files.into_into_dart().into_dart(),
+            self.created_folders.into_into_dart().into_dart(),
+            self.skipped.into_into_dart().into_dart(),
+            self.failed.into_into_dart().into_dart(),
+            self.cancelled.into_into_dart().into_dart(),
+            self.archive_deleted.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiExtractResult {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiExtractResult>
+    for crate::dto::FfiExtractResult
+{
+    fn into_into_dart(self) -> crate::dto::FfiExtractResult {
         self
     }
 }
@@ -6808,6 +7351,44 @@ impl SseEncode for crate::dto::FfiAppInfo {
     }
 }
 
+impl SseEncode for crate::dto::FfiArchiveFormat {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::dto::FfiArchiveFormat::Zip => 0,
+                crate::dto::FfiArchiveFormat::SevenZ => 1,
+                crate::dto::FfiArchiveFormat::Rar => 2,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::dto::FfiArchiveInspection {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::dto::FfiArchiveFormat>::sse_encode(self.format, serializer);
+        <bool>::sse_encode(self.encrypted, serializer);
+        <bool>::sse_encode(self.header_encrypted, serializer);
+        <u64>::sse_encode(self.entry_count, serializer);
+        <u64>::sse_encode(self.total_uncompressed_bytes, serializer);
+        <Vec<String>>::sse_encode(self.sample_names, serializer);
+        <bool>::sse_encode(self.truncated_sample, serializer);
+    }
+}
+
+impl SseEncode for crate::dto::FfiArchiveIssue {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.name, serializer);
+        <String>::sse_encode(self.reason, serializer);
+    }
+}
+
 impl SseEncode for crate::dto::FfiCapacityStatus {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -6866,6 +7447,24 @@ impl SseEncode for crate::dto::FfiCompactionPlan {
     }
 }
 
+impl SseEncode for crate::dto::FfiCompressionLevel {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::dto::FfiCompressionLevel::Store => 0,
+                crate::dto::FfiCompressionLevel::Fast => 1,
+                crate::dto::FfiCompressionLevel::Normal => 2,
+                crate::dto::FfiCompressionLevel::Max => 3,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::dto::FfiConflictInfo {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -6873,6 +7472,51 @@ impl SseEncode for crate::dto::FfiConflictInfo {
         <String>::sse_encode(self.target, serializer);
         <String>::sse_encode(self.kind, serializer);
         <bool>::sse_encode(self.can_replace, serializer);
+    }
+}
+
+impl SseEncode for crate::dto::FfiConflictMode {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::dto::FfiConflictMode::KeepBoth => 0,
+                crate::dto::FfiConflictMode::Skip => 1,
+                crate::dto::FfiConflictMode::Replace => 2,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::dto::FfiCreateArchiveRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Vec<crate::dto::FfiItemRef>>::sse_encode(self.items, serializer);
+        <String>::sse_encode(self.dest_folder, serializer);
+        <String>::sse_encode(self.archive_name, serializer);
+        <crate::dto::FfiArchiveFormat>::sse_encode(self.format, serializer);
+        <crate::dto::FfiCompressionLevel>::sse_encode(self.level, serializer);
+        <Option<String>>::sse_encode(self.password, serializer);
+        <bool>::sse_encode(self.encrypt_headers, serializer);
+        <bool>::sse_encode(self.delete_originals, serializer);
+    }
+}
+
+impl SseEncode for crate::dto::FfiCreateArchiveResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.entry_id, serializer);
+        <String>::sse_encode(self.name, serializer);
+        <crate::dto::FfiArchiveFormat>::sse_encode(self.format, serializer);
+        <u64>::sse_encode(self.size, serializer);
+        <u64>::sse_encode(self.files_archived, serializer);
+        <u64>::sse_encode(self.folders_archived, serializer);
+        <u64>::sse_encode(self.originals_deleted, serializer);
+        <bool>::sse_encode(self.cancelled, serializer);
     }
 }
 
@@ -6952,6 +7596,32 @@ impl SseEncode for crate::dto::FfiExportResult {
         <Vec<crate::dto::FfiItemProblem>>::sse_encode(self.skipped, serializer);
         <Vec<crate::dto::FfiExportRenamed>>::sse_encode(self.renamed, serializer);
         <bool>::sse_encode(self.cancelled, serializer);
+    }
+}
+
+impl SseEncode for crate::dto::FfiExtractRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.entry_id, serializer);
+        <String>::sse_encode(self.dest_folder, serializer);
+        <bool>::sse_encode(self.create_subfolder, serializer);
+        <Option<String>>::sse_encode(self.password, serializer);
+        <crate::dto::FfiConflictMode>::sse_encode(self.conflict_mode, serializer);
+        <bool>::sse_encode(self.delete_archive, serializer);
+    }
+}
+
+impl SseEncode for crate::dto::FfiExtractResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::dto::FfiArchiveFormat>::sse_encode(self.format, serializer);
+        <String>::sse_encode(self.dest_folder, serializer);
+        <u64>::sse_encode(self.extracted_files, serializer);
+        <u64>::sse_encode(self.created_folders, serializer);
+        <Vec<crate::dto::FfiArchiveIssue>>::sse_encode(self.skipped, serializer);
+        <Vec<crate::dto::FfiArchiveIssue>>::sse_encode(self.failed, serializer);
+        <bool>::sse_encode(self.cancelled, serializer);
+        <bool>::sse_encode(self.archive_deleted, serializer);
     }
 }
 
@@ -7398,6 +8068,16 @@ impl SseEncode for Vec<String> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <String>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::dto::FfiArchiveIssue> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::dto::FfiArchiveIssue>::sse_encode(item, serializer);
         }
     }
 }
