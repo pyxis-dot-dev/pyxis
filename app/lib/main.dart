@@ -106,21 +106,29 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     final idx = entry == null
         ? 0
         : images.indexWhere((e) => e.id == entry.id).clamp(0, images.length - 1);
-    _push(
-      context,
-      PhotoViewerScreen(
-        app: _app,
-        images: images,
-        initialIndex: idx,
-        autoStartSlideshow: startSlideshow,
-        onExportEntry: _app.platformInfo.export_
-            ? (e) async {
-                final dest = await _app.backend.exportEntry(e.id);
-                if (dest != null) {
-                  _browser.setToast('Exported to $dest.');
+    Navigator.of(context).push<void>(
+      PageRouteBuilder<void>(
+        opaque: false,
+        transitionDuration: const Duration(milliseconds: 180),
+        reverseTransitionDuration: const Duration(milliseconds: 150),
+        pageBuilder: (_, _, _) => PhotoViewerScreen(
+          app: _app,
+          images: images,
+          initialIndex: idx,
+          autoStartSlideshow: startSlideshow,
+          onExportEntry: _app.platformInfo.export_
+              ? (e) async {
+                  final dest = await _app.backend.exportEntry(e.id);
+                  if (dest != null) {
+                    _browser.setToast('Exported to $dest.');
+                  }
                 }
-              }
-            : null,
+              : null,
+        ),
+        transitionsBuilder: (_, anim, _, child) => FadeTransition(
+          opacity: CurvedAnimation(parent: anim, curve: Curves.easeOut),
+          child: child,
+        ),
       ),
     );
   }

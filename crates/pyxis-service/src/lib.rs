@@ -1435,7 +1435,8 @@ impl AppService {
     pub fn save_video_thumb(&self, id: &str, bytes: Vec<u8>) -> Result<(), AppError> {
         let id = parse_id(id)?;
         self.ensure_not_rekeying()?;
-        self.with_checked_session(|session| seal_video_thumb(session, &id, bytes))
+        let fitted = media::fit_video_thumbnail(bytes).map_err(AppError::from)?;
+        self.with_checked_session(|session| seal_video_thumb(session, &id, fitted))
     }
 
     pub fn generate_video_thumb(&self, id: &str) -> Result<bool, AppError> {

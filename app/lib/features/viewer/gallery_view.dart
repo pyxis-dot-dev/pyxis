@@ -161,6 +161,7 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
               final cols = math.max(2, (constraints.maxWidth / 172).floor());
               return GridView.builder(
                 padding: const EdgeInsets.all(14),
+                scrollCacheExtent: const ScrollCacheExtent.pixels(600),
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: cols,
                   crossAxisSpacing: 12,
@@ -408,6 +409,15 @@ class _TileThumb extends StatelessWidget {
       ),
       fit: BoxFit.cover,
       gaplessPlayback: true,
+      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+        if (wasSynchronouslyLoaded) return child;
+        return AnimatedOpacity(
+          opacity: frame == null ? 0.0 : 1.0,
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOut,
+          child: child,
+        );
+      },
       errorBuilder: (context, error, stack) {
         if (entry.kind == 'video') {
           media.videoThumbs.enqueue(entry.id);

@@ -13,8 +13,8 @@ import 'package:flutter/painting.dart';
 ///   and clears Flutter's decoded [ImageCache] (including live images).
 class MediaMemoryCache {
   MediaMemoryCache({
-    this.maxThumbBytes = 24 * 1024 * 1024,
-    this.maxFullBytes = 64 * 1024 * 1024,
+    this.maxThumbBytes = 32 * 1024 * 1024,
+    this.maxFullBytes = 128 * 1024 * 1024,
   });
 
   final int maxThumbBytes;

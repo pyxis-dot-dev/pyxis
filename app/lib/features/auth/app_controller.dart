@@ -91,6 +91,12 @@ class PyxisAppController extends ChangeNotifier {
 
   int thumbVersion(String entryId) => _thumbVersions[entryId] ?? 0;
 
+  void notifyThumbUpdated(String entryId) {
+    mediaCache.evict(entryId, thumb: true, full: false);
+    _thumbVersions[entryId] = (_thumbVersions[entryId] ?? 0) + 1;
+    notifyListeners();
+  }
+
   void clearError() {
     if (error != null) {
       error = null;

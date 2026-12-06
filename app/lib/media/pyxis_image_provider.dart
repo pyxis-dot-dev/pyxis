@@ -18,6 +18,7 @@ class PyxisImageProvider extends ImageProvider<PyxisImageKey> {
     this.isThumb = true,
     this.scale = 1.0,
     this.cacheBuster = 0,
+    this.maxDecodeDimension,
   });
 
   final PyxisHandle handle;
@@ -26,6 +27,7 @@ class PyxisImageProvider extends ImageProvider<PyxisImageKey> {
   final bool isThumb;
   final double scale;
   final int cacheBuster;
+  final int? maxDecodeDimension;
 
   @override
   Future<PyxisImageKey> obtainKey(ImageConfiguration configuration) {
@@ -36,6 +38,7 @@ class PyxisImageProvider extends ImageProvider<PyxisImageKey> {
         generation: cache.generation,
         scale: scale,
         cacheBuster: cacheBuster,
+        maxDecodeDimension: maxDecodeDimension,
       ),
     );
   }
@@ -77,6 +80,21 @@ class PyxisImageProvider extends ImageProvider<PyxisImageKey> {
       throw StateError('Vault locked before image decode.');
     }
     final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    final maxDim = key.maxDecodeDimension;
+    if (maxDim != null && maxDim > 0) {
+      return decode(
+        buffer,
+        getTargetSize: (int intrinsicWidth, int intrinsicHeight) {
+          if (intrinsicWidth <= maxDim && intrinsicHeight <= maxDim) {
+            return const ui.TargetImageSize();
+          }
+          if (intrinsicWidth >= intrinsicHeight) {
+            return ui.TargetImageSize(width: maxDim);
+          }
+          return ui.TargetImageSize(height: maxDim);
+        },
+      );
+    }
     return decode(buffer);
   }
 }
@@ -89,6 +107,7 @@ class PyxisImageKey {
     required this.generation,
     required this.scale,
     required this.cacheBuster,
+    this.maxDecodeDimension,
   });
 
   final String entryId;
@@ -96,6 +115,7 @@ class PyxisImageKey {
   final int generation;
   final double scale;
   final int cacheBuster;
+  final int? maxDecodeDimension;
 
   @override
   bool operator ==(Object other) {
@@ -105,10 +125,17 @@ class PyxisImageKey {
         other.isThumb == isThumb &&
         other.generation == generation &&
         other.scale == scale &&
-        other.cacheBuster == cacheBuster;
+        other.cacheBuster == cacheBuster &&
+        other.maxDecodeDimension == maxDecodeDimension;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(entryId, isThumb, generation, scale, cacheBuster);
+  int get hashCode => Object.hash(
+    entryId,
+    isThumb,
+    generation,
+    scale,
+    cacheBuster,
+    maxDecodeDimension,
+  );
 }

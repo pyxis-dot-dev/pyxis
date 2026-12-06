@@ -170,6 +170,11 @@ void main() {
       await tester.pump();
       expect(find.text('Slideshow'), findsOneWidget);
 
+      // Dragging PageView right-to-left or left-to-right swipes smoothly between photos.
+      await tester.drag(find.byType(PageView), const Offset(500, 0));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('1 / 2'), findsOneWidget);
+
       app.dispose();
     });
   });

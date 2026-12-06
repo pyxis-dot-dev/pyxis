@@ -36,6 +36,16 @@ void main() {
 
       expect(find.text('vacation.mp4'), findsWidgets);
       expect(find.text('Play'), findsOneWidget);
+      expect(find.byTooltip('Fullscreen (F)'), findsWidgets);
+
+      // Toggle fullscreen on and back off via button.
+      await tester.tap(find.byTooltip('Fullscreen (F)').first);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Exit fullscreen (F)'), findsWidgets);
+
+      await tester.tap(find.byTooltip('Exit fullscreen (F)').first);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Fullscreen (F)'), findsWidgets);
 
       app.dispose();
     });

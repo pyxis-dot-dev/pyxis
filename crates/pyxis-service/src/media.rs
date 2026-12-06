@@ -181,6 +181,51 @@ pub fn make_thumbnail(data: &[u8]) -> Result<Thumb, String> {
     }
 }
 
+/// Ensures a submitted video frame screenshot fits within `pyxis_core`'s
+/// sealed thumbnail constraints (`<= THUMB_MAX_IMAGE` bytes, JPEG or WebP).
+///
+/// Small valid JPEG/WebP thumbnails pass straight through untouched. Full-res
+/// screenshots (e.g. 1080p/4K captures from `libmpv`) are decoded under bomb
+/// limits and downscaled in memory to a compact JPEG (max 320 px longest edge).
+pub fn fit_video_thumbnail(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if pyxis_core::thumbs::classify_image(&bytes).is_ok() {
+        return Ok(bytes);
+    }
+    if bytes.is_empty() {
+        return Err("thumbnail refused (empty image)".into());
+    }
+    if (bytes.len() as u64) > MAX_FULL_BYTES {
+        return Err("thumbnail refused (image too large)".into());
+    }
+    let mut reader = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("thumbnail refused ({e})"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|e| format!("thumbnail refused ({e})"))?;
+
+    for (max_side, quality) in [(320u32, 82u8), (320, 68), (256, 65), (192, 55)] {
+        let small = if img.width() <= max_side && img.height() <= max_side {
+            img.to_rgb8()
+        } else {
+            img.thumbnail(max_side, max_side).to_rgb8()
+        };
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, quality)
+            .encode_image(&small)
+            .map_err(|e| format!("thumbnail refused ({e})"))?;
+        if pyxis_core::thumbs::classify_image(&out).is_ok() {
+            return Ok(out);
+        }
+    }
+    Err("thumbnail refused (image too large)".into())
+}
+
 struct CacheSlot {
     thumb: Thumb,
     stamp: u64,
@@ -1043,5 +1088,47 @@ mod tests {
         let again = serve(Some(&session), &format!("/thumb/{hex_new}"));
         assert_eq!(again.body, new_thumb.body);
         assert_ne!(again.body, old_thumb.body);
+    }
+
+    #[test]
+    fn fit_video_thumbnail_downscales_full_hd_screenshots_to_fit_limit() {
+        // Synthesize a high-entropy 1280x720 JPEG whose raw encoded size exceeds THUMB_MAX_IMAGE.
+        let mut img = image::RgbImage::new(1280, 720);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let v = ((x.wrapping_mul(37) ^ y.wrapping_mul(91) ^ (x * y)) & 0xff) as u8;
+            *px = image::Rgb([v, v.wrapping_add(73), v.wrapping_mul(3)]);
+        }
+        let mut raw_jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut raw_jpeg, 95)
+            .encode_image(&img)
+            .unwrap();
+        assert!(
+            raw_jpeg.len() > pyxis_core::thumbs::THUMB_MAX_IMAGE,
+            "fixture must exceed THUMB_MAX_IMAGE: {}",
+            raw_jpeg.len()
+        );
+
+        let fitted = fit_video_thumbnail(raw_jpeg).unwrap();
+        assert_eq!(
+            pyxis_core::thumbs::classify_image(&fitted),
+            Ok("image/jpeg")
+        );
+        assert!(fitted.len() <= pyxis_core::thumbs::THUMB_MAX_IMAGE);
+
+        // PNG frames are also converted into a valid compact JPEG.
+        let png_bytes = png(400, 300);
+        let fitted_png = fit_video_thumbnail(png_bytes).unwrap();
+        assert_eq!(
+            pyxis_core::thumbs::classify_image(&fitted_png),
+            Ok("image/jpeg")
+        );
+
+        // Already-small JPEGs pass through unchanged.
+        let small = fitted.clone();
+        assert_eq!(fit_video_thumbnail(small.clone()).unwrap(), small);
+
+        // Garbage and empty inputs are refused.
+        assert!(fit_video_thumbnail(Vec::new()).is_err());
+        assert!(fit_video_thumbnail(b"not an image".to_vec()).is_err());
     }
 }

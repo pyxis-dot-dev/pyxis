@@ -50,12 +50,16 @@ class MediaSession {
     );
   }
 
-  PyxisImageProvider fullImageProvider(String entryId) {
+  PyxisImageProvider fullImageProvider(
+    String entryId, {
+    int maxDecodeDimension = 3072,
+  }) {
     return PyxisImageProvider(
       handle: handle,
       cache: cache,
       entryId: entryId,
       isThumb: false,
+      maxDecodeDimension: maxDecodeDimension,
     );
   }
 
