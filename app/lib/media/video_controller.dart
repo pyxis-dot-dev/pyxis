@@ -30,8 +30,10 @@ class PyxisVideoController extends ChangeNotifier {
   bool _streamProtocolAttached = false;
   bool _disposed = false;
   String? _activeEntryId;
+  String? _pendingDemuxerFormat;
   String? _errorMessage;
   bool _isPlaying = false;
+  bool _hasPlaybackProgress = false;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
 
@@ -74,7 +76,17 @@ class PyxisVideoController extends ChangeNotifier {
     _subs.add(
       player.stream.position.listen((pos) {
         _position = pos;
-        if (_isPlaying) onPlaybackActivity?.call();
+        if (_isPlaying) {
+          onPlaybackActivity?.call();
+          if (pos > Duration.zero) {
+            _hasPlaybackProgress = true;
+            // Clear transient decoder-fallback errors (e.g. Android MediaCodec
+            // rejecting a legacy AVI codec before software lavc succeeds).
+            if (_errorMessage != null) {
+              _errorMessage = null;
+            }
+          }
+        }
         notifyListeners();
       }),
     );
@@ -86,10 +98,16 @@ class PyxisVideoController extends ChangeNotifier {
     );
     _subs.add(
       player.stream.error.listen((err) {
-        if (err.isNotEmpty) {
-          _errorMessage = err;
-          notifyListeners();
+        if (err.isEmpty) return;
+        // Ignore non-fatal codec fallback/probe logs once frames are actively
+        // advancing so legacy AVI playback isn't obscured by a stale banner.
+        if (_hasPlaybackProgress &&
+            _isPlaying &&
+            isTransientDecoderError(err)) {
+          return;
         }
+        _errorMessage = err;
+        notifyListeners();
       }),
     );
 
@@ -120,8 +138,9 @@ class PyxisVideoController extends ChangeNotifier {
           'audio-file-auto': 'no',
           // Strip media_kit's default `allowed_extensions=ALL` and wide lavf
           // protocol whitelist so crafted containers cannot probe playlists
-          // or dereference external files/URLs.
-          'demuxer-lavf-o': 'protocol_whitelist=http,tcp',
+          // or dereference external files/URLs. Brackets quote the comma inside
+          // mpv's key=value list syntax.
+          'demuxer-lavf-o': 'protocol_whitelist=[http,tcp]',
           'demuxer-max-bytes': '33554432',
           'demuxer-max-back-bytes': '16777216',
         }.entries) {
@@ -131,6 +150,21 @@ class PyxisVideoController extends ChangeNotifier {
             waitForInitialization: false,
           );
         }
+
+        // Pin `demuxer-lavf-format` strictly per-file via `file-local-options/`
+        // inside libmpv's `on_load` hook so global auto-probing is never
+        // mutated (setting global `demuxer-lavf-format` to `""` in libmpv 0.36
+        // causes `Unknown lavf format` on MP4/MKV/WebM).
+        platform.onLoadHooks.add(() async {
+          final fmt = _pendingDemuxerFormat;
+          if (fmt != null && fmt.isNotEmpty) {
+            await platform.setProperty(
+              'file-local-options/demuxer-lavf-format',
+              fmt,
+              waitForInitialization: false,
+            );
+          }
+        });
       }
 
       final addRoAddr = _resolveMpvStreamCbAddRo();
@@ -174,14 +208,23 @@ class PyxisVideoController extends ChangeNotifier {
     }
   }
 
-  /// Returns the explicit `demuxer-lavf-format` value to pin for [fileName],
-  /// or `''` to restore auto-probing for other supported containers.
+  /// Returns the explicit per-file `demuxer-lavf-format` value to pin for
+  /// [fileName], or `null` to let libmpv auto-probe standard containers.
   @visibleForTesting
-  static String demuxerFormatForName(String? fileName) {
+  static String? demuxerFormatForName(String? fileName) {
     if (fileName != null && fileName.toLowerCase().endsWith('.avi')) {
       return 'avi';
     }
-    return '';
+    return null;
+  }
+
+  /// Returns true when [message] is a libmpv codec probe/fallback log line
+  /// (e.g. hardware MediaCodec rejecting a legacy AVI codec before software
+  /// decoding takes over).
+  @visibleForTesting
+  static bool isTransientDecoderError(String message) {
+    final lower = message.toLowerCase();
+    return lower.contains('codec');
   }
 
   /// Opens and plays vault video [entryId].
@@ -195,7 +238,9 @@ class PyxisVideoController extends ChangeNotifier {
     if (_disposed || _player == null) return;
 
     _errorMessage = null;
+    _hasPlaybackProgress = false;
     _activeEntryId = entryId;
+    _pendingDemuxerFormat = demuxerFormatForName(fileName);
     notifyListeners();
 
     String uri;
@@ -218,12 +263,6 @@ class PyxisVideoController extends ChangeNotifier {
     final p = _player!;
     await p.stop();
     await p.pause();
-    if (p.platform is NativePlayer) {
-      await (p.platform as NativePlayer).setProperty(
-        'demuxer-lavf-format',
-        demuxerFormatForName(fileName),
-      );
-    }
     await p.add(Media(uri));
     if (autoPlay) {
       await p.jump(0);
@@ -257,22 +296,15 @@ class PyxisVideoController extends ChangeNotifier {
   /// Immediately stops playback and clears active video state on vault lock.
   Future<void> stopOnLock() async {
     _activeEntryId = null;
+    _pendingDemuxerFormat = null;
     _isPlaying = false;
+    _hasPlaybackProgress = false;
     _position = Duration.zero;
     _duration = Duration.zero;
     _errorMessage = null;
     notifyListeners();
     try {
-      final p = _player;
-      if (p != null) {
-        await p.stop();
-        if (p.platform is NativePlayer) {
-          await (p.platform as NativePlayer).setProperty(
-            'demuxer-lavf-format',
-            '',
-          );
-        }
-      }
+      await _player?.stop();
     } catch (_) {
       // Best-effort stop during lock teardown.
     }

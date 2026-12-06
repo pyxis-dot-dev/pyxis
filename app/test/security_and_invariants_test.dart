@@ -139,18 +139,28 @@ void main() {
       expect(videoCtrl, contains("'load-unsafe-playlists': 'no'"));
       expect(videoCtrl, contains("'sub-auto': 'no'"));
       expect(videoCtrl, contains("'audio-file-auto': 'no'"));
-      expect(videoCtrl, contains("'demuxer-lavf-o': 'protocol_whitelist=http,tcp'"));
+      expect(videoCtrl, contains("'demuxer-lavf-o': 'protocol_whitelist=[http,tcp]'"));
       expect(videoCtrl, contains("'demuxer-max-bytes': '33554432'"));
       expect(videoCtrl, contains("'demuxer-max-back-bytes': '16777216'"));
-      expect(videoCtrl, contains("'demuxer-lavf-format'"));
+      expect(videoCtrl, contains("'file-local-options/demuxer-lavf-format'"));
+      expect(videoCtrl.contains("'demuxer-lavf-format', ''"), isFalse);
       expect(videoCtrl, contains('await p.add(Media(uri))'));
       expect(videoCtrl.contains('.open(Media('), isFalse);
 
       expect(PyxisVideoController.demuxerFormatForName('clip.avi'), equals('avi'));
       expect(PyxisVideoController.demuxerFormatForName('RETRO.AVI'), equals('avi'));
-      expect(PyxisVideoController.demuxerFormatForName('clip.mp4'), equals(''));
-      expect(PyxisVideoController.demuxerFormatForName('clip.mkv'), equals(''));
-      expect(PyxisVideoController.demuxerFormatForName(null), equals(''));
+      expect(PyxisVideoController.demuxerFormatForName('clip.mp4'), isNull);
+      expect(PyxisVideoController.demuxerFormatForName('clip.mkv'), isNull);
+      expect(PyxisVideoController.demuxerFormatForName(null), isNull);
+
+      expect(
+        PyxisVideoController.isTransientDecoderError('Could not open codec.'),
+        isTrue,
+      );
+      expect(
+        PyxisVideoController.isTransientDecoderError('Failed to recognize file format.'),
+        isFalse,
+      );
     });
 
     test('Android release R8/ProGuard keeps Rust JNI host classes and methods', () {
