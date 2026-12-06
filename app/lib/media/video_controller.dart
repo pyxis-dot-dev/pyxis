@@ -99,6 +99,28 @@ class PyxisVideoController extends ChangeNotifier {
       if (platform == null) return;
       final mpvHandleAddr = await platform.handle;
       if (mpvHandleAddr == 0) return;
+
+      // Harden libmpv after media_kit's initialization: disable disk caching
+      // (media_kit enables `cache-on-disk` on Android by default), watch-later
+      // files, shader caches, and external scripts so decrypted media stays
+      // strictly in RAM.
+      if (platform is NativePlayer) {
+        for (final entry in const <String, String>{
+          'cache-on-disk': 'no',
+          'save-position-on-quit': 'no',
+          'write-filename-in-watch-later-config': 'no',
+          'gpu-shader-cache': 'no',
+          'ytdl': 'no',
+          'load-scripts': 'no',
+        }.entries) {
+          await platform.setProperty(
+            entry.key,
+            entry.value,
+            waitForInitialization: false,
+          );
+        }
+      }
+
       final addRoAddr = _resolveMpvStreamCbAddRo();
       if (addRoAddr == 0) return;
 
@@ -163,7 +185,22 @@ class PyxisVideoController extends ChangeNotifier {
       uri = '$base/$entryId';
     }
 
-    await _player!.open(Media(uri), play: autoPlay);
+    // Load directly via `stop` + `add` (`loadfile`) rather than `player.open`,
+    // because media_kit's `open()` writes a temporary playlist file and invokes
+    // `loadlist`, which both touches disk AND causes libmpv to reject custom
+    // `mpv_stream_cb_add_ro` (`pyxis://`) URLs with `--load-unsafe-playlists`.
+    final p = _player!;
+    await p.stop();
+    await p.pause();
+    await p.add(Media(uri));
+    if (autoPlay) {
+      await p.jump(0);
+    } else if (p.platform is NativePlayer) {
+      await (p.platform as NativePlayer).setProperty('playlist-pos', '0');
+    } else {
+      await p.jump(0);
+      await p.pause();
+    }
   }
 
   Future<void> playOrPause() async {

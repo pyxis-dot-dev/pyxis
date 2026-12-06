@@ -128,6 +128,14 @@ void main() {
       expect(plugin, contains('BiometricPrompt.CryptoObject(cipher)'));
       expect(plugin, contains('Arrays.fill(secret, 0)'));
     });
+
+    test('PyxisVideoController disables libmpv disk cache and avoids TempFile loadlist', () {
+      final videoCtrl = File('lib/media/video_controller.dart').readAsStringSync();
+      expect(videoCtrl, contains("'cache-on-disk': 'no'"));
+      expect(videoCtrl, contains("'save-position-on-quit': 'no'"));
+      expect(videoCtrl, contains('await p.add(Media(uri))'));
+      expect(videoCtrl.contains('.open(Media('), isFalse);
+    });
   });
 
   group('Keytext, wipe, plain delete, and Android QuickUnlock UI', () {
