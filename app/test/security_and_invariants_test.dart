@@ -136,6 +136,24 @@ void main() {
       expect(videoCtrl, contains('await p.add(Media(uri))'));
       expect(videoCtrl.contains('.open(Media('), isFalse);
     });
+
+    test('Android release R8/ProGuard keeps Rust JNI host classes and methods', () {
+      final bridge = File(
+        'android/app/src/main/kotlin/dev/pyxis/app/PyxisBridge.kt',
+      ).readAsStringSync();
+      expect(bridge, contains('@Keep'));
+      expect(bridge, contains('class PyxisAndroidHost'));
+      expect(bridge, contains('fun callPlugin'));
+      expect(bridge, contains('fun callQuick'));
+      expect(bridge, contains('fun openContentFd'));
+
+      final proguard = File('android/app/proguard-rules.pro').readAsStringSync();
+      expect(proguard, contains('-keep class dev.pyxis.app.PyxisBridge'));
+      expect(proguard, contains('-keep class dev.pyxis.app.PyxisAndroidHost'));
+
+      final gradle = File('android/app/build.gradle.kts').readAsStringSync();
+      expect(gradle, contains('proguard-rules.pro'));
+    });
   });
 
   group('Keytext, wipe, plain delete, and Android QuickUnlock UI', () {

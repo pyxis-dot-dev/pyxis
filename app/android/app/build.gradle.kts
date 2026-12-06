@@ -47,6 +47,10 @@ android {
         release {
             // Signing with debug keys by default for local builds; CI signs the APK explicitly.
             signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 }

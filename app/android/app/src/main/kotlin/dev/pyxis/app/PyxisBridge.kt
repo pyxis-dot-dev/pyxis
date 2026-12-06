@@ -2,6 +2,7 @@ package dev.pyxis.app
 
 import android.content.ContentResolver
 import android.net.Uri
+import androidx.annotation.Keep
 import androidx.fragment.app.FragmentActivity
 import org.json.JSONObject
 
@@ -9,6 +10,7 @@ import org.json.JSONObject
  * Loads `libpyxis_ffi.so` and registers [PyxisAndroidHost] with Rust's JNI bridge
  * (`crates/pyxis-ffi/src/android_jni.rs`).
  */
+@Keep
 object PyxisBridge {
   @Volatile
   private var loaded = false
@@ -35,11 +37,13 @@ object PyxisBridge {
  * - SAF `content://` files detach a raw Unix FD via [openContentFd]; file plaintext
  *   never passes through Kotlin or Dart byte arrays.
  */
+@Keep
 class PyxisAndroidHost(
   private val activity: FragmentActivity,
   private val pyxisPlugin: PyxisPlugin,
   private val quickUnlockPlugin: QuickUnlockPlugin,
 ) {
+  @Keep
   @Suppress("unused") // Called from Rust JNI
   fun callPlugin(command: String, argsJson: String): String {
     val args = try {
@@ -54,6 +58,7 @@ class PyxisAndroidHost(
     }
   }
 
+  @Keep
   @Suppress("unused") // Called from Rust JNI
   fun callQuick(command: String, argsJson: String): String {
     val args = try {
@@ -68,6 +73,7 @@ class PyxisAndroidHost(
     }
   }
 
+  @Keep
   @Suppress("unused") // Called from Rust JNI
   fun openContentFd(uriText: String, mode: String): Int {
     if (mode != "r" && mode != "wt") return -1
