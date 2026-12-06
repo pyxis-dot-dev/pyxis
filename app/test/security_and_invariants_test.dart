@@ -9,6 +9,7 @@ import 'package:pyxis/core/kdf_text.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/auth_screens.dart';
+import 'package:pyxis/main.dart';
 
 import 'fake_backend.dart';
 
@@ -153,6 +154,60 @@ void main() {
 
       final gradle = File('android/app/build.gradle.kts').readAsStringSync();
       expect(gradle, contains('proguard-rules.pro'));
+    });
+
+    test('Android lifecycle background-lock fires on pause, never on picker return (paused -> hidden)', () {
+      // Entering background on Android: resumed -> inactive -> hidden -> paused.
+      expect(
+        shouldTriggerBackgroundLock(
+          previous: AppLifecycleState.resumed,
+          next: AppLifecycleState.inactive,
+          isAndroid: true,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldTriggerBackgroundLock(
+          previous: AppLifecycleState.inactive,
+          next: AppLifecycleState.hidden,
+          isAndroid: true,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldTriggerBackgroundLock(
+          previous: AppLifecycleState.hidden,
+          next: AppLifecycleState.paused,
+          isAndroid: true,
+        ),
+        isTrue,
+      );
+      // Returning from file picker on Android: paused -> hidden -> inactive -> resumed.
+      expect(
+        shouldTriggerBackgroundLock(
+          previous: AppLifecycleState.paused,
+          next: AppLifecycleState.hidden,
+          isAndroid: true,
+        ),
+        isFalse,
+      );
+      // Desktop minimize fires on inactive -> hidden, not on restore (paused -> hidden).
+      expect(
+        shouldTriggerBackgroundLock(
+          previous: AppLifecycleState.inactive,
+          next: AppLifecycleState.hidden,
+          isAndroid: false,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldTriggerBackgroundLock(
+          previous: AppLifecycleState.paused,
+          next: AppLifecycleState.hidden,
+          isAndroid: false,
+        ),
+        isFalse,
+      );
     });
   });
 

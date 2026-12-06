@@ -32,6 +32,35 @@ Future<void> main() async {
   runApp(PyxisApp(backend: FfiPyxisBackend(handle)));
 }
 
+/// Decides whether an [AppLifecycleState] transition represents entering the
+/// background (and should notify Rust's background-lock handler).
+///
+/// Critical for Android system pickers (`ACTION_OPEN_DOCUMENT` / SAF): Flutter
+/// emits `paused -> hidden -> inactive -> resumed` when returning from another
+/// Activity. Triggering background lock on `hidden` would fire *after* the
+/// picker returned and Rust dropped its `PickerTicket`, immediately locking
+/// the vault mid-import.
+bool shouldTriggerBackgroundLock({
+  required AppLifecycleState previous,
+  required AppLifecycleState next,
+  required bool isAndroid,
+}) {
+  if (next == AppLifecycleState.detached) return true;
+  if (isAndroid) {
+    return next == AppLifecycleState.paused &&
+        previous != AppLifecycleState.paused;
+  }
+  if (next == AppLifecycleState.hidden) {
+    return previous == AppLifecycleState.resumed ||
+        previous == AppLifecycleState.inactive;
+  }
+  if (next == AppLifecycleState.paused) {
+    return previous != AppLifecycleState.hidden &&
+        previous != AppLifecycleState.paused;
+  }
+  return false;
+}
+
 class PyxisApp extends StatefulWidget {
   const PyxisApp({super.key, required this.backend});
 
@@ -45,6 +74,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   late final PyxisAppController _app;
   late final BrowserController _browser;
   AppScreen _lastScreen = AppScreen.start;
+  AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
 
   @override
   void initState() {
@@ -67,9 +97,14 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.detached) {
+    final prev = _lifecycleState;
+    _lifecycleState = state;
+    final isAndroid = _app.platformInfo.platform == 'android';
+    if (shouldTriggerBackgroundLock(
+      previous: prev,
+      next: state,
+      isAndroid: isAndroid,
+    )) {
       unawaited(_app.onAppPaused());
     } else if (state == AppLifecycleState.resumed) {
       unawaited(_app.onAppResumed());
