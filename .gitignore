@@ -28,6 +28,9 @@
 # Flutter native build outputs (rebuilt by CMake / Gradle cargo-ndk hooks)
 /app/android/app/src/main/jniLibs/
 /app/android/local.properties
+/app/android/key.properties
+*.jks
+*.keystore
 /app/build/
 
 # Test caches and output
