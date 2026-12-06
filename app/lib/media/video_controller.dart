@@ -27,6 +27,9 @@ class PyxisVideoController extends ChangeNotifier {
 
   Player? _player;
   VideoController? _videoController;
+  Future<void>? _initFuture;
+  Future<void> _opChain = Future<void>.value();
+  int _opGen = 0;
   bool _streamProtocolAttached = false;
   bool _disposed = false;
   String? _activeEntryId;
@@ -50,9 +53,21 @@ class PyxisVideoController extends ChangeNotifier {
 
   /// Ensures `media_kit` is initialized and the `pyxis://` custom stream
   /// callback is registered on this player's `libmpv` instance.
-  Future<void> ensureReady() async {
+  ///
+  /// Single-flight: concurrent callers await the same initialization future so
+  /// rapid taps or swipes never observe a half-initialized `libmpv` handle.
+  Future<void> ensureReady() {
+    if (_disposed) return Future<void>.value();
+    return _initFuture ??= _initialize().catchError((Object err, StackTrace st) {
+      if (!_disposed) {
+        _initFuture = null;
+      }
+      Error.throwWithStackTrace(err, st);
+    });
+  }
+
+  Future<void> _initialize() async {
     if (_disposed) return;
-    if (_player != null) return;
 
     final player = Player(
       configuration: const PlayerConfiguration(
@@ -68,6 +83,7 @@ class PyxisVideoController extends ChangeNotifier {
 
     _subs.add(
       player.stream.playing.listen((playing) {
+        if (_disposed) return;
         _isPlaying = playing;
         if (playing) onPlaybackActivity?.call();
         notifyListeners();
@@ -75,6 +91,7 @@ class PyxisVideoController extends ChangeNotifier {
     );
     _subs.add(
       player.stream.position.listen((pos) {
+        if (_disposed) return;
         _position = pos;
         if (_isPlaying) {
           onPlaybackActivity?.call();
@@ -92,13 +109,14 @@ class PyxisVideoController extends ChangeNotifier {
     );
     _subs.add(
       player.stream.duration.listen((dur) {
+        if (_disposed) return;
         _duration = dur;
         notifyListeners();
       }),
     );
     _subs.add(
       player.stream.error.listen((err) {
-        if (err.isEmpty) return;
+        if (_disposed || err.isEmpty) return;
         // Ignore non-fatal codec fallback/probe logs once frames are actively
         // advancing so legacy AVI playback isn't obscured by a stale banner.
         if (_hasPlaybackProgress &&
@@ -112,6 +130,25 @@ class PyxisVideoController extends ChangeNotifier {
     );
 
     await _tryAttachMpvStream(player);
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  /// Runs [action] strictly serialized after any previous open/stop operation
+  /// so `libmpv` never receives interleaved `stop`/`pause`/`add`/`jump` calls.
+  Future<void> _enqueue(Future<void> Function() action) {
+    final next = _opChain.then((_) async {
+      try {
+        await action();
+      } catch (e) {
+        if (!_disposed) {
+          rethrow;
+        }
+      }
+    });
+    _opChain = next.catchError((_) {});
+    return next;
   }
 
   Future<void> _tryAttachMpvStream(Player player) async {
@@ -228,73 +265,105 @@ class PyxisVideoController extends ChangeNotifier {
   }
 
   /// Opens and plays vault video [entryId].
+  ///
+  /// Serialized and generation-coalesced: if the user taps or swipes rapidly
+  /// through videos, superseded opens bail out immediately instead of racing
+  /// `stop`/`pause`/`add`/`jump` on the shared `libmpv` handle.
   Future<void> openEntry(
     String entryId, {
     String? fileName,
     bool autoPlay = true,
-  }) async {
-    if (_disposed) return;
-    await ensureReady();
-    if (_disposed || _player == null) return;
-
+  }) {
+    if (_disposed) return Future<void>.value();
+    final gen = ++_opGen;
     _errorMessage = null;
     _hasPlaybackProgress = false;
     _activeEntryId = entryId;
-    _pendingDemuxerFormat = demuxerFormatForName(fileName);
     notifyListeners();
 
-    String uri;
-    if (_streamProtocolAttached) {
-      uri = 'pyxis://$entryId';
-    } else {
-      final base = await handle.videoSource();
-      if (base == null || base.isEmpty) {
-        _errorMessage = 'Video playback source is unavailable.';
-        notifyListeners();
-        return;
-      }
-      uri = '$base/$entryId';
-    }
+    return _enqueue(() async {
+      if (_disposed || gen != _opGen) return;
+      await ensureReady();
+      if (_disposed || gen != _opGen || _player == null) return;
 
-    // Load directly via `stop` + `add` (`loadfile`) rather than `player.open`,
-    // because media_kit's `open()` writes a temporary playlist file and invokes
-    // `loadlist`, which both touches disk AND causes libmpv to reject custom
-    // `mpv_stream_cb_add_ro` (`pyxis://`) URLs with `--load-unsafe-playlists`.
-    final p = _player!;
-    await p.stop();
-    await p.pause();
-    await p.add(Media(uri));
-    if (autoPlay) {
-      await p.jump(0);
-    } else if (p.platform is NativePlayer) {
-      await (p.platform as NativePlayer).setProperty('playlist-pos', '0');
-    } else {
-      await p.jump(0);
+      _pendingDemuxerFormat = demuxerFormatForName(fileName);
+
+      String uri;
+      if (_streamProtocolAttached) {
+        uri = 'pyxis://$entryId';
+      } else {
+        final base = await handle.videoSource();
+        if (_disposed || gen != _opGen) return;
+        if (base == null || base.isEmpty) {
+          _errorMessage = 'Video playback source is unavailable.';
+          notifyListeners();
+          return;
+        }
+        uri = '$base/$entryId';
+      }
+
+      // Load directly via `stop` + `add` (`loadfile`) rather than `player.open`,
+      // because media_kit's `open()` writes a temporary playlist file and invokes
+      // `loadlist`, which both touches disk AND causes libmpv to reject custom
+      // `mpv_stream_cb_add_ro` (`pyxis://`) URLs with `--load-unsafe-playlists`.
+      final p = _player;
+      if (p == null || _disposed || gen != _opGen) return;
+      await p.stop();
+      if (_disposed || gen != _opGen) return;
       await p.pause();
-    }
+      if (_disposed || gen != _opGen) return;
+      await p.add(Media(uri));
+      if (_disposed || gen != _opGen) return;
+      if (autoPlay) {
+        await p.jump(0);
+      } else if (p.platform is NativePlayer) {
+        await (p.platform as NativePlayer).setProperty('playlist-pos', '0');
+      } else {
+        await p.jump(0);
+        if (!_disposed && gen == _opGen) {
+          await p.pause();
+        }
+      }
+    });
   }
 
   Future<void> playOrPause() async {
-    await _player?.playOrPause();
+    if (_disposed) return;
+    try {
+      await _player?.playOrPause();
+    } catch (_) {}
   }
 
   Future<void> seek(Duration position) async {
-    await _player?.seek(position);
+    if (_disposed) return;
+    try {
+      await _player?.seek(position);
+    } catch (_) {}
   }
 
   Future<void> setVolume(double volume) async {
-    await _player?.setVolume(volume.clamp(0.0, 100.0));
+    if (_disposed) return;
+    try {
+      await _player?.setVolume(volume.clamp(0.0, 100.0));
+    } catch (_) {}
   }
 
   /// Captures the current video frame as in-memory JPEG bytes (no temp files).
   Future<Uint8List?> captureFrameJpeg() async {
+    if (_disposed) return null;
     final p = _player;
     if (p == null) return null;
-    return p.screenshot(format: 'image/jpeg');
+    try {
+      return await p.screenshot(format: 'image/jpeg');
+    } catch (_) {
+      return null;
+    }
   }
 
-  /// Immediately stops playback and clears active video state on vault lock.
-  Future<void> stopOnLock() async {
+  /// Immediately stops playback and clears active video state on vault lock
+  /// or player exit.
+  Future<void> stopOnLock() {
+    final gen = ++_opGen;
     _activeEntryId = null;
     _pendingDemuxerFormat = null;
     _isPlaying = false;
@@ -302,17 +371,26 @@ class PyxisVideoController extends ChangeNotifier {
     _position = Duration.zero;
     _duration = Duration.zero;
     _errorMessage = null;
-    notifyListeners();
-    try {
-      await _player?.stop();
-    } catch (_) {
-      // Best-effort stop during lock teardown.
+    if (!_disposed) {
+      notifyListeners();
     }
+    return _enqueue(() async {
+      // If a newer `openEntry` has already arrived, let it handle stopping the
+      // previous stream rather than wiping out the new open.
+      if (gen != _opGen) return;
+      try {
+        await _player?.stop();
+      } catch (_) {
+        // Best-effort stop during lock or screen teardown.
+      }
+    });
   }
 
   @override
   void dispose() {
     _disposed = true;
+    ++_opGen;
+    _initFuture = null;
     for (final sub in _subs) {
       unawaited(sub.cancel());
     }
@@ -321,7 +399,13 @@ class PyxisVideoController extends ChangeNotifier {
     _player = null;
     _videoController = null;
     if (p != null) {
-      unawaited(p.dispose());
+      unawaited(
+        _opChain.whenComplete(() async {
+          try {
+            await p.dispose();
+          } catch (_) {}
+        }),
+      );
     }
     super.dispose();
   }

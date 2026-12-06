@@ -144,6 +144,9 @@ void main() {
       expect(videoCtrl, contains("'demuxer-max-back-bytes': '16777216'"));
       expect(videoCtrl, contains("'file-local-options/demuxer-lavf-format'"));
       expect(videoCtrl.contains("'demuxer-lavf-format', ''"), isFalse);
+      expect(videoCtrl, contains('_initFuture'));
+      expect(videoCtrl, contains('_opChain'));
+      expect(videoCtrl, contains('_opGen'));
       expect(videoCtrl, contains('await p.add(Media(uri))'));
       expect(videoCtrl.contains('.open(Media('), isFalse);
 

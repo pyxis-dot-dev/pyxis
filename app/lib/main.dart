@@ -127,11 +127,15 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     );
   }
 
+  bool _imageViewerOpen = false;
+  bool _videoPlayerOpen = false;
+
   void _openImageViewer(
     BuildContext context, {
     FfiEntryInfo? entry,
     bool startSlideshow = false,
   }) {
+    if (_imageViewerOpen) return;
     final images = imagesInScope(
       _browser.entryList,
       folder: _browser.currentFolder,
@@ -141,34 +145,40 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     final idx = entry == null
         ? 0
         : images.indexWhere((e) => e.id == entry.id).clamp(0, images.length - 1);
-    Navigator.of(context).push<void>(
-      PageRouteBuilder<void>(
-        opaque: false,
-        transitionDuration: const Duration(milliseconds: 180),
-        reverseTransitionDuration: const Duration(milliseconds: 150),
-        pageBuilder: (_, _, _) => PhotoViewerScreen(
-          app: _app,
-          images: images,
-          initialIndex: idx,
-          autoStartSlideshow: startSlideshow,
-          onExportEntry: _app.platformInfo.export_
-              ? (e) async {
-                  final dest = await _app.backend.exportEntry(e.id);
-                  if (dest != null) {
-                    _browser.setToast('Exported to $dest.');
-                  }
-                }
-              : null,
-        ),
-        transitionsBuilder: (_, anim, _, child) => FadeTransition(
-          opacity: CurvedAnimation(parent: anim, curve: Curves.easeOut),
-          child: child,
-        ),
-      ),
+    _imageViewerOpen = true;
+    unawaited(
+      Navigator.of(context)
+          .push<void>(
+            PageRouteBuilder<void>(
+              opaque: false,
+              transitionDuration: const Duration(milliseconds: 180),
+              reverseTransitionDuration: const Duration(milliseconds: 150),
+              pageBuilder: (_, _, _) => PhotoViewerScreen(
+                app: _app,
+                images: images,
+                initialIndex: idx,
+                autoStartSlideshow: startSlideshow,
+                onExportEntry: _app.platformInfo.export_
+                    ? (e) async {
+                        final dest = await _app.backend.exportEntry(e.id);
+                        if (dest != null) {
+                          _browser.setToast('Exported to $dest.');
+                        }
+                      }
+                    : null,
+              ),
+              transitionsBuilder: (_, anim, _, child) => FadeTransition(
+                opacity: CurvedAnimation(parent: anim, curve: Curves.easeOut),
+                child: child,
+              ),
+            ),
+          )
+          .whenComplete(() => _imageViewerOpen = false),
     );
   }
 
   void _openVideoPlayer(BuildContext context, FfiEntryInfo entry) {
+    if (_videoPlayerOpen) return;
     final scoped = _browser.visibleItems
         .where((item) => !item.isFolder && item.entry!.kind == 'video')
         .map((item) => item.entry!)
@@ -177,22 +187,28 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     final idx = videos
         .indexWhere((e) => e.id == entry.id)
         .clamp(0, videos.length - 1);
-    _push(
-      context,
-      VideoPlayerScreen(
-        app: _app,
-        entry: entry,
-        videos: videos,
-        initialIndex: idx,
-        onExportEntry: _app.platformInfo.export_
-            ? (e) async {
-                final dest = await _app.backend.exportEntry(e.id);
-                if (dest != null) {
-                  _browser.setToast('Exported to $dest.');
-                }
-              }
-            : null,
-      ),
+    _videoPlayerOpen = true;
+    unawaited(
+      Navigator.of(context)
+          .push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => VideoPlayerScreen(
+                app: _app,
+                entry: entry,
+                videos: videos,
+                initialIndex: idx,
+                onExportEntry: _app.platformInfo.export_
+                    ? (e) async {
+                        final dest = await _app.backend.exportEntry(e.id);
+                        if (dest != null) {
+                          _browser.setToast('Exported to $dest.');
+                        }
+                      }
+                    : null,
+              ),
+            ),
+          )
+          .whenComplete(() => _videoPlayerOpen = false),
     );
   }
 

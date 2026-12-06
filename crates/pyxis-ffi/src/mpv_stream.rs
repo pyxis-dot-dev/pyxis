@@ -54,7 +54,7 @@ pub(crate) struct MpvStreamCbInfo {
 struct MpvStreamCookie {
     session: Arc<Session>,
     id: EntryId,
-    pos: u64,
+    pos: AtomicU64,
     size: u64,
     cancelled: AtomicBool,
 }
@@ -187,7 +187,7 @@ unsafe extern "C" fn pyxis_open_fn(
         let cookie = Box::new(MpvStreamCookie {
             session,
             id,
-            pos: 0,
+            pos: AtomicU64::new(0),
             size,
             cancelled: AtomicBool::new(false),
         });
@@ -210,20 +210,19 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
             return -1;
         }
         // SAFETY: `cookie` was allocated via `Box::into_raw` in `pyxis_open_fn`
-        // and libmpv calls `read_fn`/`seek_fn`/`size_fn` serially on its demux thread.
-        let state = unsafe { &mut *(cookie as *mut MpvStreamCookie) };
+        // and stays alive until `pyxis_close_fn`. Using a shared reference avoids
+        // `&mut` aliasing UB when libmpv calls `pyxis_cancel_fn` from another thread.
+        let state = unsafe { &*(cookie as *const MpvStreamCookie) };
         if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst) {
             return -1;
         }
-        if state.pos >= state.size || nbytes == 0 {
+        let pos = state.pos.load(Ordering::SeqCst);
+        if pos >= state.size || nbytes == 0 {
             return 0;
         }
-        let remaining = state.size - state.pos;
+        let remaining = state.size - pos;
         let to_read = nbytes.min(remaining).min(MAX_STREAM_READ);
-        let decrypted = match state
-            .session
-            .container_read_range(&state.id, state.pos, to_read)
-        {
+        let decrypted = match state.session.container_read_range(&state.id, pos, to_read) {
             Ok(bytes) => Zeroizing::new(bytes),
             Err(_) => {
                 if !state.session.closed.load(Ordering::SeqCst) {
@@ -240,7 +239,9 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
         unsafe {
             std::ptr::copy_nonoverlapping(decrypted.as_ptr(), buf.cast::<u8>(), got);
         }
-        state.pos = state.pos.saturating_add(got as u64);
+        state
+            .pos
+            .store(pos.saturating_add(got as u64), Ordering::SeqCst);
         got as i64
     }));
     result.unwrap_or(-1)
@@ -251,8 +252,9 @@ unsafe extern "C" fn pyxis_seek_fn(cookie: *mut c_void, offset: i64) -> i64 {
         if cookie.is_null() || offset < 0 {
             return i64::from(MPV_ERROR_GENERIC);
         }
-        // SAFETY: Valid `MpvStreamCookie` owned until `pyxis_close_fn`.
-        let state = unsafe { &mut *(cookie as *mut MpvStreamCookie) };
+        // SAFETY: Valid `MpvStreamCookie` owned until `pyxis_close_fn`; shared
+        // reference avoids `&mut` aliasing UB with concurrent `pyxis_cancel_fn`.
+        let state = unsafe { &*(cookie as *const MpvStreamCookie) };
         if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst) {
             return i64::from(MPV_ERROR_GENERIC);
         }
@@ -260,7 +262,7 @@ unsafe extern "C" fn pyxis_seek_fn(cookie: *mut c_void, offset: i64) -> i64 {
         if target > state.size {
             return i64::from(MPV_ERROR_GENERIC);
         }
-        state.pos = target;
+        state.pos.store(target, Ordering::SeqCst);
         offset
     }));
     result.unwrap_or(i64::from(MPV_ERROR_GENERIC))

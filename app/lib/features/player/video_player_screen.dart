@@ -45,6 +45,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   bool _isFullscreen = false;
   bool _hudVisible = true;
   bool _capturingThumb = false;
+  bool _popped = false;
   int _openSeq = 0;
   Timer? _hudHideTimer;
   Timer? _statusTimer;
@@ -68,7 +69,13 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     _video = video;
     if (video != null) {
       video.addListener(_onVideoChanged);
-      unawaited(_openVideo(video, _currentEntry));
+      // Defer initial open until after the first frame so we never trigger
+      // synchronous `setState()` during `initState()` or route mount.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(_openVideo(video, _currentEntry));
+        }
+      });
     }
     _scheduleHudAutoHide();
   }
@@ -138,9 +145,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       };
 
   void _onAppChanged() {
-    if (widget.app.screen != AppScreen.vault && mounted) {
+    if (widget.app.screen != AppScreen.vault && mounted && !_popped) {
+      _popped = true;
       unawaited(_exitFullscreenIfNeeded());
-      Navigator.of(context).pop();
+      if (Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
     }
   }
 
