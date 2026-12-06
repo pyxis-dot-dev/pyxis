@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
@@ -42,6 +43,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
 
   final Map<int, GlobalKey<_ZoomablePhotoPageState>> _pageKeys = {};
   final Set<String> _prefetchedIds = {};
+  final Set<int> _activePointers = {};
 
   bool _hudVisible = true;
   bool _showInfo = false;
@@ -50,8 +52,11 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   int _quarterTurns = 0;
   bool _syncingFromPageView = false;
 
-  // Swipe-down-to-dismiss state (only active at 1.0x zoom).
+  // Swipe-down-to-dismiss state (only active at 1.0x zoom with single pointer).
   double _dismissDragY = 0.0;
+
+  bool get _multiTouch => _activePointers.length >= 2;
+  bool get _lockPageScroll => _isZoomed || _multiTouch;
 
   GlobalKey<_ZoomablePhotoPageState> _pageKeyFor(int index) {
     return _pageKeys.putIfAbsent(index, GlobalKey<_ZoomablePhotoPageState>.new);
@@ -176,7 +181,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   }
 
   void _onVerticalDragUpdate(DragUpdateDetails details) {
-    if (_isZoomed) return;
+    if (_lockPageScroll) return;
     final next = _dismissDragY + details.delta.dy;
     setState(() {
       _dismissDragY = next.clamp(0.0, 360.0);
@@ -184,7 +189,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   }
 
   void _onVerticalDragEnd(DragEndDetails details) {
-    if (_isZoomed) return;
+    if (_lockPageScroll) return;
     final vy = details.primaryVelocity ?? 0.0;
     if (_dismissDragY > 110.0 || vy > 550.0) {
       Navigator.of(context).pop();
@@ -269,48 +274,73 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
           children: [
             // Interactive swipeable PageView with live swipe-down-to-dismiss
             Positioned.fill(
-              child: GestureDetector(
-                onVerticalDragUpdate: _isZoomed ? null : _onVerticalDragUpdate,
-                onVerticalDragEnd: _isZoomed ? null : _onVerticalDragEnd,
-                onVerticalDragCancel: () {
-                  if (_dismissDragY != 0.0) {
-                    setState(() => _dismissDragY = 0.0);
+              child: Listener(
+                onPointerDown: (e) {
+                  final wasMulti = _multiTouch;
+                  _activePointers.add(e.pointer);
+                  if (_multiTouch != wasMulti) {
+                    setState(() {
+                      if (_multiTouch) _dismissDragY = 0.0;
+                    });
                   }
                 },
-                child: AnimatedContainer(
-                  duration: _dismissDragY == 0.0
-                      ? const Duration(milliseconds: 180)
-                      : Duration.zero,
-                  curve: Curves.easeOutCubic,
-                  transform: Matrix4.identity()
-                    ..translateByDouble(0.0, _dismissDragY, 0.0, 1.0)
-                    ..scaleByDouble(dragScale, dragScale, 1.0, 1.0),
-                  transformAlignment: Alignment.center,
-                  child: PageView.builder(
-                    controller: _pageCtrl,
-                    physics: _isZoomed
-                        ? const NeverScrollableScrollPhysics()
-                        : const BouncingScrollPhysics(),
-                    itemCount: widget.images.length,
-                    onPageChanged: _onPageChanged,
-                    itemBuilder: (context, index) {
-                      final pageEntry = widget.images[index];
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        child: _ZoomablePhotoPage(
-                          key: _pageKeyFor(index),
-                          app: widget.app,
-                          entry: pageEntry,
-                          quarterTurns: index == currentIndex ? _quarterTurns : 0,
-                          onTap: () => setState(() => _hudVisible = !_hudVisible),
-                          onScaleChanged: (s) {
-                            if (index == _slideshow.currentIndex) {
-                              _onScaleChanged(s);
-                            }
-                          },
-                        ),
-                      );
-                    },
+                onPointerUp: (e) {
+                  final wasMulti = _multiTouch;
+                  _activePointers.remove(e.pointer);
+                  if (_multiTouch != wasMulti && mounted) {
+                    setState(() {});
+                  }
+                },
+                onPointerCancel: (e) {
+                  final wasMulti = _multiTouch;
+                  _activePointers.remove(e.pointer);
+                  if (_multiTouch != wasMulti && mounted) {
+                    setState(() {});
+                  }
+                },
+                child: GestureDetector(
+                  onVerticalDragUpdate: _lockPageScroll ? null : _onVerticalDragUpdate,
+                  onVerticalDragEnd: _lockPageScroll ? null : _onVerticalDragEnd,
+                  onVerticalDragCancel: () {
+                    if (_dismissDragY != 0.0) {
+                      setState(() => _dismissDragY = 0.0);
+                    }
+                  },
+                  child: AnimatedContainer(
+                    duration: _dismissDragY == 0.0
+                        ? const Duration(milliseconds: 180)
+                        : Duration.zero,
+                    curve: Curves.easeOutCubic,
+                    transform: Matrix4.identity()
+                      ..translateByDouble(0.0, _dismissDragY, 0.0, 1.0)
+                      ..scaleByDouble(dragScale, dragScale, 1.0, 1.0),
+                    transformAlignment: Alignment.center,
+                    child: PageView.builder(
+                      controller: _pageCtrl,
+                      physics: _lockPageScroll
+                          ? const NeverScrollableScrollPhysics()
+                          : const BouncingScrollPhysics(),
+                      itemCount: widget.images.length,
+                      onPageChanged: _onPageChanged,
+                      itemBuilder: (context, index) {
+                        final pageEntry = widget.images[index];
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          child: _ZoomablePhotoPage(
+                            key: _pageKeyFor(index),
+                            app: widget.app,
+                            entry: pageEntry,
+                            quarterTurns: index == currentIndex ? _quarterTurns : 0,
+                            onTap: () => setState(() => _hudVisible = !_hudVisible),
+                            onScaleChanged: (s) {
+                              if (index == _slideshow.currentIndex) {
+                                _onScaleChanged(s);
+                              }
+                            },
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ),
               ),
@@ -601,6 +631,12 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
   bool _isZoomed = false;
   bool _hideThumb = false;
 
+  // Raw 2-finger pinch tracking (runs in Listener before the gesture arena so
+  // PageView / swipe-down can never steal a pinch gesture).
+  final Map<int, Offset> _pointers = {};
+  double? _lastPinchDist;
+  Offset? _lastPinchFocal;
+
   @override
   void initState() {
     super.initState();
@@ -635,6 +671,101 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
     _zoomAnim.forward(from: 0.0);
   }
 
+  Matrix4 _clampedTransform(double scale, double tx, double ty) {
+    final clampedScale = scale.clamp(1.0, 6.0);
+    if (clampedScale <= 1.001) return Matrix4.identity();
+    final size = context.size;
+    if (size == null) {
+      return Matrix4.identity()
+        ..translateByDouble(tx, ty, 0.0, 1.0)
+        ..scaleByDouble(clampedScale, clampedScale, 1.0, 1.0);
+    }
+    final minX = size.width * (1.0 - clampedScale);
+    final minY = size.height * (1.0 - clampedScale);
+    final clampedX = tx.clamp(minX, 0.0);
+    final clampedY = ty.clamp(minY, 0.0);
+    return Matrix4.identity()
+      ..translateByDouble(clampedX, clampedY, 0.0, 1.0)
+      ..scaleByDouble(clampedScale, clampedScale, 1.0, 1.0);
+  }
+
+  void _applyFocalScale(
+    double factor,
+    Offset focal, {
+    Offset panDelta = Offset.zero,
+  }) {
+    _zoomAnim.stop();
+    final m = _transformCtrl.value;
+    final curScale = m.getMaxScaleOnAxis();
+    final nextScale = (curScale * factor).clamp(1.0, 6.0);
+    if (nextScale <= 1.001) {
+      _transformCtrl.value = Matrix4.identity();
+      return;
+    }
+    final curTx = m.storage[12];
+    final curTy = m.storage[13];
+    final ratio = nextScale / curScale;
+    final nextTx = focal.dx - (focal.dx - curTx) * ratio + panDelta.dx;
+    final nextTy = focal.dy - (focal.dy - curTy) * ratio + panDelta.dy;
+    _transformCtrl.value = _clampedTransform(nextScale, nextTx, nextTy);
+  }
+
+  void _onPointerDown(PointerDownEvent e) {
+    _pointers[e.pointer] = e.localPosition;
+    if (_pointers.length == 2) {
+      final pts = _pointers.values.toList();
+      _lastPinchDist = (pts[0] - pts[1]).distance;
+      _lastPinchFocal = (pts[0] + pts[1]) / 2;
+      _zoomAnim.stop();
+    }
+  }
+
+  void _onPointerMove(PointerMoveEvent e) {
+    if (!_pointers.containsKey(e.pointer)) return;
+    _pointers[e.pointer] = e.localPosition;
+    if (_pointers.length == 2) {
+      final pts = _pointers.values.toList();
+      final dist = (pts[0] - pts[1]).distance;
+      final focal = (pts[0] + pts[1]) / 2;
+      final prevDist = _lastPinchDist;
+      final prevFocal = _lastPinchFocal;
+      if (prevDist != null && prevDist > 4.0 && prevFocal != null) {
+        final factor = (dist / prevDist).clamp(0.5, 2.0);
+        _applyFocalScale(factor, focal, panDelta: focal - prevFocal);
+      }
+      _lastPinchDist = dist;
+      _lastPinchFocal = focal;
+    }
+  }
+
+  void _onPointerEnd(PointerEvent e) {
+    final wasPinching = _pointers.length >= 2;
+    _pointers.remove(e.pointer);
+    if (_pointers.length < 2) {
+      _lastPinchDist = null;
+      _lastPinchFocal = null;
+      if (wasPinching && _transformCtrl.value.getMaxScaleOnAxis() < 1.05) {
+        _animateTo(Matrix4.identity());
+      }
+    }
+  }
+
+  void _onPointerSignal(PointerSignalEvent e) {
+    if (e is PointerScaleEvent) {
+      _applyFocalScale(e.scale, e.localPosition);
+    } else if (e is PointerScrollEvent) {
+      final keys = HardwareKeyboard.instance.logicalKeysPressed;
+      final ctrl = keys.contains(LogicalKeyboardKey.controlLeft) ||
+          keys.contains(LogicalKeyboardKey.controlRight) ||
+          keys.contains(LogicalKeyboardKey.metaLeft) ||
+          keys.contains(LogicalKeyboardKey.metaRight);
+      if (ctrl && e.scrollDelta.dy != 0) {
+        final factor = e.scrollDelta.dy < 0 ? 1.15 : (1.0 / 1.15);
+        _applyFocalScale(factor, e.localPosition);
+      }
+    }
+  }
+
   void zoomBy(double factor) {
     final current = _transformCtrl.value.getMaxScaleOnAxis();
     final next = (current * factor).clamp(1.0, 6.0);
@@ -644,10 +775,7 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
       final size = context.size ?? const Size(800, 600);
       final cx = size.width / 2;
       final cy = size.height / 2;
-      final m = Matrix4.identity()
-        ..translateByDouble(cx - cx * next, cy - cy * next, 0.0, 1.0)
-        ..scaleByDouble(next, next, 1.0, 1.0);
-      _animateTo(m);
+      _animateTo(_clampedTransform(next, cx - cx * next, cy - cy * next));
     }
   }
 
@@ -670,14 +798,13 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
       return;
     }
     final tap = _doubleTapPosition;
-    final tx = (size.width / 2 - tap.dx * targetScale)
-        .clamp(size.width * (1 - targetScale), 0.0);
-    final ty = (size.height / 2 - tap.dy * targetScale)
-        .clamp(size.height * (1 - targetScale), 0.0);
-    final m = Matrix4.identity()
-      ..translateByDouble(tx, ty, 0.0, 1.0)
-      ..scaleByDouble(targetScale, targetScale, 1.0, 1.0);
-    _animateTo(m);
+    _animateTo(
+      _clampedTransform(
+        targetScale,
+        size.width / 2 - tap.dx * targetScale,
+        size.height / 2 - tap.dy * targetScale,
+      ),
+    );
   }
 
   @override
@@ -688,32 +815,50 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final media = widget.app.mediaSession;
-    final entry = widget.entry;
-
-    if (media == null) {
-      return GestureDetector(
+  Widget _wrapZoomable(Widget child) {
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: _onPointerDown,
+      onPointerMove: _onPointerMove,
+      onPointerUp: _onPointerEnd,
+      onPointerCancel: _onPointerEnd,
+      onPointerSignal: _onPointerSignal,
+      child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
         onDoubleTapDown: (d) => _doubleTapPosition = d.localPosition,
         onDoubleTap: _handleDoubleTap,
         child: InteractiveViewer(
           transformationController: _transformCtrl,
-          panEnabled: _isZoomed,
+          // Two-finger pinch is handled directly in Listener above; InteractiveViewer
+          // handles smooth single-finger panning only when zoomed in so 1.0x horizontal
+          // swipes go straight to PageView with zero gesture-arena friction.
+          panEnabled: _isZoomed && _pointers.length < 2,
+          scaleEnabled: false,
           minScale: 1.0,
           maxScale: 6.0,
-          child: Center(
-            child: RotatedBox(
-              quarterTurns: widget.quarterTurns,
-              child: Container(
-                width: 320,
-                height: 240,
-                color: PyxisColors.panel,
-                alignment: Alignment.center,
-                child: Text(entry.name),
-              ),
+          child: child,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final media = widget.app.mediaSession;
+    final entry = widget.entry;
+
+    if (media == null) {
+      return _wrapZoomable(
+        Center(
+          child: RotatedBox(
+            quarterTurns: widget.quarterTurns,
+            child: Container(
+              width: 320,
+              height: 240,
+              color: PyxisColors.panel,
+              alignment: Alignment.center,
+              child: Text(entry.name),
             ),
           ),
         ),
@@ -726,107 +871,95 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
     );
     final fullProvider = media.fullImageProvider(entry.id);
 
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: widget.onTap,
-      onDoubleTapDown: (d) => _doubleTapPosition = d.localPosition,
-      onDoubleTap: _handleDoubleTap,
-      child: InteractiveViewer(
-        transformationController: _transformCtrl,
-        // Critical for smooth modern gallery swiping: only enable pan when zoomed
-        // so horizontal drags at 1.0x go straight to PageView with zero friction!
-        panEnabled: _isZoomed,
-        minScale: 1.0,
-        maxScale: 6.0,
-        child: SizedBox.expand(
-          child: RotatedBox(
-            quarterTurns: widget.quarterTurns,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                // Layer 1: Instant cached thumbnail backdrop (visible in <16ms,
-                // stays visible until full-res cross-fade finishes so there is zero flash).
-                if (!_hideThumb)
-                  Image(
-                    image: thumbProvider,
-                    fit: BoxFit.contain,
-                    filterQuality: FilterQuality.medium,
-                    gaplessPlayback: true,
-                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                  ),
-
-                // Layer 2: Full-resolution image smoothly cross-fading in
+    return _wrapZoomable(
+      SizedBox.expand(
+        child: RotatedBox(
+          quarterTurns: widget.quarterTurns,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // Layer 1: Instant cached thumbnail backdrop (visible in <16ms,
+              // stays visible until full-res cross-fade finishes so there is zero flash).
+              if (!_hideThumb)
                 Image(
-                  key: ValueKey('full:${entry.id}'),
-                  image: fullProvider,
+                  image: thumbProvider,
                   fit: BoxFit.contain,
                   filterQuality: FilterQuality.medium,
                   gaplessPlayback: true,
-                  frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-                    if (wasSynchronouslyLoaded) {
-                      if (!_hideThumb) {
-                        WidgetsBinding.instance.addPostFrameCallback((_) {
-                          if (mounted && !_hideThumb) {
+                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                ),
+
+              // Layer 2: Full-resolution image smoothly cross-fading in
+              Image(
+                key: ValueKey('full:${entry.id}'),
+                image: fullProvider,
+                fit: BoxFit.contain,
+                filterQuality: FilterQuality.medium,
+                gaplessPlayback: true,
+                frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+                  if (wasSynchronouslyLoaded) {
+                    if (!_hideThumb) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted && !_hideThumb) {
+                          setState(() => _hideThumb = true);
+                        }
+                      });
+                    }
+                    return child;
+                  }
+                  final ready = frame != null;
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      AnimatedOpacity(
+                        opacity: ready ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 140),
+                        curve: Curves.easeOut,
+                        onEnd: () {
+                          if (ready && mounted && !_hideThumb) {
                             setState(() => _hideThumb = true);
                           }
-                        });
-                      }
-                      return child;
-                    }
-                    final ready = frame != null;
-                    return Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        AnimatedOpacity(
-                          opacity: ready ? 1.0 : 0.0,
-                          duration: const Duration(milliseconds: 140),
-                          curve: Curves.easeOut,
-                          onEnd: () {
-                            if (ready && mounted && !_hideThumb) {
-                              setState(() => _hideThumb = true);
-                            }
-                          },
-                          child: child,
-                        ),
-                        if (!ready)
-                          Positioned(
-                            right: 16,
-                            bottom: math.max(
-                              72.0,
-                              MediaQuery.paddingOf(context).bottom + 72.0,
-                            ),
-                            child: const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: PyxisColors.muted,
-                              ),
+                        },
+                        child: child,
+                      ),
+                      if (!ready)
+                        Positioned(
+                          right: 16,
+                          bottom: math.max(
+                            72.0,
+                            MediaQuery.paddingOf(context).bottom + 72.0,
+                          ),
+                          child: const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: PyxisColors.muted,
                             ),
                           ),
-                      ],
-                    );
-                  },
-                  errorBuilder: (_, error, _) => Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const PyxisIcon(
-                          'image',
-                          size: 48,
-                          color: PyxisColors.muted,
                         ),
-                        const SizedBox(height: 8),
-                        Text(
-                          'Could not display ${entry.name}',
-                          style: const TextStyle(color: PyxisColors.muted),
-                        ),
-                      ],
-                    ),
+                    ],
+                  );
+                },
+                errorBuilder: (_, error, _) => Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const PyxisIcon(
+                        'image',
+                        size: 48,
+                        color: PyxisColors.muted,
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Could not display ${entry.name}',
+                        style: const TextStyle(color: PyxisColors.muted),
+                      ),
+                    ],
                   ),
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),

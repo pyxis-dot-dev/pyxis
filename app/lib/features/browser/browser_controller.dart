@@ -21,6 +21,7 @@ class BrowserController extends ChangeNotifier {
   SortKey sortKey = SortKey.name;
   SortDir sortDir = SortDir.asc;
   ViewMode viewMode = ViewMode.grid;
+  int? gridColumns;
   bool sidebarVisible = true;
   SidebarTab sidebarTab = SidebarTab.folders;
 
@@ -71,6 +72,14 @@ class BrowserController extends ChangeNotifier {
 
   void setToast(String? msg) {
     toast = msg;
+    notifyListeners();
+  }
+
+  void setGridColumns(int columns) {
+    final clamped = columns.clamp(1, 5);
+    if (gridColumns == clamped) return;
+    gridColumns = clamped;
+    app.autoLock.recordActivity();
     notifyListeners();
   }
 

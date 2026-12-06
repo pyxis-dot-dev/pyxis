@@ -86,6 +86,22 @@ void main() {
       expect(playingState, isFalse);
       ctrl.dispose();
     });
+
+    test('stepGalleryColumnsForPinch steps between 1 and 5 columns cleanly', () {
+      // Pinching in (ratio <= 0.80) adds columns up to 5.
+      expect(stepGalleryColumnsForPinch(currentCols: 1, ratio: 0.75), 2);
+      expect(stepGalleryColumnsForPinch(currentCols: 4, ratio: 0.75), 5);
+      expect(stepGalleryColumnsForPinch(currentCols: 5, ratio: 0.50), isNull);
+
+      // Pinching out (ratio >= 1.24) removes columns down to 1.
+      expect(stepGalleryColumnsForPinch(currentCols: 5, ratio: 1.30), 4);
+      expect(stepGalleryColumnsForPinch(currentCols: 2, ratio: 1.30), 1);
+      expect(stepGalleryColumnsForPinch(currentCols: 1, ratio: 1.80), isNull);
+
+      // Small movements inside the deadzone do not jitter columns.
+      expect(stepGalleryColumnsForPinch(currentCols: 3, ratio: 1.05), isNull);
+      expect(stepGalleryColumnsForPinch(currentCols: 3, ratio: 0.92), isNull);
+    });
   });
 
   group('Slice 3 widget tests (GalleryView & PhotoViewerScreen)', () {
@@ -175,6 +191,81 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('1 / 2'), findsOneWidget);
 
+      // Two-finger pinch-out zooms the active photo cleanly past 100%.
+      expect(find.textContaining('100%'), findsOneWidget);
+      final center = tester.getCenter(find.byType(PageView));
+      final g1 = await tester.startGesture(center + const Offset(-40, 0));
+      final g2 = await tester.startGesture(center + const Offset(40, 0));
+      await tester.pump();
+      await g1.moveBy(const Offset(-80, 0));
+      await g2.moveBy(const Offset(80, 0));
+      await tester.pump();
+      await g1.up();
+      await g2.up();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('100%'), findsNothing);
+
+      app.dispose();
+    });
+
+    testWidgets('VaultGalleryView pinch zoom adjusts thumbnail columns from 1 to 5', (tester) async {
+      final backend = FakePyxisBackend(initialEntries: images);
+      final app = PyxisAppController(backend);
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      final browser = BrowserController(app);
+      browser.setGridColumns(3);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: browser,
+              builder: (_, _) => VaultGalleryView(
+                app: app,
+                browser: browser,
+                items: browser.visibleItems,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final center = tester.getCenter(find.byType(VaultGalleryView));
+
+      // Pinch IN (fingers move closer) -> more columns (3 -> 4 -> 5).
+      final f1 = await tester.startGesture(center + const Offset(-160, 0));
+      final f2 = await tester.startGesture(center + const Offset(160, 0));
+      await tester.pump();
+      await f1.moveBy(const Offset(60, 0));
+      await f2.moveBy(const Offset(-60, 0));
+      await tester.pump();
+      expect(browser.gridColumns, 4);
+      await f1.moveBy(const Offset(55, 0));
+      await f2.moveBy(const Offset(-55, 0));
+      await tester.pump();
+      expect(browser.gridColumns, 5);
+      await f1.up();
+      await f2.up();
+      await tester.pump(const Duration(seconds: 1));
+
+      // Pinch OUT (fingers spread apart) -> fewer columns (5 -> 4 -> ... -> 1).
+      final o1 = await tester.startGesture(center + const Offset(-30, 0));
+      final o2 = await tester.startGesture(center + const Offset(30, 0));
+      await tester.pump();
+      for (var step = 0; step < 6; step++) {
+        await o1.moveBy(const Offset(-40, 0));
+        await o2.moveBy(const Offset(40, 0));
+        await tester.pump();
+      }
+      expect(browser.gridColumns, 1);
+      await o1.up();
+      await o2.up();
+      await tester.pump(const Duration(seconds: 1));
+
+      browser.dispose();
       app.dispose();
     });
   });

@@ -1,4 +1,4 @@
-import 'dart:math' as math;
+import 'dart:async';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -11,9 +11,40 @@ import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/viewer/marquee.dart';
 
+/// Minimum and maximum thumbnail columns across the gallery width when pinching.
+const int kMinGalleryColumns = 1;
+const int kMaxGalleryColumns = 5;
+
+/// Computes the next gallery column count (`1..5`) for a pinch distance [ratio]
+/// (`currentDistance / anchorDistance`), or `null` if the pinch hasn't crossed
+/// a step threshold yet.
+///
+/// Pinching **out** (`ratio >= 1.24`, fingers spreading apart) makes thumbnails
+/// larger (fewer columns per row, down to 1).
+/// Pinching **in** (`ratio <= 0.80`, fingers moving together) makes thumbnails
+/// smaller/denser (more columns per row, up to 5).
+int? stepGalleryColumnsForPinch({
+  required int currentCols,
+  required double ratio,
+}) {
+  if (ratio >= 1.24 && currentCols > kMinGalleryColumns) {
+    return (currentCols - 1).clamp(kMinGalleryColumns, kMaxGalleryColumns);
+  }
+  if (ratio <= 0.80 && currentCols < kMaxGalleryColumns) {
+    return (currentCols + 1).clamp(kMinGalleryColumns, kMaxGalleryColumns);
+  }
+  return null;
+}
+
+/// Default responsive column count (`2..5`) before the user pinches to choose
+/// an explicit density.
+int defaultGalleryColumns(double maxWidth) {
+  return (maxWidth / 172).floor().clamp(2, kMaxGalleryColumns);
+}
+
 /// Gallery grid & list view with encrypted in-memory thumbnails, video
-/// thumbnail queue integration, touch long-press selection, and desktop
-/// pointer-drag marquee (rubberband) multi-selection.
+/// thumbnail queue integration, pinch-to-zoom density control (`1..5` columns),
+/// touch long-press selection, and desktop pointer-drag marquee multi-selection.
 class VaultGalleryView extends StatefulWidget {
   const VaultGalleryView({
     super.key,
@@ -38,16 +69,46 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
   final GlobalKey _stackKey = GlobalKey();
   final Map<String, GlobalKey> _tileKeys = {};
 
+  // Desktop mouse marquee drag state.
   Offset? _dragStart;
   Rect? _marqueeRect;
   Set<String> _marqueeBase = const {};
   bool _marqueeAdditive = false;
 
+  // Multi-touch pinch-to-zoom density state (1..5 columns per row).
+  final Map<int, Offset> _touchPointers = {};
+  double? _pinchAnchorDist;
+  double _trackpadScaleAccum = 1.0;
+  int _lastResolvedCols = 3;
+  int? _densityBadgeCols;
+  Timer? _badgeTimer;
+
+  bool get _isPinching => _touchPointers.length >= 2;
+
+  @override
+  void dispose() {
+    _badgeTimer?.cancel();
+    super.dispose();
+  }
+
   GlobalKey _keyFor(String selectionKey) {
     return _tileKeys.putIfAbsent(selectionKey, GlobalKey.new);
   }
 
+  void _applyColumns(int nextCols) {
+    final clamped = nextCols.clamp(kMinGalleryColumns, kMaxGalleryColumns);
+    _lastResolvedCols = clamped;
+    widget.browser.setGridColumns(clamped);
+    unawaited(HapticFeedback.selectionClick());
+    _badgeTimer?.cancel();
+    setState(() => _densityBadgeCols = clamped);
+    _badgeTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _densityBadgeCols = null);
+    });
+  }
+
   void _handleItemTap(BrowserItem item) {
+    if (_isPinching) return;
     final keys = HardwareKeyboard.instance.logicalKeysPressed;
     final shift = keys.contains(LogicalKeyboardKey.shiftLeft) ||
         keys.contains(LogicalKeyboardKey.shiftRight);
@@ -93,9 +154,21 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
   }
 
   void _onPointerDown(PointerDownEvent event) {
-    // Only mouse primary button triggers marquee selection (touch keeps scrolling).
-    if (event.kind != PointerDeviceKind.mouse ||
-        (event.buttons & kPrimaryMouseButton) == 0) {
+    if (event.kind != PointerDeviceKind.mouse) {
+      final wasPinching = _isPinching;
+      _touchPointers[event.pointer] = event.localPosition;
+      if (_touchPointers.length == 2) {
+        final pts = _touchPointers.values.toList();
+        _pinchAnchorDist = (pts[0] - pts[1]).distance;
+      }
+      if (_isPinching != wasPinching) {
+        setState(() {});
+      }
+      return;
+    }
+
+    // Only mouse primary button triggers marquee selection (touch keeps scrolling/pinching).
+    if ((event.buttons & kPrimaryMouseButton) == 0) {
       return;
     }
     final stackBox = _stackKey.currentContext?.findRenderObject() as RenderBox?;
@@ -113,8 +186,32 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
   }
 
   void _onPointerMove(PointerMoveEvent event) {
+    if (event.kind != PointerDeviceKind.mouse) {
+      if (!_touchPointers.containsKey(event.pointer)) return;
+      _touchPointers[event.pointer] = event.localPosition;
+      if (_touchPointers.length == 2) {
+        final pts = _touchPointers.values.toList();
+        final dist = (pts[0] - pts[1]).distance;
+        final anchor = _pinchAnchorDist;
+        if (anchor != null && anchor > 16.0) {
+          final currentCols = widget.browser.gridColumns ?? _lastResolvedCols;
+          final nextCols = stepGalleryColumnsForPinch(
+            currentCols: currentCols,
+            ratio: dist / anchor,
+          );
+          if (nextCols != null) {
+            _pinchAnchorDist = dist;
+            _applyColumns(nextCols);
+          }
+        } else if (dist > 16.0) {
+          _pinchAnchorDist = dist;
+        }
+      }
+      return;
+    }
+
     final start = _dragStart;
-    if (start == null || event.kind != PointerDeviceKind.mouse) return;
+    if (start == null) return;
     final stackBox = _stackKey.currentContext?.findRenderObject() as RenderBox?;
     if (stackBox == null) return;
     final local = stackBox.globalToLocal(event.position);
@@ -134,10 +231,51 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
   }
 
   void _onPointerUp(PointerEvent event) {
+    if (event.kind != PointerDeviceKind.mouse) {
+      final wasPinching = _isPinching;
+      _touchPointers.remove(event.pointer);
+      if (_touchPointers.length < 2) {
+        _pinchAnchorDist = null;
+      }
+      if (_isPinching != wasPinching && mounted) {
+        setState(() {});
+      }
+      return;
+    }
     if (_dragStart != null || _marqueeRect != null) {
       _dragStart = null;
       if (_marqueeRect != null) {
         setState(() => _marqueeRect = null);
+      }
+    }
+  }
+
+  void _onPointerSignal(PointerSignalEvent event) {
+    final currentCols = widget.browser.gridColumns ?? _lastResolvedCols;
+    if (event is PointerScaleEvent) {
+      _trackpadScaleAccum *= event.scale;
+      final next = stepGalleryColumnsForPinch(
+        currentCols: currentCols,
+        ratio: _trackpadScaleAccum,
+      );
+      if (next != null) {
+        _trackpadScaleAccum = 1.0;
+        _applyColumns(next);
+      }
+    } else if (event is PointerScrollEvent) {
+      final keys = HardwareKeyboard.instance.logicalKeysPressed;
+      final ctrl = keys.contains(LogicalKeyboardKey.controlLeft) ||
+          keys.contains(LogicalKeyboardKey.controlRight) ||
+          keys.contains(LogicalKeyboardKey.metaLeft) ||
+          keys.contains(LogicalKeyboardKey.metaRight);
+      if (ctrl && event.scrollDelta.dy != 0) {
+        // Scroll up = zoom in (fewer columns, bigger tiles); scroll down = more columns.
+        final delta = event.scrollDelta.dy < 0 ? -1 : 1;
+        final next = (currentCols + delta)
+            .clamp(kMinGalleryColumns, kMaxGalleryColumns);
+        if (next != currentCols) {
+          _applyColumns(next);
+        }
       }
     }
   }
@@ -153,20 +291,34 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
       onPointerMove: _onPointerMove,
       onPointerUp: _onPointerUp,
       onPointerCancel: _onPointerUp,
+      onPointerSignal: _onPointerSignal,
       child: Stack(
         key: _stackKey,
         children: [
           LayoutBuilder(
             builder: (context, constraints) {
-              final cols = math.max(2, (constraints.maxWidth / 172).floor());
+              final cols = (widget.browser.gridColumns ??
+                      defaultGalleryColumns(constraints.maxWidth))
+                  .clamp(kMinGalleryColumns, kMaxGalleryColumns);
+              _lastResolvedCols = cols;
+              final tileWidth = constraints.maxWidth / cols;
+              final compactCaption = cols >= 4 && tileWidth < 110;
+              final spacing = cols >= 4 ? 6.0 : (cols == 1 ? 14.0 : 12.0);
+              final aspectRatio = cols == 1
+                  ? 1.12
+                  : (compactCaption ? 1.0 : (cols >= 4 ? 0.92 : 0.86));
+
               return GridView.builder(
-                padding: const EdgeInsets.all(14),
+                padding: EdgeInsets.all(cols >= 4 ? 8 : 14),
                 scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+                physics: _isPinching
+                    ? const NeverScrollableScrollPhysics()
+                    : null,
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: cols,
-                  crossAxisSpacing: 12,
-                  mainAxisSpacing: 12,
-                  childAspectRatio: 0.86,
+                  crossAxisSpacing: spacing,
+                  mainAxisSpacing: spacing,
+                  childAspectRatio: aspectRatio,
                 ),
                 itemCount: widget.items.length,
                 itemBuilder: (context, idx) {
@@ -178,6 +330,7 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
                     app: widget.app,
                     item: item,
                     selected: selected,
+                    compact: compactCaption,
                     onTap: () => _handleItemTap(item),
                     onLongPress: () =>
                         widget.browser.toggleSelect(item.selectionKey),
@@ -189,6 +342,34 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
             },
           ),
           if (_marqueeRect != null) MarqueeOverlay(rect: _marqueeRect!),
+          if (_densityBadgeCols != null)
+            Positioned(
+              top: 12,
+              left: 0,
+              right: 0,
+              child: IgnorePointer(
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: PyxisColors.panel2.withValues(alpha: 0.92),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: PyxisColors.line),
+                    ),
+                    child: Text(
+                      '$_densityBadgeCols per row',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -236,6 +417,7 @@ class _GalleryTile extends StatelessWidget {
     required this.app,
     required this.item,
     required this.selected,
+    required this.compact,
     required this.onTap,
     required this.onLongPress,
     required this.onToggleCheckbox,
@@ -244,18 +426,20 @@ class _GalleryTile extends StatelessWidget {
   final PyxisAppController app;
   final BrowserItem item;
   final bool selected;
+  final bool compact;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
   final VoidCallback onToggleCheckbox;
 
   @override
   Widget build(BuildContext context) {
+    final radius = compact ? 6.0 : 10.0;
     return Material(
       color: selected
           ? PyxisColors.accent.withValues(alpha: 0.16)
           : PyxisColors.panel,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(radius),
         side: BorderSide(
           color: selected ? PyxisColors.accent : PyxisColors.line,
           width: selected ? 1.8 : 1,
@@ -272,86 +456,110 @@ class _GalleryTile extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  _TileThumb(app: app, item: item),
+                  _TileThumb(app: app, item: item, compact: compact),
                   if (!item.isFolder && item.entry!.kind == 'video')
                     Positioned(
-                      right: 6,
-                      bottom: 6,
+                      right: compact ? 4 : 6,
+                      bottom: compact ? 4 : 6,
                       child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 3,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compact ? 4 : 6,
+                          vertical: compact ? 2 : 3,
                         ),
                         decoration: BoxDecoration(
                           color: PyxisColors.overlay,
-                          borderRadius: BorderRadius.circular(6),
+                          borderRadius: BorderRadius.circular(5),
                         ),
-                        child: const PyxisIcon('play', size: 12),
+                        child: PyxisIcon('play', size: compact ? 10 : 12),
                       ),
                     ),
-                  Positioned(
-                    top: 6,
-                    left: 6,
-                    child: GestureDetector(
-                      onTap: onToggleCheckbox,
-                      child: Container(
-                        width: 22,
-                        height: 22,
-                        decoration: BoxDecoration(
-                          color: selected
-                              ? PyxisColors.accent
-                              : PyxisColors.overlay,
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(
+                  if (!compact || selected)
+                    Positioned(
+                      top: compact ? 4 : 6,
+                      left: compact ? 4 : 6,
+                      child: GestureDetector(
+                        onTap: onToggleCheckbox,
+                        child: Container(
+                          width: compact ? 18 : 22,
+                          height: compact ? 18 : 22,
+                          decoration: BoxDecoration(
                             color: selected
                                 ? PyxisColors.accent
-                                : PyxisColors.line,
+                                : PyxisColors.overlay,
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                              color: selected
+                                  ? PyxisColors.accent
+                                  : PyxisColors.line,
+                            ),
                           ),
+                          child: selected
+                              ? Center(
+                                  child: PyxisIcon(
+                                    'check-dark',
+                                    size: compact ? 11 : 13,
+                                    color: PyxisColors.onAccent,
+                                  ),
+                                )
+                              : null,
                         ),
-                        child: selected
-                            ? const Center(
-                                child: PyxisIcon(
-                                  'check-dark',
-                                  size: 13,
-                                  color: PyxisColors.onAccent,
-                                ),
-                              )
-                            : null,
                       ),
                     ),
-                  ),
+                  if (compact && item.isFolder)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: Container(
+                        color: PyxisColors.overlay,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 2,
+                        ),
+                        child: Text(
+                          item.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 6, 8, 7),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    item.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
+            if (!compact)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 6, 8, 7),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      item.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    item.isFolder
-                        ? plural(item.fileCount, 'file')
-                        : formatSize(item.entry!.size.toInt()),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: PyxisColors.muted,
+                    const SizedBox(height: 2),
+                    Text(
+                      item.isFolder
+                          ? plural(item.fileCount, 'file')
+                          : formatSize(item.entry!.size.toInt()),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: PyxisColors.muted,
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
           ],
         ),
       ),
@@ -377,7 +585,11 @@ class _TileThumb extends StatelessWidget {
       return Container(
         color: PyxisColors.panel2,
         alignment: Alignment.center,
-        child: PyxisIcon('folder-fill', size: iconSize, color: PyxisColors.accent),
+        child: PyxisIcon(
+          'folder-fill',
+          size: iconSize,
+          color: PyxisColors.accent,
+        ),
       );
     }
 
