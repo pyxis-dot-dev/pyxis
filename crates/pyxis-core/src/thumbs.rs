@@ -51,7 +51,13 @@ mod tests {
     fn only_small_jpeg_and_webp_pass() {
         assert_eq!(classify_image(&[0xFF, 0xD8, 0xFF, 0]), Ok("image/jpeg"));
         assert_eq!(classify_image(b"RIFF\0\0\0\0WEBPVP8 "), Ok("image/webp"));
+        let mut exact_max = vec![0xFF, 0xD8, 0xFF];
+        exact_max.resize(THUMB_MAX_IMAGE, 0);
+        assert_eq!(classify_image(&exact_max), Ok("image/jpeg"));
         assert!(classify_image(b"").is_err());
+        assert!(classify_image(&[0xFF, 0xD8]).is_err());
+        assert!(classify_image(b"RIFF\0\0\0\0WEB").is_err());
+        assert!(classify_image(b"RIFF\0\0\0\0AVI LIST").is_err());
         assert!(classify_image(b"GIF89a").is_err());
         let mut big = vec![0xFF, 0xD8, 0xFF];
         big.resize(THUMB_MAX_IMAGE + 1, 0);

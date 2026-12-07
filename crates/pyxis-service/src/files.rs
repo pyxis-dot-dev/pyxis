@@ -731,30 +731,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requests_from_the_page_are_parsed_strictly() {
-        let req: OpRequest = serde_json::from_str(
-            r#"{"op":"move","items":[{"type":"entry","id":"00112233445566778899aabbccddeeff"},{"type":"folder","path":"Trip"}],"dest":"Old"}"#,
-        )
-        .unwrap();
-        assert_eq!(req.op, OpKind::Move);
-        assert_eq!(sources(&req.items).unwrap().len(), 2);
-        // Unknown fields (e.g. someone trying to sneak in a path) are refused.
-        assert!(
-            serde_json::from_str::<OpRequest>(r#"{"op":"move","items":[],"path":"/etc"}"#).is_err()
-        );
-        assert!(
-            serde_json::from_str::<ItemRef>(r#"{"type":"entry","id":"x","path":"/etc"}"#).is_err()
-        );
+    fn item_refs_and_decisions_are_validated_strictly() {
+        let good = vec![
+            ItemRef::Entry {
+                id: "00112233445566778899aabbccddeeff".into(),
+            },
+            ItemRef::Folder {
+                path: "Trip".into(),
+            },
+        ];
+        assert_eq!(sources(&good).unwrap().len(), 2);
+
         // Bad ids and folder names never become Sources.
         for bad in [
-            r#"[{"type":"entry","id":"../../etc/passwd"}]"#,
-            r#"[{"type":"folder","path":"../up"}]"#,
-            r#"[{"type":"folder","path":""}]"#,
-            r#"[{"type":"folder","path":"/abs"}]"#,
-            "[]",
+            vec![ItemRef::Entry {
+                id: "../../etc/passwd".into(),
+            }],
+            vec![ItemRef::Folder {
+                path: "../up".into(),
+            }],
+            vec![ItemRef::Folder {
+                path: String::new(),
+            }],
+            vec![ItemRef::Folder {
+                path: "/abs".into(),
+            }],
+            vec![],
         ] {
-            let items: Vec<ItemRef> = serde_json::from_str(bad).unwrap();
-            assert!(sources(&items).is_err(), "{bad}");
+            assert!(sources(&bad).is_err(), "{bad:?}");
         }
         assert_eq!(parse_decision("keepBoth"), Some(Decision::KeepBoth));
         assert_eq!(parse_decision("delete everything"), None);

@@ -161,17 +161,4 @@ mod tests {
             ("other", "Pick a folder first.")
         );
     }
-
-    #[test]
-    fn it_serializes_as_the_page_expects() {
-        let json = serde_json::to_string(&AppError::kind(Problem::VaultChanged)).unwrap();
-        assert!(
-            json.starts_with("{\"code\":\"vault-changed\",\"message\":"),
-            "{json}"
-        );
-        assert!(
-            json.contains("\"hint\":") && json.contains("\"detail\":\"\""),
-            "{json}"
-        );
-    }
 }

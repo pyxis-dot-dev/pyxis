@@ -146,6 +146,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
 
   bool _searchVisible = false;
   bool _searching = false;
+  bool _popped = false;
   List<FfiPdfSearchHit> _searchHits = const [];
   String? _searchError;
 
@@ -179,7 +180,8 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   }
 
   void _onAppStateChanged() {
-    if (widget.app.screen != AppScreen.vault && mounted) {
+    if (widget.app.screen != AppScreen.vault && mounted && !_popped) {
+      _popped = true;
       final tok = _doc?.docToken;
       _doc = null;
       _inflight.clear();
@@ -189,7 +191,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
           widget.app.backend.closePdf(docToken: tok).catchError((_) {}),
         );
       }
-      Navigator.of(context).pop();
+      if (Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
     }
   }
 

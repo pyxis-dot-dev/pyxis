@@ -33,6 +33,9 @@ class FakePyxisBackend implements PyxisBackend {
   int lockCalls = 0;
   int quickLockCalls = 0;
   int cancelCalls = 0;
+  int growCalls = 0;
+  int saveSettingsCalls = 0;
+  bool throwOnLock = false;
 
   FfiSettingsView _settings = FfiSettingsView(
     autoLockMinutes: 15,
@@ -134,6 +137,7 @@ class FakePyxisBackend implements PyxisBackend {
 
   @override
   Future<FfiSettingsView> saveSettings(FfiSettingsInput input) async {
+    saveSettingsCalls++;
     _settings = FfiSettingsView(
       autoLockMinutes: input.autoLockMinutes,
       lockWhenHidden: input.lockWhenHidden,
@@ -276,6 +280,14 @@ class FakePyxisBackend implements PyxisBackend {
   Future<void> lock() async {
     lockCalls++;
     unlocked = false;
+    if (throwOnLock) {
+      throw const FfiError(
+        code: 'other',
+        message: 'Simulated lock error.',
+        hint: '',
+        detail: '',
+      );
+    }
   }
 
   @override
@@ -551,15 +563,18 @@ class FakePyxisBackend implements PyxisBackend {
   );
 
   @override
-  Future<FfiCapacityStatus> growContainer({int? pageCount}) async => FfiCapacityStatus(
-    pageSize: 65536,
-    pageCount: pageCount ?? 512,
-    reservedBytes: BigInt.from(32 * 1024 * 1024),
-    payloadPerPage: 65472,
-    freePages: 456,
-    nextPageCount: 1024,
-    nextReservedBytes: BigInt.from(64 * 1024 * 1024),
-  );
+  Future<FfiCapacityStatus> growContainer({int? pageCount}) async {
+    growCalls++;
+    return FfiCapacityStatus(
+      pageSize: 65536,
+      pageCount: pageCount ?? 512,
+      reservedBytes: BigInt.from(32 * 1024 * 1024),
+      payloadPerPage: 65472,
+      freePages: 456,
+      nextPageCount: 1024,
+      nextReservedBytes: BigInt.from(64 * 1024 * 1024),
+    );
+  }
 
   @override
   Future<FfiCompactionPlan?> containerCompactionPlan() async => null;

@@ -160,6 +160,23 @@ impl PyxisHandle {
         self.mpv_reg_id
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_test_vault(&self, dir: &std::path::Path, page_size: u32, pages: u32) {
+        let (_h, _key, lock, container) = pyxis_core::container::Container::create_for_tests(
+            dir,
+            b"ffi-test-pass-123",
+            pyxis_core::vault::Algorithm::DEFAULT,
+            page_size,
+            pages,
+        )
+        .unwrap();
+        drop(container);
+        drop(lock);
+        self.select_folder_path(dir.to_string_lossy().into_owned())
+            .unwrap();
+        self.unlock("ffi-test-pass-123".into()).unwrap();
+    }
+
     /// Registers the in-memory `pyxis://` custom stream protocol on a `libmpv`
     /// instance (`mpv_stream_cb_add_ro`). Decrypted chunks flow straight from
     /// `pyxis-core` into `libmpv` RAM with zero temp files and zero sockets.
@@ -928,5 +945,64 @@ mod tests {
         app.close_pdf(Some(tok));
 
         app.shutdown();
+    }
+
+    #[test]
+    fn quick_lock_require_password_locks_fail_closed_and_drop_unregisters_mpv() {
+        let cfg = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let app = create_app(
+            Some(cfg.path().to_string_lossy().into_owned()),
+            Some(cfg.path().to_string_lossy().into_owned()),
+        );
+        app.open_test_vault(vault.path(), 4096, 16);
+        assert!(app.vault_info().is_ok());
+
+        // Even if quick_mark_require_password returns Ok/Err (e.g. desktop / not enabled),
+        // the vault MUST be locked afterwards (fail closed).
+        let _ = app.quick_lock_require_password();
+        assert!(app.vault_info().is_err());
+
+        // Dropping PyxisHandle must unregister its mpv stream registry entry.
+        let reg_id = app.mpv_registry_id();
+        assert!(mpv_stream::is_registered(reg_id));
+        drop(app);
+        assert!(!mpv_stream::is_registered(reg_id));
+    }
+
+    #[test]
+    fn media_reply_to_bytes_maps_all_status_codes() {
+        use pyxis_service::media::Reply;
+        let ok = media_reply_to_bytes(Reply {
+            status: 200,
+            content_type: "image/png",
+            body: vec![1, 2, 3],
+            headers: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(ok.mime, "image/png");
+        assert_eq!(ok.bytes, vec![1, 2, 3]);
+
+        for (status, expected_code) in [
+            (400, "invalid-input"),
+            (401, "locked"),
+            (403, "permission-denied"),
+            (404, "not-found"),
+            (413, "too-large"),
+            (415, "unsupported-media"),
+            (422, "tampered"),
+            (423, "locked"),
+            (503, "busy"),
+            (500, "other"),
+        ] {
+            let err = media_reply_to_bytes(Reply {
+                status,
+                content_type: "text/plain",
+                body: b"err".to_vec(),
+                headers: Vec::new(),
+            })
+            .unwrap_err();
+            assert_eq!(err.code, expected_code, "status {status}");
+        }
     }
 }

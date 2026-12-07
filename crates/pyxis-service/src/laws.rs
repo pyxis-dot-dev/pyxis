@@ -1,0 +1,432 @@
+//! Service-layer laws from `LAWS.md` (Laws 11 and 14), checked as property
+//! tests (`proptest`). The core laws (1-13) live in `pyxis-core/src/laws.rs`;
+//! these cover the boundaries only the service owns: archive member paths,
+//! exported file names, the AVI / PDF pre-parsers, and the encrypted archive
+//! scratch spill file.
+//!
+//! Every test is named `lawNN_...` after its law in `LAWS.md`. Set
+//! `PYXIS_LAWS_CASES=<n>` to run every law with `n` cases (a longer soak).
+//!
+//! A failing law is a real bug: fix the code, never weaken the law.
+
+use crate::archive::guard::{MAX_ARCHIVE_DEPTH, clean_archive_filename, sanitize_member_path};
+use crate::archive::scratch::ArchiveScratch;
+use crate::avi::{
+    AviReject, MAX_AVI_DIMENSION, MAX_AVI_STREAMS, minimal_avi_bytes, validate_avi_header,
+};
+use crate::pdf::{MAX_RENDER_DIM, MAX_RENDER_PIXELS, MIN_RENDER_DIM, compute_render_size};
+use proptest::prelude::*;
+use proptest::test_runner::Config;
+use pyxis_core::ops::FOLDER_MARKER;
+use pyxis_core::vault::clean_entry_path;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+
+/// `default` cases, or `PYXIS_LAWS_CASES` when set.
+fn config(default: u32) -> Config {
+    let cases = std::env::var("PYXIS_LAWS_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default);
+    Config {
+        cases,
+        failure_persistence: None,
+        ..Config::default()
+    }
+}
+
+/// Characters that must never survive into a vault path or archive name:
+/// controls, BiDi overrides/isolates, zero-width characters, BOM.
+fn is_hostile(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        )
+}
+
+/// One path piece, biased towards the tricks attackers use.
+fn hostile_piece() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just(String::new()),
+        Just(".".to_owned()),
+        Just("..".to_owned()),
+        Just("/".to_owned()),
+        Just("\\".to_owned()),
+        Just("//".to_owned()),
+        Just("C:".to_owned()),
+        Just("c:\\".to_owned()),
+        Just("\\\\server\\share".to_owned()),
+        Just(FOLDER_MARKER.to_owned()),
+        Just("\u{202E}gpj.exe".to_owned()),
+        Just("\u{200B}".to_owned()),
+        Just("\u{FEFF}".to_owned()),
+        Just("\u{2066}".to_owned()),
+        Just("\0".to_owned()),
+        Just("\n".to_owned()),
+        Just("\u{7F}".to_owned()),
+        Just("CON".to_owned()),
+        Just("nul.txt".to_owned()),
+        Just("COM1".to_owned()),
+        Just("lpt9.log".to_owned()),
+        Just(" ".to_owned()),
+        Just(".hidden".to_owned()),
+        Just("x".repeat(256)),
+        "[a-zA-Z0-9 _.()-]{1,12}",
+        "\\PC{1,6}",
+    ]
+}
+
+fn hostile_path() -> impl Strategy<Value = String> {
+    proptest::collection::vec(hostile_piece(), 0..8).prop_map(|parts| parts.concat())
+}
+
+/// A safe, nested relative path of `depth` plain segments.
+fn safe_path() -> impl Strategy<Value = Vec<String>> {
+    proptest::collection::vec("[a-zA-Z0-9_][a-zA-Z0-9 _()-]{0,10}", 1..6)
+}
+
+fn windows_reserved(stem: &str) -> bool {
+    let s = stem.to_ascii_uppercase();
+    matches!(s.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((s.starts_with("COM") || s.starts_with("LPT"))
+            && s.len() == 4
+            && s.as_bytes()[3].is_ascii_digit())
+}
+
+// ---- Law 11: path confinement & hostile names ---------------------------------
+
+proptest! {
+    #![proptest_config(config(512))]
+
+    /// Archive member paths, archive names and exported file names never
+    /// escape their root, never carry hostile characters, and never panic.
+    #[test]
+    fn law11_archive_and_export_paths_never_escape(
+        raw in hostile_path(),
+        safe in safe_path(),
+        sep_backslash in any::<bool>(),
+        trailing_slash in any::<bool>(),
+        ext in proptest::sample::select(vec!["zip", "7z", "rar"]),
+    ) {
+        // 1. Archive member paths (zip-slip): anything accepted is a clean,
+        //    relative vault path within the depth cap.
+        if let Ok(p) = sanitize_member_path(&raw, MAX_ARCHIVE_DEPTH) {
+            prop_assert!(!p.is_empty());
+            prop_assert!(!p.starts_with('/') && !p.ends_with('/'), "{:?} -> {:?}", raw, p);
+            prop_assert!(!p.contains('\\'), "{:?} -> {:?}", raw, p);
+            let has_hostile = p.chars().any(is_hostile);
+            prop_assert!(!has_hostile, "{:?} -> {:?}", raw, p);
+            prop_assert!(!(p.len() >= 2 && p.as_bytes()[1] == b':'), "{:?} -> {:?}", raw, p);
+            let segments: Vec<&str> = p.split('/').collect();
+            prop_assert!(segments.len() <= MAX_ARCHIVE_DEPTH);
+            for seg in &segments {
+                prop_assert!(!seg.is_empty() && *seg != "." && *seg != "..", "{:?}", p);
+                prop_assert!(*seg != FOLDER_MARKER, "{:?}", p);
+                prop_assert!(seg.len() <= 255);
+            }
+            let recleaned = clean_entry_path(&p);
+            prop_assert_eq!(recleaned.as_deref(), Some(p.as_str()));
+        }
+
+        // A plain nested path is accepted and normalized, whatever the
+        // separator style (backslashes from Windows archivers) or a
+        // trailing slash (directory members).
+        let sep = if sep_backslash { "\\" } else { "/" };
+        let mut joined = safe.join(sep);
+        if trailing_slash {
+            joined.push_str(sep);
+        }
+        let normalized = sanitize_member_path(&joined, MAX_ARCHIVE_DEPTH);
+        let want = safe.join("/");
+        prop_assert_eq!(normalized.as_deref(), Ok(want.as_str()));
+
+        // Too deep is always refused.
+        let deep = vec!["d"; MAX_ARCHIVE_DEPTH + 1].join("/");
+        prop_assert!(sanitize_member_path(&deep, MAX_ARCHIVE_DEPTH).is_err());
+
+        // 2. User-typed archive names: one clean leaf ending in the format's
+        //    extension.
+        if let Ok(name) = clean_archive_filename(&raw, ext) {
+            prop_assert!(!name.contains('/') && !name.contains('\\'), "{:?} -> {:?}", raw, name);
+            let has_hostile = name.chars().any(is_hostile);
+            prop_assert!(!has_hostile, "{:?} -> {:?}", raw, name);
+            let suffix = format!(".{ext}");
+            prop_assert!(name.to_ascii_lowercase().ends_with(&suffix), "{:?}", name);
+            prop_assert!(name != suffix && name != FOLDER_MARKER);
+            prop_assert!(name.len() <= 255);
+            let recleaned = clean_entry_path(&name);
+            prop_assert_eq!(recleaned.as_deref(), Some(name.as_str()));
+        }
+
+        // 3. Exported file names (desktop Export / Android Save to device):
+        //    always exactly one leaf, never a traversal, on both platforms.
+        for windows in [false, true] {
+            let out = crate::safe_file_name_for(&raw, windows);
+            prop_assert!(!out.is_empty(), "{:?}", raw);
+            prop_assert!(!out.contains('/') && !out.contains('\\'), "{:?} -> {:?}", raw, out);
+            prop_assert!(out != "." && out != "..", "{:?} -> {:?}", raw, out);
+            if windows {
+                let bad_char = out
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'));
+                prop_assert!(!bad_char, "{:?} -> {:?}", raw, out);
+                prop_assert!(!out.ends_with('.') && !out.ends_with(' '), "{:?} -> {:?}", raw, out);
+                let stem = out.split('.').next().unwrap_or("").trim_end();
+                prop_assert!(!windows_reserved(stem), "{:?} -> {:?}", raw, out);
+            }
+        }
+    }
+}
+
+// ---- Law 14: untrusted media, archive & scratch safety ------------------------
+
+/// Bytes that look like an AVI to a casual check: a real minimal header with
+/// random damage, a `RIFF....AVI ` prefix with random chunks, or pure noise.
+fn avi_like() -> impl Strategy<Value = Vec<u8>> {
+    let mutated = (
+        1u32..=20_000,
+        1u32..=20_000,
+        0u32..=40,
+        proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..8),
+        proptest::collection::vec(any::<u8>(), 0..64),
+    )
+        .prop_map(|(w, h, streams, flips, tail)| {
+            let mut v = minimal_avi_bytes(w, h, streams);
+            for (at, byte) in flips {
+                let i = at.index(v.len());
+                v[i] = byte;
+            }
+            v.extend_from_slice(&tail);
+            v
+        });
+    let riff_prefix = (
+        any::<u32>(),
+        proptest::collection::vec(
+            (
+                proptest::sample::select(vec![*b"LIST", *b"JUNK", *b"avih", *b"hdrl", *b"strl"]),
+                any::<u32>(),
+                proptest::collection::vec(any::<u8>(), 0..80),
+            ),
+            0..40,
+        ),
+    )
+        .prop_map(|(riff_size, chunks)| {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"RIFF");
+            v.extend_from_slice(&riff_size.to_le_bytes());
+            v.extend_from_slice(b"AVI ");
+            for (id, size, body) in chunks {
+                v.extend_from_slice(&id);
+                v.extend_from_slice(&size.to_le_bytes());
+                v.extend_from_slice(&body);
+            }
+            v
+        });
+    prop_oneof![
+        mutated,
+        riff_prefix,
+        proptest::collection::vec(any::<u8>(), 0..512),
+    ]
+}
+
+/// Bytes that start like a PDF (the header check passes) followed by noise
+/// or a damaged minimal document.
+fn pdf_like() -> impl Strategy<Value = Vec<u8>> {
+    const MINIMAL: &[u8] =
+        b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R/OpenAction 4 0 R>>endobj\n\
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 612 792]>>endobj\n\
+3 0 obj<</Type/Page/Parent 2 0 R/Contents 5 0 R>>endobj\n\
+4 0 obj<</S/JavaScript/JS(app.alert(1))>>endobj\n\
+5 0 obj<</Length 20>>stream\n0 0 m 100 100 l S\nendstream endobj\n\
+trailer<</Root 1 0 R>>\n%%EOF\n";
+    let damaged = proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..12)
+        .prop_map(|flips| {
+            let mut v = MINIMAL.to_vec();
+            for (at, byte) in flips {
+                // Keep the magic so the parser, not the header check, is tested.
+                let i = 8 + at.index(v.len() - 8);
+                v[i] = byte;
+            }
+            v
+        });
+    let noise = proptest::collection::vec(any::<u8>(), 0..1024).prop_map(|tail| {
+        let mut v = b"%PDF-1.7\n".to_vec();
+        v.extend_from_slice(&tail);
+        v
+    });
+    prop_oneof![damaged, noise]
+}
+
+fn any_f32() -> impl Strategy<Value = f32> {
+    prop_oneof![
+        Just(f32::NAN),
+        Just(f32::INFINITY),
+        Just(f32::NEG_INFINITY),
+        Just(0.0f32),
+        Just(-0.0f32),
+        Just(f32::MIN_POSITIVE),
+        Just(1e-30f32),
+        Just(f32::MAX),
+        -1e6f32..1e6f32,
+        any::<f32>(),
+    ]
+}
+
+proptest! {
+    #![proptest_config(config(256))]
+
+    /// The AVI validator and the PDF sizing/opening paths never panic and
+    /// always enforce their hard bounds, whatever bytes they are fed.
+    #[test]
+    fn law14_avi_and_pdf_parsers_never_panic(
+        avi in avi_like(),
+        total in prop_oneof![Just(None), any::<u64>().prop_map(Some)],
+        pt_w in any_f32(),
+        pt_h in any_f32(),
+        target in any::<u32>(),
+        edge in any::<u16>(),
+    ) {
+        // AVI: anything accepted is within the documented limits.
+        let total = total.unwrap_or(avi.len() as u64);
+        match validate_avi_header(&avi, total) {
+            Ok(summary) => {
+                prop_assert!(&avi[0..4] == b"RIFF" && &avi[8..12] == b"AVI ");
+                prop_assert!((1..=MAX_AVI_STREAMS).contains(&summary.streams));
+                prop_assert!((1..=MAX_AVI_DIMENSION).contains(&summary.width));
+                prop_assert!((1..=MAX_AVI_DIMENSION).contains(&summary.height));
+            }
+            Err(AviReject::TooSmall) | Err(AviReject::BadMagic) | Err(AviReject::BadRiffSize)
+            | Err(AviReject::MissingHdrl) | Err(AviReject::MissingAvih)
+            | Err(AviReject::BadStreams) | Err(AviReject::BadDimensions) => {}
+        }
+
+        // PDF render sizing: hostile /MediaBox values (NaN, inf, negative,
+        // subnormal, huge) always give a bounded, finite render.
+        let (w, h, xs, ys) = compute_render_size((pt_w, pt_h), target, edge);
+        let cap = edge.clamp(MIN_RENDER_DIM, MAX_RENDER_DIM);
+        prop_assert!(w >= 1 && w <= cap && h >= 1 && h <= cap, "{}x{} cap {}", w, h, cap);
+        prop_assert!(u64::from(w) * u64::from(h) <= MAX_RENDER_PIXELS);
+        prop_assert!(xs.is_finite() && xs > 0.0, "x_scale {} for {:?}", xs, (pt_w, pt_h));
+        prop_assert!(ys.is_finite() && ys > 0.0, "y_scale {} for {:?}", ys, (pt_w, pt_h));
+    }
+}
+
+proptest! {
+    #![proptest_config(config(64))]
+
+    /// Damaged or hostile PDFs (including active content such as
+    /// `/OpenAction` JavaScript) never crash the thumbnailer: it answers a
+    /// bounded JPEG or a clean error.
+    #[test]
+    fn law14_pdf_thumbnailer_never_panics(pdf in pdf_like()) {
+        if let Ok(thumb) = crate::pdf::make_pdf_thumbnail(&pdf) {
+            prop_assert_eq!(thumb.mime, "image/jpeg");
+            let dims = pyxis_core::thumbs::classify_image(&thumb.bytes);
+            prop_assert!(dims.is_ok());
+        }
+    }
+}
+
+const SCRATCH_PAGE_PLAIN: usize = 64 * 1024;
+const SCRATCH_PAGE_DISK: usize = 24 + SCRATCH_PAGE_PLAIN + 16;
+
+#[derive(Debug, Clone)]
+enum ScratchDamage {
+    /// Flip one bit at this offset inside a page.
+    Flip(usize, u8),
+    /// Swap two whole pages.
+    Swap(usize, usize),
+}
+
+proptest! {
+    #![proptest_config(config(32))]
+
+    /// Spilled archive scratch never shows plaintext on disk, round-trips
+    /// exactly (including header patches after the spill), detects any bit
+    /// flip or page swap, and deletes itself when dropped.
+    #[test]
+    fn law14_archive_scratch_hides_plaintext_and_detects_tamper(
+        // 33-byte blocks: 132 KiB .. 198 KiB, i.e. three or four 64 KiB pages.
+        blocks in 4000usize..6000,
+        patch_at in any::<prop::sample::Index>(),
+        damage in prop_oneof![
+            (any::<prop::sample::Index>(), 0u8..8).prop_map(|(i, b)| (true, i, i, b)),
+            (any::<prop::sample::Index>(), any::<prop::sample::Index>())
+                .prop_map(|(i, j)| (false, i, j, 0)),
+        ],
+    ) {
+        const MARKER: &[u8] = b"PYXIS-LAW14-PLAINTEXT-MARKER-";
+        let tmp = tempfile::tempdir().unwrap();
+        let spill_path;
+        {
+            let mut s = ArchiveScratch::with_threshold(tmp.path().to_path_buf(), 8 << 20, 4096);
+            let mut expected = Vec::new();
+            for i in 0..blocks as u32 {
+                let mut block = MARKER.to_vec();
+                block.extend_from_slice(&i.to_le_bytes());
+                s.write_all(&block).unwrap();
+                expected.extend_from_slice(&block);
+            }
+            prop_assert!(s.is_spilled());
+            // Patch somewhere after the spill (like a ZIP/7z header fixup).
+            let at = patch_at.index(expected.len() - 8);
+            s.seek(SeekFrom::Start(at as u64)).unwrap();
+            s.write_all(b"PATCHED!").unwrap();
+            expected[at..at + 8].copy_from_slice(b"PATCHED!");
+            s.flush().unwrap();
+
+            spill_path = s.spill_path().unwrap().to_path_buf();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&spill_path).unwrap().permissions().mode() & 0o777;
+                prop_assert_eq!(mode, 0o600);
+            }
+            let on_disk = fs::read(&spill_path).unwrap();
+            let pages = expected.len().div_ceil(SCRATCH_PAGE_PLAIN);
+            prop_assert_eq!(on_disk.len(), pages * SCRATCH_PAGE_DISK);
+            let leaked = on_disk.windows(MARKER.len()).any(|w| w == MARKER)
+                || on_disk.windows(8).any(|w| w == b"PATCHED!");
+            prop_assert!(!leaked, "plaintext reached the scratch file");
+
+            // Round trip. Reading to the end leaves the LAST page cached in
+            // RAM, so every other page is re-read (and re-authenticated) from
+            // disk on the next pass.
+            s.rewind_for_read().unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).unwrap();
+            prop_assert!(got == expected, "scratch round trip mismatch");
+
+            // Damage one or two pages other than the cached last one
+            // (`blocks` guarantees at least three pages).
+            prop_assert!(pages >= 3);
+            let mut file = on_disk;
+            let (flip, i, j, bit) = damage;
+            let candidates = pages - 1;
+            let damage = if flip {
+                ScratchDamage::Flip(i.index(candidates * SCRATCH_PAGE_DISK), bit)
+            } else {
+                let a = i.index(candidates);
+                ScratchDamage::Swap(a, (a + 1 + j.index(candidates - 1)) % candidates)
+            };
+            match damage {
+                ScratchDamage::Flip(off, bit) => file[off] ^= 1 << bit,
+                ScratchDamage::Swap(a, b) => {
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    let (head, tail) = file.split_at_mut(hi * SCRATCH_PAGE_DISK);
+                    head[lo * SCRATCH_PAGE_DISK..(lo + 1) * SCRATCH_PAGE_DISK]
+                        .swap_with_slice(&mut tail[..SCRATCH_PAGE_DISK]);
+                }
+            }
+            fs::write(&spill_path, &file).unwrap();
+            s.seek(SeekFrom::Start(0)).unwrap();
+            let mut again = Vec::new();
+            prop_assert!(
+                s.read_to_end(&mut again).is_err(),
+                "damaged scratch page was accepted"
+            );
+        }
+        prop_assert!(!spill_path.exists(), "scratch file outlived its owner");
+    }
+}

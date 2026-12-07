@@ -286,4 +286,62 @@ mod tests {
             Err(AviReject::MissingHdrl)
         );
     }
+
+    #[test]
+    fn rejects_bad_riff_size_truncated_avih_and_endless_chunk_chains() {
+        // RIFF size too small to hold AVI + LIST hdrl + avih.
+        let mut small_riff = minimal_avi_bytes(640, 480, 1);
+        small_riff[4..8].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(
+            validate_avi_header(&small_riff, small_riff.len() as u64),
+            Err(AviReject::BadRiffSize)
+        );
+
+        // avih chunk that claims fewer than 56 bytes.
+        let mut short_avih = minimal_avi_bytes(640, 480, 1);
+        // RIFF(4) size(4) AVI(4) LIST(4) size(4) hdrl(4) avih(4) -> size at 28.
+        short_avih[28..32].copy_from_slice(&40u32.to_le_bytes());
+        assert_eq!(
+            validate_avi_header(&short_avih, short_avih.len() as u64),
+            Err(AviReject::MissingAvih)
+        );
+
+        // The decrypted header window is shorter than a minimal AVI (the
+        // file itself is bigger): refused, never read out of bounds.
+        let full = minimal_avi_bytes(640, 480, 1);
+        let err = validate_avi_header(&full[..MIN_AVI_BYTES as usize - 1], 1 << 20);
+        assert_eq!(err, Err(AviReject::TooSmall));
+
+        // A long chain of JUNK chunks before hdrl: the scanner gives up after
+        // MAX_CHUNKS_SCANNED instead of walking the whole (attacker-sized)
+        // header.
+        let mut body = b"AVI ".to_vec();
+        for _ in 0..MAX_CHUNKS_SCANNED + 1 {
+            body.extend_from_slice(b"JUNK");
+            body.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let real = minimal_avi_bytes(640, 480, 1);
+        body.extend_from_slice(&real[12..]); // the real LIST hdrl
+        let mut chained = b"RIFF".to_vec();
+        chained.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        chained.extend_from_slice(&body);
+        assert_eq!(
+            validate_avi_header(&chained, chained.len() as u64),
+            Err(AviReject::MissingHdrl)
+        );
+
+        // Exactly at the limits is accepted.
+        let edge = minimal_avi_bytes(MAX_AVI_DIMENSION, MAX_AVI_DIMENSION, MAX_AVI_STREAMS);
+        assert!(validate_avi_header(&edge, edge.len() as u64).is_ok());
+        let tall = minimal_avi_bytes(640, MAX_AVI_DIMENSION + 1, 1);
+        assert_eq!(
+            validate_avi_header(&tall, tall.len() as u64),
+            Err(AviReject::BadDimensions)
+        );
+        let zero_w = minimal_avi_bytes(0, 480, 1);
+        assert_eq!(
+            validate_avi_header(&zero_w, zero_w.len() as u64),
+            Err(AviReject::BadDimensions)
+        );
+    }
 }

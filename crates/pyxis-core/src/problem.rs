@@ -684,6 +684,16 @@ mod tests {
             code_of(SingleFileError::WrongPasswordOrCorrupted),
             "wrong-password"
         );
+        assert_eq!(
+            code_of(SingleFileError::UnsupportedVersion(9)),
+            "unsupported-version"
+        );
+        assert_eq!(code_of(SingleFileError::PasswordTooShort), "invalid-input");
+        assert_eq!(code_of(SingleFileError::BadSettings), "invalid-input");
+        assert_eq!(
+            code_of(SingleFileError::Io(io::Error::from(ErrorKind::StorageFull))),
+            "disk-full"
+        );
         assert_eq!(code_of(VaultError::PasswordTooShort), "invalid-input");
         assert_eq!(code_of(VaultError::WeakKdf), "invalid-input");
         assert_eq!(code_of(ContainerError::Busy), "busy");

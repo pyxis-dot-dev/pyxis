@@ -234,33 +234,39 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    const CHEAP_KDF: KdfParams = KdfParams {
+        mem_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    };
+
     #[test]
     fn same_password_and_salt_gives_same_key() {
         let salt = [1u8; SALT_LEN];
-        let a = derive_key(b"correct horse", &salt).unwrap();
-        let b = derive_key(b"correct horse", &salt).unwrap();
+        let a = derive_key_with_params(b"correct horse", &salt, &CHEAP_KDF).unwrap();
+        let b = derive_key_with_params(b"correct horse", &salt, &CHEAP_KDF).unwrap();
         assert_eq!(*a, *b); // `*` looks through the Zeroizing wrapper
     }
 
     #[test]
     fn different_salt_gives_different_key() {
-        let a = derive_key(b"correct horse", &[1u8; SALT_LEN]).unwrap();
-        let b = derive_key(b"correct horse", &[2u8; SALT_LEN]).unwrap();
+        let a = derive_key_with_params(b"correct horse", &[1u8; SALT_LEN], &CHEAP_KDF).unwrap();
+        let b = derive_key_with_params(b"correct horse", &[2u8; SALT_LEN], &CHEAP_KDF).unwrap();
         assert_ne!(*a, *b);
     }
 
     #[test]
     fn password_round_trip_and_wrong_password() {
         let salt = generate_salt();
-        let key = derive_key(b"correct horse", &salt).unwrap();
+        let key = derive_key_with_params(b"correct horse", &salt, &CHEAP_KDF).unwrap();
         let blob = encrypt(&key, b"secret photo bytes");
 
         // Right password: we get the data back.
-        let key_again = derive_key(b"correct horse", &salt).unwrap();
+        let key_again = derive_key_with_params(b"correct horse", &salt, &CHEAP_KDF).unwrap();
         assert_eq!(decrypt(&key_again, &blob).unwrap(), b"secret photo bytes");
 
         // Wrong password: different key, so the tag check fails.
-        let wrong = derive_key(b"wrong horse", &salt).unwrap();
+        let wrong = derive_key_with_params(b"wrong horse", &salt, &CHEAP_KDF).unwrap();
         assert!(decrypt(&wrong, &blob).is_none());
     }
 

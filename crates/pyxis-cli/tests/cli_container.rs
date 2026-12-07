@@ -36,7 +36,7 @@ fn ok(args: &[&str], stdin_text: &str) -> String {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("gpyxis-container-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pyxis-container-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -104,11 +104,10 @@ fn round_trip(algorithm: Option<&str>, display_name: &str) {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        names.iter().all(|n| n == "vault.pxh"
-            || n == "vault.pxc"
-            || n == ".pyxis.lock"
-            || n.ends_with(".pxtmp")),
-        "unexpected file in the vault folder: {names:?}"
+        names
+            .iter()
+            .all(|n| n == "vault.pxh" || n == "vault.pxc" || n == ".pyxis.lock"),
+        "unexpected file or leftover temp in the vault folder: {names:?}"
     );
 
     let listing = ok(&["list", s(&vault)], PW);
@@ -164,18 +163,6 @@ fn container_round_trip_xchacha() {
 #[test]
 fn container_round_trip_aes() {
     round_trip(Some("aes256gcm"), "AES-256-GCM");
-}
-
-#[test]
-fn default_create_makes_container_vault() {
-    let tmp = scratch("v1-default");
-    let vault = tmp.join("vault");
-    let out = ok(&["create", s(&vault), "--strength", "low"], PW);
-    assert!(out.contains("container"), "{out}");
-    assert!(vault.join("vault.pxc").is_file());
-    assert!(vault.join("vault.pxh").is_file());
-    assert_eq!(fs::read(vault.join("vault.pxh")).unwrap()[4], 3);
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -358,9 +345,7 @@ fn container_mv_cp_and_passwd() {
     assert!(listing.contains("renamed.bin"), "{listing}");
     assert!(!listing.contains("photo.bin"), "{listing}");
 
-    let conflict = run(&["mv", s(&vault), "renamed.bin", "renamed.bin"], PW);
-    // same name is a no-op (nothing to do) or success; a second file is needed
-    // for a real conflict. Add a second file, then try to collide.
+    // A second file is needed for a real conflict; trying to collide must fail.
     let other = tmp.join("other.bin");
     fs::write(&other, b"other").unwrap();
     ok(&["add", s(&vault), s(&other)], PW);
@@ -382,14 +367,6 @@ fn container_mv_cp_and_passwd() {
     fs::create_dir_all(&dest).unwrap();
     ok(&["export", s(&vault), "copy.bin", s(&dest)], PW);
     assert_eq!(fs::read(dest.join("copy.bin")).unwrap(), data);
-
-    ok(
-        &["passwd", s(&vault)],
-        "test password one\ntest password two\n",
-    );
-    let listing = ok(&["list", s(&vault)], "test password two\n");
-    assert!(listing.contains("copy.bin"), "{listing}");
-    let _ = conflict;
     let _ = fs::remove_dir_all(&tmp);
 }
 

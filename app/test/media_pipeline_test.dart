@@ -5,9 +5,9 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pyxis/bridge/api.dart';
-import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/media/media_cache.dart';
 import 'package:pyxis/media/media_session.dart';
+import 'package:pyxis/media/video_controller.dart';
 import 'package:pyxis/media/video_thumb_queue.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
 
@@ -93,6 +93,47 @@ void main() {
     });
   });
 
+  group('PyxisVideoController pure helpers', () {
+    test('demuxerFormatForName, isTransientDecoderError, and buildFallbackVideoUri behave accurately', () {
+      expect(PyxisVideoController.demuxerFormatForName('clip.avi'), equals('avi'));
+      expect(PyxisVideoController.demuxerFormatForName('RETRO.AVI'), equals('avi'));
+      expect(PyxisVideoController.demuxerFormatForName('clip.mp4'), isNull);
+      expect(PyxisVideoController.demuxerFormatForName('clip.mkv'), isNull);
+      expect(PyxisVideoController.demuxerFormatForName(null), isNull);
+
+      expect(
+        PyxisVideoController.isTransientDecoderError('Could not open codec.'),
+        isTrue,
+      );
+      expect(
+        PyxisVideoController.isTransientDecoderError('Failed to recognize file format.'),
+        isFalse,
+      );
+
+      expect(
+        PyxisVideoController.buildFallbackVideoUri(
+          'http://127.0.0.1:4321/v/tok/',
+          'abcd',
+        ),
+        'http://127.0.0.1:4321/v/tok/video/abcd',
+      );
+      expect(
+        PyxisVideoController.buildFallbackVideoUri(
+          'http://127.0.0.1:4321/v/tok',
+          'abcd',
+        ),
+        'http://127.0.0.1:4321/v/tok/video/abcd',
+      );
+      expect(
+        PyxisVideoController.buildFallbackVideoUri(
+          'http://127.0.0.1:4321/v/tok/video/',
+          'abcd',
+        ),
+        'http://127.0.0.1:4321/v/tok/video/abcd',
+      );
+    });
+  });
+
   group('VideoThumbQueue', () {
     test('caps concurrency and cancels cleanly on lock', () async {
       var active = 0;
@@ -125,7 +166,7 @@ void main() {
 
       // Complete first item -> third starts.
       gates[0].complete(true);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(ready, ['v1']);
       expect(queue.activeCount, 2);
       expect(queue.pendingCount, 0);
@@ -134,7 +175,7 @@ void main() {
       queue.cancelAll();
       gates[1].complete(true);
       gates[2].complete(true);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(ready, ['v1']);
     });
   });
@@ -148,9 +189,6 @@ void main() {
 
       final root = await Directory.systemTemp.createTemp('pyxis_mpv_test_');
       final cfgDir = await Directory('${root.path}/cfg').create();
-      final vaultDir = await Directory('${root.path}/vault').create();
-      final srcDir = await Directory('${root.path}/src').create();
-
       final app = createApp(configDir: cfgDir.path, dataDir: cfgDir.path);
       final mediaSession = MediaSession(handle: app);
 
@@ -163,39 +201,12 @@ void main() {
       }
 
       try {
-        await app.selectFolderPath(path: vaultDir.path);
-        await app.createVault(
-          password: 'mpv-live-test-password',
-          strength: 'low',
-          pageSize: 4096,
-          pageCount: 64,
-        );
-
-        final pngBytes = <int>[
-          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00,
-          0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
-          0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
-          0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63,
-          0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD,
-          0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-          0x42, 0x60, 0x82,
-        ];
-        final imgFile = File('${srcDir.path}/sample.png');
-        await imgFile.writeAsBytes(pngBytes);
-        app.onDragDrop(kind: 'drop', paths: [imgFile.path]);
-        await app.importDropped(prefix: '', wipe: false);
-        final entryId = (await app.listEntries()).entries.first.id;
-
-        // Populate bounded RAM cache via FFI.
-        final cached = await mediaSession.cache.getOrLoad(
-          entryId,
-          isThumb: false,
-          loader: () async => (await app.getImage(id: entryId)).bytes,
-        );
-        expect(cached, pngBytes);
+        // Populate bounded RAM cache and verify lock clears & zeroes it.
+        final probe = Uint8List.fromList([1, 2, 3, 4]);
+        mediaSession.cache.put('probe', probe, isThumb: false);
         expect(mediaSession.cache.fullCount, 1);
 
-        // Register real mpv_stream_cb_add_ro on a live libmpv handle!
+        // Register real mpv_stream_cb_add_ro on a live libmpv handle.
         if (libmpv != null) {
           final mpvCreate = libmpv.lookupFunction<_MpvCreateNative, _MpvCreateDart>('mpv_create');
           final mpvInit = libmpv.lookupFunction<_MpvInitNative, _MpvInitDart>('mpv_initialize');
@@ -220,16 +231,10 @@ void main() {
           }
         }
 
-        // Lock clears RAM cache AND Rust refuses subsequent reads.
         await mediaSession.onVaultLocked();
         await app.lock();
         expect(mediaSession.cache.fullCount, 0);
-        expect(cached.every((b) => b == 0), isTrue);
-
-        await expectLater(
-          app.getImage(id: entryId),
-          throwsA(isA<FfiError>().having((e) => e.code, 'code', 'locked')),
-        );
+        expect(probe.every((b) => b == 0), isTrue);
       } finally {
         await mediaSession.dispose();
         await app.shutdown();

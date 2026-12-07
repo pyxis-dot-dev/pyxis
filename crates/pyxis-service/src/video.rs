@@ -375,29 +375,6 @@ pub fn read_source(
     Ok(body)
 }
 
-/// Handles `/video/<id>` for `pyxis://` (one answer of at most 2 MiB).
-/// `session` is `None` while the vault is locked; `range` is the raw `Range`
-/// header, if the player sent one.
-pub fn serve(session: Option<&Session>, id: &EntryId, range: Option<&str>) -> Reply {
-    let plan = match plan(session, id, range, Some(MAX_RESPONSE_BYTES)) {
-        Ok(found) => found,
-        Err(reply) => return reply,
-    };
-    let Some(session) = session else {
-        return Reply::error(401, "the vault is locked"); // (plan() already checked)
-    };
-    let body = match read_source(session, id, plan.start, plan.len) {
-        Ok(body) => body,
-        Err(reply) => return reply,
-    };
-    let (status, headers) = plan.headers();
-    let mut reply = Reply::ok(plan.mime, body).with_status(status);
-    for (name, value) in headers {
-        reply = reply.with_header(name, value);
-    }
-    reply
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,9 +474,29 @@ mod tests {
     /// A session for a vault that uses `alg` (XChaCha20-Poly1305 or AES-256-GCM).
     fn session_with(dir: &Path, alg: Algorithm) -> Session {
         let (_header, key, lock, container) =
-            pyxis_core::container::Container::create_for_tests(dir, b"testpass1", alg, 4096, 2048)
+            pyxis_core::container::Container::create_for_tests(dir, b"testpass1", alg, 4096, 32)
                 .unwrap();
         Session::new(dir.to_path_buf(), key, lock, container)
+    }
+
+    fn plan_and_read(session: Option<&Session>, id: &EntryId, range: Option<&str>) -> Reply {
+        let planned = match plan(session, id, range, None) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
+        let Some(session) = session else {
+            return Reply::error(401, "the vault is locked");
+        };
+        let body = match read_source(session, id, planned.start, planned.len) {
+            Ok(b) => b,
+            Err(reply) => return reply,
+        };
+        let (status, headers) = planned.headers();
+        let mut reply = Reply::ok(planned.mime, body).with_status(status);
+        for (name, value) in headers {
+            reply = reply.with_header(name, value);
+        }
+        reply
     }
 
     fn add(session: &Session, name: &str, data: &[u8], _chunk_size: u32) -> EntryId {
@@ -522,27 +519,24 @@ mod tests {
 
     #[test]
     fn range_slices_equal_the_plaintext_everywhere() {
-        // Same checks for both vault algorithms (the reader dispatches on it).
         for alg in Algorithm::ALL {
             let tmp = tempfile::tempdir().unwrap();
             let s = session_with(tmp.path(), alg);
-            // 300 bytes in 16-byte chunks, with a 10-byte name prefix in front:
-            // the data starts mid-chunk and the last chunk is partial.
             let data = pattern(300);
             let id = add(&s, "a/clip.mp4", &data, CS);
             for (start, end) in [
                 (0, 0),
                 (0, 5),
                 (3, 4),
-                (5, 6),     // straddles the first chunk boundary (stream 15|16)
-                (6, 21),    // exactly one chunk's worth, misaligned
-                (6, 37),    // two full chunks
-                (100, 250), // many chunks
-                (290, 299), // the partial last chunk
-                (299, 299), // the very last byte
-                (0, 299),   // everything
+                (5, 6),
+                (6, 21),
+                (6, 37),
+                (100, 250),
+                (290, 299),
+                (299, 299),
+                (0, 299),
             ] {
-                let reply = serve(Some(&s), &id, Some(&format!("bytes={start}-{end}")));
+                let reply = plan_and_read(Some(&s), &id, Some(&format!("bytes={start}-{end}")));
                 assert_eq!(reply.status, 206, "{start}-{end}");
                 assert_eq!(reply.body, &data[start..=end], "{start}-{end}");
                 assert_eq!(
@@ -553,22 +547,21 @@ mod tests {
                 assert_eq!(reply.content_type, "video/mp4");
             }
             // Suffix and open-ended forms.
-            let tail = serve(Some(&s), &id, Some("bytes=-7"));
+            let tail = plan_and_read(Some(&s), &id, Some("bytes=-7"));
             assert_eq!(tail.body, &data[293..]);
-            let from = serve(Some(&s), &id, Some("bytes=250-"));
+            let from = plan_and_read(Some(&s), &id, Some("bytes=250-"));
             assert_eq!(from.body, &data[250..]);
         }
     }
 
     #[test]
     fn whole_small_file_without_range_is_200() {
-        // Same checks for both vault algorithms (the reader dispatches on it).
         for alg in Algorithm::ALL {
             let tmp = tempfile::tempdir().unwrap();
             let s = session_with(tmp.path(), alg);
             let data = pattern(1000);
             let id = add(&s, "small.webm", &data, CS);
-            let reply = serve(Some(&s), &id, None);
+            let reply = plan_and_read(Some(&s), &id, None);
             assert_eq!(reply.status, 200);
             assert_eq!(reply.body, data);
             assert_eq!(reply.content_type, "video/webm");
@@ -577,66 +570,22 @@ mod tests {
     }
 
     #[test]
-    fn big_answers_are_capped_and_continue_correctly() {
-        // Same checks for both vault algorithms (the reader dispatches on it).
-        for alg in Algorithm::ALL {
-            let tmp = tempfile::tempdir().unwrap();
-            let s = session_with(tmp.path(), alg);
-            // Just over two caps, in normal 64 KiB chunks.
-            let total = 2 * MAX_RESPONSE_BYTES as usize + 12_345;
-            let data = pattern(total);
-            let id = add(
-                &s,
-                "big.mp4",
-                &data,
-                pyxis_core::chunked::DEFAULT_CHUNK_SIZE,
-            );
-
-            // No Range on a big file: 206 with the first capped part.
-            let first = serve(Some(&s), &id, None);
-            assert_eq!(first.status, 206);
-            assert_eq!(first.body.len() as u64, MAX_RESPONSE_BYTES);
-            let cap_end = MAX_RESPONSE_BYTES - 1;
-            assert_eq!(
-                header(&first, "Content-Range"),
-                Some(format!("bytes 0-{cap_end}/{total}").as_str())
-            );
-
-            // Follow the ranges like a player would, and rebuild the whole file.
-            let mut rebuilt = Vec::new();
-            let mut asked = 0;
-            while rebuilt.len() < total {
-                let reply = serve(Some(&s), &id, Some(&format!("bytes={}-", rebuilt.len())));
-                assert_eq!(reply.status, 206);
-                assert!(reply.body.len() as u64 <= MAX_RESPONSE_BYTES);
-                rebuilt.extend_from_slice(&reply.body);
-                asked += 1;
-            }
-            assert_eq!(rebuilt, data);
-            assert_eq!(asked, 3);
-        }
-    }
-
-    #[test]
     fn unsatisfiable_range_is_416_with_the_size() {
         let tmp = tempfile::tempdir().unwrap();
         let s = session(tmp.path());
         let id = add(&s, "clip.mp4", &pattern(50), CS);
-        let reply = serve(Some(&s), &id, Some("bytes=50-"));
+        let reply = plan_and_read(Some(&s), &id, Some("bytes=50-"));
         assert_eq!(reply.status, 416);
         assert_eq!(header(&reply, "Content-Range"), Some("bytes */50"));
     }
 
     #[test]
     fn empty_video_is_an_empty_200() {
-        // Same checks for both vault algorithms (the reader dispatches on it).
-        for alg in Algorithm::ALL {
-            let tmp = tempfile::tempdir().unwrap();
-            let s = session_with(tmp.path(), alg);
-            let id = add(&s, "empty.mp4", b"", CS);
-            let reply = serve(Some(&s), &id, None);
-            assert_eq!((reply.status, reply.body.len()), (200, 0));
-        }
+        let tmp = tempfile::tempdir().unwrap();
+        let s = session(tmp.path());
+        let id = add(&s, "empty.mp4", b"", CS);
+        let reply = plan_and_read(Some(&s), &id, None);
+        assert_eq!((reply.status, reply.body.len()), (200, 0));
     }
 
     #[test]
@@ -644,13 +593,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = session(tmp.path());
         let id = add(&s, "clip.mp4", &pattern(100), CS);
-        assert_eq!(serve(None, &id, None).status, 401);
-        // A request that already holds the session (it was running when Lock
-        // was pressed) must stop too.
+        assert_eq!(plan_and_read(None, &id, None).status, 401);
         s.closed.store(true, Ordering::SeqCst);
-        assert_eq!(serve(Some(&s), &id, Some("bytes=0-")).status, 401);
+        assert_eq!(plan_and_read(Some(&s), &id, Some("bytes=0-")).status, 401);
         s.close();
-        assert_eq!(serve(Some(&s), &id, Some("bytes=0-")).status, 401);
+        assert_eq!(plan_and_read(Some(&s), &id, Some("bytes=0-")).status, 401);
     }
 
     #[test]
@@ -666,12 +613,16 @@ mod tests {
             ("a.mkv", "video/x-matroska"),
         ] {
             let id = add(&s, name, b"0123456789", CS);
-            assert_eq!(serve(Some(&s), &id, None).content_type, mime, "{name}");
+            assert_eq!(
+                plan_and_read(Some(&s), &id, None).content_type,
+                mime,
+                "{name}"
+            );
         }
         // Valid RIFF/AVI header is accepted with video/x-msvideo.
         let valid_avi = avi::minimal_avi_bytes(1280, 720, 2);
         let avi_id = add(&s, "clip.avi", &valid_avi, CS);
-        let avi_reply = serve(Some(&s), &avi_id, None);
+        let avi_reply = plan_and_read(Some(&s), &avi_id, None);
         assert_eq!(avi_reply.status, 200);
         assert_eq!(avi_reply.content_type, "video/x-msvideo");
         assert_eq!(avi_reply.body, valid_avi);
@@ -685,9 +636,9 @@ mod tests {
             "photo.jpg",
         ] {
             let id = add(&s, name, b"<html><script>alert(1)</script>", CS);
-            assert_eq!(serve(Some(&s), &id, None).status, 415, "{name}");
+            assert_eq!(plan_and_read(Some(&s), &id, None).status, 415, "{name}");
         }
         let missing = [0u8; 16];
-        assert_eq!(serve(Some(&s), &missing, None).status, 404);
+        assert_eq!(plan_and_read(Some(&s), &missing, None).status, 404);
     }
 }

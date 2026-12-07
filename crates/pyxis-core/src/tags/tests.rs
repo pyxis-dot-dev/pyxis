@@ -139,6 +139,32 @@ fn table_round_trip_and_trailing_data_is_refused() {
     longer.push(0);
     assert!(Tags::decode_plain(&longer).is_err());
     assert!(Tags::decode_plain(&plain[..plain.len() - 1]).is_err());
+
+    // Structured invalid encodings: wrong version, zero tags on entry, too many
+    // tags on entry, and invalid UTF-8 tag bytes.
+    let mut bad_ver = plain.clone();
+    bad_ver[0] = 99;
+    assert!(Tags::decode_plain(&bad_ver).is_err());
+
+    let mut zero_tags = vec![1u8]; // version = 1
+    zero_tags.extend_from_slice(&1u32.to_le_bytes()); // 1 entry
+    zero_tags.extend_from_slice(&id(1));
+    zero_tags.extend_from_slice(&0u16.to_le_bytes()); // 0 tags -> invalid
+    assert!(Tags::decode_plain(&zero_tags).is_err());
+
+    let mut too_many = vec![1u8];
+    too_many.extend_from_slice(&1u32.to_le_bytes());
+    too_many.extend_from_slice(&id(1));
+    too_many.extend_from_slice(&((MAX_TAGS_PER_ENTRY + 1) as u16).to_le_bytes());
+    assert!(Tags::decode_plain(&too_many).is_err());
+
+    let mut bad_utf8 = vec![1u8];
+    bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+    bad_utf8.extend_from_slice(&id(1));
+    bad_utf8.extend_from_slice(&1u16.to_le_bytes());
+    bad_utf8.extend_from_slice(&2u16.to_le_bytes());
+    bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+    assert!(Tags::decode_plain(&bad_utf8).is_err());
 }
 
 #[test]

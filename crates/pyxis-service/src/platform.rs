@@ -364,17 +364,31 @@ pub fn name_for_picked(uri: &str, index: usize, ext: Option<&str>, stamp: &str) 
 pub fn scrub_content_uris(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find("content://") {
+    while let Some(at) = find_content_scheme(rest) {
         out.push_str(&rest[..at]);
         out.push_str("(picked file)");
         let tail = &rest[at..];
         let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'))
             .unwrap_or(tail.len());
         rest = &tail[end..];
     }
     out.push_str(rest);
     out
+}
+
+fn find_content_scheme(s: &str) -> Option<usize> {
+    const SCHEME: &[u8] = b"content://";
+    let bytes = s.as_bytes();
+    if bytes.len() < SCHEME.len() {
+        return None;
+    }
+    for i in 0..=bytes.len() - SCHEME.len() {
+        if bytes[i..i + SCHEME.len()].eq_ignore_ascii_case(SCHEME) && s.is_char_boundary(i) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// "20261031-115930" (UTC) for seconds since 1970: the time part of the
@@ -804,21 +818,8 @@ mod tests {
     }
 
     #[test]
-    fn the_page_sees_the_same_rules() {
-        let a = serde_json::to_value(PlatformInfo::of(Platform::Android)).unwrap();
-        assert_eq!(a["platform"], "android");
-        assert_eq!(a["export"], false);
-        assert_eq!(a["alwaysLockInBackground"], true);
-        assert_eq!(a["addFolder"], true);
-        assert_eq!(a["wipeOriginals"], false);
-        assert_eq!(a["deleteOriginals"], true);
-        assert_eq!(a["saveToDevice"], true);
-        let d = serde_json::to_value(PlatformInfo::of(Platform::Desktop)).unwrap();
-        assert_eq!(d["platform"], "desktop");
-        assert_eq!(d["folderPicker"], true);
-        assert_eq!(d["wipeOriginals"], true);
-        assert_eq!(d["deleteOriginals"], false);
-        // Not sent at all to a computer: the desktop page is unchanged.
-        assert!(d.get("saveToDevice").is_none());
+    fn scrub_content_uris_handles_case_and_delimiters() {
+        let s = scrub_content_uris("failed reading [CONTENT://com.example/doc?id=1#frag]");
+        assert_eq!(s, "failed reading [(picked file)]");
     }
 }

@@ -51,6 +51,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   int _zoomPct = 100;
   int _quarterTurns = 0;
   bool _syncingFromPageView = false;
+  bool _popped = false;
 
   // Swipe-down-to-dismiss state (only active at 1.0x zoom with single pointer).
   double _dismissDragY = 0.0;
@@ -89,8 +90,11 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
 
   void _onAppStateChanged() {
     // Close immediately if the vault locked while the viewer was open!
-    if (widget.app.screen != AppScreen.vault && mounted) {
-      Navigator.of(context).pop();
+    if (widget.app.screen != AppScreen.vault && mounted && !_popped) {
+      _popped = true;
+      if (Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
     }
   }
 

@@ -46,6 +46,11 @@ fn every_label_in_the_code_is_documented() {
         include_str!("../src/tags.rs"),
         include_str!("../src/thumbs.rs"),
         include_str!("../src/container.rs"),
+        include_str!("../src/container/compact.rs"),
+        include_str!("../src/container/grow.rs"),
+        include_str!("../src/container/mutate.rs"),
+        include_str!("../src/container/recover.rs"),
+        include_str!("../src/container/rekey.rs"),
         include_str!("../src/quick.rs"),
     ];
     let mut labels = 0;
@@ -59,8 +64,8 @@ fn every_label_in_the_code_is_documented() {
         }
     }
     assert!(
-        labels >= 4,
-        "expected container-page, single-file, quick-unlock, and subkey labels"
+        labels >= 5,
+        "expected container-page, header-mac, single-file, quick-unlock, and subkey labels"
     );
 }
 

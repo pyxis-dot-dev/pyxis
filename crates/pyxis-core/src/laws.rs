@@ -15,11 +15,18 @@
 
 use crate::chunked::{ChunkedReader, decrypt_stream, encrypt_stream};
 use crate::cipher::{Algorithm, FILE_RANDOM_LEN, FileCipher, VaultKey, derive_aes_entry_key};
-use crate::container::{self, Container, ContainerError, data_offset, payload_size};
+use crate::container::{
+    self, Container, ContainerError, CrashAt, SuperblockHealth, data_offset, data_payload_bytes,
+    payload_size, slot_offset,
+};
+use crate::quick::{
+    KEYSTORE_IV_LEN, KEYSTORE_SEALED_LEN, KeyLevel, QUICK_LEN, QuickBinding, QuickBlob, QuickError,
+    header_hash,
+};
 use crate::rekey::{RekeyObserver, RekeyOptions, rekey_with_held_options};
 use crate::store::{self, CONTAINER_FILE};
 use crate::tags::Tags;
-use crate::vault::{self, ContainerParams, Header, KeySlot, VaultError};
+use crate::vault::{self, ContainerParams, Header, KeySlot, VaultError, clean_entry_path};
 use crate::{KdfParams, single_file};
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -271,9 +278,15 @@ proptest! {
     #![proptest_config(config(64))]
 
     /// Law 1 (container vault): files of 0 bytes, page-boundary sizes and
-    /// several pages read back the same, before and after reopening.
+    /// several pages read back the same (whole-file and random-access slices),
+    /// before and after reopening.
     #[test]
-    fn law01_round_trip_container(alg in algorithm(), files in page_sized_files(3)) {
+    fn law01_round_trip_container(
+        alg in algorithm(),
+        files in page_sized_files(3),
+        from in any::<Index>(),
+        take in 0usize..1500,
+    ) {
         let scratch = Scratch::new();
         let dir = scratch.vault();
         let (_h, _k, lock, mut c) = create(&dir, alg);
@@ -283,11 +296,23 @@ proptest! {
         }
         for (id, data) in ids.iter().zip(&files) {
             prop_assert_eq!(&c.read(id).unwrap(), data);
+            let start = if data.is_empty() { 0 } else { from.index(data.len()) };
+            let end = (start + take).min(data.len());
+            prop_assert_eq!(
+                &c.read_range(id, start as u64, take as u64).unwrap(),
+                &data[start..end]
+            );
         }
         drop(c);
         let c = reopen(&dir, PW, &lock).unwrap();
         for (id, data) in ids.iter().zip(&files) {
             prop_assert_eq!(&c.read(id).unwrap(), data);
+            let start = if data.is_empty() { 0 } else { from.index(data.len()) };
+            let end = (start + take).min(data.len());
+            prop_assert_eq!(
+                &c.read_range(id, start as u64, take as u64).unwrap(),
+                &data[start..end]
+            );
         }
     }
 }
@@ -337,10 +362,12 @@ proptest! {
             Tamper::Extend(extra) => [file.clone(), extra].concat(),
             Tamper::SwapChunks(a, b) => {
                 let ranges = chunk_ranges(file.len(), cs);
-                let (a, b) = (a.index(ranges.len()), b.index(ranges.len()));
-                if ranges.len() < 2 || a == b {
+                if ranges.len() < 2 {
                     return Ok(()); // nothing to swap in a one-chunk file
                 }
+                let a = a.index(ranges.len());
+                let step = 1 + b.index(ranges.len() - 1);
+                let b = (a + step) % ranges.len();
                 let mut chunks: Vec<&[u8]> = ranges.iter().map(|r| &file[r.clone()]).collect();
                 chunks.swap(a, b);
                 rebuild(&file, &chunks)
@@ -349,21 +376,52 @@ proptest! {
         prop_assert_ne!(&changed, &file);
         refused_everywhere(&key, &id, &changed)?;
     }
+
+    /// Law 2 (single-file PXSF): flipping any bit (prefix or body), truncating,
+    /// or appending trailing bytes is always refused.
+    #[test]
+    fn law02_tamper_is_detected_single_file(
+        alg in algorithm(),
+        data in proptest::collection::vec(any::<u8>(), 0..512),
+        at in any::<Index>(),
+        bit in 0u8..8,
+        mode in 0u8..3,
+        extra in proptest::collection::vec(any::<u8>(), 1..24),
+    ) {
+        let mut sealed = Vec::new();
+        single_file::encrypt(PW, alg, CHEAP_KDF, &mut Cursor::new(&data), &mut sealed).unwrap();
+        let changed = match mode {
+            0 => {
+                let mut f = sealed.clone();
+                let i = at.index(f.len());
+                f[i] ^= 1 << bit;
+                f
+            }
+            1 => sealed[..at.index(sealed.len())].to_vec(),
+            _ => [sealed.clone(), extra].concat(),
+        };
+        prop_assert_ne!(&changed, &sealed);
+        let mut out = Vec::new();
+        prop_assert!(
+            single_file::decrypt(PW, &mut Cursor::new(&changed), &mut out).is_err(),
+            "single_file::decrypt accepted tampered input (mode={mode})"
+        );
+    }
 }
 
 proptest! {
     #![proptest_config(config(64))]
 
-    /// Law 2 (container vault): after flipping any bit anywhere in
-    /// vault.pxc, a file is either refused or read back exactly; a flip
-    /// inside the file's own pages is always refused.
+    /// Law 2 (container vault): after flipping any bit anywhere in vault.pxc,
+    /// truncating it, or appending extra bytes, a file is either refused or
+    /// read back exactly; a flip inside the file's own pages is always refused.
     #[test]
     fn law02_tamper_is_detected_container(
         alg in algorithm(),
         files in page_sized_files(1),
         at in any::<Index>(),
         bit in 0u8..8,
-        in_own_page in any::<bool>(),
+        kind in 0u8..4,
     ) {
         let scratch = Scratch::new();
         let dir = scratch.vault();
@@ -377,23 +435,43 @@ proptest! {
             .collect();
         drop(c);
         let path = dir.join(CONTAINER_FILE);
-        let mut pos = 0;
+        let mut hit_own = false;
         edit_file(&path, |b| {
-            // Half the time aim at the file's own pages, so that case is
-            // hit often (a random spot is mostly free or index pages).
-            let own_bytes: Vec<usize> = own.iter().flat_map(|r| r.clone()).collect();
-            pos = if in_own_page && !own_bytes.is_empty() {
-                own_bytes[at.index(own_bytes.len())]
-            } else {
-                at.index(b.len())
-            };
-            b[pos] ^= 1 << bit;
+            match kind {
+                // 0: flip inside the file's own page (if non-empty)
+                0 => {
+                    let own_bytes: Vec<usize> = own.iter().flat_map(|r| r.clone()).collect();
+                    let pos = if !own_bytes.is_empty() {
+                        hit_own = true;
+                        own_bytes[at.index(own_bytes.len())]
+                    } else {
+                        at.index(b.len())
+                    };
+                    b[pos] ^= 1 << bit;
+                }
+                // 1: flip anywhere in vault.pxc
+                1 => {
+                    let pos = at.index(b.len());
+                    hit_own = own.iter().any(|r| r.contains(&pos));
+                    b[pos] ^= 1 << bit;
+                }
+                // 2: truncate vault.pxc
+                2 => {
+                    let cut = at.index(b.len());
+                    b.truncate(cut);
+                    hit_own = true;
+                }
+                // 3: append trailing bytes
+                _ => {
+                    b.extend_from_slice(&[0x55; 17]);
+                }
+            }
         });
         let result = reopen(&dir, PW, &lock).and_then(|c| c.read(&id));
-        if own.iter().any(|r| r.contains(&pos)) {
-            prop_assert!(result.is_err(), "a flipped bit in the file's own page was not caught");
+        if hit_own {
+            prop_assert!(result.is_err(), "tamper (kind={}) in own page or truncation was not caught", kind);
         } else if let Ok(got) = result {
-            prop_assert_eq!(&got, data, "wrong plaintext after a flip at {}", pos);
+            prop_assert_eq!(&got, data, "wrong plaintext after tamper kind={}", kind);
         }
     }
 }
@@ -455,10 +533,9 @@ proptest! {
                 (rebuild(&file, &mixed), id)
             }
             Swap::Move(a, b) => {
-                let (a, b) = (a.index(chunks.len()), b.index(chunks.len()));
-                if a == b {
-                    return Ok(());
-                }
+                let a = a.index(chunks.len());
+                let step = 1 + b.index(chunks.len() - 1);
+                let b = (a + step) % chunks.len();
                 let mut moved = chunks.clone();
                 let c = moved.remove(a);
                 moved.insert(b, c);
@@ -486,13 +563,14 @@ proptest! {
     #![proptest_config(config(64))]
 
     /// Law 3 (container vault): a page swapped with another page of the
-    /// same file, or replaced by the same position of another file with
-    /// the same contents, is refused.
+    /// same file, replaced by the same position of another file with the
+    /// same contents, replaced by a superblock page (cross-kind swap), or a
+    /// superblock copied to the other slot, is refused/degraded.
     #[test]
     fn law03_pages_cannot_move_container(
         alg in algorithm(),
         pages in 2u32..=3,
-        from_other_file in any::<bool>(),
+        mode in 0u8..4,
         a in any::<Index>(),
         b in any::<Index>(),
     ) {
@@ -507,21 +585,51 @@ proptest! {
         drop(c);
         let page = |p: u32| data_offset(PAGE, p) as usize..(data_offset(PAGE, p) + u64::from(PAGE)) as usize;
         let i = a.index(my_pages.len());
-        let source = if from_other_file {
-            their_pages[i]
-        } else {
-            let j = b.index(my_pages.len());
-            if i == j {
-                return Ok(());
+        match mode {
+            // 0: same position from another file with identical plaintext
+            0 => {
+                let source = their_pages[i];
+                edit_file(&dir.join(CONTAINER_FILE), |bytes| {
+                    let copy = bytes[page(source)].to_vec();
+                    bytes[page(my_pages[i])].copy_from_slice(&copy);
+                });
+                let c = reopen(&dir, PW, &lock).unwrap();
+                prop_assert!(c.read(&mine).is_err(), "cross-file page swap accepted");
             }
-            my_pages[j]
-        };
-        edit_file(&dir.join(CONTAINER_FILE), |bytes| {
-            let copy = bytes[page(source)].to_vec();
-            bytes[page(my_pages[i])].copy_from_slice(&copy);
-        });
-        let c = reopen(&dir, PW, &lock).unwrap();
-        prop_assert!(c.read(&mine).is_err(), "a moved page was accepted");
+            // 1: different position within the same file
+            1 => {
+                let step = 1 + b.index(my_pages.len() - 1);
+                let j = (i + step) % my_pages.len();
+                let source = my_pages[j];
+                edit_file(&dir.join(CONTAINER_FILE), |bytes| {
+                    let copy = bytes[page(source)].to_vec();
+                    bytes[page(my_pages[i])].copy_from_slice(&copy);
+                });
+                let c = reopen(&dir, PW, &lock).unwrap();
+                prop_assert!(c.read(&mine).is_err(), "intra-file page swap accepted");
+            }
+            // 2: cross-kind swap (copy superblock slot 0 into a data page slot)
+            2 => {
+                let sb0 = slot_offset(PAGE, 0) as usize..(slot_offset(PAGE, 0) + u64::from(PAGE)) as usize;
+                edit_file(&dir.join(CONTAINER_FILE), |bytes| {
+                    let copy = bytes[sb0].to_vec();
+                    bytes[page(my_pages[i])].copy_from_slice(&copy);
+                });
+                let c = reopen(&dir, PW, &lock).unwrap();
+                prop_assert!(c.read(&mine).is_err(), "cross-kind page swap accepted");
+            }
+            // 3: copy superblock slot 0 into slot 1 -> fails location AAD (degraded)
+            _ => {
+                let sb0 = slot_offset(PAGE, 0) as usize..(slot_offset(PAGE, 0) + u64::from(PAGE)) as usize;
+                let sb1 = slot_offset(PAGE, 1) as usize..(slot_offset(PAGE, 1) + u64::from(PAGE)) as usize;
+                edit_file(&dir.join(CONTAINER_FILE), |bytes| {
+                    let copy = bytes[sb0].to_vec();
+                    bytes[sb1].copy_from_slice(&copy);
+                });
+                let opened = reopen(&dir, PW, &lock).unwrap();
+                prop_assert_eq!(opened.health(), SuperblockHealth::Degraded);
+            }
+        }
     }
 }
 
@@ -568,13 +676,14 @@ proptest! {
     #![proptest_config(config(64))]
 
     /// Law 4 (container vault): every page ever written (data, index,
-    /// superblock, dummy) used a fresh random R, so every page key is
-    /// used for exactly one message. Checked over adds, deletes, renames
-    /// and tag changes, and on the pages left in the file.
+    /// superblock, thumbnail, dummy) used a fresh random R, so every page key
+    /// is used for exactly one message. Checked over adds, copies, thumbnails,
+    /// renames, tag changes, deletes, grow_to, and compact, and on the pages
+    /// left in the file.
     #[test]
     fn law04_page_randoms_never_repeat_container(
         alg in algorithm(),
-        files in page_sized_files(4),
+        files in page_sized_files(3),
         delete_first in any::<bool>(),
     ) {
         let scratch = Scratch::new();
@@ -584,11 +693,16 @@ proptest! {
         for (i, data) in files.iter().enumerate() {
             ids.push(c.add(&lock, &format!("f{i}.bin"), data).unwrap());
         }
+        c.set_thumbnail(&lock, &ids[0], b"\xFF\xD8\xFFthumb").unwrap();
         c.rename(&lock, &ids[0], "renamed.bin").unwrap();
+        let copy_id = c.copy(&lock, &ids[0], "copied.bin").unwrap();
         c.update_tags(&lock, |t: &mut Tags| t.add(&ids, "trip")).unwrap();
+        c.grow_to(&lock, 48).unwrap();
         if delete_first {
             c.delete(&lock, &ids[0]).unwrap();
         }
+        c.delete(&lock, &copy_id).unwrap();
+        let _ = c.compact(&lock);
         let written = c.written_randoms().to_vec();
         let distinct: HashSet<_> = written.iter().collect();
         prop_assert_eq!(distinct.len(), written.len(), "a page random R was reused");
@@ -683,14 +797,16 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(config(128))]
+    #![proptest_config(config(64))]
 
     /// Law 6 (container vault): after a password change and then a full
-    /// rekey (new master key), every file still reads back the same, and
-    /// the old master key no longer opens the vault.
+    /// rekey (new master key, optionally switching cipher), every file,
+    /// thumbnail, and tag still reads back the same, and the old master key
+    /// no longer opens the vault.
     #[test]
     fn law06_password_change_and_rekey_keep_files_readable(
         alg in algorithm(),
+        switch_alg in any::<bool>(),
         files in page_sized_files(3),
         new_pw in new_password(),
     ) {
@@ -702,6 +818,8 @@ proptest! {
         for (i, data) in files.iter().enumerate() {
             ids.push(c.add(&lock, &format!("f{i}.bin"), data).unwrap());
         }
+        c.set_thumbnail(&lock, &ids[0], b"\xFF\xD8\xFFthumb").unwrap();
+        c.update_tags(&lock, |t: &mut Tags| t.add(&[ids[0]], "kept")).unwrap();
         c.change_password(&lock, PW, &new_pw, None).unwrap();
         drop(c);
         prop_assert!(reopen(&dir, PW, &lock).is_err(), "old password still opens");
@@ -711,11 +829,26 @@ proptest! {
         }
         drop(c);
 
-        rekey_with_held_options(&lock, &dir, &new_pw, &RekeyOptions::default(), &mut Quiet).unwrap();
+        let target_alg = if switch_alg {
+            Some(match alg {
+                Algorithm::XChaCha20Poly1305 => Algorithm::Aes256Gcm,
+                Algorithm::Aes256Gcm => Algorithm::XChaCha20Poly1305,
+            })
+        } else {
+            None
+        };
+        let opts = RekeyOptions {
+            algorithm: target_alg,
+            kdf: None,
+        };
+        rekey_with_held_options(&lock, &dir, &new_pw, &opts, &mut Quiet).unwrap();
         let c = reopen(&dir, &new_pw, &lock).unwrap();
         for (id, data) in ids.iter().zip(&files) {
             prop_assert_eq!(&c.read(id).unwrap(), data);
         }
+        let thumb = c.thumbnail(&ids[0]).unwrap();
+        prop_assert_eq!(thumb.as_deref(), Some(&b"\xFF\xD8\xFFthumb"[..]));
+        prop_assert_eq!(c.tags().get(&ids[0]), &["kept".to_string()]);
         drop(c);
         prop_assert!(Container::open(&dir, old_key, &lock).is_err(), "old master key still opens");
     }
@@ -884,16 +1017,21 @@ fn lying_u32() -> impl Strategy<Value = u32> {
 proptest! {
     #![proptest_config(config(256))]
 
-    /// Law 8 (header): random bytes, and real headers with a field
-    /// overwritten by a lying length, give an error, never a panic.
+    /// Law 8 (header, PXQU quick-unlock, and entry paths): random bytes and
+    /// real headers with a field overwritten by a lying length give an error,
+    /// never a panic.
     #[test]
     fn law08_header_parser_never_panics(
         junk in garbage_after(b"PYXH\x03".to_vec(), 600),
+        pxqu_junk in garbage_after(b"PXQU\x01".to_vec(), 220),
+        any_str in ".*",
         alg in algorithm(),
         at in any::<Index>(),
         lie in lying_u32(),
     ) {
         let _ = Header::from_bytes(&junk);
+        let _ = QuickBlob::from_bytes(&pxqu_junk);
+        let _ = clean_entry_path(&any_str);
         let mut real = header_for(alg, &[1u8; 32], PW).to_bytes();
         let at = at.index(real.len() - 3);
         real[at..at + 4].copy_from_slice(&lie.to_le_bytes());
@@ -986,10 +1124,16 @@ proptest! {
     #![proptest_config(config(256))]
 
     /// Law 9: Argon2 settings outside the bounds are refused before Argon2
-    /// runs (vault header, single-file prefix, single-file encrypt), and
-    /// settings inside them can always run.
+    /// runs (vault header, single-file prefix, single-file encrypt), settings
+    /// inside them can always run, and creation-time floors reject weak params.
     #[test]
     fn law09_kdf_limits_are_enforced(kdf in any_kdf(), alg in algorithm()) {
+        // Creation-time OWASP floor: never accepts < 19 MiB or < 2 passes or unacceptable params.
+        if crate::kdf::acceptable_for_new(&kdf) {
+            prop_assert!(kdf.is_acceptable());
+            prop_assert!(kdf.mem_kib >= crate::kdf::Strength::Low.params().mem_kib);
+            prop_assert!(kdf.iterations >= crate::kdf::Strength::Low.params().iterations);
+        }
         if kdf.is_acceptable() {
             prop_assert!(kdf.mem_kib <= KdfParams::MAX_MEM_KIB);
             prop_assert!((1..=KdfParams::MAX_ITERATIONS).contains(&kdf.iterations));
@@ -1018,7 +1162,7 @@ proptest! {
     }
 }
 
-// ---- Law 10: names stay hidden ---------------------------------------------
+// ---- Law 10: names & payloads stay hidden ----------------------------------
 
 /// Names with letters, digits and some non-ASCII characters, long enough
 /// that finding one in random ciphertext by chance is out of the question.
@@ -1035,15 +1179,17 @@ fn secret_name() -> impl Strategy<Value = String> {
 proptest! {
     #![proptest_config(config(64))]
 
-    /// Law 10: no file name, folder name, old name after a rename, or tag
-    /// appears in any byte of any file in the vault folder.
+    /// Law 10: no file name, folder name, old name after a rename, deleted
+    /// name, tag name, or distinctive file payload appears in any byte of any
+    /// file in the vault folder (including after compaction and rekey).
     #[test]
     fn law10_names_never_reach_disk(
         alg in algorithm(),
         folder in secret_name(),
-        names in proptest::collection::vec(secret_name(), 1..4),
+        names in proptest::collection::vec(secret_name(), 2..4),
         renamed in secret_name(),
         tag in secret_name(),
+        payload_secret in secret_name(),
     ) {
         let scratch = Scratch::new();
         let dir = scratch.vault();
@@ -1051,14 +1197,24 @@ proptest! {
         c.mkdir(&lock, &folder).unwrap();
         let mut ids = Vec::new();
         for (i, name) in names.iter().enumerate() {
-            // Same name twice is refused by the vault; make each unique.
             let path = format!("{folder}/{i}{name}.jpg");
-            ids.push(c.add(&lock, &path, b"pixels").unwrap());
+            let body = format!("SECRET-PAYLOAD-{i}-{payload_secret}");
+            ids.push(c.add(&lock, &path, body.as_bytes()).unwrap());
         }
         c.rename(&lock, &ids[0], &format!("{folder}/{renamed}.png")).unwrap();
         c.update_tags(&lock, |t: &mut Tags| t.add(&ids, &tag)).unwrap();
+        c.delete(&lock, &ids[1]).unwrap();
+        let _ = c.compact(&lock).unwrap();
         drop(c);
-        let mut secrets: Vec<String> = vec![folder.clone(), renamed.clone(), tag.clone()];
+        rekey_with_held_options(&lock, &dir, PW, &RekeyOptions::default(), &mut Quiet).unwrap();
+
+        let mut secrets: Vec<String> = vec![
+            folder.clone(),
+            renamed.clone(),
+            tag.clone(),
+            format!("SECRET-PAYLOAD-0-{payload_secret}"),
+            format!("SECRET-PAYLOAD-1-{payload_secret}"),
+        ];
         secrets.extend(names.iter().cloned());
         for (path, bytes) in all_file_bytes(&scratch.0) {
             for secret in &secrets {
@@ -1066,6 +1222,228 @@ proptest! {
                     !contains(&bytes, secret.as_bytes()),
                     "{:?} appears in {}", secret, path.display()
                 );
+            }
+        }
+    }
+}
+
+// ---- Law 11: path confinement & hostile names -------------------------------
+
+fn hostile_entry_path() -> impl Strategy<Value = String> {
+    let seg = prop_oneof![
+        Just("..".to_string()),
+        Just(".".to_string()),
+        Just(String::new()),
+        Just("a\\b".to_string()),
+        Just("nul\0byte".to_string()),
+        Just("line\nbreak".to_string()),
+        Just("bidi\u{202E}gpj.exe".to_string()),
+        Just("inv\u{200B}name".to_string()),
+        Just("\u{FEFF}bom".to_string()),
+        "[a-zA-Z0-9._-]{1,8}",
+    ];
+    proptest::collection::vec(seg, 1..5).prop_map(|parts| parts.join("/"))
+}
+
+proptest! {
+    #![proptest_config(config(256))]
+
+    /// Law 11 (pyxis-core): any accepted entry path is strictly relative,
+    /// bounded, slash-normalized, and free of traversal, backslashes, control
+    /// chars, BiDi overrides, and invisible chars.
+    #[test]
+    fn law11_entry_paths_never_escape(candidate in prop_oneof![hostile_entry_path(), ".*"]) {
+        if let Some(clean) = clean_entry_path(&candidate) {
+            prop_assert!(!clean.is_empty());
+            prop_assert!(clean.len() <= vault::MAX_NAME_LEN);
+            prop_assert!(!clean.starts_with('/'));
+            prop_assert!(!clean.ends_with('/'));
+            prop_assert!(!clean.contains('\\'));
+            prop_assert!(!clean.contains("//"));
+            let has_hostile = clean.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{061C}'
+                            | '\u{200B}'..='\u{200F}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{FEFF}'
+                    )
+            });
+            prop_assert!(!has_hostile);
+            for part in clean.split('/') {
+                prop_assert!(!part.is_empty() && part != "." && part != "..");
+            }
+        }
+    }
+}
+
+// ---- Law 12: Quick unlock (PXQU) binding & tamper ---------------------------
+
+fn key_level() -> impl Strategy<Value = KeyLevel> {
+    prop_oneof![Just(KeyLevel::Tee), Just(KeyLevel::StrongBox)]
+}
+
+proptest! {
+    #![proptest_config(config(128))]
+
+    /// Law 12: a quick.gvq (PXQU) blob only unwraps for its exact
+    /// (algorithm, header_hash, enrollment, KeyLevel, QUK). Nonces are unique,
+    /// any bit flip or valid-enum AAD substitution (Tee <-> StrongBox,
+    /// XChaCha <-> Aes) is caught, and stale headers or wrong QUKs fail closed.
+    #[test]
+    fn law12_quick_unlock_binding_and_tamper(
+        alg in algorithm(),
+        level in key_level(),
+        master in any::<[u8; 32]>(),
+        quk in any::<[u8; 32]>(),
+        other_quk in any::<[u8; 32]>(),
+        enrollment in any::<[u8; 16]>(),
+        header_bytes in proptest::collection::vec(any::<u8>(), 1..128),
+        at in any::<Index>(),
+        bit in 0u8..8,
+    ) {
+        prop_assume!(other_quk != quk);
+        let key = vault_key(alg, master);
+        let binding = QuickBinding {
+            algorithm: alg,
+            enrollment,
+            header_hash: header_hash(&header_bytes),
+            level,
+        };
+        let blob1 = QuickBlob::seal(&key, binding, &quk, [1u8; KEYSTORE_IV_LEN], [2u8; KEYSTORE_SEALED_LEN]).unwrap();
+        let blob2 = QuickBlob::seal(&key, binding, &quk, [1u8; KEYSTORE_IV_LEN], [2u8; KEYSTORE_SEALED_LEN]).unwrap();
+        let bytes = blob1.to_bytes();
+        prop_assert_eq!(bytes.len(), QUICK_LEN);
+        prop_assert_ne!(&bytes, &blob2.to_bytes(), "PXQU seal must use a fresh nonce");
+
+        // Exact round-trip succeeds.
+        let parsed = QuickBlob::from_bytes(&bytes).unwrap();
+        let opened = parsed.open(&quk, &header_bytes).unwrap();
+        prop_assert_eq!(opened.master(), &master);
+        prop_assert_eq!(opened.algorithm(), alg);
+
+        // Wrong QUK fails closed.
+        prop_assert_eq!(parsed.open(&other_quk, &header_bytes).err(), Some(QuickError::Damaged));
+
+        // Changed header (e.g. password change or rekey) fails closed before decrypting.
+        let mut changed_header = header_bytes.clone();
+        changed_header[0] ^= 1;
+        prop_assert_eq!(parsed.open(&quk, &changed_header).err(), Some(QuickError::StaleHeader));
+
+        // Valid-enum AAD substitutions must pass parsing and fail AEAD verification.
+        let mut swapped_level = bytes.clone();
+        swapped_level[54] = match level {
+            KeyLevel::Tee => KeyLevel::StrongBox as u8,
+            KeyLevel::StrongBox => KeyLevel::Tee as u8,
+        };
+        let p_level = QuickBlob::from_bytes(&swapped_level).unwrap();
+        prop_assert_eq!(p_level.open(&quk, &header_bytes).err(), Some(QuickError::Damaged));
+
+        let mut swapped_alg = bytes.clone();
+        swapped_alg[5] = match alg {
+            Algorithm::XChaCha20Poly1305 => Algorithm::Aes256Gcm.id(),
+            Algorithm::Aes256Gcm => Algorithm::XChaCha20Poly1305.id(),
+        };
+        let p_alg = QuickBlob::from_bytes(&swapped_alg).unwrap();
+        prop_assert_eq!(p_alg.open(&quk, &header_bytes).err(), Some(QuickError::Damaged));
+
+        // Any bit flip outside the Keystore-authenticated region [55..115) fails.
+        let checked_positions: Vec<usize> = (0..bytes.len())
+            .filter(|i| !(55..55 + KEYSTORE_IV_LEN + KEYSTORE_SEALED_LEN).contains(i))
+            .collect();
+        let pos = checked_positions[at.index(checked_positions.len())];
+        let mut tampered = bytes;
+        tampered[pos] ^= 1 << bit;
+        let res = QuickBlob::from_bytes(&tampered).and_then(|b| b.open(&quk, &header_bytes));
+        prop_assert!(res.is_err(), "tampered byte {pos} accepted");
+    }
+}
+
+// ---- Law 13: Crash-safe compaction & page relocation ------------------------
+
+proptest! {
+    #![proptest_config(config(32))]
+
+    /// Law 13: shrinking a container via compact relocates live high pages
+    /// (>= target_pages) with fresh page randoms R, preserves all data/thumbs/
+    /// tags, rolls back cleanly on pre-superblock crash, and recovers cleanly
+    /// on post-superblock pre-truncate crash.
+    #[test]
+    fn law13_compact_relocates_pages_and_survives_crashes(
+        alg in algorithm(),
+        payload in proptest::collection::vec(any::<u8>(), 1..3000),
+        crash_mode in 0u8..3,
+    ) {
+        let unit = data_payload_bytes(PAGE) as usize;
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (_h, _k, lock, mut c) = create(&dir, alg);
+
+        // Fill low slots (< 32), grow to 64, write target file + thumb at high slots,
+        // then delete fillers so target file MUST be relocated down during compact.
+        let f1 = c.add(&lock, "fill1.bin", &vec![0xAAu8; unit * 12]).unwrap();
+        let f2 = c.add(&lock, "fill2.bin", &vec![0xBBu8; unit * 12]).unwrap();
+        c.grow_to(&lock, 64).unwrap();
+        let id = c.add(&lock, "live.bin", &payload).unwrap();
+        c.set_thumbnail(&lock, &id, b"\xFF\xD8\xFFthumb").unwrap();
+        c.update_tags(&lock, |t: &mut Tags| t.add(&[id], "keep")).unwrap();
+        c.delete(&lock, &f1).unwrap();
+        c.delete(&lock, &f2).unwrap();
+
+        let plan = c.compaction_plan().unwrap().expect("compactable");
+        prop_assert!(
+            c.data_pages(&id).iter().any(|&p| p >= plan.proposed_pages),
+            "live file must occupy high pages to test relocation"
+        );
+
+        match crash_mode {
+            // 0: normal compaction
+            0 => {
+                c.compact(&lock).unwrap().expect("compacted");
+                let written = c.written_randoms().to_vec();
+                let distinct: HashSet<_> = written.iter().collect();
+                prop_assert_eq!(distinct.len(), written.len(), "R reused during compact");
+                drop(c);
+                let reopened = reopen(&dir, PW, &lock).unwrap();
+                prop_assert_eq!(reopened.page_count(), plan.proposed_pages);
+                prop_assert_eq!(reopened.health(), SuperblockHealth::Clean);
+                prop_assert_eq!(reopened.read(&id).unwrap(), payload);
+                let thumb = reopened.thumbnail(&id).unwrap();
+                prop_assert_eq!(thumb.as_deref(), Some(&b"\xFF\xD8\xFFthumb"[..]));
+                prop_assert_eq!(reopened.tags().get(&id), &["keep".to_string()]);
+            }
+            // 1: crash before superblock commit -> previous generation intact
+            1 => {
+                prop_assert!(matches!(
+                    c.compact_to_crashing(&lock, plan.proposed_pages, CrashAt::BeforeSuperblock),
+                    Err(ContainerError::SimulatedCrash)
+                ));
+                drop(c);
+                let reopened = reopen(&dir, PW, &lock).unwrap();
+                prop_assert_eq!(reopened.page_count(), 64);
+                prop_assert_eq!(reopened.read(&id).unwrap(), payload);
+                let thumb = reopened.thumbnail(&id).unwrap();
+                prop_assert_eq!(thumb.as_deref(), Some(&b"\xFF\xD8\xFFthumb"[..]));
+            }
+            // 2: crash after superblock commit before truncate -> new generation clean
+            _ => {
+                prop_assert!(matches!(
+                    c.compact_to_crashing(
+                        &lock,
+                        plan.proposed_pages,
+                        CrashAt::AfterSuperblockBeforeTruncate,
+                    ),
+                    Err(ContainerError::SimulatedCrash)
+                ));
+                drop(c);
+                let reopened = reopen(&dir, PW, &lock).unwrap();
+                prop_assert_eq!(reopened.page_count(), plan.proposed_pages);
+                prop_assert_eq!(reopened.health(), SuperblockHealth::Clean);
+                prop_assert_eq!(reopened.read(&id).unwrap(), payload);
+                let thumb = reopened.thumbnail(&id).unwrap();
+                prop_assert_eq!(thumb.as_deref(), Some(&b"\xFF\xD8\xFFthumb"[..]));
             }
         }
     }

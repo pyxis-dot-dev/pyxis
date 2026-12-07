@@ -795,6 +795,27 @@ mod tests {
         fs::write(&path, bytes).unwrap();
     }
 
+    /// A session on a container whose active superblock copy is damaged:
+    /// it opens from the backup copy, degraded (read-only).
+    fn degraded_session() -> (tempfile::TempDir, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_header, _key, lock, container) =
+            Container::create_for_tests(dir.path(), b"testpass1", Algorithm::DEFAULT, 1024, 16)
+                .unwrap();
+        drop(container);
+        drop(lock);
+        flip_superblock_byte(dir.path());
+        let header = store::read_header(dir.path()).unwrap();
+        let key = vault::unlock(&header, b"testpass1").unwrap();
+        let lock = store::VaultLock::try_exclusive(dir.path())
+            .unwrap()
+            .unwrap();
+        let opened = Container::open(dir.path(), key.duplicate(), &lock).unwrap();
+        assert_eq!(opened.health(), SuperblockHealth::Degraded);
+        let path = dir.path().to_path_buf();
+        (dir, Session::new(path, key, lock, opened))
+    }
+
     #[test]
     fn opens_with_every_feature_both_algorithms() {
         for alg in [Algorithm::XChaCha20Poly1305, Algorithm::Aes256Gcm] {
@@ -809,6 +830,7 @@ mod tests {
             assert!(session.features().tags);
             assert!(session.features().rekey);
             assert!(session.features().grow);
+            session.require_mutable().unwrap();
             let cap = session.capacity_status().unwrap();
             assert_eq!(cap.page_count, 16);
             assert_eq!(cap.reserved_bytes, reserved_file_len(1024, 16));
@@ -894,20 +916,7 @@ mod tests {
         assert_eq!(session.capacity_status().unwrap().page_count, 10);
         assert_eq!(after.next_page_count, Some(12));
 
-        let dir = tempfile::tempdir().unwrap();
-        let (_header, _key, lock, container) =
-            Container::create_for_tests(dir.path(), b"testpass1", Algorithm::DEFAULT, 1024, 8)
-                .unwrap();
-        drop(container);
-        drop(lock);
-        flip_superblock_byte(dir.path());
-        let header = store::read_header(dir.path()).unwrap();
-        let key = vault::unlock(&header, b"testpass1").unwrap();
-        let lock = store::VaultLock::try_exclusive(dir.path())
-            .unwrap()
-            .unwrap();
-        let opened = Container::open(dir.path(), key.duplicate(), &lock).unwrap();
-        let session = Session::new(dir.path().to_path_buf(), key, lock, opened);
+        let (_dir, session) = degraded_session();
         assert!(!session.features().grow);
         let err = session.container_grow(None).unwrap_err();
         assert_eq!(err.code, "damaged", "{err:?}");
@@ -933,41 +942,14 @@ mod tests {
         assert!(session.container_compaction_plan().unwrap().is_none());
         assert!(session.container_compact().unwrap().is_none());
 
-        let dir = tempfile::tempdir().unwrap();
-        let (_header, _key, lock, container) =
-            Container::create_for_tests(dir.path(), b"testpass1", Algorithm::DEFAULT, 1024, 16)
-                .unwrap();
-        drop(container);
-        drop(lock);
-        flip_superblock_byte(dir.path());
-        let header = store::read_header(dir.path()).unwrap();
-        let key = vault::unlock(&header, b"testpass1").unwrap();
-        let lock = store::VaultLock::try_exclusive(dir.path())
-            .unwrap()
-            .unwrap();
-        let opened = Container::open(dir.path(), key.duplicate(), &lock).unwrap();
-        let session = Session::new(dir.path().to_path_buf(), key, lock, opened);
+        let (_dir, session) = degraded_session();
         let err = session.container_compact().unwrap_err();
         assert_eq!(err.code, "damaged", "{err:?}");
     }
 
     #[test]
     fn degraded_is_read_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_header, _key, lock, container) =
-            Container::create_for_tests(dir.path(), b"testpass1", Algorithm::DEFAULT, 1024, 16)
-                .unwrap();
-        drop(container);
-        drop(lock);
-        flip_superblock_byte(dir.path());
-        let header = store::read_header(dir.path()).unwrap();
-        let key = vault::unlock(&header, b"testpass1").unwrap();
-        let lock = store::VaultLock::try_exclusive(dir.path())
-            .unwrap()
-            .unwrap();
-        let opened = Container::open(dir.path(), key.duplicate(), &lock).unwrap();
-        assert_eq!(opened.health(), SuperblockHealth::Degraded);
-        let session = Session::new(dir.path().to_path_buf(), key, lock, opened);
+        let (_dir, session) = degraded_session();
         assert!(session.is_read_only());
         assert!(!session.features().import);
         assert!(!session.features().rename);
@@ -1018,13 +1000,6 @@ mod tests {
             imported.errors
         );
         assert!(session.container_list().unwrap().is_empty());
-    }
-
-    #[test]
-    fn writable_containers_allow_rekey() {
-        let (_dir, session) = session_for(Algorithm::DEFAULT);
-        assert!(session.features().rekey);
-        session.require_mutable().unwrap();
     }
 
     #[test]

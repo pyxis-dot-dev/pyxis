@@ -25,7 +25,7 @@ fn vault() -> Vault {
         PASSWORD,
         Algorithm::DEFAULT,
         1024,
-        16,
+        8,
     )
     .unwrap();
     let place = Place::new(&tmp.path().join("app-quick"), &dir).unwrap();
@@ -493,4 +493,42 @@ fn a_moved_vault_keeps_its_quick_unlock() {
     let p = Place::new(root, &moved).unwrap();
     assert_eq!(p.files, v.place.files);
     unlock(&p, &ks, &at(1000), false).unwrap();
+}
+
+#[test]
+fn tampered_quick_blob_during_open_disables_quick_unlock() {
+    let v = vault();
+    let ks = FakeKeystore::new();
+    on(&v, &ks, Policy::BALANCED, 0);
+    let a = alias(&v);
+    let blob_path = v.place.files.join(QUICK_FILE);
+    let mut bytes = fs::read(&blob_path).unwrap();
+    // Flip a bit in the trailing AEAD ciphertext/tag (after Keystore unwrap).
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    fs::write(&blob_path, &bytes).unwrap();
+    let e = unlock(&v.place, &ks, &at(1000), false).unwrap_err();
+    assert_eq!(code(&e), "quick-unlock-failed");
+    assert!(!ks.has_key(&a));
+    assert!(!blob_path.exists());
+    assert!(!v.place.files.join(QUICK_STATE_FILE).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn unlock_fails_closed_when_state_cannot_be_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let v = vault();
+    let ks = FakeKeystore::new();
+    on(&v, &ks, Policy::BALANCED, 0);
+    // Make app-quick vault dir read-only so reading quick.gvq/quick.gvs works
+    // but persisting the incremented quick_count fails.
+    fs::set_permissions(&v.place.files, fs::Permissions::from_mode(0o500)).unwrap();
+    let res = unlock(&v.place, &ks, &at(1000), false);
+    // Restore permissions before asserting so TempDir cleanup always succeeds.
+    fs::set_permissions(&v.place.files, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        res.is_err(),
+        "unlock must not succeed if counter cannot be persisted"
+    );
 }

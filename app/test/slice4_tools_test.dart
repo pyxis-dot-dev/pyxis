@@ -13,69 +13,96 @@ import 'fake_backend.dart';
 
 void main() {
   group('Slice 4 widget tests (Video, Container, Settings, Diagnostics)', () {
-    testWidgets('VideoPlayerScreen renders controls, toggles fullscreen, and swipes between videos', (tester) async {
-      final videos = [
-        FfiEntryInfo(
-          id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-          name: 'vacation.mp4',
-          size: BigInt.from(12 * 1024 * 1024),
-          kind: 'video',
-          tags: const [],
-        ),
-        FfiEntryInfo(
-          id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-          name: 'sunset_clip.mp4',
-          size: BigInt.from(8 * 1024 * 1024),
-          kind: 'video',
-          tags: const [],
-        ),
-      ];
-      final backend = FakePyxisBackend(initialEntries: videos);
-      final app = PyxisAppController(backend);
-      await app.pickExistingVault();
-      await app.unlockWithPassword('correct-horse-battery');
-
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildPyxisTheme(),
-          home: VideoPlayerScreen(
-            app: app,
-            entry: videos.first,
-            videos: videos,
-            initialIndex: 0,
+    testWidgets(
+      'VideoPlayerScreen renders controls, toggles fullscreen, swipes between videos, and pops on lock',
+      (tester) async {
+        final videos = [
+          FfiEntryInfo(
+            id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            name: 'vacation.mp4',
+            size: BigInt.from(12 * 1024 * 1024),
+            kind: 'video',
+            tags: const [],
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+          FfiEntryInfo(
+            id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            name: 'sunset_clip.mp4',
+            size: BigInt.from(8 * 1024 * 1024),
+            kind: 'video',
+            tags: const [],
+          ),
+        ];
+        final backend = FakePyxisBackend(initialEntries: videos);
+        final app = PyxisAppController(backend);
+        await app.pickExistingVault();
+        await app.unlockWithPassword('correct-horse-battery');
+        addTearDown(() async {
+          app.dispose();
+          await backend.shutdown();
+        });
 
-      expect(find.text('vacation.mp4'), findsWidgets);
-      expect(find.textContaining('1 / 2'), findsOneWidget);
-      expect(find.text('Play'), findsOneWidget);
-      expect(find.byTooltip('Fullscreen (F)'), findsWidgets);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildPyxisTheme(),
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      Navigator.of(ctx).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => VideoPlayerScreen(
+                            app: app,
+                            entry: videos.first,
+                            videos: videos,
+                            initialIndex: 0,
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('OPEN_VIDEO'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.text('OPEN_VIDEO'));
+        await tester.pumpAndSettle();
 
-      // Toggle fullscreen on and back off via button.
-      await tester.tap(find.byTooltip('Fullscreen (F)').first);
-      await tester.pumpAndSettle();
-      expect(find.byTooltip('Exit fullscreen (F)'), findsWidgets);
+        expect(find.text('vacation.mp4'), findsWidgets);
+        expect(find.textContaining('1 / 2'), findsOneWidget);
+        expect(find.text('Play'), findsOneWidget);
+        expect(find.byTooltip('Fullscreen (F)'), findsWidgets);
 
-      await tester.tap(find.byTooltip('Exit fullscreen (F)').first);
-      await tester.pumpAndSettle();
-      expect(find.byTooltip('Fullscreen (F)'), findsWidgets);
+        // Toggle fullscreen on and back off via button.
+        await tester.tap(find.byTooltip('Fullscreen (F)').first);
+        await tester.pumpAndSettle();
+        expect(find.byTooltip('Exit fullscreen (F)'), findsWidgets);
 
-      // Swipe left to advance to the second video.
-      await tester.drag(find.byType(PageView), const Offset(-500, 0));
-      await tester.pumpAndSettle();
-      expect(find.text('sunset_clip.mp4'), findsWidgets);
-      expect(find.textContaining('2 / 2'), findsOneWidget);
+        await tester.tap(find.byTooltip('Exit fullscreen (F)').first);
+        await tester.pumpAndSettle();
+        expect(find.byTooltip('Fullscreen (F)'), findsWidgets);
 
-      // Tap Previous video chevron to return to the first video.
-      await tester.tap(find.byTooltip('Previous video (P)'));
-      await tester.pumpAndSettle();
-      expect(find.text('vacation.mp4'), findsWidgets);
-      expect(find.textContaining('1 / 2'), findsOneWidget);
+        // Swipe left to advance to the second video.
+        await tester.drag(find.byType(PageView), const Offset(-500, 0));
+        await tester.pumpAndSettle();
+        expect(find.text('sunset_clip.mp4'), findsWidgets);
+        expect(find.textContaining('2 / 2'), findsOneWidget);
 
-      app.dispose();
-    });
+        // Tap Previous video chevron to return to the first video.
+        await tester.tap(find.byTooltip('Previous video (P)'));
+        await tester.pumpAndSettle();
+        expect(find.text('vacation.mp4'), findsWidgets);
+        expect(find.textContaining('1 / 2'), findsOneWidget);
+
+        // Vault lock dismisses VideoPlayerScreen cleanly.
+        await app.lockVault();
+        await tester.pumpAndSettle();
+        expect(find.text('OPEN_VIDEO'), findsOneWidget);
+      },
+    );
 
     testWidgets('ContainerScreen displays details, grows container, and runs integrity check', (
       tester,
@@ -84,6 +111,10 @@ void main() {
       final app = PyxisAppController(backend);
       await app.pickExistingVault();
       await app.unlockWithPassword('correct-horse-battery');
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
 
       await tester.pumpWidget(
         MaterialApp(
@@ -94,14 +125,20 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('XChaCha20-Poly1305'), findsOneWidget);
+
+      // Grow container via the Grow button.
+      final growBtn = find.textContaining('Grow to ');
+      await tester.ensureVisible(growBtn);
+      await tester.tap(growBtn);
+      await tester.pumpAndSettle();
+      expect(backend.growCalls, 1);
+
       await tester.ensureVisible(find.text('Run integrity check'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Run integrity check'));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('Healthy (all authentic)'));
       expect(find.text('Healthy (all authentic)'), findsOneWidget);
-
-      app.dispose();
     });
 
     testWidgets('SettingsScreen saves settings and renders Android QuickUnlock section', (
@@ -114,6 +151,10 @@ void main() {
       final app = PyxisAppController(backend);
       await app.mobileChooseVault(name: 'Photos', create: false);
       await app.unlockWithPassword('correct-horse-battery');
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
 
       await tester.pumpWidget(
         MaterialApp(
@@ -126,11 +167,15 @@ void main() {
       expect(find.text('Auto-lock & Privacy'), findsOneWidget);
       expect(find.text('Always enabled on Android.'), findsOneWidget);
 
+      // Toggle a setting and verify saveSettings() is called.
+      await tester.tap(find.text('Keep unlocked during video / slideshow playback'));
+      await tester.pumpAndSettle();
+      expect(backend.saveSettingsCalls, 1);
+      expect(app.settings.playbackKeepsUnlocked, isFalse);
+
       await tester.scrollUntilVisible(find.text('Quick unlock with biometrics'), 200);
       expect(find.text('Quick unlock with biometrics'), findsOneWidget);
       expect(find.text('Turn on quick unlock'), findsOneWidget);
-
-      app.dispose();
     });
 
     testWidgets('DiagnosticsScreen polls diagPing and displays lag + lifecycle log', (
@@ -138,6 +183,10 @@ void main() {
     ) async {
       final backend = FakePyxisBackend();
       final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
 
       await tester.pumpWidget(
         MaterialApp(
@@ -149,16 +198,17 @@ void main() {
 
       expect(find.text('12ms'), findsOneWidget);
       expect(find.text('app resumed'), findsOneWidget);
-
-      app.dispose();
     });
 
-    testWidgets('End-to-end PyxisApp Start -> Unlock -> Vault -> Lock resets state', (
+    testWidgets('End-to-end PyxisApp Start -> Unlock -> Vault -> Lock dismisses overlays and resets state', (
       tester,
     ) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
-      addTearDown(() => tester.view.resetPhysicalSize());
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
 
       final backend = FakePyxisBackend(
         lastVault: const FfiLastVault(path: '/home/user/Vault', name: 'Vault'),
@@ -186,11 +236,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('photo.jpg'), findsOneWidget);
 
-      // Lock -> returns cleanly to StartScreen
-      await tester.tap(find.byTooltip('Lock vault'));
+      // Push Settings overlay, then trigger background lock -> overlay is popped
+      // and app returns cleanly to StartScreen.
+      await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
+      expect(find.text('Settings & Security'), findsOneWidget);
+
+      backend.events.add(const PyxisEvent.lockedInBackground());
+      await tester.pumpAndSettle();
+      expect(find.text('Settings & Security'), findsNothing);
       expect(find.text('Unlock Vault'), findsOneWidget);
-      expect(backend.lockCalls, 1);
     });
   });
 }

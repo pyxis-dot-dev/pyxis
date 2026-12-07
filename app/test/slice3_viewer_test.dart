@@ -56,6 +56,8 @@ void main() {
         onPlayingChanged: (p) => playingState = p,
         random: Random(42),
       );
+      addTearDown(ctrl.dispose);
+
       expect(ctrl.currentIndex, 0);
       ctrl.next();
       expect(ctrl.currentIndex, 1);
@@ -72,19 +74,16 @@ void main() {
 
       ctrl.toggleShuffle();
       expect(ctrl.shuffle, isTrue);
-      final beforeWrap = ctrl.currentIndex;
       // Advance through one full shuffled cycle -> never repeats immediately on wrap.
       ctrl.next();
       ctrl.next();
       final lastBeforeWrap = ctrl.currentIndex;
       ctrl.next();
       expect(ctrl.currentIndex, isNot(lastBeforeWrap));
-      expect(beforeWrap, isNotNull);
 
       ctrl.pause();
       expect(ctrl.isPlaying, isFalse);
       expect(playingState, isFalse);
-      ctrl.dispose();
     });
 
     test('stepGalleryColumnsForPinch steps between 1 and 5 columns cleanly', () {
@@ -128,6 +127,11 @@ void main() {
       await app.pickExistingVault();
       await app.unlockWithPassword('correct-horse-battery');
       final browser = BrowserController(app);
+      addTearDown(() async {
+        browser.dispose();
+        app.dispose();
+        await backend.shutdown();
+      });
 
       FfiEntryInfo? opened;
       await tester.pumpWidget(
@@ -149,25 +153,46 @@ void main() {
       expect(find.text('mountain.jpg'), findsOneWidget);
 
       await tester.tap(find.text('sunset.jpg'));
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(opened?.id, images.first.id);
-
-      browser.dispose();
-      app.dispose();
     });
 
-    testWidgets('PhotoViewerScreen navigates with keyboard and toggles slideshow', (tester) async {
+    testWidgets('PhotoViewerScreen navigates with keyboard, toggles slideshow, and pops on vault lock', (
+      tester,
+    ) async {
       final backend = FakePyxisBackend(initialEntries: images);
       final app = PyxisAppController(backend);
       await app.pickExistingVault();
       await app.unlockWithPassword('correct-horse-battery');
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
 
       await tester.pumpWidget(
         MaterialApp(
           theme: buildPyxisTheme(),
-          home: PhotoViewerScreen(app: app, images: images, initialIndex: 0),
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(ctx).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            PhotoViewerScreen(app: app, images: images, initialIndex: 0),
+                      ),
+                    );
+                  },
+                  child: const Text('OPEN_PHOTO'),
+                ),
+              ),
+            ),
+          ),
         ),
       );
+      await tester.pump();
+      await tester.tap(find.text('OPEN_PHOTO'));
       await tester.pumpAndSettle();
 
       expect(find.text('sunset.jpg'), findsWidgets);
@@ -205,7 +230,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('100%'), findsNothing);
 
-      app.dispose();
+      // Locking the vault immediately dismisses PhotoViewerScreen.
+      await app.lockVault();
+      await tester.pumpAndSettle();
+      expect(find.text('OPEN_PHOTO'), findsOneWidget);
     });
 
     testWidgets('VaultGalleryView pinch zoom adjusts thumbnail columns from 1 to 5', (tester) async {
@@ -215,6 +243,11 @@ void main() {
       await app.unlockWithPassword('correct-horse-battery');
       final browser = BrowserController(app);
       browser.setGridColumns(3);
+      addTearDown(() async {
+        browser.dispose();
+        app.dispose();
+        await backend.shutdown();
+      });
 
       await tester.pumpWidget(
         MaterialApp(
@@ -264,9 +297,6 @@ void main() {
       await o1.up();
       await o2.up();
       await tester.pump(const Duration(seconds: 1));
-
-      browser.dispose();
-      app.dispose();
     });
   });
 }

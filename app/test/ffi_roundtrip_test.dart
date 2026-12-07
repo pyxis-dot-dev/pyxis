@@ -66,6 +66,24 @@ void main() {
         final thumb = await app.getThumbnail(id: entry.id);
         expect(thumb.bytes, isNotEmpty);
 
+        // File-manager folder, tags, container integrity check, password change,
+        // lock, wrong-password refusal, and unlock with the new password.
+        await app.fmMkdir(path: 'Album');
+        await app.tagsAdd(
+          items: [FfiItemRef.entry(id: entry.id)],
+          tag: 'Sample',
+        );
+        final tagged = await app.listEntries();
+        expect(tagged.folders, contains('Album'));
+        expect(tagged.entries.first.tags, contains('Sample'));
+
+        final check = await app.checkContainer();
+        expect(check.fullyOk, isTrue);
+
+        await app.changePassword(
+          currentPassword: 'dart-ffi-test-password',
+          newPassword: 'dart-ffi-new-password',
+        );
         await app.lock();
 
         await expectLater(
@@ -74,6 +92,18 @@ void main() {
             isA<FfiError>().having((e) => e.code, 'code', 'locked'),
           ),
         );
+
+        await expectLater(
+          app.unlock(password: 'dart-ffi-test-password'),
+          throwsA(
+            isA<FfiError>().having((e) => e.code, 'code', 'wrong-password'),
+          ),
+        );
+        await app.unlock(password: 'dart-ffi-new-password');
+        await app.fmDelete(items: [const FfiItemRef.folder(path: 'Album')]);
+        final afterDel = await app.listEntries();
+        expect(afterDel.folders, isNot(contains('Album')));
+        await app.lock();
 
         // Also verify AES-256-GCM algorithm string is accepted by Rust FFI.
         final aesVaultDir = await Directory('${root.path}/vault_aes').create();

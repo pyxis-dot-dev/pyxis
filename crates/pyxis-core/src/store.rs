@@ -365,24 +365,6 @@ mod tests {
         assert_eq!(from_hex(&"g".repeat(32)), None); // not hex
     }
 
-    #[test]
-    fn same_process_second_lock_is_rejected() {
-        let dir = scratch_vault();
-        let first = VaultLock::try_exclusive(&dir).unwrap().expect("first lock");
-        let second = VaultLock::try_exclusive(&dir).unwrap();
-        assert!(
-            second.is_none(),
-            "a second exclusive lock in the same process was granted;              nested acquire would be unsafe"
-        );
-        drop(first);
-        let third = VaultLock::try_exclusive(&dir).unwrap();
-        assert!(
-            third.is_some(),
-            "lock should be free after the holder is dropped"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     /// If a second try is rejected, dropping that `None` (or a failed
     /// attempt's file handle inside `try_exclusive`) must not release the
     /// first holder's lock.
@@ -395,6 +377,35 @@ mod tests {
         assert!(VaultLock::try_exclusive(&dir).unwrap().is_none());
         drop(first);
         assert!(VaultLock::try_exclusive(&dir).unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_header_bytes_caps_size_and_create_new_refuses_overwrite() {
+        let dir = scratch_vault();
+        let header_path = dir.join(HEADER_FILE);
+        fs::write(&header_path, vec![0u8; crate::vault::MAX_HEADER_LEN + 1]).unwrap();
+        assert!(matches!(
+            read_header_bytes(&header_path),
+            Err(StoreError::Vault(VaultError::BadHeader))
+        ));
+
+        let out = dir.join("fresh.bin");
+        assert!(create_new_file(&out).is_ok());
+        assert!(
+            create_new_file(&out).is_err(),
+            "must not overwrite existing file"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("target.bin");
+            fs::write(&target, b"keep").unwrap();
+            let link = dir.join("link.bin");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(create_new_file(&link).is_err(), "must not follow symlink");
+            assert_eq!(fs::read(&target).unwrap(), b"keep");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

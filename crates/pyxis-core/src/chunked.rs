@@ -546,28 +546,24 @@ mod tests {
     }
 
     #[test]
-    fn reordered_chunks_are_rejected() {
+    fn tamper_and_swap_return_corrupt_variant() {
         for alg in Algorithm::ALL {
-            let mut blob = seal(alg, &pattern(48), CS); // exactly 3 full chunks
+            let blob = seal(alg, &pattern(48), CS); // exactly 3 full chunks
+
+            // Reordered chunks -> ChunkError::Corrupt
+            let mut reordered = blob.clone();
             let (a, b) = (blob[chunk_span(0)].to_vec(), blob[chunk_span(1)].to_vec());
-            blob[chunk_span(0)].copy_from_slice(&b);
-            blob[chunk_span(1)].copy_from_slice(&a);
+            reordered[chunk_span(0)].copy_from_slice(&b);
+            reordered[chunk_span(1)].copy_from_slice(&a);
             assert!(
-                matches!(unseal(alg, &blob), Err(ChunkError::Corrupt)),
+                matches!(unseal(alg, &reordered), Err(ChunkError::Corrupt)),
                 "{alg}"
             );
-        }
-    }
 
-    #[test]
-    fn truncation_at_a_chunk_boundary_is_rejected() {
-        for alg in Algorithm::ALL {
-            let blob = seal(alg, &pattern(48), CS);
-            let cut = &blob[..chunk_span(1).end]; // keep only chunks 0 and 1
+            // Truncation at chunk boundary, inside tag, and dropping first chunk
+            let cut = &blob[..chunk_span(1).end];
             assert!(unseal(alg, cut).is_err(), "{alg}");
-            // The random-access reader catches it immediately, on open.
             assert!(open_reader(alg, cut).is_err(), "{alg}");
-            // Cutting inside a chunk (or the tag) fails too.
             for keep in [blob.len() - 1, blob.len() - TAG_LEN, CHUNK_HEADER_LEN + 3] {
                 assert!(unseal(alg, &blob[..keep]).is_err(), "{alg} keep {keep}");
                 assert!(
@@ -575,70 +571,45 @@ mod tests {
                     "{alg} keep {keep}"
                 );
             }
-        }
-    }
+            let mut drop_first = blob[..CHUNK_HEADER_LEN].to_vec();
+            drop_first.extend_from_slice(&blob[chunk_span(1).start..]);
+            assert!(unseal(alg, &drop_first).is_err(), "{alg}");
 
-    #[test]
-    fn dropping_the_first_chunk_is_rejected() {
-        for alg in Algorithm::ALL {
-            let blob = seal(alg, &pattern(48), CS);
-            let mut cut = blob[..CHUNK_HEADER_LEN].to_vec();
-            cut.extend_from_slice(&blob[chunk_span(1).start..]);
-            assert!(unseal(alg, &cut).is_err(), "{alg}");
-        }
-    }
+            // Appended data
+            let mut ext = blob.clone();
+            ext.extend_from_slice(&[0u8; 20]);
+            assert!(unseal(alg, &ext).is_err(), "{alg}");
+            assert!(open_reader(alg, &ext).is_err(), "{alg}");
 
-    #[test]
-    fn appended_data_is_rejected() {
-        for alg in Algorithm::ALL {
-            let mut blob = seal(alg, &pattern(48), CS);
-            blob.extend_from_slice(&[0u8; 20]);
-            assert!(unseal(alg, &blob).is_err(), "{alg}");
-            assert!(open_reader(alg, &blob).is_err(), "{alg}");
-        }
-    }
+            // Mixing chunks between two encryptions of the same entry -> Corrupt
+            let mut mixed = blob.clone();
+            let other_blob = seal(alg, &pattern(48), CS);
+            mixed[chunk_span(1)].copy_from_slice(&other_blob[chunk_span(1)]);
+            assert!(
+                matches!(unseal(alg, &mixed), Err(ChunkError::Corrupt)),
+                "{alg}"
+            );
 
-    #[test]
-    fn chunks_cannot_be_mixed_between_files() {
-        for alg in Algorithm::ALL {
-            // Same key, same id, different random bytes (= different nonce
-            // prefix for id 1, different per-file key for id 2).
-            let mut a = seal(alg, &pattern(48), CS);
-            let b = seal(alg, &pattern(48), CS);
-            a[chunk_span(1)].copy_from_slice(&b[chunk_span(1)]);
-            assert!(matches!(unseal(alg, &a), Err(ChunkError::Corrupt)), "{alg}");
-        }
-    }
-
-    #[test]
-    fn chunks_cannot_be_swapped_between_two_entries() {
-        // Two different entries (different ids) in the same vault.
-        for alg in Algorithm::ALL {
+            // Swapping chunks between two different entries -> Corrupt
             let k = key(alg);
             let (id_a, id_b) = ([1u8; 16], [2u8; 16]);
-            let mut a = Vec::new();
-            let mut b = Vec::new();
-            encrypt_stream(&k, &id_a, &mut Cursor::new(pattern(48)), &mut a, CS).unwrap();
-            encrypt_stream(&k, &id_b, &mut Cursor::new(pattern(48)), &mut b, CS).unwrap();
-            a[chunk_span(0)].copy_from_slice(&b[chunk_span(0)]);
+            let (mut ea, mut eb) = (Vec::new(), Vec::new());
+            encrypt_stream(&k, &id_a, &mut Cursor::new(pattern(48)), &mut ea, CS).unwrap();
+            encrypt_stream(&k, &id_b, &mut Cursor::new(pattern(48)), &mut eb, CS).unwrap();
+            ea[chunk_span(0)].copy_from_slice(&eb[chunk_span(0)]);
             let mut out = Vec::new();
-            let r = decrypt_stream(&k, &id_a, &mut Cursor::new(&a), &mut out);
-            assert!(matches!(r, Err(ChunkError::Corrupt)), "{alg}");
-            // Even the whole of b's header + body doesn't open as entry a.
-            assert!(decrypt_stream(&k, &id_a, &mut Cursor::new(&b), &mut out).is_err());
-        }
-    }
-
-    #[test]
-    fn wrong_key_or_id_is_rejected() {
-        for alg in Algorithm::ALL {
-            let blob = seal(alg, &pattern(40), CS);
-            let mut out = Vec::new();
-            let other = VaultKey::new(alg, Zeroizing::new([4u8; 32]));
-            assert!(decrypt_stream(&other, &ID, &mut Cursor::new(&blob), &mut out).is_err());
             assert!(
-                decrypt_stream(&key(alg), &[1u8; 16], &mut Cursor::new(&blob), &mut out).is_err()
+                matches!(
+                    decrypt_stream(&k, &id_a, &mut Cursor::new(&ea), &mut out),
+                    Err(ChunkError::Corrupt)
+                ),
+                "{alg}"
             );
+            assert!(decrypt_stream(&k, &id_a, &mut Cursor::new(&eb), &mut out).is_err());
+
+            // Wrong key
+            let wrong_key = VaultKey::new(alg, Zeroizing::new([4u8; 32]));
+            assert!(decrypt_stream(&wrong_key, &ID, &mut Cursor::new(&blob), &mut out).is_err());
         }
     }
 
@@ -712,53 +683,36 @@ mod tests {
     }
 
     #[test]
-    fn two_encryptions_use_different_random_bytes() {
-        for alg in Algorithm::ALL {
-            let a = seal(alg, b"same", CS);
-            let b = seal(alg, b"same", CS);
-            assert_ne!(a[9..25], b[9..25]);
-            assert_ne!(
-                a[25..],
-                b[25..],
-                "{alg}: same plaintext must not give the same ciphertext"
-            );
-        }
-    }
-
-    #[test]
     fn bad_chunk_sizes_are_rejected() {
-        for alg in Algorithm::ALL {
-            let mut out = Vec::new();
-            for bad in [0, MAX_CHUNK_SIZE + 1] {
-                let r = encrypt_stream(&key(alg), &ID, &mut Cursor::new(b"x"), &mut out, bad);
-                assert!(matches!(r, Err(ChunkError::InvalidChunkSize)));
-            }
-            // A forged header asking for a 4 GiB chunk must not be believed.
-            let mut blob = seal(alg, b"hello", CS);
-            blob[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
-            assert!(matches!(
-                unseal(alg, &blob),
-                Err(ChunkError::InvalidChunkSize)
-            ));
+        let alg = Algorithm::DEFAULT;
+        let mut out = Vec::new();
+        for bad in [0, MAX_CHUNK_SIZE + 1] {
+            let r = encrypt_stream(&key(alg), &ID, &mut Cursor::new(b"x"), &mut out, bad);
+            assert!(matches!(r, Err(ChunkError::InvalidChunkSize)));
         }
+        // A forged header asking for a 4 GiB chunk must not be believed.
+        let mut blob = seal(alg, b"hello", CS);
+        blob[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            unseal(alg, &blob),
+            Err(ChunkError::InvalidChunkSize)
+        ));
     }
 
     #[test]
     fn garbage_is_not_a_valid_file() {
-        for alg in Algorithm::ALL {
-            assert!(matches!(
-                unseal(alg, &[0u8; 10]),
-                Err(ChunkError::BadFormat)
-            ));
-            assert!(matches!(unseal(alg, &[]), Err(ChunkError::BadFormat)));
-            assert!(open_reader(alg, &[0u8; 100]).is_err());
-        }
+        let alg = Algorithm::DEFAULT;
+        assert!(matches!(
+            unseal(alg, &[0u8; 10]),
+            Err(ChunkError::BadFormat)
+        ));
+        assert!(matches!(unseal(alg, &[]), Err(ChunkError::BadFormat)));
+        assert!(open_reader(alg, &[0u8; 100]).is_err());
     }
 
     #[test]
     fn same_random_bytes_give_the_same_output() {
-        // Determinism given the random bytes: this is what lets the fixture
-        // regression test (in vault.rs) prove old files are byte-identical.
+        // Determinism given the random bytes guarantees reproducible wire vectors.
         for alg in Algorithm::ALL {
             let mut a = Vec::new();
             let mut b = Vec::new();

@@ -28,18 +28,30 @@ void main() {
       cache.put('p1', p1);
       expect(cache.length, 2);
 
-      // Evicts oldest (p0) and zeroes its bytes.
+      // Overwriting an existing key zeroes the replaced buffer.
+      final p0Replacement = Uint8List.fromList([21, 22, 23, 24]);
+      cache.put('p0', p0Replacement);
+      expect(p0.every((b) => b == 0), isTrue);
+
+      // Oversized entry exceeding maxBytes is rejected without evicting valid entries.
+      final oversized = Uint8List(2048)..fillRange(0, 2048, 7);
+      cache.put('huge', oversized);
+      expect(cache.get('huge'), isNull);
+      expect(cache.length, 2);
+      expect(cache.totalBytes, 8);
+
+      // Evicts oldest (p1) and zeroes its bytes.
       cache.put('p2', p2);
       expect(cache.length, 2);
-      expect(p0.every((b) => b == 0), isTrue);
-      expect(cache.get('p0'), isNull);
+      expect(p1.every((b) => b == 0), isTrue);
+      expect(cache.get('p1'), isNull);
 
       final genBefore = cache.generation;
       cache.clear(clearFlutterImageCache: false);
       expect(cache.length, 0);
       expect(cache.totalBytes, 0);
       expect(cache.generation, greaterThan(genBefore));
-      expect(p1.every((b) => b == 0), isTrue);
+      expect(p0Replacement.every((b) => b == 0), isTrue);
       expect(p2.every((b) => b == 0), isTrue);
     });
   });
@@ -50,7 +62,10 @@ void main() {
       (tester) async {
         tester.view.physicalSize = const Size(1200, 900);
         tester.view.devicePixelRatio = 1.0;
-        addTearDown(() => tester.view.resetPhysicalSize());
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
 
         final pdfEntry = FfiEntryInfo(
           id: 'dddddddddddddddddddddddddddddddd',
@@ -70,7 +85,10 @@ void main() {
           ];
 
         final app = await unlockWith(backend);
-        addTearDown(app.dispose);
+        addTearDown(() async {
+          app.dispose();
+          await backend.shutdown();
+        });
 
         await tester.pumpWidget(
           MaterialApp(
@@ -103,6 +121,11 @@ void main() {
         expect(find.text('1 / 3'), findsOneWidget);
         expect(backend.pdfRenderCount, greaterThanOrEqualTo(1));
 
+        // Navigate forward via Next page button.
+        await tester.tap(find.byTooltip('Next page'));
+        await tester.pumpAndSettle();
+        expect(find.text('2 / 3'), findsOneWidget);
+
         // Open in-vault search bar, search, and jump to page 3.
         await tester.tap(find.byTooltip('Search inside PDF'));
         await tester.pumpAndSettle();
@@ -132,7 +155,10 @@ void main() {
       (tester) async {
         tester.view.physicalSize = const Size(1200, 900);
         tester.view.devicePixelRatio = 1.0;
-        addTearDown(() => tester.view.resetPhysicalSize());
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
 
         final pdfEntry = FfiEntryInfo(
           id: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
@@ -146,7 +172,10 @@ void main() {
           ..fakePdfPageCount = 2;
 
         final app = await unlockWith(backend);
-        addTearDown(app.dispose);
+        addTearDown(() async {
+          app.dispose();
+          await backend.shutdown();
+        });
 
         await tester.pumpWidget(
           MaterialApp(

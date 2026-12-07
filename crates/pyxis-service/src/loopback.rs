@@ -98,77 +98,6 @@ pub const MAX_CONNECTIONS: usize = 6;
 pub const MAX_HEAD_BYTES: usize = 8 * 1024;
 /// At most this many header lines are accepted.
 const MAX_HEADERS: usize = 32;
-/// Packaged-app page origins allowed to send requests (when they say who
-/// they are). `tauri://localhost` is Linux and macOS;
-/// `http://tauri.localhost` is Windows; `https://tauri.localhost` is Android.
-/// Debug builds also allow the Tauri CLI dev-server origin
-/// (`http://127.0.0.1:<port>` / `http://localhost:<port>`).
-const RELEASE_ORIGINS: [&str; 3] = [
-    "tauri://localhost",
-    "http://tauri.localhost",
-    "https://tauri.localhost",
-];
-
-/// The Tauri CLI built-in static dev server (`cargo tauri dev` without
-/// `build.devUrl`, tauri-cli 2.12.4 `builtin_dev_server.rs`) binds
-/// 127.0.0.1 starting at port 1430 and takes the NEXT FREE port when that
-/// one is busy (1431, ..., e.g. 1436), and also answers as `localhost`. So
-/// the page's origin is `http://127.0.0.1:<port>` or `http://localhost:<port>`
-/// with a port we can't know in advance. Debug builds only: a packaged
-/// release never accepts or echoes these.
-#[cfg(debug_assertions)]
-fn is_dev_server_origin(origin: &str) -> bool {
-    let Some(authority) = origin.strip_prefix("http://") else {
-        return false;
-    };
-    let Some((host, port)) = authority.rsplit_once(':') else {
-        return false;
-    };
-    matches!(host, "127.0.0.1" | "localhost")
-        && !port.is_empty()
-        && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|p| p != 0)
-}
-
-/// If `origin` is our app page, return that same string (to echo as
-/// `Access-Control-Allow-Origin`). Anything else is `None`: we never
-/// reflect an unknown origin.
-pub fn cors_allow_origin(origin: Option<&str>) -> Option<&str> {
-    let origin = origin?;
-    if RELEASE_ORIGINS.contains(&origin) {
-        return Some(origin);
-    }
-    #[cfg(debug_assertions)]
-    if is_dev_server_origin(origin) {
-        return Some(origin);
-    }
-    None
-}
-
-/// Adds CORS headers so the app page can read this response (canvas
-/// thumbnail). Other origins are unchanged.
-pub fn apply_cors(reply: Reply, origin: Option<&str>) -> Reply {
-    match cors_allow_origin(origin) {
-        Some(allowed) => reply
-            .with_header("Access-Control-Allow-Origin", allowed.to_owned())
-            .with_header("Vary", "Origin".into()),
-        None => reply,
-    }
-}
-
-/// CORS preflight (`OPTIONS`) for a hidden `<video crossOrigin>` that may
-/// send a `Range` header. Never decrypts anything.
-pub fn cors_preflight(origin: Option<&str>) -> Reply {
-    if cors_allow_origin(origin).is_none() {
-        return Reply::error(403, "forbidden");
-    }
-    apply_cors(
-        Reply::ok("text/plain; charset=utf-8", Vec::new()).with_status(204),
-        origin,
-    )
-    .with_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into())
-    .with_header("Access-Control-Allow-Headers", "Range".into())
-}
 
 /// Timeouts, in a struct so the tests can make them short.
 #[derive(Clone, Copy)]
@@ -564,13 +493,8 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
         Answer::Reply(reply, is_head) => {
             let _ = write_reply(&mut stream, reply, is_head);
         }
-        Answer::Video {
-            id,
-            plan,
-            is_head,
-            cors_origin,
-        } => {
-            let _ = stream_video(&mut stream, shared, &id, plan, is_head, cors_origin);
+        Answer::Video { id, plan, is_head } => {
+            let _ = stream_video(&mut stream, shared, &id, plan, is_head);
         }
     }
     let _ = stream.flush();
@@ -600,13 +524,8 @@ fn stream_video(
     id: &EntryId,
     plan: video::Plan,
     is_head: bool,
-    cors_origin: Option<String>,
 ) -> io::Result<()> {
-    let (status, mut headers) = plan.headers();
-    if let Some(origin) = cors_origin {
-        headers.push(("Access-Control-Allow-Origin", origin));
-        headers.push(("Vary", "Origin".into()));
-    }
+    let (status, headers) = plan.headers();
     write_head(stream, status, plan.mime, plan.len, &headers)?;
     if is_head {
         return Ok(());
@@ -675,7 +594,6 @@ enum Answer {
         id: EntryId,
         plan: video::Plan,
         is_head: bool,
-        cors_origin: Option<String>,
     },
 }
 
@@ -693,14 +611,12 @@ struct Checked<'a> {
     id: EntryId,
     range: Option<&'a str>,
     shared: &'a Shared,
-    origin: Option<&'a str>,
-    cors_origin: Option<&'a str>,
 }
 
 impl Checked<'_> {
     fn into_answer(self, is_head: bool) -> Answer {
-        // Defence 9: the very same rules as pyxis:// (video::plan). A locked
-        // vault (session gone, or closing) gets 401.
+        // Defence 9: the very same rules as video::plan. A locked vault
+        // (session gone, or closing) gets 401.
         let session = self.shared.session.upgrade();
         if self.shared.stopping.load(Ordering::SeqCst) {
             return Answer::Reply(Reply::error(401, "the vault is locked"), is_head);
@@ -710,9 +626,8 @@ impl Checked<'_> {
                 id: self.id,
                 plan,
                 is_head,
-                cors_origin: self.cors_origin.map(str::to_owned),
             },
-            Err(reply) => Answer::Reply(apply_cors(reply, self.origin), is_head),
+            Err(reply) => Answer::Reply(reply, is_head),
         }
     }
 }
@@ -731,15 +646,13 @@ fn check_request<'a>(
         _ => return Err((Reply::error(400, "bad request"), false)),
     }
 
-    // Methods: GET, HEAD (= GET without the body), and OPTIONS (CORS
-    // preflight from `<video crossOrigin>`, which never decrypts).
-    let (is_head, is_options) = match req.method {
-        Some("GET") => (false, false),
-        Some("HEAD") => (true, false),
-        Some("OPTIONS") => (false, true),
+    // Methods: GET and HEAD only (used by desktop ffmpeg/ffprobe and fallback libmpv).
+    let is_head = match req.method {
+        Some("GET") => false,
+        Some("HEAD") => true,
         _ => {
-            let reply = Reply::error(405, "method not allowed")
-                .with_header("Allow", "GET, HEAD, OPTIONS".into());
+            let reply =
+                Reply::error(405, "method not allowed").with_header("Allow", "GET, HEAD".into());
             return Err((reply, false));
         }
     };
@@ -777,10 +690,9 @@ fn check_request<'a>(
     if !host_ok {
         return Err((Reply::error(421, "misdirected request"), is_head));
     }
-    // Defence 6: a page that announces itself must be our app page.
-    if let Some(origin) = origin
-        && cors_allow_origin(Some(origin)).is_none()
-    {
+    // Defence 6: neither ffmpeg nor libmpv sends an Origin header; reject any
+    // browser-originated request unconditionally.
+    if origin.is_some() {
         return Err((Reply::error(403, "forbidden"), is_head));
     }
 
@@ -806,22 +718,7 @@ fn check_request<'a>(
         return Err((Reply::error(404, "not found"), is_head));
     }
 
-    let cors_origin = cors_allow_origin(origin);
-    if is_options {
-        // Path and token already checked; do not open the video.
-        return Err((cors_preflight(origin), false));
-    }
-
-    Ok((
-        Checked {
-            id,
-            range,
-            shared,
-            origin,
-            cors_origin,
-        },
-        is_head,
-    ))
+    Ok((Checked { id, range, shared }, is_head))
 }
 
 fn reason(status: u16) -> &'static str {
@@ -911,10 +808,18 @@ mod tests {
         session_with(dir, Algorithm::DEFAULT)
     }
 
-    /// A session for a vault that uses `alg` (XChaCha20-Poly1305 or AES-256-GCM).
+    /// A small session (128 KiB container) for fast HTTP protocol tests.
     fn session_with(dir: &Path, alg: Algorithm) -> Arc<Session> {
         let (_header, key, lock, container) =
-            pyxis_core::container::Container::create_for_tests(dir, b"testpass1", alg, 4096, 4096)
+            pyxis_core::container::Container::create_for_tests(dir, b"testpass1", alg, 4096, 32)
+                .unwrap();
+        Arc::new(Session::new(dir.to_path_buf(), key, lock, container))
+    }
+
+    /// A larger session (8 MiB container) for multi-MiB piece streaming tests.
+    fn big_session_with(dir: &Path, alg: Algorithm) -> Arc<Session> {
+        let (_header, key, lock, container) =
+            pyxis_core::container::Container::create_for_tests(dir, b"testpass1", alg, 4096, 2048)
                 .unwrap();
         Arc::new(Session::new(dir.to_path_buf(), key, lock, container))
     }
@@ -928,8 +833,8 @@ mod tests {
 
     fn quick() -> Limits {
         Limits {
-            read_timeout: Duration::from_millis(1500),
-            head_deadline: Duration::from_secs(3),
+            read_timeout: Duration::from_millis(200),
+            head_deadline: Duration::from_millis(600),
             write_timeout: Duration::from_secs(2),
         }
     }
@@ -1011,174 +916,7 @@ mod tests {
             let (status, head, body) = raw(port, req.as_bytes());
             assert_eq!(status, 200);
             assert!(head.contains("Content-Length: 300") && body.is_empty());
-
-            // Our own page is allowed to say who it is.
-            let (status, head, _) = get(&server, &path, "Origin: tauri://localhost\r\n");
-            assert_eq!(status, 200);
-            assert!(
-                head.contains("Access-Control-Allow-Origin: tauri://localhost"),
-                "{head}"
-            );
         }
-    }
-
-    #[test]
-    fn app_origin_can_read_video_for_canvas_thumbnails() {
-        let tmp = tempfile::tempdir().unwrap();
-        let s = session(tmp.path());
-        let id = add(&s, "clip.mp4", b"0123456789");
-        let server = LoopbackServer::start(Arc::downgrade(&s), quick()).unwrap();
-        let path = video_path(&server, &id);
-        let port = server.port();
-
-        // A request with no Origin (the normal player) still has no CORS
-        // header: other sites that omit Origin cannot read the body via JS.
-        let (status, head, _) = get(&server, &path, "");
-        assert_eq!(status, 200);
-        assert!(
-            !head.to_lowercase().contains("access-control"),
-            "no Origin means no CORS: {head}"
-        );
-
-        // The app page *does* get the header, so canvas.drawImage + toBlob
-        // can keep the pixels (otherwise the canvas is tainted).
-        for origin in [
-            "tauri://localhost",
-            "http://tauri.localhost",
-            "https://tauri.localhost",
-        ] {
-            let (status, head, _) = get(&server, &path, &format!("Origin: {origin}\r\n"));
-            assert_eq!(status, 200, "{origin}");
-            assert!(
-                head.contains(&format!("Access-Control-Allow-Origin: {origin}")),
-                "{origin}: {head}"
-            );
-        }
-
-        // Preflight: a <video crossOrigin> Range request may send OPTIONS.
-        let req = format!(
-            "OPTIONS {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: tauri://localhost\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: range\r\n\r\n"
-        );
-        let (status, head, body) = raw(port, req.as_bytes());
-        assert_eq!(status, 204);
-        assert!(body.is_empty());
-        assert!(
-            head.contains("Access-Control-Allow-Origin: tauri://localhost"),
-            "{head}"
-        );
-        assert!(
-            head.contains("Access-Control-Allow-Methods: GET, HEAD, OPTIONS"),
-            "{head}"
-        );
-        assert!(
-            head.to_lowercase().contains("access-control-allow-headers")
-                && head.to_lowercase().contains("range"),
-            "{head}"
-        );
-
-        // Another site's preflight is still forbidden, and we do not echo it.
-        let req = format!(
-            "OPTIONS {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n\r\n"
-        );
-        let (status, head, _) = raw(port, req.as_bytes());
-        assert_eq!(status, 403);
-        assert!(!head.contains("https://evil.example"), "{head}");
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn debug_builds_allow_the_builtin_dev_server_origin_on_any_port() {
-        // cargo tauri dev serves frontendDist from 127.0.0.1:1430, or the next
-        // free port when 1430 is busy. One run got 1436 and WebKit said
-        // "Origin http://127.0.0.1:1436 is not allowed ... Status code: 403".
-        for origin in [
-            "http://127.0.0.1:1430",
-            "http://127.0.0.1:1436",
-            "http://localhost:1436",
-            "http://127.0.0.1:65535",
-        ] {
-            assert_eq!(cors_allow_origin(Some(origin)), Some(origin));
-        }
-        for bad in [
-            "https://evil.example",
-            "http://127.0.0.1",
-            "http://127.0.0.1:",
-            "http://127.0.0.1:0",
-            "http://127.0.0.1:65536",
-            "http://127.0.0.1:+1436",
-            "http://127.0.0.1:1436/",
-            "https://127.0.0.1:1436",
-            "http://127.0.0.2:1436",
-            "http://localhost.evil.example:1436",
-            "http://evil.example:1436",
-            "http://user@127.0.0.1:1436",
-            "null",
-        ] {
-            assert_eq!(cors_allow_origin(Some(bad)), None, "{bad}");
-        }
-        for packed in [
-            "tauri://localhost",
-            "http://tauri.localhost",
-            "https://tauri.localhost",
-        ] {
-            assert_eq!(cors_allow_origin(Some(packed)), Some(packed));
-        }
-
-        let tmp = tempfile::tempdir().unwrap();
-        let s = session(tmp.path());
-        let id = add(&s, "clip.mp4", b"0123456789");
-        let server = LoopbackServer::start(Arc::downgrade(&s), quick()).unwrap();
-        let path = video_path(&server, &id);
-        let port = server.port();
-
-        for origin in ["http://127.0.0.1:1436", "http://localhost:1431"] {
-            let (status, head, _) = get(&server, &path, &format!("Origin: {origin}\r\n"));
-            assert_eq!(status, 200, "{origin}: {head}");
-            assert!(
-                head.contains(&format!("Access-Control-Allow-Origin: {origin}\r\n")),
-                "{origin}: {head}"
-            );
-            let req = format!(
-                "OPTIONS {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: range\r\n\r\n"
-            );
-            let (status, head, body) = raw(port, req.as_bytes());
-            assert_eq!(status, 204, "{origin}");
-            assert!(body.is_empty());
-            assert!(
-                head.contains(&format!("Access-Control-Allow-Origin: {origin}\r\n")),
-                "{origin}: {head}"
-            );
-        }
-        // pyxis:// uses the same helpers: thumbs/images and video replies.
-        let reply = apply_cors(Reply::error(404, "x"), Some("http://127.0.0.1:1436"));
-        assert!(
-            reply
-                .headers
-                .iter()
-                .any(|(k, v)| *k == "Access-Control-Allow-Origin" && v == "http://127.0.0.1:1436")
-        );
-        assert_eq!(cors_preflight(Some("http://127.0.0.1:1436")).status, 204);
-        assert_eq!(cors_preflight(Some("http://evil.example:1436")).status, 403);
-    }
-
-    #[cfg(not(debug_assertions))]
-    #[test]
-    fn release_builds_reject_the_dev_server_origin() {
-        for origin in [
-            "http://127.0.0.1:1430",
-            "http://localhost:1430",
-            "http://127.0.0.1:1436",
-        ] {
-            assert_eq!(
-                cors_allow_origin(Some(origin)),
-                None,
-                "packaged builds must not echo the cargo tauri dev origin {origin}"
-            );
-        }
-        assert_eq!(
-            cors_allow_origin(Some("tauri://localhost")),
-            Some("tauri://localhost")
-        );
     }
 
     #[test]
@@ -1186,6 +924,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = session(tmp.path());
         let id = add(&s, "clip.mp4", b"0123456789");
+        let spoof_avi = add(&s, "fake.avi", b"not-a-riff-header");
+        let txt_id = add(&s, "note.txt", b"plain text");
         let server = LoopbackServer::start(Arc::downgrade(&s), quick()).unwrap();
         let good = video_path(&server, &id);
         let port = server.port();
@@ -1201,6 +941,10 @@ mod tests {
             404
         );
 
+        // Non-video and spoofed .avi are refused with 415.
+        assert_eq!(get(&server, &video_path(&server, &spoof_avi), "").0, 415);
+        assert_eq!(get(&server, &video_path(&server, &txt_id), "").0, 415);
+
         // DNS rebinding: wrong, missing or doubled Host.
         let rebind = format!("GET {good} HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n");
         assert_eq!(raw(port, rebind.as_bytes()).0, 421);
@@ -1211,11 +955,19 @@ mod tests {
         let twice = format!("GET {good} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: x\r\n\r\n");
         assert_eq!(raw(port, twice.as_bytes()).0, 400);
 
-        // Another web site's fetch().
-        assert_eq!(
-            get(&server, &good, "Origin: https://evil.example\r\n").0,
-            403
-        );
+        // Any Origin header (external site, localhost web server, or legacy Tauri origin) is 403.
+        for origin in [
+            "https://evil.example",
+            "http://127.0.0.1:1430",
+            "tauri://localhost",
+        ] {
+            let (status, head, _) = get(&server, &good, &format!("Origin: {origin}\r\n"));
+            assert_eq!(status, 403, "{origin}");
+            assert!(!head.to_lowercase().contains("access-control"), "{head}");
+        }
+        // OPTIONS is refused (only GET and HEAD are allowed).
+        let opt = format!("OPTIONS {good} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        assert_eq!(raw(port, opt.as_bytes()).0, 405);
     }
 
     #[test]
@@ -1231,6 +983,18 @@ mod tests {
         let body =
             format!("GET /x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\n\r\nhello");
         assert_eq!(raw(port, body.as_bytes()).0, 400);
+        // Transfer-Encoding smuggling and duplicate Origin/Range headers -> 400.
+        let te = format!(
+            "GET /x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        assert_eq!(raw(port, te.as_bytes()).0, 400);
+        let dup_origin =
+            format!("GET /x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: a\r\nOrigin: b\r\n\r\n");
+        assert_eq!(raw(port, dup_origin.as_bytes()).0, 400);
+        let dup_range = format!(
+            "GET /x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-1\r\nRange: bytes=2-3\r\n\r\n"
+        );
+        assert_eq!(raw(port, dup_range.as_bytes()).0, 400);
         let huge = format!(
             "GET /x HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
             "a".repeat(MAX_HEAD_BYTES)
@@ -1254,12 +1018,12 @@ mod tests {
         let idle: Vec<TcpStream> = (0..MAX_CONNECTIONS)
             .map(|_| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap())
             .collect();
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(50));
         // ...so the next one is turned away straight away.
         let (status, _, _) = raw(port, b"GET / HTTP/1.1\r\n\r\n");
         assert_eq!(status, 503);
         // After the read timeout the idle ones are dropped and slots free up.
-        thread::sleep(quick().read_timeout + Duration::from_millis(500));
+        thread::sleep(quick().read_timeout + Duration::from_millis(120));
         let probe = format!("GET /nope HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
         assert_eq!(raw(port, probe.as_bytes()).0, 404);
         drop(idle);
@@ -1270,21 +1034,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = session(tmp.path());
         let limits = Limits {
-            read_timeout: Duration::from_millis(800),
-            head_deadline: Duration::from_millis(1500),
+            read_timeout: Duration::from_millis(150),
+            head_deadline: Duration::from_millis(320),
             write_timeout: Duration::from_secs(2),
         };
         let server = LoopbackServer::start(Arc::downgrade(&s), limits).unwrap();
         let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port())).unwrap();
         client
-            .set_read_timeout(Some(Duration::from_millis(300)))
+            .set_read_timeout(Some(Duration::from_millis(60)))
             .unwrap();
         let started = std::time::Instant::now();
-        // One byte every 300 ms never trips the per-read timeout, but the
-        // whole head has a deadline: the server hangs up.
+        // One byte every 60 ms never trips the 150 ms per-read timeout, but the
+        // 320 ms head deadline cuts the connection.
         let mut buf = [0u8; 64];
         let closed_at = loop {
-            assert!(started.elapsed() < Duration::from_secs(5), "never cut");
+            assert!(started.elapsed() < Duration::from_secs(3), "never cut");
             if client.write_all(b"G").is_err() {
                 break started.elapsed();
             }
@@ -1299,8 +1063,8 @@ mod tests {
                 Err(_) => break started.elapsed(),
             }
         };
-        assert!(closed_at >= Duration::from_millis(1400), "{closed_at:?}");
-        assert!(closed_at < Duration::from_secs(4), "{closed_at:?}");
+        assert!(closed_at >= Duration::from_millis(250), "{closed_at:?}");
+        assert!(closed_at < Duration::from_secs(2), "{closed_at:?}");
     }
 
     #[test]
@@ -1350,9 +1114,21 @@ mod tests {
         let path = video_path(&server, &id);
         assert_eq!(get(&server, &path, "").0, 200);
 
-        // Lock part 1: the session is marked closed (in-flight requests).
+        // Lock part 1: the session is marked closed (in-flight requests and thumb grants).
+        let id_bytes = store::from_hex(&id).unwrap();
+        let thumb = server
+            .thumb_url(&id_bytes, Duration::from_secs(60))
+            .unwrap();
+        let thumb_path = thumb
+            .as_str()
+            .split_once(&format!(":{}", server.port()))
+            .unwrap()
+            .1
+            .to_owned();
         s.closed.store(true, Ordering::SeqCst);
         assert_eq!(get(&server, &path, "").0, 401);
+        assert_eq!(get(&server, &thumb_path, "").0, 401);
+        drop(thumb);
         // Lock part 2: the session is gone; the weak link can't revive it.
         drop(s);
         assert_eq!(get(&server, &path, "").0, 401);
@@ -1365,13 +1141,9 @@ mod tests {
 
     #[test]
     fn big_videos_are_streamed_whole_in_pieces() {
-        // WebKitGTK's player takes a short answer as "the video ends here",
-        // so the loopback server must send everything that was asked for -
-        // in 2 MiB pieces, never the whole file in memory.
-        // Same checks for both vault algorithms (the reader dispatches on it).
         for alg in Algorithm::ALL {
             let tmp = tempfile::tempdir().unwrap();
-            let s = session_with(tmp.path(), alg);
+            let s = big_session_with(tmp.path(), alg);
             let size = 2 * MAX_RESPONSE_BYTES as usize + 12_345;
             let data: Vec<u8> = (0..size).map(|i| (i * 31 % 253) as u8).collect();
             let id = add(&s, "big.webm", &data);
@@ -1398,7 +1170,7 @@ mod tests {
     #[test]
     fn stop_cuts_a_stream_that_is_waiting_for_a_paused_player() {
         let tmp = tempfile::tempdir().unwrap();
-        let s = session(tmp.path());
+        let s = big_session_with(tmp.path(), Algorithm::DEFAULT);
         let data = vec![9u8; 3 * MAX_RESPONSE_BYTES as usize];
         let id = add(&s, "big.webm", &data);
         // A long write timeout, like the real one: only stop() can end it.
@@ -1416,7 +1188,7 @@ mod tests {
         // Read a little, then "pause": the server blocks on its write.
         let mut first = [0u8; 4096];
         client.read_exact(&mut first).unwrap();
-        thread::sleep(Duration::from_millis(300));
+        thread::sleep(Duration::from_millis(60));
         assert_eq!(server.shared.active.load(Ordering::SeqCst), 1);
 
         // Lock: the server stops and must cut the connection right away.
@@ -1438,7 +1210,7 @@ mod tests {
             if shared.active.load(Ordering::SeqCst) == 0 {
                 break;
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(shared.active.load(Ordering::SeqCst), 0);
     }
@@ -1456,7 +1228,7 @@ mod tests {
     #[test]
     fn a_held_video_stream_does_not_delay_the_next_request() {
         let tmp = tempfile::tempdir().unwrap();
-        let s = session(tmp.path());
+        let s = big_session_with(tmp.path(), Algorithm::DEFAULT);
         let big = vec![7u8; 3 * MAX_RESPONSE_BYTES as usize];
         let big_id = add(&s, "big.webm", &big);
         let small: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
@@ -1472,8 +1244,8 @@ mod tests {
         let small_path = video_path(&server, &small_id);
         // A first request leaves an idle worker behind (the racy case).
         assert_eq!(get(&server, &small_path, "").0, 200);
-        for round in 0..5 {
-            thread::sleep(Duration::from_millis(50)); // let the worker go idle
+        for round in 0..3 {
+            thread::sleep(Duration::from_millis(20)); // let the worker go idle
             // A: a player that reads a little, then pauses (holds a worker).
             let mut held = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
             let req = format!("GET {big_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");

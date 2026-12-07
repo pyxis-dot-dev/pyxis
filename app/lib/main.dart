@@ -73,6 +73,7 @@ class PyxisApp extends StatefulWidget {
 }
 
 class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
+  final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
   late final PyxisAppController _app;
   late final BrowserController _browser;
   AppScreen _lastScreen = AppScreen.start;
@@ -93,6 +94,10 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   void _onScreenChanged() {
     if (_lastScreen == AppScreen.vault && _app.screen != AppScreen.vault) {
       _browser.resetOnLock();
+      // Dismiss any pushed routes or dialogs (viewers, Settings, Archive
+      // dialogs, Container tools) so unlocked vault data never stays visible
+      // over StartScreen / UnlockScreen after auto-lock or background lock.
+      _navKey.currentState?.popUntil((route) => route.isFirst);
     }
     _lastScreen = _app.screen;
   }
@@ -273,6 +278,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navKey,
       title: 'Pyxis',
       debugShowCheckedModeBanner: false,
       theme: buildPyxisTheme(),

@@ -25,7 +25,10 @@ void main() {
       (tester) async {
         tester.view.physicalSize = const Size(1280, 900);
         tester.view.devicePixelRatio = 1.0;
-        addTearDown(() => tester.view.resetPhysicalSize());
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
 
         final backend = FakePyxisBackend(
           initialEntries: [
@@ -46,9 +49,10 @@ void main() {
           ],
         );
         final (app, browser) = await unlockWith(backend);
-        addTearDown(() {
+        addTearDown(() async {
           browser.dispose();
           app.dispose();
+          await backend.shutdown();
         });
 
         await tester.pumpWidget(
@@ -140,7 +144,10 @@ void main() {
       (tester) async {
         tester.view.physicalSize = const Size(1280, 900);
         tester.view.devicePixelRatio = 1.0;
-        addTearDown(() => tester.view.resetPhysicalSize());
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
 
         final archiveEntry = FfiEntryInfo(
           id: 'cccccccccccccccccccccccccccccccc',
@@ -162,9 +169,10 @@ void main() {
           );
 
         final (app, browser) = await unlockWith(backend);
-        addTearDown(() {
+        addTearDown(() async {
           browser.dispose();
           app.dispose();
+          await backend.shutdown();
         });
 
         await tester.pumpWidget(

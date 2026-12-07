@@ -137,3 +137,95 @@ impl Seek for VaultEntryReader {
         Ok(self.pos)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyxis_core::container::Container;
+    use pyxis_core::vault::Algorithm;
+    use std::io::Cursor;
+
+    fn reader_over(data: &[u8]) -> (tempfile::TempDir, Arc<Session>, VaultEntryReader) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_h, key, lock, container) =
+            Container::create_for_tests(dir.path(), b"testpass1", Algorithm::DEFAULT, 4096, 64)
+                .unwrap();
+        let session = Arc::new(Session::new(dir.path().to_path_buf(), key, lock, container));
+        let id = session
+            .container_add_from_reader("a.bin", data.len() as u64, &mut Cursor::new(data))
+            .unwrap();
+        let reader = VaultEntryReader::new(
+            Arc::clone(&session),
+            id,
+            data.len() as u64,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        (dir, session, reader)
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn streams_seeks_and_counts_bytes_read() {
+        let data = pattern(READ_AHEAD_BYTES * 2 + 1234);
+        let (_dir, _session, mut r) = reader_over(&data);
+        assert_eq!(r.len(), data.len() as u64);
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        assert_eq!(all, data);
+        assert_eq!(r.bytes_read.load(Ordering::Relaxed), data.len() as u64);
+
+        // Seek backwards across the read-ahead window, then from the end.
+        r.seek(SeekFrom::Start(10)).unwrap();
+        let mut ten = [0u8; 10];
+        r.read_exact(&mut ten).unwrap();
+        assert_eq!(&ten, &data[10..20]);
+        assert_eq!(r.seek(SeekFrom::End(-4)).unwrap(), data.len() as u64 - 4);
+        let mut tail = Vec::new();
+        r.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, &data[data.len() - 4..]);
+
+        // Before the start is an error; past the end is EOF, never a panic.
+        let err = r
+            .seek(SeekFrom::Current(-(data.len() as i64) - 1))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        r.seek(SeekFrom::Start(u64::MAX)).unwrap();
+        assert_eq!(r.read(&mut [0u8; 8]).unwrap(), 0);
+    }
+
+    #[test]
+    fn lock_and_cancel_stop_reads_and_seeks_mid_stream() {
+        let data = pattern(READ_AHEAD_BYTES * 2);
+        let (_dir, session, mut r) = reader_over(&data);
+        let mut first = [0u8; 16];
+        r.read_exact(&mut first).unwrap();
+
+        // Cancel: even bytes already decrypted in the window are refused.
+        r.cancel.store(true, Ordering::SeqCst);
+        assert_eq!(
+            r.read(&mut first).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            r.seek(SeekFrom::Start(0)).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        r.cancel.store(false, Ordering::SeqCst);
+        r.read_exact(&mut first).unwrap();
+
+        // Lock wins over everything.
+        session.close();
+        assert_eq!(
+            r.read(&mut first).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            r.seek(SeekFrom::Start(0)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+}

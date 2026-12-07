@@ -576,22 +576,19 @@ mod tests {
     fn key_nonce_pairs_never_repeat_across_files() {
         use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
         let master = [7u8; 32];
-        let mut pairs = HashSet::new();
-        let mut xchacha_nonces = HashSet::new();
+        let mut pairs: HashSet<([u8; 32], u64)> = HashSet::with_capacity(2_000 * 16);
+        let mut xchacha_nonces = HashSet::with_capacity(2_000 * 16);
         let xkey = VaultKey::new(Algorithm::XChaCha20Poly1305, Zeroizing::new(master));
         for _ in 0..2_000 {
             let (mut salt, mut id) = ([0u8; 16], [0u8; 16]);
             OsRng.fill_bytes(&mut salt);
             OsRng.fill_bytes(&mut id);
             let subkey = derive_aes_entry_key(&master, &salt, &id);
+            let fc = FileCipher::new(&xkey, &id, &salt);
             for index in 0..16u64 {
-                let mut pair = subkey.to_vec();
-                pair.extend_from_slice(&[0, 0, 0, 0]);
-                pair.extend_from_slice(&index.to_be_bytes());
-                assert!(pairs.insert(pair));
+                assert!(pairs.insert((*subkey, index)));
                 // XChaCha: one key for the whole vault, so the nonce alone
                 // must be unique across files.
-                let fc = FileCipher::new(&xkey, &id, &salt);
                 assert!(xchacha_nonces.insert(fc.nonce(index)));
             }
         }

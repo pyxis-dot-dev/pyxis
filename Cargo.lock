@@ -2148,6 +2148,7 @@ dependencies = [
  "httparse",
  "image",
  "lopdf",
+ "proptest",
  "pyxis-core",
  "rars",
  "rustix",

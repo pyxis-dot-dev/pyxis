@@ -49,6 +49,9 @@ pub mod video;
 pub mod vidthumb;
 pub mod watchdog;
 
+#[cfg(test)]
+mod laws;
+
 pub use errors::AppError;
 pub use platform::{Feature, Platform};
 pub use providers::{
@@ -62,9 +65,6 @@ pub const DECODE_SLOTS: usize = 3;
 
 /// How many full-size pictures (the viewer) may be decrypted at the same time.
 pub const FULL_SLOTS: usize = 2;
-
-/// How many video range requests may be decrypted at the same time.
-pub const VIDEO_SLOTS: usize = 3;
 
 /// A drop that the UI hasn't asked to import within this time is forgotten.
 pub const DROP_VALID_FOR: Duration = Duration::from_secs(120);
@@ -274,8 +274,6 @@ pub struct AppService {
     pub decode_slots: media::Semaphore,
     /// Limits parallel full-size picture requests.
     pub full_slots: media::Semaphore,
-    /// Limits parallel video range requests.
-    pub video_slots: media::Semaphore,
     /// The 127.0.0.1 video server (loopback.rs).
     pub(crate) video_server: Mutex<Option<loopback::LoopbackServer>>,
     /// The app's preferences (config.rs).
@@ -325,7 +323,6 @@ impl AppService {
             cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             decode_slots: media::Semaphore::new(DECODE_SLOTS),
             full_slots: media::Semaphore::new(FULL_SLOTS),
-            video_slots: media::Semaphore::new(VIDEO_SLOTS),
             video_server: Mutex::new(None),
             settings: Mutex::new(config::Settings::default()),
             settings_note: Mutex::new(config::LoadNote::Missing),
@@ -728,16 +725,6 @@ pub fn vault_dir_of_header(file: &Path) -> Result<PathBuf, AppError> {
 
 pub fn is_full_picture(path: &str) -> bool {
     path.starts_with("/full/")
-}
-
-pub fn video_id(path: &str) -> Option<vault::EntryId> {
-    let path = path.split_once('?').map_or(path, |(p, _)| p);
-    let path = path.split_once('#').map_or(path, |(p, _)| p);
-    store::from_hex(path.strip_prefix("/video/")?)
-}
-
-pub fn protocol_host_ok(host: Option<&str>) -> bool {
-    matches!(host, Some(h) if h.eq_ignore_ascii_case("localhost") || h.eq_ignore_ascii_case("pyxis.localhost"))
 }
 
 fn summarize(mut errors: Vec<String>, max: usize) -> Vec<String> {
@@ -1380,19 +1367,8 @@ impl AppService {
         Ok(())
     }
 
-    /// Where the UI should load videos from (Linux loopback URL, or `None`).
-    pub fn video_source(&self) -> Result<Option<String>, AppError> {
-        let Some(session) = self.current_session() else {
-            return Err(AppError::locked());
-        };
-        if !cfg!(target_os = "linux") {
-            return Ok(None);
-        }
-        Ok(Some(self.ensure_video_server(&session)?))
-    }
-
     /// Always starts and returns the loopback server base URL for the open session
-    /// (also used by Flutter Phase 3a video parity across platforms).
+    /// (used by desktop `ffmpeg` thumbnailing and fallback video playback).
     pub fn loopback_video_base_url(&self) -> Result<String, AppError> {
         let Some(session) = self.current_session() else {
             return Err(AppError::locked());
@@ -1550,17 +1526,9 @@ impl AppService {
     }
 
     /// Decrypts a single image or thumbnail directly in memory for FFI/UI callers.
-    pub fn answer_protocol(&self, path: &str, range: Option<&str>) -> media::Reply {
+    pub fn answer_protocol(&self, path: &str, _range: Option<&str>) -> media::Reply {
         if self.rekeying.load(Ordering::SeqCst) {
             return media::Reply::error(503, "busy");
-        }
-        if path.starts_with("/video/") {
-            let Some(id) = video_id(path) else {
-                return media::Reply::error(400, "bad request");
-            };
-            let _permit = self.video_slots.acquire();
-            let session = self.current_session();
-            return video::serve(session.as_deref(), &id, range);
         }
         let _permit = if is_full_picture(path) {
             self.full_slots.acquire()
@@ -2263,7 +2231,6 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef";
         assert!(is_full_picture(&format!("/full/{id}")));
         assert!(!is_full_picture(&format!("/thumb/{id}")));
-        assert!(!is_full_picture(&format!("/video/{id}")));
         assert!(!is_full_picture("/fullx/0"));
         let state = AppService::default();
         let thumbs: Vec<_> = (0..DECODE_SLOTS)
@@ -2302,45 +2269,6 @@ mod tests {
             a.starts_with("/x/photo.jpg.") && a.ends_with(".gvtmp"),
             "{a}"
         );
-    }
-
-    #[test]
-    fn an_import_waiting_to_grow_reaches_the_page_under_the_names_it_reads() {
-        let result = super::AddResult {
-            pending_grow: Some(super::GrowPendingView {
-                token: "t".into(),
-                current_pages: 8,
-                proposed_pages: 16,
-                current_bytes: 1,
-                proposed_bytes: 2,
-                extra_bytes: 1,
-                available_bytes: Some(3),
-            }),
-            needs_growth: true,
-            ..super::AddResult::default()
-        };
-        let json = serde_json::to_value(&result).unwrap();
-        assert_eq!(json["pendingGrow"]["proposedPages"], 16, "{json}");
-        assert_eq!(json["pendingGrow"]["token"], "t");
-        assert_eq!(json["needsGrowth"], true);
-        assert!(json.get("pending_grow").is_none());
-        let plain = serde_json::to_value(super::AddResult::default()).unwrap();
-        assert!(plain.get("pendingGrow").is_none() && plain.get("needsGrowth").is_none());
-    }
-
-    #[test]
-    fn the_pyxis_protocol_answers_only_its_own_hosts() {
-        for ok in ["localhost", "pyxis.localhost", "PYXIS.localhost"] {
-            assert!(super::protocol_host_ok(Some(ok)), "{ok}");
-        }
-        for bad in [
-            None,
-            Some(""),
-            Some("evil.example"),
-            Some("pyxis.localhost.evil"),
-        ] {
-            assert!(!super::protocol_host_ok(bad), "{bad:?}");
-        }
     }
 
     #[test]

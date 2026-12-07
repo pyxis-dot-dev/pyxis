@@ -565,24 +565,10 @@ mod tests {
     }
 
     #[test]
-    fn time_since_the_password_boundary() {
-        let p = Policy {
-            idle_mins: 240,
-            ..Policy::STRICT
-        };
-        let (t0, mut m) = start();
-        // Keep "last used" fresh so only the password rule can trigger.
-        m.last_used = later(&t0, H - 1).at;
-        assert_eq!(reason(decide(&p, &m, &later(&t0, H - 1), true)), None);
-        m.last_used = later(&t0, H).at;
-        assert_eq!(
-            reason(decide(&p, &m, &later(&t0, H), true)),
-            Some(Reason::SincePassword)
-        );
-    }
-
-    #[test]
     fn every_password_choice_has_its_boundary() {
+        // Covers the STRICT preset's 1 h boundary too (it is one of the
+        // choices); "last used" stays fresh so only the password rule can
+        // trigger.
         for mins in PASSWORD_EVERY {
             let p = Policy {
                 password_every_mins: mins,

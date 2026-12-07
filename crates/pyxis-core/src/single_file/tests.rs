@@ -203,26 +203,60 @@ fn a_legacy_file_that_happens_to_start_with_the_magic_still_decrypts() {
     // Case 2 (the nasty one): the first 34 bytes form a VALID prefix, so we
     // try the new format first; it fails to authenticate, and the legacy
     // fallback must still find the file. The salt supplies bytes 0..16; the
-    // random nonce supplies 16..34, so we retry until its first two bytes
-    // are 0 (the top half of "parallelism = 1").
+    // 24-byte nonce supplies bytes 16..40, so we deterministically choose a
+    // nonce whose first two bytes are [0, 0] (the top half of "parallelism = 1").
     let mut salt = [0u8; SALT_LEN];
     salt[..4].copy_from_slice(MAGIC);
     salt[4..].copy_from_slice(&[1, 1, 64, 0, 0, 0, 1, 0, 0, 0, 1, 0]);
     let key = derive_key(b"pw", &salt).unwrap();
-    let blob = loop {
-        let sealed = legacy_seal(&key, b"two");
-        if sealed[0..2] == [0, 0] {
-            let mut blob = salt.to_vec();
-            blob.extend_from_slice(&sealed);
-            break blob;
-        }
-    };
+    let nonce = [
+        0u8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+    ];
+    let ct =
+        crate::cipher::seal_once(Algorithm::XChaCha20Poly1305, &key, &nonce, &[], b"two").unwrap();
+    let mut blob = salt.to_vec();
+    blob.extend_from_slice(&nonce);
+    blob.extend_from_slice(&ct);
     assert!(Prefix::parse(blob[..PREFIX_LEN].try_into().unwrap()).is_some());
     let enc = s.file("lookalike2.bin");
     fs::write(&enc, &blob).unwrap();
     let out = s.file("2.txt");
     assert_eq!(decrypt_file(b"pw", &enc, &out).unwrap(), Format::Legacy);
     assert_eq!(fs::read(&out).unwrap(), b"two");
+}
+
+#[test]
+fn short_files_version_zero_and_inner_algorithm_mismatch_are_refused() {
+    let s = Scratch::new();
+    for len in [0usize, 10, 33, 55] {
+        let enc = s.file(&format!("short-{len}.bin"));
+        fs::write(&enc, vec![0x42u8; len]).unwrap();
+        let out = s.file(&format!("short-{len}.out"));
+        assert!(decrypt_file(b"test password", &enc, &out).is_err());
+        assert!(!out.exists());
+    }
+
+    // PXSF magic with version 0 is refused cleanly.
+    let mut v0 = vec![0u8; PREFIX_LEN + 32];
+    v0[..4].copy_from_slice(MAGIC);
+    v0[4] = 0;
+    let enc_v0 = s.file("v0.pxsf");
+    fs::write(&enc_v0, &v0).unwrap();
+    assert!(decrypt_file(b"test password", &enc_v0, &s.file("v0.out")).is_err());
+
+    // Prefix algorithm disagrees with inner PXCK algorithm byte -> refused.
+    let mut sealed = Vec::new();
+    encrypt(
+        b"test password",
+        Algorithm::XChaCha20Poly1305,
+        CHEAP,
+        &mut Cursor::new(b"payload"),
+        &mut sealed,
+    )
+    .unwrap();
+    sealed[PREFIX_LEN + 4] = Algorithm::Aes256Gcm.id();
+    let mut out = Vec::new();
+    assert!(decrypt(b"test password", &mut Cursor::new(&sealed), &mut out).is_err());
 }
 
 #[test]

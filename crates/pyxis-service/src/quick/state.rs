@@ -220,4 +220,21 @@ mod tests {
         let ok = r#"{"enrollment":"09090909090909090909090909090909","policy":{"passwordEveryMins":60,"idleMins":15,"maxFailures":3,"quickUnlocks":5,"passwordAfterAppRestart":true},"autoPrompt":false,"marks":{"passwordAt":{"monoMs":1,"wallS":1},"lastUsed":{"monoMs":1,"wallS":1},"boot":{"bootId":null,"bootCount":1},"quickCount":0,"failures":0,"sticky":null}}"#;
         assert!(decode(&wrap(ok), &ks).is_ok());
     }
+
+    #[test]
+    fn oversized_json_is_refused_on_encode_and_decode() {
+        let ks = FakeKeystore::new();
+        let mut s = sample();
+        s.marks.boot.boot_id = Some("x".repeat(MAX_JSON + 1));
+        assert_eq!(encode(&s, &ks), Err(StateError::Damaged));
+
+        let big = vec![b' '; MAX_JSON + 1];
+        let mut raw = MAGIC.to_vec();
+        raw.push(VERSION);
+        raw.extend_from_slice(&(big.len() as u16).to_le_bytes());
+        raw.extend_from_slice(&big);
+        let tag = ks.mac(&mac_input(&raw)).unwrap();
+        raw.extend_from_slice(&tag);
+        assert_eq!(decode(&raw, &ks), Err(StateError::Damaged));
+    }
 }

@@ -63,34 +63,112 @@ void main() {
       );
     });
 
-    test('AutoLockController warns and auto-locks on timeout', () async {
+    test('AutoLockController warns, resets on activity, respects busy/playback/off, and auto-locks', () {
       var now = 100000;
-      var locked = false;
+      var lockCount = 0;
       final autoLock = AutoLockController(
-        onAutoLock: () async => locked = true,
+        onAutoLock: () async => lockCount++,
         nowMs: () => now,
       );
-      autoLock.configure(autoLockMinutes: 1, playbackKeepsUnlocked: true);
+      addTearDown(autoLock.dispose);
+
+      autoLock.configure(autoLockMinutes: 1, playbackKeepsUnlocked: false);
       autoLock.setUnlocked(true);
 
-      now += 40000; // 20s left -> warn phase
+      // Entering warning phase, then activity resets the timer and clears warning.
+      now += 40000;
       autoLock.tick();
       expect(autoLock.isWarning, isTrue);
-      expect(locked, isFalse);
+      expect(lockCount, 0);
 
-      now += 25000; // expired -> auto-lock fires
+      autoLock.recordActivity();
+      expect(autoLock.isWarning, isFalse);
+
+      // Busy operations keep the vault awake even past the timeout.
+      autoLock.setBusy(true);
+      now += 120000;
       autoLock.tick();
-      expect(locked, isTrue);
-      autoLock.dispose();
+      expect(lockCount, 0);
+      autoLock.setBusy(false);
+
+      // Playing video keeps awake ONLY when playbackKeepsUnlocked is true.
+      autoLock.configure(autoLockMinutes: 1, playbackKeepsUnlocked: true);
+      autoLock.setPlaying(true);
+      now += 120000;
+      autoLock.tick();
+      expect(lockCount, 0);
+
+      // Turning playbackKeepsUnlocked off allows auto-lock after timeout.
+      autoLock.configure(autoLockMinutes: 1, playbackKeepsUnlocked: false);
+      now += 120000;
+      autoLock.tick();
+      expect(lockCount, 1);
+
+      // Auto-lock disabled (0 minutes) never locks.
+      autoLock.configure(autoLockMinutes: 0, playbackKeepsUnlocked: false);
+      autoLock.setUnlocked(true);
+      now += 600000;
+      autoLock.tick();
+      expect(lockCount, 1);
+    });
+
+    test('PyxisAppController handles background/hidden events, fail-closed lock, and requirePassword', () async {
+      final backend = FakePyxisBackend(
+        platform: 'desktop',
+        quickUnlockSupported: true,
+      );
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      expect(app.screen, AppScreen.vault);
+
+      // windowHidden with lockWhenHidden=false does NOT lock.
+      backend.events.add(const PyxisEvent.windowHidden());
+      await pumpEventQueue();
+      expect(app.screen, AppScreen.vault);
+
+      // lockedInBackground event forces immediate local lock.
+      backend.events.add(const PyxisEvent.lockedInBackground());
+      await pumpEventQueue();
+      expect(app.screen, AppScreen.start);
+      expect(app.statusBanner, contains('background'));
+
+      // Fail-closed: even if backend.lock() throws, UI still locks locally.
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      backend.throwOnLock = true;
+      await app.lockVault();
+      expect(app.screen, AppScreen.start);
+      expect(app.vaultInfo, isNull);
+      expect(app.entryList, isNull);
+      backend.throwOnLock = false;
+
+      // requirePassword routes through quickLockRequirePassword when supported.
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      await app.lockVault(requirePassword: true);
+      expect(app.screen, AppScreen.start);
+      expect(backend.quickLockCalls, 1);
     });
   });
 
   group('Slice 1 widget tests (Start, Unlock, CreateVault)', () {
-    testWidgets('StartScreen shows remembered vault and opens UnlockScreen', (tester) async {
+    testWidgets('StartScreen shows desktop actions, remembered vault, and clears wrong password on UnlockScreen', (
+      tester,
+    ) async {
       final backend = FakePyxisBackend(
         lastVault: const FfiLastVault(path: '/home/user/Vault', name: 'Vault'),
       );
       final controller = PyxisAppController(backend);
+      addTearDown(() async {
+        controller.dispose();
+        await backend.shutdown();
+      });
 
       await tester.pumpWidget(
         MaterialApp(
@@ -107,30 +185,36 @@ void main() {
         ),
       );
 
+      expect(find.text('Open vault…'), findsOneWidget);
+      expect(find.text('New vault…'), findsOneWidget);
       expect(find.text('Unlock Vault'), findsOneWidget);
       await tester.tap(find.text('Unlock Vault'));
       await tester.pumpAndSettle();
 
       expect(find.text('Unlock vault'), findsOneWidget);
 
-      // Wrong password shows error and clears field.
+      // Wrong password shows error and clears the password field.
       await tester.enterText(find.byType(TextField), 'wrong-pass');
       await tester.tap(find.widgetWithText(FilledButton, 'Unlock'));
       await tester.pumpAndSettle();
       expect(find.text('Wrong password.'), findsOneWidget);
+      final pwField = tester.widget<TextField>(find.byType(TextField));
+      expect(pwField.controller?.text, isEmpty);
 
       // Correct password enters vault.
       await tester.enterText(find.byType(TextField), 'correct-horse-battery');
       await tester.tap(find.widgetWithText(FilledButton, 'Unlock'));
       await tester.pumpAndSettle();
       expect(find.text('UNLOCKED_VAULT'), findsOneWidget);
-
-      controller.dispose();
     });
 
     testWidgets('CreateVaultScreen validates password length and creates vault', (tester) async {
       final backend = FakePyxisBackend();
       final controller = PyxisAppController(backend);
+      addTearDown(() async {
+        controller.dispose();
+        await backend.shutdown();
+      });
       await controller.pickFolderForNewOrExisting();
 
       await tester.pumpWidget(
@@ -153,7 +237,7 @@ void main() {
       await tester.enterText(fields.at(0), 'short');
       await tester.enterText(fields.at(1), 'short');
       await tester.tap(find.widgetWithText(FilledButton, 'Create vault'));
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(find.textContaining('at least 8 characters'), findsOneWidget);
 
       await tester.enterText(fields.at(0), 'my-strong-passphrase');
@@ -161,13 +245,17 @@ void main() {
       await tester.tap(find.widgetWithText(FilledButton, 'Create vault'));
       await tester.pumpAndSettle();
       expect(find.text('CREATED_OK'), findsOneWidget);
-
-      controller.dispose();
     });
 
-    testWidgets('Android StartScreen opens vault from folder via pickVault and creates vault in external folder', (tester) async {
+    testWidgets('Android StartScreen opens vault from folder via pickVault and creates vault in external folder', (
+      tester,
+    ) async {
       final backend = FakePyxisBackend(platform: 'android');
       final controller = PyxisAppController(backend);
+      addTearDown(() async {
+        controller.dispose();
+        await backend.shutdown();
+      });
 
       await tester.pumpWidget(
         MaterialApp(
@@ -214,8 +302,6 @@ void main() {
       await tester.tap(find.widgetWithText(FilledButton, 'Create vault'));
       await tester.pumpAndSettle();
       expect(find.text('MOBILE_UNLOCKED'), findsOneWidget);
-
-      controller.dispose();
     });
   });
 }

@@ -1643,4 +1643,114 @@ mod tests {
         drop(dest_c);
         drop(dlock);
     }
+
+    #[test]
+    fn check_and_salvage_aes_corrupt_thumb_middle_hole_and_truncated_file() {
+        let tmp = Scratch::new();
+        let vault = tmp.vault();
+        let (_h, old_key, lock, mut c) =
+            Container::create_for_tests(&vault, PW, Algorithm::Aes256Gcm, PAGE, 64).unwrap();
+        let unit = crate::container::data_payload_bytes(PAGE) as usize;
+
+        // 1) Healthy file whose thumbnail page will be corrupted.
+        let thumb_id = c.add(&lock, "with_thumb.jpg", b"photo-bytes").unwrap();
+        c.set_thumbnail(&lock, &thumb_id, b"\xFF\xD8\xFFthumb")
+            .unwrap();
+
+        // 2) 3-page file whose MIDDLE page (page 1 of 3) will be corrupted:
+        //    salvage with include_partial must copy ONLY page 0 (never post-hole bytes).
+        let multi: Vec<u8> = (0..(unit * 3)).map(|i| (i % 251) as u8).collect();
+        let multi_id = c.add(&lock, "three_pages.bin", &multi).unwrap();
+        let multi_offsets = c.test_data_offsets(&multi_id);
+        assert_eq!(multi_offsets.len(), 3);
+
+        // Find thumbnail page offset from container index.
+        let thumb_page = c
+            .index
+            .entries
+            .iter()
+            .find(|e| e.id == thumb_id)
+            .expect("thumb entry")
+            .thumb_pages[0]
+            .index;
+        let thumb_offset = data_offset(PAGE, thumb_page);
+        drop(c);
+        drop(lock);
+
+        patch(&vault.join(CONTAINER_FILE), thumb_offset + 50);
+        patch(&vault.join(CONTAINER_FILE), multi_offsets[1] + 50);
+
+        let (_k, lock, mut c) = reopen(&vault);
+        let report = c.check(&mut |_, _| {}, &|| false).unwrap();
+        assert!(!report.is_fully_ok());
+        let thumb_entry = report
+            .healthy
+            .iter()
+            .find(|e| e.name == "with_thumb.jpg")
+            .expect("file itself is still healthy");
+        assert!(!thumb_entry.thumbnail_ok);
+
+        let partial = report
+            .partial
+            .iter()
+            .find(|e| e.name == "three_pages.bin")
+            .expect("middle-hole file reported as partial");
+        assert_eq!(partial.authentic_bytes, unit as u64);
+
+        let dest = tmp.dest();
+        let salvaged = c
+            .salvage(
+                &dest,
+                PW,
+                SalvageOptions {
+                    include_partial: true,
+                },
+                &mut |_, _| {},
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(salvaged.recovered.len(), 1);
+        assert_eq!(salvaged.partial_recovered.len(), 1);
+        drop(c);
+        drop(lock);
+
+        // Reopen salvaged AES vault: fresh master key (old key rejected), exact
+        // healthy file without corrupt thumb, and strict authenticated prefix only.
+        let (new_key, dlock, dest_c) = reopen(&dest);
+        assert_eq!(new_key.algorithm(), Algorithm::Aes256Gcm);
+        assert_ne!(new_key.master(), old_key.master());
+        let ok_entry = dest_c
+            .list()
+            .into_iter()
+            .find(|e| e.name == "with_thumb.jpg")
+            .unwrap();
+        assert_eq!(dest_c.read(&ok_entry.id).unwrap(), b"photo-bytes");
+        assert_eq!(dest_c.thumbnail(&ok_entry.id).unwrap(), None);
+        let part_entry = dest_c
+            .list()
+            .into_iter()
+            .find(|e| e.name == "three_pages.bin")
+            .unwrap();
+        assert_eq!(dest_c.read(&part_entry.id).unwrap(), &multi[..unit]);
+        drop(dest_c);
+        assert!(Container::open(&dest, old_key, &dlock).is_err());
+        drop(dlock);
+
+        // Truncated vault.pxc is refused cleanly by check().
+        let trunc_tmp = Scratch::new();
+        let trunc_vault = trunc_tmp.vault();
+        let (tlock, tc) = create_at(&trunc_vault);
+        drop(tc);
+        drop(tlock);
+        let pxc = trunc_vault.join(CONTAINER_FILE);
+        let f = OpenOptions::new().write(true).open(&pxc).unwrap();
+        f.set_len(u64::from(PAGE) * 2).unwrap();
+        drop(f);
+        let (tlock, header) = store::open_exclusive(&trunc_vault).unwrap();
+        let tkey = crate::vault::unlock(&header, PW).unwrap();
+        let trunc_report = check(&trunc_vault, tkey, &tlock, &mut |_, _| {}, &|| false).unwrap();
+        assert!(!trunc_report.is_fully_ok());
+        assert!(!trunc_report.index_ok);
+        assert!(trunc_report.index_reason.is_some_and(|r| !r.is_empty()));
+    }
 }

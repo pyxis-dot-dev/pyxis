@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::cipher::Algorithm;
+use crate::container::data_offset;
 use crate::rekey::{RekeyError, RekeyObserver, RekeyOptions, RekeyReport};
 use crate::store::{self, CONTAINER_FILE, HEADER_FILE};
 use crate::vault::{self, Header, VaultError, unlock};
@@ -434,4 +435,107 @@ fn recover_does_not_touch_a_clean_container() {
         crate::rekey::Recovery::Nothing
     );
     assert!(!needs_recover(&dir));
+}
+
+#[test]
+fn algorithm_switch_aes_to_xchacha_and_empty_vault_rekey() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (old_header, old_key, lock, c, id) = seeded(&dir, Algorithm::Aes256Gcm);
+    drop(c);
+    assert_eq!(old_header.algorithm, Algorithm::Aes256Gcm);
+    let options = RekeyOptions {
+        algorithm: Some(Algorithm::XChaCha20Poly1305),
+        kdf: None,
+    };
+    run(&dir, &lock, &options, None).unwrap();
+    let new_header = live_header(&dir);
+    assert_eq!(new_header.algorithm, Algorithm::XChaCha20Poly1305);
+    let mut opened = open_with(&dir, &new_header, &lock);
+    assert_contents(&mut opened, &id);
+    drop(opened);
+    assert!(matches!(
+        open_fails(&dir, old_key, &lock),
+        ContainerError::Damaged(_)
+    ));
+
+    // Rekeying an empty container exercises the zero-entry superblock path.
+    let empty_scratch = Scratch::new();
+    let empty_dir = empty_scratch.vault();
+    let (_eh, old_empty_key, elock, ec) = create_at(&empty_dir, Algorithm::DEFAULT, PAGES);
+    drop(ec);
+    let report = run(&empty_dir, &elock, &RekeyOptions::default(), None).unwrap();
+    assert_eq!(report.reencrypted, 0);
+    let opened = open_with(&empty_dir, &live_header(&empty_dir), &elock);
+    assert!(opened.list().is_empty());
+    drop(opened);
+    assert!(
+        !open_fails(&empty_dir, old_empty_key, &elock)
+            .to_string()
+            .is_empty()
+    );
+}
+
+#[test]
+fn rekey_rejects_weak_kdf_and_corrupt_source_page_leaves_live_vault_intact() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, _key, lock, c, id) = seeded(&dir, Algorithm::DEFAULT);
+    let data_page = c.data_pages(&id)[0];
+    drop(c);
+
+    // Weak KDF option is refused before touching disk.
+    let weak = RekeyOptions {
+        algorithm: None,
+        kdf: Some(crate::KdfParams {
+            mem_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+        }),
+    };
+    assert!(matches!(
+        run(&dir, &lock, &weak, None).unwrap_err(),
+        RekeyError::Vault(VaultError::WeakKdf)
+    ));
+    assert!(!leftover_temps(&dir));
+
+    // Mid-copy cancellation (after progress starts) rolls back all temps.
+    struct CancelAfterFirst {
+        hits: AtomicUsize,
+    }
+    impl RekeyObserver for CancelAfterFirst {
+        fn progress(&mut self, _done: u64, _total: u64) {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+        }
+        fn should_stop(&self) -> bool {
+            self.hits.load(Ordering::SeqCst) >= 1
+        }
+    }
+    let mut cancel_obs = CancelAfterFirst {
+        hits: AtomicUsize::new(0),
+    };
+    let cancel_err = rekey_container(
+        &dir,
+        PW,
+        &RekeyOptions::default(),
+        &mut cancel_obs,
+        None,
+        &lock,
+    )
+    .unwrap_err();
+    assert!(matches!(cancel_err, RekeyError::Cancelled));
+    assert!(!leftover_temps(&dir));
+
+    // Corrupt a source data page -> rekey fails and leaves original files intact.
+    let pxc_path = dir.join(CONTAINER_FILE);
+    let mut bytes = fs::read(&pxc_path).unwrap();
+    let off = data_offset(PAGE, data_page) as usize + 50;
+    bytes[off] ^= 0xff;
+    fs::write(&pxc_path, &bytes).unwrap();
+    let header_before = fs::read(dir.join(HEADER_FILE)).unwrap();
+
+    assert!(run(&dir, &lock, &RekeyOptions::default(), None).is_err());
+    assert!(!leftover_temps(&dir));
+    assert_eq!(fs::read(dir.join(HEADER_FILE)).unwrap(), header_before);
+    assert_eq!(live_header(&dir).to_bytes(), header.to_bytes());
 }

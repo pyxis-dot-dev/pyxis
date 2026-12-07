@@ -329,4 +329,102 @@ mod tests {
         let err = copy_bounded(&mut Cursor::new(payload), &mut out, &mut budget).unwrap_err();
         assert!(matches!(err, CopyAbort::CompressionBomb));
     }
+
+    fn budget(limits: ArchiveLimits, compressed: u64) -> ExtractBudget {
+        ExtractBudget {
+            limits,
+            total_extracted: 0,
+            compressed_read: Arc::new(AtomicU64::new(compressed)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn copy_bounded_enforces_member_and_total_caps_and_lock_and_cancel() {
+        // No ratio check in these cases: compressed size == plaintext size.
+        let limits = ArchiveLimits {
+            max_member_bytes: 1000,
+            max_total_extract_bytes: 1500,
+            ..ArchiveLimits::default()
+        };
+
+        // Exactly at the member cap is fine; one byte more is refused.
+        let mut b = budget(limits, u64::MAX / 1000);
+        let mut out = Vec::new();
+        assert_eq!(
+            copy_bounded(&mut Cursor::new(vec![1u8; 1000]), &mut out, &mut b).unwrap(),
+            1000
+        );
+        let mut b = budget(limits, u64::MAX / 1000);
+        let err = copy_bounded(&mut Cursor::new(vec![1u8; 1001]), &mut Vec::new(), &mut b);
+        assert!(matches!(err, Err(CopyAbort::MemberTooLarge)));
+
+        // Two members that each fit, but not together.
+        let mut b = budget(limits, u64::MAX / 1000);
+        copy_bounded(&mut Cursor::new(vec![1u8; 900]), &mut Vec::new(), &mut b).unwrap();
+        let err = copy_bounded(&mut Cursor::new(vec![1u8; 900]), &mut Vec::new(), &mut b);
+        assert!(matches!(err, Err(CopyAbort::TotalTooLarge)));
+
+        // Lock wins over Cancel, and both stop before a byte is written.
+        let mut b = budget(limits, u64::MAX / 1000);
+        b.cancel.store(true, Ordering::SeqCst);
+        let mut out = Vec::new();
+        let err = copy_bounded(&mut Cursor::new(vec![1u8; 10]), &mut out, &mut b);
+        assert!(matches!(err, Err(CopyAbort::Cancelled)));
+        b.closed.store(true, Ordering::SeqCst);
+        let err = copy_bounded(&mut Cursor::new(vec![1u8; 10]), &mut out, &mut b);
+        assert!(matches!(err, Err(CopyAbort::Locked)));
+        assert!(out.is_empty());
+
+        // Every abort has a plain message for the page.
+        for abort in [
+            CopyAbort::Locked,
+            CopyAbort::Cancelled,
+            CopyAbort::MemberTooLarge,
+            CopyAbort::TotalTooLarge,
+            CopyAbort::CompressionBomb,
+        ] {
+            assert!(!abort.message().is_empty());
+        }
+    }
+
+    #[test]
+    fn unix_mode_bits_flag_links_and_special_nodes_only() {
+        assert!(is_unix_symlink(0o120777));
+        for special in [0o010644, 0o020644, 0o060644, 0o140755] {
+            assert!(is_unix_special(special), "{special:o}");
+            assert!(!is_unix_symlink(special), "{special:o}");
+        }
+        for normal in [0o100644, 0o040755, 0] {
+            assert!(
+                !is_unix_special(normal) && !is_unix_symlink(normal),
+                "{normal:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_names_get_one_clean_leaf_with_the_extension() {
+        assert_eq!(clean_archive_filename(" Trip ", "zip").unwrap(), "Trip.zip");
+        assert_eq!(
+            clean_archive_filename("Trip.ZIP", "zip").unwrap(),
+            "Trip.ZIP"
+        );
+        assert_eq!(clean_archive_filename("a.b", "7z").unwrap(), "a.b.7z");
+        for bad in [
+            "",
+            "   ",
+            "a/b",
+            "..\\up",
+            "bad\0name",
+            "evil\u{202E}piz.exe",
+            "zero\u{200B}width",
+            ".zip",
+        ] {
+            assert!(clean_archive_filename(bad, "zip").is_err(), "{bad:?}");
+        }
+        assert!(clean_archive_filename(&"x".repeat(252), "zip").is_err());
+        assert!(clean_archive_filename(&"x".repeat(251), "zip").is_ok());
+    }
 }

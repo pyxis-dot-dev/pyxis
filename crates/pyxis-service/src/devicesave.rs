@@ -940,4 +940,77 @@ mod tests {
         assert_eq!(mime_for("x.unknown"), "application/octet-stream");
         assert_eq!(mime_for(".jpg"), "application/octet-stream");
     }
+
+    #[test]
+    fn length_mismatch_discards_partial_and_failed_discard_counts_left_partial() {
+        struct UnremovableTarget {
+            inner: Folder,
+            allow_discard: bool,
+        }
+        impl Target for UnremovableTarget {
+            type Out = Sink;
+            fn create(
+                &mut self,
+                dir: Option<&str>,
+                name: &str,
+                mime: &str,
+            ) -> Result<Created<Self::Out>, AppError> {
+                self.inner.create(dir, name, mime)
+            }
+            fn make_dir(&mut self, dir: Option<&str>, name: &str) -> Result<String, AppError> {
+                self.inner.make_dir(dir, name)
+            }
+            fn finish(&mut self, out: Self::Out) -> io::Result<()> {
+                self.inner.finish(out)
+            }
+            fn discard(&mut self, key: &str) -> bool {
+                if self.allow_discard {
+                    self.inner.discard(key)
+                } else {
+                    false
+                }
+            }
+        }
+
+        let job = Job {
+            id: [1; 16],
+            dirs: Vec::new(),
+            file: Some("photo.jpg".into()),
+            size: 100,
+        };
+        // Short write (decrypted length != job.size) -> Damaged + discarded.
+        let mut t = UnremovableTarget {
+            inner: Folder::default(),
+            allow_discard: true,
+        };
+        let (res, err) = save_all(
+            &mut t,
+            std::slice::from_ref(&job),
+            |_job, out, _| {
+                out.write_all(&[0u8; 50]).unwrap();
+                Ok(50)
+            },
+            || false,
+        );
+        assert_eq!(err.unwrap().code, "damaged");
+        assert_eq!((res.saved, res.failed_count, res.left_partial), (0, 1, 0));
+        assert!(t.inner.docs.is_empty());
+
+        // When discard fails, left_partial increments so the UI can warn the user.
+        let mut t = UnremovableTarget {
+            inner: Folder::default(),
+            allow_discard: false,
+        };
+        let (res, err) = save_all(
+            &mut t,
+            &[job],
+            |_job, out, _| {
+                out.write_all(&[0u8; 50]).unwrap();
+                Ok(50)
+            },
+            || false,
+        );
+        assert_eq!(err.unwrap().code, "damaged");
+        assert_eq!((res.saved, res.failed_count, res.left_partial), (0, 1, 1));
+    }
 }

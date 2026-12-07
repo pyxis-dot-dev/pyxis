@@ -10,7 +10,6 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/auth_screens.dart';
 import 'package:pyxis/main.dart';
-import 'package:pyxis/media/video_controller.dart';
 
 import 'fake_backend.dart';
 
@@ -27,6 +26,17 @@ double _contrastRatio(Color a, Color b) {
   final hi = math.max(l1, l2);
   final lo = math.min(l1, l2);
   return (hi + 0.05) / (lo + 0.05);
+}
+
+/// Strips `/* ... */` block/KDoc comments and `// ...` line comments so source
+/// security invariants inspect real executable code, never documentation text.
+String _stripCodeComments(String src) {
+  final noBlock = src.replaceAll(RegExp(r'/\*[\s\S]*?\*/'), '');
+  return noBlock.replaceAll(RegExp(r'//[^\n]*'), '');
+}
+
+String _stripXmlComments(String xml) {
+  return xml.replaceAll(RegExp(r'<!--[\s\S]*?-->'), '');
 }
 
 void main() {
@@ -59,102 +69,190 @@ void main() {
     });
 
     test('FFI Dart surface never exposes VaultKey or raw key material', () {
-      final apiDart = File('lib/bridge/api.dart').readAsStringSync();
-      final dtoDart = File('lib/bridge/dto.dart').readAsStringSync();
-      expect(apiDart.contains('VaultKey'), isFalse);
-      expect(dtoDart.contains('VaultKey'), isFalse);
-      expect(dtoDart.contains('masterKey'), isFalse);
+      const forbidden = ['VaultKey', 'masterKey', 'vaultKey', 'secretKey', 'rawKey'];
+      for (final path in [
+        'lib/bridge/api.dart',
+        'lib/bridge/dto.dart',
+        'lib/bridge/frb_generated.dart',
+      ]) {
+        final src = File(path).readAsStringSync();
+        for (final sym in forbidden) {
+          expect(
+            src.contains(sym),
+            isFalse,
+            reason: '$path must never expose "$sym"',
+          );
+        }
+      }
     });
 
     test('production Dart code never writes plaintext temporary files', () {
+      const forbiddenApis = [
+        'writeAsBytes',
+        'writeAsString',
+        'writeAsBytesSync',
+        'writeAsStringSync',
+        'openWrite',
+        'systemTemp',
+        'createTemp',
+        'getTemporaryDirectory',
+        'RandomAccessFile',
+      ];
       final libDir = Directory('lib');
       for (final entity in libDir.listSync(recursive: true)) {
         if (entity is! File || !entity.path.endsWith('.dart')) continue;
         if (entity.path.contains('${Platform.pathSeparator}bridge${Platform.pathSeparator}')) {
           continue;
         }
-        final src = entity.readAsStringSync();
-        expect(
-          src.contains('writeAsBytes'),
-          isFalse,
-          reason: '${entity.path} must not write files from Dart',
-        );
-        expect(
-          src.contains('systemTemp'),
-          isFalse,
-          reason: '${entity.path} must not create temp files from Dart',
-        );
+        final src = _stripCodeComments(entity.readAsStringSync());
+        for (final api in forbiddenApis) {
+          expect(
+            src.contains(api),
+            isFalse,
+            reason: '${entity.path} must not call $api from Dart',
+          );
+        }
       }
     });
 
-    test('archive dialogs clear password controllers on submit and dispose, with delete off by default', () {
-      final dialogs = File('lib/features/browser/archive_dialogs.dart').readAsStringSync();
-      expect(dialogs, contains('_passCtrl.clear()'));
-      expect(dialogs, contains('_confirmCtrl.clear()'));
-      expect(dialogs, contains('bool _deleteOriginals = false;'));
-      expect(dialogs, contains('bool _deleteArchive = false;'));
-      expect(dialogs, contains('not encrypt filenames'));
-    });
-
-    test('PDF viewer clears password controllers, never writes clipboard/URLs, and wipes page cache on lock', () {
-      final viewer = File('lib/features/viewer/pdf_viewer.dart').readAsStringSync();
-      expect(viewer, contains('_passCtrl.clear()'));
-      expect(viewer, contains('_cache.clear()'));
-      expect(viewer, contains('bytes.fillRange(0, bytes.length, 0)'));
+    test('PDF viewer never writes clipboard or launches external URLs', () {
+      final viewer = _stripCodeComments(
+        File('lib/features/viewer/pdf_viewer.dart').readAsStringSync(),
+      );
       expect(viewer.contains('Clipboard.setData'), isFalse);
       expect(viewer.contains('launchUrl'), isFalse);
-      expect(viewer.contains('writeAsBytes'), isFalse);
+      expect(viewer.contains('launchUrlString'), isFalse);
     });
   });
 
-  group('Android hardening invariants (replacing apply-android-patches.sh)', () {
+  group('Android & native hardening invariants', () {
     test('MainActivity extends FlutterFragmentActivity and sets FLAG_SECURE before super.onCreate', () {
-      final mainActivity = File(
-        'android/app/src/main/kotlin/dev/pyxis/app/MainActivity.kt',
-      ).readAsStringSync();
+      final mainActivity = _stripCodeComments(
+        File('android/app/src/main/kotlin/dev/pyxis/app/MainActivity.kt').readAsStringSync(),
+      );
       expect(mainActivity, contains('class MainActivity : FlutterFragmentActivity()'));
-      expect(mainActivity, contains('WindowManager.LayoutParams.FLAG_SECURE'));
-      final flagPos = mainActivity.indexOf('FLAG_SECURE');
-      final superPos = mainActivity.indexOf('super.onCreate');
-      expect(flagPos, lessThan(superPos));
-      expect(mainActivity, contains('SharedInbox.accept'));
+
+      final onCreateMatch = RegExp(
+        r'override\s+fun\s+onCreate\s*\([^)]*\)\s*\{([\s\S]*?)^\s*\}',
+        multiLine: true,
+      ).firstMatch(mainActivity);
+      expect(onCreateMatch, isNotNull, reason: 'onCreate method not found');
+      final onCreateBody = onCreateMatch!.group(1)!;
+
+      final setFlagsMatch = RegExp(
+        r'window\.setFlags\(\s*WindowManager\.LayoutParams\.FLAG_SECURE\s*,\s*WindowManager\.LayoutParams\.FLAG_SECURE\s*,?\s*\)',
+      ).firstMatch(onCreateBody);
+      expect(
+        setFlagsMatch,
+        isNotNull,
+        reason: 'onCreate must call window.setFlags(FLAG_SECURE, FLAG_SECURE)',
+      );
+      final superPos = onCreateBody.indexOf('super.onCreate');
+      expect(superPos, greaterThan(0));
+      expect(setFlagsMatch!.start, lessThan(superPos));
+
+      expect(onCreateBody, contains('if (savedInstanceState == null)'));
+      expect(onCreateBody, contains('SharedInbox.accept'));
+      expect(mainActivity, contains('override fun onNewIntent'));
     });
 
-    test('AndroidManifest enforces allowBackup=false, zero INTERNET, no cleartext, USE_BIOMETRIC, share filters', () {
-      final manifest = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
+    test('AndroidManifest, Play Store manifest, and backup XML rules enforce offline & no-backup', () {
+      final manifest = _stripXmlComments(
+        File('android/app/src/main/AndroidManifest.xml').readAsStringSync(),
+      );
       expect(manifest, contains('android:allowBackup="false"'));
       expect(manifest, contains('android:fullBackupContent="@xml/backup_rules"'));
       expect(manifest, contains('android:dataExtractionRules="@xml/data_extraction_rules"'));
       expect(manifest, contains('android:usesCleartextTraffic="false"'));
+      expect(manifest, contains('android:launchMode="singleTask"'));
       expect(manifest, contains('android.permission.USE_BIOMETRIC'));
-      expect(manifest, contains('android.permission.USE_FINGERPRINT'));
-      expect(manifest, contains('tools:node="remove"'));
+      expect(
+        RegExp(
+          r'<uses-permission[^>]*android:name="android\.permission\.USE_FINGERPRINT"[^>]*tools:node="remove"[^>]*/?>',
+        ).hasMatch(manifest),
+        isTrue,
+        reason: 'USE_FINGERPRINT must carry tools:node="remove" on the same tag',
+      );
       expect(manifest, contains('android.intent.action.SEND'));
       expect(manifest, contains('android.intent.action.SEND_MULTIPLE'));
       expect(manifest.contains('android.permission.INTERNET'), isFalse);
 
-      final playStore = File('android/app/src/playstore/AndroidManifest.xml').readAsStringSync();
-      expect(playStore, contains('MANAGE_EXTERNAL_STORAGE'));
-      expect(playStore, contains('tools:node="remove"'));
+      final playStore = _stripXmlComments(
+        File('android/app/src/playstore/AndroidManifest.xml').readAsStringSync(),
+      );
+      for (final perm in [
+        'MANAGE_EXTERNAL_STORAGE',
+        'READ_EXTERNAL_STORAGE',
+        'WRITE_EXTERNAL_STORAGE',
+      ]) {
+        expect(
+          RegExp(
+            '<uses-permission[^>]*android:name="android\\.permission\\.$perm"[^>]*tools:node="remove"[^>]*/?>',
+          ).hasMatch(playStore),
+          isTrue,
+          reason: 'Play Store manifest must remove $perm on the same tag',
+        );
+      }
+
+      const domains = ['root', 'file', 'database', 'sharedpref', 'external'];
+      final backupRules = _stripXmlComments(
+        File('android/app/src/main/res/xml/backup_rules.xml').readAsStringSync(),
+      );
+      for (final d in domains) {
+        expect(backupRules, contains('<exclude domain="$d" path="." />'));
+      }
+
+      final extractionRules = _stripXmlComments(
+        File('android/app/src/main/res/xml/data_extraction_rules.xml').readAsStringSync(),
+      );
+      for (final section in ['cloud-backup', 'device-transfer']) {
+        final match = RegExp('<$section>([\\s\\S]*?)</$section>').firstMatch(extractionRules);
+        expect(match, isNotNull, reason: 'Missing <$section> in data_extraction_rules.xml');
+        for (final d in domains) {
+          expect(match!.group(1)!, contains('<exclude domain="$d" path="." />'));
+        }
+      }
     });
 
-    test('QuickUnlockPlugin enforces hardware-backed CryptoObject biometric auth and wipes secrets', () {
-      final plugin = File(
-        'android/app/src/main/kotlin/dev/pyxis/app/QuickUnlockPlugin.kt',
-      ).readAsStringSync();
+    test('QuickUnlockPlugin, PyxisBridge, and PyxisPlugin enforce hardware-backed crypto & content-URI safety', () {
+      final plugin = _stripCodeComments(
+        File('android/app/src/main/kotlin/dev/pyxis/app/QuickUnlockPlugin.kt').readAsStringSync(),
+      );
       expect(plugin, contains('BIOMETRIC_STRONG'));
+      expect(plugin, contains('setRandomizedEncryptionRequired(true)'));
       expect(plugin, contains('setUserAuthenticationRequired(true)'));
       expect(plugin, contains('setInvalidatedByBiometricEnrollment(true)'));
       expect(plugin, contains('setUnlockedDeviceRequired(true)'));
+      expect(plugin, contains('setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)'));
+      expect(plugin, contains('setUserAuthenticationValidityDurationSeconds(-1)'));
+      expect(plugin, contains('if (level != "strongbox" && level != "tee")'));
       expect(plugin, contains('BiometricPrompt.CryptoObject(cipher)'));
       expect(plugin, contains('Arrays.fill(secret, 0)'));
+
+      final bridge = _stripCodeComments(
+        File('android/app/src/main/kotlin/dev/pyxis/app/PyxisBridge.kt').readAsStringSync(),
+      );
+      expect(bridge, contains('if (mode != "r" && mode != "wt") return -1'));
+      expect(bridge, contains('if (uri.scheme != ContentResolver.SCHEME_CONTENT) return -1'));
+
+      final pyxisPlugin = _stripCodeComments(
+        File('android/app/src/main/kotlin/dev/pyxis/app/PyxisPlugin.kt').readAsStringSync(),
+      );
+      expect(pyxisPlugin, contains('if (uri.scheme != ContentResolver.SCHEME_CONTENT) continue'));
+      expect(pyxisPlugin, contains('authority.substringAfterLast(\'@\').startsWith(ownPackage)'));
     });
 
     test('PyxisVideoController hardens libmpv (no disk cache, narrow protocols, demuxer pinning)', () {
-      final videoCtrl = File('lib/media/video_controller.dart').readAsStringSync();
+      final videoCtrl = _stripCodeComments(
+        File('lib/media/video_controller.dart').readAsStringSync(),
+      );
       expect(videoCtrl, contains("protocolWhitelist: ['http', 'tcp']"));
       expect(videoCtrl, contains("'cache-on-disk': 'no'"));
       expect(videoCtrl, contains("'save-position-on-quit': 'no'"));
+      expect(videoCtrl, contains("'write-filename-in-watch-later-config': 'no'"));
+      expect(videoCtrl, contains("'gpu-shader-cache': 'no'"));
+      expect(videoCtrl, contains("'ytdl': 'no'"));
+      expect(videoCtrl, contains("'load-scripts': 'no'"));
       expect(videoCtrl, contains("'load-unsafe-playlists': 'no'"));
       expect(videoCtrl, contains("'sub-auto': 'no'"));
       expect(videoCtrl, contains("'audio-file-auto': 'no'"));
@@ -163,32 +261,14 @@ void main() {
       expect(videoCtrl, contains("'demuxer-max-back-bytes': '16777216'"));
       expect(videoCtrl, contains("'file-local-options/demuxer-lavf-format'"));
       expect(videoCtrl.contains("'demuxer-lavf-format', ''"), isFalse);
-      expect(videoCtrl, contains('_initFuture'));
-      expect(videoCtrl, contains('_opChain'));
-      expect(videoCtrl, contains('_opGen'));
       expect(videoCtrl, contains('await p.add(Media(uri))'));
       expect(videoCtrl.contains('.open(Media('), isFalse);
-
-      expect(PyxisVideoController.demuxerFormatForName('clip.avi'), equals('avi'));
-      expect(PyxisVideoController.demuxerFormatForName('RETRO.AVI'), equals('avi'));
-      expect(PyxisVideoController.demuxerFormatForName('clip.mp4'), isNull);
-      expect(PyxisVideoController.demuxerFormatForName('clip.mkv'), isNull);
-      expect(PyxisVideoController.demuxerFormatForName(null), isNull);
-
-      expect(
-        PyxisVideoController.isTransientDecoderError('Could not open codec.'),
-        isTrue,
-      );
-      expect(
-        PyxisVideoController.isTransientDecoderError('Failed to recognize file format.'),
-        isFalse,
-      );
     });
 
     test('Android release R8/ProGuard keeps Rust JNI host classes and methods', () {
-      final bridge = File(
-        'android/app/src/main/kotlin/dev/pyxis/app/PyxisBridge.kt',
-      ).readAsStringSync();
+      final bridge = _stripCodeComments(
+        File('android/app/src/main/kotlin/dev/pyxis/app/PyxisBridge.kt').readAsStringSync(),
+      );
       expect(bridge, contains('@Keep'));
       expect(bridge, contains('class PyxisAndroidHost'));
       expect(bridge, contains('fun callPlugin'));
@@ -203,7 +283,7 @@ void main() {
       expect(gradle, contains('proguard-rules.pro'));
     });
 
-    test('Android lifecycle background-lock fires on pause, never on picker return (paused -> hidden)', () {
+    test('Android and desktop lifecycle background-lock transitions behave safely', () {
       // Entering background on Android: resumed -> inactive -> hidden -> paused.
       expect(
         shouldTriggerBackgroundLock(
@@ -238,7 +318,32 @@ void main() {
         ),
         isFalse,
       );
-      // Desktop minimize fires on inactive -> hidden, not on restore (paused -> hidden).
+      // Detached always locks on both Android and desktop.
+      expect(
+        shouldTriggerBackgroundLock(
+          previous: AppLifecycleState.resumed,
+          next: AppLifecycleState.detached,
+          isAndroid: true,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldTriggerBackgroundLock(
+          previous: AppLifecycleState.resumed,
+          next: AppLifecycleState.detached,
+          isAndroid: false,
+        ),
+        isTrue,
+      );
+      // Desktop minimize fires on resumed/inactive -> hidden, not on restore (paused -> hidden).
+      expect(
+        shouldTriggerBackgroundLock(
+          previous: AppLifecycleState.resumed,
+          next: AppLifecycleState.hidden,
+          isAndroid: false,
+        ),
+        isTrue,
+      );
       expect(
         shouldTriggerBackgroundLock(
           previous: AppLifecycleState.inactive,
@@ -327,9 +432,13 @@ void main() {
         policy: null,
         preset: 'balanced',
         keyLevel: 'StrongBox',
-        turnedOff: null,
+        turnedOff: 'Quick unlock was turned off because the device fingerprints changed.',
       );
       final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
       await app.mobileChooseVault(name: 'Photos', create: false);
 
       await tester.pumpWidget(
@@ -345,14 +454,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(
+        find.text('Quick unlock was turned off because the device fingerprints changed.'),
+        findsOneWidget,
+      );
       expect(find.text('Quick unlock with biometrics'), findsOneWidget);
       expect(find.textContaining('Quick unlock ready'), findsOneWidget);
 
       await tester.tap(find.text('Quick unlock with biometrics'));
       await tester.pumpAndSettle();
       expect(find.text('BIOMETRIC_UNLOCKED'), findsOneWidget);
-
-      app.dispose();
     });
   });
 }

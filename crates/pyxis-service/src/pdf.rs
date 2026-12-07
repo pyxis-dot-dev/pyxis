@@ -190,12 +190,12 @@ pub fn compute_render_size(
 
     let w = (out_w.floor() as u32).clamp(1, u32::from(max_edge)) as u16;
     let h = (out_h.floor() as u32).clamp(1, u32::from(max_edge)) as u16;
-    let raw_w = if raw_pt.0.is_finite() && raw_pt.0 > 0.0 {
+    let raw_w = if raw_pt.0.is_finite() && raw_pt.0 >= 1.0 && (f32::from(w) / raw_pt.0) > 0.0 {
         raw_pt.0
     } else {
         pt.width_pt
     };
-    let raw_h = if raw_pt.1.is_finite() && raw_pt.1 > 0.0 {
+    let raw_h = if raw_pt.1.is_finite() && raw_pt.1 >= 1.0 && (f32::from(h) / raw_pt.1) > 0.0 {
         raw_pt.1
     } else {
         pt.height_pt
@@ -818,7 +818,7 @@ mod tests {
             b"vault-pass-123",
             Algorithm::DEFAULT,
             4096,
-            512,
+            32,
         )
         .unwrap();
         let providers = HostProviders {
@@ -954,5 +954,169 @@ mod tests {
         let (bw, bh, _, _) = compute_render_size((10.0, 100_000.0), 2000, MAX_RENDER_DIM);
         assert!(bw <= MAX_RENDER_DIM && bh <= MAX_RENDER_DIM);
         assert!(u64::from(bw) * u64::from(bh) <= MAX_RENDER_PIXELS);
+    }
+
+    fn add(svc: &AppService, name: &str, bytes: &[u8]) -> String {
+        let session = svc.current_session().unwrap();
+        let id = session
+            .container_add_from_reader(name, bytes.len() as u64, &mut Cursor::new(bytes))
+            .unwrap();
+        store::to_hex(&id)
+    }
+
+    #[test]
+    fn tokens_page_bounds_queries_and_lock_are_enforced() {
+        let (_dir, svc) = setup_service();
+        let one = add(
+            &svc,
+            "one.pdf",
+            &make_sample_pdf(&["First"], [0, 0, 612, 792]),
+        );
+        let two = add(
+            &svc,
+            "two.pdf",
+            &make_sample_pdf(&["Second"], [0, 0, 612, 792]),
+        );
+
+        let tok1 = svc.open_pdf(&one, None).unwrap().doc_token.unwrap();
+        assert_eq!(tok1.len(), 32);
+        // Out-of-range page and a guessed token are refused.
+        let err = svc.render_pdf_page(&tok1, 1, 400).unwrap_err();
+        assert_eq!(err.code, "invalid-input");
+        let err = svc.render_pdf_page(&"0".repeat(32), 0, 400).unwrap_err();
+        assert_eq!(err.code, "not-found");
+
+        // Opening another PDF replaces (and wipes) the first one.
+        let tok2 = svc.open_pdf(&two, None).unwrap().doc_token.unwrap();
+        assert_ne!(tok1, tok2);
+        assert_eq!(
+            svc.render_pdf_page(&tok1, 0, 400).unwrap_err().code,
+            "not-found"
+        );
+        // close_pdf with a stale token leaves the current one open.
+        svc.close_pdf(Some(&tok1));
+        assert!(svc.render_pdf_page(&tok2, 0, 400).is_ok());
+
+        // Search: empty is a no-op, too long is refused.
+        assert!(svc.search_pdf(&tok2, "   ").unwrap().is_empty());
+        let long = "x".repeat(MAX_SEARCH_QUERY_BYTES + 1);
+        assert_eq!(
+            svc.search_pdf(&tok2, &long).unwrap_err().code,
+            "invalid-input"
+        );
+        assert_eq!(svc.search_pdf(&tok2, "SECOND").unwrap().len(), 1);
+
+        // Lock cuts off search and open as well as rendering.
+        svc.lock();
+        assert_eq!(
+            svc.search_pdf(&tok2, "second").unwrap_err().code,
+            "vault-locked"
+        );
+        assert_eq!(svc.open_pdf(&one, None).unwrap_err().code, "vault-locked");
+    }
+
+    #[test]
+    fn non_pdfs_and_damaged_pdfs_are_refused_cleanly() {
+        let (_dir, svc) = setup_service();
+        // Wrong extension: refused before any byte is decrypted.
+        let txt = add(
+            &svc,
+            "notes.txt",
+            &make_sample_pdf(&["x"], [0, 0, 612, 792]),
+        );
+        assert_eq!(svc.open_pdf(&txt, None).unwrap_err().code, "invalid-input");
+        assert_eq!(
+            svc.open_pdf("not-an-id", None).unwrap_err().code,
+            "invalid-input"
+        );
+        // A PDF header followed by garbage, and a truncated real PDF.
+        let garbage = add(&svc, "garbage.pdf", b"%PDF-1.7\n\x00\xff garbage garbage");
+        assert!(svc.open_pdf(&garbage, None).is_err());
+        let real = make_sample_pdf(&["Cut short"], [0, 0, 612, 792]);
+        let cut = add(&svc, "cut.pdf", &real[..real.len() / 3]);
+        if let Ok(opened) = svc.open_pdf(&cut, None) {
+            // A lenient parser may recover pages; rendering must still be safe.
+            let tok = opened.doc_token.unwrap();
+            let _ = svc.render_pdf_page(&tok, 0, 300);
+        }
+        assert!(make_pdf_thumbnail(b"%PDF-1.7\n garbage").is_err());
+        assert!(make_pdf_thumbnail(b"<html>").is_err());
+    }
+
+    #[test]
+    fn active_content_is_inert() {
+        // /OpenAction JavaScript and a /URI link annotation: the document
+        // opens and renders, and nothing is executed or fetched (hayro has
+        // no JavaScript engine and Pyxis never follows actions).
+        let plain = make_sample_pdf(&["Click me"], [0, 0, 612, 792]);
+        let mut doc = Document::load_mem(&plain).unwrap();
+        let js = doc.add_object(Dictionary::from_iter(vec![
+            ("S", Object::Name(b"JavaScript".to_vec())),
+            (
+                "JS",
+                Object::string_literal("app.launchURL('https://evil.invalid')"),
+            ),
+        ]));
+        let uri = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Annot".to_vec())),
+            ("Subtype", Object::Name(b"Link".to_vec())),
+            (
+                "Rect",
+                Object::Array(vec![0.into(), 0.into(), 100.into(), 100.into()]),
+            ),
+            (
+                "A",
+                Object::Dictionary(Dictionary::from_iter(vec![
+                    ("S", Object::Name(b"URI".to_vec())),
+                    ("URI", Object::string_literal("https://evil.invalid")),
+                ])),
+            ),
+        ]));
+        let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_object_mut(root)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("OpenAction", Object::Reference(js));
+        let first_page = *doc.get_pages().values().next().unwrap();
+        doc.get_object_mut(first_page)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Annots", Object::Array(vec![Object::Reference(uri)]));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let (_dir, svc) = setup_service();
+        let id = add(&svc, "active.pdf", &bytes);
+        let tok = svc.open_pdf(&id, None).unwrap().doc_token.unwrap();
+        let page = svc.render_pdf_page(&tok, 0, 300).unwrap();
+        assert!(page.bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(make_pdf_thumbnail(&bytes).is_ok());
+    }
+
+    #[test]
+    fn hostile_page_sizes_and_header_scan_window() {
+        for raw in [
+            (f32::NAN, f32::NAN),
+            (-10.0, -10.0),
+            (0.0, 0.0),
+            (0.5, 0.5),
+            (f32::INFINITY, 1e9),
+        ] {
+            let pt = sanitize_page_points(raw);
+            assert_eq!((pt.width_pt, pt.height_pt), (612.0, 792.0), "{raw:?}");
+        }
+        let ok = sanitize_page_points((595.0, 842.0));
+        assert_eq!((ok.width_pt, ok.height_pt), (595.0, 842.0));
+
+        // `%PDF-` must start within the first 1024 bytes.
+        let mut at_edge = vec![b' '; PDF_HEADER_SCAN_LEN - 5];
+        at_edge.extend_from_slice(b"%PDF-1.7");
+        assert!(has_pdf_header(&at_edge));
+        let mut too_late = vec![b' '; PDF_HEADER_SCAN_LEN - 4];
+        too_late.extend_from_slice(b"%PDF-1.7");
+        assert!(!has_pdf_header(&too_late));
+        assert!(!has_pdf_header(b""));
     }
 }

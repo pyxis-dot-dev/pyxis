@@ -692,13 +692,116 @@ impl AppService {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::{HostProviders, StaticPathsProvider};
+    use pyxis_core::container::Container;
+    use pyxis_core::vault::Algorithm;
 
+    fn unlocked_panel_service() -> (tempfile::TempDir, Arc<AppService>) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let vault_dir = dir.path().join("vault");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let (_h, key, lock, container) = Container::create_for_tests(
+            &vault_dir,
+            b"current-pass-123",
+            Algorithm::DEFAULT,
+            1024,
+            16,
+        )
+        .unwrap();
+        let providers = HostProviders {
+            paths: Arc::new(StaticPathsProvider {
+                config_dir: Some(cfg.clone()),
+                data_dir: Some(cfg),
+            }),
+            ..HostProviders::default()
+        };
+        let svc = AppService::new(providers);
+        let session = Arc::new(crate::Session::new(vault_dir, key, lock, container));
+        *crate::guard(&svc.session) = Some(session);
+        (dir, svc)
+    }
+
+    #[cfg(unix)]
     #[test]
     fn free_space_is_reported_on_unix() {
         let dir = tempfile::tempdir().unwrap();
         assert!(free_space(dir.path()).is_some_and(|free| free > 0));
+    }
+
+    #[test]
+    fn change_password_enforces_length_distinctness_and_current_password() {
+        let (_dir, svc) = unlocked_panel_service();
+        let short = svc
+            .change_password("current-pass-123".into(), "short".into(), None)
+            .unwrap_err();
+        assert_eq!(short.code, "invalid-input");
+        let same = svc
+            .change_password("current-pass-123".into(), "current-pass-123".into(), None)
+            .unwrap_err();
+        assert!(same.message.contains("same"), "{}", same.message);
+        let wrong = svc
+            .change_password("wrong-pass-123".into(), "new-valid-pass-123".into(), None)
+            .unwrap_err();
+        assert_eq!(wrong.code, "wrong-password");
+    }
+
+    #[test]
+    fn save_settings_rejects_invalid_auto_lock_and_android_only_delete_on_desktop() {
+        let (_dir, svc) = unlocked_panel_service();
+        let bad_lock = SettingsInput {
+            auto_lock_minutes: 999,
+            lock_when_hidden: false,
+            playback_keeps_unlocked: true,
+            remember_last_vault: false,
+            wipe_after_import: None,
+            delete_after_import: None,
+            container_grow: None,
+        };
+        assert!(svc.save_settings(bad_lock).is_err());
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let android_only = SettingsInput {
+                auto_lock_minutes: 5,
+                lock_when_hidden: false,
+                playback_keeps_unlocked: true,
+                remember_last_vault: false,
+                wipe_after_import: None,
+                delete_after_import: Some(true),
+                container_grow: None,
+            };
+            let err = svc
+                .save_settings(android_only)
+                .err()
+                .expect("desktop must refuse Android-only delete_after_import");
+            assert_eq!(err.code, "not-on-this-device");
+        }
+    }
+
+    #[test]
+    fn import_dropped_is_single_use_and_rejects_second_call() {
+        let (dir, svc) = unlocked_panel_service();
+        let sample = dir.path().join("hello.txt");
+        std::fs::write(&sample, b"hello world").unwrap();
+        svc.on_drag_drop(DragDropKind::Drop(vec![sample]));
+        let first = svc
+            .import_dropped(String::new(), Some(false), Some(false))
+            .unwrap();
+        assert_eq!(first.added, 1);
+        // The dropped slot was consumed via `.take()`; a replay must be refused.
+        let second = svc
+            .import_dropped(String::new(), Some(false), Some(false))
+            .err()
+            .expect("second import_dropped must fail");
+        assert!(
+            second.message.contains("Nothing to import"),
+            "{}",
+            second.message
+        );
     }
 }

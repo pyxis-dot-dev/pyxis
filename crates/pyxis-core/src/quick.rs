@@ -14,7 +14,7 @@
 //! Keystore's IV and ciphertext. The app decides *when* quick unlock may
 //! be used (pyxis-app `src/quick/policy.rs`).
 //!
-//! Layout (FORMAT.md section 12), 187 bytes:
+//! Layout (FORMAT.md section 8), 187 bytes:
 //!
 //! ```text
 //!   0   4  magic "PXQU"
@@ -321,37 +321,79 @@ mod tests {
     #[test]
     fn round_trip_for_both_algorithms() {
         for alg in Algorithm::ALL {
-            let k = key(alg, 9);
-            let header = b"header bytes".to_vec();
-            let quk = [5u8; 32];
-            let blob = blob_for(&k, &header, &quk);
-            let bytes = blob.to_bytes();
-            assert_eq!(bytes.len(), QUICK_LEN);
-            assert_eq!(QUICK_LEN, 187);
-            let back = QuickBlob::from_bytes(&bytes).unwrap();
-            assert_eq!(back, blob);
-            let opened = back.open(&quk, &header).unwrap();
-            assert!(same_key(&opened, &k));
-            assert_eq!(opened.algorithm(), alg);
+            for level in [KeyLevel::Tee, KeyLevel::StrongBox] {
+                let k = key(alg, 9);
+                let header = b"header bytes".to_vec();
+                let quk = [5u8; 32];
+                let binding = QuickBinding {
+                    algorithm: alg,
+                    enrollment: [7u8; 16],
+                    header_hash: header_hash(&header),
+                    level,
+                };
+                let mut sealed = [0u8; KEYSTORE_SEALED_LEN];
+                sealed[..32].copy_from_slice(&quk);
+                let blob = QuickBlob::seal(&k, binding, &quk, [1; 12], sealed).unwrap();
+                let blob2 = QuickBlob::seal(&k, binding, &quk, [1; 12], sealed).unwrap();
+                assert_ne!(blob.to_bytes(), blob2.to_bytes(), "fresh nonce per seal");
+                let bytes = blob.to_bytes();
+                assert_eq!(bytes.len(), QUICK_LEN);
+                assert_eq!(QUICK_LEN, 187);
+                let back = QuickBlob::from_bytes(&bytes).unwrap();
+                assert_eq!(back, blob);
+                let opened = back.open(&quk, &header).unwrap();
+                assert!(same_key(&opened, &k));
+                assert_eq!(opened.algorithm(), alg);
+                assert!(!same_key(&opened, &key(alg, 10)));
+                let other_alg = match alg {
+                    Algorithm::XChaCha20Poly1305 => Algorithm::Aes256Gcm,
+                    Algorithm::Aes256Gcm => Algorithm::XChaCha20Poly1305,
+                };
+                assert!(!same_key(&opened, &key(other_alg, 9)));
+            }
         }
     }
 
     #[test]
     fn every_byte_is_authenticated_or_checked() {
-        let k = key(Algorithm::XChaCha20Poly1305, 3);
-        let header = b"h".to_vec();
-        let quk = [8u8; 32];
-        let bytes = blob_for(&k, &header, &quk).to_bytes();
-        for i in 0..bytes.len() {
-            // The Keystore part (55..115) is authenticated by the Keystore's
-            // own GCM tag, not here; everything else must fail.
-            if (PREFIX_LEN..PREFIX_LEN + KEYSTORE_IV_LEN + KEYSTORE_SEALED_LEN).contains(&i) {
-                continue;
+        for alg in Algorithm::ALL {
+            let k = key(alg, 3);
+            let header = b"h".to_vec();
+            let quk = [8u8; 32];
+            let bytes = blob_for(&k, &header, &quk).to_bytes();
+            for i in 0..bytes.len() {
+                // The Keystore part (55..115) is authenticated by the Keystore's
+                // own GCM tag, not here; everything else must fail.
+                if (PREFIX_LEN..PREFIX_LEN + KEYSTORE_IV_LEN + KEYSTORE_SEALED_LEN).contains(&i) {
+                    continue;
+                }
+                let mut bad = bytes.clone();
+                bad[i] ^= 1;
+                let opened = QuickBlob::from_bytes(&bad).and_then(|b| b.open(&quk, &header));
+                assert!(opened.is_err(), "{alg}: byte {i} not checked");
             }
-            let mut bad = bytes.clone();
-            bad[i] ^= 1;
-            let opened = QuickBlob::from_bytes(&bad).and_then(|b| b.open(&quk, &header));
-            assert!(opened.is_err(), "byte {i} not checked");
+
+            // Valid-enum AAD substitution (must pass from_bytes and fail open() via AAD):
+            // 1) KeyLevel Tee (1) -> StrongBox (2)
+            let mut swapped_level = bytes.clone();
+            swapped_level[54] = KeyLevel::StrongBox as u8;
+            let parsed_level = QuickBlob::from_bytes(&swapped_level).unwrap();
+            assert_eq!(
+                parsed_level.open(&quk, &header).unwrap_err(),
+                QuickError::Damaged
+            );
+
+            // 2) Algorithm XChaCha (1) <-> Aes (2)
+            let mut swapped_alg = bytes;
+            swapped_alg[5] = match alg {
+                Algorithm::XChaCha20Poly1305 => Algorithm::Aes256Gcm.id(),
+                Algorithm::Aes256Gcm => Algorithm::XChaCha20Poly1305.id(),
+            };
+            let parsed_alg = QuickBlob::from_bytes(&swapped_alg).unwrap();
+            assert_eq!(
+                parsed_alg.open(&quk, &header).unwrap_err(),
+                QuickError::Damaged
+            );
         }
     }
 

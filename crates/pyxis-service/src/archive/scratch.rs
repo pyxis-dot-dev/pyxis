@@ -477,4 +477,135 @@ mod tests {
         // File must be removed immediately when ArchiveScratch drops.
         assert!(!spill_path.exists());
     }
+
+    #[test]
+    fn size_cap_and_seek_bounds_are_enforced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = ArchiveScratch::with_threshold(tmp.path().to_path_buf(), 100, 64);
+        s.write_all(&[7u8; 100]).unwrap();
+        let err = s.write(&[1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(s.len(), 100);
+
+        assert_eq!(
+            s.seek(SeekFrom::Current(-200)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            s.seek(SeekFrom::End(1)).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(s.seek(SeekFrom::End(-10)).unwrap(), 90);
+        let mut tail = Vec::new();
+        s.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, [7u8; 10]);
+        // Reading past the end is just EOF.
+        assert_eq!(s.read(&mut [0u8; 4]).unwrap(), 0);
+    }
+
+    #[test]
+    fn seeking_past_the_end_after_a_spill_fills_the_gap_with_zeros() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = ArchiveScratch::with_threshold(tmp.path().to_path_buf(), 1 << 20, 16);
+        s.write_all(b"0123456789abcdefXYZ").unwrap();
+        assert!(s.is_spilled());
+        s.seek(SeekFrom::Start(PAGE_PLAIN as u64 + 5)).unwrap();
+        s.write_all(b"END").unwrap();
+        s.rewind_for_read().unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), PAGE_PLAIN + 8);
+        assert_eq!(&got[..19], b"0123456789abcdefXYZ");
+        assert!(got[19..PAGE_PLAIN + 5].iter().all(|&b| b == 0));
+        assert_eq!(&got[PAGE_PLAIN + 5..], b"END");
+    }
+
+    #[test]
+    fn tampered_or_swapped_spill_pages_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fill = |s: &mut ArchiveScratch| {
+            for page in 0..3u8 {
+                s.write_all(&vec![page + 1; PAGE_PLAIN]).unwrap();
+            }
+            s.flush().unwrap();
+            // Leave page 2 (the last) in the RAM cache, so pages 0 and 1
+            // are re-read from disk below.
+            s.rewind_for_read().unwrap();
+            std::io::copy(s, &mut std::io::sink()).unwrap();
+        };
+        let read_all = |s: &mut ArchiveScratch| {
+            s.seek(SeekFrom::Start(0)).unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).map(|_| out)
+        };
+
+        // Untouched: reads back.
+        let mut s = ArchiveScratch::with_threshold(tmp.path().to_path_buf(), 1 << 20, 1024);
+        fill(&mut s);
+        assert_eq!(read_all(&mut s).unwrap().len(), 3 * PAGE_PLAIN);
+
+        // One flipped ciphertext bit.
+        let path = s.spill_path().unwrap().to_path_buf();
+        let mut disk = fs::read(&path).unwrap();
+        disk[PAGE_DISK + NONCE_LEN + 100] ^= 1;
+        fs::write(&path, &disk).unwrap();
+        let err = read_all(&mut s).unwrap_err();
+        assert!(err.to_string().contains("authentication"), "{err}");
+        drop(s);
+
+        // Pages 0 and 1 swapped: each is authentic, but bound to its index.
+        let mut s = ArchiveScratch::with_threshold(tmp.path().to_path_buf(), 1 << 20, 1024);
+        fill(&mut s);
+        let path = s.spill_path().unwrap().to_path_buf();
+        let mut disk = fs::read(&path).unwrap();
+        let (first, rest) = disk.split_at_mut(PAGE_DISK);
+        first.swap_with_slice(&mut rest[..PAGE_DISK]);
+        fs::write(&path, &disk).unwrap();
+        assert!(read_all(&mut s).is_err());
+
+        // A page from ANOTHER scratch file (other key and file id) is refused.
+        let mut other = ArchiveScratch::with_threshold(tmp.path().to_path_buf(), 1 << 20, 1024);
+        fill(&mut other);
+        let foreign = fs::read(other.spill_path().unwrap()).unwrap();
+        let mut disk = fs::read(&path).unwrap();
+        disk[..PAGE_DISK].copy_from_slice(&foreign[..PAGE_DISK]);
+        fs::write(&path, &disk).unwrap();
+        assert!(read_all(&mut s).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_file_is_private_to_the_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = ArchiveScratch::with_threshold(tmp.path().to_path_buf(), 1 << 20, 8);
+        s.write_all(b"spill past eight bytes").unwrap();
+        let mode = fs::metadata(s.spill_path().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn stale_cleanup_removes_only_our_scratch_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ours = tmp.path().join(".pyxis-arch-00112233.tmp");
+        let keep = [
+            tmp.path().join("vault.pxc"),
+            tmp.path().join(".pyxis-arch-unfinished"),
+            tmp.path().join("photo.tmp"),
+        ];
+        fs::write(&ours, b"stale").unwrap();
+        for k in &keep {
+            fs::write(k, b"keep").unwrap();
+        }
+        cleanup_stale_scratch_files(tmp.path());
+        assert!(!ours.exists());
+        for k in &keep {
+            assert!(k.exists(), "{}", k.display());
+        }
+        // A missing folder is not an error.
+        cleanup_stale_scratch_files(&tmp.path().join("missing"));
+    }
 }

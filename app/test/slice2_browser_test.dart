@@ -105,6 +105,36 @@ void main() {
         'Trips/Paris/eiffel.jpg',
       ]);
     });
+
+    test('BrowserController.resetOnLock wipes folder, search, tags, selection, and toast', () async {
+      final backend = FakePyxisBackend(
+        initialEntries: sampleList.entries,
+        initialFolders: sampleList.folders,
+      );
+      final app = PyxisAppController(backend);
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      final browser = BrowserController(app);
+      addTearDown(() async {
+        browser.dispose();
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      browser.navigateTo('Trips');
+      browser.setSearch('clip');
+      browser.toggleTagFilter('Beach');
+      browser.toggleSelect('e:dddddddddddddddddddddddddddddddd');
+      browser.setToast('Sensitive filename');
+
+      browser.resetOnLock();
+
+      expect(browser.currentFolder, isEmpty);
+      expect(browser.searchQuery, isEmpty);
+      expect(browser.activeTags, isEmpty);
+      expect(browser.selectedKeys, isEmpty);
+      expect(browser.toast, isNull);
+    });
   });
 
   group('Slice 2 VaultShell widget tests', () {
@@ -113,7 +143,10 @@ void main() {
     ) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
-      addTearDown(() => tester.view.resetPhysicalSize());
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
 
       final backend = FakePyxisBackend(
         initialEntries: sampleList.entries,
@@ -123,6 +156,11 @@ void main() {
       await app.pickExistingVault();
       await app.unlockWithPassword('correct-horse-battery');
       final browser = BrowserController(app);
+      addTearDown(() async {
+        browser.dispose();
+        app.dispose();
+        await backend.shutdown();
+      });
 
       await tester.pumpWidget(
         MaterialApp(
@@ -139,17 +177,28 @@ void main() {
       expect(find.text('img2.jpg'), findsOneWidget);
       expect(find.text('img10.jpg'), findsOneWidget);
 
+      // Navigate into folder "Trips" and return via "Vault" breadcrumb.
+      browser.navigateTo('Trips');
+      await tester.pump();
+      expect(find.text('clip.mp4'), findsOneWidget);
+      expect(find.text('img2.jpg'), findsNothing);
+
+      await tester.tap(find.text('Vault').first);
+      await tester.pump();
+      expect(browser.currentFolder, isEmpty);
+      expect(find.text('img2.jpg'), findsOneWidget);
+
       // Search narrows results.
       await tester.enterText(find.byType(TextField).first, 'eiffel');
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(find.text('eiffel.jpg'), findsOneWidget);
       expect(find.text('img2.jpg'), findsNothing);
 
       // Clear search and select an item -> bulk action bar appears -> delete works.
       browser.setSearch('');
-      await tester.pumpAndSettle();
+      await tester.pump();
       browser.toggleSelect('e:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
-      await tester.pumpAndSettle();
+      await tester.pump();
       expect(find.text('1 selected'), findsOneWidget);
 
       await tester.tap(find.text('Delete'));
@@ -159,9 +208,6 @@ void main() {
 
       expect(find.text('img2.jpg'), findsNothing);
       expect(find.text('img10.jpg'), findsOneWidget);
-
-      browser.dispose();
-      app.dispose();
     });
   });
 }

@@ -1,4 +1,4 @@
-//! End-to-end smoke test: runs the real `pyxis` binary, the way a user
+//! End-to-end smoke tests: runs the real `pyxis` binary, the way a user
 //! would, for BOTH algorithms. Passwords go in through `--password-stdin`.
 //!
 //! Cargo builds the binary before running integration tests and tells us
@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_pyxis");
+
+/// Fast container creation flags (64 KiB container, Low Argon2id) so CLI
+/// integration tests stay fast without writing 66 MiB dummy containers each.
+const FAST_CONTAINER: &[&str] = &["--pages", "16", "--page-size", "4096", "--strength", "low"];
 
 /// Runs the CLI with `stdin_text` piped in and returns its output.
 fn run(args: &[&str], stdin_text: &str) -> Output {
@@ -41,9 +45,29 @@ fn ok(args: &[&str], stdin_text: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// Runs a command that must FAIL; returns its stderr.
+fn fails(args: &[&str], stdin_text: &str) -> String {
+    let out = run(args, stdin_text);
+    assert!(!out.status.success(), "{args:?} should have failed");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn err_text(args: &[&str], stdin_text: &str) -> (String, String) {
+    let out = run(args, stdin_text);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
 /// A fresh, empty scratch folder for one test.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("gpyxis-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pyxis-cli-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -63,15 +87,22 @@ fn id_of(listing: &str, name: &str) -> String {
         .to_owned()
 }
 
+fn create_fast(vault: &Path, pw: &str) {
+    let mut args = vec!["create", s(vault)];
+    args.extend_from_slice(FAST_CONTAINER);
+    ok(&args, pw);
+}
+
 fn smoke(flag: Option<&str>, display_name: &str, id: u8) {
     let tmp = scratch(flag.unwrap_or("default"));
     let vault = tmp.join("vault");
-    // 200 000 bytes = three 64 KiB chunks plus a partial one.
-    let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    // 20 000 bytes spans multiple 4 KiB container pages.
+    let data: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
     let input = tmp.join("photo.bin");
     fs::write(&input, &data).unwrap();
 
     let mut create = vec!["create", s(&vault)];
+    create.extend_from_slice(FAST_CONTAINER);
     if let Some(flag) = flag {
         create.extend(["--algorithm", flag]);
     }
@@ -100,6 +131,16 @@ fn smoke(flag: Option<&str>, display_name: &str, id: u8) {
     );
     assert_eq!(fs::read(&out).unwrap(), data);
 
+    // Extract must refuse to overwrite an existing file.
+    assert!(
+        !run(
+            &["extract", s(&vault), &entry_id, s(&out)],
+            "test password one\n",
+        )
+        .status
+        .success()
+    );
+
     // Wrong password fails without writing anything.
     let bad = run(
         &["extract", s(&vault), &entry_id, s(&tmp.join("bad.bin"))],
@@ -121,11 +162,11 @@ fn smoke(flag: Option<&str>, display_name: &str, id: u8) {
     );
     assert_eq!(fs::read(&out2).unwrap(), data);
 
-    // Flip one ciphertext byte in vault.pxc: extract refuses and leaves no output.
+    // Flip one ciphertext byte in the first data page (offset 2 * 4096 + 100):
+    // extract refuses and leaves no output file behind.
     let container_file = vault.join("vault.pxc");
     let mut bytes = fs::read(&container_file).unwrap();
-    // Tamper with data page (data pages start at offset 2 * 1024 * 1024)
-    bytes[2 * 1024 * 1024 + 100] ^= 1;
+    bytes[2 * 4096 + 100] ^= 1;
     fs::write(&container_file, &bytes).unwrap();
     let out3 = tmp.join("out3.bin");
     let tampered = run(
@@ -139,13 +180,16 @@ fn smoke(flag: Option<&str>, display_name: &str, id: u8) {
 }
 
 #[test]
-fn default_algorithm_is_xchacha() {
+fn default_algorithm_is_xchacha_and_explicit_flag_is_accepted() {
     smoke(None, "XChaCha20-Poly1305", 1);
-}
 
-#[test]
-fn xchacha_end_to_end() {
-    smoke(Some("xchacha20poly1305"), "XChaCha20-Poly1305", 1);
+    let tmp = scratch("explicit-xchacha");
+    let vault = tmp.join("vault");
+    let mut args = vec!["create", s(&vault), "--algorithm", "xchacha20poly1305"];
+    args.extend_from_slice(FAST_CONTAINER);
+    assert!(ok(&args, "test password one\n").contains("XChaCha20-Poly1305"));
+    assert!(ok(&["info", s(&vault)], "").contains("Algorithm:  XChaCha20-Poly1305 (id 1)"));
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -170,27 +214,16 @@ fn unknown_algorithm_is_refused_by_the_cli() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-fn err_text(args: &[&str], stdin_text: &str) -> (String, String) {
-    let out = run(args, stdin_text);
-    assert!(
-        out.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    (
-        String::from_utf8(out.stdout).unwrap(),
-        String::from_utf8(out.stderr).unwrap(),
-    )
-}
-
 // ---- Rekey ------------------------------------------------------------------
 
 fn rekey_flow(flag: &str) {
     let tmp = scratch(&format!("rekey-{flag}"));
     let vault = tmp.join("vault");
     let pw = "test password\n";
-    ok(&["create", s(&vault), "--algorithm", flag], pw);
-    for (name, len) in [("a.bin", 0usize), ("b.bin", 70_000), ("c.bin", 5)] {
+    let mut create = vec!["create", s(&vault), "--algorithm", flag];
+    create.extend_from_slice(FAST_CONTAINER);
+    ok(&create, pw);
+    for (name, len) in [("a.bin", 0usize), ("b.bin", 12_000), ("c.bin", 5)] {
         let f = tmp.join(name);
         fs::write(&f, vec![len as u8; len]).unwrap();
         ok(&["add", s(&vault), s(&f)], pw);
@@ -207,7 +240,7 @@ fn rekey_flow(flag: &str) {
     assert!(ok(&["info", s(&vault), "--check-index"], pw).contains("Files:      3"));
     let x = tmp.join("b-out.bin");
     ok(&["extract", s(&vault), &id, s(&x)], pw);
-    assert_eq!(fs::read(&x).unwrap(), vec![70_000usize as u8; 70_000]);
+    assert_eq!(fs::read(&x).unwrap(), vec![12_000usize as u8; 12_000]);
 
     // Put the OLD header back (an attacker's old copy): same password, but
     // it no longer opens the files.
@@ -228,12 +261,8 @@ fn rekey_flow(flag: &str) {
 }
 
 #[test]
-fn rekey_xchacha() {
+fn rekey_xchacha_and_aes_invalidate_old_header() {
     rekey_flow("xchacha20poly1305");
-}
-
-#[test]
-fn rekey_aes() {
     rekey_flow("aes256gcm");
 }
 
@@ -243,12 +272,14 @@ fn rekey_aes() {
 fn short_new_passwords_are_refused_without_leaving_anything_behind() {
     let tmp = scratch("short");
     let vault = tmp.join("vault");
-    let out = run(&["create", s(&vault)], "short\n");
+    let mut short_create = vec!["create", s(&vault)];
+    short_create.extend_from_slice(FAST_CONTAINER);
+    let out = run(&short_create, "short\n");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("at least 8 characters"));
     assert!(!vault.exists(), "no empty folder left behind");
 
-    ok(&["create", s(&vault)], "test password\n");
+    create_fast(&vault, "test password\n");
     assert!(
         !run(&["passwd", s(&vault)], "test password\n1234567\n")
             .status
@@ -264,7 +295,7 @@ fn short_new_passwords_are_refused_without_leaving_anything_behind() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-// ---- Single-file mode ---------------------------------------------------------
+// ---- Single-file mode -------------------------------------------------------
 
 #[test]
 fn single_file_round_trip_in_the_new_format() {
@@ -316,14 +347,7 @@ fn single_files_from_older_versions_still_decrypt() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-// ---- File manager: mv / cp / mkdir / rm ------------------------------------------
-
-/// Runs a command that must FAIL; returns its stderr.
-fn fails(args: &[&str], stdin_text: &str) -> String {
-    let out = run(args, stdin_text);
-    assert!(!out.status.success(), "{args:?} should have failed");
-    String::from_utf8(out.stderr).unwrap()
-}
+// ---- Export & wipe ----------------------------------------------------------
 
 #[test]
 fn export_writes_a_folder_with_its_structure_and_never_overwrites() {
@@ -331,7 +355,7 @@ fn export_writes_a_folder_with_its_structure_and_never_overwrites() {
     let tmp = scratch("export");
     let vault = tmp.join("vault");
     let v = s(&vault);
-    ok(&["create", v], PW);
+    create_fast(&vault, PW);
     let src = tmp.join("x.txt");
     fs::write(&src, b"x data").unwrap();
     ok(&["add", v, s(&src)], PW);
@@ -353,6 +377,28 @@ fn export_writes_a_folder_with_its_structure_and_never_overwrites() {
     assert_eq!(fs::read(dest.join("x.txt")).unwrap(), b"x data");
     let err = fails(&["export", v, "nope", s(&dest)], PW);
     assert!(err.contains("not a file or folder"), "{err}");
+
+    // Exporting into a regular file (not a directory) is refused cleanly.
+    let not_a_dir = tmp.join("file-dest");
+    fs::write(&not_a_dir, b"keep").unwrap();
+    assert!(
+        !run(&["export", v, "Docs", s(&not_a_dir)], PW)
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&not_a_dir).unwrap(), b"keep");
+
+    // Extracting a folder entry by id is refused.
+    let listing = ok(&["list", v], PW);
+    let folder_id = id_of(&listing, "Docs/");
+    let folder_out = tmp.join("folder.out");
+    assert!(
+        !run(&["extract", v, &folder_id, s(&folder_out)], PW)
+            .status
+            .success()
+    );
+    assert!(!folder_out.exists());
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -362,8 +408,8 @@ fn add_can_wipe_the_original_after_checking_the_copy() {
     let tmp = scratch("wipe");
     let vault = tmp.join("vault");
     let v = s(&vault);
-    ok(&["create", v], PW);
-    let data = b"wipe me after import ".repeat(5000);
+    create_fast(&vault, PW);
+    let data = b"wipe me after import ".repeat(500);
     let original = tmp.join("secret.bin");
     fs::write(&original, &data).unwrap();
 
@@ -389,6 +435,16 @@ fn add_can_wipe_the_original_after_checking_the_copy() {
     ok(&["extract", v, &id, s(&back)], PW);
     assert_eq!(fs::read(&back).unwrap(), data);
 
+    // Failed add (duplicate name) must NEVER wipe the original.
+    let dup = tmp.join("secret.bin");
+    fs::write(&dup, b"do not wipe me on failed add").unwrap();
+    assert!(
+        !run(&["add", v, s(&dup), "--wipe-originals", "--yes"], PW)
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&dup).unwrap(), b"do not wipe me on failed add");
+
     #[cfg(unix)]
     {
         let linked = tmp.join("linked.bin");
@@ -403,9 +459,16 @@ fn add_can_wipe_the_original_after_checking_the_copy() {
         assert!(ok(&["list", v], PW).contains("linked.bin"));
     }
 
-    // Never anything inside the vault folder (that could destroy the vault).
+    // Never anything inside the vault folder (direct or via .. traversal).
     let header = vault.join("vault.pxh");
     let err = fails(&["add", v, s(&header), "--wipe-originals", "--yes"], "");
+    assert!(err.contains("inside the vault"), "{err}");
+    assert!(header.is_file());
+    let dotdot_header = vault.join("..").join("vault").join("vault.pxh");
+    let err = fails(
+        &["add", v, s(&dotdot_header), "--wipe-originals", "--yes"],
+        "",
+    );
     assert!(err.contains("inside the vault"), "{err}");
     assert!(header.is_file());
 
@@ -423,7 +486,7 @@ fn errors_say_what_happened_and_what_to_do() {
     let tmp = scratch("errors");
     let vault = tmp.join("vault");
     let v = s(&vault);
-    ok(&["create", v], PW);
+    create_fast(&vault, PW);
 
     let err = fails(&["list", v], "wrong password!\n");
     assert!(err.starts_with("Error: Wrong password"), "{err}");
@@ -475,7 +538,19 @@ fn strength_presets_at_create_and_passwd() {
     let tmp = scratch("strength");
     let vault = tmp.join("vault");
     let v = s(&vault);
-    let out = run(&["create", v, "--strength", "low"], "strength pw one\n");
+    let out = run(
+        &[
+            "create",
+            v,
+            "--pages",
+            "8",
+            "--page-size",
+            "4096",
+            "--strength",
+            "low",
+        ],
+        "strength pw one\n",
+    );
     assert!(out.status.success());
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
@@ -496,19 +571,24 @@ fn strength_presets_at_create_and_passwd() {
         "{info}"
     );
 
-    // passwd can raise it (High: 256 MiB); without --strength it stays.
+    // passwd can raise strength (Low -> Balanced); without --strength it stays.
     let out = ok(
-        &["passwd", v, "--strength", "high"],
+        &["passwd", v, "--strength", "balanced"],
         "strength pw one\nstrength pw two\n",
     );
-    assert!(out.contains("Strength:   High"), "{out}");
-    assert!(ok(&["info", v], "").contains("Strength:   High"));
+    assert!(out.contains("Strength:   Balanced"), "{out}");
+    assert!(ok(&["info", v], "").contains("Strength:   Balanced"));
     ok(&["passwd", v], "strength pw two\nstrength pw three\n");
-    assert!(ok(&["info", v], "").contains("Strength:   High"));
-    // A vault from before presets (Balanced numbers) shows as Balanced.
+    assert!(ok(&["info", v], "").contains("Strength:   Balanced"));
+
+    // Omitting --strength defaults to Balanced.
     let other = tmp.join("other");
-    ok(&["create", s(&other)], "strength pw one\n");
+    ok(
+        &["create", s(&other), "--pages", "8", "--page-size", "4096"],
+        "strength pw one\n",
+    );
     assert!(ok(&["info", s(&other)], "").contains("Strength:   Balanced"));
+
     // Unknown names are refused by the argument parser, with the choices.
     let err = fails(
         &["create", s(&tmp.join("x")), "--strength", "extreme"],

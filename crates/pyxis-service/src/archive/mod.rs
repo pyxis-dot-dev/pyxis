@@ -1031,6 +1031,8 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
+    /// An unlocked service on a small container made with the cheap test
+    /// KDF (no 19 MiB Argon2 run per test). The vault grows on demand.
     fn unlocked_service() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppService>) {
         let cfg = tempfile::tempdir().unwrap();
         let vault = tempfile::tempdir().unwrap();
@@ -1042,16 +1044,62 @@ mod tests {
             ..HostProviders::default()
         };
         let svc = AppService::new(providers);
-        *crate::guard(&svc.pending) = Some(vault.path().to_path_buf());
-        svc.create_vault(
-            "archive-test-pass".into(),
-            None,
-            Some("low".into()),
-            Some(4096),
-            Some(512),
+        let (_h, key, lock, container) = pyxis_core::container::Container::create_for_tests(
+            vault.path(),
+            b"archive-test-pass",
+            pyxis_core::vault::Algorithm::DEFAULT,
+            4096,
+            64,
         )
         .unwrap();
+        let session = Arc::new(Session::new(
+            vault.path().to_path_buf(),
+            key,
+            lock,
+            container,
+        ));
+        *crate::guard(&svc.session) = Some(session);
         (cfg, vault, svc)
+    }
+
+    fn extract(svc: &AppService, entry_id: String, dest: &str) -> Result<ExtractResult, AppError> {
+        svc.extract_archive(ExtractRequest {
+            entry_id,
+            dest_folder: dest.into(),
+            create_subfolder: true,
+            password: None,
+            conflict_mode: ConflictMode::KeepBoth,
+            delete_archive: true,
+        })
+    }
+
+    fn tight_limits() -> ArchiveLimits {
+        ArchiveLimits {
+            ratio_check_min_bytes: 32 * 1024,
+            max_expansion_ratio: 50,
+            ..ArchiveLimits::default()
+        }
+    }
+
+    fn sevenz_bytes(members: Vec<(sevenz_rust2::ArchiveEntry, Vec<u8>)>) -> Vec<u8> {
+        let mut w = sevenz_rust2::ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        for (entry, data) in members {
+            w.push_archive_entry(entry, Some(Cursor::new(data)))
+                .unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn rar_bytes(members: Vec<(&str, Vec<u8>, Option<u32>)>) -> Vec<u8> {
+        let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50);
+        for (name, data, mode) in members {
+            b.add_bytes(name.as_bytes().to_vec(), data, None, mode)
+                .unwrap();
+        }
+        let mut out = Cursor::new(Vec::new());
+        b.write_to(&mut out, &rars::WriterResources::new(64 << 20), None)
+            .unwrap();
+        out.into_inner()
     }
 
     fn add_bytes(svc: &AppService, name: &str, data: &[u8]) -> String {
@@ -1305,5 +1353,217 @@ mod tests {
                 .iter()
                 .all(|e| e.name != "packed.7z")
         );
+    }
+
+    #[test]
+    fn hostile_7z_members_are_skipped_and_bombs_and_entry_caps_stop() {
+        let (_cfg, _vault, svc) = unlocked_service();
+        let mut link = sevenz_rust2::ArchiveEntry::new_file("link.txt");
+        link.has_windows_attributes = true;
+        link.windows_attributes = 0x8000 | (0o120777 << 16);
+        let mut fifo = sevenz_rust2::ArchiveEntry::new_file("pipe");
+        fifo.has_windows_attributes = true;
+        fifo.windows_attributes = 0x8000 | (0o010644 << 16);
+        let hostile = sevenz_bytes(vec![
+            (
+                sevenz_rust2::ArchiveEntry::new_file("../escape.txt"),
+                b"evil".to_vec(),
+            ),
+            (
+                sevenz_rust2::ArchiveEntry::new_file("a\\..\\..\\up.txt"),
+                b"evil".to_vec(),
+            ),
+            (
+                sevenz_rust2::ArchiveEntry::new_file("bidi\u{202E}gpj.exe"),
+                b"evil".to_vec(),
+            ),
+            (link, b"/etc/passwd".to_vec()),
+            (fifo, Vec::new()),
+            (
+                sevenz_rust2::ArchiveEntry::new_file("safe/good.txt"),
+                b"harmless".to_vec(),
+            ),
+        ]);
+        let id = add_bytes(&svc, "hostile.7z", &hostile);
+        let res = extract(&svc, id.clone(), "Quarantine").unwrap();
+        assert_eq!(res.extracted_files, 1, "{res:?}");
+        assert_eq!(res.skipped.len(), 5, "{:?}", res.skipped);
+        assert_eq!(
+            read_by_name(&svc, &format!("{}/safe/good.txt", res.dest_folder)),
+            b"harmless"
+        );
+        // Nothing landed outside the extraction folder.
+        let names: Vec<String> = svc
+            .current_session()
+            .unwrap()
+            .container_list()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| n == "hostile.7z" || n.starts_with(&res.dest_folder)),
+            "{names:?}"
+        );
+
+        // Entry-count cap.
+        let three = sevenz_bytes(
+            (0..3)
+                .map(|i| {
+                    (
+                        sevenz_rust2::ArchiveEntry::new_file(&format!("f{i}")),
+                        vec![1u8],
+                    )
+                })
+                .collect(),
+        );
+        let id = add_bytes(&svc, "three.7z", &three);
+        let few = ArchiveLimits {
+            max_entries: 2,
+            ..ArchiveLimits::default()
+        };
+        let err = svc
+            .extract_archive_with_limits(
+                ExtractRequest {
+                    entry_id: id.clone(),
+                    dest_folder: "Few".into(),
+                    create_subfolder: true,
+                    password: None,
+                    conflict_mode: ConflictMode::KeepBoth,
+                    delete_archive: true,
+                },
+                few,
+            )
+            .unwrap_err();
+        assert!(err.message.contains("too many entries"), "{}", err.message);
+        assert!(svc.inspect_archive_with_limits(id, None, few).is_err());
+
+        // A high-ratio LZMA2 bomb.
+        let bomb = sevenz_bytes(vec![(
+            sevenz_rust2::ArchiveEntry::new_file("bomb.bin"),
+            vec![0u8; 512 * 1024],
+        )]);
+        let id = add_bytes(&svc, "bomb.7z", &bomb);
+        let err = svc
+            .extract_archive_with_limits(
+                ExtractRequest {
+                    entry_id: id.clone(),
+                    dest_folder: "BombOut".into(),
+                    create_subfolder: true,
+                    password: None,
+                    conflict_mode: ConflictMode::KeepBoth,
+                    delete_archive: true,
+                },
+                tight_limits(),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("bomb"), "{}", err.message);
+        // The archive is never deleted after a failed extraction.
+        let s = svc.current_session().unwrap();
+        assert!(
+            s.container_list()
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "bomb.7z")
+        );
+    }
+
+    #[test]
+    fn hostile_rar_members_are_skipped_and_bombs_stop() {
+        let (_cfg, _vault, svc) = unlocked_service();
+        // `rars` refuses to WRITE traversal names, so traversal is covered by
+        // `sanitize_member_path` (shared by all codecs) and the 7z/ZIP tests;
+        // here: Unix symlink and FIFO members next to a normal file.
+        let hostile = rar_bytes(vec![
+            ("link.txt", b"/etc/passwd".to_vec(), Some(0o120777)),
+            ("pipe", Vec::new(), Some(0o010644)),
+            ("safe/good.txt", b"harmless".to_vec(), Some(0o100644)),
+        ]);
+        let id = add_bytes(&svc, "hostile.rar", &hostile);
+        let res = extract(&svc, id, "Quarantine").unwrap();
+        assert_eq!(res.extracted_files, 1, "{res:?}");
+        assert_eq!(res.skipped.len(), 2, "{:?}", res.skipped);
+        assert_eq!(
+            read_by_name(&svc, &format!("{}/safe/good.txt", res.dest_folder)),
+            b"harmless"
+        );
+
+        let bomb = rar_bytes(vec![("bomb.bin", vec![0u8; 512 * 1024], None)]);
+        let id = add_bytes(&svc, "bomb.rar", &bomb);
+        let err = svc
+            .extract_archive_with_limits(
+                ExtractRequest {
+                    entry_id: id,
+                    dest_folder: "BombOut".into(),
+                    create_subfolder: true,
+                    password: None,
+                    conflict_mode: ConflictMode::KeepBoth,
+                    delete_archive: true,
+                },
+                tight_limits(),
+            )
+            .unwrap_err();
+        let lower = err.message.to_ascii_lowercase();
+        assert!(
+            lower.contains("bomb") || lower.contains("ratio"),
+            "{}",
+            err.message
+        );
+        let s = svc.current_session().unwrap();
+        assert!(
+            s.container_list()
+                .unwrap()
+                .iter()
+                .all(|e| e.name != "bomb.bin")
+        );
+    }
+
+    #[test]
+    fn spoofed_headers_read_only_vaults_and_nothing_extracted_keep_the_archive() {
+        let (_cfg, _vault, svc) = unlocked_service();
+        // Not an archive at all, whatever the name says.
+        let fake = add_bytes(&svc, "fake.zip", b"<html><script>alert(1)</script></html>");
+        let err = extract(&svc, fake.clone(), "Out").unwrap_err();
+        assert!(
+            err.message.contains("valid ZIP, 7z, or RAR"),
+            "{}",
+            err.message
+        );
+        assert!(svc.inspect_archive(fake, None).is_err());
+        let unknown = add_bytes(&svc, "notes.txt", b"plain text");
+        assert!(extract(&svc, unknown, "Out").is_err());
+
+        // A real 7z renamed .zip is opened by its magic bytes, not its name.
+        let real = sevenz_bytes(vec![(
+            sevenz_rust2::ArchiveEntry::new_file("inside.txt"),
+            b"ok".to_vec(),
+        )]);
+        let renamed = add_bytes(&svc, "renamed.zip", &real);
+        assert_eq!(
+            svc.inspect_archive(renamed, None).unwrap().format,
+            ArchiveFormat::SevenZ
+        );
+
+        // Only hostile members: nothing extracted, so delete_archive keeps it.
+        let only_bad = sevenz_bytes(vec![(
+            sevenz_rust2::ArchiveEntry::new_file("../escape.txt"),
+            b"evil".to_vec(),
+        )]);
+        let id = add_bytes(&svc, "only_bad.7z", &only_bad);
+        let res = extract(&svc, id, "Nothing").unwrap();
+        assert_eq!(res.extracted_files, 0);
+        assert!(!res.archive_deleted);
+
+        // Bad destination folders are refused before anything happens.
+        let id = add_bytes(&svc, "again.7z", &real);
+        for bad in ["../up", "/abs", "a//b"] {
+            assert!(extract(&svc, id.clone(), bad).is_err(), "{bad}");
+        }
+
+        // Locked: everything refused.
+        svc.lock();
+        assert_eq!(extract(&svc, id, "Out").unwrap_err().code, "vault-locked");
     }
 }

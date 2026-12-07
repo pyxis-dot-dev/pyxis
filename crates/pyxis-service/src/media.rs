@@ -639,7 +639,7 @@ mod tests {
     /// The same for a vault that uses `alg`.
     fn test_session_with(dir: &Path, alg: Algorithm) -> Session {
         let (_header, key, lock, container) =
-            pyxis_core::container::Container::create_for_tests(dir, b"testpass1", alg, 4096, 512)
+            pyxis_core::container::Container::create_for_tests(dir, b"testpass1", alg, 4096, 128)
                 .unwrap();
         Session::new(dir.to_path_buf(), key, lock, container)
     }
@@ -725,18 +725,6 @@ mod tests {
             let again = serve(Some(&session), &format!("/thumb/{id}"));
             assert_eq!(again.body, thumb.body);
         }
-    }
-
-    #[test]
-    fn transparent_images_get_png_thumbnails() {
-        let img = RgbaImage::from_pixel(300, 300, Rgba([255, 0, 0, 100]));
-        let mut out = Vec::new();
-        DynamicImage::ImageRgba8(img)
-            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
-            .unwrap();
-        let thumb = make_thumbnail(&out).unwrap();
-        assert_eq!(thumb.mime, "image/png");
-        assert_eq!(decoded_size(&thumb.bytes), (256, 256));
     }
 
     #[test]
@@ -887,28 +875,44 @@ mod tests {
 
     #[test]
     fn semaphore_limits_concurrency() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
         let sem = Arc::new(Semaphore::new(3));
-        let running = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let threads: Vec<_> = (0..12)
+        // Three holders take every slot and meet at the barrier: they really
+        // run at the same time.
+        let all_in = Arc::new(Barrier::new(4));
+        let release = Arc::new(Barrier::new(4));
+        let holders: Vec<_> = (0..3)
             .map(|_| {
-                let (sem, running, peak) = (sem.clone(), running.clone(), peak.clone());
+                let (sem, all_in, release) = (sem.clone(), all_in.clone(), release.clone());
                 std::thread::spawn(move || {
                     let _permit = sem.acquire();
-                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(now, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    running.fetch_sub(1, Ordering::SeqCst);
+                    all_in.wait();
+                    release.wait();
                 })
             })
             .collect();
-        for t in threads {
+        all_in.wait();
+        // A fourth caller must wait while all three slots are taken.
+        let got_in = Arc::new(AtomicBool::new(false));
+        let fourth = {
+            let (sem, got_in) = (sem.clone(), got_in.clone());
+            std::thread::spawn(move || {
+                let _permit = sem.acquire();
+                got_in.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !got_in.load(Ordering::SeqCst),
+            "a 4th permit was handed out"
+        );
+        release.wait();
+        for t in holders {
             t.join().unwrap();
         }
-        assert!(peak.load(Ordering::SeqCst) <= 3);
-        assert!(peak.load(Ordering::SeqCst) >= 2); // it did run in parallel
+        fourth.join().unwrap();
+        assert!(got_in.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1045,10 +1049,12 @@ mod tests {
     fn container_png_thumb_keeps_transparency() {
         let dir = tempfile::tempdir().unwrap();
         let session = container_session(dir.path(), Algorithm::DEFAULT);
-        let id = add_container_image(&session, "logo.png", &rgba_png(32, 32));
+        // Larger than a thumbnail, so it is also scaled down to 256x256.
+        let id = add_container_image(&session, "logo.png", &rgba_png(300, 300));
         let hex = store::to_hex(&id);
         let thumb = serve(Some(&session), &format!("/thumb/{hex}"));
         assert_eq!((thumb.status, thumb.content_type), (200, "image/png"));
+        assert_eq!(decoded_size(&thumb.body), (256, 256));
         session.persist_queued_image_thumbs();
         session.forget_media(&id);
         let again = serve(Some(&session), &format!("/thumb/{hex}"));

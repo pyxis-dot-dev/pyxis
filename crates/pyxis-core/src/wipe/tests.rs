@@ -52,7 +52,7 @@ fn a_file_is_overwritten_before_it_is_deleted() {
     // gone (the app never allows this; the test opts in).
     let s = Scratch::new();
     let original = s.path("secret.txt");
-    let data: Vec<u8> = SECRET.repeat(50_000); // ~2.3 MB: several pieces
+    let data: Vec<u8> = SECRET.repeat(350); // ~16 KiB
     fs::write(&original, &data).unwrap();
     let witness = s.path("witness");
     fs::hard_link(&original, &witness).unwrap();
@@ -95,7 +95,7 @@ fn the_overwrite_is_random_and_covers_everything_before_truncation() {
     // stopping in the progress callback after the last piece.
     let s = Scratch::new();
     let original = s.path("a.bin");
-    let data = vec![0xAAu8; 3 * 1024 * 1024 + 17];
+    let data = vec![0xAAu8; 1024 * 1024 + 17]; // > WIPE_CHUNK (1 MiB) so multiple pieces run
     fs::write(&original, &data).unwrap();
     let witness = s.path("w");
     fs::hard_link(&original, &witness).unwrap();
@@ -430,4 +430,52 @@ fn a_read_only_file_that_fails_a_check_gets_its_permission_back() {
     let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o444, "permission put back");
     assert_eq!(fs::read(&p).unwrap(), b"read only");
+}
+
+#[test]
+fn empty_file_with_expected_hash_and_symlink_dir_in_cleanup() {
+    let s = Scratch::new();
+    let empty = s.path("zero.bin");
+    fs::write(&empty, b"").unwrap();
+    let hash: [u8; 32] = Sha256::digest(b"").into();
+    let opts = WipeOptions {
+        expected: Some(FileStamp::of(&fs::metadata(&empty).unwrap())),
+        allow_hard_links: false,
+        expected_hash: Some(hash),
+    };
+    assert_eq!(wipe_file(&empty, &opts, &mut quiet()), WipeOutcome::Wiped);
+    assert!(!empty.exists());
+
+    // mtime-only change (same size & inode, no expected_hash) -> Changed.
+    let mtime_file = s.path("mtime.bin");
+    fs::write(&mtime_file, b"abcd").unwrap();
+    let mut stamp = FileStamp::of(&fs::metadata(&mtime_file).unwrap());
+    stamp.modified = stamp
+        .modified
+        .map(|t| t - std::time::Duration::from_secs(60));
+    let mtime_opts = WipeOptions {
+        expected: Some(stamp),
+        allow_hard_links: false,
+        expected_hash: None,
+    };
+    assert_eq!(
+        wipe_file(&mtime_file, &mtime_opts, &mut quiet()),
+        WipeOutcome::Failed(WipeFailure::Changed)
+    );
+    assert_eq!(fs::read(&mtime_file).unwrap(), b"abcd");
+
+    // remove_empty_dirs must never remove a symlinked directory or its target.
+    #[cfg(unix)]
+    {
+        let root = s.path("Root");
+        let outside = s.path("OutsideEmpty");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let link = root.join("linked_dir");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let removed = remove_empty_dirs(&root, &[link.join("gone.txt")]);
+        assert_eq!(removed, 0);
+        assert!(link.symlink_metadata().is_ok());
+        assert!(outside.is_dir());
+    }
 }

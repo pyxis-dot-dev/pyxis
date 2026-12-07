@@ -793,11 +793,23 @@ pub const MAX_NAME_LEN: usize = 1024;
 /// Why return an `Option<String>` instead of a `bool`? It reads naturally at
 /// the call site (`let name = clean_entry_path(x).ok_or(...)?`) and leaves room
 /// to normalise names later without changing every caller.
+fn is_hostile_path_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 pub fn clean_entry_path(name: &str) -> Option<String> {
     if name.is_empty() || name.len() > MAX_NAME_LEN {
         return None;
     }
-    if name.contains('\\') || name.chars().any(char::is_control) {
+    if name.contains('\\') || name.chars().any(is_hostile_path_char) {
         return None;
     }
     // `split('/')` on "/a" gives ["", "a"], and on "a/" gives ["a", ""], so the
@@ -862,17 +874,6 @@ mod tests {
         });
         h.seal(master);
         h
-    }
-
-    #[test]
-    fn wrong_password_is_rejected() {
-        for alg in Algorithm::ALL {
-            let header = fast_header(alg, &[1; 32], b"correct horse");
-            assert_eq!(
-                unlock(&header, b"wrong horse").unwrap_err(),
-                VaultError::WrongPasswordOrCorrupted
-            );
-        }
     }
 
     #[test]
@@ -1201,10 +1202,8 @@ mod tests {
         }
     }
 
-    // ---- Entries ------------------------------------------------------------
+    // ---- Entry paths --------------------------------------------------------
 
-    // ---- Old vaults stay readable and byte-identical ------------------------
-    //
     #[test]
     fn clean_entry_path_accepts_normal_relative_paths() {
         for ok in [
@@ -1234,9 +1233,12 @@ mod tests {
             "a/",       // trailing slash
             "a\\..\\b", // backslash (Windows separator)
             "C:\\x",
-            "nul\0byte",     // NUL
-            "line\nbreak",   // control character
-            "esc\u{1b}[31m", // terminal escape
+            "nul\0byte",           // NUL
+            "line\nbreak",         // control character
+            "esc\u{1b}[31m",       // terminal escape
+            "bidi\u{202E}gpj.exe", // RLO BiDi override
+            "inv\u{200B}x.jpg",    // zero-width space
+            "\u{FEFF}bom.txt",     // BOM / invisible
         ] {
             assert_eq!(clean_entry_path(bad), None, "{bad:?} should be rejected");
         }

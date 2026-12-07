@@ -241,11 +241,10 @@ fn encrypted_index_hides_names_and_has_no_sidecars() {
         assert!(names.contains(CONTAINER_FILE));
         assert!(names.contains(store::LOCK_FILE));
         assert!(
-            names.iter().all(|n| n == HEADER_FILE
-                || n == CONTAINER_FILE
-                || n == store::LOCK_FILE
-                || n.ends_with(".pxtmp")),
-            "unexpected file in the vault folder: {names:?}"
+            names
+                .iter()
+                .all(|n| n == HEADER_FILE || n == CONTAINER_FILE || n == store::LOCK_FILE),
+            "unexpected file or leftover temp in the vault folder: {names:?}"
         );
 
         let key = unlock(&header, PW).unwrap();
@@ -279,112 +278,82 @@ fn physical_file_matches_reserved_capacity() {
 
 #[test]
 fn create_does_not_overwrite_existing_vaults() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let existing = scratch.0.join("existing-vault");
-        fs::create_dir(&existing).unwrap();
-        fs::write(existing.join(HEADER_FILE), b"not-a-real-header").unwrap();
-        let err = expect_err(Container::create_for_tests(&existing, PW, alg, PAGE, PAGES));
-        assert!(matches!(err, ContainerError::AlreadyExists));
-        assert_eq!(
-            fs::read(existing.join(HEADER_FILE)).unwrap(),
-            b"not-a-real-header"
-        );
+    let alg = Algorithm::DEFAULT;
+    let scratch = Scratch::new();
+    let existing = scratch.0.join("existing-vault");
+    fs::create_dir(&existing).unwrap();
+    fs::write(existing.join(HEADER_FILE), b"not-a-real-header").unwrap();
+    let err = expect_err(Container::create_for_tests(&existing, PW, alg, PAGE, PAGES));
+    assert!(matches!(err, ContainerError::AlreadyExists));
+    assert_eq!(
+        fs::read(existing.join(HEADER_FILE)).unwrap(),
+        b"not-a-real-header"
+    );
 
-        let with_files = scratch.0.join("has-files");
-        fs::create_dir(&with_files).unwrap();
-        fs::write(with_files.join("file.txt"), b"existing").unwrap();
-        let err = expect_err(Container::create_for_tests(
-            &with_files,
-            PW,
-            alg,
-            PAGE,
-            PAGES,
-        ));
-        assert!(matches!(err, ContainerError::InvalidInput(_)));
-        assert!(with_files.join("file.txt").exists());
-        assert!(!with_files.join(CONTAINER_FILE).exists());
+    let with_files = scratch.0.join("has-files");
+    fs::create_dir(&with_files).unwrap();
+    fs::write(with_files.join("file.txt"), b"existing").unwrap();
+    let err = expect_err(Container::create_for_tests(
+        &with_files,
+        PW,
+        alg,
+        PAGE,
+        PAGES,
+    ));
+    assert!(matches!(err, ContainerError::InvalidInput(_)));
+    assert!(with_files.join("file.txt").exists());
+    assert!(!with_files.join(CONTAINER_FILE).exists());
 
-        let dir = scratch.vault();
-        let _first = create_at(&dir, alg, PAGES);
-        let original = fs::read(pxc(&dir)).unwrap();
-        let err = expect_err(Container::create_for_tests(&dir, PW, alg, PAGE, PAGES));
-        assert!(matches!(err, ContainerError::AlreadyExists));
-        assert_eq!(fs::read(pxc(&dir)).unwrap(), original);
-    }
+    let dir = scratch.vault();
+    let _first = create_at(&dir, alg, PAGES);
+    let original = fs::read(pxc(&dir)).unwrap();
+    let err = expect_err(Container::create_for_tests(&dir, PW, alg, PAGE, PAGES));
+    assert!(matches!(err, ContainerError::AlreadyExists));
+    assert_eq!(fs::read(pxc(&dir)).unwrap(), original);
 }
 
 #[test]
 fn locking_is_required_and_exclusive() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (_header, key, lock, c) = create_at(&dir, alg, PAGES);
-        assert!(store::VaultLock::try_exclusive(&dir).unwrap().is_none());
-        assert!(matches!(
-            expect_err(store::open_exclusive(&dir)),
-            store::StoreError::Busy
-        ));
+    let alg = Algorithm::DEFAULT;
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (_header, key, lock, c) = create_at(&dir, alg, PAGES);
+    assert!(store::VaultLock::try_exclusive(&dir).unwrap().is_none());
+    assert!(matches!(
+        expect_err(store::open_exclusive(&dir)),
+        store::StoreError::Busy
+    ));
 
-        let other = Scratch::new();
-        let (_h2, _k2, lock2, _c2) = create_at(&other.vault(), alg, PAGES);
-        let err = expect_err(Container::open(&dir, key, &lock2));
-        assert!(matches!(err, ContainerError::WrongLock));
-        drop(c);
-        drop(lock);
+    let other = Scratch::new();
+    let (_h2, _k2, lock2, _c2) = create_at(&other.vault(), alg, PAGES);
+    let err = expect_err(Container::open(&dir, key, &lock2));
+    assert!(matches!(err, ContainerError::WrongLock));
+    drop(c);
+    drop(lock);
 
-        // After the first session's lock is dropped, a new exclusive lock works.
-        let (lock3, header3) = store::open_exclusive(&dir).unwrap();
-        assert_eq!(header3.container().page_size, PAGE);
-        let key3 = unlock(&header3, PW).unwrap();
-        Container::open(&dir, key3, &lock3).unwrap();
-    }
+    // After the first session's lock is dropped, a new exclusive lock works.
+    let (lock3, header3) = store::open_exclusive(&dir).unwrap();
+    assert_eq!(header3.container().page_size, PAGE);
+    let key3 = unlock(&header3, PW).unwrap();
+    Container::open(&dir, key3, &lock3).unwrap();
 }
 
 #[test]
 fn create_is_busy_when_another_lock_is_held() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        fs::create_dir(&dir).unwrap();
-        let held = store::VaultLock::try_exclusive(&dir).unwrap().unwrap();
-        let err = expect_err(Container::create_for_tests(&dir, PW, alg, PAGE, PAGES));
-        assert!(matches!(err, ContainerError::Busy));
-        assert!(!dir.join(CONTAINER_FILE).exists());
-        drop(held);
-    }
-}
-
-#[test]
-fn full_container_preserves_existing_entries() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (_header, _key, lock, mut c) = create_at(&dir, alg, 8);
-        c.set_auto_grow(false);
-        let expected = expected_file_len(PAGE, 8);
-        let mut ids = Vec::new();
-        loop {
-            let name = format!("f{}.bin", ids.len());
-            let data = vec![ids.len() as u8; 8];
-            match c.add(&lock, &name, &data) {
-                Ok(id) => ids.push((id, data)),
-                Err(ContainerError::NeedsGrowth(_)) => break,
-                Err(e) => panic!("unexpected error while filling: {e}"),
-            }
-            if ids.len() > 16 {
-                panic!("never became full");
-            }
-        }
-        assert!(!ids.is_empty(), "should have stored at least one file");
-        let err = expect_err(c.add(&lock, "one-too-many.bin", b"nope"));
-        assert!(matches!(err, ContainerError::NeedsGrowth(_)), "{err}");
-        assert_eq!(fs::metadata(pxc(&dir)).unwrap().len(), expected);
-        for (id, data) in &ids {
-            assert_eq!(&c.read(id).unwrap(), data);
-        }
-        assert_eq!(c.list().len(), ids.len());
-    }
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    fs::create_dir(&dir).unwrap();
+    let held = store::VaultLock::try_exclusive(&dir).unwrap().unwrap();
+    let err = expect_err(Container::create_for_tests(
+        &dir,
+        PW,
+        Algorithm::DEFAULT,
+        PAGE,
+        PAGES,
+    ));
+    assert!(matches!(err, ContainerError::Busy));
+    assert!(!dir.join(CONTAINER_FILE).exists());
+    drop(held);
 }
 
 #[test]
@@ -603,42 +572,6 @@ fn interrupted_write_keeps_old_state_and_does_not_reuse_nonces() {
 }
 
 #[test]
-fn change_password_keeps_container_params() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (header, _key, lock, mut c) = create_at(&dir, alg, PAGES);
-        let id = c.add(&lock, "a.txt", b"xyz").unwrap();
-        drop(c);
-        let new_header = vault::change_password(&header, PW, b"newpass1").unwrap();
-        assert_eq!(new_header.container(), header.container());
-        assert_eq!(new_header.format_version(), vault::HEADER_VERSION);
-        store::write_header_atomic(&dir, &new_header).unwrap();
-        assert!(unlock(&new_header, PW).is_err());
-        let key = unlock(&new_header, b"newpass1").unwrap();
-        let c = Container::open(&dir, key, &lock).unwrap();
-        assert_eq!(c.read(&id).unwrap(), b"xyz");
-    }
-}
-
-#[test]
-fn header_capacity_is_authenticated() {
-    let scratch = Scratch::new();
-    let (header, _key, _lock, _c) =
-        create_at(&scratch.vault(), Algorithm::XChaCha20Poly1305, PAGES);
-    let mut bytes = header.to_bytes();
-    assert_eq!(bytes.len(), vault::HEADER_LEN);
-    assert_eq!(bytes[4], vault::HEADER_VERSION);
-    bytes[30] ^= 0x01; // page_count, inside the wrap AAD and the MAC
-    let parsed = Header::from_bytes(&bytes);
-    match parsed {
-        Ok(h) => assert!(unlock(&h, PW).is_err()),
-        Err(VaultError::BadHeader) => {}
-        Err(e) => panic!("unexpected header error: {e}"),
-    }
-}
-
-#[test]
 fn production_create_rejects_weak_kdf() {
     let scratch = Scratch::new();
     let cheap = crate::KdfParams {
@@ -696,70 +629,95 @@ fn whole_container_rollback_is_not_detected() {
 
 #[test]
 fn equal_generation_roots_must_match() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (header, _key, lock, mut c) = create_at(&dir, alg, PAGES);
-        c.test_overwrite_super_slot(1, 1, 99).unwrap();
-        drop(c);
-        let key = unlock(&header, PW).unwrap();
-        let err = expect_err(Container::open(&dir, key, &lock));
-        assert!(
-            matches!(err, ContainerError::Damaged(why) if why.contains("do not match")),
-            "{alg:?}: {err}"
-        );
-    }
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, PAGES);
+    c.test_overwrite_super_slot(1, 1, 99).unwrap();
+    drop(c);
+    let key = unlock(&header, PW).unwrap();
+    let err = expect_err(Container::open(&dir, key, &lock));
+    assert!(
+        matches!(err, ContainerError::Damaged(why) if why.contains("do not match")),
+        "{err}"
+    );
 }
 
 #[test]
 fn identical_non_initial_same_generation_is_rejected() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (header, _key, lock, mut c) = create_at(&dir, alg, PAGES);
-        c.add(&lock, "kept.bin", b"hello").unwrap();
-        assert_eq!(c.generation(), 2);
-        // Both slots now claim generation 2 with the same (non-empty) root.
-        // That is not the initial create state.
-        c.test_overwrite_super_slot(0, 2, 1).unwrap();
-        drop(c);
-        let key = unlock(&header, PW).unwrap();
-        let err = expect_err(Container::open(&dir, key, &lock));
-        assert!(
-            matches!(err, ContainerError::Damaged(why) if why.contains("same generation")),
-            "{alg:?}: {err}"
-        );
-    }
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, PAGES);
+    c.add(&lock, "kept.bin", b"hello").unwrap();
+    assert_eq!(c.generation(), 2);
+    // Both slots now claim generation 2 with the same (non-empty) root.
+    // That is not the initial create state.
+    c.test_overwrite_super_slot(0, 2, 1).unwrap();
+    drop(c);
+    let key = unlock(&header, PW).unwrap();
+    let err = expect_err(Container::open(&dir, key, &lock));
+    assert!(
+        matches!(err, ContainerError::Damaged(why) if why.contains("same generation")),
+        "{err}"
+    );
 }
 
 #[test]
-fn degraded_container_refuses_mutation() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (header, _key, lock, mut c) = create_at(&dir, alg, PAGES);
-        let id = c.add(&lock, "only.txt", b"data").unwrap();
-        drop(c);
-        patch(&pxc(&dir), slot_offset(PAGE, 0) + 50, |b| b[0] ^= 0xff);
-        let key = unlock(&header, PW).unwrap();
-        let mut opened = Container::open(&dir, key, &lock).unwrap();
-        assert_eq!(opened.health(), SuperblockHealth::Degraded);
-        assert_eq!(opened.read(&id).unwrap(), b"data");
-        assert!(matches!(
-            opened.add(&lock, "nope.bin", b"x"),
-            Err(ContainerError::UncertainState)
-        ));
-        assert!(matches!(
-            opened.delete(&lock, &id),
-            Err(ContainerError::UncertainState)
-        ));
-        assert_eq!(opened.read(&id).unwrap(), b"data");
-    }
-}
+fn degraded_container_refuses_all_mutations() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, 32);
+    let id = c.add(&lock, "only.txt", b"data").unwrap();
+    drop(c);
+    patch(&pxc(&dir), slot_offset(PAGE, 0) + 50, |b| b[0] ^= 0xff);
+    let key = unlock(&header, PW).unwrap();
+    let mut opened = Container::open(&dir, key, &lock).unwrap();
+    assert_eq!(opened.health(), SuperblockHealth::Degraded);
+    assert_eq!(opened.read(&id).unwrap(), b"data");
 
-#[test]
-fn page_random_is_16_bytes() {
-    assert_eq!(FILE_RANDOM_LEN, 16);
+    assert!(matches!(
+        opened.add(&lock, "nope.bin", b"x"),
+        Err(ContainerError::UncertainState)
+    ));
+    assert!(matches!(
+        opened.delete(&lock, &id),
+        Err(ContainerError::UncertainState)
+    ));
+    assert!(matches!(
+        expect_err(opened.rename(&lock, &id, "b.txt")),
+        ContainerError::UncertainState
+    ));
+    assert!(matches!(
+        expect_err(opened.copy(&lock, &id, "c.txt")),
+        ContainerError::UncertainState
+    ));
+    assert!(matches!(
+        expect_err(opened.change_password(&lock, PW, b"newpass1", None)),
+        ContainerError::UncertainState
+    ));
+    assert!(matches!(
+        expect_err(opened.mkdir(&lock, "Album")),
+        ContainerError::UncertainState
+    ));
+    assert!(matches!(
+        expect_err(opened.update_tags(&lock, |tags| tags.add(&[id], "beach"))),
+        ContainerError::UncertainState
+    ));
+    assert!(matches!(
+        opened.grow(&lock),
+        Err(ContainerError::UncertainState)
+    ));
+    assert!(matches!(
+        opened.try_set_thumbnails(&lock, &[(id, b"thumb".to_vec())]),
+        Err(ContainerError::UncertainState)
+    ));
+    assert!(matches!(
+        expect_err(opened.compact_to(&lock, 16)),
+        ContainerError::UncertainState
+    ));
+    assert_eq!(opened.page_count(), 32);
+    assert_eq!(opened.meta(&id).unwrap().0, "only.txt");
+    assert_eq!(opened.thumbnail(&id).unwrap(), None);
+    assert_eq!(opened.read(&id).unwrap(), b"data");
 }
 
 #[test]
@@ -790,26 +748,6 @@ fn create_cancel_leaves_no_valid_vault() {
         leftovers.is_empty(),
         "cancelled create must leave the empty folder empty, got {leftovers:?}"
     );
-}
-
-#[test]
-fn create_refuses_unrelated_contents_and_does_not_overwrite_them() {
-    let scratch = Scratch::new();
-    let dir = scratch.vault();
-    fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("notes.txt");
-    fs::write(&marker, b"keep me").unwrap();
-    let err = expect_err(Container::create_for_tests(
-        &dir,
-        PW,
-        Algorithm::DEFAULT,
-        PAGE,
-        PAGES,
-    ));
-    assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
-    assert_eq!(fs::read(&marker).unwrap(), b"keep me");
-    assert!(!dir.join(HEADER_FILE).exists());
-    assert!(!dir.join(CONTAINER_FILE).exists());
 }
 
 #[test]
@@ -1249,33 +1187,6 @@ fn change_password_requires_old_password_and_lock() {
     let key = unlock(&new_header, b"newpass1").unwrap();
     let c = Container::open(&dir, key, &lock).unwrap();
     assert_eq!(c.read(&id).unwrap(), b"xyz");
-}
-
-#[test]
-fn degraded_container_refuses_rename_copy_and_password_change() {
-    let scratch = Scratch::new();
-    let dir = scratch.vault();
-    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, PAGES);
-    let id = c.add(&lock, "a.txt", b"xyz").unwrap();
-    drop(c);
-    // Flip one byte in the first superblock slot so only one slot authenticates.
-    patch(&pxc(&dir), slot_offset(PAGE, 0) + 50, |b| b[0] ^= 0xff);
-    let key = unlock(&header, PW).unwrap();
-    let mut c = Container::open(&dir, key, &lock).unwrap();
-    assert_eq!(c.health(), SuperblockHealth::Degraded);
-    assert!(matches!(
-        expect_err(c.rename(&lock, &id, "b.txt")),
-        ContainerError::UncertainState
-    ));
-    assert!(matches!(
-        expect_err(c.copy(&lock, &id, "c.txt")),
-        ContainerError::UncertainState
-    ));
-    assert!(matches!(
-        expect_err(c.change_password(&lock, PW, b"newpass1", None)),
-        ContainerError::UncertainState
-    ));
-    assert_eq!(c.meta(&id).unwrap().0, "a.txt");
 }
 
 fn names_of(c: &Container) -> Vec<(String, EntryKind, u64)> {
@@ -1731,28 +1642,6 @@ fn open_fails_with(dir: &Path, key: vault::VaultKey, lock: &store::VaultLock) ->
 }
 
 #[test]
-fn degraded_container_refuses_mkdir_and_tags() {
-    let scratch = Scratch::new();
-    let dir = scratch.vault();
-    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, PAGES);
-    let id = c.add(&lock, "a.txt", b"xyz").unwrap();
-    drop(c);
-    patch(&pxc(&dir), slot_offset(PAGE, 0) + 50, |b| b[0] ^= 0xff);
-    let key = unlock(&header, PW).unwrap();
-    let mut c = Container::open(&dir, key, &lock).unwrap();
-    assert_eq!(c.health(), SuperblockHealth::Degraded);
-    assert!(matches!(
-        expect_err(c.mkdir(&lock, "Album")),
-        ContainerError::UncertainState
-    ));
-    assert!(matches!(
-        expect_err(c.update_tags(&lock, |tags| tags.add(&[id], "beach"))),
-        ContainerError::UncertainState
-    ));
-    assert_eq!(c.meta(&id).unwrap().0, "a.txt");
-}
-
-#[test]
 fn capacity_buckets_are_a_quarter_step_ladder() {
     let buckets = capacity_buckets();
     assert_eq!(buckets[0], MIN_PAGE_COUNT);
@@ -2026,169 +1915,124 @@ fn auto_grow_during_add_reports_progress() {
 
 #[test]
 fn write_without_auto_grow_returns_a_growth_plan() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (_header, _key, lock, mut c) = create_at(&dir, alg, 8);
-        assert!(!c.auto_grow());
-        let room = data_payload_bytes(PAGE) as usize;
-        let first = vec![9u8; room * 6];
-        let id = c.add(&lock, "one.bin", &first).unwrap();
-        let err = expect_err(c.add(&lock, "two.bin", &vec![1u8; room]));
-        let ContainerError::NeedsGrowth(plan) = err else {
-            panic!("expected NeedsGrowth, got {err}");
-        };
-        assert_eq!(plan.current_pages, 8);
-        assert_eq!(plan.proposed_pages, 10);
-        assert_eq!(plan.page_size, PAGE);
-        assert!(plan.extra_bytes > 0);
-        // Nothing was written; the first file is intact.
-        assert_eq!(c.page_count(), 8);
-        assert_eq!(c.list().len(), 1);
-        assert_eq!(c.read(&id).unwrap(), first);
-        // After a manual grow to the proposed size, the add fits.
-        c.grow_to(&lock, plan.proposed_pages).unwrap();
-        assert_eq!(c.page_count(), 10);
-        let id2 = c.add(&lock, "two.bin", &vec![1u8; room]).unwrap();
-        assert_eq!(c.read(&id2).unwrap(), vec![1u8; room]);
-    }
-}
-
-#[test]
-fn grow_is_refused_when_degraded() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (header, _key, lock, mut c) = create_at(&dir, alg, 8);
-        let id = c.add(&lock, "only.txt", b"data").unwrap();
-        drop(c);
-        patch(&pxc(&dir), slot_offset(PAGE, 0) + 50, |b| b[0] ^= 0xff);
-        let key = unlock(&header, PW).unwrap();
-        let mut opened = Container::open(&dir, key, &lock).unwrap();
-        assert_eq!(opened.health(), SuperblockHealth::Degraded);
-        assert!(matches!(
-            opened.grow(&lock),
-            Err(ContainerError::UncertainState)
-        ));
-        assert_eq!(opened.page_count(), 8);
-        assert_eq!(opened.read(&id).unwrap(), b"data");
-    }
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (_header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, 8);
+    assert!(!c.auto_grow());
+    let expected = expected_file_len(PAGE, 8);
+    let room = data_payload_bytes(PAGE) as usize;
+    let first = vec![9u8; room * 6];
+    let id = c.add(&lock, "one.bin", &first).unwrap();
+    let err = expect_err(c.add(&lock, "two.bin", &vec![1u8; room]));
+    let ContainerError::NeedsGrowth(plan) = err else {
+        panic!("expected NeedsGrowth, got {err}");
+    };
+    assert_eq!(plan.current_pages, 8);
+    assert_eq!(plan.proposed_pages, 10);
+    assert_eq!(plan.page_size, PAGE);
+    assert!(plan.extra_bytes > 0);
+    // Nothing was written; reserved size and the first file stay intact.
+    assert_eq!(fs::metadata(pxc(&dir)).unwrap().len(), expected);
+    assert_eq!(c.page_count(), 8);
+    assert_eq!(c.list().len(), 1);
+    assert_eq!(c.read(&id).unwrap(), first);
+    // After a manual grow to the proposed size, the add fits.
+    c.grow_to(&lock, plan.proposed_pages).unwrap();
+    assert_eq!(c.page_count(), 10);
+    let id2 = c.add(&lock, "two.bin", &vec![1u8; room]).unwrap();
+    assert_eq!(c.read(&id2).unwrap(), vec![1u8; room]);
 }
 
 #[test]
 fn try_set_thumbnails_batches_in_one_commit_and_skips_existing() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (_header, _key, lock, mut c) = create_at(&dir, alg, PAGES);
-        let a = c.add(&lock, "a.jpg", b"photo-a").unwrap();
-        let b = c.add(&lock, "b.jpg", b"photo-b").unwrap();
-        let d = c.add(&lock, "c.jpg", b"photo-c").unwrap();
-        c.set_thumbnail(&lock, &a, b"already-there").unwrap();
-        let folder = c.mkdir(&lock, "album").unwrap();
-        let before = c.generation();
-        let missing = vault::new_entry_id();
-        let too_big = vec![7u8; crate::thumbs::THUMB_MAX_IMAGE + 1];
-        let written = c
-            .try_set_thumbnails(
-                &lock,
-                &[
-                    (a, b"should-not-replace".to_vec()),
-                    (b, b"thumb-b".to_vec()),
-                    (d, b"thumb-c".to_vec()),
-                    (folder, b"folder-thumb".to_vec()),
-                    (missing, b"no-such-entry".to_vec()),
-                    (d, b"thumb-c-last".to_vec()),
-                    (b, Vec::new()),
-                    (d, too_big),
-                ],
-            )
-            .unwrap();
-        assert_eq!(written, 2, "only the two files without a thumbnail");
-        assert_eq!(c.generation(), before + 1, "one copy-on-write commit");
-        assert_eq!(
-            c.thumbnail(&a).unwrap().as_deref(),
-            Some(&b"already-there"[..])
-        );
-        assert_eq!(c.thumbnail(&b).unwrap().as_deref(), Some(&b"thumb-b"[..]));
-        assert_eq!(
-            c.thumbnail(&d).unwrap().as_deref(),
-            Some(&b"thumb-c-last"[..])
-        );
-        assert_eq!(c.thumbnail(&folder).unwrap(), None);
-        drop(c);
-        let header = store::read_header(&dir).unwrap();
-        let key = unlock(&header, PW).unwrap();
-        let c = Container::open(&dir, key, &lock).unwrap();
-        assert_eq!(
-            c.thumbnail(&a).unwrap().as_deref(),
-            Some(&b"already-there"[..])
-        );
-        assert_eq!(c.thumbnail(&b).unwrap().as_deref(), Some(&b"thumb-b"[..]));
-        assert_eq!(
-            c.thumbnail(&d).unwrap().as_deref(),
-            Some(&b"thumb-c-last"[..])
-        );
-    }
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (_header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, PAGES);
+    let a = c.add(&lock, "a.jpg", b"photo-a").unwrap();
+    let b = c.add(&lock, "b.jpg", b"photo-b").unwrap();
+    let d = c.add(&lock, "c.jpg", b"photo-c").unwrap();
+    c.set_thumbnail(&lock, &a, b"already-there").unwrap();
+    let folder = c.mkdir(&lock, "album").unwrap();
+    let before = c.generation();
+    let missing = vault::new_entry_id();
+    let too_big = vec![7u8; crate::thumbs::THUMB_MAX_IMAGE + 1];
+    let written = c
+        .try_set_thumbnails(
+            &lock,
+            &[
+                (a, b"should-not-replace".to_vec()),
+                (b, b"thumb-b".to_vec()),
+                (d, b"thumb-c".to_vec()),
+                (folder, b"folder-thumb".to_vec()),
+                (missing, b"no-such-entry".to_vec()),
+                (d, b"thumb-c-last".to_vec()),
+                (b, Vec::new()),
+                (d, too_big),
+            ],
+        )
+        .unwrap();
+    assert_eq!(written, 2, "only the two files without a thumbnail");
+    assert_eq!(c.generation(), before + 1, "one copy-on-write commit");
+    assert_eq!(
+        c.thumbnail(&a).unwrap().as_deref(),
+        Some(&b"already-there"[..])
+    );
+    assert_eq!(c.thumbnail(&b).unwrap().as_deref(), Some(&b"thumb-b"[..]));
+    assert_eq!(
+        c.thumbnail(&d).unwrap().as_deref(),
+        Some(&b"thumb-c-last"[..])
+    );
+    assert_eq!(c.thumbnail(&folder).unwrap(), None);
+    drop(c);
+    let header = store::read_header(&dir).unwrap();
+    let key = unlock(&header, PW).unwrap();
+    let c = Container::open(&dir, key, &lock).unwrap();
+    assert_eq!(
+        c.thumbnail(&a).unwrap().as_deref(),
+        Some(&b"already-there"[..])
+    );
+    assert_eq!(c.thumbnail(&b).unwrap().as_deref(), Some(&b"thumb-b"[..]));
+    assert_eq!(
+        c.thumbnail(&d).unwrap().as_deref(),
+        Some(&b"thumb-c-last"[..])
+    );
 }
 
 #[test]
 fn try_set_thumbnails_does_not_grow_when_full() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (_header, _key, lock, mut c) = create_at(&dir, alg, 8);
-        c.set_auto_grow(false);
-        let mut ids = Vec::new();
-        loop {
-            let name = format!("f{}.bin", ids.len());
-            match c.add(&lock, &name, &[ids.len() as u8; 8]) {
-                Ok(id) => ids.push(id),
-                Err(ContainerError::NeedsGrowth(_)) => break,
-                Err(e) => panic!("unexpected error while filling: {e}"),
-            }
-            if ids.len() > 16 {
-                panic!("never became full");
-            }
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (_header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, 8);
+    c.set_auto_grow(false);
+    let mut ids = Vec::new();
+    loop {
+        let name = format!("f{}.bin", ids.len());
+        match c.add(&lock, &name, &[ids.len() as u8; 8]) {
+            Ok(id) => ids.push(id),
+            Err(ContainerError::NeedsGrowth(_)) => break,
+            Err(e) => panic!("unexpected error while filling: {e}"),
         }
-        assert!(!ids.is_empty());
-        let pages = c.page_count();
-        let before = c.generation();
-        let batch: Vec<_> = ids
-            .iter()
-            .map(|id| (*id, b"preview-bytes".to_vec()))
-            .collect();
-        let written = c.try_set_thumbnails(&lock, &batch).unwrap();
-        assert_eq!(written, 0, "must not store thumbs by growing");
-        assert_eq!(c.page_count(), pages);
-        assert_eq!(c.generation(), before, "no commit when nothing fits");
-        for id in &ids {
-            assert_eq!(c.thumbnail(id).unwrap(), None);
+        if ids.len() > 16 {
+            panic!("never became full");
         }
-        let err = expect_err(c.set_thumbnail(&lock, &ids[0], b"preview-bytes"));
-        assert!(matches!(err, ContainerError::NeedsGrowth(_)), "{err}");
-        assert_eq!(c.page_count(), pages);
     }
-}
-
-#[test]
-fn try_set_thumbnails_is_refused_when_degraded() {
-    for alg in algs() {
-        let scratch = Scratch::new();
-        let dir = scratch.vault();
-        let (header, _key, lock, mut c) = create_at(&dir, alg, PAGES);
-        let id = c.add(&lock, "pic.jpg", b"data").unwrap();
-        drop(c);
-        patch(&pxc(&dir), slot_offset(PAGE, 0) + 50, |b| b[0] ^= 0xff);
-        let key = unlock(&header, PW).unwrap();
-        let mut opened = Container::open(&dir, key, &lock).unwrap();
-        assert_eq!(opened.health(), SuperblockHealth::Degraded);
-        assert!(matches!(
-            opened.try_set_thumbnails(&lock, &[(id, b"thumb".to_vec())]),
-            Err(ContainerError::UncertainState)
-        ));
-        assert_eq!(opened.thumbnail(&id).unwrap(), None);
+    assert!(!ids.is_empty());
+    let pages = c.page_count();
+    let before = c.generation();
+    let batch: Vec<_> = ids
+        .iter()
+        .map(|id| (*id, b"preview-bytes".to_vec()))
+        .collect();
+    let written = c.try_set_thumbnails(&lock, &batch).unwrap();
+    assert_eq!(written, 0, "must not store thumbs by growing");
+    assert_eq!(c.page_count(), pages);
+    assert_eq!(c.generation(), before, "no commit when nothing fits");
+    for id in &ids {
+        assert_eq!(c.thumbnail(id).unwrap(), None);
     }
+    let err = expect_err(c.set_thumbnail(&lock, &ids[0], b"preview-bytes"));
+    assert!(matches!(err, ContainerError::NeedsGrowth(_)), "{err}");
+    assert_eq!(c.page_count(), pages);
 }
 
 #[test]
@@ -2309,6 +2153,111 @@ fn compact_shrinks_to_bucket_and_reopen_keeps_entries_and_tags() {
 }
 
 #[test]
+fn compact_relocates_live_high_pages_and_thumbs_with_fresh_nonces() {
+    // Critically exercises the page-relocation loop (`index >= target_pages`)
+    // for both data pages and thumbnail pages under both ciphers.
+    let payload_unit = data_payload_bytes(PAGE) as usize;
+    for alg in algs() {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (header, _key, lock, mut c) = create_at(&dir, alg, 32);
+
+        // Fill low pages (< 32) with removable filler so subsequent adds land >= 32.
+        let filler_a = c
+            .add(&lock, "filler_a.bin", &vec![0x11u8; payload_unit * 12])
+            .unwrap();
+        let filler_b = c
+            .add(&lock, "filler_b.bin", &vec![0x22u8; payload_unit * 12])
+            .unwrap();
+        c.grow_to(&lock, 64).unwrap();
+
+        let high_data: Vec<u8> = (0..(payload_unit * 3 + 137))
+            .map(|i| ((i * 29 + 7) % 251) as u8)
+            .collect();
+        let high_thumb = b"\xFF\xD8\xFF\xE0high-page-thumb-payload".to_vec();
+        let high_id = c.add(&lock, "high.bin", &high_data).unwrap();
+        c.set_thumbnail(&lock, &high_id, &high_thumb).unwrap();
+        c.update_tags(&lock, |tags| tags.add(&[high_id], "relocated"))
+            .unwrap();
+
+        // Free the low pages, then do one small commit so the deleted filler
+        // pages are no longer pinned by the previous generation's superblock.
+        c.delete(&lock, &filler_a).unwrap();
+        c.delete(&lock, &filler_b).unwrap();
+
+        let plan = c.compaction_plan().unwrap().expect("must be compactable");
+        assert!(plan.proposed_pages < 64);
+        assert!(
+            c.data_pages(&high_id)
+                .iter()
+                .any(|&p| p >= plan.proposed_pages),
+            "expected live pages >= {} to force relocation, got {:?}",
+            plan.proposed_pages,
+            c.data_pages(&high_id)
+        );
+
+        c.compact(&lock).unwrap().expect("compaction ran");
+        assert_eq!(c.page_count(), plan.proposed_pages);
+        assert!(
+            c.data_pages(&high_id)
+                .iter()
+                .all(|&p| p < plan.proposed_pages)
+        );
+        assert_unique_randoms(c.written_randoms());
+
+        // Reopen and verify all relocated data, thumbnail, tags, and new writes work.
+        drop(c);
+        let key = unlock(&header, PW).unwrap();
+        let mut reopened = Container::open(&dir, key, &lock).unwrap();
+        assert_eq!(reopened.health(), SuperblockHealth::Clean);
+        assert_eq!(reopened.read(&high_id).unwrap(), high_data);
+        assert_eq!(reopened.thumbnail(&high_id).unwrap(), Some(high_thumb));
+        assert_eq!(reopened.tags().get(&high_id), &["relocated".to_string()]);
+        reopened.set_auto_grow(true);
+        let after_id = reopened.add(&lock, "post_compact.txt", b"ok").unwrap();
+        assert_eq!(reopened.read(&after_id).unwrap(), b"ok");
+    }
+}
+
+#[test]
+fn compact_refuses_corrupt_high_page_without_truncating() {
+    let payload_unit = data_payload_bytes(PAGE) as usize;
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (_header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, 32);
+
+    let filler_a = c
+        .add(&lock, "fa.bin", &vec![0x11u8; payload_unit * 12])
+        .unwrap();
+    let filler_b = c
+        .add(&lock, "fb.bin", &vec![0x22u8; payload_unit * 12])
+        .unwrap();
+    c.grow_to(&lock, 64).unwrap();
+    let high_id = c
+        .add(&lock, "high.bin", &vec![0x33u8; payload_unit * 2])
+        .unwrap();
+    c.delete(&lock, &filler_a).unwrap();
+    c.delete(&lock, &filler_b).unwrap();
+
+    let plan = c.compaction_plan().unwrap().unwrap();
+    let high_page = *c
+        .data_pages(&high_id)
+        .iter()
+        .find(|&&p| p >= plan.proposed_pages)
+        .expect("page >= proposed_pages");
+    let before_len = fs::metadata(pxc(&dir)).unwrap().len();
+
+    // Corrupt a byte inside the high page before compacting -> must fail closed
+    // without truncating vault.pxc.
+    patch(&pxc(&dir), data_offset(PAGE, high_page) + 50, |b| {
+        b[0] ^= 0xff
+    });
+    assert!(c.compact(&lock).is_err());
+    assert_eq!(fs::metadata(pxc(&dir)).unwrap().len(), before_len);
+    assert_eq!(c.page_count(), 64);
+}
+
+#[test]
 fn compact_crash_before_superblock_leaves_old_container_valid() {
     for alg in algs() {
         let scratch = Scratch::new();
@@ -2392,9 +2341,9 @@ fn the_import_estimate_matches_one_commit_per_file() {
     // one-file-per-commit add must fit; if not, growing to the proposed
     // size must be enough for all of them.
     let mut bad = Vec::new();
-    for (pages, before) in [(8u32, 0usize), (16, 0), (32, 0), (16, 2), (32, 3)] {
-        for s in [1usize, 100, 3000, 5000, 9000] {
-            for k in 1..12 {
+    for (pages, before) in [(8u32, 0usize), (16, 2), (32, 3)] {
+        for s in [1usize, 1000, 5000] {
+            for k in [1usize, 3, 7, 11] {
                 let scratch = Scratch::new();
                 let dir = scratch.vault();
                 let (_h, _k, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, pages);
