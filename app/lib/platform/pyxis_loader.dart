@@ -5,9 +5,12 @@ import 'package:pyxis/bridge/frb_generated.dart';
 
 /// Initializes `flutter_rust_bridge` and loads `pyxis_ffi` on all platforms.
 ///
-/// Supports `PYXIS_FFI_LIB` environment variable override for headless tests.
-Future<void> initPyxisBridge() async {
-  final override = Platform.environment['PYXIS_FFI_LIB'];
+/// Supports an explicit [libraryPath] or `PYXIS_FFI_LIB` environment variable
+/// override for headless tests.
+Future<void> initPyxisBridge({String? libraryPath}) async {
+  final override = (libraryPath != null && libraryPath.isNotEmpty)
+      ? libraryPath
+      : Platform.environment['PYXIS_FFI_LIB'];
   if (override != null && override.isNotEmpty) {
     await RustLib.init(externalLibrary: ExternalLibrary.open(override));
     return;

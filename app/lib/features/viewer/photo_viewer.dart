@@ -257,6 +257,68 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     super.dispose();
   }
 
+  Future<void> _showMobileDetailsSheet(
+    BuildContext context,
+    FfiEntryInfo entry,
+  ) async {
+    final p = PyxisPalette.of(context);
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                entry.name.split('/').last,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Path: ${entry.name}',
+                style: TextStyle(fontSize: 13, color: p.muted),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Size: ${formatSize(entry.size.toInt())} · Zoom: $_zoomPct%',
+                style: TextStyle(fontSize: 13, color: p.muted),
+              ),
+              if (entry.tags.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final tag in entry.tags)
+                      Chip(
+                        label: Text(tag, style: const TextStyle(fontSize: 12)),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                  ],
+                ),
+              ],
+              if (_zoomPct != 100) ...[
+                const SizedBox(height: 14),
+                OutlinedButton(
+                  onPressed: () {
+                    Navigator.of(ctx).pop();
+                    _resetViewTransform();
+                  },
+                  child: const Text('Reset zoom to 100%'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.images.isEmpty) {
@@ -418,7 +480,13 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                         IconButton(
                           icon: const PyxisIcon('info', size: 18),
                           tooltip: 'Details (I)',
-                          onPressed: () => setState(() => _showInfo = !_showInfo),
+                          onPressed: () {
+                            if (isTouchLayout) {
+                              unawaited(_showMobileDetailsSheet(context, entry));
+                            } else {
+                              setState(() => _showInfo = !_showInfo);
+                            }
+                          },
                         ),
                         if (widget.onExportEntry != null)
                           IconButton(
@@ -644,8 +712,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                 ),
               ),
 
-            // Optional entry details panel
-            if (_showInfo && showHud)
+            // Optional entry details panel (desktop; mobile uses a bottom sheet)
+            if (!isTouchLayout && _showInfo && showHud)
               Positioned(
                 top: MediaQuery.paddingOf(context).top + 60,
                 right: 14,
@@ -960,10 +1028,12 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
     final fullProvider = media.fullImageProvider(entry.id);
 
     return _wrapZoomable(
-      SizedBox.expand(
-        child: RotatedBox(
-          quarterTurns: widget.quarterTurns,
-          child: Stack(
+      Hero(
+        tag: 'pyxis-entry-${entry.id}',
+        child: SizedBox.expand(
+          child: RotatedBox(
+            quarterTurns: widget.quarterTurns,
+            child: Stack(
             fit: StackFit.expand,
             children: [
               // Layer 1: Instant cached thumbnail backdrop (visible in <16ms,
@@ -1050,6 +1120,7 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
             ],
           ),
         ),
+      ),
       ),
     );
   }

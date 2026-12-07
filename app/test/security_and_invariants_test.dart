@@ -50,6 +50,33 @@ void main() {
       expect(_contrastRatio(PyxisColors.onAccent, PyxisColors.accent), greaterThanOrEqualTo(7.0));
       expect(_contrastRatio(PyxisColors.danger, PyxisColors.bg), greaterThanOrEqualTo(4.5));
       expect(_contrastRatio(PyxisColors.warning, PyxisColors.bg), greaterThanOrEqualTo(4.5));
+
+      // Verify every surface theme (Midnight & AMOLED) and accent preset meets WCAG AA/AAA.
+      for (final surface in PyxisSurfaceTheme.values) {
+        for (final accent in PyxisAccentPreset.values) {
+          final p = PyxisPalette.from(surface: surface, accent: accent);
+          expect(
+            _contrastRatio(p.text, p.bg),
+            greaterThanOrEqualTo(7.0),
+            reason: '$surface/$accent text on bg',
+          );
+          expect(
+            _contrastRatio(p.text, p.panel),
+            greaterThanOrEqualTo(7.0),
+            reason: '$surface/$accent text on panel',
+          );
+          expect(
+            _contrastRatio(p.muted, p.bg),
+            greaterThanOrEqualTo(4.5),
+            reason: '$surface/$accent muted on bg',
+          );
+          expect(
+            _contrastRatio(p.onAccent, p.accent),
+            greaterThanOrEqualTo(7.0),
+            reason: '$surface/$accent onAccent on accent',
+          );
+        }
+      }
     });
   });
 

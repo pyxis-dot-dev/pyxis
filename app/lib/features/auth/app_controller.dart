@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/errors.dart';
+import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/media/media_cache.dart';
 import 'package:pyxis/media/media_session.dart';
 import 'package:pyxis/features/auth/idle_controller.dart';
@@ -85,6 +86,28 @@ class PyxisAppController extends ChangeNotifier {
   bool busy = false;
   bool dropOverlayVisible = false;
   bool dropAccepted = false;
+  PyxisSurfaceTheme surfaceTheme = PyxisSurfaceTheme.midnight;
+  PyxisAccentPreset accentPreset = PyxisAccentPreset.blue;
+
+  void setSurfaceTheme(PyxisSurfaceTheme next) {
+    if (surfaceTheme == next) return;
+    surfaceTheme = next;
+    notifyListeners();
+  }
+
+  void toggleAmoledTheme() {
+    setSurfaceTheme(
+      surfaceTheme == PyxisSurfaceTheme.amoled
+          ? PyxisSurfaceTheme.midnight
+          : PyxisSurfaceTheme.amoled,
+    );
+  }
+
+  void setAccentPreset(PyxisAccentPreset next) {
+    if (accentPreset == next) return;
+    accentPreset = next;
+    notifyListeners();
+  }
 
   final Map<String, int> _thumbVersions = {};
   StreamSubscription<PyxisEvent>? _eventSub;

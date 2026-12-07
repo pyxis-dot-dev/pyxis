@@ -309,49 +309,54 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      navigatorKey: _navKey,
-      title: 'Pyxis',
-      debugShowCheckedModeBanner: false,
-      theme: buildPyxisTheme(),
-      home: ListenableBuilder(
-        listenable: Listenable.merge([_app, _browser]),
-        builder: (context, _) => switch (_app.screen) {
-          AppScreen.start => StartScreen(
-            controller: _app,
-            onOpenSettings: () => _openSettings(context),
-          ),
-          AppScreen.unlock => UnlockScreen(
-            controller: _app,
-            onOpenRecover: () =>
-                _openContainerTools(context, recoveryOnly: true),
-          ),
-          AppScreen.create => CreateVaultScreen(controller: _app),
-          AppScreen.vault => VaultShell(
-            app: _app,
-            browser: _browser,
-            onOpenImage: (e) => _openImageViewer(context, entry: e),
-            onOpenVideo: (e) => _openVideoPlayer(context, e),
-            onOpenArchive: (e) => _openArchiveDialog(context, e),
-            onOpenPdf: (e) => _openPdfViewer(context, e),
-            onOpenText: (e, {initialContent}) =>
-                _openTextEditor(context, e, initialContent: initialContent),
-            onStartSlideshow: () =>
-                _openImageViewer(context, startSlideshow: true),
-            onOpenSettings: () => _openSettings(context),
-            onOpenContainerTools: () => _openContainerTools(context),
-            galleryBuilder: (ctx, items) => VaultGalleryView(
+    return ListenableBuilder(
+      listenable: Listenable.merge([_app, _browser]),
+      builder: (_, _) => MaterialApp(
+        navigatorKey: _navKey,
+        title: 'Pyxis',
+        debugShowCheckedModeBanner: false,
+        theme: buildPyxisTheme(
+          surface: _app.surfaceTheme,
+          accent: _app.accentPreset,
+        ),
+        home: Builder(
+          builder: (context) => switch (_app.screen) {
+            AppScreen.start => StartScreen(
+              controller: _app,
+              onOpenSettings: () => _openSettings(context),
+            ),
+            AppScreen.unlock => UnlockScreen(
+              controller: _app,
+              onOpenRecover: () =>
+                  _openContainerTools(context, recoveryOnly: true),
+            ),
+            AppScreen.create => CreateVaultScreen(controller: _app),
+            AppScreen.vault => VaultShell(
               app: _app,
               browser: _browser,
-              items: items,
-              onOpenImage: (e) => _openImageViewer(ctx, entry: e),
-              onOpenVideo: (e) => _openVideoPlayer(ctx, e),
-              onOpenArchive: (e) => _openArchiveDialog(ctx, e),
-              onOpenPdf: (e) => _openPdfViewer(ctx, e),
-              onOpenText: (e) => _openTextEditor(ctx, e),
+              onOpenImage: (e) => _openImageViewer(context, entry: e),
+              onOpenVideo: (e) => _openVideoPlayer(context, e),
+              onOpenArchive: (e) => _openArchiveDialog(context, e),
+              onOpenPdf: (e) => _openPdfViewer(context, e),
+              onOpenText: (e, {initialContent}) =>
+                  _openTextEditor(context, e, initialContent: initialContent),
+              onStartSlideshow: () =>
+                  _openImageViewer(context, startSlideshow: true),
+              onOpenSettings: () => _openSettings(context),
+              onOpenContainerTools: () => _openContainerTools(context),
+              galleryBuilder: (ctx, items) => VaultGalleryView(
+                app: _app,
+                browser: _browser,
+                items: items,
+                onOpenImage: (e) => _openImageViewer(ctx, entry: e),
+                onOpenVideo: (e) => _openVideoPlayer(ctx, e),
+                onOpenArchive: (e) => _openArchiveDialog(ctx, e),
+                onOpenPdf: (e) => _openPdfViewer(ctx, e),
+                onOpenText: (e) => _openTextEditor(ctx, e),
+              ),
             ),
-          ),
-        },
+          },
+        ),
       ),
     );
   }

@@ -5,13 +5,16 @@ import 'package:pyxis/bridge/api.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
 
+import 'ffi_test_helper.dart';
+
 void main() {
-  final hasFfiLib = (Platform.environment['PYXIS_FFI_LIB'] ?? '').isNotEmpty;
+  final ffiLibPath = resolveTestFfiLibrary();
+  final hasFfiLib = ffiLibPath != null;
 
   test(
     'Dart <-> Rust FFI end-to-end vault create, import, raw-byte read, and lock',
     () async {
-      await initPyxisBridge();
+      await initPyxisBridge(libraryPath: ffiLibPath);
 
       final root = await Directory.systemTemp.createTemp('pyxis_ffi_dart_');
       final cfgDir = await Directory('${root.path}/cfg').create();

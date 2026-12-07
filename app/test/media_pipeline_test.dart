@@ -11,6 +11,8 @@ import 'package:pyxis/media/video_controller.dart';
 import 'package:pyxis/media/video_thumb_queue.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
 
+import 'ffi_test_helper.dart';
+
 typedef _MpvCreateNative = ffi.Pointer<ffi.Void> Function();
 typedef _MpvCreateDart = ffi.Pointer<ffi.Void> Function();
 typedef _MpvInitNative = ffi.Int32 Function(ffi.Pointer<ffi.Void>);
@@ -180,12 +182,13 @@ void main() {
     });
   });
 
-  final hasFfiLib = (Platform.environment['PYXIS_FFI_LIB'] ?? '').isNotEmpty;
+  final ffiLibPath = resolveTestFfiLibrary();
+  final hasFfiLib = ffiLibPath != null;
 
   test(
     'Live libmpv mpv_stream_cb_add_ro protocol registration and lock teardown',
     () async {
-      await initPyxisBridge();
+      await initPyxisBridge(libraryPath: ffiLibPath);
 
       final root = await Directory.systemTemp.createTemp('pyxis_mpv_test_');
       final cfgDir = await Directory('${root.path}/cfg').create();

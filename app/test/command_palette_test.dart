@@ -1,0 +1,161 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/features/browser/command_palette.dart';
+import 'package:pyxis/features/browser/vault_shell.dart';
+import 'package:pyxis/features/settings/settings_screen.dart';
+
+import 'fake_backend.dart';
+
+void main() {
+  group('Command palette fuzzy matching', () {
+    test('ranks exact > prefix > boundary > substring > subsequence and rejects misses', () {
+      final exact = fuzzyMatchScore('notes', 'notes')!;
+      final prefix = fuzzyMatchScore('notes', 'notes.md')!;
+      final boundary = fuzzyMatchScore('notes', 'my_notes.md')!;
+      final sub = fuzzyMatchScore('notes', 'mynotes.md')!;
+      final seq = fuzzyMatchScore('nts', 'notes.md')!;
+
+      expect(exact, greaterThan(prefix));
+      expect(prefix, greaterThan(boundary));
+      expect(boundary, greaterThan(sub));
+      expect(sub, greaterThan(seq));
+      expect(fuzzyMatchScore('xyz', 'notes.md'), isNull);
+    });
+  });
+
+  group('Phase 1 Command Palette, Shortcuts & Theme widget tests', () {
+    testWidgets('Ctrl+K opens command palette and jumps directly to a nested file or toggles AMOLED', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final noteEntry = FfiEntryInfo(
+        id: '11111111111111111111111111111111',
+        name: 'Journal/ideas.md',
+        size: BigInt.from(42),
+        kind: 'text',
+        tags: const ['plans'],
+      );
+      final backend = FakePyxisBackend(
+        initialEntries: [noteEntry],
+        initialFolders: const ['Journal'],
+      );
+      final app = PyxisAppController(backend);
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      final browser = BrowserController(app);
+      addTearDown(() async {
+        browser.dispose();
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      FfiEntryInfo? openedText;
+      await tester.pumpWidget(
+        ListenableBuilder(
+          listenable: Listenable.merge([app, browser]),
+          builder: (_, _) => MaterialApp(
+            theme: buildPyxisTheme(
+              surface: app.surfaceTheme,
+              accent: app.accentPreset,
+            ),
+            home: VaultShell(
+              app: app,
+              browser: browser,
+              onOpenText: (e, {initialContent}) => openedText = e,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open command palette via desktop button.
+      await tester.tap(find.textContaining('Jump'));
+      await tester.pumpAndSettle();
+      expect(
+        find.widgetWithText(
+          TextField,
+          'Jump to file, folder, #tag, or command…',
+        ),
+        findsOneWidget,
+      );
+
+      // Fuzzy search for nested file and press Enter.
+      await tester.enterText(
+        find.widgetWithText(
+          TextField,
+          'Jump to file, folder, #tag, or command…',
+        ),
+        'ideas',
+      );
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+
+      expect(browser.currentFolder, 'Journal');
+      expect(openedText?.id, noteEntry.id);
+
+      // Open command palette again and toggle AMOLED theme.
+      await tester.tap(find.textContaining('Jump'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(
+          TextField,
+          'Jump to file, folder, #tag, or command…',
+        ),
+        'amoled',
+      );
+      await tester.pump();
+      await tester.tap(find.textContaining('AMOLED'));
+      await tester.pumpAndSettle();
+
+      expect(app.surfaceTheme, PyxisSurfaceTheme.amoled);
+    });
+
+    testWidgets('SettingsScreen toggles AMOLED pure black and accent color presets', (
+      tester,
+    ) async {
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await tester.pumpWidget(
+        ListenableBuilder(
+          listenable: app,
+          builder: (_, _) => MaterialApp(
+            theme: buildPyxisTheme(
+              surface: app.surfaceTheme,
+              accent: app.accentPreset,
+            ),
+            home: SettingsScreen(app: app),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(app.surfaceTheme, PyxisSurfaceTheme.midnight);
+      expect(app.accentPreset, PyxisAccentPreset.blue);
+
+      await tester.tap(find.text('AMOLED pure black background'));
+      await tester.pumpAndSettle();
+      expect(app.surfaceTheme, PyxisSurfaceTheme.amoled);
+
+      await tester.tap(find.text('Emerald'));
+      await tester.pumpAndSettle();
+      expect(app.accentPreset, PyxisAccentPreset.emerald);
+    });
+  });
+}

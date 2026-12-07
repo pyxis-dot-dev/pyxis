@@ -345,8 +345,10 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
                     selected: selected,
                     compact: compactCaption,
                     onTap: () => _handleItemTap(item),
-                    onLongPress: () =>
-                        widget.browser.toggleSelect(item.selectionKey),
+                    onLongPress: () {
+                      unawaited(HapticFeedback.selectionClick());
+                      widget.browser.toggleSelect(item.selectionKey);
+                    },
                     onToggleCheckbox: () =>
                         widget.browser.toggleSelect(item.selectionKey),
                   );
@@ -469,7 +471,12 @@ class _GalleryTile extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  _TileThumb(app: app, item: item, compact: compact),
+                  _TileThumb(
+                    app: app,
+                    item: item,
+                    compact: compact,
+                    enableHero: true,
+                  ),
                   if (!item.isFolder && item.entry!.kind == 'video')
                     Positioned(
                       right: compact ? 4 : 6,
@@ -611,11 +618,13 @@ class _TileThumb extends StatelessWidget {
     required this.app,
     required this.item,
     this.compact = false,
+    this.enableHero = false,
   });
 
   final PyxisAppController app;
   final BrowserItem item;
   final bool compact;
+  final bool enableHero;
 
   @override
   Widget build(BuildContext context) {
@@ -664,7 +673,7 @@ class _TileThumb extends StatelessWidget {
       );
     }
 
-    return Image(
+    final imageWidget = Image(
       image: media.thumbnailProvider(
         entry.id,
         cacheBuster: app.thumbVersion(entry.id),
@@ -699,5 +708,13 @@ class _TileThumb extends StatelessWidget {
         );
       },
     );
+
+    if (enableHero && entry.kind == 'image') {
+      return Hero(
+        tag: 'pyxis-entry-${entry.id}',
+        child: imageWidget,
+      );
+    }
+    return imageWidget;
   }
 }

@@ -17,6 +17,149 @@ abstract final class PyxisColors {
   static const Color overlay = Color(0xDB0A0E16);
 }
 
+/// Pyxis surface theme presets (default dark slate vs. OLED true black).
+enum PyxisSurfaceTheme { midnight, amoled }
+
+/// Pyxis high-contrast accent presets (all WCAG AAA >= 7:1 against [PyxisColors.onAccent]).
+enum PyxisAccentPreset { blue, emerald, violet, amber }
+
+/// Concrete color tokens resolved for the active surface + accent preset.
+class PyxisPalette extends ThemeExtension<PyxisPalette> {
+  const PyxisPalette({
+    required this.bg,
+    required this.panel,
+    required this.panel2,
+    required this.line,
+    required this.text,
+    required this.muted,
+    required this.accent,
+    required this.onAccent,
+    required this.danger,
+    required this.warning,
+    required this.success,
+    required this.overlay,
+  });
+
+  final Color bg;
+  final Color panel;
+  final Color panel2;
+  final Color line;
+  final Color text;
+  final Color muted;
+  final Color accent;
+  final Color onAccent;
+  final Color danger;
+  final Color warning;
+  final Color success;
+  final Color overlay;
+
+  static Color accentColorFor(PyxisAccentPreset preset) => switch (preset) {
+    PyxisAccentPreset.blue => const Color(0xFF60A5FA),
+    PyxisAccentPreset.emerald => const Color(0xFF34D399),
+    PyxisAccentPreset.violet => const Color(0xFFB794F4),
+    PyxisAccentPreset.amber => const Color(0xFFFBBF24),
+  };
+
+  static String accentLabel(PyxisAccentPreset preset) => switch (preset) {
+    PyxisAccentPreset.blue => 'Blue',
+    PyxisAccentPreset.emerald => 'Emerald',
+    PyxisAccentPreset.violet => 'Violet',
+    PyxisAccentPreset.amber => 'Amber',
+  };
+
+  factory PyxisPalette.from({
+    PyxisSurfaceTheme surface = PyxisSurfaceTheme.midnight,
+    PyxisAccentPreset accent = PyxisAccentPreset.blue,
+  }) {
+    final accentColor = accentColorFor(accent);
+    if (surface == PyxisSurfaceTheme.amoled) {
+      return PyxisPalette(
+        bg: const Color(0xFF000000),
+        panel: const Color(0xFF0B0E14),
+        panel2: const Color(0xFF141923),
+        line: const Color(0xFF232A38),
+        text: PyxisColors.text,
+        muted: PyxisColors.muted,
+        accent: accentColor,
+        onAccent: PyxisColors.onAccent,
+        danger: PyxisColors.danger,
+        warning: PyxisColors.warning,
+        success: PyxisColors.success,
+        overlay: const Color(0xE0000000),
+      );
+    }
+    return PyxisPalette(
+      bg: PyxisColors.bg,
+      panel: PyxisColors.panel,
+      panel2: PyxisColors.panel2,
+      line: PyxisColors.line,
+      text: PyxisColors.text,
+      muted: PyxisColors.muted,
+      accent: accentColor,
+      onAccent: PyxisColors.onAccent,
+      danger: PyxisColors.danger,
+      warning: PyxisColors.warning,
+      success: PyxisColors.success,
+      overlay: PyxisColors.overlay,
+    );
+  }
+
+  static PyxisPalette of(BuildContext context) {
+    return Theme.of(context).extension<PyxisPalette>() ??
+        PyxisPalette.from();
+  }
+
+  @override
+  PyxisPalette copyWith({
+    Color? bg,
+    Color? panel,
+    Color? panel2,
+    Color? line,
+    Color? text,
+    Color? muted,
+    Color? accent,
+    Color? onAccent,
+    Color? danger,
+    Color? warning,
+    Color? success,
+    Color? overlay,
+  }) {
+    return PyxisPalette(
+      bg: bg ?? this.bg,
+      panel: panel ?? this.panel,
+      panel2: panel2 ?? this.panel2,
+      line: line ?? this.line,
+      text: text ?? this.text,
+      muted: muted ?? this.muted,
+      accent: accent ?? this.accent,
+      onAccent: onAccent ?? this.onAccent,
+      danger: danger ?? this.danger,
+      warning: warning ?? this.warning,
+      success: success ?? this.success,
+      overlay: overlay ?? this.overlay,
+    );
+  }
+
+  @override
+  PyxisPalette lerp(ThemeExtension<PyxisPalette>? other, double t) {
+    if (other is! PyxisPalette) return this;
+    return PyxisPalette(
+      bg: Color.lerp(bg, other.bg, t)!,
+      panel: Color.lerp(panel, other.panel, t)!,
+      panel2: Color.lerp(panel2, other.panel2, t)!,
+      line: Color.lerp(line, other.line, t)!,
+      text: Color.lerp(text, other.text, t)!,
+      muted: Color.lerp(muted, other.muted, t)!,
+      accent: Color.lerp(accent, other.accent, t)!,
+      onAccent: Color.lerp(onAccent, other.onAccent, t)!,
+      danger: Color.lerp(danger, other.danger, t)!,
+      warning: Color.lerp(warning, other.warning, t)!,
+      success: Color.lerp(success, other.success, t)!,
+      overlay: Color.lerp(overlay, other.overlay, t)!,
+    );
+  }
+}
+
 /// Adaptive layout breakpoints shared across desktop and Android.
 abstract final class PyxisBreakpoints {
   static const double mobileMax = 680;
@@ -29,74 +172,89 @@ abstract final class PyxisBreakpoints {
       MediaQuery.sizeOf(context).width >= tabletMax;
 }
 
-ThemeData buildPyxisTheme() {
-  const colorScheme = ColorScheme.dark(
-    primary: PyxisColors.accent,
-    onPrimary: PyxisColors.onAccent,
-    secondary: PyxisColors.accent,
-    onSecondary: PyxisColors.onAccent,
-    surface: PyxisColors.panel,
-    onSurface: PyxisColors.text,
-    error: PyxisColors.danger,
-    onError: PyxisColors.onAccent,
-    outline: PyxisColors.line,
+ThemeData buildPyxisTheme({
+  PyxisSurfaceTheme surface = PyxisSurfaceTheme.midnight,
+  PyxisAccentPreset accent = PyxisAccentPreset.blue,
+}) {
+  final p = PyxisPalette.from(surface: surface, accent: accent);
+  final colorScheme = ColorScheme.dark(
+    primary: p.accent,
+    onPrimary: p.onAccent,
+    secondary: p.accent,
+    onSecondary: p.onAccent,
+    surface: p.panel,
+    onSurface: p.text,
+    error: p.danger,
+    onError: p.onAccent,
+    outline: p.line,
   );
 
   return ThemeData(
     useMaterial3: true,
     brightness: Brightness.dark,
     colorScheme: colorScheme,
-    scaffoldBackgroundColor: PyxisColors.bg,
-    canvasColor: PyxisColors.panel,
-    cardColor: PyxisColors.panel,
-    dividerColor: PyxisColors.line,
-    appBarTheme: const AppBarTheme(
-      backgroundColor: PyxisColors.bg,
-      foregroundColor: PyxisColors.text,
+    extensions: [p],
+    scaffoldBackgroundColor: p.bg,
+    canvasColor: p.panel,
+    cardColor: p.panel,
+    dividerColor: p.line,
+    appBarTheme: AppBarTheme(
+      backgroundColor: p.bg,
+      foregroundColor: p.text,
       elevation: 0,
       scrolledUnderElevation: 0,
     ),
     cardTheme: CardThemeData(
-      color: PyxisColors.panel,
+      color: p.panel,
       elevation: 0,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(10),
-        side: const BorderSide(color: PyxisColors.line),
+        side: BorderSide(color: p.line),
       ),
     ),
     dialogTheme: DialogThemeData(
-      backgroundColor: PyxisColors.panel,
+      backgroundColor: p.panel,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
-        side: const BorderSide(color: PyxisColors.line),
+        side: BorderSide(color: p.line),
+      ),
+    ),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: p.panel,
+      surfaceTintColor: Colors.transparent,
+      showDragHandle: true,
+      dragHandleColor: p.muted.withValues(alpha: 0.45),
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+        side: BorderSide(color: p.line),
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: PyxisColors.panel,
+      fillColor: p.panel,
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      hintStyle: const TextStyle(color: PyxisColors.muted),
+      hintStyle: TextStyle(color: p.muted),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: PyxisColors.line),
+        borderSide: BorderSide(color: p.line),
       ),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: PyxisColors.line),
+        borderSide: BorderSide(color: p.line),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: PyxisColors.accent, width: 1.6),
+        borderSide: BorderSide(color: p.accent, width: 1.6),
       ),
       errorBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: PyxisColors.danger),
+        borderSide: BorderSide(color: p.danger),
       ),
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        backgroundColor: PyxisColors.accent,
-        foregroundColor: PyxisColors.onAccent,
+        backgroundColor: p.accent,
+        foregroundColor: p.onAccent,
         textStyle: const TextStyle(fontWeight: FontWeight.w600),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -104,21 +262,21 @@ ThemeData buildPyxisTheme() {
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        foregroundColor: PyxisColors.text,
-        backgroundColor: PyxisColors.panel,
-        side: const BorderSide(color: PyxisColors.line),
+        foregroundColor: p.text,
+        backgroundColor: p.panel,
+        side: BorderSide(color: p.line),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
-        foregroundColor: PyxisColors.accent,
+        foregroundColor: p.accent,
       ),
     ),
-    snackBarTheme: const SnackBarThemeData(
-      backgroundColor: PyxisColors.panel2,
-      contentTextStyle: TextStyle(color: PyxisColors.text),
+    snackBarTheme: SnackBarThemeData(
+      backgroundColor: p.panel2,
+      contentTextStyle: TextStyle(color: p.text),
       behavior: SnackBarBehavior.floating,
     ),
   );

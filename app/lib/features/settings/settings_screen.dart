@@ -316,6 +316,67 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 12),
           ],
 
+          // Appearance (Midnight Slate vs. AMOLED Pure Black & accent color)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Appearance',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 12),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('AMOLED pure black background'),
+                    subtitle: const Text(
+                      'Uses #000000 surfaces for higher contrast and OLED battery savings.',
+                    ),
+                    value: app.surfaceTheme == PyxisSurfaceTheme.amoled,
+                    onChanged: (v) {
+                      app.setSurfaceTheme(
+                        v ? PyxisSurfaceTheme.amoled : PyxisSurfaceTheme.midnight,
+                      );
+                      setState(() {});
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Accent color',
+                    style: TextStyle(fontSize: 13, color: PyxisColors.muted),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final preset in PyxisAccentPreset.values)
+                        ChoiceChip(
+                          avatar: Container(
+                            width: 14,
+                            height: 14,
+                            decoration: BoxDecoration(
+                              color: PyxisPalette.accentColorFor(preset),
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          label: Text(PyxisPalette.accentLabel(preset)),
+                          selected: app.accentPreset == preset,
+                          onSelected: (_) {
+                            app.setAccentPreset(preset);
+                            setState(() {});
+                          },
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+
           // General & Auto-lock
           Card(
             child: Padding(

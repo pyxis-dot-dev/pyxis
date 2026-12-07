@@ -208,42 +208,107 @@ Future<void> showMoveOrCopyDialog(
   collect(browser.folderTree);
 
   var dest = browser.currentFolder;
-  final ok = await showDialog<bool>(
-    context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setDialogState) => AlertDialog(
-        title: Text(op == FfiOpKind.move ? 'Move to folder' : 'Copy to folder'),
-        content: SizedBox(
-          width: 360,
-          height: 280,
-          child: ListView.builder(
-            itemCount: folderPaths.length,
-            itemBuilder: (_, idx) {
-              final path = folderPaths[idx];
-              final selected = path == dest;
-              return ListTile(
-                dense: true,
-                selected: selected,
-                leading: const PyxisIcon('folder', size: 16),
-                title: Text(path.isEmpty ? 'Vault (top level)' : path),
-                onTap: () => setDialogState(() => dest = path),
-              );
-            },
+  final titleText = op == FfiOpKind.move ? 'Move to folder' : 'Copy to folder';
+  final confirmText = op == FfiOpKind.move ? 'Move here' : 'Copy here';
+
+  final bool? ok;
+  if (PyxisBreakpoints.isMobile(context)) {
+    ok = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  titleText,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 300),
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: folderPaths.length,
+                    itemBuilder: (_, idx) {
+                      final path = folderPaths[idx];
+                      final selected = path == dest;
+                      return ListTile(
+                        dense: true,
+                        selected: selected,
+                        leading: const PyxisIcon('folder', size: 16),
+                        title: Text(path.isEmpty ? 'Vault (top level)' : path),
+                        onTap: () => setSheetState(() => dest = path),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.of(ctx).pop(false),
+                      child: const Text('Cancel'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: () => Navigator.of(ctx).pop(true),
+                      child: Text(confirmText),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(op == FfiOpKind.move ? 'Move here' : 'Copy here'),
-          ),
-        ],
       ),
-    ),
-  );
+    );
+  } else {
+    ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text(titleText),
+          content: SizedBox(
+            width: 360,
+            height: 280,
+            child: ListView.builder(
+              itemCount: folderPaths.length,
+              itemBuilder: (_, idx) {
+                final path = folderPaths[idx];
+                final selected = path == dest;
+                return ListTile(
+                  dense: true,
+                  selected: selected,
+                  leading: const PyxisIcon('folder', size: 16),
+                  title: Text(path.isEmpty ? 'Vault (top level)' : path),
+                  onTap: () => setDialogState(() => dest = path),
+                );
+              },
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(confirmText),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
   if (ok != true || !context.mounted) return;
 
   final request = FfiOpRequest(op: op, items: refs, dest: dest);

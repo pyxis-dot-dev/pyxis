@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/errors.dart';
@@ -10,6 +11,7 @@ import 'package:pyxis/features/browser/archive_dialogs.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/browser_dialogs.dart';
 import 'package:pyxis/features/browser/browser_sidebar.dart';
+import 'package:pyxis/features/browser/command_palette.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 
 /// Main unlocked vault screen combining adaptive desktop/mobile navigation,
@@ -49,6 +51,7 @@ class VaultShell extends StatefulWidget {
 
 class _VaultShellState extends State<VaultShell> {
   final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   bool _backArmedToExit = false;
   Timer? _backExitTimer;
@@ -57,11 +60,13 @@ class _VaultShellState extends State<VaultShell> {
   void dispose() {
     _backExitTimer?.cancel();
     _searchCtrl.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
   void _armBackToExit() {
     _backExitTimer?.cancel();
+    unawaited(HapticFeedback.selectionClick());
     setState(() => _backArmedToExit = true);
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
@@ -83,6 +88,46 @@ class _VaultShellState extends State<VaultShell> {
       _backExitTimer?.cancel();
       setState(() => _backArmedToExit = false);
     }
+  }
+
+  Future<void> _onNewTextNote() async {
+    final created = await showNewTextNoteDialog(context, widget.browser);
+    if (created != null && mounted) {
+      widget.onOpenText?.call(created, initialContent: '');
+    }
+  }
+
+  void _openEntry(FfiEntryInfo entry) {
+    if (entry.kind == 'image') {
+      widget.onOpenImage?.call(entry);
+    } else if (entry.kind == 'video') {
+      widget.onOpenVideo?.call(entry);
+    } else if (entry.kind == 'archive') {
+      if (widget.onOpenArchive != null) {
+        widget.onOpenArchive!(entry);
+      } else {
+        unawaited(showExtractDialog(context, widget.browser, entry));
+      }
+    } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
+      widget.onOpenPdf!(entry);
+    } else if (entry.kind == 'text' && widget.onOpenText != null) {
+      widget.onOpenText!(entry);
+    }
+  }
+
+  void _openCommandPalette() {
+    final items = buildCommandPaletteItems(
+      app: widget.app,
+      browser: widget.browser,
+      onOpenEntry: _openEntry,
+      onNewTextNote: () => unawaited(_onNewTextNote()),
+      onNewFolder: () => unawaited(showNewFolderDialog(context, widget.browser)),
+      onAddFiles: () => unawaited(_onAddFiles()),
+      onStartSlideshow: widget.onStartSlideshow,
+      onOpenSettings: widget.onOpenSettings,
+      onOpenContainerTools: widget.onOpenContainerTools,
+    );
+    unawaited(showCommandPalette(context, items: items));
   }
 
   Future<void> _onAddFiles() async {
@@ -172,10 +217,80 @@ class _VaultShellState extends State<VaultShell> {
         // At vault root: require a second quick back press within 2s to exit.
         _armBackToExit();
       },
-      child: Listener(
-        behavior: HitTestBehavior.translucent,
-        onPointerDown: (_) => app.autoLock.recordActivity(),
-        child: Scaffold(
+      child: CallbackShortcuts(
+        bindings: <ShortcutActivator, VoidCallback>{
+          const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+              _openCommandPalette,
+          const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
+              _openCommandPalette,
+          const SingleActivator(LogicalKeyboardKey.keyN, control: true): () {
+            if (!readOnly && (features?.import_ ?? true)) {
+              unawaited(_onNewTextNote());
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.keyN, meta: true): () {
+            if (!readOnly && (features?.import_ ?? true)) {
+              unawaited(_onNewTextNote());
+            }
+          },
+          const SingleActivator(
+            LogicalKeyboardKey.keyN,
+            control: true,
+            shift: true,
+          ): () {
+            if (!readOnly && (features?.folders ?? true)) {
+              unawaited(showNewFolderDialog(context, browser));
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.keyA, control: true): () {
+            if (!_searchFocus.hasFocus) browser.selectAllVisible();
+          },
+          const SingleActivator(LogicalKeyboardKey.keyA, meta: true): () {
+            if (!_searchFocus.hasFocus) browser.selectAllVisible();
+          },
+          const SingleActivator(LogicalKeyboardKey.keyZ, control: true): () {
+            if (!_searchFocus.hasFocus && browser.lastUndo != null) {
+              unawaited(browser.undoLast());
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.keyZ, meta: true): () {
+            if (!_searchFocus.hasFocus && browser.lastUndo != null) {
+              unawaited(browser.undoLast());
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.f2): () {
+            if (!_searchFocus.hasFocus &&
+                !readOnly &&
+                browser.selectionCount == 1) {
+              final sel = browser.selectedItems;
+              if (sel.length == 1) {
+                unawaited(showRenameDialog(context, browser, sel.first));
+              }
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.delete): () {
+            if (!_searchFocus.hasFocus && !readOnly && browser.hasSelection) {
+              unawaited(showDeleteConfirmDialog(context, browser));
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.backspace): () {
+            if (!_searchFocus.hasFocus && browser.currentFolder.isNotEmpty) {
+              browser.goUp();
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.escape): () {
+            if (browser.hasSelection) {
+              browser.clearSelection();
+            } else if (browser.searchQuery.isNotEmpty) {
+              _searchCtrl.clear();
+              browser.setSearch('');
+            }
+          },
+        },
+        child: Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerDown: (_) => app.autoLock.recordActivity(),
+          child: Scaffold(
         key: _scaffoldKey,
         drawer: isMobile
             ? Drawer(
@@ -232,6 +347,22 @@ class _VaultShellState extends State<VaultShell> {
             ],
           ),
           actions: [
+            if (!isMobile)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+                child: OutlinedButton.icon(
+                  onPressed: _openCommandPalette,
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    minimumSize: const Size(0, 34),
+                  ),
+                  icon: const PyxisIcon('search', size: 14, color: PyxisColors.muted),
+                  label: const Text(
+                    'Jump  Ctrl+K',
+                    style: TextStyle(fontSize: 12, color: PyxisColors.muted),
+                  ),
+                ),
+              ),
             if (!readOnly && (features?.import_ ?? true))
               PopupMenuButton<String>(
                 tooltip: 'Add to vault',
@@ -435,6 +566,7 @@ class _VaultShellState extends State<VaultShell> {
                                 height: 40,
                                 child: TextField(
                                   controller: _searchCtrl,
+                                  focusNode: _searchFocus,
                                   textAlignVertical: TextAlignVertical.center,
                                   style: const TextStyle(fontSize: 14),
                                   decoration: InputDecoration(
@@ -688,6 +820,7 @@ class _VaultShellState extends State<VaultShell> {
                           width: 240,
                           child: TextField(
                             controller: _searchCtrl,
+                            focusNode: _searchFocus,
                             decoration: InputDecoration(
                               isDense: true,
                               hintText: browser.searchWholeVault
@@ -972,6 +1105,7 @@ class _VaultShellState extends State<VaultShell> {
               ),
           ],
         ),
+      ),
       ),
       ),
     );
