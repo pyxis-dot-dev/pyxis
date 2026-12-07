@@ -15,7 +15,7 @@ aes-gcm = { version = "0.10", features = ["zeroize"] }
 # `aes` and `polyval` are already pulled in by aes-gcm. We list them only to
 # switch on their `zeroize` feature, so the AES round keys and the GHASH key
 # are wiped from memory when a cipher object is dropped. No new code.
-aes = { version = "0.8", features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
 polyval = { version = "0.6", features = ["zeroize"] }
 argon2 = { version = "0.5", features = ["std"] }
 chacha20poly1305 = "0.10"
