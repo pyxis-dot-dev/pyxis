@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -36,6 +37,7 @@ class VideoPlayerScreen extends StatefulWidget {
 
 class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   final FocusNode _focusNode = FocusNode();
+  final GlobalKey _videoWidgetKey = GlobalKey();
   late final List<FfiEntryInfo> _videos;
   late final PageController _pageCtrl;
   late int _currentIndex;
@@ -339,7 +341,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         onDoubleTap: _toggleFullscreen,
         child: Center(
           child: isActive && vc != null
-              ? Video(controller: vc, controls: NoVideoControls)
+              ? Video(
+                  key: _videoWidgetKey,
+                  controller: vc,
+                  controls: NoVideoControls,
+                )
               : Stack(
                   fit: StackFit.expand,
                   alignment: Alignment.center,
@@ -391,10 +397,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     final entry = _currentEntry;
     final video = _video;
     final vc = video?.videoController;
-    final pos = video?.position ?? Duration.zero;
     final dur = video?.duration ?? Duration.zero;
     final maxMs = dur.inMilliseconds > 0 ? dur.inMilliseconds.toDouble() : 1.0;
-    final curMs = pos.inMilliseconds.toDouble().clamp(0.0, maxMs);
     final isWide = MediaQuery.sizeOf(context).width >= 560;
     final topPad = MediaQuery.paddingOf(context).top;
     final bottomPad = MediaQuery.paddingOf(context).bottom;
@@ -655,41 +659,53 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Row(
-                              children: [
-                                Text(
-                                  formatDuration(pos),
-                                  style: const TextStyle(
-                                    fontFamily: 'monospace',
-                                    fontSize: 12,
-                                    color: PyxisColors.muted,
-                                  ),
-                                ),
-                                Expanded(
-                                  child: Slider(
-                                    value: curMs,
-                                    max: maxMs,
-                                    onChanged: video == null
-                                        ? null
-                                        : (ms) {
-                                            _showHudTemporarily();
-                                            unawaited(
-                                              video.seek(
-                                                Duration(milliseconds: ms.round()),
-                                              ),
-                                            );
-                                          },
-                                  ),
-                                ),
-                                Text(
-                                  formatDuration(dur),
-                                  style: const TextStyle(
-                                    fontFamily: 'monospace',
-                                    fontSize: 12,
-                                    color: PyxisColors.muted,
-                                  ),
-                                ),
-                              ],
+                            ValueListenableBuilder<Duration>(
+                              valueListenable:
+                                  video?.positionNotifier ??
+                                  const _ZeroDurationListenable(),
+                              builder: (context, pos, _) {
+                                final curMs = pos.inMilliseconds
+                                    .toDouble()
+                                    .clamp(0.0, maxMs);
+                                return Row(
+                                  children: [
+                                    Text(
+                                      formatDuration(pos),
+                                      style: const TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 12,
+                                        color: PyxisColors.muted,
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: Slider(
+                                        value: curMs,
+                                        max: maxMs,
+                                        onChanged: video == null
+                                            ? null
+                                            : (ms) {
+                                                _showHudTemporarily();
+                                                unawaited(
+                                                  video.seek(
+                                                    Duration(
+                                                      milliseconds: ms.round(),
+                                                    ),
+                                                  ),
+                                                );
+                                              },
+                                      ),
+                                    ),
+                                    Text(
+                                      formatDuration(dur),
+                                      style: const TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 12,
+                                        color: PyxisColors.muted,
+                                      ),
+                                    ),
+                                  ],
+                                );
+                              },
                             ),
                             Row(
                               mainAxisAlignment: MainAxisAlignment.center,
@@ -781,4 +797,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       ),
     );
   }
+}
+
+class _ZeroDurationListenable implements ValueListenable<Duration> {
+  const _ZeroDurationListenable();
+
+  @override
+  Duration get value => Duration.zero;
+
+  @override
+  void addListener(VoidCallback listener) {}
+
+  @override
+  void removeListener(VoidCallback listener) {}
 }

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use zeroize::Zeroizing;
 
 const MPV_ERROR_SUCCESS: c_int = 0;
@@ -29,6 +29,48 @@ const MPV_ERROR_GENERIC: c_int = -20;
 
 /// Maximum plaintext bytes decrypted in a single `read_fn` callback (256 KiB).
 const MAX_STREAM_READ: u64 = 256 * 1024;
+
+/// Maximum decrypted container pages cached per active stream (2 slots = ~2 MiB
+/// for default 1 MiB container pages). Prevents 32x-256x re-decryption when
+/// libmpv reads 4-32 KiB packets sequentially or interleaves audio/video tracks.
+const MAX_CACHED_PAGES: usize = 2;
+
+struct StreamPageCache {
+    /// Most-recently-used at the back; all buffers are zeroized on eviction/drop.
+    slots: Vec<(u64, Zeroizing<Vec<u8>>)>,
+}
+
+impl StreamPageCache {
+    fn new() -> Self {
+        Self {
+            slots: Vec::with_capacity(MAX_CACHED_PAGES),
+        }
+    }
+
+    fn get(&mut self, page_idx: u64) -> Option<&[u8]> {
+        let pos = self.slots.iter().position(|(idx, _)| *idx == page_idx)?;
+        let last = self.slots.len() - 1;
+        if pos != last {
+            let entry = self.slots.remove(pos);
+            self.slots.push(entry);
+        }
+        Some(self.slots[last].1.as_slice())
+    }
+
+    fn insert(&mut self, page_idx: u64, data: Zeroizing<Vec<u8>>) {
+        if let Some(pos) = self.slots.iter().position(|(idx, _)| *idx == page_idx) {
+            self.slots.remove(pos);
+        } else if self.slots.len() >= MAX_CACHED_PAGES {
+            // Evicts and zeroizes the least-recently-used page.
+            self.slots.remove(0);
+        }
+        self.slots.push((page_idx, data));
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+}
 
 type MpvStreamCbReadFn = Option<unsafe extern "C" fn(*mut c_void, *mut c_char, u64) -> i64>;
 type MpvStreamCbSeekFn = Option<unsafe extern "C" fn(*mut c_void, i64) -> i64>;
@@ -56,7 +98,10 @@ struct MpvStreamCookie {
     id: EntryId,
     pos: AtomicU64,
     size: u64,
+    /// Container payload bytes per page (used for page-aligned caching).
+    page_room: u64,
     cancelled: AtomicBool,
+    cache: Mutex<StreamPageCache>,
 }
 
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
@@ -81,6 +126,11 @@ pub(crate) fn unregister_service(reg_id: u64) {
 fn lookup_service(reg_id: u64) -> Option<Arc<AppService>> {
     let map = registry().read().unwrap_or_else(|e| e.into_inner());
     map.get(&reg_id).and_then(Weak::upgrade)
+}
+
+#[cfg(test)]
+pub(crate) fn is_registered(reg_id: u64) -> bool {
+    lookup_service(reg_id).is_some()
 }
 
 /// Strictly parses `pyxis://<32-lowercase-hex>` (stripping optional `?query` or `#frag`).
@@ -184,12 +234,20 @@ unsafe extern "C" fn pyxis_open_fn(
             return MPV_ERROR_LOADING_FAILED;
         }
 
+        let page_room = session
+            .capacity_status()
+            .map(|c| u64::from(c.payload_per_page))
+            .filter(|&n| n > 0)
+            .unwrap_or(MAX_STREAM_READ);
+
         let cookie = Box::new(MpvStreamCookie {
             session,
             id,
             pos: AtomicU64::new(0),
             size,
+            page_room,
             cancelled: AtomicBool::new(false),
+            cache: Mutex::new(StreamPageCache::new()),
         });
         // SAFETY: `info` is a valid writable `mpv_stream_cb_info*` from libmpv.
         let out = unsafe { &mut *info };
@@ -216,33 +274,98 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
         if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst) {
             return -1;
         }
-        let pos = state.pos.load(Ordering::SeqCst);
-        if pos >= state.size || nbytes == 0 {
+        let start_pos = state.pos.load(Ordering::SeqCst);
+        if start_pos >= state.size || nbytes == 0 {
             return 0;
         }
-        let remaining = state.size - pos;
-        let to_read = nbytes.min(remaining).min(MAX_STREAM_READ);
-        let decrypted = match state.session.container_read_range(&state.id, pos, to_read) {
-            Ok(bytes) => Zeroizing::new(bytes),
-            Err(_) => {
-                if !state.session.closed.load(Ordering::SeqCst) {
-                    note_video_problem(&state.session, &state.id, "damaged");
+        let remaining = state.size - start_pos;
+        let to_read = nbytes.min(remaining).min(MAX_STREAM_READ) as usize;
+        let mut copied: usize = 0;
+        let mut cur_pos = start_pos;
+
+        while copied < to_read {
+            if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst)
+            {
+                if let Ok(mut c) = state.cache.try_lock() {
+                    c.clear();
                 }
                 return -1;
             }
-        };
-        if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst) {
-            return -1;
+            let page_idx = cur_pos / state.page_room;
+            let in_page_off = (cur_pos % state.page_room) as usize;
+            let want = to_read - copied;
+
+            // Fast path: serve directly from the 2-page Zeroizing LRU cache
+            // without disk I/O, AEAD decryption, or acquiring the container lock.
+            let mut hit_bytes = 0usize;
+            {
+                let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(page) = cache.get(page_idx)
+                    && in_page_off < page.len()
+                {
+                    let take = want.min(page.len() - in_page_off);
+                    // SAFETY: `buf` has capacity at least `nbytes >= copied + take`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            page.as_ptr().add(in_page_off),
+                            buf.cast::<u8>().add(copied),
+                            take,
+                        );
+                    }
+                    hit_bytes = take;
+                }
+            }
+            if hit_bytes > 0 {
+                copied += hit_bytes;
+                cur_pos = cur_pos.saturating_add(hit_bytes as u64);
+                continue;
+            }
+
+            // Cache miss: decrypt the entire aligned container page once so
+            // subsequent 4-32 KiB reads from libmpv hit RAM directly.
+            let page_start = page_idx.saturating_mul(state.page_room);
+            let page_len = state.size.saturating_sub(page_start).min(state.page_room);
+            if page_len == 0 {
+                break;
+            }
+            let decrypted = match state
+                .session
+                .container_read_range(&state.id, page_start, page_len)
+            {
+                Ok(bytes) => Zeroizing::new(bytes),
+                Err(_) => {
+                    if !state.session.closed.load(Ordering::SeqCst) {
+                        note_video_problem(&state.session, &state.id, "damaged");
+                    }
+                    return -1;
+                }
+            };
+            if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst)
+            {
+                return -1;
+            }
+            if in_page_off >= decrypted.len() {
+                break;
+            }
+            let take = want.min(decrypted.len() - in_page_off);
+            // SAFETY: `buf` has capacity at least `nbytes >= copied + take`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    decrypted.as_ptr().add(in_page_off),
+                    buf.cast::<u8>().add(copied),
+                    take,
+                );
+            }
+            {
+                let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(page_idx, decrypted);
+            }
+            copied += take;
+            cur_pos = cur_pos.saturating_add(take as u64);
         }
-        let got = decrypted.len().min(to_read as usize);
-        // SAFETY: `buf` has capacity at least `nbytes >= got`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(decrypted.as_ptr(), buf.cast::<u8>(), got);
-        }
-        state
-            .pos
-            .store(pos.saturating_add(got as u64), Ordering::SeqCst);
-        got as i64
+
+        state.pos.store(cur_pos, Ordering::SeqCst);
+        copied as i64
     }));
     result.unwrap_or(-1)
 }
@@ -291,6 +414,11 @@ unsafe extern "C" fn pyxis_cancel_fn(cookie: *mut c_void) {
         // SAFETY: `cancelled` is an `AtomicBool`, safe to store from another thread.
         let state = unsafe { &*(cookie as *const MpvStreamCookie) };
         state.cancelled.store(true, Ordering::SeqCst);
+        // Best-effort non-blocking wipe of cached plaintext pages; `close_fn`
+        // guarantees full zeroization when the stream drops.
+        if let Ok(mut cache) = state.cache.try_lock() {
+            cache.clear();
+        }
     }));
 }
 
@@ -307,9 +435,57 @@ unsafe extern "C" fn pyxis_close_fn(cookie: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::create_app;
+    use crate::api::{PyxisHandle, create_app};
     use std::ffi::CString;
     use std::fs;
+
+    fn unlocked_test_app(
+        page_size: u32,
+        pages: u32,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        PyxisHandle,
+    ) {
+        let cfg = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let app = create_app(
+            Some(cfg.path().to_string_lossy().into_owned()),
+            Some(cfg.path().to_string_lossy().into_owned()),
+        );
+        app.open_test_vault(vault.path(), page_size, pages);
+        (cfg, vault, src, app)
+    }
+
+    fn import_file(app: &PyxisHandle, dir: &std::path::Path, name: &str, bytes: &[u8]) -> String {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        app.on_drag_drop("drop".into(), vec![path.to_string_lossy().into_owned()]);
+        let added = app
+            .import_dropped(String::new(), Some(false), None)
+            .unwrap();
+        assert_eq!(added.added, 1);
+        app.list_entries()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .id
+    }
+
+    fn empty_info() -> MpvStreamCbInfo {
+        MpvStreamCbInfo {
+            cookie: std::ptr::null_mut(),
+            read_fn: None,
+            seek_fn: None,
+            size_fn: None,
+            close_fn: None,
+            cancel_fn: None,
+        }
+    }
 
     #[test]
     fn uri_parser_is_strict() {
@@ -324,47 +500,14 @@ mod tests {
 
     #[test]
     fn stream_callbacks_decrypt_seek_cancel_and_stop_on_lock() {
-        let cfg = tempfile::tempdir().unwrap();
-        let vault = tempfile::tempdir().unwrap();
-        let src = tempfile::tempdir().unwrap();
-
-        let app = create_app(
-            Some(cfg.path().to_string_lossy().into_owned()),
-            Some(cfg.path().to_string_lossy().into_owned()),
-        );
-        app.select_folder_path(vault.path().to_string_lossy().into_owned())
-            .unwrap();
-        app.create_vault(
-            "mpv-stream-test-pass".into(),
-            None,
-            Some("low".into()),
-            Some(4096),
-            Some(64),
-        )
-        .unwrap();
+        let (_cfg, _vault, src, app) = unlocked_test_app(4096, 64);
 
         // Create a deterministic 32 KiB fake MP4 file (crosses multiple container pages).
         let payload: Vec<u8> = (0..(32 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
-        let mp4_path = src.path().join("clip.mp4");
-        fs::write(&mp4_path, &payload).unwrap();
-
-        app.on_drag_drop("drop".into(), vec![mp4_path.to_string_lossy().into_owned()]);
-        let added = app
-            .import_dropped(String::new(), Some(false), None)
-            .unwrap();
-        assert_eq!(added.added, 1);
-
-        let entry_id = app.list_entries().unwrap().entries[0].id.clone();
+        let entry_id = import_file(&app, src.path(), "clip.mp4", &payload);
         let uri = CString::new(format!("pyxis://{entry_id}")).unwrap();
 
-        let mut info = MpvStreamCbInfo {
-            cookie: std::ptr::null_mut(),
-            read_fn: None,
-            seek_fn: None,
-            size_fn: None,
-            close_fn: None,
-            cancel_fn: None,
-        };
+        let mut info = empty_info();
         let reg_ptr = app.mpv_registry_id() as usize as *mut c_void;
 
         // SAFETY: Exercising our own C ABI callbacks with valid pointers.
@@ -405,6 +548,14 @@ mod tests {
             assert_eq!(n2, 4096);
             assert_eq!(&mid[..], &payload[12345..12345 + 4096]);
 
+            // Negative & out-of-bounds seeks are refused without moving position.
+            assert_eq!(seek_fn(info.cookie, -1), i64::from(MPV_ERROR_GENERIC));
+            assert_eq!(seek_fn(info.cookie, i64::MIN), i64::from(MPV_ERROR_GENERIC));
+            assert_eq!(
+                seek_fn(info.cookie, payload.len() as i64 + 1),
+                i64::from(MPV_ERROR_GENERIC)
+            );
+
             // Seek to end returns 0 (EOF).
             assert_eq!(
                 seek_fn(info.cookie, payload.len() as i64),
@@ -412,7 +563,7 @@ mod tests {
             );
             assert_eq!(read_fn(info.cookie, mid.as_mut_ptr() as *mut c_char, 16), 0);
 
-            // Seek back, then lock the vault -> read MUST fail immediately!
+            // Seek back, then lock the vault -> read/seek/size MUST fail immediately!
             assert_eq!(seek_fn(info.cookie, 100), 100);
             app.lock();
             assert_eq!(
@@ -420,19 +571,13 @@ mod tests {
                 -1
             );
             assert!(seek_fn(info.cookie, 0) < 0);
+            assert!(size_fn(info.cookie) < 0);
 
             cancel_fn(info.cookie);
             close_fn(info.cookie);
 
             // Opening while locked MUST fail.
-            let mut locked_info = MpvStreamCbInfo {
-                cookie: std::ptr::null_mut(),
-                read_fn: None,
-                seek_fn: None,
-                size_fn: None,
-                close_fn: None,
-                cancel_fn: None,
-            };
+            let mut locked_info = empty_info();
             assert_eq!(
                 pyxis_open_fn(reg_ptr, uri.as_ptr() as *mut c_char, &mut locked_info),
                 MPV_ERROR_LOADING_FAILED
@@ -444,41 +589,10 @@ mod tests {
 
     #[test]
     fn non_video_entry_is_refused() {
-        let cfg = tempfile::tempdir().unwrap();
-        let vault = tempfile::tempdir().unwrap();
-        let src = tempfile::tempdir().unwrap();
-
-        let app = create_app(
-            Some(cfg.path().to_string_lossy().into_owned()),
-            Some(cfg.path().to_string_lossy().into_owned()),
-        );
-        app.select_folder_path(vault.path().to_string_lossy().into_owned())
-            .unwrap();
-        app.create_vault(
-            "mpv-stream-test-pass".into(),
-            None,
-            Some("low".into()),
-            Some(4096),
-            Some(64),
-        )
-        .unwrap();
-
-        let txt_path = src.path().join("notes.txt");
-        fs::write(&txt_path, b"not a video").unwrap();
-        app.on_drag_drop("drop".into(), vec![txt_path.to_string_lossy().into_owned()]);
-        app.import_dropped(String::new(), Some(false), None)
-            .unwrap();
-
-        let entry_id = app.list_entries().unwrap().entries[0].id.clone();
+        let (_cfg, _vault, src, app) = unlocked_test_app(4096, 16);
+        let entry_id = import_file(&app, src.path(), "notes.txt", b"not a video");
         let uri = CString::new(format!("pyxis://{entry_id}")).unwrap();
-        let mut info = MpvStreamCbInfo {
-            cookie: std::ptr::null_mut(),
-            read_fn: None,
-            seek_fn: None,
-            size_fn: None,
-            close_fn: None,
-            cancel_fn: None,
-        };
+        let mut info = empty_info();
         let reg_ptr = app.mpv_registry_id() as usize as *mut c_void;
 
         // SAFETY: Valid pointers for open callback test.
@@ -529,42 +643,12 @@ mod tests {
 
     #[test]
     fn valid_avi_opens_seeks_and_reads_via_stream_callbacks() {
-        let cfg = tempfile::tempdir().unwrap();
-        let vault = tempfile::tempdir().unwrap();
-        let src = tempfile::tempdir().unwrap();
-
-        let app = create_app(
-            Some(cfg.path().to_string_lossy().into_owned()),
-            Some(cfg.path().to_string_lossy().into_owned()),
-        );
-        app.select_folder_path(vault.path().to_string_lossy().into_owned())
-            .unwrap();
-        app.create_vault(
-            "mpv-stream-test-pass".into(),
-            None,
-            Some("low".into()),
-            Some(4096),
-            Some(64),
-        )
-        .unwrap();
+        let (_cfg, _vault, src, app) = unlocked_test_app(4096, 64);
 
         let payload = minimal_valid_avi(24 * 1024);
-        let avi_path = src.path().join("retro.avi");
-        fs::write(&avi_path, &payload).unwrap();
-        app.on_drag_drop("drop".into(), vec![avi_path.to_string_lossy().into_owned()]);
-        app.import_dropped(String::new(), Some(false), None)
-            .unwrap();
-
-        let entry_id = app.list_entries().unwrap().entries[0].id.clone();
+        let entry_id = import_file(&app, src.path(), "retro.avi", &payload);
         let uri = CString::new(format!("pyxis://{entry_id}")).unwrap();
-        let mut info = MpvStreamCbInfo {
-            cookie: std::ptr::null_mut(),
-            read_fn: None,
-            seek_fn: None,
-            size_fn: None,
-            close_fn: None,
-            cancel_fn: None,
-        };
+        let mut info = empty_info();
         let reg_ptr = app.mpv_registry_id() as usize as *mut c_void;
 
         // SAFETY: Exercising our own C ABI callbacks with valid pointers.
@@ -619,50 +703,14 @@ mod tests {
 
     #[test]
     fn spoofed_avi_is_refused_with_invalid_avi_problem() {
-        let cfg = tempfile::tempdir().unwrap();
-        let vault = tempfile::tempdir().unwrap();
-        let src = tempfile::tempdir().unwrap();
-
-        let app = create_app(
-            Some(cfg.path().to_string_lossy().into_owned()),
-            Some(cfg.path().to_string_lossy().into_owned()),
-        );
-        app.select_folder_path(vault.path().to_string_lossy().into_owned())
-            .unwrap();
-        app.create_vault(
-            "mpv-stream-test-pass".into(),
-            None,
-            Some("low".into()),
-            Some(4096),
-            Some(64),
-        )
-        .unwrap();
+        let (_cfg, _vault, src, app) = unlocked_test_app(4096, 16);
 
         // A fake `.avi` carrying an M3U8 playlist / HTML payload must be rejected
         // before libmpv receives any bytes.
-        let fake_path = src.path().join("spoofed.avi");
-        fs::write(
-            &fake_path,
-            b"#EXTM3U\n#EXTINF:10,\nhttps://evil.example/exfil\n".repeat(4),
-        )
-        .unwrap();
-        app.on_drag_drop(
-            "drop".into(),
-            vec![fake_path.to_string_lossy().into_owned()],
-        );
-        app.import_dropped(String::new(), Some(false), None)
-            .unwrap();
-
-        let entry_id = app.list_entries().unwrap().entries[0].id.clone();
+        let fake = b"#EXTM3U\n#EXTINF:10,\nhttps://evil.example/exfil\n".repeat(4);
+        let entry_id = import_file(&app, src.path(), "spoofed.avi", &fake);
         let uri = CString::new(format!("pyxis://{entry_id}")).unwrap();
-        let mut info = MpvStreamCbInfo {
-            cookie: std::ptr::null_mut(),
-            read_fn: None,
-            seek_fn: None,
-            size_fn: None,
-            close_fn: None,
-            cancel_fn: None,
-        };
+        let mut info = empty_info();
         let reg_ptr = app.mpv_registry_id() as usize as *mut c_void;
 
         // SAFETY: Valid pointers for open callback test.
@@ -675,5 +723,201 @@ mod tests {
         );
 
         app.shutdown();
+    }
+
+    #[test]
+    fn c_abi_null_pointers_non_utf8_and_attach_protocol_guards() {
+        // attach_protocol rejects zero handle / zero fn pointer.
+        assert_eq!(
+            attach_protocol(1, 0, 1234).unwrap_err().code,
+            "invalid-input"
+        );
+        assert_eq!(
+            attach_protocol(1, 1234, 0).unwrap_err().code,
+            "invalid-input"
+        );
+
+        // Stub C callbacks for attach_protocol return codes.
+        unsafe extern "C" fn stub_ok(
+            _h: *mut c_void,
+            _proto: *const c_char,
+            _ud: *mut c_void,
+            _open: MpvStreamCbOpenRoFn,
+        ) -> c_int {
+            MPV_ERROR_SUCCESS
+        }
+        unsafe extern "C" fn stub_already(
+            _h: *mut c_void,
+            _proto: *const c_char,
+            _ud: *mut c_void,
+            _open: MpvStreamCbOpenRoFn,
+        ) -> c_int {
+            MPV_ERROR_INVALID_PARAMETER
+        }
+        unsafe extern "C" fn stub_fail(
+            _h: *mut c_void,
+            _proto: *const c_char,
+            _ud: *mut c_void,
+            _open: MpvStreamCbOpenRoFn,
+        ) -> c_int {
+            MPV_ERROR_GENERIC
+        }
+        assert!(attach_protocol(1, 1, stub_ok as *const () as usize as u64).is_ok());
+        assert!(attach_protocol(1, 1, stub_already as *const () as usize as u64).is_ok());
+        assert_eq!(
+            attach_protocol(1, 1, stub_fail as *const () as usize as u64)
+                .unwrap_err()
+                .code,
+            "other"
+        );
+
+        // Null pointer guards across all 6 C callbacks must never crash or UB.
+        let mut info = empty_info();
+        let mut byte = 0i8;
+        unsafe {
+            assert_eq!(
+                pyxis_open_fn(std::ptr::null_mut(), std::ptr::null_mut(), &mut info),
+                MPV_ERROR_LOADING_FAILED
+            );
+            let uri = CString::new("pyxis://0123456789abcdef0123456789abcdef").unwrap();
+            assert_eq!(
+                pyxis_open_fn(
+                    std::ptr::null_mut(),
+                    uri.as_ptr() as *mut c_char,
+                    std::ptr::null_mut()
+                ),
+                MPV_ERROR_LOADING_FAILED
+            );
+            // Non-UTF-8 URI bytes.
+            let bad_utf8: [c_char; 3] = [0xFFu8 as c_char, 0xFEu8 as c_char, 0];
+            assert_eq!(
+                pyxis_open_fn(
+                    std::ptr::dangling_mut::<c_void>(),
+                    bad_utf8.as_ptr() as *mut c_char,
+                    &mut info
+                ),
+                MPV_ERROR_LOADING_FAILED
+            );
+            assert_eq!(pyxis_read_fn(std::ptr::null_mut(), &mut byte, 1), -1);
+            assert_eq!(
+                pyxis_read_fn(std::ptr::dangling_mut::<c_void>(), std::ptr::null_mut(), 1),
+                -1
+            );
+            assert_eq!(
+                pyxis_seek_fn(std::ptr::null_mut(), 0),
+                i64::from(MPV_ERROR_GENERIC)
+            );
+            assert_eq!(
+                pyxis_size_fn(std::ptr::null_mut()),
+                i64::from(MPV_ERROR_GENERIC)
+            );
+            pyxis_cancel_fn(std::ptr::null_mut());
+            pyxis_close_fn(std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn cancel_read_clamping_tamper_and_use_after_drop_are_safe() {
+        let (_cfg, vault, src, app) = unlocked_test_app(4096, 128);
+        // 300 KiB > MAX_STREAM_READ (256 KiB) to verify per-call read clamping.
+        let payload: Vec<u8> = (0..(300 * 1024))
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        let entry_id = import_file(&app, src.path(), "big.mp4", &payload);
+        let uri = CString::new(format!("pyxis://{entry_id}")).unwrap();
+        let reg_id = app.mpv_registry_id();
+        let reg_ptr = reg_id as usize as *mut c_void;
+
+        let mut info = empty_info();
+        unsafe {
+            assert_eq!(
+                pyxis_open_fn(reg_ptr, uri.as_ptr() as *mut c_char, &mut info),
+                MPV_ERROR_SUCCESS
+            );
+            let read_fn = info.read_fn.unwrap();
+            let seek_fn = info.seek_fn.unwrap();
+            let size_fn = info.size_fn.unwrap();
+            let cancel_fn = info.cancel_fn.unwrap();
+            let close_fn = info.close_fn.unwrap();
+
+            // Requesting 300 KiB must be clamped to MAX_STREAM_READ (256 KiB).
+            let mut big_buf = vec![0u8; 300 * 1024];
+            let got = read_fn(
+                info.cookie,
+                big_buf.as_mut_ptr() as *mut c_char,
+                big_buf.len() as u64,
+            );
+            assert_eq!(got, MAX_STREAM_READ as i64);
+            assert_eq!(
+                &big_buf[..MAX_STREAM_READ as usize],
+                &payload[..MAX_STREAM_READ as usize]
+            );
+
+            // Active cancel cuts off read, seek, and size immediately.
+            cancel_fn(info.cookie);
+            assert_eq!(
+                read_fn(info.cookie, big_buf.as_mut_ptr() as *mut c_char, 16),
+                -1
+            );
+            assert!(seek_fn(info.cookie, 0) < 0);
+            assert!(size_fn(info.cookie) < 0);
+            close_fn(info.cookie);
+
+            // Open a fresh stream, tamper with vault.pxc data region on disk, and verify
+            // read_fn fails with -1 and records video_problem == Some("damaged").
+            let mut info2 = empty_info();
+            assert_eq!(
+                pyxis_open_fn(reg_ptr, uri.as_ptr() as *mut c_char, &mut info2),
+                MPV_ERROR_SUCCESS
+            );
+            let pxc_path = vault.path().join(store::CONTAINER_FILE);
+            let mut pxc = fs::read(&pxc_path).unwrap();
+            // Flip bits across data pages (past the 2 superblocks at 0..8192).
+            for b in pxc.iter_mut().skip(8192).step_by(4096) {
+                *b ^= 0xFF;
+            }
+            fs::write(&pxc_path, &pxc).unwrap();
+
+            let mut buf = vec![0u8; 4096];
+            let rc = (info2.read_fn.unwrap())(
+                info2.cookie,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as u64,
+            );
+            assert_eq!(rc, -1);
+            assert_eq!(
+                app.video_problem(entry_id).unwrap().as_deref(),
+                Some("damaged")
+            );
+            (info2.close_fn.unwrap())(info2.cookie);
+        }
+
+        // Drop PyxisHandle -> subsequent pyxis_open_fn with stale reg_ptr must fail safely.
+        drop(app);
+        let mut after_drop = empty_info();
+        unsafe {
+            assert_eq!(
+                pyxis_open_fn(reg_ptr, uri.as_ptr() as *mut c_char, &mut after_drop),
+                MPV_ERROR_LOADING_FAILED
+            );
+            assert!(after_drop.cookie.is_null());
+        }
+    }
+
+    #[test]
+    fn page_cache_serves_small_reads_and_evicts_lru() {
+        let mut cache = StreamPageCache::new();
+        cache.insert(0, Zeroizing::new(vec![10, 11]));
+        cache.insert(1, Zeroizing::new(vec![20, 21]));
+        // Touch page 0 so page 1 becomes LRU.
+        assert_eq!(cache.get(0), Some(&[10, 11][..]));
+        // Inserting page 2 must evict page 1 (LRU), keeping pages 0 and 2.
+        cache.insert(2, Zeroizing::new(vec![30, 31]));
+        assert_eq!(cache.get(1), None);
+        assert_eq!(cache.get(0), Some(&[10, 11][..]));
+        assert_eq!(cache.get(2), Some(&[30, 31][..]));
+        cache.clear();
+        assert_eq!(cache.get(0), None);
+        assert_eq!(cache.get(2), None);
     }
 }

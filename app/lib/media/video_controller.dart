@@ -39,6 +39,13 @@ class PyxisVideoController extends ChangeNotifier {
   bool _hasPlaybackProgress = false;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
+  DateTime _lastActivityPing = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Dedicated high-frequency notifier for playback position so progress bars
+  /// can repaint without rebuilding the entire `VideoPlayerScreen` 60×/sec.
+  final ValueNotifier<Duration> positionNotifier = ValueNotifier<Duration>(
+    Duration.zero,
+  );
 
   final List<StreamSubscription<dynamic>> _subs = [];
 
@@ -79,7 +86,6 @@ class PyxisVideoController extends ChangeNotifier {
       ),
     );
     _player = player;
-    _videoController = VideoController(player);
 
     _subs.add(
       player.stream.playing.listen((playing) {
@@ -93,18 +99,27 @@ class PyxisVideoController extends ChangeNotifier {
       player.stream.position.listen((pos) {
         if (_disposed) return;
         _position = pos;
+        positionNotifier.value = pos;
+        var clearedError = false;
         if (_isPlaying) {
-          onPlaybackActivity?.call();
+          final now = DateTime.now();
+          if (now.difference(_lastActivityPing) >= const Duration(seconds: 5)) {
+            _lastActivityPing = now;
+            onPlaybackActivity?.call();
+          }
           if (pos > Duration.zero) {
             _hasPlaybackProgress = true;
             // Clear transient decoder-fallback errors (e.g. Android MediaCodec
             // rejecting a legacy AVI codec before software lavc succeeds).
             if (_errorMessage != null) {
               _errorMessage = null;
+              clearedError = true;
             }
           }
         }
-        notifyListeners();
+        if (clearedError) {
+          notifyListeners();
+        }
       }),
     );
     _subs.add(
@@ -129,7 +144,13 @@ class PyxisVideoController extends ChangeNotifier {
       }),
     );
 
+    // Configure libmpv hardening properties and register `pyxis://` BEFORE
+    // creating `VideoController` so `media_kit_video`'s Linux render/texture
+    // thread never races property mutations or protocol registration.
     await _tryAttachMpvStream(player);
+    if (_disposed) return;
+
+    _videoController = VideoController(player);
     if (!_disposed) {
       notifyListeners();
     }
@@ -193,6 +214,7 @@ class PyxisVideoController extends ChangeNotifier {
         // mutated (setting global `demuxer-lavf-format` to `""` in libmpv 0.36
         // causes `Unknown lavf format` on MP4/MKV/WebM).
         platform.onLoadHooks.add(() async {
+          if (_disposed) return;
           final fmt = _pendingDemuxerFormat;
           if (fmt != null && fmt.isNotEmpty) {
             await platform.setProperty(
@@ -243,6 +265,19 @@ class PyxisVideoController extends ChangeNotifier {
     } catch (_) {
       return 0;
     }
+  }
+
+  /// Builds the loopback fallback video URL matching `loopback.rs`'s
+  /// `/v/<token>/video/<id>` route, handling trailing slashes cleanly.
+  @visibleForTesting
+  static String buildFallbackVideoUri(String base, String entryId) {
+    final trimmed = base.endsWith('/')
+        ? base.substring(0, base.length - 1)
+        : base;
+    if (trimmed.endsWith('/video')) {
+      return '$trimmed/$entryId';
+    }
+    return '$trimmed/video/$entryId';
   }
 
   /// Returns the explicit per-file `demuxer-lavf-format` value to pin for
@@ -299,13 +334,16 @@ class PyxisVideoController extends ChangeNotifier {
           notifyListeners();
           return;
         }
-        uri = '$base/$entryId';
+        uri = buildFallbackVideoUri(base, entryId);
       }
 
-      // Load directly via `stop` + `add` (`loadfile`) rather than `player.open`,
-      // because media_kit's `open()` writes a temporary playlist file and invokes
-      // `loadlist`, which both touches disk AND causes libmpv to reject custom
-      // `mpv_stream_cb_add_ro` (`pyxis://`) URLs with `--load-unsafe-playlists`.
+      // Load directly via `stop` + `pause` + `add` (`loadfile`) + `jump(0)`
+      // rather than `player.open`, because media_kit's `open()` writes a
+      // temporary playlist file and invokes `loadlist`, which both touches disk
+      // AND causes libmpv to reject custom `mpv_stream_cb_add_ro` (`pyxis://`)
+      // URLs with `--load-unsafe-playlists`. `p.add()` appends without
+      // selecting index 0 after `p.stop()`, so `jump(0)` / `playlist-pos=0` is
+      // required to actually start loading the track.
       final p = _player;
       if (p == null || _disposed || gen != _opGen) return;
       await p.stop();
@@ -369,6 +407,7 @@ class PyxisVideoController extends ChangeNotifier {
     _isPlaying = false;
     _hasPlaybackProgress = false;
     _position = Duration.zero;
+    positionNotifier.value = Duration.zero;
     _duration = Duration.zero;
     _errorMessage = null;
     if (!_disposed) {
@@ -407,6 +446,7 @@ class PyxisVideoController extends ChangeNotifier {
         }),
       );
     }
+    positionNotifier.dispose();
     super.dispose();
   }
 }

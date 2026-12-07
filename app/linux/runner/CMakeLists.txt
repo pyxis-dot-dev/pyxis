@@ -20,7 +20,17 @@ apply_standard_settings(${BINARY_NAME})
 add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 
 # Add dependency libraries. Add any application-specific dependencies here.
-target_link_libraries(${BINARY_NAME} PRIVATE flutter)
+# Workaround for Flutter 3.50+ Linux engine bug (flutter/flutter#196402, #197043):
+# `libflutter_linux_gtk.so` exports LLVM's `_Unwind_RaiseException`, which
+# shadows system `libgcc_s.so.1` and causes `SIGSEGV` whenever `libmpv`'s
+# `libluajit-5.1` (or C++/Rust unwinding) raises an exception. Forcing
+# `libgcc_s` into DT_NEEDED *before* `flutter` restores standard GNU unwinding.
+target_link_libraries(${BINARY_NAME} PRIVATE
+  "-Wl,--no-as-needed"
+  gcc_s
+  "-Wl,--as-needed"
+  flutter
+)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
