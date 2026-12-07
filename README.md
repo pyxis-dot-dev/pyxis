@@ -7,7 +7,7 @@
 [![CI](https://github.com/pyxis-dot-dev/pyxis/actions/workflows/ci.yml/badge.svg)](https://github.com/pyxis-dot-dev/pyxis/actions/workflows/ci.yml)
 [![cargo audit](https://github.com/pyxis-dot-dev/pyxis/actions/workflows/audit.yml/badge.svg)](https://github.com/pyxis-dot-dev/pyxis/actions/workflows/audit.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](#building-from-source)
+[![Rust 1.92+](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](#building-from-source)
 
 Pyxis (pronounced **PIK-sis**) keeps your photos, videos, and other files inside an **encrypted
 container vault**: a folder containing a small header (`vault.pxh`) and a pre-allocated encrypted
@@ -81,11 +81,19 @@ Android JNI.
 - **Browser & navigation:** Grid and list views, natural sorting, folder/vault-wide search, a
   keyboard-accessible folder tree sidebar, breadcrumbs, and rubber-band (marquee) selection.
   Large folders render smoothly via Flutter's lazy sliver/builder grid and list views.
-- **In-memory viewer & video player:** Image viewer with zoom, pan, rotate, fullscreen, info panel,
-  and slideshow; streaming `libmpv` (`media_kit`) video player reading authenticated decrypted
-  chunks directly from `pyxis-core` in memory via `mpv_stream_cb_add_ro` (`pyxis://`). Bounded RAM
-  media caches are zero-wiped on eviction and Lock. Pyxis writes plaintext to disk only when you
-  explicitly **export**.
+- **In-memory viewer, PDF reader & video player:** Image viewer with pinch-to-zoom, pan, rotate,
+  fullscreen, info panel, and slideshow; pure-Rust (`hayro`, `unsafe`-forbidden) in-vault PDF
+  viewer with encrypted Page-1 cover thumbnails, password support, dark reading invert, and in-vault
+  text search (zero JS/XFA/external links, zero clipboard writes); streaming `libmpv` (`media_kit`)
+  video player reading authenticated decrypted chunks directly from `pyxis-core` in memory via
+  `mpv_stream_cb_add_ro` (`pyxis://`), including hardened `.avi` RIFF validation and per-file
+  demuxer pinning. Bounded RAM media caches are zero-wiped on eviction and Lock. Pyxis writes
+  plaintext to disk only when you explicitly **export**.
+- **In-vault archives (`.zip`, `.7z`, `.rar`):** Create and extract password-protected ZIP
+  (WinZip AES-256), 7z (LZMA2 + AES-256 with encrypted headers), and RAR5 (AES-256 with encrypted
+  headers) archives entirely in pure Rust (`unsafe_code = "forbid"`) directly inside the vault,
+  with hybrid `Zeroizing` RAM / XChaCha20-Poly1305 encrypted scratch spillover (zero plaintext temp
+  files), Zip-Slip/symlink/bomb defenses, and optional post-commit cleanup.
 - **File management:** New folder, rename (`F2`), move (drag-and-drop with hover preview, cut/paste,
   "Move to…"), copy, duplicate, delete (confirmation listing affected items), conflict resolution
   (replace / keep both / skip), and single-step undo of the last move/rename.
@@ -136,7 +144,7 @@ Authorized maintainers or fork owners can trigger manual builds from the **Actio
 
 #### 1. Prerequisites
 
-- **Rust** stable **1.85 or newer** (2024 edition): <https://rustup.rs>.
+- **Rust** stable **1.92 or newer** (2024 edition): <https://rustup.rs>.
 - **Flutter SDK** (stable, Dart 3.10+): <https://docs.flutter.dev/get-started/install>.
 - **Desktop app on Linux:** GTK 3 / CMake / Ninja / Clang / `libmpv-dev` (see
   `.github/workflows/ci.yml` for the exact Debian/Ubuntu apt packages).

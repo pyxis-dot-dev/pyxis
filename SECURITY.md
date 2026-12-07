@@ -31,12 +31,16 @@ The current on-disk format is header version 3 and index version 3 in the contai
 - The vault format and its cryptography (`crates/pyxis-core`): confidentiality of contents and
   names, integrity of container pages, superblocks, and the header, key derivation and handling, and
   the parsing of untrusted files.
-- The CLI (`crates/pyxis-cli`) and the desktop/Android app (`crates/pyxis-app`), including:
+- The CLI (`crates/pyxis-cli`) and the desktop/Android app (`app/`, `crates/pyxis-service`,
+  `crates/pyxis-ffi`), including:
   - the file manager: container updates, copy and re-encrypt, `check` / `recover` / `compact`, and
     export to a folder with hostile-name cleaning;
+  - in-vault archive creation/extraction (`.zip`, `.7z`, `.rar`) and in-vault PDF viewing (`.pdf`):
+    path traversal/symlink/bomb defenses, zero plaintext temp files, encrypted scratch spillover,
+    and active-content isolation;
   - "Delete originals after import": deleting a file the user didn't choose, deleting an original
     whose vault copy wasn't verified, or following a symlink or hard link out of the chosen files;
-  - the `pyxis://` protocol and the Linux loopback video server;
+  - the `pyxis://` in-memory `libmpv` stream bridge and the desktop loopback thumbnail server;
   - tags (in the container index): reading or forging tags without the key, tags appearing in file names or in
     plain text on disk, or crafted container pages crashing Pyxis or making it destroy data;
   - error messages that reveal a key, a password or decrypted content;
@@ -64,10 +68,10 @@ These are known and described in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md):
 - Weak passwords being guessable. Only a minimum length of 8 characters is enforced for new
   passwords.
 - Anything requiring malware, admin/root access or physical access to an **unlocked** machine; keys
-  or decrypted data reaching swap, hibernation files or crash dumps; data held in the webview's
-  memory.
-- Other local programs reaching the Linux loopback port without the secret token (they get 404).
-- Platform and codec issues, such as WebKitGTK behaviour changes or the untested Windows and macOS
+  or decrypted data reaching swap, hibernation files or crash dumps; decoded textures or buffers
+  held in Flutter/GPU or `libmpv` memory until evicted.
+- Other local programs reaching the desktop loopback port without the secret token (they get 404).
+- Platform and codec issues, such as `libmpv` decoder quirks or untested Windows and macOS desktop
   video paths.
 
 A report showing that one of these is worse than documented (for example, plaintext appearing on

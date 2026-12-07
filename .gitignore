@@ -9,7 +9,7 @@
 *.pxc.tmp
 *.pxtmp
 
-# Media and other personal files
+# Media, archives, packages, and other personal files
 *.png
 *.jpg
 *.jpeg
@@ -18,7 +18,12 @@
 *.gif
 *.avif
 *.pdf
+*.zip
+*.7z
+*.rar
 *.deb
+*.apk
+*.aab
 /samples/
 # ...except the Flutter app icons and launcher assets.
 !/app/android/app/src/main/res/**/*.png
@@ -31,6 +36,11 @@
 /app/android/key.properties
 *.jks
 *.keystore
+*.pem
+*.p12
+*.pfx
+.env
+.env.*
 /app/build/
 
 # Test caches and output
