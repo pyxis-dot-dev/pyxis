@@ -123,7 +123,7 @@ sudo pacman -S --needed clang cmake ninja pkgconf gtk3 xz mpv
 <details>
 <summary><strong>Android build prerequisites</strong></summary>
 
-Requires Android SDK (`compileSdk 36`, `targetSdk 35`, `minSdk 24`), NDK `27.2.12479018`, `cargo-ndk`, and the `aarch64-linux-android` Rust target. See [docs/ANDROID.md](docs/ANDROID.md) for full sideload and Play Store build steps.
+Requires Android SDK (`compileSdk 36`, `targetSdk 35`, `minSdk 24`), NDK `28.2.13676358`, `cargo-ndk`, and the `aarch64-linux-android` Rust target. See [docs/ANDROID.md](docs/ANDROID.md) for full sideload and Play Store build steps.
 
 </details>
 

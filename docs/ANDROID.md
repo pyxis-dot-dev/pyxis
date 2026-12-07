@@ -33,7 +33,7 @@ iOS is not planned (it requires a Mac and a paid developer account).
 | :--- | :--- |
 | **ABI** | `arm64-v8a` (`aarch64-linux-android`) |
 | **SDK levels** | `minSdk = 24` (Android 7.0) · `targetSdk = 35` (Android 15) · `compileSdk = 36` |
-| **NDK & Java** | NDK `27.2.12479018` · Java 17 bytecode target (OpenJDK 21 in CI) |
+| **NDK & Java** | NDK `28.2.13676358` · Java 17 bytecode target (OpenJDK 21 in CI) |
 | **Network permission** | None (`INTERNET` is absent from `AndroidManifest.xml`) |
 | **Sideload build** *(default)* | Vaults in app-private storage or anywhere on device/SD card (`MANAGE_EXTERNAL_STORAGE`) |
 | **Play Store build** (`PYXIS_PLAY_STORE=1`) | Vaults in `<app data>/vaults/<name>` only; release manifest strips all external storage permissions |
@@ -234,7 +234,7 @@ See [MOBILE-UI.md](MOBILE-UI.md) for the full Flutter layout and gesture referen
   `cargo install cargo-ndk`
 - **Flutter SDK** stable (Dart `^3.14.2`)
 - **OpenJDK 21** and Android SDK/NDK (`platforms;android-36`, `build-tools;36.0.0`,
-  `ndk;27.2.12479018`)
+  `ndk;28.2.13676358`)
 
 ### 2. Directly owned Android project
 

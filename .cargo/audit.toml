@@ -1,8 +1,13 @@
 # cargo-audit settings (read automatically by `cargo audit` in this folder;
 # used by .github/workflows/audit.yml).
 #
-# Never add an advisory for code Pyxis depends on for crypto or file handling.
-# After migrating away from Tauri's GTK 3 stack, no advisories need to be ignored.
+# Never add an advisory for a vulnerability in code Pyxis depends on for crypto
+# or file handling.
 
 [advisories]
-ignore = []
+ignore = [
+  # `chrono` is marked unmaintained (no vulnerability). It is pulled in only on
+  # Windows (`cfg(windows)`) by `rars` (with `default-features = false, features = ["clock"]`)
+  # for archive timestamp handling. Remove once `rars` drops `chrono`.
+  "RUSTSEC-2026-0543",
+]

@@ -99,7 +99,7 @@ jobs:
         run: cargo build -p pyxis-ffi
 
       - name: Set up Flutter (stable)
-        uses: subosito/flutter-action@270793b18a556a46542362a669d08c2792074285  # v2
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2.23.0
         with:
           channel: stable
           cache: true
