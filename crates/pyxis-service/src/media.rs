@@ -595,7 +595,7 @@ fn serve_container_pdf_thumb(session: &Session, id: &EntryId, size: u64) -> Repl
     if let Some(reply) = serve_stored_container_thumb(session, id) {
         return reply;
     }
-    if size > crate::pdf::max_pdf_bytes() {
+    if size > crate::pdf::max_pdf_thumb_bytes() {
         return Reply::error(413, "PDF is too large for a thumbnail");
     }
     let data = match session.container_read(id) {

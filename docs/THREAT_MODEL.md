@@ -259,8 +259,10 @@ it can, but cannot guarantee it:
   close, opening another PDF, or Lock. Because rendering is strictly read-only CPU rasterization,
   embedded JavaScript (`/JS`, `/OpenAction`, `/AA`), XFA dynamic forms, external links (`/URI`,
   `/Launch`, `/GoToR`, `/SubmitForm`, Windows UNC/SMB paths), and network fetches are completely
-  inert. Untrusted PDFs are bounded by `%PDF-` header verification, size caps (100 MiB desktop /
-  64 MiB Android), page count cap (5,000), per-page rasterization caps (4,096 px max edge and
+  inert. Untrusted PDFs are bounded by `%PDF-` header verification, size caps (512 MiB desktop /
+  64 MiB Android, plus a `2× size + 128 MiB` available-RAM check when `/proc/meminfo` is present,
+  and 100 MiB desktop / 64 MiB Android for background cover thumbnails), page count cap (5,000),
+  per-page rasterization caps (4,096 px max edge and
   12M px max area), per-page text search extraction cap (256 KiB), and `catch_unwind` panic
   isolation. Password-protected PDFs (RC4, AES-128, AES-256 R5/R6) are decrypted strictly in
   memory with passwords wrapped in `Zeroizing<String>` in Rust and cleared from Dart controllers

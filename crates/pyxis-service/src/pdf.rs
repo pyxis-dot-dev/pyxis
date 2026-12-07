@@ -8,9 +8,11 @@
 //!   active unlocked [`Session`], wiped immediately on `close_pdf`, opening
 //!   another PDF, or vault Lock (`Session::close`).
 //! * Zero JavaScript, zero XFA, zero external URI/Launch/GoToR/SMB execution.
-//! * Strict pre-parse size caps (100 MiB desktop / 64 MiB Android), `%PDF-`
-//!   magic verification, page count cap (5,000), per-page rendered pixel caps
-//!   (`4096 px` max edge, `12M px` max area), and `catch_unwind` isolation.
+//! * Strict pre-parse size caps (512 MiB desktop / 64 MiB Android, bounded by
+//!   available system RAM when known; cover thumbnails capped at 100 MiB desktop
+//!   / 64 MiB Android), `%PDF-` magic verification, page count cap (5,000),
+//!   per-page rendered pixel caps (`4096 px` max edge, `12M px` max area), and
+//!   `catch_unwind` isolation.
 
 use crate::errors::AppError;
 use crate::media::{THUMB_SIZE, Thumb};
@@ -37,10 +39,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
 
-/// Maximum decrypted PDF size kept in RAM on desktop (100 MiB).
-pub const MAX_PDF_BYTES_DESKTOP: u64 = 100 * 1024 * 1024;
-/// Maximum decrypted PDF size kept in RAM on Android (64 MiB).
+/// Maximum decrypted PDF size kept in RAM when opened in the viewer on desktop (512 MiB).
+pub const MAX_PDF_BYTES_DESKTOP: u64 = 512 * 1024 * 1024;
+/// Maximum decrypted PDF size kept in RAM when opened in the viewer on Android (64 MiB).
 pub const MAX_PDF_BYTES_ANDROID: u64 = 64 * 1024 * 1024;
+/// Maximum PDF size decrypted in the background for a grid cover thumbnail on desktop (100 MiB).
+pub const MAX_PDF_THUMB_BYTES_DESKTOP: u64 = 100 * 1024 * 1024;
+/// Minimum extra free RAM required on top of `2 × PDF size` before decrypting a
+/// PDF into memory when `/proc/meminfo` `MemAvailable` is available (128 MiB).
+const PDF_MEMORY_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum pages accepted in one PDF document.
 pub const MAX_PDF_PAGES: usize = 5_000;
 /// Maximum rendered pixel width or height for a single PDF page.
@@ -58,12 +65,50 @@ pub const MAX_SEARCH_HITS: usize = 500;
 /// Maximum query length in bytes for in-vault text search.
 const MAX_SEARCH_QUERY_BYTES: usize = 200;
 
-/// Platform-appropriate byte limit for in-memory PDF viewing & thumbnails.
+/// Platform-appropriate byte limit for opening a PDF in the in-memory viewer.
 pub const fn max_pdf_bytes() -> u64 {
     match Platform::CURRENT {
         Platform::Desktop => MAX_PDF_BYTES_DESKTOP,
         Platform::Android => MAX_PDF_BYTES_ANDROID,
     }
+}
+
+/// Platform-appropriate byte limit for background Page-1 cover thumbnails.
+/// Kept smaller than [`max_pdf_bytes`] on desktop so scrolling a folder full of
+/// large PDFs never causes parallel RAM spikes.
+pub const fn max_pdf_thumb_bytes() -> u64 {
+    match Platform::CURRENT {
+        Platform::Desktop => MAX_PDF_THUMB_BYTES_DESKTOP,
+        Platform::Android => MAX_PDF_BYTES_ANDROID,
+    }
+}
+
+/// Checks whether the host has enough available RAM (`>= 2 × size + 128 MiB`)
+/// to decrypt and parse a PDF of `size_bytes` without risking an OOM kill.
+/// When `available_kib` is `None` (platforms without `/proc/meminfo`), the
+/// static [`max_pdf_bytes`] ceiling still applies.
+pub fn check_pdf_memory_budget(
+    size_bytes: u64,
+    available_kib: Option<u64>,
+) -> Result<(), AppError> {
+    let Some(avail_kib) = available_kib else {
+        return Ok(());
+    };
+    let avail_bytes = avail_kib.saturating_mul(1024);
+    let needed_bytes = size_bytes
+        .saturating_mul(2)
+        .saturating_add(PDF_MEMORY_HEADROOM_BYTES);
+    if avail_bytes < needed_bytes {
+        return Err(AppError::with(
+            Problem::NotEnoughMemory,
+            format!(
+                "Not enough free memory to open this {} MiB PDF safely ({} MiB available).",
+                size_bytes.div_ceil(1024 * 1024),
+                avail_bytes / (1024 * 1024),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Newtype so `Zeroizing<Vec<u8>>` can back `hayro_syntax::PdfData` directly
@@ -233,7 +278,7 @@ fn pixmap_to_rgb(pixmap: &hayro::vello_cpu::Pixmap) -> RgbImage {
 /// Renders Page 1 of an unencrypted PDF into a `<= 256×256` JPEG thumbnail
 /// suitable for Pyxis's sealed container thumbnail store.
 pub fn make_pdf_thumbnail(data: &[u8]) -> Result<Thumb, String> {
-    if (data.len() as u64) > max_pdf_bytes() {
+    if (data.len() as u64) > max_pdf_thumb_bytes() {
         return Err("PDF is too large for a thumbnail".into());
     }
     if !has_pdf_header(data) {
@@ -414,6 +459,15 @@ impl AppService {
                 ),
             ));
         }
+
+        // Release any previously open PDF before checking free RAM and
+        // allocating the new buffer so switching between large PDFs never holds
+        // two documents in memory at the same time.
+        if let Some(prev) = crate::guard(&session.active_pdf).take() {
+            prev.cancel();
+            drop(prev);
+        }
+        check_pdf_memory_budget(size, pyxis_core::kdf::available_memory_kib())?;
 
         let raw = Zeroizing::new(session.container_read(&id)?);
         if session.closed.load(Ordering::SeqCst) {
@@ -1118,5 +1172,20 @@ mod tests {
         too_late.extend_from_slice(b"%PDF-1.7");
         assert!(!has_pdf_header(&too_late));
         assert!(!has_pdf_header(b""));
+    }
+
+    #[test]
+    fn pdf_memory_budget_allows_headroom_and_refuses_low_ram() {
+        assert_eq!(MAX_PDF_BYTES_DESKTOP, 512 * 1024 * 1024);
+        assert_eq!(MAX_PDF_THUMB_BYTES_DESKTOP, 100 * 1024 * 1024);
+        assert_eq!(MAX_PDF_BYTES_ANDROID, 64 * 1024 * 1024);
+
+        // Unknown free RAM (Windows/macOS) falls back to the static ceiling.
+        assert!(check_pdf_memory_budget(400 * 1024 * 1024, None).is_ok());
+
+        // 400 MiB PDF needs 2*400 + 128 = 928 MiB free.
+        assert!(check_pdf_memory_budget(400 * 1024 * 1024, Some(928 * 1024)).is_ok());
+        let err = check_pdf_memory_budget(400 * 1024 * 1024, Some(512 * 1024)).unwrap_err();
+        assert_eq!(err.code, "not-enough-memory");
     }
 }
