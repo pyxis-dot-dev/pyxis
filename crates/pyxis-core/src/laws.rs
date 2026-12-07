@@ -1207,6 +1207,10 @@ proptest! {
         let _ = c.compact(&lock).unwrap();
         drop(c);
         rekey_with_held_options(&lock, &dir, PW, &RekeyOptions::default(), &mut Quiet).unwrap();
+        // Release the exclusive OS lock on `vault.pxh` before reading every
+        // file in the folder (required on Windows where byte-range locks are
+        // mandatory).
+        drop(lock);
 
         let mut secrets: Vec<String> = vec![
             folder.clone(),

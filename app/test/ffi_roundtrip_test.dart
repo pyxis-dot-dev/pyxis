@@ -93,6 +93,11 @@ void main() {
           ),
         );
 
+        // `lock()` clears the picked folder via `forget_picked_folder()`, so
+        // re-select the vault directory before testing re-unlock.
+        final reopenedFolder = await app.selectFolderPath(path: vaultDir.path);
+        expect(reopenedFolder.kind, 'vault');
+
         await expectLater(
           app.unlock(password: 'dart-ffi-test-password'),
           throwsA(
