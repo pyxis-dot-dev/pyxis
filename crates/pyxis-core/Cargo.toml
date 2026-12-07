@@ -20,7 +20,7 @@ polyval = { version = "0.6", features = ["zeroize"] }
 argon2 = { version = "0.5", features = ["std"] }
 chacha20poly1305 = "0.10"
 # HKDF-SHA256 derives a separate AES key for every file (RFC 5869).
-hkdf = "0.12"
+hkdf = "0.13"
 # HMAC-SHA256 for the vault.pxh header MAC. Already in the tree (hkdf uses it).
 hmac = "0.12"
 sha2 = "0.10"
