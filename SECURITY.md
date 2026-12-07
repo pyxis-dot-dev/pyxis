@@ -40,12 +40,13 @@ The current on-disk format is header version 3 and index version 3 in the contai
     and active-content isolation;
   - "Delete originals after import": deleting a file the user didn't choose, deleting an original
     whose vault copy wasn't verified, or following a symlink or hard link out of the chosen files;
-  - the `pyxis://` in-memory `libmpv` stream bridge and the desktop loopback thumbnail server;
+  - the `pyxis://` in-memory `libmpv` stream bridge, the pure-Rust `.avi` RIFF pre-validator, and the
+    desktop loopback thumbnail server;
   - tags (in the container index): reading or forging tags without the key, tags appearing in file names or in
     plain text on disk, or crafted container pages crashing Pyxis or making it destroy data;
   - error messages that reveal a key, a password or decrypted content;
-  - anything that could write plaintext to disk unexpectedly, or expose decrypted data to other
-    programs or web pages.
+  - anything that could write plaintext to disk unexpectedly, leave decrypted screens/dialogs open
+    after vault lock, or expose decrypted data to other programs or web pages.
 
 ## Not considered vulnerabilities (documented limitations)
 
@@ -64,13 +65,16 @@ These are known and described in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md):
   limits against other programs running as you. It is documented as best effort.
 - The app's `settings.json` revealing the path of the last vault folder (documented; can be turned
   off).
-- Auto-lock not running while the computer is asleep or the app is frozen (it locks on the next tick).
+- Auto-lock not running while the computer is asleep or the app is frozen (it locks on the next tick,
+  and Flutter pops all pushed viewer/settings/dialog routes back to the lock screen).
 - Weak passwords being guessable. Only a minimum length of 8 characters is enforced for new
   passwords.
 - Anything requiring malware, admin/root access or physical access to an **unlocked** machine; keys
   or decrypted data reaching swap, hibernation files or crash dumps; decoded textures or buffers
   held in Flutter/GPU or `libmpv` memory until evicted.
-- Other local programs reaching the desktop loopback port without the secret token (they get 404).
+- Other local programs reaching the desktop loopback port without the secret token (missing/wrong
+  token gets `404`; any `Origin` header gets `403` with zero CORS headers; non-`GET`/`HEAD` methods
+  get `405`).
 - Platform and codec issues, such as `libmpv` decoder quirks or untested Windows and macOS desktop
   video paths.
 

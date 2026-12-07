@@ -171,11 +171,12 @@ size is capacity, not the live count).
 
 Do not describe the container as "the folder reveals nothing".
 
-Streaming video keeps the current Range-read path, answering from container
-pages. Encrypted video and image thumbnails are stored inside the container.
-Image previews are written into the same per-entry thumbnail pages the first
-time they are made, and only when reserved slack already allows it (the
-container is not grown just to store a preview).
+Streaming video reads directly from authenticated container pages in memory via
+`libmpv`'s `mpv_stream_cb_add_ro` (`pyxis://`), while desktop `ffmpeg` thumbnailing
+uses the Range-read path over loopback. Encrypted video, PDF, and image thumbnails
+are stored inside the container. Image previews are written into the same per-entry
+thumbnail pages the first time they are made, and only when reserved slack already
+allows it (the container is not grown just to store a preview).
 
 ---
 
@@ -282,7 +283,7 @@ Nonce uniqueness, especially on **rewrites and crash retries**:
   header wraps) or "a per-file `R` plus a chunk counter, and the file is
   never rewritten in place" (entries). AES-256-GCM never uses a random
   12-byte nonce for file data; it derives a per-file key and counts
-  inside it ([FORMAT.md](FORMAT.md) §4.2).
+  inside it ([FORMAT.md](FORMAT.md) §5, §7).
 * A container page *is* rewritten (delete, replace, thumbnail update,
   index update). Each rewrite must use a new `R` or a new HKDF key.
   Include a **generation** counter in the page AAD so an old copy of
@@ -363,15 +364,19 @@ A damaged container can be checked (`pyxis check`) and recovered into a new cont
 
 The playback stack should keep today's contract:
 
-* HTTP/Range (or `pyxis://` Range) decrypts only the requested 64 KiB
-  chunks, with the existing RAM cap for video pieces.
+* `libmpv` streaming (`mpv_stream_cb_add_ro` / `pyxis://`) decrypts only
+  the requested authenticated chunks (≤ 256 KiB per read) straight into
+  memory; desktop `ffmpeg` thumbnailing uses the Range-read path over
+  loopback.
 * Bounded memory: do not load a whole video or a whole container into
   RAM in order to pad it or to seek.
-* No plaintext temporary files for import, thumbnails or playback.
-* Android uses the same reader behind the existing protocol handler.
-  A container is an implementation detail of "open entry id, serve
-  these plaintext bytes". Codec support stays a platform matter
-  ([ROADMAP.md](../ROADMAP.md) known limitations).
+* No plaintext temporary files for import, thumbnails, playback, PDF
+  viewing, or in-vault archive operations.
+* Android uses the exact same `mpv_stream_cb_add_ro` `pyxis://` stream
+  callback in `pyxis-ffi` and direct FFI byte retrieval for images and
+  rendered PDF pages. A container is an implementation detail of "open
+  entry id, serve these plaintext bytes". Codec support stays a platform
+  matter ([ROADMAP.md](../ROADMAP.md) known limitations).
 * Quick unlock (opt-in, Android only): if the user switches it on,
   Pyxis writes `quick.gvq` and `quick.gvs` to the app's private storage
   (`<app data>/quick/<vault id>/`), never into the vault folder (see
@@ -412,7 +417,7 @@ current state. Replacing the whole container with an older copy is
 **not** detected (documented negative test).
 
 Growth and compaction are tested across the core, CLI (`cli_container.rs`),
-and app (`contain.rs`) layers (grow and reopen, crash between extend and
+and service (`crates/pyxis-service/src/contain.rs`) layers (grow and reopen, crash between extend and
 commit, truncated or extended files, growth plans when auto-grow is off,
 auto-grow on add when enabled, shrinking and compaction, and refusal when
 degraded).
@@ -453,10 +458,10 @@ Resolved conservatively by the storage core:
 5. **File name / magic:** `vault.pxc`; superblock `PXSB`; index `PXCI`.
 6. **Dummy rewrite on commit:** no extra dummy pages are rewritten just
    to muddy diffs.
-7. **Empty folders:** the index codec can describe a folder kind; this
-   milestone's public API stores files (and optional thumbnails). The
-   index is the source of truth — so an index-only folder would vanish if the index were lost,
-   same as names of files.
+7. **Empty folders:** stored in the encrypted index as `EntryKind::Folder`
+   (wired across core, CLI `mkdir`, and the Flutter app). The index is the
+   source of truth — so an index-only folder would vanish if the index were
+   lost, same as names of files.
 
 Still open (integration / later revisions):
 
@@ -481,6 +486,7 @@ optional files do not reveal entry counts or names. What a single snapshot still
 change-pattern leakage across snapshots and the fact that whole-container rollback is not detected.
 
 CLI commands create/open/list/add/export/extract/delete, grow, compact,
-and basic app create/unlock/list/import/export/delete and image/video viewing are wired,
-with a crash-safe master-key rekey, and check/recover into a new container. External review is still
-required before production confidence.
+and full app create/unlock/list/import/export/delete, image/video/PDF viewing,
+and in-vault `.zip`/`.7z`/`.rar` archive operations all operate directly on
+container pages, with crash-safe master-key rekey and check/recover into a
+new container. External review is still required before production confidence.

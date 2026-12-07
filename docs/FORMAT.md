@@ -45,10 +45,14 @@ the vault folder (`<app data>/quick/<vault id as 32 hex>/`):
   quick.gvs                 authenticated policy state and counters (section 8)
 ```
 
-Temporary files that may appear:
+Temporary files that may appear in the vault folder:
 - `vault.pxh.pxtmp` (during password change)
 - `<name>.<16 random hex>.pxtmp` (atomic writes)
 - `vault.pxc.rekey`, `vault.pxh.rekey`, `vault.pxc.old`, `vault.pxh.old`, `vault.rekey-commit` (during rekey)
+
+*(Note: when in-vault archive creation or extraction spills past 32 MiB of RAM, `ArchiveScratch`
+writes ephemeral XChaCha20-Poly1305 encrypted `.pyxis-arch-<hex>.tmp` pages inside app-private temp
+storage—never in the vault folder and never in plaintext; see [THREAT_MODEL.md](THREAT_MODEL.md).)*
 
 ---
 
@@ -175,8 +179,10 @@ TLV = type (u16) ‖ length (u32) ‖ value
 ```
 
 Fixed entry fields: id (16), kind (u8: 0 file, 1 empty folder), logical size (u64), name length
-(u16) ‖ UTF-8 relative path, data page count (u32) ‖ `(page index u32, instance 16)` each,
-thumbnail size (u32), thumbnail page count (u32) ‖ `(page index, instance)` each.
+(u16) ‖ UTF-8 relative path (validated by `clean_entry_path`: max 1024 bytes, no `\`, no `.`/`..`
+or empty segments, no control chars, no Unicode BiDi overrides or invisible/BOM characters), data
+page count (u32) ‖ `(page index u32, instance 16)` each, thumbnail size (u32), thumbnail page count
+(u32) ‖ `(page index, instance)` each.
 
 No entry field type is defined yet. Section type `1` is the tags table. A type with the top bit set
 (`0x8000`) is critical: an unknown one is refused as "newer version of Pyxis". Other unknown fields
@@ -276,7 +282,8 @@ Length: 187 bytes. Magic: `PXQU`.
 AAD: `"pyxis/v1/quick-unlock"` ‖ bytes 0..55.
 
 ### 8.2 `quick.gvs`: policy state and counters
-Holds authentication and rate-limiting rules.
+Holds HMAC-SHA256-authenticated quick-unlock policy rules, counters, and timestamps (see
+[BIOMETRIC.md](BIOMETRIC.md) for the full layout and fail-closed rules).
 
 ---
 

@@ -1,8 +1,8 @@
 # Pyxis roadmap
 
-Pyxis is a cross-platform encrypted media vault written in Rust. This document records the goals,
-the fixed design decisions, the current status, the known limitations and the plans. It is updated
-whenever a feature is completed or a decision changes.
+Pyxis is a cross-platform encrypted media and document vault built on a pure-Rust cryptographic core
+and a Flutter desktop & Android UI. This document records the goals, fixed design decisions,
+architecture, current status, known limitations, and backlog.
 
 For an overview, start with the [README](README.md).
 
@@ -12,90 +12,109 @@ For an overview, start with the [README](README.md).
 
 ### Goals
 
-- Encrypt and decrypt files, images and videos with a password.
-- Built-in file browser, image viewer and streaming video player.
+- Encrypt and decrypt files, photos, videos, PDFs, and archives with a password.
+- Built-in file browser, image viewer, PDF reader, streaming video player, and in-vault archive
+  manager.
 - **Decrypted data never written to disk** unless the user explicitly exports it.
 - Each vault chooses its algorithm: XChaCha20-Poly1305 or AES-256-GCM.
-- A versioned format, so new features (like post-quantum key sharing) can be added without breaking existing vaults.
-- Runs on Linux, Windows, then mobile.
-- Free tools and services only.
+- A versioned format, so new features (like post-quantum key sharing) can be added without breaking
+  existing vaults.
+- Runs on Linux, Windows, macOS, and Android using free tools and services only.
 
 ### Non-goals (for now)
 
 - No cloud sync or accounts. The vault is just a folder you can sync yourself.
 - No hand-rolled crypto. Pyxis only combines well-reviewed crates.
-- Not claiming protection against malware on your computer or someone watching your screen.
+- Not claiming protection against malware running as your user or someone watching your screen.
+
+---
 
 ## 2. Fixed decisions
 
 | Area | Decision | Why |
 | --- | --- | --- |
-| Language | Rust | Memory safety, mature cryptography crates |
-| Crypto | RustCrypto crates (`chacha20poly1305`, `aes-gcm`, `hkdf` + `sha2`), `zeroize` | Reviewed, maintained; no custom primitives |
-| Password hashing | Argon2id, parameters stored in the header | Memory-hard; tunable later |
-| Key design | Random master key, wrapped by a key from the password | Changing the password re-wraps 32 bytes instead of re-encrypting everything |
-| File format | Chunked (64 KiB), STREAM-style, per-chunk authentication | Streaming, seeking, tamper and truncation detection |
-| UI | Tauri 2 with plain HTML/JS first | Small, Rust backend, desktop and mobile |
-| Dev setup | Arch Linux for development, Windows for testing and packaging | |
-| Safety rules | `unsafe` forbidden, clippy clean, rustfmt, tests for every format rule | |
+| Core & service | Rust (2024 edition) | Memory safety, mature cryptography crates, zero GC pauses |
+| Crypto | RustCrypto (`chacha20poly1305`, `aes-gcm`, `hkdf`, `sha2`, `argon2`), `zeroize` | Reviewed, maintained; no custom primitives |
+| Password hashing | Argon2id, parameters stored in the header | Memory-hard; tunable presets |
+| Key design | Random 32-byte master key wrapped by a password-derived KEK | Changing the password re-wraps 32 bytes instead of re-encrypting everything |
+| Storage format | Authenticated fixed-size container pages (`vault.pxc`) + header v3 (`vault.pxh`) | Hides file count & individual sizes; streaming random access; tamper detection |
+| UI & bridge | **Flutter** (`app/`, Dart `^3.14.2`) + `flutter_rust_bridge` v2 (`pyxis-ffi`) + `media_kit` (`libmpv`) | Native desktop & Android UI, zero WebView quirks, direct in-memory video callbacks |
+| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`; narrow `unsafe` only in `pyxis-ffi` C-ABI/JNI; Clippy `-D warnings`; `rustfmt`; 14 property-test laws | Minimizes memory-safety attack surface while keeping zero-copy C/JNI interop |
+
+---
 
 ## 3. Architecture
 
 ```text
 pyxis/
   crates/
-    pyxis-core/     crypto + container format (no UI, no direct file-path logic except store.rs)
-      lib.rs        Argon2id key derivation, single-blob encrypt/decrypt
-      vault.rs      header v3 (key slots, TLV extensions, header MAC), algorithms, path validation
-      chunked.rs    chunked authenticated stream, random access reader
-      container.rs  authenticated fixed-size page container (vault.pxc), superblocks, index, CRUD, add_batch
-      container/    grow, compact, mutate, plan, recover, rekey, tests
-      laws.rs       property tests for the ten laws (LAWS.md)
-      store.rs      folder layout on disk (vault.pxh, vault.pxc, .pyxis.lock), atomic writes
-      cipher.rs     algorithms (XChaCha20-Poly1305 / AES-256-GCM), master key, HKDF subkeys
-      ops.rs        file-manager operations: conflicts, move/copy planning, folder markers
-      rekey.rs      shared master-key rotation helpers
-      tags.rs       user tags, encrypted in the container index
-      thumbs.rs     encrypted thumbnail helpers
-      quick.rs      Android quick-unlock blob format (PXQU)
-      single_file.rs standalone PXSF single-file streaming encryption
-      wipe.rs       best-effort wipe of import originals
-      kdf.rs        Argon2 strength presets, floors, benchmark and time estimate
-      problem.rs    plain-language errors with stable codes for the app and the CLI
-    pyxis-cli/      command-line tool (binary `pyxis`)
-    pyxis-app/      Tauri desktop and Android app
-      src/lib.rs        Tauri commands, app state, progress + cancel, pyxis:// registration
-      src/contain.rs    container session, check, recover, grow, compact, media backing
-      src/files.rs      file-manager commands (fm_check / fm_apply / fm_undo / fm_mkdir / fm_delete / fm_export)
-      src/config.rs     settings.json (auto-lock, remember last vault, container grow, wipe/delete)
-      src/panel.rs      Settings, change password, rekey, grow/compact commands, OS drag and drop
-      src/errors.rs     AppError {code, message, hint, detail}: what every command fails with
-      src/tagcmds.rs    tag commands (tags_add / tags_remove / tags_rename / tags_delete)
-      src/strength.rs   Argon2 presets for the page and the off-thread benchmark
-      src/import.rs     plans "Add folder" imports (walks folders, never follows symlinks)
-      src/importer.rs   verified import and best-effort wipe / Android plain delete
-      src/media.rs      pyxis:// image protocol: in-memory decrypt, thumbnails, RAM cache
-      src/video.rs      video over HTTP Range: decrypt only requested chunks, chunk LRU cache
-      src/vidthumb.rs   desktop video thumbnail capture via ffmpeg over loopback (ffprobe for duration when present)
-      src/loopback.rs   locked-down 127.0.0.1 server (thread pool): ffmpeg thumbnails on all desktops; video playback is Linux-only
-      src/platform.rs   desktop vs. Android feature rules
-      src/mobile.rs     Android Storage Access Framework file opening
-      src/picker.rs     Android background-lock guard while system pickers are open
-      src/tree.rs       Android SAF folder-tree walker
-      src/share.rs      Android share-sheet inbox
-      src/relocate.rs   Android sideload vault move
-      src/devicesave.rs Android "Save to device" through system pickers
-      src/watchdog.rs   Android main-thread delay probe for the diagnostics log
-      src/quick/        Android biometric quick-unlock policy, state, Keystore bridge
-      ui/               plain HTML/CSS/JS as ES modules (no framework, no build step)
-      ui-test/          Node unit tests + headless-Chrome UI tests (not shipped)
+    pyxis-core/         cryptography + container format (no UI, unsafe_code = "forbid")
+      lib.rs            Argon2id key derivation, single-blob encrypt/decrypt
+      vault.rs          header v3 (key slots, TLV extensions, header MAC), algorithms, clean_entry_path (incl. BiDi rejection)
+      chunked.rs        chunked authenticated stream, random access reader
+      container.rs      authenticated fixed-size page container (vault.pxc), superblocks, index, CRUD, add_batch
+      container/        grow, compact, mutate, plan, recover, rekey, tests
+      laws.rs           property tests for Laws 1-13 (LAWS.md)
+      store.rs          folder layout on disk (vault.pxh, vault.pxc, .pyxis.lock), atomic writes
+      cipher.rs         algorithms (XChaCha20-Poly1305 / AES-256-GCM), master key, HKDF subkeys
+      ops.rs            file-manager operations: conflicts, move/copy planning, folder markers
+      rekey.rs          shared master-key rotation helpers
+      tags.rs           user tags, encrypted in the container index
+      thumbs.rs         encrypted thumbnail helpers
+      quick.rs          Android quick-unlock blob format (PXQU)
+      single_file.rs    standalone PXSF single-file streaming encryption
+      wipe.rs           best-effort wipe of import originals
+      kdf.rs            Argon2 strength presets, floors, benchmark and time estimate
+      problem.rs        plain-language errors with stable codes for the app and CLI
+    pyxis-cli/          command-line tool (`pyxis`, unsafe_code = "forbid")
+    pyxis-service/      UI-agnostic application service layer (unsafe_code = "forbid")
+      lib.rs            AppService, Session, progress/cancel, safe_file_name_for
+      contain.rs        container session, check, recover, grow, compact, media backing
+      files.rs          file-manager commands (fm_check / fm_apply / fm_undo / fm_mkdir / fm_delete / fm_export)
+      config.rs         settings.json (auto-lock, remember last vault, container grow, wipe/delete)
+      panel.rs          Settings, change password, rekey, grow/compact, OS drag-and-drop
+      errors.rs         AppError {code, message, hint, detail}
+      tagcmds.rs        tag commands (tags_add / tags_remove / tags_rename / tags_delete)
+      strength.rs       Argon2 presets and off-thread benchmark
+      import.rs         "Add folder" planner (walks folders, never follows symlinks)
+      importer.rs       verified import and best-effort wipe / Android plain delete
+      media.rs          in-memory image decrypt, bounded thumbnailer, 48 MiB RAM LRU cache
+      video.rs          authenticated Range-read planning for video streams
+      avi.rs            pure-Rust RIFF/AVI header pre-validator (anti-polyglot / anti-DoS)
+      pdf.rs            pure-Rust hayro PDF viewer & search backend (zero JS/XFA/links)
+      archive/          pure-Rust .zip / .7z / .rar codecs, Zip-Slip/bomb guards, ArchiveScratch encrypted spillover
+      vidthumb.rs       desktop video thumbnail capture via ffmpeg over loopback (optional ffprobe)
+      loopback.rs       locked-down 127.0.0.1 server (ffmpeg thumbnails + fallback; strict 403 on Origin, 405 on OPTIONS)
+      platform.rs       desktop vs. Android feature rules and content:// URI scrubbing
+      providers.rs      host capability traits (paths, picker, events, share, keystore)
+      picker.rs         Android background-lock guard while system pickers are open
+      tree.rs           Android SAF folder-tree walker
+      share.rs          Android share-sheet inbox
+      relocate.rs       Android sideload vault move
+      devicesave.rs     Android "Save to device" through system pickers
+      watchdog.rs       main-thread lag & lifecycle probe for Diagnostics
+      quick/            Android biometric quick-unlock policy, HMAC state, Keystore bridge
+      laws.rs           property tests for Laws 11 & 14 (LAWS.md)
+    pyxis-ffi/          flutter_rust_bridge v2 adapter (narrow unsafe C-ABI / JNI boundary)
+      api.rs            PyxisHandle FFI methods & lifecycle
+      dto.rs            serializable DTOs & MediaBytes
+      mpv_stream.rs     direct in-memory libmpv mpv_stream_cb_add_ro callbacks (`pyxis://`)
+      android_jni.rs    direct Rust <-> Kotlin JNI for Keystore & SAF file descriptors
+      providers.rs      desktop & Android HostProviders wiring
+  app/                  Flutter desktop & Android app
+    lib/                Dart UI (auth, browser, viewer, pdf_viewer, player, archive, container, settings, diagnostics)
+    test/               Flutter widget, unit, invariant, and live-FFI integration tests
+    android/            directly owned Kotlin & Gradle Android project (MainActivity, QuickUnlockPlugin, PyxisBridge)
+    linux/, windows/, macos/  directly owned desktop Flutter runners
 ```
 
 Rules:
 
-- Crypto code lives only in `pyxis-core`. The CLI and app are thin.
-- The UI never receives keys or chooses file paths; Rust opens file pickers and holds the key.
-- Every new format feature gets a version/algorithm id and tests for tampering.
+- Crypto code lives only in `pyxis-core`. The CLI, service, and UI are cleanly layered.
+- The Flutter UI never receives master or file keys; Rust holds the session and opens native pickers.
+- Every new format feature gets a version/algorithm id, `docs/FORMAT.md` updates, and tamper tests.
+
+---
 
 ## 4. The vault format (current: header version 3)
 
@@ -115,26 +134,29 @@ vault-folder/
                      pages 2..N: encrypted logical index (PXCI) and data pages
 ```
 
-**Algorithms** (chosen per vault at creation, can't change later; the id is in the header):
+**Algorithms** (chosen per vault at creation; authenticated in the header):
 
 | id | Algorithm | Wrap nonce (password slot body 29..53, header 67..91) | Per-page key |
 | --- | --- | --- | --- |
 | 1 | XChaCha20-Poly1305 (default) | random 24 bytes | `HKDF-SHA256(ikm = master, salt = R, info = "pyxis/v1/container-page" ‖ 1 ‖ context)` |
 | 2 | AES-256-GCM | random 12 bytes ‖ 12 zero bytes | `HKDF-SHA256(ikm = master, salt = R, info = "pyxis/v1/container-page" ‖ 2 ‖ context)` |
 
-Both algorithms use the same page envelope: a 16-byte random salt `R` in the clear followed by AEAD ciphertext and 16-byte tag. The nonce is all zeros (fresh `R` on every write).
+Both algorithms use the same page envelope: a 16-byte random salt `R` in the clear followed by AEAD
+ciphertext and 16-byte tag. The nonce is all zeros (fresh `R` on every write).
 
-Entry names are validated by `vault::clean_entry_path`:
-no empty parts, no leading `/`, no `.`/`..` parts, no backslashes or control characters, max 1024 bytes.
+Entry names are validated by `vault::clean_entry_path`: no empty parts, no leading `/`, no `.`/`..`
+parts, no backslashes, no control characters, no Unicode BiDi overrides or invisible/BOM characters,
+max 1024 bytes.
 
 What this protects: contents, file names, integrity, ordering, truncation, swapping pages or slots.
-What it does **not** hide: reserved capacity, file timestamps of the container. The full,
-byte-level spec is [docs/FORMAT.md](docs/FORMAT.md); attacks and leaks are in
-[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+What it does **not** hide: reserved capacity, file timestamps of the container. See
+[docs/FORMAT.md](docs/FORMAT.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+
+---
 
 ## 5. Status
 
-Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimental (off by default)
+Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimental
 
 ### Implemented
 
@@ -153,98 +175,93 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 - ✅ Encrypted tags in the container index, carried through renames, copies, rekeys, and recovery.
 - ✅ Argon2id strength presets (Low 19 MiB/2, Balanced 64 MiB/3 default, High 256 MiB/3, Paranoid
   1 GiB/4) with floors for new settings and a measured time estimate.
-- ✅ Single-file streaming encryption (`PXSF`, both algorithms).
-- ✅ Best-effort wipe of originals after a verified import (`wipe.rs`).
-- ✅ Plain-language errors with stable codes (`problem.rs`) shared by the CLI and the app.
-- ✅ A minimum length of 8 characters for new passwords (`MIN_PASSWORD_CHARS`); opening never checks
-  it.
+- ✅ Single-file streaming encryption (`PXSF`, both algorithms) and best-effort wipe of import originals
+  (`wipe.rs`).
+- ✅ Plain-language errors with stable codes (`problem.rs`), minimum 8-character rule for new
+  passwords (`MIN_PASSWORD_CHARS`), and Unicode BiDi/invisible-character rejection in
+  `clean_entry_path`.
 
 #### Command line (`crates/pyxis-cli`)
 
-- ✅ `create` (with `--algorithm`, `--strength`, `--pages`, `--page-size`), `info`, `add` (with
-  `--wipe-originals`, `--auto-grow`), `list` (with `--tag`), `extract`, `export`, `mkdir`, `mv`
-  (with `--auto-grow`), `cp` (with `--auto-grow`), `rm`, `tag`, `passwd` (with
-  `--strength`), `rekey`, `grow`, `compact`, `check`, `recover`, `encrypt`, `decrypt`; progress bars;
-  `--password-stdin` for scripts. Errors are printed as "Error / What to do / Details (code)".
+- ✅ `create` (`--algorithm`, `--strength`, `--pages`, `--page-size`), `info`, `add`
+  (`--wipe-originals`, `--auto-grow`), `list` (`--tag`), `extract`, `export`, `mkdir`, `mv`
+  (`--auto-grow`), `cp` (`--auto-grow`), `rm`, `tag` (`add`/`remove`/`list`/`rename`/`delete`),
+  `passwd` (`--strength`), `rekey`, `grow`, `compact`, `check`, `recover`, `encrypt`, `decrypt`;
+  progress bars; `--password-stdin` for scripts.
 
-#### Desktop app (`crates/pyxis-app`, Tauri 2, plain HTML/CSS/JavaScript)
+#### Desktop & cross-platform app (`app/`, `crates/pyxis-service`, `crates/pyxis-ffi`)
 
-- ✅ **Browser:** breadcrumbs, folder tree side panel (ARIA tree, virtualised rows, resizable), grid
-  and list views, natural sorting, search in a folder or the whole vault, rubber-band selection,
-  drag feedback, a layout that keeps the toolbar and selection bar in place and moves secondary
-  buttons into a "More" menu below 900 px. On the desktop, folders with more than 120 items use a
-  windowed (virtualized) grid or list; smaller folders, and the Android grid, are built in steps
-  (60 items first, then 24 at a time).
-- ✅ **Images:** the `pyxis://` protocol decrypts in memory only (strict ids, 401 when locked, 100 MiB
-  cap, image allowlist without SVG, `no-store`, `nosniff`, at most 3 decodes at once); thumbnails
-  are decoded with limits and kept in a 48 MiB RAM-only cache that is dropped on Lock. Viewer with
-  zoom, pan, fit/1:1/fill, rotate, fullscreen, info panel, preloading and a configurable slideshow.
-- ✅ **Video:** HTTP Range streaming that decrypts only the requested chunks (an 8 MiB RAM-only chunk
-  cache). On Linux, WebKitGTK only plays http(s) URLs, so a locked-down loopback server on 127.0.0.1
-  feeds the `<video>` element (random port, a 256-bit token per unlock compared in constant time,
-  strict Host and Origin checks, CORS headers only for the app page so a canvas can grab a
-  video thumbnail, GET/HEAD/OPTIONS, connection limits, stopped on Lock). The
-  element always has `loop` set because WebKitGTK otherwise buffers the decrypted video to
-  `/var/tmp`; "Loop off" is implemented by the player. Desktop video thumbnails are grabbed with
-  the system `ffmpeg` over the same loopback server (a per-video token, valid at most 3 minutes
-  and revoked after the grab). If `ffprobe` is also on `PATH`, it is used to pick a better
-  thumbnail timestamp; without it, fixed seek points are tried, and a missing `ffprobe` is looked
-  up again later. The request header has a 10-second overall deadline. Details:
-  threat model §3.
-- ✅ **File manager:** selection, context menu, rename, new folder, move and copy (drag and drop, cut
-  and paste, "Move to…"), conflict dialog, duplicate, delete with a list of what goes, undo of the
-  last instant move, export of files, folders and selections.
-- ✅ **Tags:** add and remove on selected files, chips, a tag browser (cloud, search, all/any
-  matching), "Manage tags" for renaming and deleting.
-- ✅ **Settings & container tools:** auto-lock (idle time, warning, optional lock when hidden),
-  remembering the last vault (path only), container growth preference (ask first or auto-grow),
-  manual `Grow…` and `Compact…` in About, `Check` and `Recover to new container…` for degraded or
-  damaged containers, change password (optionally followed by a rekey), rekey with progress and
-  Cancel until commit, "Delete originals after import", keyboard shortcuts, and About. Stored by
-  Rust in a versioned `settings.json` (mode 0600, atomic writes).
-- ✅ **Import:** files, folders (symlinks skipped, depth limit) and drag and drop, with progress and
-  Cancel; partial entries are removed.
-- ✅ **Errors and accessibility:** `{code, message, hint, detail}` errors with folded technical details;
-  serious errors in an alert box; accessible names on every icon button, "Skip to files", focus
-  management, 3:1 control contrast, reduced-motion support and axe-core checks in the UI tests.
+- ✅ **Browser:** adaptive `AppBar` + sidebar/drawer (`Folders` & `Tags` tabs), breadcrumbs, lazy
+  `GridView.builder` and `ListView.separated` views, natural sorting, vault/folder search, grid
+  density pinch / `Ctrl+Scroll` (`1..5` columns), mouse marquee selection, `Ctrl/⌘+click` and
+  `Shift+click` selection.
+- ✅ **In-memory image viewer:** raw decrypted bytes returned over FFI (100 MiB cap, SVG/HTML
+  refused, bounded 48 MiB RAM thumbnail LRU cache cleared on Lock, max 3 concurrent decodes). Zoom,
+  pan, rotate, info panel, and slideshow.
+- ✅ **In-memory video player (`media_kit` / `libmpv`):** direct `mpv_stream_cb_add_ro` (`pyxis://`)
+  C-ABI streaming reading ≤ 256 KiB authenticated chunks straight from `pyxis-core` into `libmpv`
+  RAM (zero temp files, zero sockets for primary playback). Pure-Rust `.avi` RIFF header
+  pre-validator (`avi.rs`), per-file demuxer pinning, `libmpv` disk-cache/script hardening, and
+  in-player frame capture for thumbnails. Desktop `ffmpeg` thumbnailing (optional `ffprobe`) uses a
+  locked-down `127.0.0.1` loopback server (256-bit token, strict `Origin → 403` with zero CORS,
+  `OPTIONS → 405`, stopped on Lock).
+- ✅ **Pure-Rust in-vault PDF viewer (`hayro`):** renders pages to PNG in Rust memory (`Zeroizing`
+  buffer, raw PDF bytes never cross into Dart), Page-1 encrypted gallery thumbnails, password-protected
+  PDF support, dark-mode invert, in-vault text search, size/page/pixel caps, zero JS/XFA/external
+  links.
+- ✅ **Pure-Rust in-vault archive manager (`.zip`, `.7z`, `.rar`):** inspect, compress, and extract
+  password-protected ZIP (WinZip AES-256), 7z (LZMA2 + AES-256, encrypted headers), and RAR5
+  (AES-256, encrypted headers) inside the vault. Hybrid `Zeroizing` RAM (≤ 32 MiB) + ephemeral
+  XChaCha20-Poly1305 encrypted scratch spillover (`0o600`, unlinked on drop), Zip-Slip/symlink/special-node
+  skipping, entry-count/depth/size/ratio/decoder-memory caps, and post-commit cleanup.
+- ✅ **File manager & tags:** new folder, rename, move, copy, delete with affected-item summary,
+  conflict resolution (replace / keep both / skip), toast Undo for the last instant move/rename,
+  safe export, and vault-wide tag add/remove/rename/delete.
+- ✅ **Settings, lock safety & container tools:** auto-lock (`IdleController`), optional lock on
+  minimize/background, automatic route-popping on lock (`popUntil` clears viewers, settings, and
+  dialogs), optional "Remember last vault" (path only in `settings.json`, mode `0600`), container
+  growth preference, Vault Info & Maintenance (`Grow`, `Compact`, `Check`, `Recover`), change
+  password (with optional rekey), standalone rekey, optional best-effort wipe, and in-memory
+  Diagnostics log.
 
-#### Android (🚧 experimental; [docs/ANDROID.md](docs/ANDROID.md))
+#### Android (🧪 experimental; [docs/ANDROID.md](docs/ANDROID.md))
 
-- ✅ Platform rules in Rust (`src/platform.rs`): no overwrite-wipe and no desktop Export (Save to
-  device through Android's pickers instead), no Paranoid preset, a free-memory check before unlock,
-  lock when the app goes to the background (with a guard while a system picker or the All files
-  access screen is open). Sideload builds allow vaults anywhere via All files access
-  (`MANAGE_EXTERNAL_STORAGE`) and can Move a vault; Play Store builds keep vaults in app-private
-  storage only.
-- ✅ Hardening patches (`FLAG_SECURE`, `allowBackup="false"`, backup and data-extraction rules that
-  exclude everything), a phone-first UI ([docs/MOBILE-UI.md](docs/MOBILE-UI.md)), Add folder through
-  the Storage Access Framework, the share sheet, and an optional plain delete of originals
-  (including `MediaStore.createDeleteRequest` for Gallery photos on Android 11+).
-- ✅ Quick unlock with biometrics (off by default, Android 9+; [docs/BIOMETRIC.md](docs/BIOMETRIC.md)).
-  Quick-unlock files live in app data (`<app data>/quick/<vault id>/`).
+- ✅ Platform rules in Rust (`crates/pyxis-service/src/platform.rs`): no overwrite-wipe, no desktop
+  Export (**Save to device** through Android pickers instead), no Paranoid preset, pre-unlock
+  free-memory check, background lock via Flutter `WidgetsBindingObserver` (with picker guard).
+  Sideload builds allow vaults anywhere via `MANAGE_EXTERNAL_STORAGE` and vault Move; Play Store
+  release builds keep vaults in app-private storage only.
+- ✅ Hardening (`FLAG_SECURE` before `super.onCreate`, `allowBackup="false"`, restrictive backup and
+  data-extraction rules, zero `INTERNET` permission), adaptive Flutter phone UI
+  ([docs/MOBILE-UI.md](docs/MOBILE-UI.md)), SAF folder import, share-sheet intake, and optional plain
+  delete of originals (including `MediaStore.createDeleteRequest` on Android 11+).
+- ✅ Quick unlock with biometrics (off by default, Android 9+; [docs/BIOMETRIC.md](docs/BIOMETRIC.md)),
+  communicating directly over Rust ↔ Kotlin JNI (`QuickUnlockPlugin.kt` ↔ `android_jni.rs`) so
+  secrets never enter the Dart VM heap.
 
 #### Testing and CI
 
-- ✅ Rust unit and integration tests (tamper tests for both algorithms, simulated crashes for rekey
-  and the move journal, a reference vault fixture that must open and re-encrypt byte for byte),
-  property tests for the ten laws in [LAWS.md](LAWS.md) (`proptest`; `PYXIS_LAWS_CASES` raises the
-  case count), Node tests for the page logic, headless-Chrome UI scenarios with a mock backend
-  ([crates/pyxis-app/ui-test/README.md](crates/pyxis-app/ui-test/README.md)).
-- ✅ GitHub Actions: fmt, clippy `-D warnings`, tests and Node tests on Ubuntu and Windows, the UI
-  scenarios on Ubuntu, a non-blocking Android `cargo check`, weekly `cargo audit`, Dependabot, actions
-  pinned to commit hashes, read-only tokens. Rust and pip caches, cancel-in-progress on a new push,
-  and the workflow skipped for docs-only changes. `release-build.yml` builds unsigned desktop
-  installers on demand, and `android-apk.yml` builds a signed Android APK on demand.
+- ✅ **523 Rust tests** across `pyxis-core`, `pyxis-cli`, `pyxis-service`, and `pyxis-ffi`, including
+  all **14 property-test laws** in [LAWS.md](LAWS.md) (`proptest`, configurable via
+  `PYXIS_LAWS_CASES`), `format_doc` spec-contract tests, crash-recovery simulations, hostile
+  ZIP/7z/RAR/AVI/PDF tests, and C-ABI null/tamper/use-after-drop tests for `mpv_stream.rs`.
+- ✅ **Flutter test suite** (`app/test/`): `flutter analyze` + widget, controller, static security
+  invariant (`security_and_invariants_test.dart`), PDF/archive UI, media pipeline, and live-FFI
+  round-trip tests (`ffi_roundtrip_test.dart`).
+- ✅ **GitHub Actions:** `ci.yml` runs Rust fmt/clippy/tests on Ubuntu, Windows, and macOS, Flutter +
+  Live FFI on Linux, and a blocking **Android Rust FFI check** (`aarch64-linux-android`). Weekly
+  `cargo audit`, Dependabot, commit-pinned actions, read-only tokens, plus manual `release-build.yml`
+  and `android-apk.yml` workflows.
 
 ### Performance
 
-Measured on an 8-core Intel Xeon with AES-NI, an SSD and a warm file cache.
+Measured on an 8-core Intel Xeon with AES-NI, an SSD, and a warm file cache.
 
 Ciphers (`cargo run --release -p pyxis-core --example cipher_throughput`, 256 MiB in 64 KiB chunks):
 XChaCha20-Poly1305 ≈ 770 MiB/s encrypt and 700 MiB/s decrypt; AES-256-GCM ≈ 900 and 800 MiB/s. Both
 are far faster than disks or video playback need, so XChaCha20-Poly1305, which is fast without
 hardware support, is the default. The `aes` crate uses AES-NI when available and constant-time
-software otherwise; on ARM it uses the ARMv8 AES instructions only when built with
+software otherwise; on ARM it uses ARMv8 AES instructions when built with
 `RUSTFLAGS="--cfg aes_armv8"`.
 
 ### Planned
@@ -253,188 +270,159 @@ software otherwise; on ARM it uses the ARMv8 AES instructions only when built wi
 
 - ⬜ Independent external security review before claiming production security confidence.
 
-#### Windows testing and packaging 🚧
+#### Windows & macOS runtime verification 🚧
 
-- ⬜ Run the Windows code paths for real: the wipe without hard-link counts or folder fsync, read-only
-  files, file locking during renames and deletes, WebView2. So far they are only type-checked
-  (`cargo clippy --target x86_64-pc-windows-msvc`) and covered by CI tests.
-- ⬜ Try the Windows installers by hand (WebView2, SmartScreen warning, video playback).
-- Signed installers are not free, so builds stay unsigned; the SmartScreen warning is documented.
+- ⬜ Verify Windows and macOS Flutter desktop bundles on real hardware (video playback via `libmpv`,
+  drag-and-drop, best-effort wipe without hard-link counts/folder fsync on Windows, file locking
+  during renames/deletes).
+- Signed installers are not free, so CI bundles remain unsigned; SmartScreen / Gatekeeper warnings
+  are documented.
 
 #### App
 
-- ⬜ Multi-step undo (currently only the last instant move or rename).
-- ⬜ Archive import (ZIP, 7z, and RAR if a suitable library exists): stream each
-  extracted file straight into vault encryption with no plaintext temporary
-  files, keep the archive's folder structure as entry prefixes, and refuse path
-  traversal, symlinks and archive bombs (limits on entry count, total
-  uncompressed size and compression ratio). Which formats and crates to use —
-  and whether a license-compatible RAR implementation is available — still
-  needs evaluation; this does not assume a free RAR decoder exists. Separate
-  from exporting a whole vault as one archive file (see section 7).
+- ⬜ Multi-step undo (currently single-step toast Undo for the last instant move or rename).
+- ⬜ Expanded browser keyboard shortcuts (e.g., `F2` rename, `Delete`, arrow navigation, `Ctrl+Z`
+  undo) and drag-to-move onto folders in Flutter.
 
 #### Android
 
-- ⬜ Try quick unlock on more phones (checklist in [docs/BIOMETRIC.md](docs/BIOMETRIC.md) §5),
-  including one with StrongBox.
-- ⬜ Try the phone UI on more phones (checklist in
-  [crates/pyxis-app/ui-test/README.md](crates/pyxis-app/ui-test/README.md) §13): Back, gestures,
-  keyboard, safe areas, large fonts.
-- ⬜ Check the Kotlin bridge, share-sheet cold and warm starts and delete per provider on more phones
-  (see [docs/ANDROID.md](docs/ANDROID.md)). (`gen/android` is already committed.)
-- ✅ Save to device through Android's "Save as" and folder pickers (files and folders; test on a phone).
-- iOS needs a Mac and a paid developer account, so it is out of scope while the project uses free
+- ⬜ Test quick unlock across more devices (including StrongBox hardware; see
+  [docs/BIOMETRIC.md](docs/BIOMETRIC.md) §5).
+- ⬜ Test the adaptive Flutter phone UI, Kotlin bridge, share-sheet cold/warm starts, and per-provider
+  deletion across more Android versions and OEMs (see [docs/ANDROID.md](docs/ANDROID.md)).
+- iOS requires a Mac and a paid developer account, so it is out of scope while the project uses free
   tools only.
+
+---
 
 ## 6. Known limitations
 
-- **Undo** covers only the last move/rename in the same session (not copies or deletes).
-- **Copies run without progress or cancel.** Export and rekey have progress and cancel.
-- **Drag and drop inside the window is untested on Windows** (WebView2 with Tauri's native drop handler
-  may not deliver HTML5 drags); Cut/Paste, "Move to…" and the context menu work everywhere.
-- **Duplicate names are allowed when importing.** Importing the same file twice creates two entries with
-  the same path (the file manager itself refuses clashes or asks).
-- **The webview's memory can't be wiped from Rust.** While an image is shown, the webview holds the decrypted
-  bytes and decoded pixels in its own memory. Pyxis clears every `src` on close and Lock so it *can* free them,
-  and sends `Cache-Control: no-store`, but it can't control webview internals (memory caches, GPU textures, swap).
-- **Thumbnails** live only in RAM (48 MiB cache) and are dropped on Lock, with encrypted thumbnails
-  persisted inside `vault.pxc` when slack allows; each displayed thumbnail is copied into the webview
-  like any other image.
-- **SVG is intentionally unsupported** (SVG files can contain scripts). HEIC is not supported either.
-- **The container index lives in RAM while unlocked** (names and sizes, like the page's list). Its
-  plaintext is not in a `Zeroizing` buffer after parsing (`String`s); it's dropped on Lock.
-- **Container writes need a writable vault folder.** A degraded container (one superblock invalid) opens
-  read-only until recovered with `recover`.
-- **Whole-container rollback is not detected.** Restoring an older `vault.pxc` restores its older
-  entries and tags without a warning. Tags can't be read or forged without the key. Emoji joined with
-  a zero-width joiner are refused in tags.
-- **Big vaults rewrite the logical index (`PXCI`)** on each commit inside `vault.pxc`.
-- **Images over 100 MiB** aren't shown (export them instead). Very large dimensions (over 20000 px) get no thumbnail.
-- **Video codecs depend on the system.** On Linux, WebKitGTK plays what your GStreamer plugins decode: VP9/Opus
-  WebM and Theora work out of the box; H.264/AAC MP4 needs `gst-libav` (Arch: `sudo pacman -S gst-libav
-  gst-plugins-bad gst-plugins-good`). The AppImage carries its own GStreamer plugins (built on Ubuntu,
-  `bundleMediaFramework`), so it plays what those decode; not yet tested on Arch. Windows (WebView2) plays
-  roughly what Edge plays. No transcoding.
-- **Windows/macOS video is untested.** They use `pyxis://` (`http://pyxis.localhost` on Windows) with Range requests;
-  WebView2 might also treat a capped 206 differently or cache media; this needs checking (see "Planned").
-- **The temp-file fix relies on WebKit internals** (no download buffering for looping media). A future
-  WebKitGTK could change that; re-check after updates with the manual check in
-  [crates/pyxis-app/ui-test/README.md](crates/pyxis-app/ui-test/README.md) §6 (`/proc/<pid>/fd`).
-- **Closing an H.264 video can freeze the page for a few seconds** (seen with gst-libav 1.26 and software
-  rendering: `pause()` blocks inside GStreamer). The viewer hides first so it looks closed at once.
-- **The loopback server is reachable by other programs of the same user** (any local process can connect to
-  127.0.0.1), but they need the 256-bit token, which only the app's page receives. Local malware running as you could
-  read it from memory anyway. Loopback traffic is unencrypted but only root can sniff it.
-- **Decrypted video passes through the webview's memory** (and GStreamer's buffers); Pyxis can't wipe those.
-- **Video thumbnails need `ffmpeg` on desktop.** Without it the ▶ tile is kept. `ffprobe` is optional
-  (better seek points when present). Android grabs a frame in the webview instead.
-
+- **Undo** covers only the last instant move/rename in the same session (via the toast Undo button,
+  not copies or deletes).
+- **Copies run without progress or cancel.** Import, export, archive operations, and rekey have
+  progress and cancel.
+- **Duplicate names are allowed when importing.** Importing the same file twice creates two entries
+  with the same path (the file manager itself refuses clashes or asks).
+- **Flutter/GPU and `libmpv` memory cannot be zeroized from Rust.** While media is displayed,
+  decoded pixels and video frames live in Flutter's `ImageCache`, GPU textures, or `libmpv` decoder
+  buffers. Pyxis wipes its own Rust `Zeroizing` buffers and Dart `Uint8List` LRU caches (`MediaMemoryCache`,
+  `PdfPageByteCache`) on eviction and Lock, and clears Flutter's `ImageCache`, but cannot control OS
+  swap, hibernation files, or driver/GPU internals.
+- **SVG is intentionally unsupported** (SVG can carry scripts). HEIC viewing is not supported.
+- **The container index lives in RAM while unlocked** (`String`s in memory, dropped on Lock).
+- **Container writes need a writable vault folder.** A degraded container (one superblock invalid)
+  opens read-only until recovered with `recover`.
 - **No vault-wide rollback protection.** Every container page and superblock is authenticated, so
-  tampering is detected, but rolling the entire `vault.pxc` back to an older copy is not detected
-  (see the threat model).
-- **A copy of `vault.pxh` made before `passwd` still opens with the previous password** (the master key stays
-  the same).
-  Mitigated by `rekey`, which only protects what is in the vault **after** it runs: snapshots of
-  `vault.pxc` and `vault.pxh` copied before the rekey stay readable with the earlier header and password,
-  data already decrypted can't be taken back, and earlier ciphertext may survive in backups, sync history
-  and on the disk itself (no secure delete). Rekey keeps the password, so if the CURRENT password leaked,
-  run `passwd` and then `rekey`.
-- **A rekey must not run while the vault is used elsewhere** (guarded by `.pyxis.lock` on local
-  filesystems; do not mutate the same synced folder concurrently from two machines).
-- **Minimum password length is only 8 characters** and only length is checked (no strength meter, no
-  dictionary check). Existing vaults and files with shorter passwords still open, by design.
-
-- **"Delete originals" is best effort.** On SSDs, journaling or copy-on-write filesystems, snapshots,
-  backups, cloud sync and trash folders copies can survive; Pyxis doesn't detect sync or trash folders.
-  Without `O_NOFOLLOW` (no `unsafe`) symlink safety is lstat + an identity check of the opened file;
-  other programs running as you can still race it. Windows paths (no hard-link count, no folder
-  fsync) are untested. See `docs/THREAT_MODEL.md`.
-- **Quick unlock (Android) is weaker than the password by design**: it relies on the phone's
-  biometric sensor and Keystore. Root can roll its counter file back; a PIN changed to another PIN
-  isn't noticed; a password change switches it off (switch it on again); Android 9+ only; tested on
-  one phone so far. See `docs/BIOMETRIC.md`.
-- **Opening a second vault on Android after locking the first** can stay on the loading empty state
-  until the app is restarted.
-- **File locking and rename on an exFAT SD card are unverified.**
+  tampering is detected, but replacing the entire `vault.pxc` with an older copy is not detected.
+  Emoji joined with a zero-width joiner are refused in tags.
+- **Big vaults rewrite the logical index (`PXCI`)** on each commit inside `vault.pxc`.
+- **Size caps:** Images over 100 MiB aren't shown inline (export instead); very large dimensions
+  (> 20,000 px) get no thumbnail; PDFs are capped at 100 MiB desktop / 64 MiB Android and 5,000 pages.
+- **Video playback & loopback server:** Primary playback uses `media_kit` (`libmpv`) with in-memory
+  `mpv_stream_cb_add_ro` (`pyxis://`) and zero sockets. The desktop loopback server (`127.0.0.1`) is
+  only used for optional `ffmpeg` thumbnailing (and as a fallback if `mpv_stream_cb_add_ro` fails);
+  it requires a 256-bit constant-time token, rejects any `Origin` with `403` (zero CORS), rejects
+  non-`GET`/`HEAD` with `405`, and stops on Lock. Local malware running as your user is out of scope.
+- **Video thumbnails on desktop** use optional `ffmpeg` (and `ffprobe` when present); without it,
+  video tiles keep the ▶ icon or can be captured manually from inside the video player.
+- **A copy of `vault.pxh` made before `passwd` still opens with the previous password** (the master
+  key stays the same). Run `rekey` to replace the master key for future commits; snapshots copied
+  before the rekey remain readable under the old header and password.
+- **Concurrent access:** `.pyxis.lock` prevents two local writers; do not mutate the same synced
+  vault concurrently from two machines.
+- **Minimum password length is 8 characters** (no strength meter or dictionary check). Existing
+  vaults with shorter passwords still open.
+- **"Delete originals" is best effort** on SSDs, CoW/journaling filesystems, snapshots, backups,
+  cloud sync, and trash folders. Windows wipe paths are untested on hardware.
+- **Quick unlock (Android) is weaker than the password by design:** it relies on the device's
+  biometric sensor and Keystore, root can roll its counter file back, a password change turns it off,
+  and it requires Android 9+. See [docs/BIOMETRIC.md](docs/BIOMETRIC.md).
+- **File locking and rename on exFAT SD cards** are unverified.
 - **Header version 2 vaults** (pre-release test vaults) no longer open. Index v1/v2 still upgrade to
   v3.
+
+---
 
 ## 7. Feature backlog (ideas, not committed)
 
 Status key: 💭 idea, not committed.
 
-- 💭 **Post-quantum key sharing (ML-KEM)**: share a vault with another person without sharing the password. Format version bump plus a new "key slot" section in the header (several ways to unlock the same master key).
-- 💭 **Key files / hardware keys** as a second factor (a key slot using a key file or a YubiKey HMAC).
-- 💭 **Recovery key**: a printable one-time recovery code stored as another key slot.
+- 💭 **Post-quantum key sharing (ML-KEM):** share a vault without sharing the password via a new key
+  slot type.
+- 💭 **Key files / hardware keys** as a second factor (key file or YubiKey HMAC key slot).
+- 💭 **Recovery key:** a printable one-time recovery code stored as another key slot.
 - 💭 **Duress / hidden vault** (plausible deniability). Hard to do honestly; study first.
 - 💭 **Import/export whole vault** as a single archive file.
-- 💭 **Audio player and PDF/text viewer.**
-- 💭 **Sync-friendly design**: tolerate the same vault edited on two devices (conflict handling).
-- 💭 **Memory locking** (`mlock`) of the master key. Needs `unsafe` or a vetted crate, so decide deliberately.
+- 💭 **Audio player and plain-text viewer.** (In-vault PDF viewing and `.zip`/`.7z`/`.rar` archive
+  management are already implemented.)
+- 💭 **Sync-friendly design:** tolerate the same vault edited on two devices (conflict handling).
+- 💭 **Memory locking (`mlock`)** of the master key.
+
+---
 
 ## 8. Security checklist (re-checked for every change)
 
-- [ ] No nonce is ever reused with the same key (tests prove uniqueness rules).
-      Container pages: fresh 16-byte random salt `R` per write with HKDF-derived page key and zero nonce
-      (each key encrypts one envelope). Single files (`PXSF`): id 1 uses 16-byte prefix ‖ chunk counter;
-      id 2 derives a per-file HKDF key with chunk counters. Header wraps: fresh salt/KEK per wrap.
-- [ ] Key separation: every key has its own HKDF label (`pyxis/v1/header-mac`, `pyxis/v1/container-page`,
-      `pyxis/v1/entry-subkey/aes-256-gcm`, `pyxis/v1/single-file`, `pyxis/v1/quick-unlock`); the KEK only wraps.
-- [ ] The algorithm id is authenticated (header AAD) and checked against every file before decrypting.
-- [ ] Every ciphertext is authenticated, including headers, names, chunk order and the last chunk.
-- [ ] No decrypted data written to disk except explicit export (watch caches, thumbnails, temp files, swap, crash dumps).
-      Images are served from memory via `pyxis://` with `no-store`. Encrypted thumbnails may persist
-      in `vault.pxc`; they are never written to disk in plaintext. Displayed thumbs also live in a
-      RAM cache that is dropped on Lock.
-      Video: no temp files from Pyxis; WebKitGTK's own `/var/tmp/WebKit-Media-*` buffering is avoided (always-loop),
-      re-check after WebKitGTK updates.
-- [ ] Local servers (Linux video): 127.0.0.1 only, secret token, Host/Origin checks, CORS only for the app page, stopped on Lock.
-- [ ] Keys and passwords live in `Zeroizing` wrappers and are dropped as early as possible.
-- [ ] Untrusted input (headers, ids, sizes, file names) is validated before use; limits stop huge allocations.
-- [ ] Errors do not leak whether the password or the file was wrong.
-- [ ] The UI cannot choose paths, never receives keys, and renders decrypted names as text only.
-- [ ] Anything served to the webview is whitelisted by type (no SVG/HTML), size-capped, and refused when locked.
-- [ ] Entry names are validated (`clean_entry_path`) so a name can never become a path that escapes a folder.
-- [ ] Dependencies are minimal and audited (`cargo audit` runs in CI weekly; `cargo deny` is not set up).
-- [ ] Format changes bump the version; header v2 is no longer opened (pre-release test vaults).
-      Index v1/v2 still upgrade to v3.
-- [ ] Every key has its own HKDF label (page keys, subkeys); no key is used for two purposes.
-- [ ] Every write of a standalone file (vault.pxh) is atomic: temp + fsync + rename (+ folder fsync),
-      and no temp file survives a failed write.
-- [ ] Multi-file operations (rekey) have one atomic commit point and a recovery rule for every crash
-      point, tested by simulated crashes; recovery needs no password and is safe to repeat.
-- [ ] New passwords go through `new_password_ok` (`MIN_PASSWORD_CHARS`); opening never re-checks them.
-- [ ] Nothing derived from secrets is written in the clear (index plaintext, names, sizes) and container
-      capacity is padded in fixed buckets.
+- [ ] No nonce is ever reused with the same key (enforced by Law 4).
+- [ ] Key separation: every key has its own HKDF label (`pyxis/v1/header-mac`,
+      `pyxis/v1/container-page`, `pyxis/v1/entry-subkey/aes-256-gcm`, `pyxis/v1/single-file`,
+      `pyxis/v1/quick-unlock`); the KEK only wraps.
+- [ ] The algorithm id is authenticated (header AAD) and checked before decrypting.
+- [ ] Every ciphertext is authenticated, including headers, names, chunk/page order, and EOF.
+- [ ] No decrypted data written to disk except explicit export (or encrypted `ArchiveScratch`
+      `0o600` spill pages using ephemeral XChaCha20-Poly1305 keys, unlinked on drop).
+- [ ] Video streams in memory via `mpv_stream_cb_add_ro` (`pyxis://`); `libmpv` disk caches and
+      scripts are disabled; `.avi` headers are pre-validated in pure Rust.
+- [ ] Desktop loopback thumbnail server: `127.0.0.1` only, 256-bit constant-time token, strict
+      `Host` check, unconditional `Origin → 403` (zero CORS), `GET`/`HEAD` only (`405` otherwise),
+      stopped on Lock.
+- [ ] Keys and passwords live in `Zeroizing` wrappers and never cross FFI into Dart; Android
+      biometric Keystore secrets stay on the direct Rust ↔ Kotlin JNI path.
+- [ ] Locking the vault immediately cuts off media/video/PDF/archive streams, wipes RAM caches, and
+      pops all pushed Flutter routes/dialogs back to the lock screen.
+- [ ] Untrusted input (headers, ids, sizes, paths, AVI/PDF/archive payloads) is validated with hard
+      limits before allocation or decoding (Laws 8, 11, 14).
+- [ ] Errors never leak whether the password or file was wrong, nor keys/passwords/`content://` URIs.
+- [ ] Entry names are validated (`clean_entry_path`) against traversal, control chars, and Unicode
+      BiDi/invisible chars.
+- [ ] Dependencies are minimal and audited (`cargo audit` runs weekly in CI).
+- [ ] Atomic writes for standalone files (`vault.pxh`, `settings.json`); crash-safe single commit
+      point for multi-file operations (`rekey`) and container compaction (`compact`, Law 13).
+
+---
 
 ## 9. Before a public release
 
 - [x] Threat model document: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 - [x] Format specification document: [docs/FORMAT.md](docs/FORMAT.md) (checked by `tests/format_doc.rs`).
-- [x] Laws and property tests: [LAWS.md](LAWS.md).
+- [x] 14 security laws and property tests: [LAWS.md](LAWS.md).
 - [x] `SECURITY.md` (GitHub Private Vulnerability Reporting) and `CONTRIBUTING.md`.
-- [x] Open-source license: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`, `[workspace.package]`).
+- [x] Open-source license: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
 - [x] README states the status plainly: pre-release, no independent audit, keep backups.
 - [ ] Turn on GitHub private vulnerability reporting right when the repository goes public.
-- [x] CI with tests, clippy, fmt and `cargo audit` (GitHub Actions; Linux + Windows).
-- [ ] Ask experienced reviewers to read `vault.rs`, `container.rs` and `chunked.rs` first.
-- [ ] No test data with real passwords or personal files in git history.
+- [x] CI with tests, clippy, fmt, Flutter + live FFI, Android check, and `cargo audit` (Linux, Windows, macOS).
+- [ ] Ask experienced reviewers to read `vault.rs`, `container.rs`, `chunked.rs`, and `mpv_stream.rs` first.
+- [ ] Verify no test data with real passwords or personal files in git history.
+
+---
 
 ## 10. Development practice
 
-- Each change is designed, implemented in small steps, tested and documented before it is committed.
-- Every line of cryptographic code is reviewed and understood before it is merged; comments explain the why.
+- Design, implement in small steps, test, and document each change before committing.
+- Review every line of cryptographic code before merging; comments explain *why*.
 - Run the checks in [CONTRIBUTING.md](CONTRIBUTING.md#checks) before each commit.
-- Commit messages say what and why, for example: `Add chunked streaming encryption`.
+- Commit messages say *what* and *why*, for example `Add chunked streaming encryption`.
+
+---
 
 ## 11. Quick reference
 
-The CLI commands are in the [README](README.md#cli-quick-start) (and `pyxis <command> --help`), and
-desktop usage/shortcuts are in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
+CLI commands are in [README.md](README.md#cli-quick-start) (`pyxis <command> --help`), and full app
+usage and shortcuts are in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ```bash
-# Desktop app
-cd crates/pyxis-app && cargo tauri dev
+# Desktop app (build FFI library, then run Flutter)
+cargo build -p pyxis-ffi
+cd app && flutter run -d linux
 
 # Checks
 ./test.sh
@@ -442,8 +430,8 @@ cd crates/pyxis-app && cargo tauri dev
 cargo run --release -p pyxis-core --example cipher_throughput   # MiB/s of both algorithms
 ```
 
-Viewer keys: ←/→ PageUp/PageDown Home/End · +/− zoom · 0 fit · 1 100% · 2 fill · R / Shift+R rotate ·
-F fullscreen · I info · Space slideshow play/pause · Esc (fullscreen → slideshow → close)
+Photo viewer keys: `←`/`→` prev/next · `+`/`−` zoom · `0` reset · `R` rotate 90° CW · `I` info · `Space` slideshow · `Esc` close
 
-Video keys: Space/K play/pause · ←/→ −/+5 s · J/L −/+10 s · ↑/↓ volume · M mute · Home/End start/end ·
-PageUp/PageDown previous/next file · F fullscreen · I info · Esc (fullscreen → close)
+Video player keys: `Space` play/pause · `←`/`→` −/+5 s · `PageUp`/`P`/`Shift+←` prev · `PageDown`/`N`/`Shift+→` next · `F` fullscreen · `Esc` exit fullscreen / close
+
+PDF viewer keys: `←`/`PageUp` prev page · `→`/`PageDown` next page · `Home`/`End` first/last page · `Esc` close search / close

@@ -9,10 +9,11 @@
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
-  - `node --test crates/pyxis-app/ui-test/*.test.mjs`
-- [ ] No `unsafe` code added.
-- [ ] No real passwords, keys, or personal files included in code, tests, or fixtures.
+  - `cargo build -p pyxis-ffi`
+  - `cd app && flutter analyze`
+  - `cd app && PYXIS_FFI_LIB=../target/debug/libpyxis_ffi.so flutter test`
+- [ ] No `unsafe` code added outside the narrow `pyxis-ffi` C-ABI/JNI boundary (and any `unsafe` in `pyxis-ffi` has a `// SAFETY:` comment and unit tests).
+- [ ] No real passwords, keys, or personal files included in code or tests.
 - [ ] If cryptographic code, header/container layout, or HKDF labels changed:
-  - Updated [docs/FORMAT.md](https://github.com/pyxis-dot-dev/pyxis/blob/main/docs/FORMAT.md) (and [docs/THREAT_MODEL.md](https://github.com/pyxis-dot-dev/pyxis/blob/main/docs/THREAT_MODEL.md) if threat assumptions changed).
+  - Updated [docs/FORMAT.md](https://github.com/pyxis-dot-dev/pyxis/blob/main/docs/FORMAT.md) (and [docs/THREAT_MODEL.md](https://github.com/pyxis-dot-dev/pyxis/blob/main/docs/THREAT_MODEL.md) / [LAWS.md](https://github.com/pyxis-dot-dev/pyxis/blob/main/LAWS.md) if threat assumptions or invariants changed).
   - Verified `cargo test -p pyxis-core --test format_doc` passes and added tamper/round-trip tests for both algorithms.
-  - Did **not** regenerate existing compatibility fixtures under `crates/pyxis-core/tests/fixtures/`.

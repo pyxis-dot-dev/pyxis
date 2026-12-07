@@ -1,7 +1,7 @@
 # Contributing
 
-Pyxis favours small, well-explained changes. This page lists the checks, the CI setup and the rules
-that every change follows.
+Pyxis favours small, well-explained changes. This page lists the local checks, CI workflows, build
+commands, and code/format rules that every change follows.
 
 ## Before you start
 
@@ -10,78 +10,95 @@ that every change follows.
   passwords or personal files).
 - **Bigger changes:** open an issue first for anything bigger than a small fix, especially changes to
   `crates/pyxis-core` or the on-disk format ([docs/FORMAT.md](docs/FORMAT.md)).
-- **Pull requests:** fill out `.github/PULL_REQUEST_TEMPLATE.md` when opening a PR.
+- **Pull requests:** fill out [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)
+  when opening a PR.
 
 ## Checks
 
-All of these must pass with zero warnings before a commit (they are the same commands CI runs). You
-can run them with `./test.sh` (fails if Playwright is missing) or `./test.sh --quick` (skips
-Playwright UI scenarios and Android):
+All of these must pass with zero warnings before a commit (they mirror CI). You can run them with
+`./test.sh` (full suite including the Android Rust FFI cross-check) or `./test.sh --quick` (Rust +
+Flutter checks, skipping Android cross-compilation):
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace            # includes the laws in LAWS.md
-node --test crates/pyxis-app/ui-test/*.test.mjs
-python crates/pyxis-app/ui-test/run_ui_tests.py   # what ./test.sh runs; needs Playwright, see ui-test/README.md
+cargo test --workspace            # includes all 14 laws in LAWS.md
+cargo build -p pyxis-ffi
+cd app && flutter analyze
+cd app && PYXIS_FFI_LIB=../target/debug/libpyxis_ffi.so flutter test
 ```
 
-`cargo test --workspace` already runs the ten law tests in `crates/pyxis-core/src/laws.rs`. For a
-longer run before a release, raise the case count: `PYXIS_LAWS_CASES=10000 cargo test -p pyxis-core
---lib laws::` (see [LAWS.md](LAWS.md)).
+`cargo test --workspace` runs the **14 property-test laws** across `crates/pyxis-core/src/laws.rs`
+(Laws 1–13) and `crates/pyxis-service/src/laws.rs` (Laws 11 & 14). For a longer soak before a
+release, raise the case count (see [LAWS.md](LAWS.md)):
+
+```bash
+PYXIS_LAWS_CASES=10000 cargo test -p pyxis-core --lib laws::
+PYXIS_LAWS_CASES=1000 cargo test -p pyxis-service --lib laws::
+```
 
 ## Continuous integration (GitHub Actions)
 
 The workflows live in `.github/workflows/`:
 
-- **`ci.yml`** runs on every push to `main` and every pull request (except docs-only changes). On
-  Ubuntu and Windows: formatting (Linux only), clippy, the Rust tests and the Node tests. The
-  headless UI scenarios run on Ubuntu as a separate job. A third job, "Android cargo check", checks
-  that `pyxis-core` and the app library still compile for `aarch64-linux-android` (non-blocking
-  while Android support is experimental; see [docs/ANDROID.md](docs/ANDROID.md)).
-- **`audit.yml`** runs `cargo audit --deny warnings` every week and whenever the dependencies change.
-  Accepted advisories are listed in `.cargo/audit.toml`, each with a reason. Only add one for Tauri's
-  GTK 3 Linux stack, never for a crate Pyxis relies on directly.
-- **`release-build.yml`** builds unsigned desktop test installers by hand (`workflow_dispatch`,
-  below).
-- **`android-apk.yml`** builds an aligned and signed Android ARM64 APK by hand (`workflow_dispatch`),
-  using `ANDROID_KEYSTORE_*` secrets if configured or a throwaway key otherwise.
+- **`ci.yml`** runs on every push to `main` and every pull request (except docs-only changes):
+  - **Rust workspace** on **Ubuntu, Windows, and macOS**: `cargo fmt` (Linux), `cargo clippy
+    --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+  - **Flutter + Live FFI (Linux):** builds `pyxis-ffi`, runs `flutter pub get`, `flutter analyze`,
+    `flutter test` with `PYXIS_FFI_LIB` pointing to the live shared library, and `flutter build linux
+    --debug`.
+  - **Android Rust FFI check:** verifies `pyxis-core` and `pyxis-ffi` compile and pass Clippy
+    (`-D warnings`) for `aarch64-linux-android` (blocking; see [docs/ANDROID.md](docs/ANDROID.md)).
+- **`audit.yml`** runs `cargo audit --deny warnings` every week and whenever dependencies change.
+  Accepted advisories live in `.cargo/audit.toml` (currently `ignore = []`). Never ignore an advisory
+  for a crate Pyxis relies on directly without a documented, time-bounded justification.
+- **`release-build.yml`** builds unsigned Flutter desktop release bundles and `pyxis` CLI binaries on
+  demand (`workflow_dispatch`, below).
+- **`android-apk.yml`** builds an aligned and signed Android ARM64 APK on demand
+  (`workflow_dispatch`), with an optional `play_store` boolean input (using `ANDROID_KEYSTORE_*`
+  secrets if configured, or a throwaway debug key otherwise).
 
-Actions are pinned to commit hashes (Dependabot proposes updates), and workflows get a read-only token
-(`release-build.yml` and `ci.yml` use no secrets; `android-apk.yml` optionally uses `ANDROID_KEYSTORE_*`
-signing secrets). Check workflow changes with [actionlint](https://github.com/rhysd/actionlint) before
-pushing.
+Actions are pinned to commit hashes (Dependabot proposes updates), and workflows receive a read-only
+token (`ci.yml` and `release-build.yml` use no secrets; `android-apk.yml` optionally uses
+`ANDROID_KEYSTORE_*` signing secrets). Check workflow changes with
+[actionlint](https://github.com/rhysd/actionlint) before pushing.
 
 ## Release builds (manual)
 
 On GitHub: **Actions** tab → **Release build** → **Run workflow**, then pick the branch. The run
-builds **unsigned** installers: a Windows `.msi` and setup `.exe`, and a Linux `.AppImage` and `.deb`.
-Download them from the run's **Artifacts** section within 7 days (requires repository access and
-GitHub sign-in).
+builds **unsigned** Flutter desktop release bundles (`pyxis-linux-unsigned`, `pyxis-windows-unsigned`,
+`pyxis-macos-unsigned`) and the `pyxis` CLI for Linux, Windows, and macOS. Download them from the
+run's **Artifacts** section within 7 days (requires repository access and GitHub sign-in).
 
-- Windows SmartScreen warns about unsigned installers ("More info" → "Run anyway").
-- The AppImage bundles its own GStreamer plugins so video plays on non-Ubuntu distributions (see the
-  README); the workflow fails if they are missing.
-- Locally: `cargo install tauri-cli --version "^2.12" --locked`, then from
-  `crates/pyxis-app`: `NO_STRIP=true cargo tauri build --bundles appimage` for a
-  Linux AppImage (`NO_STRIP` avoids a known linuxdeploy strip failure; add
-  `APPIMAGE_EXTRACT_AND_RUN=1` where FUSE is unavailable), or
-  `cargo tauri build --no-bundle` for a native binary. Bundles land in
-  `<repo root>/target/release/bundle/` (or `$CARGO_TARGET_DIR/release/bundle/`
-  if that variable is set).
+- Windows SmartScreen and macOS Gatekeeper warn about unsigned bundles.
+- Locally (requires Rust 2024 edition and Flutter stable / Dart `^3.14.2`):
+
+```bash
+# CLI + native FFI library
+cargo build --release -p pyxis-cli -p pyxis-ffi
+
+# Desktop Flutter bundle (run from app/)
+cd app
+flutter build linux --release     # or: windows / macos
+```
+
+For Android APK builds (sideload and Play Store flavors), see [docs/ANDROID.md](docs/ANDROID.md).
 
 ## Rules
 
-- **Code style:** no `unsafe` (the workspace forbids it); comments explain *why*; crypto changes come
-  with tamper tests for both algorithms.
-- **Format changes:** never change how existing vaults are read, and never regenerate
-  `crates/pyxis-core/tests/fixtures/`. Update `docs/FORMAT.md`; the `format_doc` test checks it.
-  Key-derivation labels are part of the format and never change: they start with
-  `pyxis/`. The `format_doc` test finds every label and requires each one to be documented.
-- **No real data:** don't commit media, personal files, real passwords or vaults made from them. Test
-  passwords such as `correct horse` and `fixture password` are deliberately fake. New passwords need
-  at least 8 characters (`MIN_PASSWORD_CHARS`), so tests use phrases like `test password`.
-- **Dependencies:** as few as possible, permissively licensed, and justified in a comment.
+- **Code style & `unsafe`:** `pyxis-core`, `pyxis-cli`, and `pyxis-service` strictly forbid `unsafe`
+  via workspace lints (`unsafe_code = "forbid"`). Only the narrow `pyxis-ffi` crate permits `unsafe`
+  for `flutter_rust_bridge`, `libmpv` `mpv_stream_cb_add_ro` C-ABI callbacks, and Android JNI, and
+  every `unsafe` block must carry a `// SAFETY:` comment. Comments explain *why*; crypto changes
+  always include tamper tests for both algorithms.
+- **Format changes:** never change how existing vaults are read. Update
+  [docs/FORMAT.md](docs/FORMAT.md); `cargo test -p pyxis-core --test format_doc` verifies that header
+  sizes, container/rekey constants, and every `pyxis/` key-derivation label remain byte-identical
+  with the spec.
+- **No real data:** never commit personal media, real passwords, or real vaults. Test passwords such
+  as `correct horse battery` and `testpass1` are deliberately fake. New passwords require at least 8
+  characters (`MIN_PASSWORD_CHARS`).
+- **Dependencies:** keep dependencies minimal, permissively licensed, and justified in a comment.
 - **Line endings:** `.gitattributes` stores and checks out text files with LF on every system; don't
-  commit CRLF files. The vault fixtures are binary and must stay byte-identical.
-- **Commit messages** say what and why, for example `Add chunked streaming encryption`.
+  commit CRLF files.
+- **Commit messages:** say *what* and *why*, for example `Add chunked streaming encryption`.

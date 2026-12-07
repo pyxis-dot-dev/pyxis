@@ -163,9 +163,10 @@ it can, but cannot guarantee it:
   place; the CLI's `extract`/`decrypt` write the output file directly and delete it on error;
   permissions follow your system default). Adding files never changes your originals, unless you
   turn on "Delete originals after import" (see below).
-* **Exporting folders and selections** (app "Export…" for anything but one file, CLI `export`): the
-  decrypted files go into a folder chosen in the system's folder dialog (never a path from the page).
-  Names come from the vault and are treated as hostile (pyxis-core `export.rs`): each part of a name is
+* **Exporting folders and selections** (app "Export" or CLI `export`): the
+  decrypted files go into a folder chosen in the system's folder dialog (never a path from the UI).
+  Names come from the vault and are treated as hostile (`crates/pyxis-service/src/lib.rs` `safe_file_name_for`
+  and `files.rs`, plus `crates/pyxis-cli/src/container_cli.rs`): each part of a name is
   cleaned on its own (separators `/` `\`, `:*?"<>|`, control characters and NUL, bidi overrides and
   other invisible characters, slash look-alikes become `_`; trailing dots/spaces are dropped; Windows
   device names like `CON` or `nul.txt` get a leading `_`; parts are cut to 255 bytes), and an item
@@ -179,34 +180,36 @@ it can, but cannot guarantee it:
   exported copies are ordinary files with your default permissions.
 * **Flutter & `libmpv` memory**: Flutter's image/GPU texture cache and `libmpv` decoder buffers
   hold decoded pixels and video frames in RAM/VRAM while open. Pyxis evicts and clears Flutter's
-  `ImageCache`, zero-fills its Dart byte LRU cache, and disposes `media_kit` players on close and
+  `ImageCache`, zero-fills its Dart byte LRU caches, and disposes `media_kit` players on close and
   Lock so memory can be freed, but cannot wipe GPU or third-party decoder allocations.
 * **Desktop `ffmpeg` thumbnail helper (loopback)**: Video playback uses `mpv_stream_cb_add_ro`
   in memory and never opens a socket. On desktop only, optional `ffmpeg` video thumbnail generation
-  uses a short-lived `127.0.0.1` loopback server (`crates/pyxis-service/src/loopback.rs`) so
-  `ffmpeg` can HTTP-Range-seek non-faststart MP4s without writing a plaintext temp file to disk.
-  Mitigations: bound to `127.0.0.1` only, random port, stopped on Lock/vault switch/exit, 256-bit
-  per-unlock random token compared in constant time, 180-second single-video grant, strict `Host`
-  check, connection/header/timeout caps, and immediate 401 cutoff on Lock. Never started on Android.
-* **Auto-lock** (app): after 15 minutes without mouse, keyboard or touch input (choose off/1/5/15/30
-  in Settings), with a 30-second warning. It does everything Lock does, including stopping a video or
-  slideshow. A playing video or slideshow does **not** keep the vault open unless you turn that on;
-  imports and rekeys do (they'd otherwise be cut off). "Lock when the window is minimized or hidden"
-  is off by default. Limits: auto-lock is a page timer, so it only runs while the app runs (a
-  suspended computer locks on the first second after it wakes, not while asleep), and it can't help if
-  someone uses the computer while you're still at it.
-* **Drag and drop** (app): the OS hands dropped paths to the Rust side, which keeps them for at most
-  two minutes and only imports them when the page asks (the page sends only the target folder inside
-  the vault). Tauri also passes the dropped paths to the page as an event; the page ignores them and
-  has no command that takes a path. Drops are refused while locked. Symbolic links are skipped, as with
-  "Add folder".
-* **File manager** (app): the page sends Rust only entry ids and vault names (checked again in
-  Rust; no command takes a path on disk). Dragging items onto a folder uses a private data type whose
-  only content is a random one-time token, so dropping them on another program hands it no names or
-  ids, and a drop that didn't start in the page is ignored; such internal drags never trigger an OS
-  import. Cut/Copy keep the selection in the page's memory only (not the system clipboard) and Lock
-  forgets it, together with "Undo". While a copy runs, Lock is disabled. Copies have no progress
-  or cancel (export and rekey do); if the session ends anyway (quitting), the original is untouched.
+  (and the fallback if `mpv_stream_cb_add_ro` fails) uses a short-lived `127.0.0.1` loopback server
+  (`crates/pyxis-service/src/loopback.rs`) so `ffmpeg` can HTTP-Range-seek non-faststart MP4s
+  without writing a plaintext temp file to disk. Mitigations: bound to `127.0.0.1` only, random
+  port, stopped on Lock/vault switch/exit, 256-bit per-unlock random token compared in constant
+  time, 180-second single-video grant, strict `Host` check, unconditional `Origin` rejection (`403
+  Forbidden`, zero CORS headers), `GET`/`HEAD` only (`405 Method Not Allowed` for `OPTIONS` and
+  other methods), connection/header/timeout caps, and immediate `401` cutoff on Lock. Never started
+  on Android.
+* **Auto-lock & lock route cleanup** (app): after 15 minutes without mouse, keyboard or touch input
+  (choose off/1/5/15/30 in Settings), with a 30-second warning (`IdleController` in Flutter). It does
+  everything Lock does, including stopping a video or slideshow and popping all pushed Flutter
+  routes/dialogs (`NavigatorState.popUntil((r) => r.isFirst)`) so viewers, settings, and open
+  dialogs cannot remain visible over the lock screen. A playing video or slideshow does **not** keep
+  the vault open unless you turn that on; imports and rekeys do (they'd otherwise be cut off). "Lock
+  when the window is minimized or hidden" is off by default. Limits: auto-lock is an in-app timer,
+  so it only runs while the app runs (a suspended computer locks on the first tick after it wakes,
+  not while asleep), and it can't help if someone uses the computer while you're still at it.
+* **Drag and drop** (app): OS-dropped paths are handed to Rust (`on_drag_drop`), which keeps them in
+  a single-use slot for at most two minutes and only imports them when `import_dropped` is called
+  (with only the target folder inside the vault). Drops are refused while locked. Symbolic links are
+  skipped, as with "Add folder".
+* **File manager** (app): the Flutter UI sends Rust only entry ids and vault names (validated again
+  in Rust via `clean_entry_path`, which rejects traversal, backslashes, control chars, and Unicode
+  BiDi/invisible chars; no command takes an arbitrary disk path). Lock forgets the selection and
+  single-step "Undo". Copies have no progress or cancel (import, export, archive operations, and
+  rekey do); if the session ends anyway (quitting), the original is untouched.
 * **Passwords typed into the app** go to Rust over FFI and the text controllers are cleared right
   after (also when a dialog is cancelled). Dart can't wipe its own immutable `String` copies; Rust
   wipes its copies (`Zeroizing`). The password strength meter runs locally and sends or stores
@@ -221,7 +224,8 @@ it can, but cannot guarantee it:
   reads at most the first 16 KiB and verifies a well-formed `RIFF`/`AVI ` header, bounded `LIST hdrl`
   and `avih` chunk, and sane stream count (1–32) and dimensions (≤ 16,384 × 16,384), rejecting spoofed
   or polyglot files (`invalid-avi`) up front. `libmpv` is configured with a narrowed protocol whitelist
-  (`http,tcp`, stripping `media_kit`'s default `allowed_extensions=ALL` and blocking `file`/`https`/
+  (`http,tcp` for the loopback fallback while primary playback uses the in-memory `pyxis://` stream
+  callback, stripping `media_kit`'s default `allowed_extensions=ALL` and blocking `file`/`https`/
   `tls`/`concat`/`crypto`), `load-unsafe-playlists=no`, `sub-auto=no`, `audio-file-auto=no`, bounded
   in-memory demuxer buffers (32 MiB forward / 16 MiB back), and explicit demuxer pinning
   (`demuxer-lavf-format=avi` in `libmpv` and `-f avi` in `ffmpeg`) so `.avi` streams cannot trigger
@@ -271,9 +275,9 @@ it can, but cannot guarantee it:
 ### Deleting originals after import (best-effort wipe)
 
 Optional and off by default: the app's "Delete originals after import (best-effort wipe)" setting
-(Settings → Import; while on, a red sign shows in the toolbar and every import asks first) and the
+(Settings & Security → Imports & Container Growth; every import asks first) and the
 CLI's `pyxis add … --wipe-originals` (asks first; `--yes` for scripts).
-Code: `pyxis-core/src/wipe.rs`, app `src/importer.rs`.
+Code: `crates/pyxis-core/src/wipe.rs`, `crates/pyxis-service/src/importer.rs`.
 
 **What it does.**
 
@@ -335,11 +339,13 @@ Code: `pyxis-core/src/wipe.rs`, app `src/importer.rs`.
 ### Metadata the app stores
 
 The desktop app keeps one small settings file, `settings.json`, in the app's config folder
-(Linux: `~/.config/dev.pyxis.app/`, Windows: `%APPDATA%\dev.pyxis.app\`; Settings → About shows
-the exact path). Mode `0600` on Unix, written atomically. It holds only:
+(Linux: `~/.config/dev.pyxis.app/`, macOS: `~/Library/Application Support/dev.pyxis.app/`, Windows:
+`%APPDATA%\dev.pyxis.app\`; Settings & Security → About Pyxis shows the exact path). Mode `0600` on
+Unix, written atomically. It holds only:
 
 * the auto-lock choices (minutes, lock-when-hidden, whether playback counts as activity);
-* whether "Delete originals after import" is on (`wipeAfterImport`, off by default);
+* whether "Delete originals after import" is on (`wipeAfterImport` on desktop, `deleteAfterImport`
+  on Android; both off by default);
 * the container growth preference (`containerGrow`: ask or auto);
 * whether to remember the last vault, and, if so, **the path of the last vault folder you unlocked or
   created** (never a password, key, file name or anything from inside the vault).
@@ -349,15 +355,11 @@ the exact path). Mode `0600` on Unix, written atomically. It holds only:
 The path tells anyone who can read your user account's files where your vault is (they could also
 find it by its `vault.pxh` file). Turn "Remember the last vault folder" off, or press "Forget", to
 remove it. A missing, unreadable, oversized or newer-version file is ignored and defaults are used.
-The page's `localStorage` holds view preferences only (slideshow settings, grid/list, sort order,
-search scope, the video player's volume, mute, speed and loop, and whether the folder tree panel is
-shown and how wide it is). Which folders are open in the tree is kept in page memory only and
-forgotten on Lock, because it is made of folder names. If you switch on the **Diagnostics log**
-(Settings → About, off by default), `localStorage` also holds that log: up to 300 lines of UI steps
-(button and dialog ids, a file is only "item"), Rust command names and timings, lifecycle events and
-stalls, plus the switch itself and two small markers. It never holds a name, path, tag, password or
-anything typed; error texts are stripped of names and paths. Switching it off deletes it
-([USER_GUIDE.md](USER_GUIDE.md) §6).
+View state (open folder, search text, selection, sort order) lives in Flutter memory only and is
+cleared on Lock. The **Diagnostics log** (Settings & Security → About Pyxis → Open Diagnostics log)
+is an in-memory main-thread lag and lifecycle probe (`crates/pyxis-service/src/watchdog.rs`); it is
+never persisted to disk and never holds vault file names, paths, tags, or passwords
+([USER_GUIDE.md](USER_GUIDE.md)).
 
 ### Quick unlock with biometrics (Android, off by default)
 
@@ -419,10 +421,10 @@ through Dart.
   recent-apps thumbnail. It does not stop a camera pointed at the screen,
   or malware with accessibility or root access.
 * **Locks in the background.** When the app goes to the background
-  (Activity `onPause`: home, app switcher, screen off, a call), Rust locks:
-  the key is wiped and caches cleared, whatever the "lock when hidden"
-  setting says. A rekey past its commit point finishes first (as on a
-  computer), then the page locks. Android may also kill the app in the
+  (Flutter `WidgetsBindingObserver` `AppLifecycleState.paused`: home, app switcher, screen off, a
+  call), Rust locks: the key is wiped, caches are cleared, and Flutter pops pushed routes back to
+  the lock screen, whatever the "lock when hidden" setting says. A rekey past its commit point
+  finishes first (as on a computer), then the UI locks. Android may also kill the app in the
   background; the vault is then simply locked. **One exception:** Add files
   opens Android's file picker, which is another app's screen and so sends
   Pyxis to the background. While that picker is open (a ticket taken right
@@ -435,7 +437,7 @@ through Dart.
 * **The wipe is meaningless on flash and is off.** Phone storage is flash
   with wear levelling, usually under file-based encryption; overwriting a
   file does not reliably erase its old blocks. Pyxis never overwrites
-  originals on Android (the page can't turn the wipe on; Rust forces it
+  originals on Android (the UI can't turn the wipe on; Rust forces it
   off).
 * **Plain delete instead, honestly named.** Android has a separate, off by
   default setting "Delete originals after import (plain delete, not a
@@ -446,7 +448,7 @@ through Dart.
   still match. It is a normal delete: the old blocks, the source app's
   trash, cloud copies and backups may keep the file. Many apps refuse
   (Gallery shares); those originals are kept and listed. Rust refuses the
-  option on a computer and the page can't force it (the setting must be on
+  option on a computer and the UI can't force it (the setting must be on
   and every import confirmed).
 * **Picked, shared and folder files.** Imports read Android `content://`
   files through file handles the picker, the folder picker or the share
