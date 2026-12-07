@@ -457,6 +457,24 @@ abstract class RustLibApi extends BaseApi {
 
   Future<String?> crateApiPyxisHandleVideoSource({required PyxisHandle that});
 
+  Future<String> crateApiPyxisHandleReadTextFile({
+    required PyxisHandle that,
+    required String entryId,
+  });
+
+  Future<FfiEntryInfo> crateApiPyxisHandleSaveTextFile({
+    required PyxisHandle that,
+    required String entryId,
+    required String content,
+  });
+
+  Future<FfiEntryInfo> crateApiPyxisHandleCreateTextFile({
+    required PyxisHandle that,
+    required String folder,
+    required String fileName,
+    required String content,
+  });
+
   PyxisHandle crateApiCreateApp({String? configDir, String? dataDir});
 
   FfiStrengthChoices crateApiKdfPresets();
@@ -3447,6 +3465,126 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "PyxisHandle_video_source",
         argNames: ["that"],
+      );
+
+  @override
+  Future<String> crateApiPyxisHandleReadTextFile({
+    required PyxisHandle that,
+    required String entryId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(entryId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 83,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleReadTextFileConstMeta,
+        argValues: [that, entryId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleReadTextFileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_read_text_file",
+        argNames: ["that", "entryId"],
+      );
+
+  @override
+  Future<FfiEntryInfo> crateApiPyxisHandleSaveTextFile({
+    required PyxisHandle that,
+    required String entryId,
+    required String content,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(entryId, serializer);
+          sse_encode_String(content, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 84,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ffi_entry_info,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleSaveTextFileConstMeta,
+        argValues: [that, entryId, content],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleSaveTextFileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_save_text_file",
+        argNames: ["that", "entryId", "content"],
+      );
+
+  @override
+  Future<FfiEntryInfo> crateApiPyxisHandleCreateTextFile({
+    required PyxisHandle that,
+    required String folder,
+    required String fileName,
+    required String content,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(folder, serializer);
+          sse_encode_String(fileName, serializer);
+          sse_encode_String(content, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 85,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ffi_entry_info,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleCreateTextFileConstMeta,
+        argValues: [that, folder, fileName, content],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleCreateTextFileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_create_text_file",
+        argNames: ["that", "folder", "fileName", "content"],
       );
 
   @override
@@ -8992,4 +9130,27 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
   /// `mpv_stream_cb_add_ro` in Step 3b).
   Future<String?> videoSource() =>
       RustLib.instance.api.crateApiPyxisHandleVideoSource(that: this);
+
+  Future<String> readTextFile({required String entryId}) => RustLib.instance.api
+      .crateApiPyxisHandleReadTextFile(that: this, entryId: entryId);
+
+  Future<FfiEntryInfo> saveTextFile({
+    required String entryId,
+    required String content,
+  }) => RustLib.instance.api.crateApiPyxisHandleSaveTextFile(
+    that: this,
+    entryId: entryId,
+    content: content,
+  );
+
+  Future<FfiEntryInfo> createTextFile({
+    required String folder,
+    required String fileName,
+    required String content,
+  }) => RustLib.instance.api.crateApiPyxisHandleCreateTextFile(
+    that: this,
+    folder: folder,
+    fileName: fileName,
+    content: content,
+  );
 }

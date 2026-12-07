@@ -237,6 +237,28 @@ class BrowserController extends ChangeNotifier {
     }
   }
 
+  Future<FfiEntryInfo?> createTextNote(
+    String fileName, {
+    String content = '',
+  }) async {
+    final trimmed = fileName.trim();
+    if (trimmed.isEmpty) return null;
+    app.clearError();
+    try {
+      final created = await app.backend.createTextFile(
+        folder: currentFolder,
+        fileName: trimmed,
+        content: content,
+      );
+      await app.refreshVault();
+      setToast('Created "$trimmed".');
+      return created;
+    } catch (e) {
+      app.setError(e);
+      return null;
+    }
+  }
+
   Future<FfiCheckResult?> checkFileOp(FfiOpRequest request) async {
     app.clearError();
     try {

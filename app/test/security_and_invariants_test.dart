@@ -123,6 +123,19 @@ void main() {
       expect(viewer.contains('launchUrl'), isFalse);
       expect(viewer.contains('launchUrlString'), isFalse);
     });
+
+    test('Text editor and Markdown preview stay strictly offline', () {
+      for (final path in [
+        'lib/features/viewer/text_editor_screen.dart',
+        'lib/features/viewer/markdown_preview.dart',
+      ]) {
+        final src = _stripCodeComments(File(path).readAsStringSync());
+        expect(src.contains('launchUrl'), isFalse, reason: path);
+        expect(src.contains('launchUrlString'), isFalse, reason: path);
+        expect(src.contains('Image.network'), isFalse, reason: path);
+        expect(src.contains('HttpClient'), isFalse, reason: path);
+      }
+    });
   });
 
   group('Android & native hardening invariants', () {

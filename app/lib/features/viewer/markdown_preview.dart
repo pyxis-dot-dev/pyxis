@@ -1,0 +1,500 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/core/theme.dart';
+
+/// Pure-Flutter, 100% offline Markdown preview widget.
+///
+/// Security invariants:
+/// * Zero network requests (no remote images).
+/// * Zero external URL launches (links render as styled inline text with a
+///   muted destination hint rather than launching a browser).
+class PyxisMarkdownPreview extends StatelessWidget {
+  const PyxisMarkdownPreview({
+    super.key,
+    required this.markdown,
+    this.fontSize = 15,
+    this.padding = const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+  });
+
+  final String markdown;
+  final double fontSize;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final blocks = _parseBlocks(markdown);
+    if (blocks.isEmpty) {
+      return Center(
+        child: Text(
+          'Nothing to preview yet.',
+          style: TextStyle(color: PyxisColors.muted, fontSize: fontSize),
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      padding: padding,
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 780),
+          child: SelectionArea(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (var i = 0; i < blocks.length; i++) ...[
+                  if (i > 0) const SizedBox(height: 12),
+                  _buildBlock(blocks[i]),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBlock(_MdBlock block) {
+    final baseStyle = TextStyle(
+      fontSize: fontSize,
+      height: 1.65,
+      color: PyxisColors.text,
+    );
+
+    return switch (block) {
+      _MdHeading(:final level, :final text) => Padding(
+        padding: EdgeInsets.only(top: level <= 2 ? 10 : 4, bottom: 2),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text.rich(
+              _parseInline(
+                text,
+                baseStyle.copyWith(
+                  fontSize: _headingSize(level),
+                  fontWeight: FontWeight.w700,
+                  height: 1.3,
+                  letterSpacing: level == 1 ? -0.3 : 0,
+                ),
+              ),
+            ),
+            if (level <= 2) ...[
+              const SizedBox(height: 6),
+              const Divider(height: 1, color: PyxisColors.line),
+            ],
+          ],
+        ),
+      ),
+      _MdCodeBlock(:final language, :final code) => Container(
+        decoration: BoxDecoration(
+          color: PyxisColors.panel,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: PyxisColors.line),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (language.isNotEmpty)
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 5,
+                ),
+                decoration: const BoxDecoration(
+                  color: PyxisColors.panel2,
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(9)),
+                  border: Border(bottom: BorderSide(color: PyxisColors.line)),
+                ),
+                child: Text(
+                  language,
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: PyxisColors.muted,
+                  ),
+                ),
+              ),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.all(14),
+              child: Text(
+                code,
+                style: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: (fontSize - 1.5).clamp(11.0, 22.0),
+                  height: 1.55,
+                  color: PyxisColors.text,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      _MdQuote(:final text) => Container(
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+        decoration: BoxDecoration(
+          color: PyxisColors.panel.withValues(alpha: 0.6),
+          borderRadius: const BorderRadius.horizontal(
+            right: Radius.circular(8),
+          ),
+          border: const Border(
+            left: BorderSide(color: PyxisColors.accent, width: 3),
+          ),
+        ),
+        child: Text.rich(
+          _parseInline(
+            text,
+            baseStyle.copyWith(
+              color: PyxisColors.muted,
+              fontStyle: FontStyle.italic,
+            ),
+          ),
+        ),
+      ),
+      _MdRule() => const Padding(
+        padding: EdgeInsets.symmetric(vertical: 8),
+        child: Divider(height: 1, color: PyxisColors.line),
+      ),
+      _MdList(:final items) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < items.length; i++) ...[
+            if (i > 0) const SizedBox(height: 6),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: 28,
+                  child: items[i].checked != null
+                      ? Padding(
+                          padding: const EdgeInsets.only(top: 3),
+                          child: Container(
+                            width: 16,
+                            height: 16,
+                            decoration: BoxDecoration(
+                              color: items[i].checked!
+                                  ? PyxisColors.accent
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                color: items[i].checked!
+                                    ? PyxisColors.accent
+                                    : PyxisColors.muted,
+                              ),
+                            ),
+                            child: items[i].checked!
+                                ? const Center(
+                                    child: PyxisIcon(
+                                      'check-dark',
+                                      size: 11,
+                                      color: PyxisColors.onAccent,
+                                    ),
+                                  )
+                                : null,
+                          ),
+                        )
+                      : Text(
+                          items[i].marker,
+                          style: baseStyle.copyWith(
+                            color: PyxisColors.accent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                ),
+                Expanded(
+                  child: Text.rich(
+                    _parseInline(
+                      items[i].text,
+                      items[i].checked == true
+                          ? baseStyle.copyWith(
+                              color: PyxisColors.muted,
+                              decoration: TextDecoration.lineThrough,
+                            )
+                          : baseStyle,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+      _MdParagraph(:final text) => Text.rich(_parseInline(text, baseStyle)),
+    };
+  }
+
+  double _headingSize(int level) => switch (level) {
+    1 => fontSize + 11,
+    2 => fontSize + 7,
+    3 => fontSize + 4,
+    4 => fontSize + 2,
+    _ => fontSize + 1,
+  };
+}
+
+sealed class _MdBlock {
+  const _MdBlock();
+}
+
+final class _MdHeading extends _MdBlock {
+  const _MdHeading(this.level, this.text);
+  final int level;
+  final String text;
+}
+
+final class _MdParagraph extends _MdBlock {
+  const _MdParagraph(this.text);
+  final String text;
+}
+
+final class _MdCodeBlock extends _MdBlock {
+  const _MdCodeBlock(this.language, this.code);
+  final String language;
+  final String code;
+}
+
+final class _MdQuote extends _MdBlock {
+  const _MdQuote(this.text);
+  final String text;
+}
+
+final class _MdRule extends _MdBlock {
+  const _MdRule();
+}
+
+final class _MdListItem {
+  const _MdListItem({required this.marker, required this.text, this.checked});
+  final String marker;
+  final String text;
+  final bool? checked;
+}
+
+final class _MdList extends _MdBlock {
+  const _MdList(this.items);
+  final List<_MdListItem> items;
+}
+
+final RegExp _headingRe = RegExp(r'^(#{1,6})\s+(.*)$');
+final RegExp _ruleRe = RegExp(r'^\s*([-*_])(?:\s*\1){2,}\s*$');
+final RegExp _taskRe = RegExp(r'^\s*[-*+]\s+\[([ xX])\]\s+(.*)$');
+final RegExp _bulletRe = RegExp(r'^\s*[-*+]\s+(.*)$');
+final RegExp _orderedRe = RegExp(r'^\s*(\d+\.)\s+(.*)$');
+
+List<_MdBlock> _parseBlocks(String src) {
+  final lines = src.replaceAll('\r\n', '\n').split('\n');
+  final blocks = <_MdBlock>[];
+  var i = 0;
+
+  while (i < lines.length) {
+    final line = lines[i];
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block.
+    if (trimmed.startsWith('```')) {
+      final lang = trimmed.substring(3).trim();
+      final buf = StringBuffer();
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        if (buf.isNotEmpty) buf.writeln();
+        buf.write(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.add(_MdCodeBlock(lang, buf.toString()));
+      continue;
+    }
+
+    // Heading.
+    final heading = _headingRe.firstMatch(line);
+    if (heading != null) {
+      blocks.add(_MdHeading(heading.group(1)!.length, heading.group(2)!.trim()));
+      i++;
+      continue;
+    }
+
+    // Horizontal rule.
+    if (_ruleRe.hasMatch(line)) {
+      blocks.add(const _MdRule());
+      i++;
+      continue;
+    }
+
+    // Blockquote.
+    if (trimmed.startsWith('>')) {
+      final buf = <String>[];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        final t = lines[i].trim();
+        buf.add(t.length > 1 && t[1] == ' ' ? t.substring(2) : t.substring(1));
+        i++;
+      }
+      blocks.add(_MdQuote(buf.join('\n')));
+      continue;
+    }
+
+    // List (task, bullet, or numbered).
+    if (_taskRe.hasMatch(line) ||
+        _bulletRe.hasMatch(line) ||
+        _orderedRe.hasMatch(line)) {
+      final items = <_MdListItem>[];
+      while (i < lines.length) {
+        final l = lines[i];
+        final task = _taskRe.firstMatch(l);
+        if (task != null) {
+          items.add(
+            _MdListItem(
+              marker: '',
+              text: task.group(2)!,
+              checked: task.group(1)!.toLowerCase() == 'x',
+            ),
+          );
+          i++;
+          continue;
+        }
+        final bullet = _bulletRe.firstMatch(l);
+        if (bullet != null) {
+          items.add(_MdListItem(marker: '•', text: bullet.group(1)!));
+          i++;
+          continue;
+        }
+        final ordered = _orderedRe.firstMatch(l);
+        if (ordered != null) {
+          items.add(_MdListItem(marker: ordered.group(1)!, text: ordered.group(2)!));
+          i++;
+          continue;
+        }
+        break;
+      }
+      blocks.add(_MdList(items));
+      continue;
+    }
+
+    // Paragraph (join contiguous plain lines).
+    final para = <String>[];
+    while (i < lines.length) {
+      final l = lines[i];
+      final t = l.trim();
+      if (t.isEmpty ||
+          t.startsWith('```') ||
+          t.startsWith('>') ||
+          _headingRe.hasMatch(l) ||
+          _ruleRe.hasMatch(l) ||
+          _taskRe.hasMatch(l) ||
+          _bulletRe.hasMatch(l) ||
+          _orderedRe.hasMatch(l)) {
+        break;
+      }
+      para.add(l);
+      i++;
+    }
+    blocks.add(_MdParagraph(para.join('\n')));
+  }
+
+  return blocks;
+}
+
+final RegExp _inlineRe = RegExp(
+  r'(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)\n]+\))',
+);
+
+TextSpan _parseInline(String text, TextStyle base) {
+  final spans = <InlineSpan>[];
+  var cursor = 0;
+
+  for (final m in _inlineRe.allMatches(text)) {
+    if (m.start > cursor) {
+      spans.add(TextSpan(text: text.substring(cursor, m.start)));
+    }
+    final tok = m.group(0)!;
+    if (tok.startsWith('`') && tok.endsWith('`') && tok.length >= 2) {
+      spans.add(
+        WidgetSpan(
+          alignment: PlaceholderAlignment.baseline,
+          baseline: TextBaseline.alphabetic,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+            decoration: BoxDecoration(
+              color: PyxisColors.panel2,
+              borderRadius: BorderRadius.circular(5),
+              border: Border.all(color: PyxisColors.line),
+            ),
+            child: Text(
+              tok.substring(1, tok.length - 1),
+              style: base.copyWith(
+                fontFamily: 'monospace',
+                fontSize: (base.fontSize ?? 15) - 1.5,
+                color: PyxisColors.accent,
+              ),
+            ),
+          ),
+        ),
+      );
+    } else if ((tok.startsWith('**') && tok.endsWith('**')) ||
+        (tok.startsWith('__') && tok.endsWith('__'))) {
+      spans.add(
+        TextSpan(
+          text: tok.substring(2, tok.length - 2),
+          style: base.copyWith(fontWeight: FontWeight.w700),
+        ),
+      );
+    } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
+      spans.add(
+        TextSpan(
+          text: tok.substring(2, tok.length - 2),
+          style: base.copyWith(
+            decoration: TextDecoration.lineThrough,
+            color: PyxisColors.muted,
+          ),
+        ),
+      );
+    } else if ((tok.startsWith('*') && tok.endsWith('*')) ||
+        (tok.startsWith('_') && tok.endsWith('_'))) {
+      spans.add(
+        TextSpan(
+          text: tok.substring(1, tok.length - 1),
+          style: base.copyWith(fontStyle: FontStyle.italic),
+        ),
+      );
+    } else if (tok.startsWith('[')) {
+      final sep = tok.indexOf('](');
+      if (sep > 0 && tok.endsWith(')')) {
+        final label = tok.substring(1, sep);
+        final dest = tok.substring(sep + 2, tok.length - 1);
+        spans.add(
+          TextSpan(
+            text: label,
+            style: base.copyWith(
+              color: PyxisColors.accent,
+              decoration: TextDecoration.underline,
+              decorationColor: PyxisColors.accent.withValues(alpha: 0.6),
+            ),
+          ),
+        );
+        if (dest.isNotEmpty) {
+          spans.add(
+            TextSpan(
+              text: ' ($dest)',
+              style: base.copyWith(
+                fontSize: (base.fontSize ?? 15) - 2,
+                color: PyxisColors.muted,
+              ),
+            ),
+          );
+        }
+      } else {
+        spans.add(TextSpan(text: tok));
+      }
+    } else {
+      spans.add(TextSpan(text: tok));
+    }
+    cursor = m.end;
+  }
+
+  if (cursor < text.length) {
+    spans.add(TextSpan(text: text.substring(cursor)));
+  }
+
+  return TextSpan(style: base, children: spans);
+}

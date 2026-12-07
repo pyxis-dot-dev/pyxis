@@ -24,6 +24,7 @@ class VaultShell extends StatefulWidget {
     this.onOpenVideo,
     this.onOpenArchive,
     this.onOpenPdf,
+    this.onOpenText,
     this.onStartSlideshow,
     this.onOpenSettings,
     this.onOpenContainerTools,
@@ -36,6 +37,7 @@ class VaultShell extends StatefulWidget {
   final void Function(FfiEntryInfo entry)? onOpenVideo;
   final void Function(FfiEntryInfo entry)? onOpenArchive;
   final void Function(FfiEntryInfo entry)? onOpenPdf;
+  final void Function(FfiEntryInfo entry, {String? initialContent})? onOpenText;
   final VoidCallback? onStartSlideshow;
   final VoidCallback? onOpenSettings;
   final VoidCallback? onOpenContainerTools;
@@ -91,6 +93,8 @@ class _VaultShellState extends State<VaultShell> {
       }
     } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
       widget.onOpenPdf!(entry);
+    } else if (entry.kind == 'text' && widget.onOpenText != null) {
+      widget.onOpenText!(entry);
     } else {
       widget.browser.toggleSelect(item.selectionKey);
     }
@@ -173,12 +177,21 @@ class _VaultShellState extends State<VaultShell> {
                 onSelected: (v) {
                   if (v == 'files') unawaited(_onAddFiles());
                   if (v == 'folder') unawaited(_onAddFolder());
+                  if (v == 'note') {
+                    unawaited(() async {
+                      final created = await showNewTextNoteDialog(context, browser);
+                      if (created != null && mounted) {
+                        widget.onOpenText?.call(created, initialContent: '');
+                      }
+                    }());
+                  }
                   if (v == 'mkdir') unawaited(showNewFolderDialog(context, browser));
                 },
                 itemBuilder: (_) => [
                   const PopupMenuItem(value: 'files', child: Text('Add files…')),
                   if (app.platformInfo.addFolder)
                     const PopupMenuItem(value: 'folder', child: Text('Add folder…')),
+                  const PopupMenuItem(value: 'note', child: Text('New text note…')),
                   if (features?.folders ?? true)
                     const PopupMenuItem(value: 'mkdir', child: Text('New folder…')),
                 ],
@@ -743,6 +756,7 @@ class _DefaultItemList extends StatelessWidget {
                 'video' => 'film',
                 'archive' => 'archive',
                 'pdf' => 'file-pdf',
+                'text' => 'file-text',
                 _ => 'file',
               };
         return ListTile(

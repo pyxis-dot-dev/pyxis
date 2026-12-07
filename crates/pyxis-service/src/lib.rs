@@ -43,6 +43,7 @@ pub mod relocate;
 pub mod share;
 pub mod strength;
 pub mod tagcmds;
+pub mod text;
 pub mod tree;
 pub mod video;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

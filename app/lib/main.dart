@@ -20,6 +20,7 @@ import 'package:pyxis/features/settings/settings_screen.dart';
 import 'package:pyxis/features/viewer/gallery_view.dart';
 import 'package:pyxis/features/viewer/pdf_viewer.dart';
 import 'package:pyxis/features/viewer/photo_viewer.dart';
+import 'package:pyxis/features/viewer/text_editor_screen.dart';
 import 'package:pyxis/platform/android_channel.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
 
@@ -138,6 +139,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   bool _videoPlayerOpen = false;
   bool _archiveDialogOpen = false;
   bool _pdfViewerOpen = false;
+  bool _textEditorOpen = false;
 
   void _openArchiveDialog(BuildContext context, FfiEntryInfo entry) {
     if (_archiveDialogOpen) return;
@@ -173,6 +175,36 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
             ),
           )
           .whenComplete(() => _pdfViewerOpen = false),
+    );
+  }
+
+  void _openTextEditor(
+    BuildContext context,
+    FfiEntryInfo entry, {
+    String? initialContent,
+  }) {
+    if (_textEditorOpen) return;
+    _textEditorOpen = true;
+    unawaited(
+      Navigator.of(context)
+          .push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => TextEditorScreen(
+                app: _app,
+                entry: entry,
+                initialContent: initialContent,
+                onExportEntry: _app.platformInfo.export_
+                    ? (e) async {
+                        final dest = await _app.backend.exportEntry(e.id);
+                        if (dest != null) {
+                          _browser.setToast('Exported to $dest.');
+                        }
+                      }
+                    : null,
+              ),
+            ),
+          )
+          .whenComplete(() => _textEditorOpen = false),
     );
   }
 
@@ -302,6 +334,8 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
             onOpenVideo: (e) => _openVideoPlayer(context, e),
             onOpenArchive: (e) => _openArchiveDialog(context, e),
             onOpenPdf: (e) => _openPdfViewer(context, e),
+            onOpenText: (e, {initialContent}) =>
+                _openTextEditor(context, e, initialContent: initialContent),
             onStartSlideshow: () =>
                 _openImageViewer(context, startSlideshow: true),
             onOpenSettings: () => _openSettings(context),
@@ -314,6 +348,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               onOpenVideo: (e) => _openVideoPlayer(ctx, e),
               onOpenArchive: (e) => _openArchiveDialog(ctx, e),
               onOpenPdf: (e) => _openPdfViewer(ctx, e),
+              onOpenText: (e) => _openTextEditor(ctx, e),
             ),
           ),
         },

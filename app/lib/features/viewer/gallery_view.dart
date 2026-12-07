@@ -10,6 +10,7 @@ import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/viewer/marquee.dart';
+import 'package:pyxis/features/viewer/text_editor_screen.dart';
 
 /// Minimum and maximum thumbnail columns across the gallery width when pinching.
 const int kMinGalleryColumns = 1;
@@ -55,6 +56,7 @@ class VaultGalleryView extends StatefulWidget {
     this.onOpenVideo,
     this.onOpenArchive,
     this.onOpenPdf,
+    this.onOpenText,
   });
 
   final PyxisAppController app;
@@ -64,6 +66,7 @@ class VaultGalleryView extends StatefulWidget {
   final void Function(FfiEntryInfo entry)? onOpenVideo;
   final void Function(FfiEntryInfo entry)? onOpenArchive;
   final void Function(FfiEntryInfo entry)? onOpenPdf;
+  final void Function(FfiEntryInfo entry)? onOpenText;
 
   @override
   State<VaultGalleryView> createState() => _VaultGalleryViewState();
@@ -142,6 +145,8 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
       widget.onOpenArchive!(entry);
     } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
       widget.onOpenPdf!(entry);
+    } else if (entry.kind == 'text' && widget.onOpenText != null) {
+      widget.onOpenText!(entry);
     } else {
       widget.browser.toggleSelect(item.selectionKey);
     }
@@ -481,7 +486,8 @@ class _GalleryTile extends StatelessWidget {
                         child: PyxisIcon('play', size: compact ? 10 : 12),
                       ),
                     ),
-                  if (!item.isFolder && item.entry!.kind == 'pdf')
+                  if (!item.isFolder &&
+                      (item.entry!.kind == 'pdf' || item.entry!.kind == 'text'))
                     Positioned(
                       right: compact ? 4 : 6,
                       bottom: compact ? 4 : 6,
@@ -495,7 +501,9 @@ class _GalleryTile extends StatelessWidget {
                           borderRadius: BorderRadius.circular(5),
                         ),
                         child: Text(
-                          'PDF',
+                          item.entry!.kind == 'pdf'
+                              ? 'PDF'
+                              : textFileBadge(item.entry!.name),
                           style: TextStyle(
                             fontSize: compact ? 9 : 10,
                             fontWeight: FontWeight.w700,
@@ -632,6 +640,7 @@ class _TileThumb extends StatelessWidget {
     if (!canThumb) {
       final isArchive = entry.kind == 'archive';
       final isPdf = entry.kind == 'pdf';
+      final isText = entry.kind == 'text';
       return Container(
         color: PyxisColors.panel2,
         alignment: Alignment.center,
@@ -644,9 +653,13 @@ class _TileThumb extends StatelessWidget {
                       ? 'archive'
                       : isPdf
                           ? 'file-pdf'
-                          : 'file',
+                          : isText
+                              ? 'file-text'
+                              : 'file',
           size: iconSize,
-          color: (isArchive || isPdf) ? PyxisColors.accent : PyxisColors.muted,
+          color: (isArchive || isPdf || isText)
+              ? PyxisColors.accent
+              : PyxisColors.muted,
         ),
       );
     }

@@ -2460,6 +2460,117 @@ impl Container {
         )
     }
 
+    /// Atomically replaces the file contents of an existing file entry while
+    /// preserving its [`EntryId`], name, and tags. Writes new encrypted pages
+    /// with fresh per-page random nonces before flipping the superblock so a
+    /// crash or full container leaves the previous content intact.
+    pub fn replace_content(
+        &mut self,
+        lock: &VaultLock,
+        id: &EntryId,
+        data: &[u8],
+    ) -> Result<(), ContainerError> {
+        self.replace_content_inner(lock, id, data, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_content_crashing(
+        &mut self,
+        lock: &VaultLock,
+        id: &EntryId,
+        data: &[u8],
+        crash: CrashAt,
+    ) -> Result<(), ContainerError> {
+        self.replace_content_inner(lock, id, data, Some(crash))
+    }
+
+    fn replace_content_inner(
+        &mut self,
+        lock: &VaultLock,
+        id: &EntryId,
+        data: &[u8],
+        crash: Option<CrashAt>,
+    ) -> Result<(), ContainerError> {
+        check_lock(lock, &self.dir)?;
+        self.ensure_can_commit()?;
+        let pos = self
+            .index
+            .by_id
+            .get(id)
+            .copied()
+            .ok_or(ContainerError::NotFound)?;
+        if self.index.entries[pos].kind != EntryKind::File {
+            return Err(ContainerError::InvalidInput(
+                "cannot replace the content of a folder",
+            ));
+        }
+        let old_pages = self.index.entries[pos].pages.clone();
+        let old_thumbs = self.index.entries[pos].thumb_pages.clone();
+        let size = data.len() as u64;
+        let room = data_room(self.params.page_size);
+        if room == 0 {
+            return Err(ContainerError::InvalidInput("page size is too small"));
+        }
+        let n_data = pages_for_bytes(room as u32, size)?;
+        let mut preview = self.index.entries.clone();
+        preview[pos].size = size;
+        preview[pos].pages = placeholder_pages(n_data);
+        preview[pos].thumb_size = 0;
+        preview[pos].thumb_pages = Vec::new();
+        let new_gen = self
+            .generation
+            .checked_add(1)
+            .ok_or(ContainerError::InvalidInput(
+                "this container has used every generation number",
+            ))?;
+        let preview_blob = encode_index(&self.params, new_gen, &preview, &self.index.tags)?;
+        if preview_blob.len() > MAX_INDEX_BYTES {
+            return Err(ContainerError::InvalidInput(
+                "the container directory is too large",
+            ));
+        }
+        let n_index = pages_for_bytes(
+            index_room(self.params.page_size) as u32,
+            preview_blob.len() as u64,
+        )?;
+        let extra_free = (old_pages.len() + old_thumbs.len()) as u32;
+        self.ensure_capacity(lock, n_data + n_index, n_index, extra_free)?;
+        let new_gen = self.next_generation()?;
+
+        let mut work_free = self.free.clone();
+        let data_pages = alloc_pages(&mut work_free, self.params.page_count, n_data, &self.pinned)?;
+        let refs =
+            self.stream_entry_pages(id, size, &mut std::io::Cursor::new(data), &data_pages, room)?;
+
+        let mut new_entries = self.index.entries.clone();
+        new_entries[pos].size = size;
+        new_entries[pos].pages = refs;
+        new_entries[pos].thumb_size = 0;
+        new_entries[pos].thumb_pages = Vec::new();
+        let blob = encode_index(&self.params, new_gen, &new_entries, &self.index.tags)?;
+        let index_page_nums = alloc_pages(
+            &mut work_free,
+            self.params.page_count,
+            n_index,
+            &self.pinned,
+        )?;
+        let new_index_pages = self.write_index_pages(&index_page_nums, &blob)?;
+        let mut retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
+        retired.extend(old_pages.iter().map(|p| p.index));
+        retired.extend(old_thumbs.iter().map(|p| p.index));
+        for page in &retired {
+            bit_set(&mut work_free, *page, true);
+        }
+        self.commit(
+            lock,
+            LogicalIndex::new(INDEX_VERSION, new_entries, self.index.tags.clone()),
+            new_index_pages,
+            work_free,
+            retired,
+            crash,
+        )
+    }
+
     /// Returns the stored thumbnail bytes (no padding), or `None`.
     pub fn thumbnail(&self, id: &EntryId) -> Result<Option<Vec<u8>>, ContainerError> {
         let (size, pages) = {

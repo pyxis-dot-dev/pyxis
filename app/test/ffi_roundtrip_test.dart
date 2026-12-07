@@ -105,6 +105,29 @@ void main() {
           ),
         );
         await app.unlock(password: 'dart-ffi-new-password');
+
+        // Live FFI text & Markdown editor round-trip (funcIds 83, 84, 85).
+        final note = await app.createTextFile(
+          folder: 'Album',
+          fileName: 'notes.md',
+          content: '# Hello\nFirst draft',
+        );
+        expect(note.name, 'Album/notes.md');
+        expect(note.kind, 'text');
+        expect(
+          await app.readTextFile(entryId: note.id),
+          '# Hello\nFirst draft',
+        );
+        final savedNote = await app.saveTextFile(
+          entryId: note.id,
+          content: '# Hello\nSaved via FFI',
+        );
+        expect(savedNote.id, note.id);
+        expect(
+          await app.readTextFile(entryId: note.id),
+          '# Hello\nSaved via FFI',
+        );
+
         await app.fmDelete(items: [const FfiItemRef.folder(path: 'Album')]);
         final afterDel = await app.listEntries();
         expect(afterDel.folders, isNot(contains('Album')));

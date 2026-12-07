@@ -11,12 +11,13 @@
 use crate::dto::{
     FfiAddResult, FfiAppInfo, FfiArchiveInspection, FfiCapacityStatus, FfiCheckResult,
     FfiCheckView, FfiCompactionPlan, FfiCreateArchiveRequest, FfiCreateArchiveResult,
-    FfiDeleteResult, FfiEntryList, FfiError, FfiEstimate, FfiExportResult, FfiExtractRequest,
-    FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMoveResult, FfiOpRequest,
-    FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit, FfiPlatformInfo, FfiQuickPolicy,
-    FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiSalvageView, FfiSaveResult,
-    FfiSettingsInput, FfiSettingsView, FfiStrengthChoices, FfiTagChange, FfiUndoItem,
-    FfiVaultDetails, FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
+    FfiDeleteResult, FfiEntryInfo, FfiEntryList, FfiError, FfiEstimate, FfiExportResult,
+    FfiExtractRequest, FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag,
+    FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit, FfiPlatformInfo,
+    FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiSalvageView,
+    FfiSaveResult, FfiSettingsInput, FfiSettingsView, FfiStrengthChoices, FfiTagChange,
+    FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes,
+    PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -759,6 +760,35 @@ impl PyxisHandle {
     pub fn close_pdf(&self, doc_token: Option<String>) {
         self.service.close_pdf(doc_token.as_deref());
     }
+
+    // ---- In-vault text & Markdown editor -----------------------------------
+
+    pub fn read_text_file(&self, entry_id: String) -> Result<String, FfiError> {
+        self.service.read_text_file(&entry_id).map_err(Into::into)
+    }
+
+    pub fn save_text_file(
+        &self,
+        entry_id: String,
+        content: String,
+    ) -> Result<FfiEntryInfo, FfiError> {
+        self.service
+            .save_text_file(&entry_id, content)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn create_text_file(
+        &self,
+        folder: String,
+        file_name: String,
+        content: String,
+    ) -> Result<FfiEntryInfo, FfiError> {
+        self.service
+            .create_text_file(folder, file_name, content)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
 }
 
 fn media_reply_to_bytes(reply: pyxis_service::media::Reply) -> Result<MediaBytes, FfiError> {
@@ -943,6 +973,22 @@ mod tests {
         let hits = app.search_pdf(tok.clone(), "pyxis".into()).unwrap();
         assert_eq!(hits.len(), 1);
         app.close_pdf(Some(tok));
+
+        // In-vault text & Markdown editor round-trip over FFI.
+        let note = app
+            .create_text_file("Notes".into(), "plan.md".into(), "# Hello\nDraft".into())
+            .unwrap();
+        assert_eq!(note.name, "Notes/plan.md");
+        assert_eq!(note.kind, "text");
+        assert_eq!(
+            app.read_text_file(note.id.clone()).unwrap(),
+            "# Hello\nDraft"
+        );
+        let saved_note = app
+            .save_text_file(note.id.clone(), "# Hello\nFinal".into())
+            .unwrap();
+        assert_eq!(saved_note.id, note.id);
+        assert_eq!(app.read_text_file(note.id).unwrap(), "# Hello\nFinal");
 
         app.shutdown();
     }

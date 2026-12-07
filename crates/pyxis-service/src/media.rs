@@ -80,8 +80,8 @@ pub fn image_mime(name: &str) -> Option<&'static str> {
     })
 }
 
-/// "image", "video", "archive", "pdf" or "other". Rust decides this so the page
-/// and the protocol can never disagree about what counts as an image, archive, or PDF.
+/// "image", "video", "archive", "pdf", "text" or "other". Rust decides this so
+/// the UI and backend never disagree about how a file should be opened.
 pub fn kind_of(name: &str) -> &'static str {
     if image_mime(name).is_some() {
         return "image";
@@ -90,6 +90,12 @@ pub fn kind_of(name: &str) -> &'static str {
         Some("mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "ogv") => "video",
         Some("zip" | "7z" | "rar") => "archive",
         Some("pdf") => "pdf",
+        Some(
+            "txt" | "md" | "markdown" | "json" | "yaml" | "yml" | "toml" | "csv" | "tsv" | "ini"
+            | "cfg" | "conf" | "log" | "xml" | "html" | "htm" | "css" | "js" | "ts" | "jsx" | "tsx"
+            | "dart" | "rs" | "py" | "sh" | "bash" | "zsh" | "c" | "h" | "cpp" | "hpp" | "java"
+            | "kt" | "go" | "sql" | "env" | "gitignore",
+        ) => "text",
         _ => "other",
     }
 }
@@ -668,7 +674,9 @@ mod tests {
         assert_eq!(kind_of("Trip/IMG_001.JPG"), "image");
         assert_eq!(kind_of("a.jfif"), "image");
         assert_eq!(kind_of("clip.mp4"), "video");
-        assert_eq!(kind_of("notes.txt"), "other");
+        assert_eq!(kind_of("notes.txt"), "text");
+        assert_eq!(kind_of("Journal/readme.md"), "text");
+        assert_eq!(kind_of("payload.bin"), "other");
         assert_eq!(kind_of("logo.svg"), "other"); // SVG can contain script
         assert_eq!(kind_of(".png"), "other"); // a hidden file, not a PNG
         assert_eq!(kind_of("folder.png/file"), "other"); // only the last part counts

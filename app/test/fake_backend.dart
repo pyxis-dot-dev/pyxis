@@ -880,6 +880,94 @@ class FakePyxisBackend implements PyxisBackend {
     closedPdfTokens.add(docToken);
   }
 
+  final Map<String, String> fakeTextFiles = {};
+  int _nextTextId = 1;
+
+  @override
+  Future<String> readTextFile({required String entryId}) async {
+    if (!unlocked) {
+      throw const FfiError(
+        code: 'vault-locked',
+        message: 'The vault is locked.',
+        hint: '',
+        detail: '',
+      );
+    }
+    return fakeTextFiles[entryId] ?? '';
+  }
+
+  @override
+  Future<FfiEntryInfo> saveTextFile({
+    required String entryId,
+    required String content,
+  }) async {
+    if (!unlocked) {
+      throw const FfiError(
+        code: 'vault-locked',
+        message: 'The vault is locked.',
+        hint: '',
+        detail: '',
+      );
+    }
+    final idx = entries.indexWhere((e) => e.id == entryId);
+    if (idx < 0) {
+      throw const FfiError(
+        code: 'not-found',
+        message: 'Entry not found.',
+        hint: '',
+        detail: '',
+      );
+    }
+    fakeTextFiles[entryId] = content;
+    final prev = entries[idx];
+    final updated = FfiEntryInfo(
+      id: prev.id,
+      name: prev.name,
+      size: BigInt.from(content.length),
+      kind: prev.kind,
+      tags: prev.tags,
+    );
+    entries[idx] = updated;
+    return updated;
+  }
+
+  @override
+  Future<FfiEntryInfo> createTextFile({
+    required String folder,
+    required String fileName,
+    required String content,
+  }) async {
+    if (!unlocked) {
+      throw const FfiError(
+        code: 'vault-locked',
+        message: 'The vault is locked.',
+        hint: '',
+        detail: '',
+      );
+    }
+    final cleanFolder = folder.trim();
+    final fullName = cleanFolder.isEmpty ? fileName : '$cleanFolder/$fileName';
+    if (entries.any((e) => e.name == fullName)) {
+      throw const FfiError(
+        code: 'already-exists',
+        message: 'A file with that name already exists.',
+        hint: '',
+        detail: '',
+      );
+    }
+    final id = 'text_${(_nextTextId++).toString().padLeft(27, '0')}';
+    final created = FfiEntryInfo(
+      id: id,
+      name: fullName,
+      size: BigInt.from(content.length),
+      kind: 'text',
+      tags: const [],
+    );
+    entries.add(created);
+    fakeTextFiles[id] = content;
+    return created;
+  }
+
   @override
   Future<void> shutdown() async {
     await events.close();

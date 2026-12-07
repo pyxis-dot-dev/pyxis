@@ -132,6 +132,17 @@ abstract class PyxisBackend {
   });
   Future<void> closePdf({String? docToken});
 
+  Future<String> readTextFile({required String entryId});
+  Future<FfiEntryInfo> saveTextFile({
+    required String entryId,
+    required String content,
+  });
+  Future<FfiEntryInfo> createTextFile({
+    required String folder,
+    required String fileName,
+    required String content,
+  });
+
   Future<void> onAppPaused();
   Future<int> onAppResumed();
   void onWindowHidden();
@@ -409,6 +420,24 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<void> closePdf({String? docToken}) =>
       _handle.closePdf(docToken: docToken);
+  @override
+  Future<String> readTextFile({required String entryId}) =>
+      _handle.readTextFile(entryId: entryId);
+  @override
+  Future<FfiEntryInfo> saveTextFile({
+    required String entryId,
+    required String content,
+  }) => _handle.saveTextFile(entryId: entryId, content: content);
+  @override
+  Future<FfiEntryInfo> createTextFile({
+    required String folder,
+    required String fileName,
+    required String content,
+  }) => _handle.createTextFile(
+    folder: folder,
+    fileName: fileName,
+    content: content,
+  );
   @override
   Future<void> onAppPaused() => _handle.onAppPaused();
   @override

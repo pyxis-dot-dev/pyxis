@@ -271,4 +271,17 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   /// for `media_kit` video playback (Phase 3 Step 3a parity; superseded by
   /// `mpv_stream_cb_add_ro` in Step 3b).
   Future<String?> videoSource();
+
+  Future<String> readTextFile({required String entryId});
+
+  Future<FfiEntryInfo> saveTextFile({
+    required String entryId,
+    required String content,
+  });
+
+  Future<FfiEntryInfo> createTextFile({
+    required String folder,
+    required String fileName,
+    required String content,
+  });
 }

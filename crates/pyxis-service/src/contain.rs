@@ -336,6 +336,34 @@ impl Session {
         })
     }
 
+    pub fn container_replace_content(&self, id: &EntryId, data: &[u8]) -> Result<(), AppError> {
+        self.require_mutable()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        self.with_held_lock(|lock| {
+            self.with_container_mut_res(|c| c.replace_content(lock, id, data))
+        })
+    }
+
+    pub fn container_entry_info(&self, id: &EntryId) -> Result<crate::EntryInfo, AppError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        self.with_container_res(|c| {
+            let (name, size) = c.meta(id)?;
+            let tags = c.tags().get(id).to_vec();
+            let kind = crate::media::kind_of(&name);
+            Ok(crate::EntryInfo {
+                id: pyxis_core::store::to_hex(id),
+                name,
+                size,
+                kind,
+                tags,
+            })
+        })
+    }
+
     pub fn container_add_batch(
         &self,
         source: &mut dyn pyxis_core::container::BatchAddSource,

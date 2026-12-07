@@ -43,6 +43,109 @@ Future<void> showNewFolderDialog(
   ctrl.dispose();
 }
 
+/// Prompts for a new text or Markdown note name and creates it inside the
+/// current folder. Returns the created [FfiEntryInfo] so the caller can open
+/// it immediately in the text editor.
+Future<FfiEntryInfo?> showNewTextNoteDialog(
+  BuildContext context,
+  BrowserController browser,
+) async {
+  final fileName = await showDialog<String>(
+    context: context,
+    builder: (_) => const _NewTextNoteDialog(),
+  );
+  if (fileName == null || fileName.isEmpty) return null;
+  return browser.createTextNote(fileName);
+}
+
+class _NewTextNoteDialog extends StatefulWidget {
+  const _NewTextNoteDialog();
+
+  @override
+  State<_NewTextNoteDialog> createState() => _NewTextNoteDialogState();
+}
+
+class _NewTextNoteDialogState extends State<_NewTextNoteDialog> {
+  final TextEditingController _ctrl = TextEditingController();
+  String _defaultExt = '.md';
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final rawName = _ctrl.text.trim();
+    if (rawName.isEmpty) {
+      Navigator.of(context).pop();
+      return;
+    }
+    final hasExtension =
+        rawName.contains('.') &&
+        !rawName.startsWith('.') &&
+        !rawName.endsWith('.');
+    Navigator.of(context).pop(hasExtension ? rawName : '$rawName$_defaultExt');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('New text note'),
+      content: SizedBox(
+        width: 360,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _ctrl,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: 'File name',
+                hintText: 'notes$_defaultExt',
+              ),
+              onSubmitted: (_) => _submit(),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text(
+                  'Default format:',
+                  style: TextStyle(fontSize: 12, color: PyxisColors.muted),
+                ),
+                ChoiceChip(
+                  label: const Text('Markdown (.md)'),
+                  selected: _defaultExt == '.md',
+                  onSelected: (_) => setState(() => _defaultExt = '.md'),
+                ),
+                ChoiceChip(
+                  label: const Text('Plain (.txt)'),
+                  selected: _defaultExt == '.txt',
+                  onSelected: (_) => setState(() => _defaultExt = '.txt'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: const Text('Create'),
+        ),
+      ],
+    );
+  }
+}
+
 /// Prompts for a new name and runs `fm_check` + `fm_apply` (handling conflicts).
 Future<void> showRenameDialog(
   BuildContext context,

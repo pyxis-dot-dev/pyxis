@@ -2702,3 +2702,46 @@ fn add_batch_failing_first_commit_reports_nothing_added() {
     drop(c);
     assert!(Container::open(&dir, key, &lock).unwrap().list().is_empty());
 }
+
+#[test]
+fn replace_content_updates_atomically_preserves_id_and_tags_and_survives_crash() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, PAGES);
+
+    let folder = c.mkdir(&lock, "Notes").unwrap();
+    let id = c.add(&lock, "Notes/todo.md", b"initial text").unwrap();
+    c.update_tags(&lock, |tags| tags.add(&[id], "work"))
+        .unwrap();
+
+    // Folders cannot be replaced as files.
+    assert!(matches!(
+        c.replace_content(&lock, &folder, b"nope"),
+        Err(ContainerError::InvalidInput(_))
+    ));
+
+    // Grow across multiple pages, then shrink to empty, then write final text.
+    let big = vec![b'A'; 3_500];
+    c.replace_content(&lock, &id, &big).unwrap();
+    assert_eq!(c.read(&id).unwrap(), big);
+    assert_eq!(c.tags().get(&id), &["work".to_string()]);
+
+    c.replace_content(&lock, &id, b"").unwrap();
+    assert_eq!(c.read(&id).unwrap(), b"");
+
+    c.replace_content(&lock, &id, b"# Updated\nhello").unwrap();
+    assert_eq!(c.read(&id).unwrap(), b"# Updated\nhello");
+    assert_eq!(c.meta(&id).unwrap(), ("Notes/todo.md".into(), 15));
+    assert_eq!(c.tags().get(&id), &["work".to_string()]);
+
+    // Simulated crash before superblock flip keeps previous content intact.
+    assert!(matches!(
+        c.replace_content_crashing(&lock, &id, b"lost draft", CrashAt::BeforeSuperblock),
+        Err(ContainerError::SimulatedCrash)
+    ));
+    drop(c);
+
+    let c = reopen(&dir, &header, &lock);
+    assert_eq!(c.read(&id).unwrap(), b"# Updated\nhello");
+    assert_eq!(c.tags().get(&id), &["work".to_string()]);
+}
