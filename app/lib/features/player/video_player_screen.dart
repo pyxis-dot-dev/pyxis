@@ -364,21 +364,23 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                       child: Container(
                         padding: const EdgeInsets.all(20),
                         decoration: BoxDecoration(
-                          color: PyxisColors.overlay,
+                          color: PyxisPalette.of(context).overlay,
                           borderRadius: BorderRadius.circular(14),
                         ),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const PyxisIcon(
+                            PyxisIcon(
                               'film',
                               size: 40,
-                              color: PyxisColors.muted,
+                              color: PyxisPalette.of(context).muted,
                             ),
                             const SizedBox(height: 10),
                             Text(
                               pageEntry.name,
-                              style: const TextStyle(color: PyxisColors.muted),
+                              style: TextStyle(
+                                color: PyxisPalette.of(context).muted,
+                              ),
                               textAlign: TextAlign.center,
                             ),
                           ],
@@ -394,6 +396,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final entry = _currentEntry;
     final video = _video;
     final vc = video?.videoController;
@@ -486,9 +489,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                     '${_videos.length > 1 ? '${_currentIndex + 1} / ${_videos.length} · ' : ''}'
                                     '${formatSize(entry.size.toInt())}'
                                     '${video != null ? (video.usesInMemoryStream ? ' · In-memory stream' : ' · Local stream') : ''}',
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 11,
-                                      color: PyxisColors.muted,
+                                      color: p.muted,
                                     ),
                                   ),
                                 ],
@@ -545,7 +548,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                           child: Center(
                             child: IconButton.filledTonal(
                               style: IconButton.styleFrom(
-                                backgroundColor: PyxisColors.overlay,
+                                backgroundColor: p.overlay,
                               ),
                               icon: const PyxisIcon('chevron-left', size: 22),
                               tooltip: 'Previous video (P)',
@@ -568,7 +571,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                           child: Center(
                             child: IconButton.filledTonal(
                               style: IconButton.styleFrom(
-                                backgroundColor: PyxisColors.overlay,
+                                backgroundColor: p.overlay,
                               ),
                               icon: const PyxisIcon('chevron-right', size: 22),
                               tooltip: 'Next video (N)',
@@ -596,16 +599,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                             width: double.infinity,
                             padding: const EdgeInsets.all(10),
                             decoration: BoxDecoration(
-                              color: PyxisColors.danger.withValues(alpha: 0.22),
+                              color: p.danger.withValues(alpha: 0.22),
                               borderRadius: BorderRadius.circular(8),
                               border: Border.all(
-                                color: PyxisColors.danger.withValues(alpha: 0.5),
+                                color: p.danger.withValues(alpha: 0.5),
                               ),
                             ),
                             child: Text(
                               _problemNote ?? video!.errorMessage!,
-                              style: const TextStyle(
-                                color: PyxisColors.danger,
+                              style: TextStyle(
+                                color: p.danger,
                                 fontSize: 13,
                               ),
                             ),
@@ -618,9 +621,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                               vertical: 8,
                             ),
                             decoration: BoxDecoration(
-                              color: PyxisColors.panel2.withValues(alpha: 0.94),
+                              color: p.panel2.withValues(alpha: 0.94),
                               borderRadius: BorderRadius.circular(20),
-                              border: Border.all(color: PyxisColors.line),
+                              border: Border.all(color: p.line),
                             ),
                             child: Text(
                               _statusMessage!,
@@ -671,10 +674,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                   children: [
                                     Text(
                                       formatDuration(pos),
-                                      style: const TextStyle(
+                                      style: TextStyle(
                                         fontFamily: 'monospace',
                                         fontSize: 12,
-                                        color: PyxisColors.muted,
+                                        color: p.muted,
                                       ),
                                     ),
                                     Expanded(
@@ -697,10 +700,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                     ),
                                     Text(
                                       formatDuration(dur),
-                                      style: const TextStyle(
+                                      style: TextStyle(
                                         fontFamily: 'monospace',
                                         fontSize: 12,
-                                        color: PyxisColors.muted,
+                                        color: p.muted,
                                       ),
                                     ),
                                   ],
@@ -730,7 +733,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                   icon: PyxisIcon(
                                     (video?.isPlaying ?? false) ? 'x' : 'play',
                                     size: 16,
-                                    color: PyxisColors.onAccent,
+                                    color: p.onAccent,
                                   ),
                                   label: Text(
                                     (video?.isPlaying ?? false) ? 'Pause' : 'Play',
@@ -748,11 +751,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                 ),
                                 if (isWide) ...[
                                   const SizedBox(width: 14),
-                                  const Text(
+                                  Text(
                                     'Vol',
                                     style: TextStyle(
                                       fontSize: 12,
-                                      color: PyxisColors.muted,
+                                      color: p.muted,
                                     ),
                                   ),
                                   SizedBox(

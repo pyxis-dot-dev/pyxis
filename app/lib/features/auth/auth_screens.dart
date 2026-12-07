@@ -120,6 +120,7 @@ class _StartScreenState extends State<StartScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final c = widget.controller;
     final isAndroid = c.platformInfo.platform == 'android';
     final lastVault = c.settings.lastVault;
@@ -154,9 +155,9 @@ class _StartScreenState extends State<StartScreen> {
                   ),
                 ),
                 const SizedBox(height: 6),
-                const Text(
+                Text(
                   'Encrypted local photo and video vault',
-                  style: TextStyle(color: PyxisColors.muted),
+                  style: TextStyle(color: p.muted),
                   textAlign: TextAlign.center,
                 ),
                 if (c.statusBanner != null) ...[
@@ -165,13 +166,13 @@ class _StartScreenState extends State<StartScreen> {
                     width: double.infinity,
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: PyxisColors.panel,
+                      color: p.panel,
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: PyxisColors.line),
+                      border: Border.all(color: p.line),
                     ),
                     child: Text(
                       c.statusBanner!,
-                      style: const TextStyle(color: PyxisColors.text, fontSize: 13),
+                      style: TextStyle(color: p.text, fontSize: 13),
                       textAlign: TextAlign.center,
                     ),
                   ),
@@ -187,10 +188,10 @@ class _StartScreenState extends State<StartScreen> {
                       width: double.infinity,
                       child: FilledButton.icon(
                         onPressed: c.busy ? null : c.openLastVault,
-                        icon: const PyxisIcon(
+                        icon: PyxisIcon(
                           'lock',
                           size: 18,
-                          color: PyxisColors.onAccent,
+                          color: p.onAccent,
                         ),
                         label: Text('Unlock ${lastVault.name}'),
                       ),
@@ -203,10 +204,10 @@ class _StartScreenState extends State<StartScreen> {
                           child: Text(
                             lastVault.path,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontFamily: 'monospace',
                               fontSize: 12,
-                              color: PyxisColors.muted,
+                              color: p.muted,
                             ),
                           ),
                         ),
@@ -225,10 +226,10 @@ class _StartScreenState extends State<StartScreen> {
                         child: lastVault == null
                             ? FilledButton.icon(
                                 onPressed: c.busy ? null : c.pickExistingVault,
-                                icon: const PyxisIcon(
+                                icon: PyxisIcon(
                                   'folder',
                                   size: 18,
-                                  color: PyxisColors.onAccent,
+                                  color: p.onAccent,
                                 ),
                                 label: const Text('Open vault…'),
                               )
@@ -259,8 +260,8 @@ class _StartScreenState extends State<StartScreen> {
                               title: Text(v.name),
                               subtitle: Text(
                                 v.place,
-                                style: const TextStyle(
-                                  color: PyxisColors.muted,
+                                style: TextStyle(
+                                  color: p.muted,
                                   fontSize: 12,
                                 ),
                               ),
@@ -297,10 +298,10 @@ class _StartScreenState extends State<StartScreen> {
                     width: double.infinity,
                     child: FilledButton.icon(
                       onPressed: c.busy ? null : _showCreateMobileVaultDialog,
-                      icon: const PyxisIcon(
+                      icon: PyxisIcon(
                         'plus',
                         size: 18,
-                        color: PyxisColors.onAccent,
+                        color: p.onAccent,
                       ),
                       label: const Text('New vault'),
                     ),
@@ -320,7 +321,7 @@ class _StartScreenState extends State<StartScreen> {
                 const SizedBox(height: 28),
                 Text(
                   'v${c.appInfo.version} (${c.appInfo.git}) · Offline encrypted storage',
-                  style: const TextStyle(color: PyxisColors.muted, fontSize: 12),
+                  style: TextStyle(color: p.muted, fontSize: 12),
                 ),
               ],
             ),
@@ -388,6 +389,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final c = widget.controller;
     final folder = c.pendingFolder;
     final qs = c.quickStatus;
@@ -416,10 +418,10 @@ class _UnlockScreenState extends State<UnlockScreen> {
                   Text(
                     folder.path,
                     textAlign: TextAlign.center,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontFamily: 'monospace',
                       fontSize: 13,
-                      color: PyxisColors.muted,
+                      color: p.muted,
                     ),
                   ),
                   const SizedBox(height: 16),
@@ -428,15 +430,15 @@ class _UnlockScreenState extends State<UnlockScreen> {
                   Container(
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: PyxisColors.warning.withValues(alpha: 0.12),
+                      color: p.warning.withValues(alpha: 0.12),
                       border: Border.all(
-                        color: PyxisColors.warning.withValues(alpha: 0.45),
+                        color: p.warning.withValues(alpha: 0.45),
                       ),
                       borderRadius: BorderRadius.circular(8),
                     ),
                     child: Text(
                       qs.turnedOff!,
-                      style: const TextStyle(color: PyxisColors.warning, fontSize: 13),
+                      style: TextStyle(color: p.warning, fontSize: 13),
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -445,10 +447,10 @@ class _UnlockScreenState extends State<UnlockScreen> {
                   if (qs.allowed) ...[
                     FilledButton.icon(
                       onPressed: c.busy ? null : c.unlockWithBiometrics,
-                      icon: const PyxisIcon(
+                      icon: PyxisIcon(
                         'fingerprint',
                         size: 20,
-                        color: PyxisColors.onAccent,
+                        color: p.onAccent,
                       ),
                       label: const Text('Quick unlock with biometrics'),
                     ),
@@ -458,7 +460,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
                     Text(
                       qs.message,
                       textAlign: TextAlign.center,
-                      style: const TextStyle(color: PyxisColors.muted, fontSize: 13),
+                      style: TextStyle(color: p.muted, fontSize: 13),
                     ),
                     const SizedBox(height: 14),
                   ],
@@ -482,12 +484,12 @@ class _UnlockScreenState extends State<UnlockScreen> {
                 FilledButton(
                   onPressed: c.busy ? null : _submit,
                   child: c.busy
-                      ? const SizedBox(
+                      ? SizedBox(
                           height: 18,
                           width: 18,
                           child: CircularProgressIndicator(
                             strokeWidth: 2,
-                            color: PyxisColors.onAccent,
+                            color: p.onAccent,
                           ),
                         )
                       : const Text('Unlock'),
@@ -532,6 +534,7 @@ class KdfStrengthPicker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pal = PyxisPalette.of(context);
     final selected = choices.presets.firstWhere(
       (p) => p.id == selectedId,
       orElse: () => choices.presets.first,
@@ -565,27 +568,27 @@ class KdfStrengthPicker extends StatelessWidget {
         const SizedBox(height: 6),
         Text(
           presetNumbers(selected),
-          style: const TextStyle(
+          style: TextStyle(
             fontFamily: 'monospace',
             fontSize: 12,
-            color: PyxisColors.muted,
+            color: pal.muted,
           ),
         ),
         const SizedBox(height: 4),
         Text(
           kPresetHelp[selected.id] ?? '',
-          style: const TextStyle(color: PyxisColors.muted, fontSize: 13),
+          style: TextStyle(color: pal.muted, fontSize: 13),
         ),
         const SizedBox(height: 4),
         Text(
           estimateText(estimate),
-          style: const TextStyle(color: PyxisColors.muted, fontSize: 12),
+          style: TextStyle(color: pal.muted, fontSize: 12),
         ),
         for (final w in warnings) ...[
           const SizedBox(height: 6),
           Text(
             w,
-            style: const TextStyle(color: PyxisColors.warning, fontSize: 13),
+            style: TextStyle(color: pal.warning, fontSize: 13),
           ),
         ],
       ],
@@ -654,6 +657,7 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final c = widget.controller;
     final folder = c.pendingFolder;
     final minChars = c.appInfo.minPasswordChars.toInt();
@@ -678,10 +682,10 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                 if (folder != null) ...[
                   Text(
                     folder.path,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontFamily: 'monospace',
                       fontSize: 13,
-                      color: PyxisColors.muted,
+                      color: p.muted,
                     ),
                   ),
                   const SizedBox(height: 16),
@@ -747,7 +751,7 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                   const SizedBox(height: 12),
                   Text(
                     _localError!,
-                    style: const TextStyle(color: PyxisColors.danger),
+                    style: TextStyle(color: p.danger),
                   ),
                 ],
                 if (c.error != null) ...[
@@ -758,12 +762,12 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                 FilledButton(
                   onPressed: c.busy ? null : _submit,
                   child: c.busy
-                      ? const SizedBox(
+                      ? SizedBox(
                           height: 18,
                           width: 18,
                           child: CircularProgressIndicator(
                             strokeWidth: 2,
-                            color: PyxisColors.onAccent,
+                            color: p.onAccent,
                           ),
                         )
                       : const Text('Create vault'),

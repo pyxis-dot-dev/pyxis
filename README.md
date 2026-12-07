@@ -30,9 +30,9 @@
 
 ---
 
-**Pyxis** keeps your photos, videos, PDFs, archives, and arbitrary files inside an **authenticated container vault**: a portable folder holding a tiny header (`vault.pxh`) and a fixed-capacity encrypted container (`vault.pxc`). File contents, names, folder trees, tags, and previews are all encrypted under a random 256-bit master key wrapped by your password—so a directory listing reveals only reserved capacity, never file count or individual sizes.
+**Pyxis** keeps your photos, videos, audio, PDFs, text/Markdown notes, archives, and arbitrary files inside an **authenticated container vault**: a portable folder holding a tiny header (`vault.pxh`) and a fixed-capacity encrypted container (`vault.pxc`). File contents, names, folder trees, tags, and previews are all encrypted under a random 256-bit master key wrapped by your password—so a directory listing reveals only reserved capacity, never file count or individual sizes.
 
-View photos, stream videos (`libmpv`), read and search PDFs (`hayro`), and compress or extract `.zip`/`.7z`/`.rar` archives **entirely in memory** without ever writing decrypted plaintext to disk unless you explicitly export.
+View photos (with on-demand EXIF/GPS scrubbing), stream video & audio (`libmpv`), edit & full-text-search Markdown notes, read and search PDFs (`hayro`), find encrypted duplicates, and compress or extract `.zip`/`.7z`/`.rar` archives **entirely in memory** without ever writing decrypted plaintext to disk unless you explicitly export.
 
 > [!WARNING]
 > **Pre-release, not independently audited.** Pyxis composes well-known RustCrypto primitives, but its own format and application design have had **no independent security review**. Do not rely on it for data you cannot afford to lose or expose, and **always keep backups**: a forgotten password or unrecoverable container damage means the data cannot be recovered.
@@ -44,10 +44,10 @@ View photos, stream videos (`libmpv`), read and search PDFs (`hayro`), and compr
 | Pillar | What Pyxis Does |
 | :--- | :--- |
 | **Authenticated Container Vault** | Per-vault **XChaCha20-Poly1305** (default) or **AES-256-GCM** with **Argon2id** key wrapping (`Low`, `Balanced`, `High`, `Paranoid` presets + live hardware timing). Fixed-size authenticated pages in `vault.pxc` padded with real dummy ciphertext; keys wiped on drop via `zeroize`. |
-| **Zero-Disk-Plaintext Viewing** | In-memory **image viewer** (zoom, pan, rotate, info, slideshow), pure-Rust **`hayro` PDF reader** (Page-1 cover thumbnails, password support, dark invert, in-vault text search, zero JS/XFA/links), and direct in-memory **`libmpv` video streaming** via `mpv_stream_cb_add_ro` (`pyxis://`) with pure-Rust **`.avi` RIFF pre-validation**. |
+| **Zero-Disk-Plaintext Media & Notes** | In-memory **image viewer** (zoom, pan, rotate, slideshow, pure-Rust **EXIF/GPS scrubber**), direct in-memory **`libmpv` video & audio streaming** (`pyxis://` with docked **audio mini-player**, queue/shuffle/repeat/speed, and `.avi` RIFF pre-validation), pure-Rust **`hayro` PDF reader** (up to **512 MiB** desktop / 64 MiB Android, Page-1 thumbnails, dark invert, text search), and an offline **Text & Markdown editor** with live preview and full-text note search. |
 | **Pure-Rust In-Vault Archives** | Inspect, create, and extract password-protected **`.7z`** (LZMA2 + AES-256, encrypted headers), **`.zip`** (WinZip AES-256), and **`.rar`** (RAR5 AES-256, encrypted headers) right inside the vault. Large payloads spill to ephemeral **XChaCha20-Poly1305** encrypted scratch pages (`0o600`), with Zip-Slip, symlink, and bomb defenses. |
-| **Vault Maintenance & Recovery** | Instant header-only password change (`passwd`), crash-safe master-key rotation (`rekey`), bucketed capacity expansion (`grow` / auto-grow), space reclamation (`compact`), full-container verification (`check`), and salvage of authentic entries (`recover`). |
-| **Desktop, Android & CLI** | Adaptive **Flutter** UI for Linux/Windows/macOS and experimental **Android** (SAF folder import, share sheet, Save to device, optional Android 9+ Keystore biometric quick unlock, `FLAG_SECURE`, zero `INTERNET` permission), plus the full **`pyxis` CLI** for scripting and standalone `PXSF` single-file encryption. |
+| **Vault Maintenance & Privacy** | Instant header-only password change (`passwd`), crash-safe master-key rotation (`rekey`), bucketed capacity expansion (`grow` / auto-grow), space reclamation (`compact`), full-container verification (`check`), salvage of authentic entries (`recover`), and an **encrypted duplicate finder** (streaming ephemeral-keyed HMAC-SHA256). |
+| **Desktop, Android & CLI** | Adaptive **Flutter** UI (**Midnight Slate** & **AMOLED Pure Black** themes + 4 WCAG AAA accents, `Ctrl+K` Command Palette, desktop right-click menus, Hero transitions, mobile bottom sheets & double-back-to-exit), experimental **Android** (SAF folder import, share sheet, Save to device, Android 9+ Keystore biometric quick unlock, `FLAG_SECURE`, zero `INTERNET` permission), plus the full **`pyxis` CLI** and standalone `PXSF` single-file encryption. |
 
 ---
 
@@ -59,7 +59,7 @@ Pyxis isolates all cryptography, storage, and parsing inside pure Rust (`unsafe_
 flowchart LR
     UI["Flutter UI<br/>(Desktop & Android)"]
     FFI["pyxis-ffi<br/>(FRB v2 · libmpv pyxis:// · Android JNI)"]
-    SVC["pyxis-service<br/>(Sessions · PDF · Archives · AVI · Quick Unlock)"]
+    SVC["pyxis-service<br/>(Sessions · PDF · Text · EXIF · Archives · Dedup)"]
     CORE["pyxis-core<br/>(XChaCha20 / AES-GCM · Argon2id · vault.pxc)"]
     DISK[("vault.pxh + vault.pxc<br/>Encrypted Pages")]
 
@@ -74,8 +74,8 @@ flowchart LR
 
 - `crates/pyxis-core` — Cryptography, container format (`vault.pxh` v3 / `vault.pxc`), single-file streaming (`PXSF`), quick-unlock blob (`PXQU`), best-effort wipe, encrypted tags, error codes, and property-test Laws 1–13 (`unsafe_code = "forbid"`).
 - `crates/pyxis-cli` — The `pyxis` command-line tool (`unsafe_code = "forbid"`).
-- `crates/pyxis-service` — UI-agnostic application service layer: sessions, import/export/wipe, media & thumbnail cache, pure-Rust `hayro` PDF engine, pure-Rust `.zip`/`.7z`/`.rar` archive manager + encrypted `ArchiveScratch`, `.avi` RIFF pre-validator, desktop `ffmpeg` thumbnail loopback server, quick-unlock policy/state, and Laws 11 & 14 (`unsafe_code = "forbid"`).
-- `crates/pyxis-ffi` — Narrow `flutter_rust_bridge` v2 adapter, direct in-memory `libmpv` `mpv_stream_cb_add_ro` C-ABI callbacks (`pyxis://`), and direct Rust ↔ Kotlin JNI for Android Keystore and SAF file descriptors.
+- `crates/pyxis-service` — UI-agnostic application service layer: sessions, import/export/wipe, media & thumbnail cache, pure-Rust EXIF/GPS scrubber (`exif.rs`), in-vault UTF-8 text/Markdown & full-text search (`text.rs`), pure-Rust `hayro` PDF engine, pure-Rust `.zip`/`.7z`/`.rar` archive manager + encrypted `ArchiveScratch`, `.avi` RIFF pre-validator, encrypted duplicate finder, desktop `ffmpeg` thumbnail loopback server, quick-unlock policy/state, and Laws 11 & 14 (`unsafe_code = "forbid"`).
+- `crates/pyxis-ffi` — Narrow `flutter_rust_bridge` v2 adapter, direct in-memory `libmpv` `mpv_stream_cb_add_ro` C-ABI callbacks (`pyxis://` video & audio), and direct Rust ↔ Kotlin JNI for Android Keystore and SAF file descriptors.
 - `app/` — Cross-platform Flutter UI (`lib/`, `test/`, `assets/`) and directly owned native `linux/`, `windows/`, `macos/`, and `android/` projects.
 
 </details>
@@ -86,18 +86,18 @@ flowchart LR
 
 | Target | Status | Notes |
 | :--- | :--- | :--- |
-| **Linux (desktop)** | Tested | Native Flutter Linux bundle + `pyxis-ffi`; video streams in-memory via `media_kit` (`libmpv` + `mpv_stream_cb_add_ro`) |
+| **Linux (desktop)** | Tested | Native Flutter Linux bundle + `pyxis-ffi`; video & audio stream in-memory via `media_kit` (`libmpv` + `mpv_stream_cb_add_ro`) |
 | **Windows (desktop)** | CI-built, runtime untested | Rust & Flutter release bundle compiled in CI; desktop runtime, video, and wipe paths not yet verified on hardware |
-| **macOS (desktop)** | CI-built, runtime untested | Rust & Flutter release bundle compiled in CI; not yet verified on macOS hardware |
+| **macOS (desktop)** | Buildable locally, runtime untested | Flutter macOS runner & Rust crates build locally; macOS CI jobs are currently paused to conserve private-repo Actions minutes |
 | **Android** | Experimental | Adaptive Flutter UI, Storage Access Framework, share sheet, Save to device, optional Android 9+ biometric quick unlock, `FLAG_SECURE`, zero `INTERNET` permission |
-| **CLI (`pyxis`)** | Tested | Tested in CI on Linux, Windows, and macOS; full vault and standalone single-file operations |
+| **CLI (`pyxis`)** | Tested | Tested in CI on Linux and Windows (buildable on macOS); full vault and standalone single-file operations |
 
 ---
 
 ## Getting and Building Pyxis
 
 > [!NOTE]
-> There are no tagged binary releases yet. Obtain unsigned CI test builds from GitHub Actions (`release-build.yml` for Linux/Windows/macOS bundles, `android-apk.yml` for Android ARM64 APKs—requires GitHub sign-in and repository access) or build from source below.
+> There are no tagged binary releases yet. Obtain unsigned CI test builds from GitHub Actions (`release-build.yml` for Linux/Windows bundles, `android-apk.yml` for Android ARM64 APKs—requires GitHub sign-in and repository access) or build from source below.
 
 ### Prerequisites
 

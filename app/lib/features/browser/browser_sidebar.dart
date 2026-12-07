@@ -16,11 +16,12 @@ class BrowserSidebar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     return Container(
       width: 260,
-      decoration: const BoxDecoration(
-        color: PyxisColors.panel,
-        border: Border(right: BorderSide(color: PyxisColors.line)),
+      decoration: BoxDecoration(
+        color: p.panel,
+        border: Border(right: BorderSide(color: p.line)),
       ),
       child: Column(
         children: [
@@ -43,7 +44,7 @@ class BrowserSidebar extends StatelessWidget {
               onSelectionChanged: (s) => browser.setSidebarTab(s.first),
             ),
           ),
-          const Divider(height: 1),
+          Divider(height: 1, color: p.line),
           Expanded(
             child: browser.sidebarTab == SidebarTab.folders
                 ? _FolderTreeList(
@@ -90,70 +91,81 @@ class _FolderTreeListState extends State<_FolderTreeList> {
     walk(root, 0);
 
     return ListView.builder(
-      padding: const EdgeInsets.symmetric(vertical: 6),
+      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
       itemCount: rows.length,
       itemBuilder: (context, idx) {
+        final p = PyxisPalette.of(context);
         final item = rows[idx];
         final node = item.node;
         final isActive = widget.browser.currentFolder == node.path;
         final hasChildren = node.children.isNotEmpty;
         final isCollapsed = _collapsed.contains(node.path);
 
-        return InkWell(
-          onTap: () {
-            widget.browser.navigateTo(node.path);
-            widget.onNavigateDone?.call();
-          },
-          child: Container(
-            color: isActive ? PyxisColors.accent.withValues(alpha: 0.16) : null,
-            padding: EdgeInsets.only(
-              left: 8.0 + item.depth * 14.0,
-              right: 10,
-              top: 6,
-              bottom: 6,
-            ),
-            child: Row(
-              children: [
-                if (hasChildren)
-                  GestureDetector(
-                    onTap: () => setState(() {
-                      if (!_collapsed.remove(node.path)) {
-                        _collapsed.add(node.path);
-                      }
-                    }),
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: 4),
-                      child: PyxisIcon(
-                        isCollapsed ? 'chevron-right' : 'chevron-left',
-                        size: 14,
-                        color: PyxisColors.muted,
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 1),
+          child: Material(
+            color: isActive ? p.accent.withValues(alpha: 0.16) : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () {
+                widget.browser.navigateTo(node.path);
+                widget.onNavigateDone?.call();
+              },
+              child: Padding(
+                padding: EdgeInsets.only(
+                  left: 6.0 + item.depth * 14.0,
+                  right: 10,
+                  top: 7,
+                  bottom: 7,
+                ),
+                child: Row(
+                  children: [
+                    if (hasChildren)
+                      GestureDetector(
+                        onTap: () => setState(() {
+                          if (!_collapsed.remove(node.path)) {
+                            _collapsed.add(node.path);
+                          }
+                        }),
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 4),
+                          child: PyxisIcon(
+                            isCollapsed ? 'chevron-right' : 'chevron-left',
+                            size: 14,
+                            color: p.muted,
+                          ),
+                        ),
+                      )
+                    else
+                      const SizedBox(width: 18),
+                    PyxisIcon(
+                      node.path.isEmpty ? 'house' : 'folder',
+                      size: 15,
+                      color: isActive ? p.accent : p.muted,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        node.name,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
+                          color: isActive ? p.accent : p.text,
+                        ),
                       ),
                     ),
-                  )
-                else
-                  const SizedBox(width: 18),
-                PyxisIcon(
-                  node.path.isEmpty ? 'house' : 'folder',
-                  size: 15,
-                  color: isActive ? PyxisColors.accent : PyxisColors.muted,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    node.name,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
-                      color: isActive ? PyxisColors.accent : PyxisColors.text,
+                    Text(
+                      '${node.totalFiles}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: isActive ? p.accent.withValues(alpha: 0.85) : p.muted,
+                      ),
                     ),
-                  ),
+                  ],
                 ),
-                Text(
-                  '${node.totalFiles}',
-                  style: const TextStyle(fontSize: 11, color: PyxisColors.muted),
-                ),
-              ],
+              ),
             ),
           ),
         );
@@ -200,17 +212,18 @@ class _TagCloudList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final tags = browser.entryList.tags;
     final readOnly = browser.entryList.tagsReadOnly;
 
     if (tags.isEmpty) {
-      return const Center(
+      return Center(
         child: Padding(
-          padding: EdgeInsets.all(20),
+          padding: const EdgeInsets.all(20),
           child: Text(
             'No tags yet.\nSelect files and choose Tag to organize them.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: PyxisColors.muted, fontSize: 13),
+            style: TextStyle(color: p.muted, fontSize: 13),
           ),
         ),
       );
@@ -231,13 +244,16 @@ class _TagCloudList extends StatelessWidget {
         for (final t in tags)
           ListTile(
             dense: true,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
             selected: browser.activeTags.contains(t.name),
+            selectedTileColor: p.accent.withValues(alpha: 0.16),
+            selectedColor: p.accent,
             leading: PyxisIcon(
               'tag',
               size: 15,
-              color: browser.activeTags.contains(t.name)
-                  ? PyxisColors.accent
-                  : PyxisColors.muted,
+              color: browser.activeTags.contains(t.name) ? p.accent : p.muted,
             ),
             title: Text(t.name, overflow: TextOverflow.ellipsis),
             trailing: Row(
@@ -245,7 +261,7 @@ class _TagCloudList extends StatelessWidget {
               children: [
                 Text(
                   '${t.count}',
-                  style: const TextStyle(color: PyxisColors.muted, fontSize: 12),
+                  style: TextStyle(color: p.muted, fontSize: 12),
                 ),
                 if (!readOnly)
                   PopupMenuButton<String>(

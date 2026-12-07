@@ -155,8 +155,8 @@ it can, but cannot guarantee it:
 * **No plaintext on disk from Pyxis itself**: images and thumbnails are decrypted in memory and
   returned directly from Rust to Flutter over FFI as raw bytes (`get_thumbnail` / `get_image`).
   Thumbnails are kept only in bounded RAM caches (48 MiB in Rust, bounded LRU in Dart whose
-  `Uint8List` buffers are zero-filled on eviction and Lock) and dropped on Lock. Videos stream
-  directly in memory from `pyxis-core` into `libmpv` (`media_kit`) via `mpv_stream_cb_add_ro`
+  `Uint8List` buffers are zero-filled on eviction and Lock) and dropped on Lock. Videos and audio
+  stream directly in memory from `pyxis-core` into `libmpv` (`media_kit`) via `mpv_stream_cb_add_ro`
   (`pyxis://`, ≤ 256 KiB authenticated chunk reads into `Zeroizing` scratch buffers), cutting off
   immediately when `session.closed` is raised on Lock. The only plaintext Pyxis writes is an
   **export you ask for** (the app writes a temporary `<destination>.gvtmp` and renames it into
@@ -273,6 +273,23 @@ it can, but cannot guarantee it:
   **Honest limits:** (1) `hayro` runs in-process (pure Rust, memory-safe, wrapped in `catch_unwind`,
   not OS-sandboxed); (2) Flutter/GPU decoded textures cannot be explicitly wiped until evicted or
   process exit.
+* **In-vault Text & Markdown editor & full-text search (`crates/pyxis-service/src/text.rs`)**: text
+  and Markdown files (capped at **16 MiB**, UTF-8 validated, NUL-byte/binary files refused) are
+  decrypted strictly into RAM, rendered offline in Markdown preview with **zero** network image
+  fetches and **zero** external URL launches, and saved atomically in place via
+  `Container::replace_content` (preserving entry id and tags, writing zero temp files). Full-text
+  note search (`search_text_files`) streams candidate text entries in Rust RAM, returns bounded
+  line snippets, builds zero on-disk index, and aborts immediately on Lock. Dart `TextEditingController`
+  state is cleared on close and Lock (subject to Dart GC immutable `String` limits).
+* **Pure-Rust EXIF/GPS metadata scrubber (`crates/pyxis-service/src/exif.rs`)**: `#![forbid(unsafe_code)]`,
+  bounded by the 100 MiB inline image cap. Strips EXIF, GPS, XMP, IPTC, comments, and embedded EXIF
+  thumbnails strictly in RAM (losslessly for upright JPEG, PNG, and WebP while keeping ICC color
+  profiles; orientation-preserving decode/re-encode for EXIF-rotated JPEGs so pixels stay upright)
+  and commits atomically in place via `Container::replace_content`.
+* **Encrypted duplicate finder (`crates/pyxis-service/src/contain.rs`)**: pre-filters entries by
+  byte length (skipping unique sizes and 0-byte entries) and hashes candidate payloads page-by-page
+  in O(1) RAM using `HMAC-SHA256` keyed with a fresh random 32-byte per-scan key (`Zeroizing`,
+  wiped on return — never persisted, never crosses FFI). Interrupts immediately if the vault locks.
 
 ### Deleting originals after import (best-effort wipe)
 
@@ -357,8 +374,9 @@ Unix, written atomically. It holds only:
 The path tells anyone who can read your user account's files where your vault is (they could also
 find it by its `vault.pxh` file). Turn "Remember the last vault folder" off, or press "Forget", to
 remove it. A missing, unreadable, oversized or newer-version file is ignored and defaults are used.
-View state (open folder, search text, selection, sort order) lives in Flutter memory only and is
-cleared on Lock. The **Diagnostics log** (Settings & Security → About Pyxis → Open Diagnostics log)
+View state (open folder, search text, selection, sort order, active surface/accent theme) lives in
+Flutter memory only and is cleared on Lock (theme choice stays in memory only and is not written to
+`settings.json`). The **Diagnostics log** (Settings & Security → About Pyxis → Open Diagnostics log)
 is an in-memory main-thread lag and lifecycle probe (`crates/pyxis-service/src/watchdog.rs`); it is
 never persisted to disk and never holds vault file names, paths, tags, or passwords
 ([USER_GUIDE.md](USER_GUIDE.md)).

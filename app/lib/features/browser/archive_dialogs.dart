@@ -142,13 +142,14 @@ class _CompressDialogState extends State<_CompressDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final hasPassword = _passCtrl.text.isNotEmpty;
     final supportsHeaderEnc = _format != FfiArchiveFormat.zip;
 
     return AlertDialog(
       title: Row(
         children: [
-          const PyxisIcon('archive', size: 20, color: PyxisColors.accent),
+          PyxisIcon('archive', size: 20, color: p.accent),
           const SizedBox(width: 8),
           Text('Compress ${plural(widget.items.length, 'item')}'),
         ],
@@ -169,9 +170,9 @@ class _CompressDialogState extends State<_CompressDialog> {
                 ),
               ),
               const SizedBox(height: 14),
-              const Text(
+              Text(
                 'Format',
-                style: TextStyle(fontSize: 12, color: PyxisColors.muted),
+                style: TextStyle(fontSize: 12, color: p.muted),
               ),
               const SizedBox(height: 6),
               Wrap(
@@ -187,9 +188,9 @@ class _CompressDialogState extends State<_CompressDialog> {
                 }).toList(),
               ),
               const SizedBox(height: 14),
-              const Text(
+              Text(
                 'Compression level',
-                style: TextStyle(fontSize: 12, color: PyxisColors.muted),
+                style: TextStyle(fontSize: 12, color: p.muted),
               ),
               const SizedBox(height: 6),
               Wrap(
@@ -254,15 +255,15 @@ class _CompressDialogState extends State<_CompressDialog> {
                   Container(
                     padding: const EdgeInsets.all(8),
                     decoration: BoxDecoration(
-                      color: PyxisColors.panel2,
+                      color: p.panel2,
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: PyxisColors.line),
+                      border: Border.all(color: p.line),
                     ),
-                    child: const Text(
+                    child: Text(
                       'ZIP encrypts file contents with AES-256, but the ZIP format does '
                       'not encrypt filenames if exported outside the vault. Use 7z or RAR '
                       'to encrypt filenames too.',
-                      style: TextStyle(fontSize: 12, color: PyxisColors.muted),
+                      style: TextStyle(fontSize: 12, color: p.muted),
                     ),
                   ),
               ],
@@ -284,7 +285,7 @@ class _CompressDialogState extends State<_CompressDialog> {
                 const SizedBox(height: 8),
                 Text(
                   _error!,
-                  style: const TextStyle(color: PyxisColors.danger, fontSize: 13),
+                  style: TextStyle(color: p.danger, fontSize: 13),
                 ),
               ],
               if (_busy) ...[
@@ -421,6 +422,7 @@ class _ExtractDialogState extends State<_ExtractDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final insp = _inspection;
     final readOnly = widget.browser.app.vaultInfo?.readOnly ?? false;
     final needsPassword = insp?.encrypted ?? false;
@@ -428,7 +430,7 @@ class _ExtractDialogState extends State<_ExtractDialog> {
     return AlertDialog(
       title: Row(
         children: [
-          const PyxisIcon('archive', size: 20, color: PyxisColors.accent),
+          PyxisIcon('archive', size: 20, color: p.accent),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
@@ -472,9 +474,9 @@ class _ExtractDialogState extends State<_ExtractDialog> {
                       ),
                     ],
                     if (insp.encrypted)
-                      const Chip(
-                        avatar: PyxisIcon('lock', size: 14, color: PyxisColors.accent),
-                        label: Text('Password-protected'),
+                      Chip(
+                        avatar: PyxisIcon('lock', size: 14, color: p.accent),
+                        label: const Text('Password-protected'),
                         visualDensity: VisualDensity.compact,
                       ),
                   ],
@@ -484,14 +486,14 @@ class _ExtractDialogState extends State<_ExtractDialog> {
                   Container(
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: PyxisColors.panel2,
+                      color: p.panel2,
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: PyxisColors.line),
+                      border: Border.all(color: p.line),
                     ),
-                    child: const Text(
+                    child: Text(
                       'Filenames in this archive are encrypted. Enter the password to '
                       'preview its contents or extract directly.',
-                      style: TextStyle(fontSize: 12, color: PyxisColors.muted),
+                      style: TextStyle(fontSize: 12, color: p.muted),
                     ),
                   )
                 else if (insp.sampleNames.isNotEmpty)
@@ -499,9 +501,9 @@ class _ExtractDialogState extends State<_ExtractDialog> {
                     constraints: const BoxConstraints(maxHeight: 150),
                     padding: const EdgeInsets.all(8),
                     decoration: BoxDecoration(
-                      color: PyxisColors.panel2,
+                      color: p.panel2,
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: PyxisColors.line),
+                      border: Border.all(color: p.line),
                     ),
                     child: SingleChildScrollView(
                       child: Column(
@@ -519,11 +521,11 @@ class _ExtractDialogState extends State<_ExtractDialog> {
                               ),
                             ),
                           if (insp.truncatedSample)
-                            const Text(
+                            Text(
                               '…more items not shown',
                               style: TextStyle(
                                 fontSize: 11,
-                                color: PyxisColors.muted,
+                                color: p.muted,
                                 fontStyle: FontStyle.italic,
                               ),
                             ),
@@ -591,9 +593,9 @@ class _ExtractDialogState extends State<_ExtractDialog> {
                   ),
                   Row(
                     children: [
-                      const Text(
+                      Text(
                         'If a file exists:',
-                        style: TextStyle(fontSize: 13, color: PyxisColors.muted),
+                        style: TextStyle(fontSize: 13, color: p.muted),
                       ),
                       const SizedBox(width: 10),
                       DropdownButton<FfiConflictMode>(
@@ -641,7 +643,7 @@ class _ExtractDialogState extends State<_ExtractDialog> {
                 const SizedBox(height: 8),
                 Text(
                   _error!,
-                  style: const TextStyle(color: PyxisColors.danger, fontSize: 13),
+                  style: TextStyle(color: p.danger, fontSize: 13),
                 ),
               ],
               if (_extracting) ...[

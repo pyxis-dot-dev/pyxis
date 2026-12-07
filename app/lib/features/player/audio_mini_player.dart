@@ -128,9 +128,9 @@ class AudioMiniPlayerBar extends StatelessWidget {
                                           audio.errorMessage!,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
+                                          style: TextStyle(
                                             fontSize: 11,
-                                            color: PyxisColors.danger,
+                                            color: p.danger,
                                           ),
                                         )
                                       else

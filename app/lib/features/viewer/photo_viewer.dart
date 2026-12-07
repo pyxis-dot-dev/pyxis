@@ -300,7 +300,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
         ..showSnackBar(
           SnackBar(
             content: Text(PyxisUiError.from(e).message),
-            backgroundColor: PyxisColors.danger.withValues(alpha: 0.9),
+            backgroundColor: PyxisPalette.of(context).danger.withValues(alpha: 0.9),
           ),
         );
     } finally {
@@ -393,6 +393,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     if (widget.images.isEmpty) {
       return const Scaffold(body: Center(child: Text('No images to view.')));
     }
@@ -535,8 +536,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                               ),
                               Text(
                                 '${currentIndex + 1} / ${widget.images.length} · ${formatSize(entry.size.toInt())} · $_zoomPct%',
-                                style: const TextStyle(
-                                  color: PyxisColors.muted,
+                                style: TextStyle(
+                                  color: p.muted,
                                   fontSize: 12,
                                 ),
                               ),
@@ -587,7 +588,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                     child: Center(
                       child: IconButton.filledTonal(
                         style: IconButton.styleFrom(
-                          backgroundColor: PyxisColors.overlay,
+                          backgroundColor: p.overlay,
                         ),
                         icon: const PyxisIcon('chevron-left', size: 22),
                         tooltip: 'Previous',
@@ -609,7 +610,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                     child: Center(
                       child: IconButton.filledTonal(
                         style: IconButton.styleFrom(
-                          backgroundColor: PyxisColors.overlay,
+                          backgroundColor: p.overlay,
                         ),
                         icon: const PyxisIcon('chevron-right', size: 22),
                         tooltip: 'Next',
@@ -657,9 +658,9 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                   vertical: 4,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: PyxisColors.panel.withValues(alpha: 0.88),
+                                  color: p.panel.withValues(alpha: 0.88),
                                   borderRadius: BorderRadius.circular(28),
-                                  border: Border.all(color: PyxisColors.line),
+                                  border: Border.all(color: p.line),
                                 ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
@@ -669,8 +670,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                         _slideshow.isPlaying ? 'x' : 'play',
                                         size: 18,
                                         color: _slideshow.isPlaying
-                                            ? PyxisColors.accent
-                                            : PyxisColors.text,
+                                            ? p.accent
+                                            : p.text,
                                       ),
                                       tooltip: _slideshow.isPlaying
                                           ? 'Pause slideshow'
@@ -683,8 +684,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                         'shuffle',
                                         size: 17,
                                         color: _slideshow.shuffle
-                                            ? PyxisColors.accent
-                                            : PyxisColors.muted,
+                                            ? p.accent
+                                            : p.muted,
                                       ),
                                       tooltip: 'Shuffle',
                                       visualDensity: VisualDensity.compact,
@@ -694,11 +695,11 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                     DropdownButton<int>(
                                       value: _slideshow.intervalSec,
                                       isDense: true,
-                                      dropdownColor: PyxisColors.panel,
+                                      dropdownColor: p.panel,
                                       underline: const SizedBox.shrink(),
-                                      style: const TextStyle(
+                                      style: TextStyle(
                                         fontSize: 13,
-                                        color: PyxisColors.text,
+                                        color: p.text,
                                       ),
                                       items: [
                                         for (final s in kSlideshowIntervalsSec)
@@ -728,7 +729,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                     icon: PyxisIcon(
                                       _slideshow.isPlaying ? 'x' : 'play',
                                       size: 15,
-                                      color: PyxisColors.onAccent,
+                                      color: p.onAccent,
                                     ),
                                     label: Text(
                                       _slideshow.isPlaying
@@ -741,15 +742,15 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                       'shuffle',
                                       size: 18,
                                       color: _slideshow.shuffle
-                                          ? PyxisColors.accent
-                                          : PyxisColors.muted,
+                                          ? p.accent
+                                          : p.muted,
                                     ),
                                     tooltip: 'Shuffle',
                                     onPressed: _slideshow.toggleShuffle,
                                   ),
                                   DropdownButton<int>(
                                     value: _slideshow.intervalSec,
-                                    dropdownColor: PyxisColors.panel,
+                                    dropdownColor: p.panel,
                                     underline: const SizedBox.shrink(),
                                     items: [
                                       for (final s in kSlideshowIntervalsSec)
@@ -790,7 +791,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                 top: MediaQuery.paddingOf(context).top + 60,
                 right: 14,
                 child: Card(
-                  color: PyxisColors.panel,
+                  color: p.panel,
                   child: Padding(
                     padding: const EdgeInsets.all(14),
                     child: ConstrainedBox(
@@ -1088,6 +1089,7 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final media = widget.app.mediaSession;
     final entry = widget.entry;
 
@@ -1099,7 +1101,7 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
             child: Container(
               width: 320,
               height: 240,
-              color: PyxisColors.panel,
+              color: p.panel,
               alignment: Alignment.center,
               child: Text(entry.name),
             ),
@@ -1174,12 +1176,12 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
                             72.0,
                             MediaQuery.paddingOf(context).bottom + 72.0,
                           ),
-                          child: const SizedBox(
+                          child: SizedBox(
                             width: 18,
                             height: 18,
                             child: CircularProgressIndicator(
                               strokeWidth: 2,
-                              color: PyxisColors.muted,
+                              color: p.muted,
                             ),
                           ),
                         ),
@@ -1190,15 +1192,15 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const PyxisIcon(
+                      PyxisIcon(
                         'image',
                         size: 48,
-                        color: PyxisColors.muted,
+                        color: p.muted,
                       ),
                       const SizedBox(height: 8),
                       Text(
                         'Could not display ${entry.name}',
-                        style: const TextStyle(color: PyxisColors.muted),
+                        style: TextStyle(color: p.muted),
                       ),
                     ],
                   ),

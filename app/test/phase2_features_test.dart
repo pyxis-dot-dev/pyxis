@@ -10,6 +10,7 @@ import 'package:pyxis/features/browser/context_menu.dart';
 import 'package:pyxis/features/browser/vault_shell.dart';
 import 'package:pyxis/features/container/container_screen.dart';
 import 'package:pyxis/features/viewer/gallery_view.dart';
+import 'package:pyxis/features/viewer/marquee.dart';
 import 'package:pyxis/features/viewer/photo_viewer.dart';
 import 'package:pyxis/features/viewer/text_editor_screen.dart';
 import 'package:pyxis/media/audio_controller.dart';
@@ -33,6 +34,21 @@ void main() {
       expect(audioFileBadge('memo.opus'), 'OPUS');
       expect(audioFileBadge('song.mp3'), 'MP3');
       expect(audioFileBadge('noext'), 'AUDIO');
+    });
+
+    test('isInScrollbarGutter detects trailing scrollbar hit area', () {
+      const vp = Size(1000, 600);
+      expect(isInScrollbarGutter(const Offset(990, 120), vp), isTrue);
+      expect(isInScrollbarGutter(const Offset(976, 120), vp), isTrue);
+      expect(isInScrollbarGutter(const Offset(900, 120), vp), isFalse);
+      expect(
+        isInScrollbarGutter(const Offset(10, 120), vp, isRtl: true),
+        isTrue,
+      );
+      expect(
+        isInScrollbarGutter(const Offset(100, 120), vp, isRtl: true),
+        isFalse,
+      );
     });
   });
 
@@ -222,6 +238,21 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(backend.strippedEntryIds, contains(photo.id));
+      expect(browser.hasSelection, isFalse);
+
+      // Right-click again, then dismiss the menu by tapping outside -> deselects cleanly.
+      final gesture2 = await tester.startGesture(
+        tileCenter,
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await gesture2.up();
+      await tester.pumpAndSettle();
+      expect(browser.hasSelection, isTrue);
+
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+      expect(browser.hasSelection, isFalse);
     });
 
     testWidgets('Right-clicking empty vault canvas shows New text note & Refresh', (
@@ -265,6 +296,68 @@ void main() {
       expect(find.text('New text note…'), findsOneWidget);
       expect(find.text('New folder…'), findsOneWidget);
       expect(find.text('Refresh'), findsOneWidget);
+    });
+
+    testWidgets('Dragging desktop scrollbar gutter does not trigger marquee selection', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1000, 500);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final backend = FakePyxisBackend();
+      for (var i = 0; i < 40; i++) {
+        backend.entries.add(
+          FfiEntryInfo(
+            id: 'item_${i.toString().padLeft(3, '0')}',
+            name: 'note_$i.md',
+            size: BigInt.from(128),
+            kind: 'text',
+            tags: const [],
+          ),
+        );
+      }
+
+      final app = PyxisAppController(backend);
+      await app.unlockWithPassword('correct-horse-battery');
+      final browser = BrowserController(app);
+      addTearDown(() async {
+        browser.dispose();
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: Listenable.merge([app, browser]),
+              builder: (_, _) => VaultGalleryView(
+                app: app,
+                browser: browser,
+                items: browser.visibleItems,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Drag vertically along the right scrollbar gutter (x = 994).
+      final gesture = await tester.startGesture(
+        const Offset(994, 40),
+        kind: PointerDeviceKind.mouse,
+        buttons: kPrimaryMouseButton,
+      );
+      await gesture.moveTo(const Offset(994, 320));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(browser.hasSelection, isFalse);
+      expect(find.byType(MarqueeOverlay), findsNothing);
     });
   });
 

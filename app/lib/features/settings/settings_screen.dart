@@ -281,6 +281,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final app = widget.app;
     final platform = app.platformInfo;
     final unlocked = app.screen == AppScreen.vault;
@@ -307,8 +308,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: PyxisColors.panel2,
-                border: Border.all(color: PyxisColors.accent.withValues(alpha: 0.45)),
+                color: p.panel2,
+                border: Border.all(color: p.accent.withValues(alpha: 0.45)),
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Text(_message!),
@@ -343,9 +344,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     },
                   ),
                   const SizedBox(height: 8),
-                  const Text(
+                  Text(
                     'Accent color',
-                    style: TextStyle(fontSize: 13, color: PyxisColors.muted),
+                    style: TextStyle(fontSize: 13, color: p.muted),
                   ),
                   const SizedBox(height: 8),
                   Wrap(
@@ -530,16 +531,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     const SizedBox(height: 6),
                     Text(
                       qs?.message ?? 'Hardware-backed biometric quick unlock.',
-                      style: const TextStyle(color: PyxisColors.muted, fontSize: 13),
+                      style: TextStyle(color: p.muted, fontSize: 13),
                     ),
                     if (qs?.keyLevel != null) ...[
                       const SizedBox(height: 4),
                       Text(
                         'Key storage: ${qs!.keyLevel}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontFamily: 'monospace',
                           fontSize: 12,
-                          color: PyxisColors.muted,
+                          color: p.muted,
                         ),
                       ),
                     ],
@@ -598,10 +599,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       const SizedBox(height: 10),
                       FilledButton.icon(
                         onPressed: _busy ? null : _enableQuickUnlock,
-                        icon: const PyxisIcon(
+                        icon: PyxisIcon(
                           'fingerprint',
                           size: 18,
-                          color: PyxisColors.onAccent,
+                          color: p.onAccent,
                         ),
                         label: const Text('Turn on quick unlock'),
                       ),
@@ -686,9 +687,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Text(
                       sizeHint.text,
                       style: TextStyle(
-                        color: sizeHint.short
-                            ? PyxisColors.warning
-                            : PyxisColors.muted,
+                        color: sizeHint.short ? p.warning : p.muted,
                         fontSize: 13,
                       ),
                     ),
@@ -721,10 +720,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   if (app.appInfo.configFile != null)
                     SelectableText(
                       'Settings file: ${app.appInfo.configFile}',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontFamily: 'monospace',
                         fontSize: 12,
-                        color: PyxisColors.muted,
+                        color: p.muted,
                       ),
                     ),
                   if (widget.onOpenDiagnostics != null) ...[

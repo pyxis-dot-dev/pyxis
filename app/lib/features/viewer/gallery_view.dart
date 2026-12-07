@@ -79,6 +79,7 @@ class VaultGalleryView extends StatefulWidget {
 class _VaultGalleryViewState extends State<VaultGalleryView> {
   final GlobalKey _stackKey = GlobalKey();
   final Map<String, GlobalKey> _tileKeys = {};
+  final ScrollController _scrollCtrl = ScrollController();
 
   // Desktop mouse marquee drag state.
   Offset? _dragStart;
@@ -99,6 +100,7 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
   @override
   void dispose() {
     _badgeTimer?.cancel();
+    _scrollCtrl.dispose();
     super.dispose();
   }
 
@@ -256,6 +258,18 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
     final stackBox = _stackKey.currentContext?.findRenderObject() as RenderBox?;
     if (stackBox == null) return;
     final local = stackBox.globalToLocal(event.position);
+    // Do not start rubberband selection when clicking inside the desktop
+    // scrollbar gutter on a scrollable grid.
+    final canScroll = _scrollCtrl.hasClients &&
+        _scrollCtrl.position.maxScrollExtent > 0;
+    if (canScroll &&
+        isInScrollbarGutter(
+          local,
+          stackBox.size,
+          isRtl: Directionality.of(context) == TextDirection.rtl,
+        )) {
+      return;
+    }
     final keys = HardwareKeyboard.instance.logicalKeysPressed;
     _marqueeAdditive = keys.contains(LogicalKeyboardKey.shiftLeft) ||
         keys.contains(LogicalKeyboardKey.shiftRight) ||
@@ -364,8 +378,9 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     if (widget.browser.viewMode == ViewMode.list) {
-      return _buildListView();
+      return _buildListView(p);
     }
 
     return GestureDetector(
@@ -393,40 +408,56 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
                     ? 1.12
                     : (compactCaption ? 1.0 : (cols >= 4 ? 0.92 : 0.86));
 
-                return GridView.builder(
-                  padding: EdgeInsets.all(cols >= 4 ? 8 : 14),
-                  scrollCacheExtent: const ScrollCacheExtent.pixels(600),
-                  physics: _isPinching
-                      ? const NeverScrollableScrollPhysics()
-                      : null,
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: cols,
-                    crossAxisSpacing: spacing,
-                    mainAxisSpacing: spacing,
-                    childAspectRatio: aspectRatio,
-                  ),
-                  itemCount: widget.items.length,
-                  itemBuilder: (context, idx) {
-                    final item = widget.items[idx];
-                    final selected =
-                        widget.browser.selectedKeys.contains(item.selectionKey);
-                    return _GalleryTile(
-                      key: _keyFor(item.selectionKey),
-                      app: widget.app,
-                      item: item,
-                      selected: selected,
-                      compact: compactCaption,
-                      onTap: () => _handleItemTap(item),
-                      onLongPress: () {
-                        unawaited(HapticFeedback.selectionClick());
-                        widget.browser.toggleSelect(item.selectionKey);
-                      },
-                      onSecondaryTapUp: (d) =>
-                          _showItemMenu(item, d.globalPosition),
-                      onToggleCheckbox: () =>
-                          widget.browser.toggleSelect(item.selectionKey),
-                    );
+                final pad = cols >= 4 ? 8.0 : 14.0;
+                return NotificationListener<ScrollNotification>(
+                  onNotification: (notification) {
+                    if ((notification is ScrollStartNotification ||
+                            notification is ScrollUpdateNotification) &&
+                        (_dragStart != null || _marqueeRect != null)) {
+                      _dragStart = null;
+                      if (_marqueeRect != null) {
+                        setState(() => _marqueeRect = null);
+                      }
+                    }
+                    return false;
                   },
+                  child: GridView.builder(
+                    controller: _scrollCtrl,
+                    padding: EdgeInsets.fromLTRB(pad, pad, pad + 6, pad),
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+                    physics: _isPinching
+                        ? const NeverScrollableScrollPhysics()
+                        : null,
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: cols,
+                      crossAxisSpacing: spacing,
+                      mainAxisSpacing: spacing,
+                      childAspectRatio: aspectRatio,
+                    ),
+                    itemCount: widget.items.length,
+                    itemBuilder: (context, idx) {
+                      final item = widget.items[idx];
+                      final selected = widget.browser.selectedKeys.contains(
+                        item.selectionKey,
+                      );
+                      return _GalleryTile(
+                        key: _keyFor(item.selectionKey),
+                        app: widget.app,
+                        item: item,
+                        selected: selected,
+                        compact: compactCaption,
+                        onTap: () => _handleItemTap(item),
+                        onLongPress: () {
+                          unawaited(HapticFeedback.selectionClick());
+                          widget.browser.toggleSelect(item.selectionKey);
+                        },
+                        onSecondaryTapUp: (d) =>
+                            _showItemMenu(item, d.globalPosition),
+                        onToggleCheckbox: () =>
+                            widget.browser.toggleSelect(item.selectionKey),
+                      );
+                    },
+                  ),
                 );
               },
             ),
@@ -444,9 +475,9 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
                         vertical: 6,
                       ),
                       decoration: BoxDecoration(
-                        color: PyxisColors.panel2.withValues(alpha: 0.92),
+                        color: p.panel2.withValues(alpha: 0.92),
                         borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: PyxisColors.line),
+                        border: Border.all(color: p.line),
                       ),
                       child: Text(
                         '$_densityBadgeCols per row',
@@ -465,7 +496,7 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
     );
   }
 
-  Widget _buildListView() {
+  Widget _buildListView(PyxisPalette p) {
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onSecondaryTapUp: (d) => _showCanvasMenu(d.globalPosition),
@@ -480,7 +511,7 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
             onSecondaryTapUp: (d) => _showItemMenu(item, d.globalPosition),
             child: ListTile(
               selected: selected,
-              selectedTileColor: PyxisColors.accent.withValues(alpha: 0.14),
+              selectedTileColor: p.accent.withValues(alpha: 0.14),
               leading: SizedBox(
                 width: 40,
                 height: 40,
@@ -492,8 +523,8 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
                   : Text(
                       '${formatSize(item.entry!.size.toInt())}'
                       '${item.entry!.tags.isNotEmpty ? ' · ${item.entry!.tags.join(', ')}' : ''}',
-                      style: const TextStyle(
-                        color: PyxisColors.muted,
+                      style: TextStyle(
+                        color: p.muted,
                         fontSize: 12,
                       ),
                     ),
@@ -536,17 +567,18 @@ class _GalleryTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final radius = compact ? 6.0 : 10.0;
     return GestureDetector(
       onSecondaryTapUp: onSecondaryTapUp,
       child: Material(
       color: selected
-          ? PyxisColors.accent.withValues(alpha: 0.16)
-          : PyxisColors.panel,
+          ? p.accent.withValues(alpha: 0.16)
+          : p.panel,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(radius),
         side: BorderSide(
-          color: selected ? PyxisColors.accent : PyxisColors.line,
+          color: selected ? p.accent : p.line,
           width: selected ? 1.8 : 1,
         ),
       ),
@@ -577,7 +609,7 @@ class _GalleryTile extends StatelessWidget {
                           vertical: compact ? 2 : 3,
                         ),
                         decoration: BoxDecoration(
-                          color: PyxisColors.overlay,
+                          color: p.overlay,
                           borderRadius: BorderRadius.circular(5),
                         ),
                         child: PyxisIcon('play', size: compact ? 10 : 12),
@@ -596,7 +628,7 @@ class _GalleryTile extends StatelessWidget {
                           vertical: compact ? 1 : 2,
                         ),
                         decoration: BoxDecoration(
-                          color: PyxisColors.overlay,
+                          color: p.overlay,
                           borderRadius: BorderRadius.circular(5),
                         ),
                         child: Text(
@@ -608,7 +640,7 @@ class _GalleryTile extends StatelessWidget {
                           style: TextStyle(
                             fontSize: compact ? 9 : 10,
                             fontWeight: FontWeight.w700,
-                            color: PyxisColors.text,
+                            color: p.text,
                           ),
                         ),
                       ),
@@ -623,14 +655,10 @@ class _GalleryTile extends StatelessWidget {
                           width: compact ? 18 : 22,
                           height: compact ? 18 : 22,
                           decoration: BoxDecoration(
-                            color: selected
-                                ? PyxisColors.accent
-                                : PyxisColors.overlay,
+                            color: selected ? p.accent : p.overlay,
                             borderRadius: BorderRadius.circular(5),
                             border: Border.all(
-                              color: selected
-                                  ? PyxisColors.accent
-                                  : PyxisColors.line,
+                              color: selected ? p.accent : p.line,
                             ),
                           ),
                           child: selected
@@ -638,7 +666,7 @@ class _GalleryTile extends StatelessWidget {
                                   child: PyxisIcon(
                                     'check-dark',
                                     size: compact ? 11 : 13,
-                                    color: PyxisColors.onAccent,
+                                    color: p.onAccent,
                                   ),
                                 )
                               : null,
@@ -651,7 +679,7 @@ class _GalleryTile extends StatelessWidget {
                       right: 0,
                       bottom: 0,
                       child: Container(
-                        color: PyxisColors.overlay,
+                        color: p.overlay,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 4,
                           vertical: 2,
@@ -692,9 +720,9 @@ class _GalleryTile extends StatelessWidget {
                           : formatSize(item.entry!.size.toInt()),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 11,
-                        color: PyxisColors.muted,
+                        color: p.muted,
                       ),
                     ),
                   ],
@@ -723,15 +751,16 @@ class _TileThumb extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final iconSize = compact ? 20.0 : 34.0;
     if (item.isFolder) {
       return Container(
-        color: PyxisColors.panel2,
+        color: p.panel2,
         alignment: Alignment.center,
         child: PyxisIcon(
           'folder-fill',
           size: iconSize,
-          color: PyxisColors.accent,
+          color: p.accent,
         ),
       );
     }
@@ -747,7 +776,7 @@ class _TileThumb extends StatelessWidget {
       final isPdf = entry.kind == 'pdf';
       final isText = entry.kind == 'text';
       return Container(
-        color: PyxisColors.panel2,
+        color: p.panel2,
         alignment: Alignment.center,
         child: PyxisIcon(
           entry.kind == 'video'
@@ -765,8 +794,8 @@ class _TileThumb extends StatelessWidget {
                                   : 'file',
           size: iconSize,
           color: (isAudio || isArchive || isPdf || isText)
-              ? PyxisColors.accent
-              : PyxisColors.muted,
+              ? p.accent
+              : p.muted,
         ),
       );
     }
@@ -792,7 +821,7 @@ class _TileThumb extends StatelessWidget {
           media.videoThumbs.enqueue(entry.id);
         }
         return Container(
-          color: PyxisColors.panel2,
+          color: p.panel2,
           alignment: Alignment.center,
           child: PyxisIcon(
             entry.kind == 'video'
@@ -801,7 +830,7 @@ class _TileThumb extends StatelessWidget {
                     ? 'file-pdf'
                     : 'image',
             size: iconSize,
-            color: entry.kind == 'pdf' ? PyxisColors.accent : PyxisColors.muted,
+            color: entry.kind == 'pdf' ? p.accent : p.muted,
           ),
         );
       },

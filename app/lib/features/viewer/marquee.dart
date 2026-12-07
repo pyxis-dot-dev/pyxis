@@ -6,6 +6,24 @@ import 'package:pyxis/core/theme.dart';
 /// Minimum drag distance (logical pixels) before rubberband selection engages.
 const double kMarqueeDragThreshold = 6.0;
 
+/// Width (logical pixels) along the trailing edge reserved for desktop
+/// scrollbars so dragging the scrollbar never triggers rubberband selection.
+const double kScrollbarGutterWidth = 24.0;
+
+/// Returns true when [local] lies inside the trailing-edge scrollbar hit
+/// gutter of a viewport of [viewportSize].
+bool isInScrollbarGutter(
+  Offset local,
+  Size viewportSize, {
+  bool isRtl = false,
+  double gutterWidth = kScrollbarGutterWidth,
+}) {
+  if (viewportSize.width <= gutterWidth) return false;
+  return isRtl
+      ? local.dx <= gutterWidth
+      : local.dx >= viewportSize.width - gutterWidth;
+}
+
 /// Pure rubberband geometry helpers (ported from `ui/marquee.js` + `ui/rubberband.js`).
 Rect marqueeRectFromPoints(Offset start, Offset current) {
   final left = math.min(start.dx, current.dx);
@@ -51,13 +69,14 @@ class MarqueeOverlay extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     return Positioned.fromRect(
       rect: rect,
       child: IgnorePointer(
         child: Container(
           decoration: BoxDecoration(
-            color: PyxisColors.accent.withValues(alpha: 0.18),
-            border: Border.all(color: PyxisColors.accent, width: 1.5),
+            color: p.accent.withValues(alpha: 0.18),
+            border: Border.all(color: p.accent, width: 1.5),
             borderRadius: BorderRadius.circular(4),
           ),
         ),

@@ -75,17 +75,17 @@ class PyxisPalette extends ThemeExtension<PyxisPalette> {
     if (surface == PyxisSurfaceTheme.amoled) {
       return PyxisPalette(
         bg: const Color(0xFF000000),
-        panel: const Color(0xFF0B0E14),
-        panel2: const Color(0xFF141923),
-        line: const Color(0xFF232A38),
-        text: PyxisColors.text,
-        muted: PyxisColors.muted,
+        panel: const Color(0xFF0A0A0C),
+        panel2: const Color(0xFF141418),
+        line: const Color(0xFF24242A),
+        text: const Color(0xFFF3F4F6),
+        muted: const Color(0xFF9CA3AF),
         accent: accentColor,
         onAccent: PyxisColors.onAccent,
         danger: PyxisColors.danger,
         warning: PyxisColors.warning,
         success: PyxisColors.success,
-        overlay: const Color(0xE0000000),
+        overlay: const Color(0xE6000000),
       );
     }
     return PyxisPalette(
@@ -279,6 +279,31 @@ ThemeData buildPyxisTheme({
       contentTextStyle: TextStyle(color: p.text),
       behavior: SnackBarBehavior.floating,
     ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: p.panel,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: p.line),
+      ),
+    ),
+    drawerTheme: DrawerThemeData(
+      backgroundColor: p.panel,
+      surfaceTintColor: Colors.transparent,
+    ),
+    segmentedButtonTheme: SegmentedButtonThemeData(
+      style: ButtonStyle(
+        backgroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) return p.accent;
+          return p.panel2;
+        }),
+        foregroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) return p.onAccent;
+          return p.text;
+        }),
+        side: WidgetStatePropertyAll(BorderSide(color: p.line)),
+      ),
+    ),
   );
 }
 
@@ -297,7 +322,8 @@ class PyxisIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tint = color ?? IconTheme.of(context).color ?? PyxisColors.text;
+    final tint =
+        color ?? IconTheme.of(context).color ?? PyxisPalette.of(context).text;
     return SvgPicture.asset(
       'assets/icons/$name.svg',
       width: size,

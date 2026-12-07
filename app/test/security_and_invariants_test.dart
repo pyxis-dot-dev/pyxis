@@ -163,6 +163,22 @@ void main() {
         expect(src.contains('HttpClient'), isFalse, reason: path);
       }
     });
+
+    test('UI widgets resolve colors via PyxisPalette.of(context) instead of hardcoded PyxisColors', () {
+      final libDir = Directory('lib');
+      for (final entity in libDir.listSync(recursive: true)) {
+        if (entity is! File || !entity.path.endsWith('.dart')) continue;
+        final normalized = entity.path.replaceAll('\\', '/');
+        if (normalized.endsWith('lib/core/theme.dart')) continue;
+        final src = _stripCodeComments(entity.readAsStringSync());
+        expect(
+          src.contains('PyxisColors.'),
+          isFalse,
+          reason:
+              '${entity.path} must use PyxisPalette.of(context) so AMOLED and accent presets apply everywhere',
+        );
+      }
+    });
   });
 
   group('Android & native hardening invariants', () {

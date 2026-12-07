@@ -47,6 +47,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     return Scaffold(
       appBar: AppBar(
         title: const Text('Diagnostics'),
@@ -63,9 +64,9 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
+            Text(
               'Timings and app lifecycle events only. No vault paths, filenames, or secrets are ever logged.',
-              style: TextStyle(color: PyxisColors.muted, fontSize: 13),
+              style: TextStyle(color: p.muted, fontSize: 13),
             ),
             const SizedBox(height: 14),
             Card(
@@ -76,9 +77,9 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                   children: [
                     Column(
                       children: [
-                        const Text(
+                        Text(
                           'Peak main-thread lag',
-                          style: TextStyle(color: PyxisColors.muted, fontSize: 12),
+                          style: TextStyle(color: p.muted, fontSize: 12),
                         ),
                         const SizedBox(height: 4),
                         Text(
@@ -92,9 +93,9 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                     ),
                     Column(
                       children: [
-                        const Text(
+                        Text(
                           'Pending wait',
-                          style: TextStyle(color: PyxisColors.muted, fontSize: 12),
+                          style: TextStyle(color: p.muted, fontSize: 12),
                         ),
                         const SizedBox(height: 4),
                         Text(
@@ -121,14 +122,14 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: PyxisColors.panel,
+                  color: p.panel,
                   borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: PyxisColors.line),
+                  border: Border.all(color: p.line),
                 ),
                 child: _log.isEmpty
-                    ? const Text(
+                    ? Text(
                         'No lifecycle events recorded yet.',
-                        style: TextStyle(color: PyxisColors.muted),
+                        style: TextStyle(color: p.muted),
                       )
                     : ListView.builder(
                         itemCount: _log.length,

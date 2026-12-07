@@ -21,12 +21,13 @@ class PyxisMarkdownPreview extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final blocks = _parseBlocks(markdown);
     if (blocks.isEmpty) {
       return Center(
         child: Text(
           'Nothing to preview yet.',
-          style: TextStyle(color: PyxisColors.muted, fontSize: fontSize),
+          style: TextStyle(color: p.muted, fontSize: fontSize),
         ),
       );
     }
@@ -42,7 +43,7 @@ class PyxisMarkdownPreview extends StatelessWidget {
               children: [
                 for (var i = 0; i < blocks.length; i++) ...[
                   if (i > 0) const SizedBox(height: 12),
-                  _buildBlock(blocks[i]),
+                  _buildBlock(p, blocks[i]),
                 ],
               ],
             ),
@@ -52,11 +53,11 @@ class PyxisMarkdownPreview extends StatelessWidget {
     );
   }
 
-  Widget _buildBlock(_MdBlock block) {
+  Widget _buildBlock(PyxisPalette p, _MdBlock block) {
     final baseStyle = TextStyle(
       fontSize: fontSize,
       height: 1.65,
-      color: PyxisColors.text,
+      color: p.text,
     );
 
     return switch (block) {
@@ -67,6 +68,7 @@ class PyxisMarkdownPreview extends StatelessWidget {
           children: [
             Text.rich(
               _parseInline(
+                p,
                 text,
                 baseStyle.copyWith(
                   fontSize: _headingSize(level),
@@ -78,16 +80,16 @@ class PyxisMarkdownPreview extends StatelessWidget {
             ),
             if (level <= 2) ...[
               const SizedBox(height: 6),
-              const Divider(height: 1, color: PyxisColors.line),
+              Divider(height: 1, color: p.line),
             ],
           ],
         ),
       ),
       _MdCodeBlock(:final language, :final code) => Container(
         decoration: BoxDecoration(
-          color: PyxisColors.panel,
+          color: p.panel,
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: PyxisColors.line),
+          border: Border.all(color: p.line),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -98,18 +100,18 @@ class PyxisMarkdownPreview extends StatelessWidget {
                   horizontal: 12,
                   vertical: 5,
                 ),
-                decoration: const BoxDecoration(
-                  color: PyxisColors.panel2,
-                  borderRadius: BorderRadius.vertical(top: Radius.circular(9)),
-                  border: Border(bottom: BorderSide(color: PyxisColors.line)),
+                decoration: BoxDecoration(
+                  color: p.panel2,
+                  borderRadius: const BorderRadius.vertical(top: Radius.circular(9)),
+                  border: Border(bottom: BorderSide(color: p.line)),
                 ),
                 child: Text(
                   language,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontFamily: 'monospace',
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
-                    color: PyxisColors.muted,
+                    color: p.muted,
                   ),
                 ),
               ),
@@ -122,7 +124,7 @@ class PyxisMarkdownPreview extends StatelessWidget {
                   fontFamily: 'monospace',
                   fontSize: (fontSize - 1.5).clamp(11.0, 22.0),
                   height: 1.55,
-                  color: PyxisColors.text,
+                  color: p.text,
                 ),
               ),
             ),
@@ -132,27 +134,28 @@ class PyxisMarkdownPreview extends StatelessWidget {
       _MdQuote(:final text) => Container(
         padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
         decoration: BoxDecoration(
-          color: PyxisColors.panel.withValues(alpha: 0.6),
+          color: p.panel.withValues(alpha: 0.6),
           borderRadius: const BorderRadius.horizontal(
             right: Radius.circular(8),
           ),
-          border: const Border(
-            left: BorderSide(color: PyxisColors.accent, width: 3),
+          border: Border(
+            left: BorderSide(color: p.accent, width: 3),
           ),
         ),
         child: Text.rich(
           _parseInline(
+            p,
             text,
             baseStyle.copyWith(
-              color: PyxisColors.muted,
+              color: p.muted,
               fontStyle: FontStyle.italic,
             ),
           ),
         ),
       ),
-      _MdRule() => const Padding(
-        padding: EdgeInsets.symmetric(vertical: 8),
-        child: Divider(height: 1, color: PyxisColors.line),
+      _MdRule() => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Divider(height: 1, color: p.line),
       ),
       _MdList(:final items) => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -172,21 +175,19 @@ class PyxisMarkdownPreview extends StatelessWidget {
                             height: 16,
                             decoration: BoxDecoration(
                               color: items[i].checked!
-                                  ? PyxisColors.accent
+                                  ? p.accent
                                   : Colors.transparent,
                               borderRadius: BorderRadius.circular(4),
                               border: Border.all(
-                                color: items[i].checked!
-                                    ? PyxisColors.accent
-                                    : PyxisColors.muted,
+                                color: items[i].checked! ? p.accent : p.muted,
                               ),
                             ),
                             child: items[i].checked!
-                                ? const Center(
+                                ? Center(
                                     child: PyxisIcon(
                                       'check-dark',
                                       size: 11,
-                                      color: PyxisColors.onAccent,
+                                      color: p.onAccent,
                                     ),
                                   )
                                 : null,
@@ -195,7 +196,7 @@ class PyxisMarkdownPreview extends StatelessWidget {
                       : Text(
                           items[i].marker,
                           style: baseStyle.copyWith(
-                            color: PyxisColors.accent,
+                            color: p.accent,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
@@ -203,10 +204,11 @@ class PyxisMarkdownPreview extends StatelessWidget {
                 Expanded(
                   child: Text.rich(
                     _parseInline(
+                      p,
                       items[i].text,
                       items[i].checked == true
                           ? baseStyle.copyWith(
-                              color: PyxisColors.muted,
+                              color: p.muted,
                               decoration: TextDecoration.lineThrough,
                             )
                           : baseStyle,
@@ -218,7 +220,7 @@ class PyxisMarkdownPreview extends StatelessWidget {
           ],
         ],
       ),
-      _MdParagraph(:final text) => Text.rich(_parseInline(text, baseStyle)),
+      _MdParagraph(:final text) => Text.rich(_parseInline(p, text, baseStyle)),
     };
   }
 
@@ -399,7 +401,7 @@ final RegExp _inlineRe = RegExp(
   r'(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)\n]+\))',
 );
 
-TextSpan _parseInline(String text, TextStyle base) {
+TextSpan _parseInline(PyxisPalette p, String text, TextStyle base) {
   final spans = <InlineSpan>[];
   var cursor = 0;
 
@@ -416,16 +418,16 @@ TextSpan _parseInline(String text, TextStyle base) {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
             decoration: BoxDecoration(
-              color: PyxisColors.panel2,
+              color: p.panel2,
               borderRadius: BorderRadius.circular(5),
-              border: Border.all(color: PyxisColors.line),
+              border: Border.all(color: p.line),
             ),
             child: Text(
               tok.substring(1, tok.length - 1),
               style: base.copyWith(
                 fontFamily: 'monospace',
                 fontSize: (base.fontSize ?? 15) - 1.5,
-                color: PyxisColors.accent,
+                color: p.accent,
               ),
             ),
           ),
@@ -445,7 +447,7 @@ TextSpan _parseInline(String text, TextStyle base) {
           text: tok.substring(2, tok.length - 2),
           style: base.copyWith(
             decoration: TextDecoration.lineThrough,
-            color: PyxisColors.muted,
+            color: p.muted,
           ),
         ),
       );
@@ -466,9 +468,9 @@ TextSpan _parseInline(String text, TextStyle base) {
           TextSpan(
             text: label,
             style: base.copyWith(
-              color: PyxisColors.accent,
+              color: p.accent,
               decoration: TextDecoration.underline,
-              decorationColor: PyxisColors.accent.withValues(alpha: 0.6),
+              decorationColor: p.accent.withValues(alpha: 0.6),
             ),
           ),
         );
@@ -478,7 +480,7 @@ TextSpan _parseInline(String text, TextStyle base) {
               text: ' ($dest)',
               style: base.copyWith(
                 fontSize: (base.fontSize ?? 15) - 2,
-                color: PyxisColors.muted,
+                color: p.muted,
               ),
             ),
           );

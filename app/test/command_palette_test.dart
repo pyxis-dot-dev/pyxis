@@ -162,5 +162,107 @@ void main() {
       await tester.pumpAndSettle();
       expect(app.accentPreset, PyxisAccentPreset.emerald);
     });
+
+    testWidgets(
+      'Mobile toolbar launches Command Palette bottom sheet with full-text note search and Backspace works in search bar',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final noteEntry = FfiEntryInfo(
+          id: '22222222222222222222222222222222',
+          name: 'Journal/secret-plan.md',
+          size: BigInt.from(64),
+          kind: 'text',
+          tags: const ['plans'],
+        );
+        final backend = FakePyxisBackend(
+          initialEntries: [noteEntry],
+          initialFolders: const ['Journal'],
+        );
+        backend.fakeTextFiles[noteEntry.id] =
+            'Line one\nHidden emerald phrase inside note\nLine three';
+
+        final app = PyxisAppController(backend);
+        await app.pickExistingVault();
+        await app.unlockWithPassword('correct-horse-battery');
+        final browser = BrowserController(app);
+        browser.navigateTo('Journal');
+        addTearDown(() async {
+          browser.dispose();
+          app.dispose();
+          await backend.shutdown();
+        });
+
+        FfiEntryInfo? openedText;
+        int? openedLine;
+        String? openedQuery;
+
+        await tester.pumpWidget(
+          ListenableBuilder(
+            listenable: Listenable.merge([app, browser]),
+            builder: (_, _) => MaterialApp(
+              theme: buildPyxisTheme(
+                surface: app.surfaceTheme,
+                accent: app.accentPreset,
+              ),
+              home: VaultShell(
+                app: app,
+                browser: browser,
+                onOpenText: (
+                  e, {
+                  initialContent,
+                  initialLine,
+                  initialSearchQuery,
+                }) {
+                  openedText = e;
+                  openedLine = initialLine;
+                  openedQuery = initialSearchQuery;
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Focus mobile search bar, enter text, and verify Backspace deletes
+        // text instead of being swallowed by VaultShell or navigating up.
+        final searchField = find.byType(TextField).first;
+        await tester.tap(searchField);
+        await tester.pump();
+        await tester.enterText(searchField, 'emeraldx');
+        await tester.pump();
+        expect(browser.searchQuery, 'emeraldx');
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+        await tester.pump();
+        expect(browser.currentFolder, 'Journal');
+        final searchWidget = tester.widget<TextField>(searchField);
+        expect(searchWidget.controller?.text, 'emerald');
+        expect(browser.searchQuery, 'emerald');
+
+        // Tap the mobile Quick Search / Note Search button next to search bar.
+        await tester.tap(
+          find.byTooltip('Search inside notes, tags & commands'),
+        );
+        // Wait for bottom sheet + 140 ms note-search debounce.
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 220));
+        await tester.pumpAndSettle();
+
+        // Pre-filled query searches inside encrypted note text and shows hit.
+        expect(find.textContaining('Line 2:'), findsOneWidget);
+        await tester.tap(find.textContaining('Line 2:'));
+        await tester.pumpAndSettle();
+
+        expect(openedText?.id, noteEntry.id);
+        expect(openedLine, 2);
+        expect(openedQuery, 'emerald');
+      },
+    );
   });
 }

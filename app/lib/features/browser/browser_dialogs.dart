@@ -113,9 +113,12 @@ class _NewTextNoteDialogState extends State<_NewTextNoteDialog> {
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                const Text(
+                Text(
                   'Default format:',
-                  style: TextStyle(fontSize: 12, color: PyxisColors.muted),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: PyxisPalette.of(context).muted,
+                  ),
                 ),
                 ChoiceChip(
                   label: const Text('Markdown (.md)'),
@@ -344,7 +347,10 @@ Future<void> _runCheckedFileOp(
                     if (check.caseTwins.isNotEmpty) ...[
                       Text(
                         'Warning: ${check.caseTwins.length} name(s) differ only in upper/lower case.',
-                        style: const TextStyle(color: PyxisColors.warning, fontSize: 13),
+                        style: TextStyle(
+                          color: PyxisPalette.of(ctx).warning,
+                          fontSize: 13,
+                        ),
                       ),
                       const SizedBox(height: 10),
                     ],
@@ -411,7 +417,9 @@ Future<void> showDeleteConfirmDialog(
           child: const Text('Cancel'),
         ),
         FilledButton(
-          style: FilledButton.styleFrom(backgroundColor: PyxisColors.danger),
+          style: FilledButton.styleFrom(
+            backgroundColor: PyxisPalette.of(ctx).danger,
+          ),
           onPressed: () => Navigator.of(ctx).pop(true),
           child: const Text('Delete'),
         ),
@@ -547,9 +555,12 @@ Future<void> handlePendingImportResult(
               ),
               if (!isPlainDelete) ...[
                 const SizedBox(height: 12),
-                const Text(
+                Text(
                   kWipeWarning,
-                  style: TextStyle(color: PyxisColors.warning, fontSize: 12),
+                  style: TextStyle(
+                    color: PyxisPalette.of(ctx).warning,
+                    fontSize: 12,
+                  ),
                 ),
               ],
             ],
@@ -560,7 +571,9 @@ Future<void> handlePendingImportResult(
               child: const Text('Cancel'),
             ),
             FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: PyxisColors.danger),
+              style: FilledButton.styleFrom(
+                backgroundColor: PyxisPalette.of(ctx).danger,
+              ),
               onPressed: () => Navigator.of(ctx).pop(true),
               child: const Text('Encrypt & delete originals'),
             ),

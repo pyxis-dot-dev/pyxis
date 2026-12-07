@@ -350,7 +350,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(uiErr.message),
-          backgroundColor: PyxisColors.danger.withValues(alpha: 0.9),
+          backgroundColor: PyxisPalette.of(context).danger.withValues(alpha: 0.9),
         ),
       );
       return false;
@@ -521,6 +521,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final width = MediaQuery.sizeOf(context).width;
     final canSplit = width >= 840;
     final effectiveMode = (!_isMarkdown && _mode != _EditorMode.edit)
@@ -563,9 +564,9 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
           },
         },
         child: Scaffold(
-          backgroundColor: PyxisColors.bg,
+          backgroundColor: p.bg,
           appBar: AppBar(
-            backgroundColor: PyxisColors.panel,
+            backgroundColor: p.panel,
             surfaceTintColor: Colors.transparent,
             leading: IconButton(
               icon: const PyxisIcon('arrow-left', size: 20),
@@ -581,19 +582,19 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                     vertical: 2,
                   ),
                   decoration: BoxDecoration(
-                    color: PyxisColors.accent.withValues(alpha: 0.16),
+                    color: p.accent.withValues(alpha: 0.16),
                     borderRadius: BorderRadius.circular(5),
                     border: Border.all(
-                      color: PyxisColors.accent.withValues(alpha: 0.35),
+                      color: p.accent.withValues(alpha: 0.35),
                     ),
                   ),
                   child: Text(
                     badge,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontFamily: 'monospace',
                       fontSize: 10,
                       fontWeight: FontWeight.w700,
-                      color: PyxisColors.accent,
+                      color: p.accent,
                     ),
                   ),
                 ),
@@ -615,8 +616,8 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                     child: Container(
                       width: 8,
                       height: 8,
-                      decoration: const BoxDecoration(
-                        color: PyxisColors.warning,
+                      decoration: BoxDecoration(
+                        color: p.warning,
                         shape: BoxShape.circle,
                       ),
                     ),
@@ -630,14 +631,14 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                       vertical: 2,
                     ),
                     decoration: BoxDecoration(
-                      color: PyxisColors.warning.withValues(alpha: 0.14),
+                      color: p.warning.withValues(alpha: 0.14),
                       borderRadius: BorderRadius.circular(5),
                     ),
-                    child: const Text(
+                    child: Text(
                       'Read-only',
                       style: TextStyle(
                         fontSize: 11,
-                        color: PyxisColors.warning,
+                        color: p.warning,
                       ),
                     ),
                   ),
@@ -679,7 +680,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                   icon: PyxisIcon(
                     'search',
                     size: 18,
-                    color: _findVisible ? PyxisColors.accent : PyxisColors.text,
+                    color: _findVisible ? p.accent : p.text,
                   ),
                   tooltip: 'Find & Replace (Ctrl+F)',
                   onPressed: () {
@@ -769,12 +770,12 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                         minimumSize: const Size(0, 34),
                       ),
                       child: _saving
-                          ? const SizedBox(
+                          ? SizedBox(
                               width: 14,
                               height: 14,
                               child: CircularProgressIndicator(
                                 strokeWidth: 2,
-                                color: PyxisColors.onAccent,
+                                color: p.onAccent,
                               ),
                             )
                           : const Text('Save'),
@@ -782,19 +783,19 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                   ),
               ],
             ],
-            bottom: const PreferredSize(
-              preferredSize: Size.fromHeight(1),
-              child: Divider(height: 1, color: PyxisColors.line),
+            bottom: PreferredSize(
+              preferredSize: const Size.fromHeight(1),
+              child: Divider(height: 1, color: p.line),
             ),
           ),
           body: Column(
             children: [
               if (_findVisible && !_loading && _error == null)
-                _buildFindReplaceBar(),
+                _buildFindReplaceBar(p),
               Expanded(
-                child: _buildBody(effectiveMode),
+                child: _buildBody(p, effectiveMode),
               ),
-              if (!_loading && _error == null) _buildStatusBar(stats),
+              if (!_loading && _error == null) _buildStatusBar(p, stats),
             ],
           ),
         ),
@@ -802,7 +803,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     );
   }
 
-  Widget _buildFindReplaceBar() {
+  Widget _buildFindReplaceBar(PyxisPalette p) {
     final matchLabel = _findCtrl.text.isEmpty
         ? ''
         : _matches.isEmpty
@@ -811,9 +812,9 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
 
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-      decoration: const BoxDecoration(
-        color: PyxisColors.panel,
-        border: Border(bottom: BorderSide(color: PyxisColors.line)),
+      decoration: BoxDecoration(
+        color: p.panel,
+        border: Border(bottom: BorderSide(color: p.line)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -827,18 +828,18 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                   decoration: InputDecoration(
                     isDense: true,
                     hintText: 'Find in document…',
-                    prefixIcon: const Padding(
-                      padding: EdgeInsets.all(10),
+                    prefixIcon: Padding(
+                      padding: const EdgeInsets.all(10),
                       child: PyxisIcon(
                         'search',
                         size: 14,
-                        color: PyxisColors.muted,
+                        color: p.muted,
                       ),
                     ),
                     suffixText: matchLabel.isEmpty ? null : matchLabel,
-                    suffixStyle: const TextStyle(
+                    suffixStyle: TextStyle(
                       fontSize: 12,
-                      color: PyxisColors.muted,
+                      color: p.muted,
                     ),
                   ),
                   onSubmitted: (_) => _stepMatch(1),
@@ -860,13 +861,11 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                     ),
                     decoration: BoxDecoration(
                       color: _caseSensitive
-                          ? PyxisColors.accent.withValues(alpha: 0.2)
-                          : PyxisColors.panel2,
+                          ? p.accent.withValues(alpha: 0.2)
+                          : p.panel2,
                       borderRadius: BorderRadius.circular(6),
                       border: Border.all(
-                        color: _caseSensitive
-                            ? PyxisColors.accent
-                            : PyxisColors.line,
+                        color: _caseSensitive ? p.accent : p.line,
                       ),
                     ),
                     child: Text(
@@ -874,9 +873,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        color: _caseSensitive
-                            ? PyxisColors.accent
-                            : PyxisColors.muted,
+                        color: _caseSensitive ? p.accent : p.muted,
                       ),
                     ),
                   ),
@@ -940,7 +937,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     );
   }
 
-  Widget _buildBody(_EditorMode mode) {
+  Widget _buildBody(PyxisPalette p, _EditorMode mode) {
     if (_loading) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -953,12 +950,12 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const PyxisIcon('file-text', size: 40, color: PyxisColors.muted),
+                PyxisIcon('file-text', size: 40, color: p.muted),
                 const SizedBox(height: 12),
                 Text(
                   _error!,
                   textAlign: TextAlign.center,
-                  style: const TextStyle(color: PyxisColors.text, fontSize: 15),
+                  style: TextStyle(color: p.text, fontSize: 15),
                 ),
                 const SizedBox(height: 16),
                 OutlinedButton(
@@ -973,18 +970,18 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     }
 
     return switch (mode) {
-      _EditorMode.edit => _buildEditorPane(centered: !_monospace && _wordWrap),
+      _EditorMode.edit => _buildEditorPane(p, centered: !_monospace && _wordWrap),
       _EditorMode.preview => PyxisMarkdownPreview(
         markdown: _textCtrl.text,
         fontSize: _fontSize,
       ),
       _EditorMode.split => Row(
         children: [
-          Expanded(child: _buildEditorPane(centered: false)),
-          const VerticalDivider(width: 1, color: PyxisColors.line),
+          Expanded(child: _buildEditorPane(p, centered: false)),
+          VerticalDivider(width: 1, color: p.line),
           Expanded(
             child: Container(
-              color: PyxisColors.bg,
+              color: p.bg,
               child: PyxisMarkdownPreview(
                 markdown: _textCtrl.text,
                 fontSize: _fontSize,
@@ -996,12 +993,12 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     };
   }
 
-  Widget _buildEditorPane({required bool centered}) {
+  Widget _buildEditorPane(PyxisPalette p, {required bool centered}) {
     final textStyle = TextStyle(
       fontFamily: _monospace ? 'monospace' : null,
       fontSize: _fontSize,
       height: 1.65,
-      color: PyxisColors.text,
+      color: p.text,
     );
 
     final field = TextField(
@@ -1014,7 +1011,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       keyboardType: TextInputType.multiline,
       textAlignVertical: TextAlignVertical.top,
       style: textStyle,
-      cursorColor: PyxisColors.accent,
+      cursorColor: p.accent,
       decoration: InputDecoration(
         filled: false,
         border: InputBorder.none,
@@ -1029,7 +1026,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
             : _isMarkdown
                 ? 'Start writing in Markdown…'
                 : 'Start typing…',
-        hintStyle: textStyle.copyWith(color: PyxisColors.muted),
+        hintStyle: textStyle.copyWith(color: p.muted),
       ),
     );
 
@@ -1059,7 +1056,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     return field;
   }
 
-  Widget _buildStatusBar(TextDocumentStats stats) {
+  Widget _buildStatusBar(PyxisPalette p, TextDocumentStats stats) {
     final statusText = _saving
         ? 'Encrypting…'
         : _isDirty
@@ -1070,16 +1067,16 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                     ? 'Read-only'
                     : 'Encrypted in vault';
     final statusColor = _isDirty
-        ? PyxisColors.warning
+        ? p.warning
         : _justSaved
-            ? PyxisColors.success
-            : PyxisColors.muted;
+            ? p.success
+            : p.muted;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-      decoration: const BoxDecoration(
-        color: PyxisColors.panel,
-        border: Border(top: BorderSide(color: PyxisColors.line)),
+      decoration: BoxDecoration(
+        color: p.panel,
+        border: Border(top: BorderSide(color: p.line)),
       ),
       child: Row(
         children: [
@@ -1090,26 +1087,26 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                 children: [
                   Text(
                     'Ln ${stats.cursorLine}, Col ${stats.cursorCol}',
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontFamily: 'monospace',
                       fontSize: 11,
-                      color: PyxisColors.muted,
+                      color: p.muted,
                     ),
                   ),
                   const SizedBox(width: 14),
                   Text(
                     '${stats.words} ${stats.words == 1 ? 'word' : 'words'} · ${stats.lines} ${stats.lines == 1 ? 'line' : 'lines'} · ${formatSize(stats.bytes)}',
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 11,
-                      color: PyxisColors.muted,
+                      color: p.muted,
                     ),
                   ),
                   const SizedBox(width: 14),
                   Text(
                     _monospace ? 'Mono · UTF-8' : 'Prose · UTF-8',
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 11,
-                      color: PyxisColors.muted,
+                      color: p.muted,
                     ),
                   ),
                 ],

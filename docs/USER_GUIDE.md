@@ -1,8 +1,8 @@
 # Pyxis User Guide
 
 This guide covers day-to-day use of the Pyxis Flutter app (desktop & mobile) and the `pyxis` CLI:
-creating vaults, viewing photos/videos/PDFs, working with in-vault archives, shortcuts, container
-maintenance, and troubleshooting.
+creating vaults, viewing photos/videos/audio/PDFs, editing text & Markdown notes, working with
+in-vault archives, shortcuts, duplicate finding, container maintenance, and troubleshooting.
 
 - Security guarantees and limits: [THREAT_MODEL.md](THREAT_MODEL.md)
 - On-disk vault format: [FORMAT.md](FORMAT.md)
@@ -68,10 +68,11 @@ management **without writing plaintext to disk**:
 
 | Category | Extensions | In-Vault Capabilities & Limits |
 | :--- | :--- | :--- |
-| **Images** | `.jpg`, `.jpeg`, `.jfif`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif` | In-memory viewer (zoom, pan, rotate, info, slideshow); bounded 48 MiB RAM thumbnail LRU + encrypted thumbnails persisted in `vault.pxc`. Max **100 MiB** inline, **20,000 px** for thumbnails. `.svg` (active script risk) and `.heic` are not rendered inline. |
+| **Images** | `.jpg`, `.jpeg`, `.jfif`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif` | In-memory viewer (zoom, pan, rotate, info, slideshow); bounded 48 MiB RAM thumbnail LRU + encrypted thumbnails persisted in `vault.pxc`; on-demand pure-Rust **EXIF/GPS/XMP metadata scrubber** (JPEG, PNG, WebP) from Photo Details or desktop right-click menu. Max **100 MiB** inline, **20,000 px** for thumbnails. `.svg` (active script risk) and `.heic` are not rendered inline. |
 | **Videos** | `.mp4`, `.m4v`, `.webm`, `.mov`, `.mkv`, `.avi`, `.ogv` | Direct in-memory streaming via `libmpv` (`mpv_stream_cb_add_ro` / `pyxis://`, zero temp files, zero sockets). `.avi` undergoes pure-Rust RIFF/AVI header pre-validation and demuxer pinning. Thumbnails via desktop `ffmpeg` (optional) or in-player frame capture. |
+| **Audio** | `.mp3`, `.flac`, `.ogg`, `.opus`, `.wav`, `.m4a`, `.aac`, `.wma` | Direct in-memory streaming via `libmpv` (`pyxis://`, zero temp files, zero sockets). Persistent docked mini-player bar in the browser + expandable **Now Playing** sheet (folder queue, shuffle, repeat off/all/one, `0.75×`–`2×` playback speed). Auto-pauses when opening a video and stops immediately on Lock. |
 | **PDFs** | `.pdf` | Pure-Rust offline renderer (`hayro`, zero JS/XFA/external links, zero clipboard writes), encrypted Page-1 cover thumbnails (up to **100 MiB** desktop / **64 MiB** Android), password prompt, dark-mode invert, and in-vault text search. Viewer capped at **512 MiB** desktop / **64 MiB** Android (subject to free RAM) and **5,000 pages**. |
-| **Text & Markdown** | `.txt`, `.md`, `.json`, `.yaml`, `.toml`, `.csv`, code/config files | Built-in offline UTF-8 text & Markdown editor (`+ → New text note…` or click any text file): live Edit / Split / Preview Markdown rendering, Find & Replace (`Ctrl+F` / `Ctrl+H`), prose/monospace & word-wrap toggles, undo/redo, live word/line/cursor stats, atomic encrypted save (`Ctrl+S`), unsaved-changes prompt, and instant RAM wipe on Lock. Capped at **16 MiB**. |
+| **Text & Markdown** | `.txt`, `.md`, `.json`, `.yaml`, `.toml`, `.csv`, code/config files | Built-in offline UTF-8 text & Markdown editor (`+ → New text note…`, `Ctrl+N`, or click any text file): live Edit / Split / Preview Markdown rendering, Find & Replace (`Ctrl+F` / `Ctrl+H`), prose/monospace & word-wrap toggles, undo/redo, live word/line/cursor stats, atomic encrypted save (`Ctrl+S`), unsaved-changes prompt, full-text search via `Ctrl+K`, and instant RAM wipe on Lock. Capped at **16 MiB**. |
 | **Archives** | `.zip`, `.7z`, `.rar` | Pure-Rust inspection, creation, and extraction directly inside the vault. Hybrid `Zeroizing` RAM (≤ 32 MiB) + ephemeral XChaCha20-Poly1305 encrypted scratch spillover (`0o600`), Zip-Slip/symlink/bomb defenses. |
 
 ---
@@ -81,8 +82,9 @@ management **without writing plaintext to disk**:
 ### Importing files and folders
 
 - **App:** Click the top-bar **`+` (Add to vault)** menu and choose **Add files…**, **Add folder…**,
-  or **New folder…**. On desktop, you can also drag files or folders from your OS file manager
-  directly onto the Pyxis window. Symbolic links are skipped.
+  **New text note…** (`Ctrl+N`), or **New folder…** (`Ctrl+Shift+N`). On desktop, you can also drag
+  files or folders from your OS file manager directly onto the Pyxis window. Symbolic links are
+  skipped.
 - **CLI:** `pyxis add <vault> <file>`
 - **Deleting originals (off by default):**
   - **Desktop app:** Enable *Delete originals after import* in **Settings & Security → Imports &
@@ -93,19 +95,32 @@ management **without writing plaintext to disk**:
     decrypted back in full, and verified by length and SHA-256. See [THREAT_MODEL.md](THREAT_MODEL.md)
     §3 for SSD/CoW/sync limits.
 
-### Organizing and searching
+### Organizing, searching, and appearance
 
 - **Views, density & sorting:** Switch between lazy `Grid` and `List` views, sort by name/size/type,
   and search the current folder or the entire vault. Adjust grid density between **1 and 5 columns**
   with `Ctrl+Scroll` / `⌘+Scroll` (desktop) or two-finger pinch (touch/trackpad).
-- **Selecting, moving & copying:** Select items with click/long-press, `Ctrl/⌘+click`, `Shift+click`,
-  or mouse marquee drag on the grid. Use the selection bar's **Rename**, **Move**, **Copy**,
-  **Tag**, **Compress**, **Extract**, **Export** (desktop) / **Save to device** (Android), and
-  **Delete** buttons.
-- **Undo:** Immediately after a move or rename, click **Undo** on the toast banner to restore the
-  previous names in the same session.
+- **Command Palette & full-text note search (`Ctrl+K` / `⌘+K`):** Open the global Command Palette
+  (or tap the quick-jump search button in the toolbar) to fuzzy-jump to any file, folder, `#tag`, or
+  vault action, and to search **inside the contents of encrypted text/Markdown notes** (clicking a
+  hit opens the note straight at the matching line).
+- **Selecting, right-click menus, moving & copying:** Select items with click/long-press,
+  `Ctrl/⌘+click`, `Shift+click`, or mouse marquee drag on the grid. On desktop, **right-click** any
+  item (or empty canvas) for a context menu with Open/Play, Strip EXIF/GPS metadata (for
+  JPEG/PNG/WebP), Rename, Move, Copy, Tag, Compress, Extract, Export, and Delete; right-clicking an
+  unselected item temporarily selects it and automatically clears the selection when the menu closes
+  or completes.
+- **Undo:** Immediately after a move or rename, press `Ctrl+Z` / `⌘+Z` or click **Undo** on the
+  toast banner to restore the previous names in the same session.
 - **Conflicts:** When moving or copying onto an existing name, choose **Replace**, **Keep both**
   (`name (2).ext`), or **Skip**.
+- **Appearance:** In **Settings & Security → Appearance**, switch between **Midnight Slate** and
+  **AMOLED Pure Black** (`#000000`) and pick from 4 high-contrast accent colors (Blue, Emerald,
+  Violet, Amber).
+- **Stripping photo metadata (EXIF/GPS):** Open any JPEG, PNG, or WebP photo and open **Details**
+  (`I`) → **Strip EXIF/GPS metadata** (or right-click the image on desktop). Pyxis strips GPS
+  coordinates, camera/software tags, comments, and embedded EXIF thumbnails in pure Rust memory and
+  saves atomically in place while preserving entry id, tags, and upright orientation.
 
 ### Tags
 
@@ -167,12 +182,31 @@ Click any `.pdf` entry to open it in Pyxis's pure-Rust offline reader (`hayro`):
 
 | Input | Action |
 | :--- | :--- |
-| `Click` / tap | Open folder, image, video, PDF, or archive |
+| `Click` / tap | Open folder, image, video, audio, PDF, text note, or archive |
+| `Right-click` (desktop) | Open context menu on item, selection, or empty canvas |
+| `Ctrl+K` / `⌘+K` | Open global Command Palette (files, folders, `#tags`, actions, full-text note search) |
+| `Ctrl+N` / `⌘+N` | New text note in current folder |
+| `Ctrl+Shift+N` | New folder |
+| `Ctrl+A` / `⌘+A` | Select all visible items |
+| `Ctrl+Z` / `⌘+Z` | Undo last move or rename |
+| `F2` | Rename selected item |
+| `Delete` | Delete selected item(s) |
+| `Backspace` | Go up one folder |
+| `Esc` | Clear selection or search query |
 | `Ctrl+click` / `⌘+click` | Toggle item selection |
 | `Shift+click` | Select range |
 | Drag on grid | Marquee box selection (hold `Shift`/`Ctrl`/`⌘` to add) |
 | `Ctrl+Scroll` / `⌘+Scroll` or pinch | Change grid density (`1..5` columns) |
 | Long press (touch) | Start selection mode |
+
+### Text & Markdown editor
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+S` / `⌘+S` | Save changes atomically into `vault.pxc` |
+| `Ctrl+F` / `⌘+F` | Open Find bar |
+| `Ctrl+H` / `⌘+H` | Open Find & Replace |
+| `Esc` | Close Find bar, or close editor (prompts if unsaved) |
 
 ### Image viewer & slideshow
 
@@ -223,6 +257,11 @@ in memory and save it as that video's encrypted thumbnail (works on Android and 
   Growth snaps to fixed ~25% bucket steps so exact file sizes are not exposed. You can also grow
   manually in **Vault Info & Maintenance** (top-bar **`i`** button) or via `pyxis grow <vault> --by
   128MiB` (or `--to` / `--to-pages`).
+- **Finding duplicates:** Open **Vault Info & Maintenance** (top-bar **`i`** button) → **Scan for
+  duplicates**. Pyxis pre-filters by file size (skipping unique sizes and 0-byte entries) and
+  streams candidate pages through a fresh ephemeral-keyed `HMAC-SHA256` in Rust RAM (zero disk I/O,
+  interruptible on Lock). Identical copies are grouped together with a **Keep** badge on the first
+  copy so you can safely delete extra copies and then run **Compact** to shrink `vault.pxc`.
 - **Compacting:** After deleting many files, reclaim unused space from **Vault Info & Maintenance**
   (top-bar **`i`** button) or `pyxis compact <vault>`. Compaction packs live pages toward the front
   and shrinks `vault.pxc` to the smallest bucket that fits.

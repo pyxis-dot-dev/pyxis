@@ -430,6 +430,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final doc = _doc;
     final hasDoc = doc != null && doc.docToken != null && !doc.passwordRequired;
     final pageCount = doc?.pageCount ?? 0;
@@ -442,12 +443,12 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         autofocus: true,
         onKeyEvent: _handleKey,
         child: Scaffold(
-          backgroundColor: PyxisColors.bg,
+          backgroundColor: p.bg,
           appBar: AppBar(
             titleSpacing: 4,
             title: Row(
               children: [
-                const PyxisIcon('file-pdf', size: 18, color: PyxisColors.accent),
+                PyxisIcon('file-pdf', size: 18, color: p.accent),
                 const SizedBox(width: 8),
                 Flexible(
                   child: Text(
@@ -461,12 +462,12 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                 ),
                 if (doc?.encrypted ?? false) ...[
                   const SizedBox(width: 6),
-                  const Tooltip(
+                  Tooltip(
                     message: 'Password-protected PDF',
                     child: PyxisIcon(
                       'lock',
                       size: 14,
-                      color: PyxisColors.muted,
+                      color: p.muted,
                     ),
                   ),
                 ],
@@ -478,9 +479,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                   onPressed: pageCount > 1 ? _showJumpToPageDialog : null,
                   child: Text(
                     '${_currentPage + 1} / $pageCount',
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontWeight: FontWeight.w600,
-                      color: PyxisColors.text,
+                      color: p.text,
                     ),
                   ),
                 ),
@@ -503,7 +504,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                   icon: PyxisIcon(
                     _invertColors ? 'eye-off' : 'eye',
                     size: 19,
-                    color: _invertColors ? PyxisColors.accent : PyxisColors.text,
+                    color: _invertColors ? p.accent : p.text,
                   ),
                   tooltip: _invertColors
                       ? 'Standard page colors'
@@ -525,9 +526,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
           ),
           body: Column(
             children: [
-              if (hasDoc && _searchVisible) _buildSearchBar(),
-              Expanded(child: _buildBody()),
-              if (hasDoc && pageCount > 1) _buildBottomBar(pageCount),
+              if (hasDoc && _searchVisible) _buildSearchBar(p),
+              Expanded(child: _buildBody(p)),
+              if (hasDoc && pageCount > 1) _buildBottomBar(p, pageCount),
             ],
           ),
         ),
@@ -535,12 +536,12 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     );
   }
 
-  Widget _buildSearchBar() {
+  Widget _buildSearchBar(PyxisPalette p) {
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-      decoration: const BoxDecoration(
-        color: PyxisColors.panel,
-        border: Border(bottom: BorderSide(color: PyxisColors.line)),
+      decoration: BoxDecoration(
+        color: p.panel,
+        border: Border(bottom: BorderSide(color: p.line)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -551,15 +552,15 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                 child: TextField(
                   controller: _searchCtrl,
                   autofocus: true,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     isDense: true,
                     hintText: 'Search text inside this PDF…',
                     prefixIcon: Padding(
-                      padding: EdgeInsets.all(10),
+                      padding: const EdgeInsets.all(10),
                       child: PyxisIcon(
                         'search',
                         size: 15,
-                        color: PyxisColors.muted,
+                        color: p.muted,
                       ),
                     ),
                   ),
@@ -588,14 +589,14 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             const SizedBox(height: 6),
             Text(
               _searchError!,
-              style: const TextStyle(color: PyxisColors.danger, fontSize: 12),
+              style: TextStyle(color: p.danger, fontSize: 12),
             ),
           ] else if (!_searching && _searchCtrl.text.trim().isNotEmpty) ...[
             const SizedBox(height: 6),
             if (_searchHits.isEmpty)
-              const Text(
+              Text(
                 'No matching text found.',
-                style: TextStyle(color: PyxisColors.muted, fontSize: 12),
+                style: TextStyle(color: p.muted, fontSize: 12),
               )
             else
               SizedBox(
@@ -612,11 +613,10 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                         'Page ${hit.pageIndex + 1} (${hit.matchCount})',
                         style: TextStyle(
                           fontSize: 12,
-                          color: active ? PyxisColors.onAccent : PyxisColors.text,
+                          color: active ? p.onAccent : p.text,
                         ),
                       ),
-                      backgroundColor:
-                          active ? PyxisColors.accent : PyxisColors.panel2,
+                      backgroundColor: active ? p.accent : p.panel2,
                       tooltip: hit.snippet,
                       onPressed: () => _goToPage(hit.pageIndex),
                     );
@@ -629,17 +629,17 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     );
   }
 
-  Widget _buildBody() {
+  Widget _buildBody(PyxisPalette p) {
     if (_loading) {
-      return const Center(
+      return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            CircularProgressIndicator(),
-            SizedBox(height: 12),
+            const CircularProgressIndicator(),
+            const SizedBox(height: 12),
             Text(
               'Decrypting PDF in memory…',
-              style: TextStyle(color: PyxisColors.muted),
+              style: TextStyle(color: p.muted),
             ),
           ],
         ),
@@ -648,7 +648,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
 
     final doc = _doc;
     if (doc != null && doc.passwordRequired) {
-      return _buildPasswordPrompt();
+      return _buildPasswordPrompt(p);
     }
 
     if (_error != null && (doc == null || doc.docToken == null)) {
@@ -660,10 +660,10 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const PyxisIcon(
+                PyxisIcon(
                   'file-pdf',
                   size: 40,
-                  color: PyxisColors.danger,
+                  color: p.danger,
                 ),
                 const SizedBox(height: 12),
                 Text(
@@ -733,7 +733,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     );
   }
 
-  Widget _buildPasswordPrompt() {
+  Widget _buildPasswordPrompt(PyxisPalette p) {
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
@@ -742,19 +742,19 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
           child: Container(
             padding: const EdgeInsets.all(20),
             decoration: BoxDecoration(
-              color: PyxisColors.panel,
+              color: p.panel,
               borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: PyxisColors.line),
+              border: Border.all(color: p.line),
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Row(
+                Row(
                   children: [
-                    PyxisIcon('lock', size: 20, color: PyxisColors.accent),
-                    SizedBox(width: 8),
-                    Expanded(
+                    PyxisIcon('lock', size: 20, color: p.accent),
+                    const SizedBox(width: 8),
+                    const Expanded(
                       child: Text(
                         'Password-protected PDF',
                         style: TextStyle(
@@ -766,10 +766,10 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                   ],
                 ),
                 const SizedBox(height: 8),
-                const Text(
+                Text(
                   'Enter the PDF password to decrypt and view it in memory. '
                   'No temporary files are written to disk.',
-                  style: TextStyle(fontSize: 13, color: PyxisColors.muted),
+                  style: TextStyle(fontSize: 13, color: p.muted),
                 ),
                 const SizedBox(height: 14),
                 TextField(
@@ -797,8 +797,8 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                   const SizedBox(height: 8),
                   Text(
                     _error!,
-                    style: const TextStyle(
-                      color: PyxisColors.danger,
+                    style: TextStyle(
+                      color: p.danger,
                       fontSize: 13,
                     ),
                   ),
@@ -842,12 +842,12 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     unawaited(_openDocument(password: pw));
   }
 
-  Widget _buildBottomBar(int pageCount) {
+  Widget _buildBottomBar(PyxisPalette p, int pageCount) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      decoration: const BoxDecoration(
-        color: PyxisColors.panel,
-        border: Border(top: BorderSide(color: PyxisColors.line)),
+      decoration: BoxDecoration(
+        color: p.panel,
+        border: Border(top: BorderSide(color: p.line)),
       ),
       child: Row(
         children: [
@@ -928,6 +928,7 @@ class _PdfPageCanvasState extends State<_PdfPageCanvas> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final w = widget.pageSize.widthPt > 0 ? widget.pageSize.widthPt : 612.0;
     final h = widget.pageSize.heightPt > 0 ? widget.pageSize.heightPt : 792.0;
     final aspect = widget.quarterTurns.isOdd ? (h / w) : (w / h);
@@ -935,19 +936,19 @@ class _PdfPageCanvasState extends State<_PdfPageCanvas> {
     Widget content;
     if (_loading) {
       content = Container(
-        color: PyxisColors.panel,
+        color: p.panel,
         alignment: Alignment.center,
         child: const CircularProgressIndicator(),
       );
     } else if (_error != null || _bytes == null) {
       content = Container(
-        color: PyxisColors.panel,
+        color: p.panel,
         padding: const EdgeInsets.all(16),
         alignment: Alignment.center,
         child: Text(
           _error ?? 'Could not render this page.',
           textAlign: TextAlign.center,
-          style: const TextStyle(color: PyxisColors.danger, fontSize: 13),
+          style: TextStyle(color: p.danger, fontSize: 13),
         ),
       );
     } else {
@@ -973,7 +974,7 @@ class _PdfPageCanvasState extends State<_PdfPageCanvas> {
       aspectRatio: aspect.clamp(0.25, 4.0),
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: widget.invertColors ? PyxisColors.panel : Colors.white,
+          color: widget.invertColors ? p.panel : Colors.white,
           borderRadius: BorderRadius.circular(4),
           boxShadow: const [
             BoxShadow(

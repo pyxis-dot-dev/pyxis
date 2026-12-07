@@ -42,7 +42,8 @@ RelativeRect _menuPositionAt(BuildContext context, Offset globalPosition) {
   );
 }
 
-PopupMenuItem<String> _menuItem({
+PopupMenuItem<String> _menuItem(
+  PyxisPalette p, {
   required String value,
   required String icon,
   required String label,
@@ -54,13 +55,13 @@ PopupMenuItem<String> _menuItem({
     child: Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        PyxisIcon(icon, size: 16, color: color ?? PyxisColors.muted),
+        PyxisIcon(icon, size: 16, color: color ?? p.muted),
         const SizedBox(width: 10),
         Flexible(
           child: Text(
             label,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 13.5, color: color),
+            style: TextStyle(fontSize: 13.5, color: color ?? p.text),
           ),
         ),
       ],
@@ -83,7 +84,8 @@ Future<void> showVaultItemContextMenu(
   required BrowserItem item,
   required VoidCallback onOpen,
 }) async {
-  if (!browser.selectedKeys.contains(item.selectionKey)) {
+  final wasAlreadySelected = browser.selectedKeys.contains(item.selectionKey);
+  if (!wasAlreadySelected) {
     browser.setSelectionKeys({item.selectionKey});
   }
   final readOnly = app.vaultInfo?.readOnly ?? false;
@@ -111,29 +113,32 @@ Future<void> showVaultItemContextMenu(
           ? 'play'
           : 'maximize';
 
+  final p = PyxisPalette.of(context);
   final menuItems = <PopupMenuEntry<String>>[
-    if (single) _menuItem(value: 'open', icon: openIcon, label: openLabel),
+    if (single) _menuItem(p, value: 'open', icon: openIcon, label: openLabel),
     if (isImageScrubbable)
       _menuItem(
+        p,
         value: 'strip_exif',
         icon: 'shield-check',
         label: 'Strip EXIF metadata',
       ),
     if (single || isImageScrubbable) const PopupMenuDivider(height: 8),
     if (!readOnly && single && (features?.rename ?? true))
-      _menuItem(value: 'rename', icon: 'pencil', label: 'Rename…'),
+      _menuItem(p, value: 'rename', icon: 'pencil', label: 'Rename…'),
     if (!readOnly && (features?.moveCopy ?? true)) ...[
-      _menuItem(value: 'move', icon: 'folder-input', label: 'Move to…'),
-      _menuItem(value: 'copy', icon: 'copy', label: 'Copy to…'),
+      _menuItem(p, value: 'move', icon: 'folder-input', label: 'Move to…'),
+      _menuItem(p, value: 'copy', icon: 'copy', label: 'Copy to…'),
     ],
     if (!readOnly && (features?.tags ?? true))
-      _menuItem(value: 'tag', icon: 'tag', label: 'Add tag…'),
+      _menuItem(p, value: 'tag', icon: 'tag', label: 'Add tag…'),
     if (!readOnly)
-      _menuItem(value: 'compress', icon: 'archive', label: 'Compress…'),
+      _menuItem(p, value: 'compress', icon: 'archive', label: 'Compress…'),
     if (isSingleArchive)
-      _menuItem(value: 'extract', icon: 'folder-up', label: 'Extract…'),
+      _menuItem(p, value: 'extract', icon: 'folder-up', label: 'Extract…'),
     if (app.platformInfo.export_ || app.platformInfo.saveToDevice)
       _menuItem(
+        p,
         value: 'export',
         icon: 'folder-up',
         label: app.platformInfo.saveToDevice ? 'Save to device…' : 'Export…',
@@ -141,51 +146,64 @@ Future<void> showVaultItemContextMenu(
     if (!readOnly && (features?.delete ?? true)) ...[
       const PopupMenuDivider(height: 8),
       _menuItem(
+        p,
         value: 'delete',
         icon: 'trash-2',
         label: browser.selectionCount > 1
             ? 'Delete ${browser.selectionCount} items…'
             : 'Delete…',
-        color: PyxisColors.danger,
+        color: p.danger,
       ),
     ],
   ];
 
-  if (menuItems.isEmpty) return;
+  if (menuItems.isEmpty) {
+    if (!wasAlreadySelected) browser.clearSelection();
+    return;
+  }
 
   final choice = await showMenu<String>(
     context: context,
     position: _menuPositionAt(context, globalPosition),
     items: menuItems,
   );
-  if (choice == null || !context.mounted) return;
+  if (choice == null || !context.mounted) {
+    if (!wasAlreadySelected) browser.clearSelection();
+    return;
+  }
 
-  switch (choice) {
-    case 'open':
+  try {
+    switch (choice) {
+      case 'open':
+        browser.clearSelection();
+        onOpen();
+      case 'strip_exif':
+        if (entry != null) {
+          await _stripExifWithFeedback(context, app, browser, entry);
+        }
+      case 'rename':
+        await showRenameDialog(context, browser, item);
+      case 'move':
+        await showMoveOrCopyDialog(context, browser, op: FfiOpKind.move);
+      case 'copy':
+        await showMoveOrCopyDialog(context, browser, op: FfiOpKind.copy);
+      case 'tag':
+        await showAddTagDialog(context, browser);
+      case 'compress':
+        await showCompressDialog(context, browser);
+      case 'extract':
+        if (entry != null) {
+          await showExtractDialog(context, browser, entry);
+        }
+      case 'export':
+        await browser.exportSelected();
+      case 'delete':
+        await showDeleteConfirmDialog(context, browser);
+    }
+  } finally {
+    if (!wasAlreadySelected && browser.hasSelection) {
       browser.clearSelection();
-      onOpen();
-    case 'strip_exif':
-      if (entry != null) {
-        await _stripExifWithFeedback(context, app, browser, entry);
-      }
-    case 'rename':
-      await showRenameDialog(context, browser, item);
-    case 'move':
-      await showMoveOrCopyDialog(context, browser, op: FfiOpKind.move);
-    case 'copy':
-      await showMoveOrCopyDialog(context, browser, op: FfiOpKind.copy);
-    case 'tag':
-      await showAddTagDialog(context, browser);
-    case 'compress':
-      await showCompressDialog(context, browser);
-    case 'extract':
-      if (entry != null) {
-        await showExtractDialog(context, browser, entry);
-      }
-    case 'export':
-      await browser.exportSelected();
-    case 'delete':
-      await showDeleteConfirmDialog(context, browser);
+    }
   }
 }
 
@@ -227,19 +245,25 @@ Future<void> showVaultCanvasContextMenu(
   final features = app.vaultInfo?.features;
   final canWrite = !readOnly && (features?.import_ ?? true);
 
+  final p = PyxisPalette.of(context);
   final menuItems = <PopupMenuEntry<String>>[
     if (canWrite && onNewTextNote != null)
-      _menuItem(value: 'note', icon: 'file-text', label: 'New text note…'),
+      _menuItem(p, value: 'note', icon: 'file-text', label: 'New text note…'),
     if (!readOnly && (features?.folders ?? true) && onNewFolder != null)
-      _menuItem(value: 'folder', icon: 'folder-plus', label: 'New folder…'),
+      _menuItem(p, value: 'folder', icon: 'folder-plus', label: 'New folder…'),
     if (canWrite && onAddFiles != null)
-      _menuItem(value: 'add_files', icon: 'plus', label: 'Add files…'),
+      _menuItem(p, value: 'add_files', icon: 'plus', label: 'Add files…'),
     if (canWrite && app.platformInfo.addFolder && onAddFolder != null)
-      _menuItem(value: 'add_folder', icon: 'folder-plus', label: 'Add folder…'),
+      _menuItem(
+        p,
+        value: 'add_folder',
+        icon: 'folder-plus',
+        label: 'Add folder…',
+      ),
     if (canWrite) const PopupMenuDivider(height: 8),
     if (browser.visibleItems.isNotEmpty)
-      _menuItem(value: 'select_all', icon: 'check-check', label: 'Select all'),
-    _menuItem(value: 'refresh', icon: 'refresh-cw', label: 'Refresh'),
+      _menuItem(p, value: 'select_all', icon: 'check-check', label: 'Select all'),
+    _menuItem(p, value: 'refresh', icon: 'refresh-cw', label: 'Refresh'),
   ];
 
   final choice = await showMenu<String>(

@@ -246,7 +246,8 @@ List<CommandPaletteItem> buildCommandPaletteItems({
   return items;
 }
 
-/// Opens the global fuzzy command palette dialog (`Ctrl+K` / `Cmd+K`).
+/// Opens the global fuzzy command palette (`Ctrl+K` / `Cmd+K` on desktop,
+/// draggable modal bottom sheet on mobile widths).
 ///
 /// When [searchNotes] and [onOpenNoteHit] are provided, typing 2+ characters
 /// also runs a debounced in-RAM full-text search across encrypted notes and
@@ -256,7 +257,25 @@ Future<void> showCommandPalette(
   required List<CommandPaletteItem> items,
   Future<List<TextSearchHit>> Function(String query)? searchNotes,
   void Function(TextSearchHit hit, String query)? onOpenNoteHit,
+  String initialQuery = '',
 }) async {
+  if (PyxisBreakpoints.isMobile(context)) {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: Colors.black.withValues(alpha: 0.65),
+      builder: (_) => _CommandPaletteDialog(
+        items: items,
+        searchNotes: searchNotes,
+        onOpenNoteHit: onOpenNoteHit,
+        initialQuery: initialQuery,
+        asBottomSheet: true,
+      ),
+    );
+    return;
+  }
   await showDialog<void>(
     context: context,
     barrierColor: Colors.black.withValues(alpha: 0.65),
@@ -264,6 +283,8 @@ Future<void> showCommandPalette(
       items: items,
       searchNotes: searchNotes,
       onOpenNoteHit: onOpenNoteHit,
+      initialQuery: initialQuery,
+      asBottomSheet: false,
     ),
   );
 }
@@ -273,11 +294,15 @@ class _CommandPaletteDialog extends StatefulWidget {
     required this.items,
     this.searchNotes,
     this.onOpenNoteHit,
+    this.initialQuery = '',
+    this.asBottomSheet = false,
   });
 
   final List<CommandPaletteItem> items;
   final Future<List<TextSearchHit>> Function(String query)? searchNotes;
   final void Function(TextSearchHit hit, String query)? onOpenNoteHit;
+  final String initialQuery;
+  final bool asBottomSheet;
 
   @override
   State<_CommandPaletteDialog> createState() => _CommandPaletteDialogState();
@@ -295,14 +320,25 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
   @override
   void initState() {
     super.initState();
+    final initial = widget.initialQuery.trim();
+    if (initial.isNotEmpty) {
+      _queryCtrl.text = initial;
+      _queryCtrl.selection = TextSelection.collapsed(offset: initial.length);
+    }
     _queryCtrl.addListener(_onQueryChanged);
+    if (initial.length >= 2) {
+      _scheduleNoteSearch(initial);
+    }
   }
 
   void _onQueryChanged() {
     if (!mounted) return;
     final q = _queryCtrl.text.trim();
     setState(() => _selectedIdx = 0);
+    _scheduleNoteSearch(q);
+  }
 
+  void _scheduleNoteSearch(String q) {
     _noteSearchTimer?.cancel();
     final searcher = widget.searchNotes;
     final onHit = widget.onOpenNoteHit;
@@ -387,6 +423,181 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
         ? -1
         : _selectedIdx.clamp(0, matches.length - 1);
 
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (widget.asBottomSheet)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: p.line,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+          child: TextField(
+            controller: _queryCtrl,
+            focusNode: _inputFocus,
+            autofocus: true,
+            decoration: InputDecoration(
+              hintText: 'Search files, note text, folders, #tags, or commands…',
+              prefixIcon: Padding(
+                padding: const EdgeInsets.all(11),
+                child: PyxisIcon('search', size: 16, color: p.accent),
+              ),
+              suffixIcon: _queryCtrl.text.isNotEmpty
+                  ? IconButton(
+                      icon: const PyxisIcon('x', size: 15),
+                      onPressed: _queryCtrl.clear,
+                    )
+                  : null,
+            ),
+            onSubmitted: (_) {
+              if (safeIdx >= 0) _run(matches[safeIdx]);
+            },
+          ),
+        ),
+        Divider(height: 1, color: p.line),
+        Flexible(
+          child: matches.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.all(28),
+                  child: Text(
+                    _searchingNotes
+                        ? 'Searching inside encrypted notes…'
+                        : 'No matching files, note text, folders, or commands.',
+                    style: TextStyle(color: p.muted),
+                  ),
+                )
+              : ListView.builder(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  itemCount: matches.length,
+                  itemBuilder: (_, idx) {
+                    final item = matches[idx];
+                    final active = idx == safeIdx;
+                    return InkWell(
+                      onTap: () => _run(item),
+                      onHover: (hovering) {
+                        if (hovering && _selectedIdx != idx) {
+                          setState(() => _selectedIdx = idx);
+                        }
+                      },
+                      child: Container(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: widget.asBottomSheet ? 11 : 9,
+                        ),
+                        color: active && !widget.asBottomSheet
+                            ? p.accent.withValues(alpha: 0.14)
+                            : Colors.transparent,
+                        child: Row(
+                          children: [
+                            PyxisIcon(
+                              item.icon,
+                              size: 17,
+                              color: (active && !widget.asBottomSheet) ||
+                                      item.category.startsWith('In note')
+                                  ? p.accent
+                                  : p.muted,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    item.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: active && !widget.asBottomSheet
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: p.text,
+                                    ),
+                                  ),
+                                  if (item.subtitle.isNotEmpty)
+                                    Text(
+                                      item.subtitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: p.muted,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            if (!widget.asBottomSheet &&
+                                item.shortcut.isNotEmpty)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: p.panel2,
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(color: p.line),
+                                ),
+                                child: Text(
+                                  item.shortcut,
+                                  style: TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 10.5,
+                                    color: p.muted,
+                                  ),
+                                ),
+                              )
+                            else
+                              Text(
+                                item.category,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: item.category.startsWith('In note')
+                                      ? p.accent
+                                      : p.muted,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+        Divider(height: 1, color: p.line),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _searchingNotes
+                      ? 'Searching encrypted notes…'
+                      : widget.asBottomSheet
+                          ? 'Searches files, inside encrypted notes, #tags & actions'
+                          : '↑↓ navigate · Enter open · Esc close',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: p.muted),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.arrowDown): () {
@@ -408,170 +619,46 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
         const SingleActivator(LogicalKeyboardKey.escape): () =>
             Navigator.of(context).pop(),
       },
-      child: Dialog(
-        backgroundColor: p.panel,
-        insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 32),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: p.line),
-        ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 560, maxHeight: 480),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
-                child: TextField(
-                  controller: _queryCtrl,
-                  focusNode: _inputFocus,
-                  autofocus: true,
-                  decoration: InputDecoration(
-                    hintText: 'Search files, note text, folders, #tags, or commands…',
-                    prefixIcon: Padding(
-                      padding: const EdgeInsets.all(11),
-                      child: PyxisIcon('search', size: 16, color: p.accent),
-                    ),
-                    suffixIcon: _queryCtrl.text.isNotEmpty
-                        ? IconButton(
-                            icon: const PyxisIcon('x', size: 15),
-                            onPressed: _queryCtrl.clear,
-                          )
-                        : null,
+      child: widget.asBottomSheet
+          ? Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.viewInsetsOf(context).bottom,
+              ),
+              child: Material(
+                color: p.panel,
+                shape: RoundedRectangleBorder(
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(18),
                   ),
-                  onSubmitted: (_) {
-                    if (safeIdx >= 0) _run(matches[safeIdx]);
-                  },
+                  side: BorderSide(color: p.line),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(context).height * 0.78,
+                  ),
+                  child: content,
                 ),
               ),
-              Divider(height: 1, color: p.line),
-              Flexible(
-                child: matches.isEmpty
-                    ? Padding(
-                        padding: const EdgeInsets.all(28),
-                        child: Text(
-                          'No matching files, folders, or commands.',
-                          style: TextStyle(color: p.muted),
-                        ),
-                      )
-                    : ListView.builder(
-                        shrinkWrap: true,
-                        padding: const EdgeInsets.symmetric(vertical: 6),
-                        itemCount: matches.length,
-                        itemBuilder: (_, idx) {
-                          final item = matches[idx];
-                          final active = idx == safeIdx;
-                          return InkWell(
-                            onTap: () => _run(item),
-                            onHover: (hovering) {
-                              if (hovering && _selectedIdx != idx) {
-                                setState(() => _selectedIdx = idx);
-                              }
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 9,
-                              ),
-                              color: active
-                                  ? p.accent.withValues(alpha: 0.14)
-                                  : Colors.transparent,
-                              child: Row(
-                                children: [
-                                  PyxisIcon(
-                                    item.icon,
-                                    size: 17,
-                                    color: active ? p.accent : p.muted,
-                                  ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          item.title,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 13.5,
-                                            fontWeight: active
-                                                ? FontWeight.w600
-                                                : FontWeight.w500,
-                                            color: p.text,
-                                          ),
-                                        ),
-                                        if (item.subtitle.isNotEmpty)
-                                          Text(
-                                            item.subtitle,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 11.5,
-                                              color: p.muted,
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  if (item.shortcut.isNotEmpty)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 6,
-                                        vertical: 2,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: p.panel2,
-                                        borderRadius: BorderRadius.circular(5),
-                                        border: Border.all(color: p.line),
-                                      ),
-                                      child: Text(
-                                        item.shortcut,
-                                        style: TextStyle(
-                                          fontFamily: 'monospace',
-                                          fontSize: 10.5,
-                                          color: p.muted,
-                                        ),
-                                      ),
-                                    )
-                                  else
-                                    Text(
-                                      item.category,
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: p.muted,
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
-                      ),
+            )
+          : Dialog(
+              backgroundColor: p.panel,
+              insetPadding: const EdgeInsets.symmetric(
+                horizontal: 20,
+                vertical: 32,
               ),
-              Divider(height: 1, color: p.line),
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 7,
-                ),
-                child: Row(
-                  children: [
-                    Text(
-                      _searchingNotes
-                          ? 'Searching encrypted notes…'
-                          : '↑↓ navigate · Enter open · Esc close',
-                      style: TextStyle(fontSize: 11, color: p.muted),
-                    ),
-                  ],
-                ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(color: p.line),
               ),
-            ],
-          ),
-        ),
-      ),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  maxWidth: 560,
+                  maxHeight: 480,
+                ),
+                child: content,
+              ),
+            ),
     );
   }
 }

@@ -160,7 +160,9 @@ class _ContainerScreenState extends State<ContainerScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: PyxisColors.danger),
+            style: FilledButton.styleFrom(
+              backgroundColor: PyxisPalette.of(ctx).danger,
+            ),
             onPressed: () => Navigator.of(ctx).pop(true),
             child: const Text('Delete copies'),
           ),
@@ -267,6 +269,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final details = _details;
     final compact = _compactionPlan;
     final readOnly = widget.app.vaultInfo?.readOnly ?? false;
@@ -295,15 +298,15 @@ class _ContainerScreenState extends State<ContainerScreen> {
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: PyxisColors.success.withValues(alpha: 0.12),
+                color: p.success.withValues(alpha: 0.12),
                 border: Border.all(
-                  color: PyxisColors.success.withValues(alpha: 0.45),
+                  color: p.success.withValues(alpha: 0.45),
                 ),
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Text(
                 _status!,
-                style: const TextStyle(color: PyxisColors.success),
+                style: TextStyle(color: p.success),
               ),
             ),
             const SizedBox(height: 14),
@@ -393,9 +396,9 @@ class _ContainerScreenState extends State<ContainerScreen> {
                       style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                     ),
                     const SizedBox(height: 6),
-                    const Text(
+                    Text(
                       'Streams encrypted entries through an ephemeral per-scan content digest in RAM to find exact byte-for-byte duplicates.',
-                      style: TextStyle(color: PyxisColors.muted, fontSize: 13),
+                      style: TextStyle(color: p.muted, fontSize: 13),
                     ),
                     const SizedBox(height: 12),
                     Wrap(
@@ -417,7 +420,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
                             !readOnly)
                           FilledButton(
                             style: FilledButton.styleFrom(
-                              backgroundColor: PyxisColors.danger,
+                              backgroundColor: p.danger,
                             ),
                             onPressed: _loading
                                 ? null
@@ -454,18 +457,18 @@ class _ContainerScreenState extends State<ContainerScreen> {
                           margin: const EdgeInsets.only(bottom: 10),
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
-                            color: PyxisColors.panel2,
+                            color: p.panel2,
                             borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: PyxisColors.line),
+                            border: Border.all(color: p.line),
                           ),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
                                 '${group.entries.length} identical copies · ${formatSize(group.size)} each',
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12,
-                                  color: PyxisColors.muted,
+                                  color: p.muted,
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
@@ -492,17 +495,17 @@ class _ContainerScreenState extends State<ContainerScreen> {
                                             vertical: 2,
                                           ),
                                           decoration: BoxDecoration(
-                                            color: PyxisColors.success
+                                            color: p.success
                                                 .withValues(alpha: 0.14),
                                             borderRadius: BorderRadius.circular(
                                               6,
                                             ),
                                           ),
-                                          child: const Text(
+                                          child: Text(
                                             'Keep',
                                             style: TextStyle(
                                               fontSize: 11,
-                                              color: PyxisColors.success,
+                                              color: p.success,
                                               fontWeight: FontWeight.w600,
                                             ),
                                           ),
@@ -517,10 +520,10 @@ class _ContainerScreenState extends State<ContainerScreen> {
                                                     '"${group.entries[i].name}"',
                                                   ),
                                                 ),
-                                          child: const Text(
+                                          child: Text(
                                             'Delete',
                                             style: TextStyle(
-                                              color: PyxisColors.danger,
+                                              color: p.danger,
                                               fontSize: 12,
                                             ),
                                           ),
@@ -550,9 +553,9 @@ class _ContainerScreenState extends State<ContainerScreen> {
                     style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(height: 6),
-                  const Text(
+                  Text(
                     'Verifies the vault header, both superblock slots, encrypted index, and every authenticated page.',
-                    style: TextStyle(color: PyxisColors.muted, fontSize: 13),
+                    style: TextStyle(color: p.muted, fontSize: 13),
                   ),
                   const SizedBox(height: 12),
                   FilledButton(
@@ -597,9 +600,9 @@ class _ContainerScreenState extends State<ContainerScreen> {
                     style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(height: 6),
-                  const Text(
+                  Text(
                     'Copies all authentic files from this container into a brand-new encrypted vault without modifying the original.',
-                    style: TextStyle(color: PyxisColors.muted, fontSize: 13),
+                    style: TextStyle(color: p.muted, fontSize: 13),
                   ),
                   const SizedBox(height: 12),
                   if (isAndroid) ...[
@@ -668,6 +671,7 @@ class _InfoRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
@@ -677,7 +681,7 @@ class _InfoRow extends StatelessWidget {
             width: 150,
             child: Text(
               label,
-              style: const TextStyle(color: PyxisColors.muted, fontSize: 13),
+              style: TextStyle(color: p.muted, fontSize: 13),
             ),
           ),
           Expanded(

@@ -73,10 +73,11 @@ is refused. In the Play Store build, anything outside `<app data>/vaults` is als
 Error codes (`crates/pyxis-core/src/problem.rs`, mirrored in `app/lib/core/errors.dart`):
 `not-on-this-device`, `not-enough-memory`, `delete-not-allowed`, and `original-changed`.
 
-Images, thumbnails, and rendered PDF pages are returned from Rust to Flutter as raw bytes in RAM
-(never written to disk and zero-wiped on cache eviction or Lock). Videos stream directly from
-`pyxis-core` to `libmpv` (`media_kit`) in memory via `mpv_stream_cb_add_ro` (`pyxis://`). No HTTP
-server is started on Android, and `INTERNET` is absent from `AndroidManifest.xml`.
+Images, thumbnails, text/Markdown notes, and rendered PDF pages are returned from Rust to Flutter
+as raw bytes in RAM (never written to disk and zero-wiped on cache eviction or Lock). Videos and
+audio stream directly from `pyxis-core` to `libmpv` (`media_kit`) in memory via
+`mpv_stream_cb_add_ro` (`pyxis://`). No HTTP server is started on Android, and `INTERNET` is absent
+from `AndroidManifest.xml`.
 
 ---
 
@@ -217,12 +218,15 @@ heap. Full design & checklist: [BIOMETRIC.md](BIOMETRIC.md).
 See [MOBILE-UI.md](MOBILE-UI.md) for the full Flutter layout and gesture reference. In short:
 
 - An adaptive `Scaffold` (`app/lib/features/browser/vault_shell.dart`) with a top `AppBar` (drawer
-  toggle, vault title, `+` Add menu, Slideshow, Vault info, Settings, Lock) and a slide-out `Drawer`
-  housing the `Folders` and `Tags` tabs.
+  toggle, vault title, `+` Add menu incl. New text note, Slideshow, Vault info, Settings, Lock), a
+  compact single-row toolbar, a slide-out `Drawer` housing the `Folders` and `Tags` tabs, a docked
+  audio mini-player when audio is playing, and double-back-to-exit at the vault root.
 - A responsive `GridView.builder` (pinch to adjust 1–5 columns) or `ListView.separated`, scrollable
-  breadcrumbs, search, sort, and a selection bar when items are selected.
-- Safe-area padding (`SafeArea`), 44–48 dp touch targets, WCAG contrast checks
-  (`app/test/security_and_invariants_test.dart`), and in-memory photo, video, and PDF viewers.
+  breadcrumbs, Command Palette & search, sort, native mobile bottom sheets, and a selection bar when
+  items are selected.
+- Safe-area padding (`SafeArea`), 44–48 dp touch targets, **Midnight Slate** & **AMOLED Pure Black**
+  themes with WCAG contrast checks (`app/test/security_and_invariants_test.dart`), and in-memory
+  photo (with EXIF/GPS scrubber), video, audio, PDF, and Text/Markdown viewers.
 
 ---
 

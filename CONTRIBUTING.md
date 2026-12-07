@@ -25,7 +25,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace            # includes all 14 laws in LAWS.md
 cargo build -p pyxis-ffi
 cd app && flutter analyze
-cd app && PYXIS_FFI_LIB=../target/debug/libpyxis_ffi.so flutter test
+cd app && flutter test            # auto-detects ../target/debug/libpyxis_ffi.so (or set PYXIS_FFI_LIB)
 ```
 
 `cargo test --workspace` runs the **14 property-test laws** across `crates/pyxis-core/src/laws.rs`
@@ -42,8 +42,9 @@ PYXIS_LAWS_CASES=1000 cargo test -p pyxis-service --lib laws::
 The workflows live in `.github/workflows/`:
 
 - **`ci.yml`** runs on every push to `main` and every pull request (except docs-only changes):
-  - **Rust workspace** on **Ubuntu, Windows, and macOS**: `cargo fmt` (Linux), `cargo clippy
-    --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+  - **Rust workspace** on **Ubuntu and Windows**: `cargo fmt` (Linux), `cargo clippy
+    --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. *(macOS CI jobs are
+    currently disabled to conserve private-repo Actions minutes.)*
   - **Flutter + Live FFI (Linux):** builds `pyxis-ffi`, runs `flutter pub get`, `flutter analyze`,
     `flutter test` with `PYXIS_FFI_LIB` pointing to the live shared library, and `flutter build linux
     --debug`.
@@ -52,8 +53,8 @@ The workflows live in `.github/workflows/`:
 - **`audit.yml`** runs `cargo audit --deny warnings` every week and whenever dependencies change.
   Accepted advisories live in `.cargo/audit.toml` (currently `ignore = []`). Never ignore an advisory
   for a crate Pyxis relies on directly without a documented, time-bounded justification.
-- **`release-build.yml`** builds unsigned Flutter desktop release bundles and `pyxis` CLI binaries on
-  demand (`workflow_dispatch`, below).
+- **`release-build.yml`** builds unsigned Flutter desktop release bundles and `pyxis` CLI binaries
+  for Linux and Windows on demand (`workflow_dispatch`, below).
 - **`android-apk.yml`** builds an aligned and signed Android ARM64 APK on demand
   (`workflow_dispatch`), with an optional `play_store` boolean input (using `ANDROID_KEYSTORE_*`
   secrets if configured, or a throwaway debug key otherwise).
@@ -66,9 +67,10 @@ token (`ci.yml` and `release-build.yml` use no secrets; `android-apk.yml` option
 ## Release builds (manual)
 
 On GitHub: **Actions** tab → **Release build** → **Run workflow**, then pick the branch. The run
-builds **unsigned** Flutter desktop release bundles (`pyxis-linux-unsigned`, `pyxis-windows-unsigned`,
-`pyxis-macos-unsigned`) and the `pyxis` CLI for Linux, Windows, and macOS. Download them from the
-run's **Artifacts** section within 7 days (requires repository access and GitHub sign-in).
+builds **unsigned** Flutter desktop release bundles (`pyxis-linux-unsigned`, `pyxis-windows-unsigned`)
+and the `pyxis` CLI for Linux and Windows. Download them from the run's **Artifacts** section within
+7 days (requires repository access and GitHub sign-in). *(macOS bundles can be built locally on a
+Mac using the command below.)*
 
 - Windows SmartScreen and macOS Gatekeeper warn about unsigned bundles.
 - Locally (requires Rust 2024 edition and Flutter stable / Dart `^3.14.2`):

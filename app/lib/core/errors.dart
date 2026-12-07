@@ -90,13 +90,14 @@ class _PyxisErrorBannerState extends State<PyxisErrorBanner> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final e = widget.error;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: PyxisColors.danger.withValues(alpha: 0.12),
-        border: Border.all(color: PyxisColors.danger.withValues(alpha: 0.5)),
+        color: p.danger.withValues(alpha: 0.12),
+        border: Border.all(color: p.danger.withValues(alpha: 0.5)),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Column(
@@ -108,15 +109,15 @@ class _PyxisErrorBannerState extends State<PyxisErrorBanner> {
               Expanded(
                 child: SelectableText(
                   '${widget.prefix}${e.message}',
-                  style: const TextStyle(
-                    color: PyxisColors.danger,
+                  style: TextStyle(
+                    color: p.danger,
                     fontWeight: FontWeight.w500,
                   ),
                 ),
               ),
               if (widget.onDismiss != null)
                 IconButton(
-                  icon: const PyxisIcon('x', size: 16, color: PyxisColors.danger),
+                  icon: PyxisIcon('x', size: 16, color: p.danger),
                   visualDensity: VisualDensity.compact,
                   onPressed: widget.onDismiss,
                   tooltip: 'Dismiss',
@@ -127,7 +128,7 @@ class _PyxisErrorBannerState extends State<PyxisErrorBanner> {
             const SizedBox(height: 4),
             SelectableText(
               e.hint,
-              style: const TextStyle(color: PyxisColors.text, fontSize: 13),
+              style: TextStyle(color: p.text, fontSize: 13),
             ),
           ],
           if (e.detail.isNotEmpty) ...[
@@ -136,8 +137,8 @@ class _PyxisErrorBannerState extends State<PyxisErrorBanner> {
               onTap: () => setState(() => _showDetails = !_showDetails),
               child: Text(
                 _showDetails ? 'Hide technical details' : 'Technical details',
-                style: const TextStyle(
-                  color: PyxisColors.muted,
+                style: TextStyle(
+                  color: p.muted,
                   fontSize: 12,
                   decoration: TextDecoration.underline,
                 ),
@@ -149,15 +150,15 @@ class _PyxisErrorBannerState extends State<PyxisErrorBanner> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: PyxisColors.bg,
+                  color: p.bg,
                   borderRadius: BorderRadius.circular(6),
                 ),
                 child: SelectableText(
                   '${e.code}: ${e.detail}',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontFamily: 'monospace',
                     fontSize: 12,
-                    color: PyxisColors.muted,
+                    color: p.muted,
                   ),
                 ),
               ),

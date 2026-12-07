@@ -130,7 +130,7 @@ class _VaultShellState extends State<VaultShell> {
     }
   }
 
-  void _openCommandPalette() {
+  void _openCommandPalette({String initialQuery = ''}) {
     final items = buildCommandPaletteItems(
       app: widget.app,
       browser: widget.browser,
@@ -146,6 +146,7 @@ class _VaultShellState extends State<VaultShell> {
       showCommandPalette(
         context,
         items: items,
+        initialQuery: initialQuery,
         searchNotes: (query) =>
             widget.app.backend.searchTextFiles(query: query),
         onOpenNoteHit: (hit, query) {
@@ -165,6 +166,98 @@ class _VaultShellState extends State<VaultShell> {
         },
       ),
     );
+  }
+
+  /// Handles desktop browser shortcuts without swallowing text-editing keys
+  /// (such as Android soft-keyboard Backspace, Delete, Ctrl+A, or Ctrl+Z)
+  /// while a `TextField` / `EditableText` has focus.
+  KeyEventResult _onBrowserKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+
+    final browser = widget.browser;
+    final readOnly = widget.app.vaultInfo?.readOnly ?? false;
+    final features = widget.app.vaultInfo?.features;
+    final key = event.logicalKey;
+    final hw = HardwareKeyboard.instance;
+    final primaryMod = hw.isControlPressed || hw.isMetaPressed;
+    final shift = hw.isShiftPressed;
+    final alt = hw.isAltPressed;
+
+    if (primaryMod && !alt && !shift && key == LogicalKeyboardKey.keyK) {
+      _openCommandPalette();
+      return KeyEventResult.handled;
+    }
+    if (primaryMod && !alt && !shift && key == LogicalKeyboardKey.keyN) {
+      if (!readOnly && (features?.import_ ?? true)) {
+        unawaited(_onNewTextNote());
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (primaryMod && !alt && shift && key == LogicalKeyboardKey.keyN) {
+      if (!readOnly && (features?.folders ?? true)) {
+        unawaited(showNewFolderDialog(context, browser));
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (!primaryMod && !alt && !shift && key == LogicalKeyboardKey.escape) {
+      if (browser.hasSelection) {
+        browser.clearSelection();
+        return KeyEventResult.handled;
+      }
+      if (browser.searchQuery.isNotEmpty) {
+        _searchCtrl.clear();
+        browser.setSearch('');
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    // Never intercept typing/editing keys (especially Backspace on Android
+    // keyboards) while any text input has focus.
+    final focusedCtx = FocusManager.instance.primaryFocus?.context;
+    final inTextField = _searchFocus.hasFocus ||
+        focusedCtx?.widget is EditableText ||
+        focusedCtx?.findAncestorWidgetOfExactType<EditableText>() != null;
+    if (inTextField) return KeyEventResult.ignored;
+
+    if (primaryMod && !alt && !shift && key == LogicalKeyboardKey.keyA) {
+      browser.selectAllVisible();
+      return KeyEventResult.handled;
+    }
+    if (primaryMod && !alt && !shift && key == LogicalKeyboardKey.keyZ) {
+      if (browser.lastUndo != null) {
+        unawaited(browser.undoLast());
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (!primaryMod && !alt && !shift && key == LogicalKeyboardKey.f2) {
+      if (!readOnly && browser.selectionCount == 1) {
+        final sel = browser.selectedItems;
+        if (sel.length == 1) {
+          unawaited(showRenameDialog(context, browser, sel.first));
+          return KeyEventResult.handled;
+        }
+      }
+      return KeyEventResult.ignored;
+    }
+    if (!primaryMod && !alt && !shift && key == LogicalKeyboardKey.delete) {
+      if (!readOnly && browser.hasSelection) {
+        unawaited(showDeleteConfirmDialog(context, browser));
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (!primaryMod && !alt && !shift && key == LogicalKeyboardKey.backspace) {
+      if (browser.currentFolder.isNotEmpty) {
+        browser.goUp();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.ignored;
   }
 
   Future<void> _onAddFiles() async {
@@ -218,6 +311,7 @@ class _VaultShellState extends State<VaultShell> {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     final app = widget.app;
     final browser = widget.browser;
     final isMobile = PyxisBreakpoints.isMobile(context);
@@ -260,76 +354,10 @@ class _VaultShellState extends State<VaultShell> {
         // At vault root: require a second quick back press within 2s to exit.
         _armBackToExit();
       },
-      child: CallbackShortcuts(
-        bindings: <ShortcutActivator, VoidCallback>{
-          const SingleActivator(LogicalKeyboardKey.keyK, control: true):
-              _openCommandPalette,
-          const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
-              _openCommandPalette,
-          const SingleActivator(LogicalKeyboardKey.keyN, control: true): () {
-            if (!readOnly && (features?.import_ ?? true)) {
-              unawaited(_onNewTextNote());
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.keyN, meta: true): () {
-            if (!readOnly && (features?.import_ ?? true)) {
-              unawaited(_onNewTextNote());
-            }
-          },
-          const SingleActivator(
-            LogicalKeyboardKey.keyN,
-            control: true,
-            shift: true,
-          ): () {
-            if (!readOnly && (features?.folders ?? true)) {
-              unawaited(showNewFolderDialog(context, browser));
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.keyA, control: true): () {
-            if (!_searchFocus.hasFocus) browser.selectAllVisible();
-          },
-          const SingleActivator(LogicalKeyboardKey.keyA, meta: true): () {
-            if (!_searchFocus.hasFocus) browser.selectAllVisible();
-          },
-          const SingleActivator(LogicalKeyboardKey.keyZ, control: true): () {
-            if (!_searchFocus.hasFocus && browser.lastUndo != null) {
-              unawaited(browser.undoLast());
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.keyZ, meta: true): () {
-            if (!_searchFocus.hasFocus && browser.lastUndo != null) {
-              unawaited(browser.undoLast());
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.f2): () {
-            if (!_searchFocus.hasFocus &&
-                !readOnly &&
-                browser.selectionCount == 1) {
-              final sel = browser.selectedItems;
-              if (sel.length == 1) {
-                unawaited(showRenameDialog(context, browser, sel.first));
-              }
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.delete): () {
-            if (!_searchFocus.hasFocus && !readOnly && browser.hasSelection) {
-              unawaited(showDeleteConfirmDialog(context, browser));
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.backspace): () {
-            if (!_searchFocus.hasFocus && browser.currentFolder.isNotEmpty) {
-              browser.goUp();
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.escape): () {
-            if (browser.hasSelection) {
-              browser.clearSelection();
-            } else if (browser.searchQuery.isNotEmpty) {
-              _searchCtrl.clear();
-              browser.setSearch('');
-            }
-          },
-        },
+      child: Focus(
+        skipTraversal: true,
+        canRequestFocus: false,
+        onKeyEvent: _onBrowserKeyEvent,
         child: Listener(
           behavior: HitTestBehavior.translucent,
           onPointerDown: (_) => app.autoLock.recordActivity(),
@@ -337,7 +365,7 @@ class _VaultShellState extends State<VaultShell> {
         key: _scaffoldKey,
         drawer: isMobile
             ? Drawer(
-                backgroundColor: PyxisColors.panel,
+                backgroundColor: p.panel,
                 child: SafeArea(
                   child: BrowserSidebar(
                     browser: browser,
@@ -375,15 +403,15 @@ class _VaultShellState extends State<VaultShell> {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                   decoration: BoxDecoration(
-                    color: PyxisColors.warning.withValues(alpha: 0.16),
+                    color: p.warning.withValues(alpha: 0.16),
                     borderRadius: BorderRadius.circular(6),
                     border: Border.all(
-                      color: PyxisColors.warning.withValues(alpha: 0.5),
+                      color: p.warning.withValues(alpha: 0.5),
                     ),
                   ),
-                  child: const Text(
+                  child: Text(
                     'Read-only',
-                    style: TextStyle(fontSize: 11, color: PyxisColors.warning),
+                    style: TextStyle(fontSize: 11, color: p.warning),
                   ),
                 ),
               ],
@@ -399,10 +427,10 @@ class _VaultShellState extends State<VaultShell> {
                     padding: const EdgeInsets.symmetric(horizontal: 10),
                     minimumSize: const Size(0, 34),
                   ),
-                  icon: const PyxisIcon('search', size: 14, color: PyxisColors.muted),
-                  label: const Text(
+                  icon: PyxisIcon('search', size: 14, color: p.muted),
+                  label: Text(
                     'Jump  Ctrl+K',
-                    style: TextStyle(fontSize: 12, color: PyxisColors.muted),
+                    style: TextStyle(fontSize: 12, color: p.muted),
                   ),
                 ),
               ),
@@ -451,7 +479,7 @@ class _VaultShellState extends State<VaultShell> {
                 onPressed: widget.onOpenSettings,
               ),
             IconButton(
-              icon: const PyxisIcon('lock', size: 19, color: PyxisColors.accent),
+              icon: PyxisIcon('lock', size: 19, color: p.accent),
               tooltip: 'Lock vault',
               onPressed: () => unawaited(app.lockVault()),
             ),
@@ -467,7 +495,7 @@ class _VaultShellState extends State<VaultShell> {
                   builder: (_, _) {
                     if (!app.autoLock.isWarning) return const SizedBox.shrink();
                     return Material(
-                      color: PyxisColors.warning.withValues(alpha: 0.16),
+                      color: p.warning.withValues(alpha: 0.16),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 14,
@@ -478,7 +506,7 @@ class _VaultShellState extends State<VaultShell> {
                             Expanded(
                               child: Text(
                                 'Locking in ${app.autoLock.countdownText} due to inactivity.',
-                                style: const TextStyle(color: PyxisColors.warning),
+                                style: TextStyle(color: p.warning),
                               ),
                             ),
                             TextButton(
@@ -498,7 +526,7 @@ class _VaultShellState extends State<VaultShell> {
                       horizontal: 14,
                       vertical: 8,
                     ),
-                    color: PyxisColors.panel,
+                    color: p.panel,
                     child: Row(
                       children: [
                         Expanded(
@@ -531,7 +559,7 @@ class _VaultShellState extends State<VaultShell> {
                       horizontal: 14,
                       vertical: 8,
                     ),
-                    color: PyxisColors.accent.withValues(alpha: 0.14),
+                    color: p.accent.withValues(alpha: 0.14),
                     child: Row(
                       children: [
                         Expanded(
@@ -567,7 +595,10 @@ class _VaultShellState extends State<VaultShell> {
                       horizontal: 14,
                       vertical: 6,
                     ),
-                    color: PyxisColors.panel2,
+                    decoration: BoxDecoration(
+                      color: p.panel2,
+                      border: Border(bottom: BorderSide(color: p.line)),
+                    ),
                     child: Row(
                       children: [
                         Expanded(
@@ -593,9 +624,9 @@ class _VaultShellState extends State<VaultShell> {
                 if (isMobile)
                   Container(
                     padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-                    decoration: const BoxDecoration(
+                    decoration: BoxDecoration(
                       border: Border(
-                        bottom: BorderSide(color: PyxisColors.line),
+                        bottom: BorderSide(color: p.line),
                       ),
                     ),
                     child: Column(
@@ -621,12 +652,12 @@ class _VaultShellState extends State<VaultShell> {
                                     hintText: browser.searchWholeVault
                                         ? 'Search vault…'
                                         : 'Search folder…',
-                                    prefixIcon: const Padding(
-                                      padding: EdgeInsets.all(10),
+                                    prefixIcon: Padding(
+                                      padding: const EdgeInsets.all(10),
                                       child: PyxisIcon(
                                         'search',
                                         size: 15,
-                                        color: PyxisColors.muted,
+                                        color: p.muted,
                                       ),
                                     ),
                                     prefixIconConstraints: const BoxConstraints(
@@ -649,7 +680,38 @@ class _VaultShellState extends State<VaultShell> {
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 8),
+                            const SizedBox(width: 6),
+                            Tooltip(
+                              message:
+                                  'Search inside notes, tags & commands',
+                              child: Semantics(
+                                button: true,
+                                label:
+                                    'Search inside notes, tags and commands',
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(8),
+                                  onTap: () => _openCommandPalette(
+                                    initialQuery: _searchCtrl.text,
+                                  ),
+                                  child: Container(
+                                    width: 40,
+                                    height: 40,
+                                    decoration: BoxDecoration(
+                                      color: p.panel,
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(color: p.line),
+                                    ),
+                                    alignment: Alignment.center,
+                                    child: PyxisIcon(
+                                      'file-text',
+                                      size: 16,
+                                      color: p.accent,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
                             PopupMenuButton<SortKey>(
                               tooltip:
                                   'Sort (${browser.sortKey.name} ${browser.sortDir == SortDir.asc ? '↑' : '↓'})',
@@ -672,8 +734,8 @@ class _VaultShellState extends State<VaultShell> {
                                             browser.sortDir == SortDir.asc
                                                 ? '↑'
                                                 : '↓',
-                                            style: const TextStyle(
-                                              color: PyxisColors.accent,
+                                            style: TextStyle(
+                                              color: p.accent,
                                               fontWeight: FontWeight.w700,
                                             ),
                                           ),
@@ -685,9 +747,9 @@ class _VaultShellState extends State<VaultShell> {
                                 width: 40,
                                 height: 40,
                                 decoration: BoxDecoration(
-                                  color: PyxisColors.panel,
+                                  color: p.panel,
                                   borderRadius: BorderRadius.circular(8),
-                                  border: Border.all(color: PyxisColors.line),
+                                  border: Border.all(color: p.line),
                                 ),
                                 alignment: Alignment.center,
                                 child: const PyxisIcon(
@@ -712,9 +774,9 @@ class _VaultShellState extends State<VaultShell> {
                                   width: 40,
                                   height: 40,
                                   decoration: BoxDecoration(
-                                    color: PyxisColors.panel,
+                                    color: p.panel,
                                     borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(color: PyxisColors.line),
+                                    border: Border.all(color: p.line),
                                   ),
                                   alignment: Alignment.center,
                                   child: PyxisIcon(
@@ -754,14 +816,14 @@ class _VaultShellState extends State<VaultShell> {
                                       children: [
                                         for (var i = 0; i < crumbs.length; i++) ...[
                                           if (i > 0)
-                                            const Padding(
-                                              padding: EdgeInsets.symmetric(
+                                            Padding(
+                                              padding: const EdgeInsets.symmetric(
                                                 horizontal: 2,
                                               ),
                                               child: PyxisIcon(
                                                 'chevron-right',
                                                 size: 13,
-                                                color: PyxisColors.muted,
+                                                color: p.muted,
                                               ),
                                             ),
                                           TextButton(
@@ -783,8 +845,8 @@ class _VaultShellState extends State<VaultShell> {
                                               style: TextStyle(
                                                 fontSize: 13,
                                                 color: i == crumbs.length - 1
-                                                    ? PyxisColors.text
-                                                    : PyxisColors.muted,
+                                                    ? p.text
+                                                    : p.muted,
                                                 fontWeight:
                                                     i == crumbs.length - 1
                                                         ? FontWeight.w600
@@ -810,9 +872,9 @@ class _VaultShellState extends State<VaultShell> {
                       horizontal: 12,
                       vertical: 8,
                     ),
-                    decoration: const BoxDecoration(
+                    decoration: BoxDecoration(
                       border: Border(
-                        bottom: BorderSide(color: PyxisColors.line),
+                        bottom: BorderSide(color: p.line),
                       ),
                     ),
                     child: Wrap(
@@ -826,12 +888,12 @@ class _VaultShellState extends State<VaultShell> {
                           children: [
                             for (var i = 0; i < crumbs.length; i++) ...[
                               if (i > 0)
-                                const Padding(
-                                  padding: EdgeInsets.symmetric(horizontal: 2),
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 2),
                                   child: PyxisIcon(
                                     'chevron-right',
                                     size: 14,
-                                    color: PyxisColors.muted,
+                                    color: p.muted,
                                   ),
                                 ),
                               TextButton(
@@ -847,8 +909,8 @@ class _VaultShellState extends State<VaultShell> {
                                   crumbs[i].label,
                                   style: TextStyle(
                                     color: i == crumbs.length - 1
-                                        ? PyxisColors.text
-                                        : PyxisColors.muted,
+                                        ? p.text
+                                        : p.muted,
                                     fontWeight: i == crumbs.length - 1
                                         ? FontWeight.w600
                                         : FontWeight.w400,
@@ -869,12 +931,12 @@ class _VaultShellState extends State<VaultShell> {
                               hintText: browser.searchWholeVault
                                   ? 'Search vault…'
                                   : 'Search folder…',
-                              prefixIcon: const Padding(
-                                padding: EdgeInsets.all(10),
+                              prefixIcon: Padding(
+                                padding: const EdgeInsets.all(10),
                                 child: PyxisIcon(
                                   'search',
                                   size: 15,
-                                  color: PyxisColors.muted,
+                                  color: p.muted,
                                 ),
                               ),
                               suffixIcon: browser.searchQuery.isNotEmpty
@@ -914,9 +976,9 @@ class _VaultShellState extends State<VaultShell> {
                               vertical: 7,
                             ),
                             decoration: BoxDecoration(
-                              color: PyxisColors.panel,
+                              color: p.panel,
                               borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: PyxisColors.line),
+                              border: Border.all(color: p.line),
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
@@ -961,7 +1023,10 @@ class _VaultShellState extends State<VaultShell> {
                       horizontal: 12,
                       vertical: 6,
                     ),
-                    color: PyxisColors.panel2,
+                    decoration: BoxDecoration(
+                      color: p.panel2,
+                      border: Border(bottom: BorderSide(color: p.line)),
+                    ),
                     child: Wrap(
                       spacing: 8,
                       runSpacing: 6,
@@ -1059,14 +1124,14 @@ class _VaultShellState extends State<VaultShell> {
                           ),
                         if (!readOnly && (features?.delete ?? true))
                           OutlinedButton.icon(
-                            icon: const PyxisIcon(
+                            icon: PyxisIcon(
                               'trash-2',
                               size: 14,
-                              color: PyxisColors.danger,
+                              color: p.danger,
                             ),
-                            label: const Text(
+                            label: Text(
                               'Delete',
-                              style: TextStyle(color: PyxisColors.danger),
+                              style: TextStyle(color: p.danger),
                             ),
                             onPressed: () => unawaited(
                               showDeleteConfirmDialog(context, browser),
@@ -1146,7 +1211,7 @@ class _VaultShellState extends State<VaultShell> {
               Positioned.fill(
                 child: IgnorePointer(
                   child: Container(
-                    color: PyxisColors.overlay,
+                    color: p.overlay,
                     alignment: Alignment.center,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -1154,12 +1219,10 @@ class _VaultShellState extends State<VaultShell> {
                         vertical: 22,
                       ),
                       decoration: BoxDecoration(
-                        color: PyxisColors.panel,
+                        color: p.panel,
                         borderRadius: BorderRadius.circular(14),
                         border: Border.all(
-                          color: app.dropAccepted
-                              ? PyxisColors.accent
-                              : PyxisColors.danger,
+                          color: app.dropAccepted ? p.accent : p.danger,
                           width: 2,
                         ),
                       ),
@@ -1198,6 +1261,7 @@ class _EmptyBrowserView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -1207,7 +1271,7 @@ class _EmptyBrowserView extends StatelessWidget {
             PyxisIcon(
               hasFilters ? 'search' : 'folder',
               size: 40,
-              color: PyxisColors.muted,
+              color: p.muted,
             ),
             const SizedBox(height: 12),
             Text(
@@ -1223,7 +1287,7 @@ class _EmptyBrowserView extends StatelessWidget {
             else if (onAddFiles != null)
               FilledButton.icon(
                 onPressed: onAddFiles,
-                icon: const PyxisIcon('plus', size: 16, color: PyxisColors.onAccent),
+                icon: PyxisIcon('plus', size: 16, color: p.onAccent),
                 label: const Text('Add files…'),
               ),
           ],
@@ -1256,6 +1320,7 @@ class _DefaultItemList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onSecondaryTapUp: (d) => unawaited(
@@ -1300,11 +1365,11 @@ class _DefaultItemList extends StatelessWidget {
             ),
             child: ListTile(
               selected: selected,
-              selectedTileColor: PyxisColors.accent.withValues(alpha: 0.14),
+              selectedTileColor: p.accent.withValues(alpha: 0.14),
               leading: PyxisIcon(
                 iconName,
                 size: 20,
-                color: selected ? PyxisColors.accent : PyxisColors.muted,
+                color: selected ? p.accent : p.muted,
               ),
               title: Text(item.name, overflow: TextOverflow.ellipsis),
               subtitle: item.isFolder
@@ -1312,8 +1377,8 @@ class _DefaultItemList extends StatelessWidget {
                   : Text(
                       '${formatSize(item.entry!.size.toInt())}'
                       '${item.entry!.tags.isNotEmpty ? ' · ${item.entry!.tags.join(', ')}' : ''}',
-                      style: const TextStyle(
-                        color: PyxisColors.muted,
+                      style: TextStyle(
+                        color: p.muted,
                         fontSize: 12,
                       ),
                     ),
