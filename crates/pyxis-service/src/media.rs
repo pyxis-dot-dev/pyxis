@@ -80,8 +80,8 @@ pub fn image_mime(name: &str) -> Option<&'static str> {
     })
 }
 
-/// "image", "video", "archive" or "other". Rust decides this so the page and
-/// the protocol can never disagree about what counts as an image or archive.
+/// "image", "video", "archive", "pdf" or "other". Rust decides this so the page
+/// and the protocol can never disagree about what counts as an image, archive, or PDF.
 pub fn kind_of(name: &str) -> &'static str {
     if image_mime(name).is_some() {
         return "image";
@@ -89,6 +89,7 @@ pub fn kind_of(name: &str) -> &'static str {
     match extension(name).as_deref() {
         Some("mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "ogv") => "video",
         Some("zip" | "7z" | "rar") => "archive",
+        Some("pdf") => "pdf",
         _ => "other",
     }
 }
@@ -489,6 +490,9 @@ fn serve_container(session: &Session, variant: Variant, id: &EntryId) -> Reply {
     if variant == Variant::Thumb && kind_of(&name) == "video" {
         return serve_container_video_thumb(session, id);
     }
+    if variant == Variant::Thumb && kind_of(&name) == "pdf" {
+        return serve_container_pdf_thumb(session, id, size);
+    }
     let Some(mime) = image_mime(&name) else {
         return Reply::error(415, "not a supported image type");
     };
@@ -584,6 +588,38 @@ fn serve_container_video_thumb(session: &Session, id: &EntryId) -> Reply {
         Ok(None) => Reply::error(404, "no video thumbnail yet"),
         Err(_) if session.closed.load(Ordering::SeqCst) => Reply::error(401, "the vault is locked"),
         Err(_) => Reply::error(404, "no video thumbnail yet"),
+    }
+}
+
+fn serve_container_pdf_thumb(session: &Session, id: &EntryId, size: u64) -> Reply {
+    if let Some(reply) = serve_stored_container_thumb(session, id) {
+        return reply;
+    }
+    if size > crate::pdf::max_pdf_bytes() {
+        return Reply::error(413, "PDF is too large for a thumbnail");
+    }
+    let data = match session.container_read(id) {
+        Ok(data) => Zeroizing::new(data),
+        Err(_) if session.closed.load(Ordering::SeqCst) => {
+            return Reply::error(401, "the vault is locked");
+        }
+        Err(_) => return Reply::error(422, "the file failed its integrity check"),
+    };
+    if session.closed.load(Ordering::SeqCst) {
+        return Reply::error(401, "the vault is locked");
+    }
+    match crate::pdf::make_pdf_thumbnail(&data) {
+        Ok(thumb) => {
+            let mut thumbs = crate::guard(&session.thumbs);
+            if session.closed.load(Ordering::SeqCst) {
+                return Reply::error(401, "the vault is locked");
+            }
+            let reply = Reply::ok(thumb.mime, thumb.bytes.as_slice().to_vec());
+            session.queue_container_image_thumb(*id, thumb.bytes.clone());
+            thumbs.insert(*id, thumb);
+            reply
+        }
+        Err(_) => Reply::error(404, "no PDF thumbnail available"),
     }
 }
 

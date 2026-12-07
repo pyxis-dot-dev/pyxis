@@ -58,6 +58,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiCheckView> checkContainer();
 
+  Future<void> closePdf({String? docToken});
+
   Future<FfiCompactionPlan?> compactContainer();
 
   Future<FfiAddResult> confirmContainerGrow({required String token});
@@ -167,6 +169,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiFolderInfo> openLastVault();
 
+  Future<FfiPdfOpenResult> openPdf({required String entryId, String? password});
+
   Future<FfiFolderInfo?> pickFolder();
 
   Future<String?> pickRecoverDest();
@@ -210,11 +214,22 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiRekeyResult> rekeyVault({required String password});
 
+  Future<MediaBytes> renderPdfPage({
+    required String docToken,
+    required int pageIndex,
+    required int targetWidthPx,
+  });
+
   Future<FfiSettingsView> saveSettings({required FfiSettingsInput settings});
 
   Future<FfiSaveResult?> saveToDevice({required List<FfiItemRef> items});
 
   Future<void> saveVideoThumb({required String id, required List<int> bytes});
+
+  Future<List<FfiPdfSearchHit>> searchPdf({
+    required String docToken,
+    required String query,
+  });
 
   /// Selects a vault directory directly by path (for tests, CLI args, or custom pickers).
   Future<FfiFolderInfo> selectFolderPath({required String path});

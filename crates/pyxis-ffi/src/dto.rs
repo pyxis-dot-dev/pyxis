@@ -23,6 +23,7 @@ use pyxis_service::importer::{DeleteReport, WipeReport};
 use pyxis_service::panel::{
     AppInfo, LastVault, RekeyResult, SettingsInput, SettingsView, VaultDetails, VaultSize,
 };
+use pyxis_service::pdf::{PdfOpenResult, PdfPageSize, PdfSearchHit};
 use pyxis_service::platform::{Platform, PlatformInfo};
 use pyxis_service::quick::flow::{PolicyChange, Status};
 use pyxis_service::quick::policy::Policy;
@@ -1417,6 +1418,61 @@ impl From<CreateArchiveResult> for FfiCreateArchiveResult {
             folders_archived: v.folders_archived as u64,
             originals_deleted: v.originals_deleted as u64,
             cancelled: v.cancelled,
+        }
+    }
+}
+
+// ---- In-vault PDF viewer DTOs ----------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct FfiPdfPageSize {
+    pub width_pt: f32,
+    pub height_pt: f32,
+}
+
+impl From<PdfPageSize> for FfiPdfPageSize {
+    fn from(v: PdfPageSize) -> Self {
+        Self {
+            width_pt: v.width_pt,
+            height_pt: v.height_pt,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiPdfOpenResult {
+    pub doc_token: Option<String>,
+    pub page_count: u32,
+    pub pages: Vec<FfiPdfPageSize>,
+    pub encrypted: bool,
+    pub password_required: bool,
+}
+
+impl From<PdfOpenResult> for FfiPdfOpenResult {
+    fn from(v: PdfOpenResult) -> Self {
+        Self {
+            doc_token: v.doc_token,
+            page_count: v.page_count,
+            pages: v.pages.into_iter().map(Into::into).collect(),
+            encrypted: v.encrypted,
+            password_required: v.password_required,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiPdfSearchHit {
+    pub page_index: u32,
+    pub match_count: u32,
+    pub snippet: String,
+}
+
+impl From<PdfSearchHit> for FfiPdfSearchHit {
+    fn from(v: PdfSearchHit) -> Self {
+        Self {
+            page_index: v.page_index,
+            match_count: v.match_count,
+            snippet: v.snippet,
         }
     }
 }

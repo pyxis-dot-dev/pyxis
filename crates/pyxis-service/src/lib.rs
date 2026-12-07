@@ -34,6 +34,7 @@ pub mod importer;
 pub mod loopback;
 pub mod media;
 pub mod panel;
+pub mod pdf;
 pub mod picker;
 pub mod platform;
 pub mod providers;
@@ -105,6 +106,8 @@ pub struct Session {
     pub pending_image_thumbs: Mutex<HashMap<vault::EntryId, Arc<Zeroizing<Vec<u8>>>>>,
     /// True while a background flush of `pending_image_thumbs` is scheduled.
     pub image_thumb_persist_scheduled: AtomicBool,
+    /// Currently open in-memory PDF viewing session (dropped & zeroized on Lock).
+    pub(crate) active_pdf: Mutex<Option<Arc<pdf::ActivePdfSession>>>,
 }
 
 impl Session {
@@ -127,6 +130,7 @@ impl Session {
             container: RwLock::new(container),
             pending_image_thumbs: Mutex::new(HashMap::new()),
             image_thumb_persist_scheduled: AtomicBool::new(false),
+            active_pdf: Mutex::new(None),
             dir,
             key,
         }
@@ -251,6 +255,9 @@ impl Session {
         guard(&self.thumbs).clear();
         guard(&self.video_problems).clear();
         guard(&self.pending_image_thumbs).clear();
+        if let Some(pdf) = guard(&self.active_pdf).take() {
+            pdf.cancel();
+        }
     }
 }
 

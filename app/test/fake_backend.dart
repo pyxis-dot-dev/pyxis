@@ -694,6 +694,12 @@ class FakePyxisBackend implements PyxisBackend {
   FfiCreateArchiveRequest? lastCreateArchiveRequest;
   FfiExtractRequest? lastExtractRequest;
 
+  String? fakePdfPassword;
+  int fakePdfPageCount = 2;
+  List<FfiPdfSearchHit> fakePdfSearchHits = const [];
+  final List<String?> closedPdfTokens = [];
+  int pdfRenderCount = 0;
+
   @override
   Future<FfiArchiveInspection> inspectArchive(
     String entryId, {
@@ -790,6 +796,73 @@ class FakePyxisBackend implements PyxisBackend {
           : BigInt.zero,
       cancelled: false,
     );
+  }
+
+  @override
+  Future<FfiPdfOpenResult> openPdf({
+    required String entryId,
+    String? password,
+  }) async {
+    if (fakePdfPassword != null) {
+      if (password == null || password.isEmpty) {
+        return const FfiPdfOpenResult(
+          docToken: null,
+          pageCount: 0,
+          pages: [],
+          encrypted: true,
+          passwordRequired: true,
+        );
+      }
+      if (password != fakePdfPassword) {
+        throw const FfiError(
+          code: 'other',
+          message: 'Wrong PDF password.',
+          hint: '',
+          detail: '',
+        );
+      }
+    }
+    return FfiPdfOpenResult(
+      docToken: 'fake-pdf-tok-$entryId',
+      pageCount: fakePdfPageCount,
+      pages: List.generate(
+        fakePdfPageCount,
+        (_) => const FfiPdfPageSize(widthPt: 612, heightPt: 792),
+      ),
+      encrypted: fakePdfPassword != null,
+      passwordRequired: false,
+    );
+  }
+
+  @override
+  Future<MediaBytes> renderPdfPage({
+    required String docToken,
+    required int pageIndex,
+    required int targetWidthPx,
+  }) async {
+    pdfRenderCount++;
+    final png = Uint8List.fromList(const [
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+      0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+      0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+      0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]);
+    return MediaBytes(bytes: png, mime: 'image/png');
+  }
+
+  @override
+  Future<List<FfiPdfSearchHit>> searchPdf({
+    required String docToken,
+    required String query,
+  }) async {
+    return fakePdfSearchHits;
+  }
+
+  @override
+  Future<void> closePdf({String? docToken}) async {
+    closedPdfTokens.add(docToken);
   }
 
   @override

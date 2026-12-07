@@ -247,6 +247,26 @@ it can, but cannot guarantee it:
   filename secrecy matters); (2) archive parsers (`zip`, `sevenz-rust2`, `rars`) are third-party
   pure-Rust crates that run in-process (wrapped in `catch_unwind` and resource limits, but not
   OS-sandboxed).
+* **In-vault PDF viewing (`.pdf`)**: PDFs are decrypted, parsed, rasterized, and searched entirely
+  in pure Rust (`#![forbid(unsafe_code)]`, `crates/pyxis-service/src/pdf.rs` backed by `hayro` —
+  zero C/C++ PDFium/JBIG2/JPEG2000 parsers). Raw decrypted PDF bytes never touch disk and never
+  cross FFI into Dart: they live exclusively in a `Zeroizing<Vec<u8>>` inside the active unlocked
+  `Session` (at most one open PDF at a time) and are dropped and zeroized immediately on viewer
+  close, opening another PDF, or Lock. Because rendering is strictly read-only CPU rasterization,
+  embedded JavaScript (`/JS`, `/OpenAction`, `/AA`), XFA dynamic forms, external links (`/URI`,
+  `/Launch`, `/GoToR`, `/SubmitForm`, Windows UNC/SMB paths), and network fetches are completely
+  inert. Untrusted PDFs are bounded by `%PDF-` header verification, size caps (100 MiB desktop /
+  64 MiB Android), page count cap (5,000), per-page rasterization caps (4,096 px max edge and
+  12M px max area), per-page text search extraction cap (256 KiB), and `catch_unwind` panic
+  isolation. Password-protected PDFs (RC4, AES-128, AES-256 R5/R6) are decrypted strictly in
+  memory with passwords wrapped in `Zeroizing<String>` in Rust and cleared from Dart controllers
+  on submit, cancel, and dispose. Flutter caches at most 8 rendered page bitmaps (24 MiB) in a
+  RAM LRU that zero-fills buffers on eviction, close, and Lock, and never writes PDF text to the
+  system clipboard; Android `FLAG_SECURE` blocks screenshots and recents thumbnails. Page-1 cover
+  thumbnails for unencrypted PDFs are stored encrypted inside `vault.pxc`'s sealed thumbnail pages.
+  **Honest limits:** (1) `hayro` runs in-process (pure Rust, memory-safe, wrapped in `catch_unwind`,
+  not OS-sandboxed); (2) Flutter/GPU decoded textures cannot be explicitly wiped until evicted or
+  process exit.
 
 ### Deleting originals after import (best-effort wipe)
 

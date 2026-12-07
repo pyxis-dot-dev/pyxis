@@ -117,6 +117,21 @@ abstract class PyxisBackend {
   Future<void> quickDisable();
   Future<void> quickLockRequirePassword();
 
+  Future<FfiPdfOpenResult> openPdf({
+    required String entryId,
+    String? password,
+  });
+  Future<MediaBytes> renderPdfPage({
+    required String docToken,
+    required int pageIndex,
+    required int targetWidthPx,
+  });
+  Future<List<FfiPdfSearchHit>> searchPdf({
+    required String docToken,
+    required String query,
+  });
+  Future<void> closePdf({String? docToken});
+
   Future<void> onAppPaused();
   Future<int> onAppResumed();
   void onWindowHidden();
@@ -371,6 +386,29 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<void> quickLockRequirePassword() =>
       _handle.quickLockRequirePassword();
+  @override
+  Future<FfiPdfOpenResult> openPdf({
+    required String entryId,
+    String? password,
+  }) => _handle.openPdf(entryId: entryId, password: password);
+  @override
+  Future<MediaBytes> renderPdfPage({
+    required String docToken,
+    required int pageIndex,
+    required int targetWidthPx,
+  }) => _handle.renderPdfPage(
+    docToken: docToken,
+    pageIndex: pageIndex,
+    targetWidthPx: targetWidthPx,
+  );
+  @override
+  Future<List<FfiPdfSearchHit>> searchPdf({
+    required String docToken,
+    required String query,
+  }) => _handle.searchPdf(docToken: docToken, query: query);
+  @override
+  Future<void> closePdf({String? docToken}) =>
+      _handle.closePdf(docToken: docToken);
   @override
   Future<void> onAppPaused() => _handle.onAppPaused();
   @override

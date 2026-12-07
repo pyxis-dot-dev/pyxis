@@ -18,6 +18,7 @@ import 'package:pyxis/features/diagnostics/diagnostics_screen.dart';
 import 'package:pyxis/features/player/video_player_screen.dart';
 import 'package:pyxis/features/settings/settings_screen.dart';
 import 'package:pyxis/features/viewer/gallery_view.dart';
+import 'package:pyxis/features/viewer/pdf_viewer.dart';
 import 'package:pyxis/features/viewer/photo_viewer.dart';
 import 'package:pyxis/platform/android_channel.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
@@ -131,6 +132,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   bool _imageViewerOpen = false;
   bool _videoPlayerOpen = false;
   bool _archiveDialogOpen = false;
+  bool _pdfViewerOpen = false;
 
   void _openArchiveDialog(BuildContext context, FfiEntryInfo entry) {
     if (_archiveDialogOpen) return;
@@ -141,6 +143,31 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
         _browser,
         entry,
       ).whenComplete(() => _archiveDialogOpen = false),
+    );
+  }
+
+  void _openPdfViewer(BuildContext context, FfiEntryInfo entry) {
+    if (_pdfViewerOpen) return;
+    _pdfViewerOpen = true;
+    unawaited(
+      Navigator.of(context)
+          .push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => PdfViewerScreen(
+                app: _app,
+                entry: entry,
+                onExportEntry: _app.platformInfo.export_
+                    ? (e) async {
+                        final dest = await _app.backend.exportEntry(e.id);
+                        if (dest != null) {
+                          _browser.setToast('Exported to $dest.');
+                        }
+                      }
+                    : null,
+              ),
+            ),
+          )
+          .whenComplete(() => _pdfViewerOpen = false),
     );
   }
 
@@ -268,6 +295,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
             onOpenImage: (e) => _openImageViewer(context, entry: e),
             onOpenVideo: (e) => _openVideoPlayer(context, e),
             onOpenArchive: (e) => _openArchiveDialog(context, e),
+            onOpenPdf: (e) => _openPdfViewer(context, e),
             onStartSlideshow: () =>
                 _openImageViewer(context, startSlideshow: true),
             onOpenSettings: () => _openSettings(context),
@@ -279,6 +307,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               onOpenImage: (e) => _openImageViewer(ctx, entry: e),
               onOpenVideo: (e) => _openVideoPlayer(ctx, e),
               onOpenArchive: (e) => _openArchiveDialog(ctx, e),
+              onOpenPdf: (e) => _openPdfViewer(ctx, e),
             ),
           ),
         },

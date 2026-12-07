@@ -54,6 +54,7 @@ class VaultGalleryView extends StatefulWidget {
     this.onOpenImage,
     this.onOpenVideo,
     this.onOpenArchive,
+    this.onOpenPdf,
   });
 
   final PyxisAppController app;
@@ -62,6 +63,7 @@ class VaultGalleryView extends StatefulWidget {
   final void Function(FfiEntryInfo entry)? onOpenImage;
   final void Function(FfiEntryInfo entry)? onOpenVideo;
   final void Function(FfiEntryInfo entry)? onOpenArchive;
+  final void Function(FfiEntryInfo entry)? onOpenPdf;
 
   @override
   State<VaultGalleryView> createState() => _VaultGalleryViewState();
@@ -138,6 +140,8 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
       widget.onOpenVideo?.call(entry);
     } else if (entry.kind == 'archive' && widget.onOpenArchive != null) {
       widget.onOpenArchive!(entry);
+    } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
+      widget.onOpenPdf!(entry);
     } else {
       widget.browser.toggleSelect(item.selectionKey);
     }
@@ -477,6 +481,29 @@ class _GalleryTile extends StatelessWidget {
                         child: PyxisIcon('play', size: compact ? 10 : 12),
                       ),
                     ),
+                  if (!item.isFolder && item.entry!.kind == 'pdf')
+                    Positioned(
+                      right: compact ? 4 : 6,
+                      bottom: compact ? 4 : 6,
+                      child: Container(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compact ? 4 : 6,
+                          vertical: compact ? 1 : 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: PyxisColors.overlay,
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                        child: Text(
+                          'PDF',
+                          style: TextStyle(
+                            fontSize: compact ? 9 : 10,
+                            fontWeight: FontWeight.w700,
+                            color: PyxisColors.text,
+                          ),
+                        ),
+                      ),
+                    ),
                   if (!compact || selected)
                     Positioned(
                       top: compact ? 4 : 6,
@@ -599,11 +626,12 @@ class _TileThumb extends StatelessWidget {
 
     final entry = item.entry!;
     final media = app.mediaSession;
-    final canThumb =
-        media != null && (entry.kind == 'image' || entry.kind == 'video');
+    final canThumb = media != null &&
+        (entry.kind == 'image' || entry.kind == 'video' || entry.kind == 'pdf');
 
     if (!canThumb) {
       final isArchive = entry.kind == 'archive';
+      final isPdf = entry.kind == 'pdf';
       return Container(
         color: PyxisColors.panel2,
         alignment: Alignment.center,
@@ -614,9 +642,11 @@ class _TileThumb extends StatelessWidget {
                   ? 'image'
                   : isArchive
                       ? 'archive'
-                      : 'file',
+                      : isPdf
+                          ? 'file-pdf'
+                          : 'file',
           size: iconSize,
-          color: isArchive ? PyxisColors.accent : PyxisColors.muted,
+          color: (isArchive || isPdf) ? PyxisColors.accent : PyxisColors.muted,
         ),
       );
     }
@@ -645,9 +675,13 @@ class _TileThumb extends StatelessWidget {
           color: PyxisColors.panel2,
           alignment: Alignment.center,
           child: PyxisIcon(
-            entry.kind == 'video' ? 'film' : 'image',
+            entry.kind == 'video'
+                ? 'film'
+                : entry.kind == 'pdf'
+                    ? 'file-pdf'
+                    : 'image',
             size: iconSize,
-            color: PyxisColors.muted,
+            color: entry.kind == 'pdf' ? PyxisColors.accent : PyxisColors.muted,
           ),
         );
       },

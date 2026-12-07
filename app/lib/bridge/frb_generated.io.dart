@@ -116,6 +116,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
 
   @protected
+  double dco_decode_f_32(dynamic raw);
+
+  @protected
   FfiAddResult dco_decode_ffi_add_result(dynamic raw);
 
   @protected
@@ -236,6 +239,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiPartialView dco_decode_ffi_partial_view(dynamic raw);
 
   @protected
+  FfiPdfOpenResult dco_decode_ffi_pdf_open_result(dynamic raw);
+
+  @protected
+  FfiPdfPageSize dco_decode_ffi_pdf_page_size(dynamic raw);
+
+  @protected
+  FfiPdfSearchHit dco_decode_ffi_pdf_search_hit(dynamic raw);
+
+  @protected
   FfiPendingView dco_decode_ffi_pending_view(dynamic raw);
 
   @protected
@@ -348,6 +360,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<FfiPartialView> dco_decode_list_ffi_partial_view(dynamic raw);
+
+  @protected
+  List<FfiPdfPageSize> dco_decode_list_ffi_pdf_page_size(dynamic raw);
+
+  @protected
+  List<FfiPdfSearchHit> dco_decode_list_ffi_pdf_search_hit(dynamic raw);
 
   @protected
   List<FfiPresetView> dco_decode_list_ffi_preset_view(dynamic raw);
@@ -580,6 +598,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
+  double sse_decode_f_32(SseDeserializer deserializer);
+
+  @protected
   FfiAddResult sse_decode_ffi_add_result(SseDeserializer deserializer);
 
   @protected
@@ -716,6 +737,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiPartialView sse_decode_ffi_partial_view(SseDeserializer deserializer);
 
   @protected
+  FfiPdfOpenResult sse_decode_ffi_pdf_open_result(SseDeserializer deserializer);
+
+  @protected
+  FfiPdfPageSize sse_decode_ffi_pdf_page_size(SseDeserializer deserializer);
+
+  @protected
+  FfiPdfSearchHit sse_decode_ffi_pdf_search_hit(SseDeserializer deserializer);
+
+  @protected
   FfiPendingView sse_decode_ffi_pending_view(SseDeserializer deserializer);
 
   @protected
@@ -848,6 +878,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<FfiPartialView> sse_decode_list_ffi_partial_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiPdfPageSize> sse_decode_list_ffi_pdf_page_size(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiPdfSearchHit> sse_decode_list_ffi_pdf_search_hit(
     SseDeserializer deserializer,
   );
 
@@ -1137,6 +1177,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
 
   @protected
+  void sse_encode_f_32(double self, SseSerializer serializer);
+
+  @protected
   void sse_encode_ffi_add_result(FfiAddResult self, SseSerializer serializer);
 
   @protected
@@ -1322,6 +1365,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_ffi_partial_view(
     FfiPartialView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_pdf_open_result(
+    FfiPdfOpenResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_pdf_page_size(
+    FfiPdfPageSize self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_pdf_search_hit(
+    FfiPdfSearchHit self,
     SseSerializer serializer,
   );
 
@@ -1514,6 +1575,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_ffi_partial_view(
     List<FfiPartialView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_pdf_page_size(
+    List<FfiPdfPageSize> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_pdf_search_hit(
+    List<FfiPdfSearchHit> self,
     SseSerializer serializer,
   );
 

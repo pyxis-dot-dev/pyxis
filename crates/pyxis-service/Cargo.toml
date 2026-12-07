@@ -21,6 +21,7 @@ chacha20poly1305 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto"] }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "aes256"] }
 rars = { version = "0.13", default-features = false, features = ["write", "encryption"] }
+hayro = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["fs", "std", "time"] }
@@ -32,3 +33,4 @@ play-store = []
 
 [dev-dependencies]
 tempfile = "3.27.0"
+lopdf = { version = "0.48", default-features = false }

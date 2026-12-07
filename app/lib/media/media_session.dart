@@ -67,6 +67,7 @@ class MediaSession {
   Future<void> onVaultLocked() async {
     videoThumbs.cancelAll();
     cache.clearOnLock();
+    unawaited(handle.closePdf().catchError((_) {}));
     await video.stopOnLock();
   }
 

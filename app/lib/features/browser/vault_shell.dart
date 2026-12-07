@@ -23,6 +23,7 @@ class VaultShell extends StatefulWidget {
     this.onOpenImage,
     this.onOpenVideo,
     this.onOpenArchive,
+    this.onOpenPdf,
     this.onStartSlideshow,
     this.onOpenSettings,
     this.onOpenContainerTools,
@@ -34,6 +35,7 @@ class VaultShell extends StatefulWidget {
   final void Function(FfiEntryInfo entry)? onOpenImage;
   final void Function(FfiEntryInfo entry)? onOpenVideo;
   final void Function(FfiEntryInfo entry)? onOpenArchive;
+  final void Function(FfiEntryInfo entry)? onOpenPdf;
   final VoidCallback? onStartSlideshow;
   final VoidCallback? onOpenSettings;
   final VoidCallback? onOpenContainerTools;
@@ -87,6 +89,8 @@ class _VaultShellState extends State<VaultShell> {
       } else {
         unawaited(showExtractDialog(context, widget.browser, entry));
       }
+    } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
+      widget.onOpenPdf!(entry);
     } else {
       widget.browser.toggleSelect(item.selectionKey);
     }
@@ -738,6 +742,7 @@ class _DefaultItemList extends StatelessWidget {
                 'image' => 'image',
                 'video' => 'film',
                 'archive' => 'archive',
+                'pdf' => 'file-pdf',
                 _ => 'file',
               };
         return ListTile(

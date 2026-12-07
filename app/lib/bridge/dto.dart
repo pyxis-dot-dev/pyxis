@@ -1129,6 +1129,84 @@ class FfiPartialView {
           reason == other.reason;
 }
 
+class FfiPdfOpenResult {
+  final String? docToken;
+  final int pageCount;
+  final List<FfiPdfPageSize> pages;
+  final bool encrypted;
+  final bool passwordRequired;
+
+  const FfiPdfOpenResult({
+    this.docToken,
+    required this.pageCount,
+    required this.pages,
+    required this.encrypted,
+    required this.passwordRequired,
+  });
+
+  @override
+  int get hashCode =>
+      docToken.hashCode ^
+      pageCount.hashCode ^
+      pages.hashCode ^
+      encrypted.hashCode ^
+      passwordRequired.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiPdfOpenResult &&
+          runtimeType == other.runtimeType &&
+          docToken == other.docToken &&
+          pageCount == other.pageCount &&
+          pages == other.pages &&
+          encrypted == other.encrypted &&
+          passwordRequired == other.passwordRequired;
+}
+
+class FfiPdfPageSize {
+  final double widthPt;
+  final double heightPt;
+
+  const FfiPdfPageSize({required this.widthPt, required this.heightPt});
+
+  @override
+  int get hashCode => widthPt.hashCode ^ heightPt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiPdfPageSize &&
+          runtimeType == other.runtimeType &&
+          widthPt == other.widthPt &&
+          heightPt == other.heightPt;
+}
+
+class FfiPdfSearchHit {
+  final int pageIndex;
+  final int matchCount;
+  final String snippet;
+
+  const FfiPdfSearchHit({
+    required this.pageIndex,
+    required this.matchCount,
+    required this.snippet,
+  });
+
+  @override
+  int get hashCode =>
+      pageIndex.hashCode ^ matchCount.hashCode ^ snippet.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiPdfSearchHit &&
+          runtimeType == other.runtimeType &&
+          pageIndex == other.pageIndex &&
+          matchCount == other.matchCount &&
+          snippet == other.snippet;
+}
+
 class FfiPendingView {
   final String token;
   final BigInt files;

@@ -1,0 +1,958 @@
+//! Secure, offline, pure-Rust in-vault PDF viewer backend.
+//!
+//! Security invariants:
+//! * 100% pure Rust (`#![forbid(unsafe_code)]` via workspace lints) using
+//!   `hayro` (`hayro-syntax`, `hayro-interpret`, `vello_cpu`).
+//! * Zero plaintext ever touches disk and raw PDF bytes never cross FFI into
+//!   Dart: decrypted PDFs live exclusively in `Zeroizing<Vec<u8>>` inside the
+//!   active unlocked [`Session`], wiped immediately on `close_pdf`, opening
+//!   another PDF, or vault Lock (`Session::close`).
+//! * Zero JavaScript, zero XFA, zero external URI/Launch/GoToR/SMB execution.
+//! * Strict pre-parse size caps (100 MiB desktop / 64 MiB Android), `%PDF-`
+//!   magic verification, page count cap (5,000), per-page rendered pixel caps
+//!   (`4096 px` max edge, `12M px` max area), and `catch_unwind` isolation.
+
+use crate::errors::AppError;
+use crate::media::{THUMB_SIZE, Thumb};
+use crate::{AppService, Platform, Session};
+use hayro::hayro_interpret::hayro_cmap::BfString;
+use hayro::hayro_interpret::{
+    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+    InterpreterCache, InterpreterSettings, SoftMask, font::GlyphRun, interpret_page,
+};
+use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
+use hayro::kurbo::{BezPath, Rect};
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ImageEncoder, RgbImage};
+use pyxis_core::problem::Problem;
+use pyxis_core::store;
+use pyxis_core::vault::EntryId;
+use serde::Serialize;
+use std::io::Cursor;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use zeroize::Zeroizing;
+
+/// Maximum decrypted PDF size kept in RAM on desktop (100 MiB).
+pub const MAX_PDF_BYTES_DESKTOP: u64 = 100 * 1024 * 1024;
+/// Maximum decrypted PDF size kept in RAM on Android (64 MiB).
+pub const MAX_PDF_BYTES_ANDROID: u64 = 64 * 1024 * 1024;
+/// Maximum pages accepted in one PDF document.
+pub const MAX_PDF_PAGES: usize = 5_000;
+/// Maximum rendered pixel width or height for a single PDF page.
+pub const MAX_RENDER_DIM: u16 = 4096;
+/// Minimum rendered pixel dimension for a single PDF page.
+pub const MIN_RENDER_DIM: u16 = 32;
+/// Maximum pixel area per rendered page (~48 MiB RGBA).
+pub const MAX_RENDER_PIXELS: u64 = 12_000_000;
+/// PDF 1.7 spec allows `%PDF-` within the first 1,024 bytes.
+const PDF_HEADER_SCAN_LEN: usize = 1024;
+/// Maximum text extracted per page during in-vault search (anti-DoS cap).
+const MAX_PAGE_TEXT_BYTES: usize = 256 * 1024;
+/// Maximum search hits returned for a single query.
+pub const MAX_SEARCH_HITS: usize = 500;
+/// Maximum query length in bytes for in-vault text search.
+const MAX_SEARCH_QUERY_BYTES: usize = 200;
+
+/// Platform-appropriate byte limit for in-memory PDF viewing & thumbnails.
+pub const fn max_pdf_bytes() -> u64 {
+    match Platform::CURRENT {
+        Platform::Desktop => MAX_PDF_BYTES_DESKTOP,
+        Platform::Android => MAX_PDF_BYTES_ANDROID,
+    }
+}
+
+/// Newtype so `Zeroizing<Vec<u8>>` can back `hayro_syntax::PdfData` directly
+/// and wipe the plaintext PDF bytes automatically when dropped.
+struct ZeroizingPdfBytes(Zeroizing<Vec<u8>>);
+
+impl AsRef<[u8]> for ZeroizingPdfBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// Dimensions of one PDF page in points (1/72 inch), after page rotation.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfPageSize {
+    pub width_pt: f32,
+    pub height_pt: f32,
+}
+
+/// Result of opening a PDF entry inside the vault.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfOpenResult {
+    /// Ephemeral random token identifying the open in-RAM PDF session.
+    /// `None` when `password_required` is `true`.
+    pub doc_token: Option<String>,
+    pub page_count: u32,
+    pub pages: Vec<PdfPageSize>,
+    pub encrypted: bool,
+    pub password_required: bool,
+}
+
+/// One rendered PDF page encoded as PNG bytes ready for display.
+#[derive(Debug)]
+pub struct PdfRenderedPage {
+    pub bytes: Zeroizing<Vec<u8>>,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One in-vault PDF text search match.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfSearchHit {
+    /// Zero-based page index containing a match.
+    pub page_index: u32,
+    /// Number of matches found on this page.
+    pub match_count: u32,
+    /// Short surrounding text snippet around the first match on this page.
+    pub snippet: String,
+}
+
+/// Active decrypted PDF held inside [`Session`]. Dropped and zeroized on
+/// `close_pdf`, opening a different PDF, or vault Lock.
+pub struct ActivePdfSession {
+    pub doc_token: String,
+    pub entry_id: EntryId,
+    pdf: Pdf,
+    pages: Vec<PdfPageSize>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl ActivePdfSession {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Verifies a `%PDF-` signature appears within the first 1,024 bytes.
+pub fn has_pdf_header(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(PDF_HEADER_SCAN_LEN)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
+/// Normalizes potentially malformed/hostile page dimensions in points.
+fn sanitize_page_points(raw: (f32, f32)) -> PdfPageSize {
+    let (w, h) = raw;
+    let valid_w = w.is_finite() && w > 1.0 && w <= 100_000.0;
+    let valid_h = h.is_finite() && h > 1.0 && h <= 100_000.0;
+    PdfPageSize {
+        width_pt: if valid_w { w } else { 612.0 },
+        height_pt: if valid_h { h } else { 792.0 },
+    }
+}
+
+/// Computes bounded output pixel dimensions `(width, height)` and `(x_scale, y_scale)`
+/// that never exceed `MAX_RENDER_DIM` or `MAX_RENDER_PIXELS`, even for hostile
+/// `/MediaBox` sizes.
+pub fn compute_render_size(
+    raw_pt: (f32, f32),
+    target_width_px: u32,
+    max_edge: u16,
+) -> (u16, u16, f32, f32) {
+    let pt = sanitize_page_points(raw_pt);
+    let max_edge = max_edge.clamp(MIN_RENDER_DIM, MAX_RENDER_DIM);
+    let desired_w = target_width_px.clamp(u32::from(MIN_RENDER_DIM), u32::from(max_edge)) as f64;
+    let aspect = f64::from(pt.height_pt) / f64::from(pt.width_pt);
+
+    let mut out_w = desired_w;
+    let mut out_h = (desired_w * aspect).max(1.0);
+
+    // Enforce max edge on both axes while preserving aspect ratio.
+    let edge_cap = f64::from(max_edge);
+    if out_w > edge_cap {
+        let f = edge_cap / out_w;
+        out_w *= f;
+        out_h *= f;
+    }
+    if out_h > edge_cap {
+        let f = edge_cap / out_h;
+        out_w *= f;
+        out_h *= f;
+    }
+
+    // Enforce total pixel area cap.
+    let area = out_w * out_h;
+    if area > MAX_RENDER_PIXELS as f64 {
+        let f = (MAX_RENDER_PIXELS as f64 / area).sqrt();
+        out_w *= f;
+        out_h *= f;
+    }
+
+    let w = (out_w.floor() as u32).clamp(1, u32::from(max_edge)) as u16;
+    let h = (out_h.floor() as u32).clamp(1, u32::from(max_edge)) as u16;
+    let raw_w = if raw_pt.0.is_finite() && raw_pt.0 > 0.0 {
+        raw_pt.0
+    } else {
+        pt.width_pt
+    };
+    let raw_h = if raw_pt.1.is_finite() && raw_pt.1 > 0.0 {
+        raw_pt.1
+    } else {
+        pt.height_pt
+    };
+    let x_scale = f32::from(w) / raw_w;
+    let y_scale = f32::from(h) / raw_h;
+    (w, h, x_scale, y_scale)
+}
+
+fn random_doc_token() -> Result<String, AppError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| AppError::with(Problem::Other, "could not generate PDF token"))?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Converts an opaque white-background `hayro` `Pixmap` into a compact `RgbImage`.
+fn pixmap_to_rgb(pixmap: &hayro::vello_cpu::Pixmap) -> RgbImage {
+    let w = u32::from(pixmap.width());
+    let h = u32::from(pixmap.height());
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in pixmap.data() {
+        rgb.push(px.r);
+        rgb.push(px.g);
+        rgb.push(px.b);
+    }
+    RgbImage::from_raw(w, h, rgb).expect("pixmap dimensions match RGB buffer")
+}
+
+/// Renders Page 1 of an unencrypted PDF into a `<= 256×256` JPEG thumbnail
+/// suitable for Pyxis's sealed container thumbnail store.
+pub fn make_pdf_thumbnail(data: &[u8]) -> Result<Thumb, String> {
+    if (data.len() as u64) > max_pdf_bytes() {
+        return Err("PDF is too large for a thumbnail".into());
+    }
+    if !has_pdf_header(data) {
+        return Err("not a PDF header".into());
+    }
+    let pdf_data = PdfData::from(Arc::new(ZeroizingPdfBytes(Zeroizing::new(data.to_vec()))));
+    let parsed = catch_unwind(AssertUnwindSafe(|| Pdf::new(pdf_data)))
+        .map_err(|_| "PDF parser panicked".to_string())?;
+    let pdf = parsed.map_err(|e| format!("cannot open PDF for thumbnail: {e:?}"))?;
+    let pages = pdf.pages();
+    let Some(first) = pages.first() else {
+        return Err("PDF has no pages".into());
+    };
+    let raw_dims = first.render_dimensions();
+    let (w, h, x_scale, y_scale) = compute_render_size(raw_dims, THUMB_SIZE, THUMB_SIZE as u16);
+
+    let pixmap = catch_unwind(AssertUnwindSafe(|| {
+        let cache = RenderCache::new();
+        let interp = InterpreterSettings::default();
+        let render_cfg = RenderSettings::default();
+        render(
+            first,
+            &cache,
+            &interp,
+            &render_cfg,
+            &PixmapSettings {
+                x_scale,
+                y_scale,
+                bg_color: WHITE,
+            },
+        )
+    }))
+    .map_err(|_| "PDF thumbnail renderer panicked".to_string())?;
+
+    if pixmap.width() == 0 || pixmap.height() == 0 {
+        return Err(format!("empty PDF thumbnail ({w}x{h})"));
+    }
+    let rgb = pixmap_to_rgb(&pixmap);
+    let mut out = Zeroizing::new(Vec::new());
+    JpegEncoder::new_with_quality(&mut *out, 85)
+        .encode_image(&rgb)
+        .map_err(|e| e.to_string())?;
+    Ok(Thumb::from_zeroizing(out, "image/jpeg"))
+}
+
+/// Read-only text collector device used exclusively for in-vault PDF search.
+struct TextCollectorDevice {
+    out: String,
+    last_run_y: Option<f64>,
+    truncated: bool,
+}
+
+impl TextCollectorDevice {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            last_run_y: None,
+            truncated: false,
+        }
+    }
+}
+
+impl<'a> Device<'a> for TextCollectorDevice {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+
+    fn draw_glyph_run(&mut self, glyph_run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+        if self.truncated {
+            return;
+        }
+        let glyphs = glyph_run.glyphs();
+        if glyphs.is_empty() {
+            return;
+        }
+        // Insert a separator when moving to a new visual line between runs.
+        let first_y = (props.transform * glyphs[0].transform()).as_coeffs()[5];
+        if let Some(prev_y) = self.last_run_y
+            && (first_y - prev_y).abs() > 2.0
+            && !self.out.is_empty()
+            && !self.out.ends_with(' ')
+        {
+            self.out.push(' ');
+        }
+        self.last_run_y = Some(first_y);
+
+        for pg in glyphs {
+            if self.out.len() >= MAX_PAGE_TEXT_BYTES {
+                self.truncated = true;
+                return;
+            }
+            if let Some(bf) = pg.as_unicode() {
+                match bf {
+                    BfString::Char(c) => {
+                        if !c.is_control() || c == ' ' || c == '\t' || c == '\n' {
+                            self.out.push(if c == '\t' || c == '\n' { ' ' } else { c });
+                        }
+                    }
+                    BfString::String(s) => {
+                        for c in s.chars() {
+                            if !c.is_control() || c == ' ' || c == '\t' || c == '\n' {
+                                self.out.push(if c == '\t' || c == '\n' { ' ' } else { c });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_snippet(haystack: &str, match_byte_idx: usize, match_byte_len: usize) -> String {
+    let mut start = match_byte_idx.saturating_sub(40);
+    while start > 0 && !haystack.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (match_byte_idx + match_byte_len + 60).min(haystack.len());
+    while end < haystack.len() && !haystack.is_char_boundary(end) {
+        end += 1;
+    }
+    let slice = haystack[start..end].trim();
+    let mut snippet = String::with_capacity(slice.len() + 6);
+    if start > 0 {
+        snippet.push('…');
+    }
+    // Collapse runs of whitespace for clean single-line display.
+    let mut prev_ws = false;
+    for ch in slice.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                snippet.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            snippet.push(ch);
+            prev_ws = false;
+        }
+    }
+    if end < haystack.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+impl AppService {
+    /// Opens a `.pdf` vault entry into an ephemeral, in-RAM `Zeroizing` session.
+    ///
+    /// If the PDF requires a user password and none was supplied, returns
+    /// `PdfOpenResult { password_required: true, .. }` without retaining bytes.
+    pub fn open_pdf(
+        &self,
+        entry_id_hex: &str,
+        password: Option<Zeroizing<String>>,
+    ) -> Result<PdfOpenResult, AppError> {
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        let id = store::from_hex(entry_id_hex)
+            .ok_or_else(|| AppError::with(Problem::InvalidInput, "Invalid entry id."))?;
+        let (name, size) = session.container_meta(&id)?;
+        if crate::media::kind_of(&name) != "pdf" {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "This file is not a PDF document.",
+            ));
+        }
+        let limit = max_pdf_bytes();
+        if size > limit {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                format!(
+                    "PDF is too large to open safely in memory (limit {} MiB).",
+                    limit / (1024 * 1024)
+                ),
+            ));
+        }
+
+        let raw = Zeroizing::new(session.container_read(&id)?);
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        if !has_pdf_header(&raw) {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "This file does not have a valid PDF header.",
+            ));
+        }
+
+        let pdf_data = PdfData::from(Arc::new(ZeroizingPdfBytes(raw)));
+        let supplied_pw = password.as_ref().map(|p| p.as_str()).unwrap_or("");
+        let has_user_pw = password.as_ref().is_some_and(|p| !p.is_empty());
+
+        let parsed = catch_unwind(AssertUnwindSafe(|| {
+            Pdf::new_with_password(pdf_data, supplied_pw)
+        }))
+        .map_err(|_| AppError::with(Problem::Other, "This PDF could not be parsed safely."))?;
+
+        let pdf = match parsed {
+            Ok(pdf) => pdf,
+            Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
+                if !has_user_pw {
+                    return Ok(PdfOpenResult {
+                        doc_token: None,
+                        page_count: 0,
+                        pages: Vec::new(),
+                        encrypted: true,
+                        password_required: true,
+                    });
+                }
+                return Err(AppError::with(Problem::Other, "Wrong PDF password."));
+            }
+            Err(LoadPdfError::Decryption(DecryptionError::UnsupportedAlgorithm)) => {
+                return Err(AppError::with(
+                    Problem::Other,
+                    "This PDF uses an unsupported encryption method.",
+                ));
+            }
+            Err(LoadPdfError::Decryption(_)) => {
+                return Err(AppError::with(
+                    Problem::Other,
+                    "This PDF has damaged or invalid encryption metadata.",
+                ));
+            }
+            Err(LoadPdfError::Invalid) => {
+                return Err(AppError::with(
+                    Problem::Other,
+                    "This PDF is damaged or unsupported.",
+                ));
+            }
+        };
+
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+
+        let page_list = pdf.pages();
+        if page_list.is_empty() {
+            return Err(AppError::with(
+                Problem::Other,
+                "This PDF contains no pages.",
+            ));
+        }
+        if page_list.len() > MAX_PDF_PAGES {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                format!("PDF has too many pages to open safely (limit {MAX_PDF_PAGES})."),
+            ));
+        }
+
+        let pages: Vec<PdfPageSize> = page_list
+            .iter()
+            .map(|p| sanitize_page_points(p.render_dimensions()))
+            .collect();
+        let page_count = pages.len() as u32;
+        let doc_token = random_doc_token()?;
+        let encrypted = has_user_pw;
+
+        let active = Arc::new(ActivePdfSession {
+            doc_token: doc_token.clone(),
+            entry_id: id,
+            pdf,
+            pages: pages.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+
+        let mut slot = crate::guard(&session.active_pdf);
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        if let Some(prev) = slot.replace(active) {
+            prev.cancel();
+        }
+        drop(slot);
+
+        Ok(PdfOpenResult {
+            doc_token: Some(doc_token),
+            page_count,
+            pages,
+            encrypted,
+            password_required: false,
+        })
+    }
+
+    /// Renders a single PDF page to PNG bytes strictly inside Rust memory.
+    pub fn render_pdf_page(
+        &self,
+        doc_token: &str,
+        page_index: u32,
+        target_width_px: u32,
+    ) -> Result<PdfRenderedPage, AppError> {
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        let active = get_active_pdf(&session, doc_token)?;
+
+        let idx = page_index as usize;
+        if idx >= active.pages.len() {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "PDF page index out of range.",
+            ));
+        }
+        if session.closed.load(Ordering::SeqCst) || active.cancel.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+
+        let page =
+            active.pdf.pages().get(idx).ok_or_else(|| {
+                AppError::with(Problem::InvalidInput, "PDF page index out of range.")
+            })?;
+        let raw_dims = page.render_dimensions();
+        let (w, h, x_scale, y_scale) =
+            compute_render_size(raw_dims, target_width_px, MAX_RENDER_DIM);
+
+        let pixmap = catch_unwind(AssertUnwindSafe(|| {
+            let cache = RenderCache::new();
+            let interp = InterpreterSettings::default();
+            let render_cfg = RenderSettings::default();
+            render(
+                page,
+                &cache,
+                &interp,
+                &render_cfg,
+                &PixmapSettings {
+                    x_scale,
+                    y_scale,
+                    bg_color: WHITE,
+                },
+            )
+        }))
+        .map_err(|_| {
+            AppError::with(
+                Problem::Other,
+                "This PDF page could not be rendered safely.",
+            )
+        })?;
+
+        if session.closed.load(Ordering::SeqCst) || active.cancel.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+
+        let rgb = pixmap_to_rgb(&pixmap);
+        let mut png_bytes = Zeroizing::new(Vec::new());
+        let encoder = PngEncoder::new_with_quality(
+            Cursor::new(&mut *png_bytes),
+            CompressionType::Fast,
+            FilterType::Sub,
+        );
+        encoder
+            .write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| {
+                AppError::with(Problem::Other, format!("Failed to encode PDF page: {e}"))
+            })?;
+
+        Ok(PdfRenderedPage {
+            bytes: png_bytes,
+            mime: "image/png",
+            width: u32::from(w),
+            height: u32::from(h),
+        })
+    }
+
+    /// Searches text across all pages of the currently open PDF strictly in
+    /// Rust memory (never touching disk or the system clipboard).
+    pub fn search_pdf(&self, doc_token: &str, query: &str) -> Result<Vec<PdfSearchHit>, AppError> {
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        let active = get_active_pdf(&session, doc_token)?;
+
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if trimmed.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "Search query is too long.",
+            ));
+        }
+        let needle = trimmed.to_lowercase();
+        let mut hits = Vec::new();
+        let interp_settings = InterpreterSettings::default();
+
+        for (idx, page) in active.pdf.pages().iter().enumerate() {
+            if session.closed.load(Ordering::SeqCst) || active.cancel.load(Ordering::SeqCst) {
+                return Err(AppError::locked());
+            }
+            if hits.len() >= MAX_SEARCH_HITS {
+                break;
+            }
+
+            let extracted = catch_unwind(AssertUnwindSafe(|| {
+                let cache = InterpreterCache::new();
+                let (pw, ph) = page.render_dimensions();
+                let target = Rect::new(0.0, 0.0, f64::from(pw.max(1.0)), f64::from(ph.max(1.0)));
+                let transform = hayro::hayro_interpret::util::TransformExt::to_kurbo(
+                    &page.initial_transform(true),
+                );
+                let mut state = Context::new(
+                    transform,
+                    target,
+                    &cache,
+                    page.xref(),
+                    interp_settings.clone(),
+                );
+                let mut collector = TextCollectorDevice::new();
+                interpret_page(page, &mut state, &mut collector);
+                collector.out
+            }));
+
+            let Ok(text) = extracted else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let lowered = text.to_lowercase();
+            let count = lowered.matches(&needle).count();
+            if count > 0
+                && let Some(pos) = lowered.find(&needle)
+            {
+                let snippet = build_snippet(&lowered, pos, needle.len());
+                hits.push(PdfSearchHit {
+                    page_index: idx as u32,
+                    match_count: count.min(u32::MAX as usize) as u32,
+                    snippet,
+                });
+            }
+        }
+
+        Ok(hits)
+    }
+
+    /// Closes the active PDF session, cancelling any in-flight work and
+    /// immediately dropping/zeroizing the decrypted PDF buffer.
+    pub fn close_pdf(&self, doc_token: Option<&str>) {
+        let Some(session) = self.current_session() else {
+            return;
+        };
+        let mut slot = crate::guard(&session.active_pdf);
+        let should_clear = match (slot.as_ref(), doc_token) {
+            (Some(active), Some(tok)) => active.doc_token == tok,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_clear && let Some(prev) = slot.take() {
+            prev.cancel();
+        }
+    }
+}
+
+fn get_active_pdf(session: &Session, doc_token: &str) -> Result<Arc<ActivePdfSession>, AppError> {
+    if session.closed.load(Ordering::SeqCst) {
+        return Err(AppError::locked());
+    }
+    let slot = crate::guard(&session.active_pdf);
+    match slot.as_ref() {
+        Some(active) if active.doc_token == doc_token => Ok(Arc::clone(active)),
+        _ => Err(AppError::with(
+            Problem::NotFound,
+            "The PDF document is no longer open.",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::HostProviders;
+    use lopdf::content::{Content, Operation};
+    use lopdf::{
+        Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
+    };
+    use pyxis_core::container::Container;
+    use pyxis_core::vault::Algorithm;
+
+    fn make_sample_pdf(page_texts: &[&str], media_box: [i64; 4]) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ]));
+        let resources_id = doc.add_object(Dictionary::from_iter(vec![(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter(vec![(
+                "F1",
+                Object::Reference(font_id),
+            )])),
+        )]));
+
+        let mut kids = Vec::new();
+        for text in page_texts {
+            let content = Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new(
+                        "Tf",
+                        vec![Object::Name(b"F1".to_vec()), Object::Integer(24)],
+                    ),
+                    Operation::new("Td", vec![Object::Integer(72), Object::Integer(700)]),
+                    Operation::new("Tj", vec![Object::string_literal(*text)]),
+                    Operation::new("ET", vec![]),
+                ],
+            };
+            let content_id =
+                doc.add_object(Stream::new(Dictionary::new(), content.encode().unwrap()));
+            let page_id = doc.add_object(Dictionary::from_iter(vec![
+                ("Type", Object::Name(b"Page".to_vec())),
+                ("Parent", Object::Reference(pages_id)),
+                ("Contents", Object::Reference(content_id)),
+                ("Resources", Object::Reference(resources_id)),
+            ]));
+            kids.push(Object::Reference(page_id));
+        }
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(Dictionary::from_iter(vec![
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Kids", Object::Array(kids)),
+                ("Count", Object::Integer(page_texts.len() as i64)),
+                (
+                    "MediaBox",
+                    Object::Array(media_box.iter().copied().map(Object::Integer).collect()),
+                ),
+            ])),
+        );
+
+        let catalog_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_id)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("0123456789abcdef"),
+                Object::string_literal("0123456789abcdef"),
+            ]),
+        );
+
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        buf
+    }
+
+    fn make_encrypted_pdf(text: &str, user_pw: &str) -> Vec<u8> {
+        let plain = make_sample_pdf(&[text], [0, 0, 612, 792]);
+        let mut doc = Document::load_mem(&plain).unwrap();
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &doc,
+            owner_password: "owner-secret-password",
+            user_password: user_pw,
+            key_length: 16,
+            permissions: Permissions::PRINTABLE,
+        })
+        .unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        buf
+    }
+
+    fn setup_service() -> (tempfile::TempDir, Arc<AppService>) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let data = dir.path().join("data");
+        let vault_dir = dir.path().join("vault");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let (_h, key, lock, container) = Container::create_for_tests(
+            &vault_dir,
+            b"vault-pass-123",
+            Algorithm::DEFAULT,
+            4096,
+            512,
+        )
+        .unwrap();
+        let providers = HostProviders {
+            paths: Arc::new(crate::providers::StaticPathsProvider {
+                config_dir: Some(cfg),
+                data_dir: Some(data),
+            }),
+            ..HostProviders::default()
+        };
+        let service = AppService::new(providers);
+        let session = Arc::new(Session::new(vault_dir, key, lock, container));
+        *crate::guard(&service.session) = Some(session);
+        (dir, service)
+    }
+
+    #[test]
+    fn open_render_search_thumbnail_and_lock_cutoff() {
+        let (_dir, svc) = setup_service();
+        let pdf_bytes = make_sample_pdf(
+            &["Hello Pyxis Vault", "Second Page Quantum Secret"],
+            [0, 0, 612, 792],
+        );
+        let session = svc.current_session().unwrap();
+        let id = session
+            .container_add_from_reader(
+                "docs/report.pdf",
+                pdf_bytes.len() as u64,
+                &mut Cursor::new(&pdf_bytes),
+            )
+            .unwrap();
+        let hex = store::to_hex(&id);
+
+        // Open plain PDF
+        let opened = svc.open_pdf(&hex, None).unwrap();
+        assert!(!opened.password_required);
+        assert_eq!(opened.page_count, 2);
+        let tok = opened.doc_token.expect("token");
+
+        // Render page 0 -> valid PNG
+        let rendered = svc.render_pdf_page(&tok, 0, 600).unwrap();
+        assert_eq!(rendered.mime, "image/png");
+        assert!(rendered.bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert_eq!(rendered.width, 600);
+        assert!(rendered.height > 700 && rendered.height < 850);
+
+        // In-vault text search finds page 1 cleanly
+        let hits = svc.search_pdf(&tok, "quantum").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page_index, 1);
+        assert_eq!(hits[0].match_count, 1);
+        assert!(hits[0].snippet.contains("quantum"));
+
+        // Page-1 thumbnail generation produces valid JPEG within 256x256
+        let thumb = make_pdf_thumbnail(&pdf_bytes).unwrap();
+        assert_eq!(thumb.mime, "image/jpeg");
+        assert!(pyxis_core::thumbs::classify_image(&thumb.bytes).is_ok());
+
+        // Sealed gallery thumbnail via media::serve
+        let reply = crate::media::serve(svc.current_session().as_deref(), &format!("/thumb/{hex}"));
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.content_type, "image/jpeg");
+
+        // Lock cuts off rendering immediately
+        svc.lock();
+        let err = svc.render_pdf_page(&tok, 0, 400).unwrap_err();
+        assert_eq!(err.code, "vault-locked");
+    }
+
+    #[test]
+    fn password_protected_pdf_prompts_rejects_wrong_and_opens_with_correct_password() {
+        let (_dir, svc) = setup_service();
+        let enc_bytes = make_encrypted_pdf("Top Secret Balance Sheet", "bank-2026!");
+        let session = svc.current_session().unwrap();
+        let id = session
+            .container_add_from_reader(
+                "statement.pdf",
+                enc_bytes.len() as u64,
+                &mut Cursor::new(&enc_bytes),
+            )
+            .unwrap();
+        let hex = store::to_hex(&id);
+
+        // Without password -> password_required = true
+        let prompt = svc.open_pdf(&hex, None).unwrap();
+        assert!(prompt.password_required);
+        assert!(prompt.doc_token.is_none());
+        assert!(prompt.encrypted);
+
+        // Wrong password -> clean error
+        let bad = svc
+            .open_pdf(&hex, Some(Zeroizing::new("wrong-pw".into())))
+            .unwrap_err();
+        assert!(bad.message.contains("Wrong PDF password"));
+
+        // Correct password -> opens, renders, and searches cleanly
+        let opened = svc
+            .open_pdf(&hex, Some(Zeroizing::new("bank-2026!".into())))
+            .unwrap();
+        assert!(!opened.password_required);
+        assert!(opened.encrypted);
+        assert_eq!(opened.page_count, 1);
+        let tok = opened.doc_token.unwrap();
+        let rendered = svc.render_pdf_page(&tok, 0, 500).unwrap();
+        assert!(rendered.bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        let hits = svc.search_pdf(&tok, "balance").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page_index, 0);
+
+        // Explicit close wipes active session
+        svc.close_pdf(Some(&tok));
+        assert!(svc.render_pdf_page(&tok, 0, 500).is_err());
+    }
+
+    #[test]
+    fn spoofed_pdf_and_giant_media_box_are_safely_handled() {
+        let (_dir, svc) = setup_service();
+        let session = svc.current_session().unwrap();
+
+        // Spoofed non-PDF bytes with .pdf extension
+        let fake = b"<html><script>alert(1)</script></html>";
+        let fake_id = session
+            .container_add_from_reader("evil.pdf", fake.len() as u64, &mut Cursor::new(fake))
+            .unwrap();
+        let err = svc.open_pdf(&store::to_hex(&fake_id), None).unwrap_err();
+        assert!(err.message.contains("valid PDF header"));
+
+        // Giant MediaBox bomb (500,000 x 500,000 pt) is clamped safely
+        let (w, h, _, _) = compute_render_size((500_000.0, 500_000.0), 10_000, MAX_RENDER_DIM);
+        assert!(w <= MAX_RENDER_DIM && h <= MAX_RENDER_DIM);
+        assert!(u64::from(w) * u64::from(h) <= MAX_RENDER_PIXELS);
+
+        // Extreme tall banner aspect ratio is also clamped safely
+        let (bw, bh, _, _) = compute_render_size((10.0, 100_000.0), 2000, MAX_RENDER_DIM);
+        assert!(bw <= MAX_RENDER_DIM && bh <= MAX_RENDER_DIM);
+        assert!(u64::from(bw) * u64::from(bh) <= MAX_RENDER_PIXELS);
+    }
+}

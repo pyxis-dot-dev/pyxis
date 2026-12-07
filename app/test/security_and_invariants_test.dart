@@ -95,6 +95,16 @@ void main() {
       expect(dialogs, contains('bool _deleteArchive = false;'));
       expect(dialogs, contains('not encrypt filenames'));
     });
+
+    test('PDF viewer clears password controllers, never writes clipboard/URLs, and wipes page cache on lock', () {
+      final viewer = File('lib/features/viewer/pdf_viewer.dart').readAsStringSync();
+      expect(viewer, contains('_passCtrl.clear()'));
+      expect(viewer, contains('_cache.clear()'));
+      expect(viewer, contains('bytes.fillRange(0, bytes.length, 0)'));
+      expect(viewer.contains('Clipboard.setData'), isFalse);
+      expect(viewer.contains('launchUrl'), isFalse);
+      expect(viewer.contains('writeAsBytes'), isFalse);
+    });
   });
 
   group('Android hardening invariants (replacing apply-android-patches.sh)', () {

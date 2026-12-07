@@ -13,10 +13,10 @@ use crate::dto::{
     FfiCheckView, FfiCompactionPlan, FfiCreateArchiveRequest, FfiCreateArchiveResult,
     FfiDeleteResult, FfiEntryList, FfiError, FfiEstimate, FfiExportResult, FfiExtractRequest,
     FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMoveResult, FfiOpRequest,
-    FfiOpResult, FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus,
-    FfiRekeyResult, FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView,
-    FfiStrengthChoices, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo,
-    FfiVaultSize, MediaBytes, PyxisEvent,
+    FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit, FfiPlatformInfo, FfiQuickPolicy,
+    FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiSalvageView, FfiSaveResult,
+    FfiSettingsInput, FfiSettingsView, FfiStrengthChoices, FfiTagChange, FfiUndoItem,
+    FfiVaultDetails, FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -699,6 +699,49 @@ impl PyxisHandle {
         self.lock();
         result.map_err(Into::into)
     }
+
+    // ---- In-vault PDF viewer -----------------------------------------------
+
+    pub fn open_pdf(
+        &self,
+        entry_id: String,
+        password: Option<String>,
+    ) -> Result<FfiPdfOpenResult, FfiError> {
+        self.service
+            .open_pdf(&entry_id, password.map(zeroize::Zeroizing::new))
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn render_pdf_page(
+        &self,
+        doc_token: String,
+        page_index: u32,
+        target_width_px: u32,
+    ) -> Result<MediaBytes, FfiError> {
+        let page = self
+            .service
+            .render_pdf_page(&doc_token, page_index, target_width_px)?;
+        Ok(MediaBytes {
+            bytes: page.bytes.to_vec(),
+            mime: page.mime.to_owned(),
+        })
+    }
+
+    pub fn search_pdf(
+        &self,
+        doc_token: String,
+        query: String,
+    ) -> Result<Vec<FfiPdfSearchHit>, FfiError> {
+        self.service
+            .search_pdf(&doc_token, &query)
+            .map(|hits| hits.into_iter().map(Into::into).collect())
+            .map_err(Into::into)
+    }
+
+    pub fn close_pdf(&self, doc_token: Option<String>) {
+        self.service.close_pdf(doc_token.as_deref());
+    }
 }
 
 fn media_reply_to_bytes(reply: pyxis_service::media::Reply) -> Result<MediaBytes, FfiError> {
@@ -845,6 +888,44 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ext.extracted_files, 1);
+
+        // Minimal valid single-page PDF round-trip over FFI.
+        let minimal_pdf = concat!(
+            "%PDF-1.4\n",
+            "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+            "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n",
+            "4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            "5 0 obj << /Length 44 >> stream\nBT /F1 18 Tf 20 100 Td (Pyxis PDF Test) Tj ET\nendstream endobj\n",
+            "xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000246 00000 n \n0000000314 00000 n \n",
+            "trailer << /Size 6 /Root 1 0 R >>\nstartxref\n410\n%%EOF\n"
+        );
+        let pdf_path = src.path().join("guide.pdf");
+        fs::write(&pdf_path, minimal_pdf.as_bytes()).unwrap();
+        app.on_drag_drop("drop".into(), vec![pdf_path.to_string_lossy().into_owned()]);
+        let pdf_added = app
+            .import_dropped(String::new(), Some(false), None)
+            .unwrap();
+        assert_eq!(pdf_added.added, 1);
+        let pdf_entry = app
+            .list_entries()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.name == "guide.pdf")
+            .unwrap();
+        assert_eq!(pdf_entry.kind, "pdf");
+
+        let opened = app.open_pdf(pdf_entry.id.clone(), None).unwrap();
+        assert!(!opened.password_required);
+        assert_eq!(opened.page_count, 1);
+        let tok = opened.doc_token.unwrap();
+        let page_png = app.render_pdf_page(tok.clone(), 0, 300).unwrap();
+        assert_eq!(page_png.mime, "image/png");
+        assert!(page_png.bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        let hits = app.search_pdf(tok.clone(), "pyxis".into()).unwrap();
+        assert_eq!(hits.len(), 1);
+        app.close_pdf(Some(tok));
 
         app.shutdown();
     }

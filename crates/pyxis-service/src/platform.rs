@@ -430,6 +430,8 @@ pub fn ext_from_magic(head: &[u8]) -> Option<&'static str> {
         Some("7z")
     } else if at(0, b"Rar!\x1A\x07") {
         Some("rar")
+    } else if at(0, b"%PDF-") {
+        Some("pdf")
     } else {
         None
     }
@@ -783,6 +785,7 @@ mod tests {
         assert_eq!(ext_from_magic(b"\0\0\0\x18ftypheic"), Some("heic"));
         assert_eq!(ext_from_magic(b"\0\0\0\x14ftypqt  "), Some("mov"));
         assert_eq!(ext_from_magic(&[0x1A, 0x45, 0xDF, 0xA3, 0]), Some("webm"));
+        assert_eq!(ext_from_magic(b"%PDF-1.7\n"), Some("pdf"));
         assert_eq!(ext_from_magic(b"hello"), None);
         assert_eq!(ext_from_magic(b""), None);
     }
