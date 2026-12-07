@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 # AES-256-GCM (vault algorithm id 2). 0.10 is the line that shares the `aead`
 # 0.5 traits with chacha20poly1305 0.10; aes-gcm 0.11 needs aead 0.6.
-aes-gcm = { version = "0.10", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 # `aes` and `polyval` are already pulled in by aes-gcm. We list them only to
 # switch on their `zeroize` feature, so the AES round keys and the GHASH key
 # are wiped from memory when a cipher object is dropped. No new code.
