@@ -968,6 +968,137 @@ class FakePyxisBackend implements PyxisBackend {
     return created;
   }
 
+  /// Optional override for duplicate scan results in widget tests.
+  DuplicateScanResult? fakeDuplicatesResult;
+
+  /// Entry IDs that report having EXIF metadata when stripped in tests.
+  final Set<String> fakeExifEntries = {};
+
+  /// Entry IDs stripped via [stripImageMetadata].
+  final List<String> strippedEntryIds = [];
+
+  @override
+  Future<List<TextSearchHit>> searchTextFiles({required String query}) async {
+    if (!unlocked) {
+      throw const FfiError(
+        code: 'vault-locked',
+        message: 'The vault is locked.',
+        hint: '',
+        detail: '',
+      );
+    }
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return const [];
+    final hits = <TextSearchHit>[];
+    for (final e in entries) {
+      if (e.kind != 'text') continue;
+      final content = fakeTextFiles[e.id] ?? '';
+      final lines = content.split('\n');
+      int? firstLine;
+      String? snippet;
+      var count = 0;
+      for (var i = 0; i < lines.length; i++) {
+        if (lines[i].toLowerCase().contains(q)) {
+          count++;
+          firstLine ??= i + 1;
+          snippet ??= lines[i].trim();
+        }
+      }
+      if (firstLine != null) {
+        hits.add(
+          TextSearchHit(
+            entryId: e.id,
+            name: e.name,
+            lineNumber: firstLine,
+            matchCount: count,
+            snippet: snippet ?? '',
+          ),
+        );
+      }
+    }
+    return hits;
+  }
+
+  @override
+  Future<StripMetadataResult> stripImageMetadata({
+    required String entryId,
+  }) async {
+    if (!unlocked) {
+      throw const FfiError(
+        code: 'vault-locked',
+        message: 'The vault is locked.',
+        hint: '',
+        detail: '',
+      );
+    }
+    final idx = entries.indexWhere((e) => e.id == entryId);
+    if (idx < 0) {
+      throw const FfiError(
+        code: 'not-found',
+        message: 'Entry not found.',
+        hint: '',
+        detail: '',
+      );
+    }
+    strippedEntryIds.add(entryId);
+    final entry = entries[idx];
+    final oldSize = entry.size.toInt();
+    final hadMeta = fakeExifEntries.remove(entryId);
+    final newSize = hadMeta ? (oldSize - 1024).clamp(1, oldSize) : oldSize;
+    if (hadMeta) {
+      entries[idx] = FfiEntryInfo(
+        id: entry.id,
+        name: entry.name,
+        size: BigInt.from(newSize),
+        kind: entry.kind,
+        tags: entry.tags,
+      );
+    }
+    return StripMetadataResult(
+      entryId: entryId,
+      hadMetadata: hadMeta,
+      oldSize: oldSize,
+      newSize: newSize,
+    );
+  }
+
+  @override
+  Future<DuplicateScanResult> findDuplicates() async {
+    if (!unlocked) {
+      throw const FfiError(
+        code: 'vault-locked',
+        message: 'The vault is locked.',
+        hint: '',
+        detail: '',
+      );
+    }
+    if (fakeDuplicatesResult != null) {
+      // Filter out any entries that were deleted since setting the stub.
+      final liveIds = entries.map((e) => e.id).toSet();
+      final groups = <DuplicateGroup>[];
+      var dupFiles = 0;
+      var reclaim = 0;
+      for (final g in fakeDuplicatesResult!.groups) {
+        final kept = g.entries.where((e) => liveIds.contains(e.id)).toList();
+        if (kept.length >= 2) {
+          groups.add(DuplicateGroup(size: g.size, entries: kept));
+          dupFiles += kept.length - 1;
+          reclaim += g.size * (kept.length - 1);
+        }
+      }
+      return DuplicateScanResult(
+        groups: groups,
+        duplicateFiles: dupFiles,
+        reclaimableBytes: reclaim,
+      );
+    }
+    return const DuplicateScanResult(
+      groups: [],
+      duplicateFiles: 0,
+      reclaimableBytes: 0,
+    );
+  }
+
   @override
   Future<void> shutdown() async {
     await events.close();

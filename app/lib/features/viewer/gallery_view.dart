@@ -8,6 +8,8 @@ import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/features/browser/browser_dialogs.dart';
+import 'package:pyxis/features/browser/context_menu.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/viewer/marquee.dart';
 import 'package:pyxis/features/viewer/text_editor_screen.dart';
@@ -54,6 +56,7 @@ class VaultGalleryView extends StatefulWidget {
     required this.items,
     this.onOpenImage,
     this.onOpenVideo,
+    this.onOpenAudio,
     this.onOpenArchive,
     this.onOpenPdf,
     this.onOpenText,
@@ -64,6 +67,7 @@ class VaultGalleryView extends StatefulWidget {
   final List<BrowserItem> items;
   final void Function(FfiEntryInfo entry)? onOpenImage;
   final void Function(FfiEntryInfo entry)? onOpenVideo;
+  final void Function(FfiEntryInfo entry)? onOpenAudio;
   final void Function(FfiEntryInfo entry)? onOpenArchive;
   final void Function(FfiEntryInfo entry)? onOpenPdf;
   final void Function(FfiEntryInfo entry)? onOpenText;
@@ -141,6 +145,8 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
       widget.onOpenImage?.call(entry);
     } else if (entry.kind == 'video') {
       widget.onOpenVideo?.call(entry);
+    } else if (entry.kind == 'audio' && widget.onOpenAudio != null) {
+      widget.onOpenAudio!(entry);
     } else if (entry.kind == 'archive' && widget.onOpenArchive != null) {
       widget.onOpenArchive!(entry);
     } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
@@ -150,6 +156,69 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
     } else {
       widget.browser.toggleSelect(item.selectionKey);
     }
+  }
+
+  void _openItemDirect(BrowserItem item) {
+    if (item.isFolder) {
+      widget.browser.navigateTo(item.path);
+      return;
+    }
+    final entry = item.entry!;
+    if (entry.kind == 'image') {
+      widget.onOpenImage?.call(entry);
+    } else if (entry.kind == 'video') {
+      widget.onOpenVideo?.call(entry);
+    } else if (entry.kind == 'audio' && widget.onOpenAudio != null) {
+      widget.onOpenAudio!(entry);
+    } else if (entry.kind == 'archive' && widget.onOpenArchive != null) {
+      widget.onOpenArchive!(entry);
+    } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
+      widget.onOpenPdf!(entry);
+    } else if (entry.kind == 'text' && widget.onOpenText != null) {
+      widget.onOpenText!(entry);
+    }
+  }
+
+  void _showItemMenu(BrowserItem item, Offset globalPos) {
+    unawaited(
+      showVaultItemContextMenu(
+        context,
+        globalPosition: globalPos,
+        app: widget.app,
+        browser: widget.browser,
+        item: item,
+        onOpen: () => _openItemDirect(item),
+      ),
+    );
+  }
+
+  void _showCanvasMenu(Offset globalPos) {
+    unawaited(
+      showVaultCanvasContextMenu(
+        context,
+        globalPosition: globalPos,
+        app: widget.app,
+        browser: widget.browser,
+        onNewTextNote: () => unawaited(() async {
+          final created = await showNewTextNoteDialog(context, widget.browser);
+          if (created != null && mounted) {
+            widget.onOpenText?.call(created);
+          }
+        }()),
+        onNewFolder: () =>
+            unawaited(showNewFolderDialog(context, widget.browser)),
+        onAddFiles: () => unawaited(() async {
+          final res = await widget.browser.startAddFiles();
+          if (!mounted) return;
+          await handlePendingImportResult(context, widget.browser, res);
+        }()),
+        onAddFolder: () => unawaited(() async {
+          final res = await widget.browser.startAddFolder();
+          if (!mounted) return;
+          await handlePendingImportResult(context, widget.browser, res);
+        }()),
+      ),
+    );
   }
 
   Map<String, Rect> _measureVisibleBounds() {
@@ -299,129 +368,146 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
       return _buildListView();
     }
 
-    return Listener(
-      onPointerDown: _onPointerDown,
-      onPointerMove: _onPointerMove,
-      onPointerUp: _onPointerUp,
-      onPointerCancel: _onPointerUp,
-      onPointerSignal: _onPointerSignal,
-      child: Stack(
-        key: _stackKey,
-        children: [
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final cols = (widget.browser.gridColumns ??
-                      defaultGalleryColumns(constraints.maxWidth))
-                  .clamp(kMinGalleryColumns, kMaxGalleryColumns);
-              _lastResolvedCols = cols;
-              final tileWidth = constraints.maxWidth / cols;
-              final compactCaption = cols >= 4 && tileWidth < 110;
-              final spacing = cols >= 4 ? 6.0 : (cols == 1 ? 14.0 : 12.0);
-              final aspectRatio = cols == 1
-                  ? 1.12
-                  : (compactCaption ? 1.0 : (cols >= 4 ? 0.92 : 0.86));
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onSecondaryTapUp: (d) => _showCanvasMenu(d.globalPosition),
+      child: Listener(
+        onPointerDown: _onPointerDown,
+        onPointerMove: _onPointerMove,
+        onPointerUp: _onPointerUp,
+        onPointerCancel: _onPointerUp,
+        onPointerSignal: _onPointerSignal,
+        child: Stack(
+          key: _stackKey,
+          children: [
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final cols = (widget.browser.gridColumns ??
+                        defaultGalleryColumns(constraints.maxWidth))
+                    .clamp(kMinGalleryColumns, kMaxGalleryColumns);
+                _lastResolvedCols = cols;
+                final tileWidth = constraints.maxWidth / cols;
+                final compactCaption = cols >= 4 && tileWidth < 110;
+                final spacing = cols >= 4 ? 6.0 : (cols == 1 ? 14.0 : 12.0);
+                final aspectRatio = cols == 1
+                    ? 1.12
+                    : (compactCaption ? 1.0 : (cols >= 4 ? 0.92 : 0.86));
 
-              return GridView.builder(
-                padding: EdgeInsets.all(cols >= 4 ? 8 : 14),
-                scrollCacheExtent: const ScrollCacheExtent.pixels(600),
-                physics: _isPinching
-                    ? const NeverScrollableScrollPhysics()
-                    : null,
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: cols,
-                  crossAxisSpacing: spacing,
-                  mainAxisSpacing: spacing,
-                  childAspectRatio: aspectRatio,
-                ),
-                itemCount: widget.items.length,
-                itemBuilder: (context, idx) {
-                  final item = widget.items[idx];
-                  final selected =
-                      widget.browser.selectedKeys.contains(item.selectionKey);
-                  return _GalleryTile(
-                    key: _keyFor(item.selectionKey),
-                    app: widget.app,
-                    item: item,
-                    selected: selected,
-                    compact: compactCaption,
-                    onTap: () => _handleItemTap(item),
-                    onLongPress: () {
-                      unawaited(HapticFeedback.selectionClick());
-                      widget.browser.toggleSelect(item.selectionKey);
-                    },
-                    onToggleCheckbox: () =>
-                        widget.browser.toggleSelect(item.selectionKey),
-                  );
-                },
-              );
-            },
-          ),
-          if (_marqueeRect != null) MarqueeOverlay(rect: _marqueeRect!),
-          if (_densityBadgeCols != null)
-            Positioned(
-              top: 12,
-              left: 0,
-              right: 0,
-              child: IgnorePointer(
-                child: Center(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: PyxisColors.panel2.withValues(alpha: 0.92),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: PyxisColors.line),
-                    ),
-                    child: Text(
-                      '$_densityBadgeCols per row',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
+                return GridView.builder(
+                  padding: EdgeInsets.all(cols >= 4 ? 8 : 14),
+                  scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+                  physics: _isPinching
+                      ? const NeverScrollableScrollPhysics()
+                      : null,
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: cols,
+                    crossAxisSpacing: spacing,
+                    mainAxisSpacing: spacing,
+                    childAspectRatio: aspectRatio,
+                  ),
+                  itemCount: widget.items.length,
+                  itemBuilder: (context, idx) {
+                    final item = widget.items[idx];
+                    final selected =
+                        widget.browser.selectedKeys.contains(item.selectionKey);
+                    return _GalleryTile(
+                      key: _keyFor(item.selectionKey),
+                      app: widget.app,
+                      item: item,
+                      selected: selected,
+                      compact: compactCaption,
+                      onTap: () => _handleItemTap(item),
+                      onLongPress: () {
+                        unawaited(HapticFeedback.selectionClick());
+                        widget.browser.toggleSelect(item.selectionKey);
+                      },
+                      onSecondaryTapUp: (d) =>
+                          _showItemMenu(item, d.globalPosition),
+                      onToggleCheckbox: () =>
+                          widget.browser.toggleSelect(item.selectionKey),
+                    );
+                  },
+                );
+              },
+            ),
+            if (_marqueeRect != null) MarqueeOverlay(rect: _marqueeRect!),
+            if (_densityBadgeCols != null)
+              Positioned(
+                top: 12,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: Center(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: PyxisColors.panel2.withValues(alpha: 0.92),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: PyxisColors.line),
+                      ),
+                      child: Text(
+                        '$_densityBadgeCols per row',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildListView() {
-    return ListView.separated(
-      itemCount: widget.items.length,
-      separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (context, idx) {
-        final item = widget.items[idx];
-        final selected =
-            widget.browser.selectedKeys.contains(item.selectionKey);
-        return ListTile(
-          selected: selected,
-          selectedTileColor: PyxisColors.accent.withValues(alpha: 0.14),
-          leading: SizedBox(
-            width: 40,
-            height: 40,
-            child: _TileThumb(app: widget.app, item: item, compact: true),
-          ),
-          title: Text(item.name, overflow: TextOverflow.ellipsis),
-          subtitle: item.isFolder
-              ? Text(plural(item.fileCount, 'file'))
-              : Text(
-                  '${formatSize(item.entry!.size.toInt())}'
-                  '${item.entry!.tags.isNotEmpty ? ' · ${item.entry!.tags.join(', ')}' : ''}',
-                  style: const TextStyle(color: PyxisColors.muted, fontSize: 12),
-                ),
-          trailing: Checkbox(
-            value: selected,
-            onChanged: (_) => widget.browser.toggleSelect(item.selectionKey),
-          ),
-          onTap: () => _handleItemTap(item),
-          onLongPress: () => widget.browser.toggleSelect(item.selectionKey),
-        );
-      },
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onSecondaryTapUp: (d) => _showCanvasMenu(d.globalPosition),
+      child: ListView.separated(
+        itemCount: widget.items.length,
+        separatorBuilder: (_, _) => const Divider(height: 1),
+        itemBuilder: (context, idx) {
+          final item = widget.items[idx];
+          final selected =
+              widget.browser.selectedKeys.contains(item.selectionKey);
+          return GestureDetector(
+            onSecondaryTapUp: (d) => _showItemMenu(item, d.globalPosition),
+            child: ListTile(
+              selected: selected,
+              selectedTileColor: PyxisColors.accent.withValues(alpha: 0.14),
+              leading: SizedBox(
+                width: 40,
+                height: 40,
+                child: _TileThumb(app: widget.app, item: item, compact: true),
+              ),
+              title: Text(item.name, overflow: TextOverflow.ellipsis),
+              subtitle: item.isFolder
+                  ? Text(plural(item.fileCount, 'file'))
+                  : Text(
+                      '${formatSize(item.entry!.size.toInt())}'
+                      '${item.entry!.tags.isNotEmpty ? ' · ${item.entry!.tags.join(', ')}' : ''}',
+                      style: const TextStyle(
+                        color: PyxisColors.muted,
+                        fontSize: 12,
+                      ),
+                    ),
+              trailing: Checkbox(
+                value: selected,
+                onChanged: (_) =>
+                    widget.browser.toggleSelect(item.selectionKey),
+              ),
+              onTap: () => _handleItemTap(item),
+              onLongPress: () => widget.browser.toggleSelect(item.selectionKey),
+            ),
+          );
+        },
+      ),
     );
   }
 }
@@ -435,6 +521,7 @@ class _GalleryTile extends StatelessWidget {
     required this.compact,
     required this.onTap,
     required this.onLongPress,
+    required this.onSecondaryTapUp,
     required this.onToggleCheckbox,
   });
 
@@ -444,12 +531,15 @@ class _GalleryTile extends StatelessWidget {
   final bool compact;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
+  final GestureTapUpCallback onSecondaryTapUp;
   final VoidCallback onToggleCheckbox;
 
   @override
   Widget build(BuildContext context) {
     final radius = compact ? 6.0 : 10.0;
-    return Material(
+    return GestureDetector(
+      onSecondaryTapUp: onSecondaryTapUp,
+      child: Material(
       color: selected
           ? PyxisColors.accent.withValues(alpha: 0.16)
           : PyxisColors.panel,
@@ -494,7 +584,9 @@ class _GalleryTile extends StatelessWidget {
                       ),
                     ),
                   if (!item.isFolder &&
-                      (item.entry!.kind == 'pdf' || item.entry!.kind == 'text'))
+                      (item.entry!.kind == 'pdf' ||
+                          item.entry!.kind == 'text' ||
+                          item.entry!.kind == 'audio'))
                     Positioned(
                       right: compact ? 4 : 6,
                       bottom: compact ? 4 : 6,
@@ -510,7 +602,9 @@ class _GalleryTile extends StatelessWidget {
                         child: Text(
                           item.entry!.kind == 'pdf'
                               ? 'PDF'
-                              : textFileBadge(item.entry!.name),
+                              : item.entry!.kind == 'audio'
+                                  ? audioFileBadge(item.entry!.name)
+                                  : textFileBadge(item.entry!.name),
                           style: TextStyle(
                             fontSize: compact ? 9 : 10,
                             fontWeight: FontWeight.w700,
@@ -609,6 +703,7 @@ class _GalleryTile extends StatelessWidget {
           ],
         ),
       ),
+      ),
     );
   }
 }
@@ -647,6 +742,7 @@ class _TileThumb extends StatelessWidget {
         (entry.kind == 'image' || entry.kind == 'video' || entry.kind == 'pdf');
 
     if (!canThumb) {
+      final isAudio = entry.kind == 'audio';
       final isArchive = entry.kind == 'archive';
       final isPdf = entry.kind == 'pdf';
       final isText = entry.kind == 'text';
@@ -658,15 +754,17 @@ class _TileThumb extends StatelessWidget {
               ? 'film'
               : entry.kind == 'image'
                   ? 'image'
-                  : isArchive
-                      ? 'archive'
-                      : isPdf
-                          ? 'file-pdf'
-                          : isText
-                              ? 'file-text'
-                              : 'file',
+                  : isAudio
+                      ? 'music'
+                      : isArchive
+                          ? 'archive'
+                          : isPdf
+                              ? 'file-pdf'
+                              : isText
+                                  ? 'file-text'
+                                  : 'file',
           size: iconSize,
-          color: (isArchive || isPdf || isText)
+          color: (isAudio || isArchive || isPdf || isText)
               ? PyxisColors.accent
               : PyxisColors.muted,
         ),

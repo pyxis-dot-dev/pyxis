@@ -10,15 +10,61 @@
 
 use crate::errors::AppError;
 use crate::{AppService, EntryInfo};
+use pyxis_core::container::EntryKind;
 use pyxis_core::problem::Problem;
 use pyxis_core::store;
 use pyxis_core::vault::clean_entry_path;
+use serde::Serialize;
 use std::io::Cursor;
 use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
 
 /// Maximum UTF-8 text file size accepted by the in-vault text editor (16 MiB).
 pub const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum number of full-text search hits returned per query.
+const MAX_TEXT_SEARCH_HITS: usize = 200;
+
+/// One matching text/Markdown note from an in-vault full-text search.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TextSearchHit {
+    pub entry_id: String,
+    pub name: String,
+    /// 1-based line number of the first matching line in the file.
+    pub line_number: u32,
+    /// Total number of matching lines in this file.
+    pub match_count: u32,
+    /// Trimmed excerpt around the first match on `line_number`.
+    pub snippet: String,
+}
+
+fn build_snippet(line: &str, needle_lower: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= MAX_CHARS {
+        return trimmed.to_owned();
+    }
+    let lower = trimmed.to_lowercase();
+    let match_char_idx = lower
+        .find(needle_lower)
+        .map(|byte_idx| lower[..byte_idx].chars().count())
+        .unwrap_or(0);
+    let chars: Vec<char> = trimmed.chars().collect();
+    let total = chars.len();
+    let start = match_char_idx.saturating_sub(45);
+    let end = (start + MAX_CHARS).min(total);
+    let mut out = String::with_capacity(MAX_CHARS + 6);
+    if start > 0 {
+        out.push('…');
+    }
+    for &c in &chars[start..end] {
+        out.push(c);
+    }
+    if end < total {
+        out.push('…');
+    }
+    out
+}
 
 impl AppService {
     /// Decrypts a vault entry directly into RAM and returns its UTF-8 text.
@@ -139,6 +185,81 @@ impl AppService {
         let mut cursor = Cursor::new(bytes);
         let id = session.container_add_from_reader(&clean_path, byte_len, &mut cursor)?;
         session.container_entry_info(&id)
+    }
+
+    /// Scans all decrypted text/Markdown entries inside the unlocked vault in
+    /// RAM for case-insensitive matches of `query`, returning 1-based line
+    /// numbers and excerpts. Zero plaintext is ever written to disk.
+    pub fn search_text_files(&self, query: &str) -> Result<Vec<TextSearchHit>, AppError> {
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        let needle = query.trim();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needle_lower = needle.to_lowercase();
+
+        let mut candidates: Vec<_> = session
+            .container_list()?
+            .into_iter()
+            .filter(|e| {
+                e.kind == EntryKind::File
+                    && crate::media::kind_of(&e.name) == "text"
+                    && e.size > 0
+                    && e.size <= MAX_TEXT_BYTES
+            })
+            .collect();
+        candidates.sort_by_key(|a| a.name.to_lowercase());
+
+        let mut hits = Vec::new();
+        for entry in candidates {
+            if session.closed.load(Ordering::SeqCst) {
+                return Err(AppError::locked());
+            }
+            if hits.len() >= MAX_TEXT_SEARCH_HITS {
+                break;
+            }
+            let Ok(raw) = session.container_read(&entry.id) else {
+                if session.closed.load(Ordering::SeqCst) {
+                    return Err(AppError::locked());
+                }
+                continue;
+            };
+            let raw = Zeroizing::new(raw);
+            if raw.contains(&0u8) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(raw.as_slice()) else {
+                continue;
+            };
+
+            let mut first_line: Option<(u32, String)> = None;
+            let mut match_count: u32 = 0;
+            for (idx, line) in text.lines().enumerate() {
+                if line.to_lowercase().contains(&needle_lower) {
+                    match_count = match_count.saturating_add(1);
+                    if first_line.is_none() {
+                        first_line = Some((
+                            u32::try_from(idx + 1).unwrap_or(u32::MAX),
+                            build_snippet(line, &needle_lower),
+                        ));
+                    }
+                }
+            }
+            if let Some((line_number, snippet)) = first_line {
+                hits.push(TextSearchHit {
+                    entry_id: store::to_hex(&entry.id),
+                    name: entry.name,
+                    line_number,
+                    match_count,
+                    snippet,
+                });
+            }
+        }
+
+        Ok(hits)
     }
 }
 
@@ -284,6 +405,58 @@ mod tests {
             svc.create_text_file(String::new(), "n.txt".into(), "x".into())
                 .unwrap_err()
                 .code,
+            "vault-locked"
+        );
+    }
+
+    #[test]
+    fn search_text_files_finds_case_insensitive_hits_and_skips_binary() {
+        let (_dir, svc) = setup_service();
+        let n1 = svc
+            .create_text_file(
+                "Notes".into(),
+                "alpha.md".into(),
+                "Line one\nSecret Recovery Phrase here\nAnother recovery mention".into(),
+            )
+            .unwrap();
+        let _n2 = svc
+            .create_text_file("Notes".into(), "beta.txt".into(), "Nothing matching".into())
+            .unwrap();
+        let n3 = svc
+            .create_text_file(
+                String::new(),
+                "checklist.md".into(),
+                "Buy milk\nCheck RECOVERY key\nDone".into(),
+            )
+            .unwrap();
+        // Add a binary file with .txt extension and an image: both must be skipped.
+        let session = svc.current_session().unwrap();
+        session
+            .container_add_from_reader("bin.txt", 12, &mut Cursor::new(b"recovery\0bin"))
+            .unwrap();
+        session
+            .container_add_from_reader("pic.jpg", 8, &mut Cursor::new(b"recovery"))
+            .unwrap();
+
+        assert!(svc.search_text_files("   ").unwrap().is_empty());
+
+        let hits = svc.search_text_files("recovery").unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].entry_id, n3.id);
+        assert_eq!(hits[0].line_number, 2);
+        assert_eq!(hits[0].match_count, 1);
+        assert!(hits[0].snippet.contains("RECOVERY"));
+
+        assert_eq!(hits[1].entry_id, n1.id);
+        assert_eq!(hits[1].line_number, 2);
+        assert_eq!(hits[1].match_count, 2);
+        assert!(hits[1].snippet.contains("Secret Recovery Phrase"));
+
+        // Lock cuts off search immediately.
+        let ending = svc.begin_end_session();
+        ending.finish(&svc, crate::DrainOps::Yes);
+        assert_eq!(
+            svc.search_text_files("recovery").unwrap_err().code,
             "vault-locked"
         );
     }

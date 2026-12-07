@@ -223,7 +223,7 @@ unsafe extern "C" fn pyxis_open_fn(
                 return MPV_ERROR_LOADING_FAILED;
             }
         };
-        if video::video_mime(&name).is_none() {
+        if video::playable_mime(&name).is_none() {
             note_video_problem(&session, &id, "unsupported");
             return MPV_ERROR_LOADING_FAILED;
         }
@@ -919,5 +919,41 @@ mod tests {
         cache.clear();
         assert_eq!(cache.get(0), None);
         assert_eq!(cache.get(2), None);
+    }
+
+    #[test]
+    fn audio_entry_streams_through_pyxis_protocol_and_stops_on_lock() {
+        let (_cfg, _vault, src, app) = unlocked_test_app(4096, 16);
+        let payload: Vec<u8> = (0..12_000usize).map(|i| (i * 13 % 251) as u8).collect();
+        let entry_id = import_file(&app, src.path(), "track.flac", &payload);
+        let uri = CString::new(format!("pyxis://{entry_id}")).unwrap();
+        let mut info = empty_info();
+        let reg_ptr = app.mpv_registry_id() as usize as *mut c_void;
+
+        // SAFETY: Valid C ABI pointers for our own stream callback test.
+        unsafe {
+            assert_eq!(
+                pyxis_open_fn(reg_ptr, uri.as_ptr() as *mut c_char, &mut info),
+                MPV_ERROR_SUCCESS
+            );
+            assert!(!info.cookie.is_null());
+            assert_eq!((info.size_fn.unwrap())(info.cookie), payload.len() as i64);
+
+            let mut buf = vec![0u8; 2048];
+            let n = (info.read_fn.unwrap())(
+                info.cookie,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as u64,
+            );
+            assert_eq!(n, 2048);
+            assert_eq!(&buf[..], &payload[..2048]);
+
+            app.lock();
+            let after_lock =
+                (info.read_fn.unwrap())(info.cookie, buf.as_mut_ptr() as *mut c_char, 64);
+            assert_eq!(after_lock, -1);
+            (info.close_fn.unwrap())(info.cookie);
+        }
+        app.shutdown();
     }
 }

@@ -5,6 +5,7 @@ import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/media/audio_controller.dart';
 import 'package:pyxis/media/media_cache.dart';
 import 'package:pyxis/media/media_session.dart';
 import 'package:pyxis/features/auth/idle_controller.dart';
@@ -43,6 +44,10 @@ class PyxisAppController extends ChangeNotifier {
     );
 
     final handle = backend.rawHandle;
+    audio = PyxisAudioController(
+      handle: handle,
+      onPlaybackActivity: () => autoLock.recordActivity(),
+    );
     if (handle != null) {
       mediaSession = MediaSession(
         handle: handle,
@@ -64,6 +69,7 @@ class PyxisAppController extends ChangeNotifier {
   final PyxisBackend backend;
   final MediaMemoryCache mediaCache;
   MediaSession? mediaSession;
+  late final PyxisAudioController audio;
   late final AutoLockController autoLock;
 
   late final FfiAppInfo appInfo;
@@ -116,6 +122,14 @@ class PyxisAppController extends ChangeNotifier {
 
   void notifyThumbUpdated(String entryId) {
     mediaCache.evict(entryId, thumb: true, full: false);
+    _thumbVersions[entryId] = (_thumbVersions[entryId] ?? 0) + 1;
+    notifyListeners();
+  }
+
+  /// Evicts both thumbnail and full-resolution RAM/ImageCache copies for
+  /// [entryId] (e.g. after in-place EXIF metadata stripping).
+  void notifyMediaReplaced(String entryId) {
+    mediaCache.evict(entryId, thumb: true, full: true);
     _thumbVersions[entryId] = (_thumbVersions[entryId] ?? 0) + 1;
     notifyListeners();
   }
@@ -451,6 +465,7 @@ class PyxisAppController extends ChangeNotifier {
 
   Future<void> lockVault({String? reason, bool requirePassword = false}) async {
     autoLock.setUnlocked(false);
+    await audio.stopOnLock();
     await mediaSession?.onVaultLocked();
     mediaCache.clearOnLock();
     try {
@@ -467,6 +482,7 @@ class PyxisAppController extends ChangeNotifier {
 
   Future<void> _handleLockedLocally({String? reason}) async {
     autoLock.setUnlocked(false);
+    await audio.stopOnLock();
     await mediaSession?.onVaultLocked();
     mediaCache.clearOnLock();
     vaultInfo = null;
@@ -521,6 +537,7 @@ class PyxisAppController extends ChangeNotifier {
   void dispose() {
     unawaited(_eventSub?.cancel());
     autoLock.dispose();
+    audio.dispose();
     final media = mediaSession;
     mediaSession = null;
     if (media != null) {

@@ -475,6 +475,18 @@ abstract class RustLibApi extends BaseApi {
     required String content,
   });
 
+  Future<String> crateApiPyxisHandleSearchTextFiles({
+    required PyxisHandle that,
+    required String query,
+  });
+
+  Future<String> crateApiPyxisHandleStripImageMetadata({
+    required PyxisHandle that,
+    required String entryId,
+  });
+
+  Future<String> crateApiPyxisHandleFindDuplicates({required PyxisHandle that});
+
   PyxisHandle crateApiCreateApp({String? configDir, String? dataDir});
 
   FfiStrengthChoices crateApiKdfPresets();
@@ -3585,6 +3597,118 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "PyxisHandle_create_text_file",
         argNames: ["that", "folder", "fileName", "content"],
+      );
+
+  @override
+  Future<String> crateApiPyxisHandleSearchTextFiles({
+    required PyxisHandle that,
+    required String query,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(query, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 86,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleSearchTextFilesConstMeta,
+        argValues: [that, query],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleSearchTextFilesConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_search_text_files",
+        argNames: ["that", "query"],
+      );
+
+  @override
+  Future<String> crateApiPyxisHandleStripImageMetadata({
+    required PyxisHandle that,
+    required String entryId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(entryId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 87,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleStripImageMetadataConstMeta,
+        argValues: [that, entryId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleStripImageMetadataConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_strip_image_metadata",
+        argNames: ["that", "entryId"],
+      );
+
+  @override
+  Future<String> crateApiPyxisHandleFindDuplicates({
+    required PyxisHandle that,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 88,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleFindDuplicatesConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleFindDuplicatesConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_find_duplicates",
+        argNames: ["that"],
       );
 
   @override
@@ -9153,4 +9277,17 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
     fileName: fileName,
     content: content,
   );
+
+  Future<String> searchTextFiles({required String query}) => RustLib
+      .instance
+      .api
+      .crateApiPyxisHandleSearchTextFiles(that: this, query: query);
+
+  Future<String> stripImageMetadata({required String entryId}) => RustLib
+      .instance
+      .api
+      .crateApiPyxisHandleStripImageMetadata(that: this, entryId: entryId);
+
+  Future<String> findDuplicates() =>
+      RustLib.instance.api.crateApiPyxisHandleFindDuplicates(that: this);
 }

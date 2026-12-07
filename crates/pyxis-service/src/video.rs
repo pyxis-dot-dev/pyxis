@@ -96,6 +96,26 @@ pub fn video_mime(name: &str) -> Option<&'static str> {
     })
 }
 
+/// The audio types we stream directly from the encrypted container in RAM.
+pub fn audio_mime(name: &str) -> Option<&'static str> {
+    Some(match extension(name)?.as_str() {
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "wma" => "audio/x-ms-wma",
+        _ => return None,
+    })
+}
+
+/// Any streamable video or audio MIME type served over `pyxis://` / loopback.
+pub fn playable_mime(name: &str) -> Option<&'static str> {
+    video_mime(name).or_else(|| audio_mime(name))
+}
+
 /// Performs pre-stream container header validation for formats that require
 /// structural verification in Rust before bytes reach `libmpv` or `ffmpeg`.
 ///
@@ -298,9 +318,9 @@ pub fn plan(
             return Err(Reply::error(422, "the file failed its integrity check"));
         }
     };
-    let Some(mime) = video_mime(&name) else {
+    let Some(mime) = playable_mime(&name) else {
         note_problem(session, id, "unsupported");
-        return Err(Reply::error(415, "not a supported video type"));
+        return Err(Reply::error(415, "not a supported media type"));
     };
     if let Err(problem) = validate_video_container(session, id, &name, total) {
         if session.closed.load(Ordering::SeqCst) {
@@ -611,6 +631,11 @@ mod tests {
             ("a.ogv", "video/ogg"),
             ("a.mov", "video/quicktime"),
             ("a.mkv", "video/x-matroska"),
+            ("song.mp3", "audio/mpeg"),
+            ("lossless.FLAC", "audio/flac"),
+            ("voice.opus", "audio/opus"),
+            ("memo.m4a", "audio/mp4"),
+            ("clip.wav", "audio/wav"),
         ] {
             let id = add(&s, name, b"0123456789", CS);
             assert_eq!(

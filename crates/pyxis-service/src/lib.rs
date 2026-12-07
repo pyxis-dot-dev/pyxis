@@ -28,6 +28,7 @@ pub mod config;
 pub mod contain;
 pub mod devicesave;
 pub mod errors;
+pub mod exif;
 pub mod files;
 pub mod import;
 pub mod importer;

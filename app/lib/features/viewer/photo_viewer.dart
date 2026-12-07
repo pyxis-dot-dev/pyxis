@@ -6,9 +6,11 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/browser/context_menu.dart';
 import 'package:pyxis/features/viewer/slideshow_controller.dart';
 
 /// Modern encrypted photo lightbox with animated `PageView` swiping,
@@ -53,6 +55,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   int _quarterTurns = 0;
   bool _syncingFromPageView = false;
   bool _popped = false;
+  bool _strippingExif = false;
+  final Map<String, int> _updatedSizes = {};
 
   // Swipe-down-to-dismiss state (only active at 1.0x zoom with single pointer).
   double _dismissDragY = 0.0;
@@ -257,11 +261,61 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     super.dispose();
   }
 
+  Future<void> _stripMetadata(FfiEntryInfo entry) async {
+    if (_strippingExif) return;
+    setState(() => _strippingExif = true);
+    try {
+      final res = await widget.app.backend.stripImageMetadata(
+        entryId: entry.id,
+      );
+      if (!mounted) return;
+      if (res.hadMetadata) {
+        _updatedSizes[entry.id] = res.newSize;
+        widget.app.notifyMediaReplaced(entry.id);
+        unawaited(widget.app.refreshVault());
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                'Removed ${formatSize(res.bytesRemoved)} of EXIF/GPS metadata.',
+              ),
+            ),
+          );
+      } else {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text(
+                'No EXIF or GPS metadata found — image is already clean.',
+              ),
+            ),
+          );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(PyxisUiError.from(e).message),
+            backgroundColor: PyxisColors.danger.withValues(alpha: 0.9),
+          ),
+        );
+    } finally {
+      if (mounted) setState(() => _strippingExif = false);
+    }
+  }
+
   Future<void> _showMobileDetailsSheet(
     BuildContext context,
     FfiEntryInfo entry,
   ) async {
     final p = PyxisPalette.of(context);
+    final readOnly = widget.app.vaultInfo?.readOnly ?? false;
+    final canStrip = !readOnly && canStripExifMetadata(entry.name);
+    final displaySize = _updatedSizes[entry.id] ?? entry.size.toInt();
     await showModalBottomSheet<void>(
       context: context,
       builder: (ctx) => SafeArea(
@@ -285,7 +339,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
               ),
               const SizedBox(height: 4),
               Text(
-                'Size: ${formatSize(entry.size.toInt())} · Zoom: $_zoomPct%',
+                'Size: ${formatSize(displaySize)} · Zoom: $_zoomPct%',
                 style: TextStyle(fontSize: 13, color: p.muted),
               ),
               if (entry.tags.isNotEmpty) ...[
@@ -302,14 +356,32 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                   ],
                 ),
               ],
-              if (_zoomPct != 100) ...[
+              if (canStrip || _zoomPct != 100) ...[
                 const SizedBox(height: 14),
-                OutlinedButton(
-                  onPressed: () {
-                    Navigator.of(ctx).pop();
-                    _resetViewTransform();
-                  },
-                  child: const Text('Reset zoom to 100%'),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (canStrip)
+                      OutlinedButton.icon(
+                        icon: const PyxisIcon('shield-check', size: 15),
+                        onPressed: _strippingExif
+                            ? null
+                            : () {
+                                Navigator.of(ctx).pop();
+                                unawaited(_stripMetadata(entry));
+                              },
+                        label: const Text('Strip EXIF metadata'),
+                      ),
+                    if (_zoomPct != 100)
+                      OutlinedButton(
+                        onPressed: () {
+                          Navigator.of(ctx).pop();
+                          _resetViewTransform();
+                        },
+                        child: const Text('Reset zoom to 100%'),
+                      ),
+                  ],
                 ),
               ],
             ],
@@ -734,7 +806,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                           const SizedBox(height: 8),
                           Text('Path: ${entry.name}', style: const TextStyle(fontSize: 12)),
                           Text(
-                            'Size: ${formatSize(entry.size.toInt())}',
+                            'Size: ${formatSize(_updatedSizes[entry.id] ?? entry.size.toInt())}',
                             style: const TextStyle(fontSize: 12),
                           ),
                           if (entry.tags.isNotEmpty)
@@ -742,6 +814,21 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                               'Tags: ${entry.tags.join(', ')}',
                               style: const TextStyle(fontSize: 12),
                             ),
+                          if (!(widget.app.vaultInfo?.readOnly ?? false) &&
+                              canStripExifMetadata(entry.name)) ...[
+                            const SizedBox(height: 10),
+                            OutlinedButton.icon(
+                              icon: const PyxisIcon('shield-check', size: 14),
+                              onPressed: _strippingExif
+                                  ? null
+                                  : () => unawaited(_stripMetadata(entry)),
+                              label: Text(
+                                _strippingExif
+                                    ? 'Stripping metadata…'
+                                    : 'Strip EXIF metadata',
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),

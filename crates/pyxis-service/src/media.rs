@@ -80,14 +80,15 @@ pub fn image_mime(name: &str) -> Option<&'static str> {
     })
 }
 
-/// "image", "video", "archive", "pdf", "text" or "other". Rust decides this so
-/// the UI and backend never disagree about how a file should be opened.
+/// "image", "video", "audio", "archive", "pdf", "text" or "other". Rust decides
+/// this so the UI and backend never disagree about how a file should be opened.
 pub fn kind_of(name: &str) -> &'static str {
     if image_mime(name).is_some() {
         return "image";
     }
     match extension(name).as_deref() {
         Some("mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "ogv") => "video",
+        Some("mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac" | "wma") => "audio",
         Some("zip" | "7z" | "rar") => "archive",
         Some("pdf") => "pdf",
         Some(
@@ -674,6 +675,9 @@ mod tests {
         assert_eq!(kind_of("Trip/IMG_001.JPG"), "image");
         assert_eq!(kind_of("a.jfif"), "image");
         assert_eq!(kind_of("clip.mp4"), "video");
+        assert_eq!(kind_of("track.mp3"), "audio");
+        assert_eq!(kind_of("album/song.FLAC"), "audio");
+        assert_eq!(kind_of("voice.opus"), "audio");
         assert_eq!(kind_of("notes.txt"), "text");
         assert_eq!(kind_of("Journal/readme.md"), "text");
         assert_eq!(kind_of("payload.bin"), "other");

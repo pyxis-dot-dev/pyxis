@@ -9,6 +9,7 @@
 
 use crate::errors::AppError;
 use crate::{AppService, Session, guard};
+use hmac::{Hmac, Mac};
 use pyxis_core::container::{
     self, CheckReport, CompactionPlan, Container, ContainerError, EntryKind, GrowthPlan,
     PartialEntry, SalvageReport, SuperblockHealth, next_capacity_pages, reserved_file_len,
@@ -16,10 +17,62 @@ use pyxis_core::container::{
 use pyxis_core::store;
 use pyxis_core::vault::EntryId;
 use serde::Serialize;
+use sha2::Sha256;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
+
+/// One duplicate file entry returned by [`AppService::find_duplicates`].
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateEntry {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub kind: &'static str,
+    pub tags: Vec<String>,
+}
+
+/// A set of 2+ entries in the vault with identical decrypted byte contents.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroup {
+    pub size: u64,
+    pub entries: Vec<DuplicateEntry>,
+}
+
+/// Summary of an in-vault content-hash duplicate scan.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateScanResult {
+    pub groups: Vec<DuplicateGroup>,
+    pub duplicate_files: u64,
+    pub reclaimable_bytes: u64,
+}
+
+struct EphemeralMacWriter<'a> {
+    mac: Hmac<Sha256>,
+    closed: &'a AtomicBool,
+}
+
+impl Write for EphemeralMacWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "vault locked",
+            ));
+        }
+        self.mac.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// What the page may offer for this vault. Unsupported actions are
 /// disabled in the UI and refused here if something calls them anyway.
@@ -789,6 +842,102 @@ impl AppService {
             Ok(salvage_view(report))
         })
     }
+
+    /// Scans the open vault for exact byte-for-byte duplicate files using a
+    /// streaming ephemeral-keyed HMAC-SHA256 digest (O(1) RAM per file, zero
+    /// plaintext on disk, fresh random key per scan wiped on return).
+    pub fn find_duplicates(&self) -> Result<DuplicateScanResult, AppError> {
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+
+        let snapshot: Vec<(EntryId, String, u64, Vec<String>)> =
+            session.with_list_and_tags(|entries, tags| {
+                entries
+                    .into_iter()
+                    .filter(|e| e.kind == EntryKind::File && e.size > 0)
+                    .map(|e| {
+                        let entry_tags = tags.get(&e.id).to_vec();
+                        (e.id, e.name, e.size, entry_tags)
+                    })
+                    .collect()
+            })?;
+
+        // Fast size pre-filter: files with unique sizes can never be duplicates.
+        let mut by_size: HashMap<u64, Vec<(EntryId, String, Vec<String>)>> = HashMap::new();
+        for (id, name, size, tags) in snapshot {
+            by_size.entry(size).or_default().push((id, name, tags));
+        }
+
+        let mut ephemeral_key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *ephemeral_key)
+            .map_err(|_| AppError::from("Could not gather randomness for duplicate scan."))?;
+
+        let mut groups: Vec<DuplicateGroup> = Vec::new();
+        for (size, candidates) in by_size {
+            if candidates.len() < 2 {
+                continue;
+            }
+            let mut by_digest: HashMap<[u8; 32], Vec<DuplicateEntry>> = HashMap::new();
+            for (id, name, tags) in candidates {
+                if session.closed.load(Ordering::SeqCst) {
+                    return Err(AppError::locked());
+                }
+                let mac = Hmac::<Sha256>::new_from_slice(&*ephemeral_key)
+                    .map_err(|_| AppError::from("Could not initialize duplicate digest."))?;
+                let mut writer = EphemeralMacWriter {
+                    mac,
+                    closed: &session.closed,
+                };
+                if let Err(err) = session.container_export(&id, &mut writer) {
+                    if session.closed.load(Ordering::SeqCst) {
+                        return Err(AppError::locked());
+                    }
+                    // Skip unreadable/damaged entries rather than aborting the whole scan.
+                    let _ = err;
+                    continue;
+                }
+                let digest: [u8; 32] = writer.mac.finalize().into_bytes().into();
+                let kind = crate::media::kind_of(&name);
+                by_digest.entry(digest).or_default().push(DuplicateEntry {
+                    id: store::to_hex(&id),
+                    name,
+                    size,
+                    kind,
+                    tags,
+                });
+            }
+
+            for mut entries in by_digest.into_values() {
+                if entries.len() < 2 {
+                    continue;
+                }
+                entries.sort_by_key(|a| a.name.to_lowercase());
+                groups.push(DuplicateGroup { size, entries });
+            }
+        }
+
+        groups.sort_by(|a, b| {
+            let a_reclaim = a.size.saturating_mul((a.entries.len() - 1) as u64);
+            let b_reclaim = b.size.saturating_mul((b.entries.len() - 1) as u64);
+            b_reclaim.cmp(&a_reclaim).then_with(|| b.size.cmp(&a.size))
+        });
+
+        let mut duplicate_files = 0u64;
+        let mut reclaimable_bytes = 0u64;
+        for g in &groups {
+            let extras = (g.entries.len() as u64).saturating_sub(1);
+            duplicate_files = duplicate_files.saturating_add(extras);
+            reclaimable_bytes = reclaimable_bytes.saturating_add(g.size.saturating_mul(extras));
+        }
+
+        Ok(DuplicateScanResult {
+            groups,
+            duplicate_files,
+            reclaimable_bytes,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1135,5 +1284,97 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn find_duplicates_groups_identical_files_and_ignores_same_size_different_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let data = dir.path().join("data");
+        let vault_dir = dir.path().join("vault");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let (_h, key, lock, container) =
+            Container::create_for_tests(&vault_dir, b"dup-test-pw", Algorithm::DEFAULT, 4096, 64)
+                .unwrap();
+        let providers = crate::providers::HostProviders {
+            paths: std::sync::Arc::new(crate::providers::StaticPathsProvider {
+                config_dir: Some(cfg),
+                data_dir: Some(data),
+            }),
+            ..crate::providers::HostProviders::default()
+        };
+        let svc = AppService::new(providers);
+        let session = std::sync::Arc::new(Session::new(vault_dir, key, lock, container));
+        *crate::guard(&svc.session) = Some(session.clone());
+
+        let payload_a = vec![0x42u8; 3000];
+        let payload_b = vec![0x99u8; 3000]; // same size as A, different content
+        let payload_c = vec![0x11u8; 512];
+        session
+            .container_add_from_reader(
+                "a.bin",
+                payload_a.len() as u64,
+                &mut Cursor::new(&payload_a),
+            )
+            .unwrap();
+        session
+            .container_add_from_reader(
+                "copy/a_copy.bin",
+                payload_a.len() as u64,
+                &mut Cursor::new(&payload_a),
+            )
+            .unwrap();
+        session
+            .container_add_from_reader(
+                "same_size_diff.bin",
+                payload_b.len() as u64,
+                &mut Cursor::new(&payload_b),
+            )
+            .unwrap();
+        session
+            .container_add_from_reader(
+                "c1.txt",
+                payload_c.len() as u64,
+                &mut Cursor::new(&payload_c),
+            )
+            .unwrap();
+        session
+            .container_add_from_reader(
+                "c2.txt",
+                payload_c.len() as u64,
+                &mut Cursor::new(&payload_c),
+            )
+            .unwrap();
+        session
+            .container_add_from_reader(
+                "c3.txt",
+                payload_c.len() as u64,
+                &mut Cursor::new(&payload_c),
+            )
+            .unwrap();
+        // Empty files should never be flagged as reclaimable duplicates.
+        session
+            .container_add_from_reader("e1.txt", 0, &mut Cursor::new(&[]))
+            .unwrap();
+        session
+            .container_add_from_reader("e2.txt", 0, &mut Cursor::new(&[]))
+            .unwrap();
+
+        let res = svc.find_duplicates().unwrap();
+        assert_eq!(res.groups.len(), 2);
+        // Sorted by reclaimable bytes descending: 3000*1 = 3000 > 512*2 = 1024.
+        assert_eq!(res.groups[0].size, 3000);
+        assert_eq!(res.groups[0].entries.len(), 2);
+        assert_eq!(res.groups[1].size, 512);
+        assert_eq!(res.groups[1].entries.len(), 3);
+        assert_eq!(res.duplicate_files, 3);
+        assert_eq!(res.reclaimable_bytes, 3000 + 512 * 2);
+
+        // Lock cuts off duplicate scanning immediately.
+        let ending = svc.begin_end_session();
+        ending.finish(&svc, crate::DrainOps::Yes);
+        assert_eq!(svc.find_duplicates().unwrap_err().code, "vault-locked");
     }
 }

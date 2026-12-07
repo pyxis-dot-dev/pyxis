@@ -279,7 +279,12 @@ void main() {
             builder: (_, _) => VaultShell(
               app: app,
               browser: browser,
-              onOpenText: (e, {initialContent}) => openedEntry = e,
+              onOpenText: (
+                e, {
+                initialContent,
+                initialLine,
+                initialSearchQuery,
+              }) => openedEntry = e,
             ),
           ),
         ),

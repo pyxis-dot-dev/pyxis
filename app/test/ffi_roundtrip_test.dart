@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pyxis/bridge/api.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
 
 import 'ffi_test_helper.dart';
@@ -130,6 +132,36 @@ void main() {
           await app.readTextFile(entryId: note.id),
           '# Hello\nSaved via FFI',
         );
+
+        // Live FFI full-text note search, EXIF scrubber, and duplicate finder (funcIds 86, 87, 88).
+        final searchJson = await app.searchTextFiles(query: 'Saved via FFI');
+        final searchHits = (jsonDecode(searchJson) as List<dynamic>)
+            .map((e) => TextSearchHit.fromJson(e as Map<String, dynamic>))
+            .toList();
+        expect(searchHits, hasLength(1));
+        expect(searchHits.first.entryId, note.id);
+        expect(searchHits.first.lineNumber, 2);
+
+        final stripJson = await app.stripImageMetadata(entryId: entry.id);
+        final stripRes = StripMetadataResult.fromJson(
+          jsonDecode(stripJson) as Map<String, dynamic>,
+        );
+        expect(stripRes.entryId, entry.id);
+        expect(stripRes.hadMetadata, isFalse);
+
+        // Create an identical duplicate note and verify findDuplicates detects it.
+        await app.createTextFile(
+          folder: 'Album',
+          fileName: 'notes_copy.md',
+          content: '# Hello\nSaved via FFI',
+        );
+        final dupJson = await app.findDuplicates();
+        final dupRes = DuplicateScanResult.fromJson(
+          jsonDecode(dupJson) as Map<String, dynamic>,
+        );
+        expect(dupRes.groups, hasLength(1));
+        expect(dupRes.duplicateFiles, 1);
+        expect(dupRes.reclaimableBytes, savedNote.size.toInt());
 
         await app.fmDelete(items: [const FfiItemRef.folder(path: 'Album')]);
         final afterDel = await app.listEntries();

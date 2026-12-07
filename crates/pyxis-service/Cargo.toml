@@ -18,6 +18,8 @@ subtle = "2.6"
 getrandom = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 chacha20poly1305 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto"] }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "aes256"] }
 rars = { version = "0.13", default-features = false, features = ["write", "encryption"] }

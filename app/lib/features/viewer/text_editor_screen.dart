@@ -111,6 +111,8 @@ class TextEditorScreen extends StatefulWidget {
     required this.app,
     required this.entry,
     this.initialContent,
+    this.initialLine,
+    this.initialSearchQuery,
     this.onSaved,
     this.onExportEntry,
   });
@@ -120,6 +122,13 @@ class TextEditorScreen extends StatefulWidget {
 
   /// Optional pre-loaded text (e.g. right after creating a brand-new note).
   final String? initialContent;
+
+  /// Optional 1-based line number to jump the cursor to after opening.
+  final int? initialLine;
+
+  /// Optional query to pre-populate the Find bar and highlight after opening
+  /// (e.g. from the `Ctrl+K` full-text note search).
+  final String? initialSearchQuery;
 
   /// Called after a successful encrypted save with the updated entry metadata.
   final void Function(FfiEntryInfo updated)? onSaved;
@@ -176,12 +185,60 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       _savedText = widget.initialContent!;
       _textCtrl.text = widget.initialContent!;
       _loading = false;
+      _applyInitialJump();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _editorFocus.requestFocus();
       });
     } else {
       unawaited(_loadContent());
     }
+  }
+
+  /// Jumps the cursor to [widget.initialLine] and/or opens the Find bar for
+  /// [widget.initialSearchQuery] once note content is loaded.
+  void _applyInitialJump() {
+    final text = _textCtrl.text;
+    final query = widget.initialSearchQuery?.trim();
+    if (query != null && query.isNotEmpty) {
+      _findVisible = true;
+      _findCtrl.text = query;
+      _matches = findTextMatches(text, query, caseSensitive: _caseSensitive);
+      if (_matches.isNotEmpty) {
+        var targetIdx = 0;
+        final targetLine = widget.initialLine;
+        if (targetLine != null && targetLine > 1) {
+          final lineOffset = _offsetForLine(text, targetLine);
+          final found = _matches.indexWhere((m) => m.start >= lineOffset);
+          if (found >= 0) targetIdx = found;
+        }
+        _activeMatch = targetIdx;
+        final match = _matches[targetIdx];
+        _textCtrl.selection = TextSelection(
+          baseOffset: match.start,
+          extentOffset: match.end,
+        );
+        return;
+      }
+    }
+    final line = widget.initialLine;
+    if (line != null && line > 1 && text.isNotEmpty) {
+      final offset = _offsetForLine(text, line);
+      _textCtrl.selection = TextSelection.collapsed(offset: offset);
+    }
+  }
+
+  static int _offsetForLine(String text, int lineNumber) {
+    if (lineNumber <= 1) return 0;
+    var currentLine = 1;
+    for (var i = 0; i < text.length; i++) {
+      if (text.codeUnitAt(i) == 0x0A) {
+        currentLine++;
+        if (currentLine == lineNumber) {
+          return (i + 1).clamp(0, text.length);
+        }
+      }
+    }
+    return text.length;
   }
 
   @override
@@ -250,6 +307,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
         text: content,
         selection: const TextSelection.collapsed(offset: 0),
       );
+      _applyInitialJump();
       setState(() => _loading = false);
     } catch (e) {
       if (!mounted) return;

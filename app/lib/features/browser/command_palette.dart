@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
@@ -216,6 +219,7 @@ List<CommandPaletteItem> buildCommandPaletteItems({
     final icon = switch (entry.kind) {
       'image' => 'image',
       'video' => 'film',
+      'audio' => 'music',
       'archive' => 'archive',
       'pdf' => 'file-pdf',
       'text' => 'file-text',
@@ -243,21 +247,37 @@ List<CommandPaletteItem> buildCommandPaletteItems({
 }
 
 /// Opens the global fuzzy command palette dialog (`Ctrl+K` / `Cmd+K`).
+///
+/// When [searchNotes] and [onOpenNoteHit] are provided, typing 2+ characters
+/// also runs a debounced in-RAM full-text search across encrypted notes and
+/// shows matching lines with snippets.
 Future<void> showCommandPalette(
   BuildContext context, {
   required List<CommandPaletteItem> items,
+  Future<List<TextSearchHit>> Function(String query)? searchNotes,
+  void Function(TextSearchHit hit, String query)? onOpenNoteHit,
 }) async {
   await showDialog<void>(
     context: context,
     barrierColor: Colors.black.withValues(alpha: 0.65),
-    builder: (_) => _CommandPaletteDialog(items: items),
+    builder: (_) => _CommandPaletteDialog(
+      items: items,
+      searchNotes: searchNotes,
+      onOpenNoteHit: onOpenNoteHit,
+    ),
   );
 }
 
 class _CommandPaletteDialog extends StatefulWidget {
-  const _CommandPaletteDialog({required this.items});
+  const _CommandPaletteDialog({
+    required this.items,
+    this.searchNotes,
+    this.onOpenNoteHit,
+  });
 
   final List<CommandPaletteItem> items;
+  final Future<List<TextSearchHit>> Function(String query)? searchNotes;
+  final void Function(TextSearchHit hit, String query)? onOpenNoteHit;
 
   @override
   State<_CommandPaletteDialog> createState() => _CommandPaletteDialogState();
@@ -267,19 +287,70 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
   final TextEditingController _queryCtrl = TextEditingController();
   final FocusNode _inputFocus = FocusNode();
   int _selectedIdx = 0;
+  Timer? _noteSearchTimer;
+  int _searchGen = 0;
+  bool _searchingNotes = false;
+  List<CommandPaletteItem> _noteItems = const [];
 
   @override
   void initState() {
     super.initState();
-    _queryCtrl.addListener(() {
-      if (mounted) {
-        setState(() => _selectedIdx = 0);
+    _queryCtrl.addListener(_onQueryChanged);
+  }
+
+  void _onQueryChanged() {
+    if (!mounted) return;
+    final q = _queryCtrl.text.trim();
+    setState(() => _selectedIdx = 0);
+
+    _noteSearchTimer?.cancel();
+    final searcher = widget.searchNotes;
+    final onHit = widget.onOpenNoteHit;
+    if (searcher == null || onHit == null || q.length < 2) {
+      if (_noteItems.isNotEmpty || _searchingNotes) {
+        setState(() {
+          _noteItems = const [];
+          _searchingNotes = false;
+        });
+      }
+      return;
+    }
+
+    final gen = ++_searchGen;
+    setState(() => _searchingNotes = true);
+    _noteSearchTimer = Timer(const Duration(milliseconds: 140), () async {
+      try {
+        final hits = await searcher(q);
+        if (!mounted || gen != _searchGen) return;
+        setState(() {
+          _searchingNotes = false;
+          _noteItems = [
+            for (final hit in hits.take(15))
+              CommandPaletteItem(
+                title: hit.name.split('/').last,
+                subtitle: 'Line ${hit.lineNumber}: ${hit.snippet}',
+                category: hit.matchCount > 1
+                    ? 'In note (${hit.matchCount})'
+                    : 'In note',
+                icon: 'file-text',
+                onSelected: () => onHit(hit, q),
+              ),
+          ];
+        });
+      } catch (_) {
+        if (!mounted || gen != _searchGen) return;
+        setState(() {
+          _searchingNotes = false;
+          _noteItems = const [];
+        });
       }
     });
   }
 
   @override
   void dispose() {
+    _noteSearchTimer?.cancel();
+    _queryCtrl.removeListener(_onQueryChanged);
     _queryCtrl.dispose();
     _inputFocus.dispose();
     super.dispose();
@@ -298,7 +369,9 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
       }
     }
     scored.sort((a, b) => b.$1.compareTo(a.$1));
-    return scored.take(30).map((e) => e.$2).toList();
+    final direct = scored.take(24).map((e) => e.$2).toList();
+    if (_noteItems.isEmpty) return direct;
+    return [...direct, ..._noteItems];
   }
 
   void _run(CommandPaletteItem item) {
@@ -354,7 +427,7 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
                   focusNode: _inputFocus,
                   autofocus: true,
                   decoration: InputDecoration(
-                    hintText: 'Jump to file, folder, #tag, or command…',
+                    hintText: 'Search files, note text, folders, #tags, or commands…',
                     prefixIcon: Padding(
                       padding: const EdgeInsets.all(11),
                       child: PyxisIcon('search', size: 16, color: p.accent),
@@ -487,7 +560,9 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
                 child: Row(
                   children: [
                     Text(
-                      '↑↓ navigate · Enter open · Esc close',
+                      _searchingNotes
+                          ? 'Searching encrypted notes…'
+                          : '↑↓ navigate · Enter open · Esc close',
                       style: TextStyle(fontSize: 11, color: p.muted),
                     ),
                   ],

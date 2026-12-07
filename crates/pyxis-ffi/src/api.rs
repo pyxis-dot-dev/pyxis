@@ -789,6 +789,38 @@ impl PyxisHandle {
             .map(Into::into)
             .map_err(Into::into)
     }
+
+    // ---- Phase 2: Full-text search, EXIF scrubber, duplicate finder --------
+
+    pub fn search_text_files(&self, query: String) -> Result<String, FfiError> {
+        let hits = self.service.search_text_files(&query)?;
+        serde_json::to_string(&hits).map_err(|e| FfiError {
+            code: "other".into(),
+            message: format!("Could not serialize search results: {e}"),
+            hint: String::new(),
+            detail: String::new(),
+        })
+    }
+
+    pub fn strip_image_metadata(&self, entry_id: String) -> Result<String, FfiError> {
+        let res = self.service.strip_image_metadata(&entry_id)?;
+        serde_json::to_string(&res).map_err(|e| FfiError {
+            code: "other".into(),
+            message: format!("Could not serialize strip result: {e}"),
+            hint: String::new(),
+            detail: String::new(),
+        })
+    }
+
+    pub fn find_duplicates(&self) -> Result<String, FfiError> {
+        let res = self.service.find_duplicates()?;
+        serde_json::to_string(&res).map_err(|e| FfiError {
+            code: "other".into(),
+            message: format!("Could not serialize duplicate scan: {e}"),
+            hint: String::new(),
+            detail: String::new(),
+        })
+    }
 }
 
 fn media_reply_to_bytes(reply: pyxis_service::media::Reply) -> Result<MediaBytes, FfiError> {

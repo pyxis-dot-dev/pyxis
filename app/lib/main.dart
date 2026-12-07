@@ -182,6 +182,8 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     BuildContext context,
     FfiEntryInfo entry, {
     String? initialContent,
+    int? initialLine,
+    String? initialSearchQuery,
   }) {
     if (_textEditorOpen) return;
     _textEditorOpen = true;
@@ -193,6 +195,8 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
                 app: _app,
                 entry: entry,
                 initialContent: initialContent,
+                initialLine: initialLine,
+                initialSearchQuery: initialSearchQuery,
                 onExportEntry: _app.platformInfo.export_
                     ? (e) async {
                         final dest = await _app.backend.exportEntry(e.id);
@@ -206,6 +210,18 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
           )
           .whenComplete(() => _textEditorOpen = false),
     );
+  }
+
+  void _openAudioPlayer(FfiEntryInfo entry) {
+    final scoped = _browser.visibleItems
+        .where((item) => !item.isFolder && item.entry!.kind == 'audio')
+        .map((item) => item.entry!)
+        .toList();
+    final tracks = scoped.isEmpty ? [entry] : scoped;
+    final idx = tracks
+        .indexWhere((e) => e.id == entry.id)
+        .clamp(0, tracks.length - 1);
+    unawaited(_app.audio.playQueue(tracks, startIndex: idx));
   }
 
   void _openImageViewer(
@@ -257,6 +273,9 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
 
   void _openVideoPlayer(BuildContext context, FfiEntryInfo entry) {
     if (_videoPlayerOpen) return;
+    if (_app.audio.isPlaying) {
+      unawaited(_app.audio.pause());
+    }
     final scoped = _browser.visibleItems
         .where((item) => !item.isFolder && item.entry!.kind == 'video')
         .map((item) => item.entry!)
@@ -336,10 +355,21 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               browser: _browser,
               onOpenImage: (e) => _openImageViewer(context, entry: e),
               onOpenVideo: (e) => _openVideoPlayer(context, e),
+              onOpenAudio: _openAudioPlayer,
               onOpenArchive: (e) => _openArchiveDialog(context, e),
               onOpenPdf: (e) => _openPdfViewer(context, e),
-              onOpenText: (e, {initialContent}) =>
-                  _openTextEditor(context, e, initialContent: initialContent),
+              onOpenText: (
+                e, {
+                initialContent,
+                initialLine,
+                initialSearchQuery,
+              }) => _openTextEditor(
+                context,
+                e,
+                initialContent: initialContent,
+                initialLine: initialLine,
+                initialSearchQuery: initialSearchQuery,
+              ),
               onStartSlideshow: () =>
                   _openImageViewer(context, startSlideshow: true),
               onOpenSettings: () => _openSettings(context),
@@ -350,6 +380,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
                 items: items,
                 onOpenImage: (e) => _openImageViewer(ctx, entry: e),
                 onOpenVideo: (e) => _openVideoPlayer(ctx, e),
+                onOpenAudio: _openAudioPlayer,
                 onOpenArchive: (e) => _openArchiveDialog(ctx, e),
                 onOpenPdf: (e) => _openPdfViewer(ctx, e),
                 onOpenText: (e) => _openTextEditor(ctx, e),

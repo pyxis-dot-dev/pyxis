@@ -12,7 +12,9 @@ import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/browser_dialogs.dart';
 import 'package:pyxis/features/browser/browser_sidebar.dart';
 import 'package:pyxis/features/browser/command_palette.dart';
+import 'package:pyxis/features/browser/context_menu.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
+import 'package:pyxis/features/player/audio_mini_player.dart';
 
 /// Main unlocked vault screen combining adaptive desktop/mobile navigation,
 /// search/sort/view controls, import/share/progress banners, bulk file actions,
@@ -24,6 +26,7 @@ class VaultShell extends StatefulWidget {
     required this.browser,
     this.onOpenImage,
     this.onOpenVideo,
+    this.onOpenAudio,
     this.onOpenArchive,
     this.onOpenPdf,
     this.onOpenText,
@@ -37,9 +40,15 @@ class VaultShell extends StatefulWidget {
   final BrowserController browser;
   final void Function(FfiEntryInfo entry)? onOpenImage;
   final void Function(FfiEntryInfo entry)? onOpenVideo;
+  final void Function(FfiEntryInfo entry)? onOpenAudio;
   final void Function(FfiEntryInfo entry)? onOpenArchive;
   final void Function(FfiEntryInfo entry)? onOpenPdf;
-  final void Function(FfiEntryInfo entry, {String? initialContent})? onOpenText;
+  final void Function(
+    FfiEntryInfo entry, {
+    String? initialContent,
+    int? initialLine,
+    String? initialSearchQuery,
+  })? onOpenText;
   final VoidCallback? onStartSlideshow;
   final VoidCallback? onOpenSettings;
   final VoidCallback? onOpenContainerTools;
@@ -102,6 +111,12 @@ class _VaultShellState extends State<VaultShell> {
       widget.onOpenImage?.call(entry);
     } else if (entry.kind == 'video') {
       widget.onOpenVideo?.call(entry);
+    } else if (entry.kind == 'audio') {
+      if (widget.onOpenAudio != null) {
+        widget.onOpenAudio!(entry);
+      } else {
+        unawaited(widget.app.audio.playQueue([entry]));
+      }
     } else if (entry.kind == 'archive') {
       if (widget.onOpenArchive != null) {
         widget.onOpenArchive!(entry);
@@ -127,7 +142,29 @@ class _VaultShellState extends State<VaultShell> {
       onOpenSettings: widget.onOpenSettings,
       onOpenContainerTools: widget.onOpenContainerTools,
     );
-    unawaited(showCommandPalette(context, items: items));
+    unawaited(
+      showCommandPalette(
+        context,
+        items: items,
+        searchNotes: (query) =>
+            widget.app.backend.searchTextFiles(query: query),
+        onOpenNoteHit: (hit, query) {
+          final entries = widget.browser.entryList.entries;
+          final idx = entries.indexWhere((e) => e.id == hit.entryId);
+          if (idx < 0) return;
+          final entry = entries[idx];
+          final parent = parentFolderOf(entry.name);
+          if (parent != widget.browser.currentFolder) {
+            widget.browser.navigateTo(parent);
+          }
+          widget.onOpenText?.call(
+            entry,
+            initialLine: hit.lineNumber,
+            initialSearchQuery: query,
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _onAddFiles() async {
@@ -158,6 +195,12 @@ class _VaultShellState extends State<VaultShell> {
       widget.onOpenImage?.call(entry);
     } else if (entry.kind == 'video') {
       widget.onOpenVideo?.call(entry);
+    } else if (entry.kind == 'audio') {
+      if (widget.onOpenAudio != null) {
+        widget.onOpenAudio!(entry);
+      } else {
+        unawaited(widget.app.audio.playQueue([entry]));
+      }
     } else if (entry.kind == 'archive') {
       if (widget.onOpenArchive != null) {
         widget.onOpenArchive!(entry);
@@ -1045,27 +1088,57 @@ class _VaultShellState extends State<VaultShell> {
                         BrowserSidebar(browser: browser),
                       Expanded(
                         child: items.isEmpty
-                            ? _EmptyBrowserView(
-                                hasFilters: browser.searchQuery.isNotEmpty ||
-                                    browser.activeTags.isNotEmpty,
-                                onClearFilters: () {
-                                  _searchCtrl.clear();
-                                  browser.setSearch('');
-                                  browser.clearTagFilters();
-                                },
-                                onAddFiles: !readOnly ? _onAddFiles : null,
+                            ? GestureDetector(
+                                behavior: HitTestBehavior.translucent,
+                                onSecondaryTapUp: (d) => unawaited(
+                                  showVaultCanvasContextMenu(
+                                    context,
+                                    globalPosition: d.globalPosition,
+                                    app: app,
+                                    browser: browser,
+                                    onNewTextNote: () =>
+                                        unawaited(_onNewTextNote()),
+                                    onNewFolder: () => unawaited(
+                                      showNewFolderDialog(context, browser),
+                                    ),
+                                    onAddFiles: () => unawaited(_onAddFiles()),
+                                    onAddFolder: () =>
+                                        unawaited(_onAddFolder()),
+                                  ),
+                                ),
+                                child: _EmptyBrowserView(
+                                  hasFilters: browser.searchQuery.isNotEmpty ||
+                                      browser.activeTags.isNotEmpty,
+                                  onClearFilters: () {
+                                    _searchCtrl.clear();
+                                    browser.setSearch('');
+                                    browser.clearTagFilters();
+                                  },
+                                  onAddFiles: !readOnly ? _onAddFiles : null,
+                                ),
                               )
                             : (widget.galleryBuilder != null
                                 ? widget.galleryBuilder!(context, items)
                                 : _DefaultItemList(
+                                    app: app,
                                     items: items,
                                     browser: browser,
                                     onActivate: _onActivateItem,
+                                    onNewTextNote: () =>
+                                        unawaited(_onNewTextNote()),
+                                    onNewFolder: () => unawaited(
+                                      showNewFolderDialog(context, browser),
+                                    ),
+                                    onAddFiles: () => unawaited(_onAddFiles()),
+                                    onAddFolder: () =>
+                                        unawaited(_onAddFolder()),
                                   )),
                       ),
                     ],
                   ),
                 ),
+                // Docked encrypted audio mini-player bar (visible when playing/active)
+                AudioMiniPlayerBar(audio: app.audio),
               ],
             ),
             // Drag-and-drop overlay
@@ -1162,57 +1235,98 @@ class _EmptyBrowserView extends StatelessWidget {
 
 class _DefaultItemList extends StatelessWidget {
   const _DefaultItemList({
+    required this.app,
     required this.items,
     required this.browser,
     required this.onActivate,
+    this.onNewTextNote,
+    this.onNewFolder,
+    this.onAddFiles,
+    this.onAddFolder,
   });
 
+  final PyxisAppController app;
   final List<BrowserItem> items;
   final BrowserController browser;
   final void Function(BrowserItem item) onActivate;
+  final VoidCallback? onNewTextNote;
+  final VoidCallback? onNewFolder;
+  final VoidCallback? onAddFiles;
+  final VoidCallback? onAddFolder;
 
   @override
   Widget build(BuildContext context) {
-    return ListView.separated(
-      itemCount: items.length,
-      separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (context, idx) {
-        final item = items[idx];
-        final selected = browser.selectedKeys.contains(item.selectionKey);
-        final iconName = item.isFolder
-            ? 'folder-fill'
-            : switch (item.entry!.kind) {
-                'image' => 'image',
-                'video' => 'film',
-                'archive' => 'archive',
-                'pdf' => 'file-pdf',
-                'text' => 'file-text',
-                _ => 'file',
-              };
-        return ListTile(
-          selected: selected,
-          selectedTileColor: PyxisColors.accent.withValues(alpha: 0.14),
-          leading: PyxisIcon(
-            iconName,
-            size: 20,
-            color: selected ? PyxisColors.accent : PyxisColors.muted,
-          ),
-          title: Text(item.name, overflow: TextOverflow.ellipsis),
-          subtitle: item.isFolder
-              ? Text(plural(item.fileCount, 'file'))
-              : Text(
-                  '${formatSize(item.entry!.size.toInt())}'
-                  '${item.entry!.tags.isNotEmpty ? ' · ${item.entry!.tags.join(', ')}' : ''}',
-                  style: const TextStyle(color: PyxisColors.muted, fontSize: 12),
-                ),
-          trailing: Checkbox(
-            value: selected,
-            onChanged: (_) => browser.toggleSelect(item.selectionKey),
-          ),
-          onTap: () => onActivate(item),
-          onLongPress: () => browser.toggleSelect(item.selectionKey),
-        );
-      },
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onSecondaryTapUp: (d) => unawaited(
+        showVaultCanvasContextMenu(
+          context,
+          globalPosition: d.globalPosition,
+          app: app,
+          browser: browser,
+          onNewTextNote: onNewTextNote,
+          onNewFolder: onNewFolder,
+          onAddFiles: onAddFiles,
+          onAddFolder: onAddFolder,
+        ),
+      ),
+      child: ListView.separated(
+        itemCount: items.length,
+        separatorBuilder: (_, _) => const Divider(height: 1),
+        itemBuilder: (context, idx) {
+          final item = items[idx];
+          final selected = browser.selectedKeys.contains(item.selectionKey);
+          final iconName = item.isFolder
+              ? 'folder-fill'
+              : switch (item.entry!.kind) {
+                  'image' => 'image',
+                  'video' => 'film',
+                  'audio' => 'music',
+                  'archive' => 'archive',
+                  'pdf' => 'file-pdf',
+                  'text' => 'file-text',
+                  _ => 'file',
+                };
+          return GestureDetector(
+            onSecondaryTapUp: (d) => unawaited(
+              showVaultItemContextMenu(
+                context,
+                globalPosition: d.globalPosition,
+                app: app,
+                browser: browser,
+                item: item,
+                onOpen: () => onActivate(item),
+              ),
+            ),
+            child: ListTile(
+              selected: selected,
+              selectedTileColor: PyxisColors.accent.withValues(alpha: 0.14),
+              leading: PyxisIcon(
+                iconName,
+                size: 20,
+                color: selected ? PyxisColors.accent : PyxisColors.muted,
+              ),
+              title: Text(item.name, overflow: TextOverflow.ellipsis),
+              subtitle: item.isFolder
+                  ? Text(plural(item.fileCount, 'file'))
+                  : Text(
+                      '${formatSize(item.entry!.size.toInt())}'
+                      '${item.entry!.tags.isNotEmpty ? ' · ${item.entry!.tags.join(', ')}' : ''}',
+                      style: const TextStyle(
+                        color: PyxisColors.muted,
+                        fontSize: 12,
+                      ),
+                    ),
+              trailing: Checkbox(
+                value: selected,
+                onChanged: (_) => browser.toggleSelect(item.selectionKey),
+              ),
+              onTap: () => onActivate(item),
+              onLongPress: () => browser.toggleSelect(item.selectionKey),
+            ),
+          );
+        },
+      ),
     );
   }
 }

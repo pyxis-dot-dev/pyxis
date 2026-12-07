@@ -72,7 +72,12 @@ void main() {
             home: VaultShell(
               app: app,
               browser: browser,
-              onOpenText: (e, {initialContent}) => openedText = e,
+              onOpenText: (
+                e, {
+                initialContent,
+                initialLine,
+                initialSearchQuery,
+              }) => openedText = e,
             ),
           ),
         ),
@@ -85,7 +90,7 @@ void main() {
       expect(
         find.widgetWithText(
           TextField,
-          'Jump to file, folder, #tag, or command…',
+          'Search files, note text, folders, #tags, or commands…',
         ),
         findsOneWidget,
       );
@@ -94,7 +99,7 @@ void main() {
       await tester.enterText(
         find.widgetWithText(
           TextField,
-          'Jump to file, folder, #tag, or command…',
+          'Search files, note text, folders, #tags, or commands…',
         ),
         'ideas',
       );
@@ -111,7 +116,7 @@ void main() {
       await tester.enterText(
         find.widgetWithText(
           TextField,
-          'Jump to file, folder, #tag, or command…',
+          'Search files, note text, folders, #tags, or commands…',
         ),
         'amoled',
       );

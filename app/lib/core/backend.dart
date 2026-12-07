@@ -1,7 +1,125 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:pyxis/bridge/api.dart';
 import 'package:pyxis/bridge/dto.dart';
+
+/// One full-text search hit inside an encrypted text/Markdown note.
+class TextSearchHit {
+  const TextSearchHit({
+    required this.entryId,
+    required this.name,
+    required this.lineNumber,
+    required this.matchCount,
+    required this.snippet,
+  });
+
+  final String entryId;
+  final String name;
+  final int lineNumber;
+  final int matchCount;
+  final String snippet;
+
+  factory TextSearchHit.fromJson(Map<String, dynamic> json) => TextSearchHit(
+    entryId: json['entryId'] as String? ?? '',
+    name: json['name'] as String? ?? '',
+    lineNumber: (json['lineNumber'] as num?)?.toInt() ?? 1,
+    matchCount: (json['matchCount'] as num?)?.toInt() ?? 1,
+    snippet: json['snippet'] as String? ?? '',
+  );
+}
+
+/// Outcome of pure-Rust EXIF/GPS/XMP metadata stripping on an image entry.
+class StripMetadataResult {
+  const StripMetadataResult({
+    required this.entryId,
+    required this.hadMetadata,
+    required this.oldSize,
+    required this.newSize,
+  });
+
+  final String entryId;
+  final bool hadMetadata;
+  final int oldSize;
+  final int newSize;
+
+  int get bytesRemoved => oldSize > newSize ? oldSize - newSize : 0;
+
+  factory StripMetadataResult.fromJson(Map<String, dynamic> json) =>
+      StripMetadataResult(
+        entryId: json['entryId'] as String? ?? '',
+        hadMetadata: json['hadMetadata'] as bool? ?? false,
+        oldSize: (json['oldSize'] as num?)?.toInt() ?? 0,
+        newSize: (json['newSize'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// One duplicate file returned by [PyxisBackend.findDuplicates].
+class DuplicateEntry {
+  const DuplicateEntry({
+    required this.id,
+    required this.name,
+    required this.size,
+    required this.kind,
+    required this.tags,
+  });
+
+  final String id;
+  final String name;
+  final int size;
+  final String kind;
+  final List<String> tags;
+
+  factory DuplicateEntry.fromJson(Map<String, dynamic> json) => DuplicateEntry(
+    id: json['id'] as String? ?? '',
+    name: json['name'] as String? ?? '',
+    size: (json['size'] as num?)?.toInt() ?? 0,
+    kind: json['kind'] as String? ?? 'other',
+    tags: (json['tags'] as List<dynamic>? ?? const [])
+        .map((e) => e.toString())
+        .toList(),
+  );
+}
+
+/// A group of 2+ entries with identical decrypted content bytes.
+class DuplicateGroup {
+  const DuplicateGroup({required this.size, required this.entries});
+
+  final int size;
+  final List<DuplicateEntry> entries;
+
+  int get reclaimableBytes =>
+      entries.length > 1 ? size * (entries.length - 1) : 0;
+
+  factory DuplicateGroup.fromJson(Map<String, dynamic> json) => DuplicateGroup(
+    size: (json['size'] as num?)?.toInt() ?? 0,
+    entries: (json['entries'] as List<dynamic>? ?? const [])
+        .map((e) => DuplicateEntry.fromJson(e as Map<String, dynamic>))
+        .toList(),
+  );
+}
+
+/// Summary of an in-vault content-hash duplicate scan.
+class DuplicateScanResult {
+  const DuplicateScanResult({
+    required this.groups,
+    required this.duplicateFiles,
+    required this.reclaimableBytes,
+  });
+
+  final List<DuplicateGroup> groups;
+  final int duplicateFiles;
+  final int reclaimableBytes;
+
+  factory DuplicateScanResult.fromJson(Map<String, dynamic> json) =>
+      DuplicateScanResult(
+        groups: (json['groups'] as List<dynamic>? ?? const [])
+            .map((e) => DuplicateGroup.fromJson(e as Map<String, dynamic>))
+            .toList(),
+        duplicateFiles: (json['duplicateFiles'] as num?)?.toInt() ?? 0,
+        reclaimableBytes: (json['reclaimableBytes'] as num?)?.toInt() ?? 0,
+      );
+}
 
 /// Abstract contract over `PyxisHandle` so UI slices can be tested cleanly in
 /// headless Flutter widget tests without loading the native shared library.
@@ -142,6 +260,9 @@ abstract class PyxisBackend {
     required String fileName,
     required String content,
   });
+  Future<List<TextSearchHit>> searchTextFiles({required String query});
+  Future<StripMetadataResult> stripImageMetadata({required String entryId});
+  Future<DuplicateScanResult> findDuplicates();
 
   Future<void> onAppPaused();
   Future<int> onAppResumed();
@@ -438,6 +559,32 @@ class FfiPyxisBackend implements PyxisBackend {
     fileName: fileName,
     content: content,
   );
+  @override
+  Future<List<TextSearchHit>> searchTextFiles({required String query}) async {
+    final raw = await _handle.searchTextFiles(query: query);
+    final decoded = jsonDecode(raw) as List<dynamic>;
+    return decoded
+        .map((e) => TextSearchHit.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  @override
+  Future<StripMetadataResult> stripImageMetadata({
+    required String entryId,
+  }) async {
+    final raw = await _handle.stripImageMetadata(entryId: entryId);
+    return StripMetadataResult.fromJson(
+      jsonDecode(raw) as Map<String, dynamic>,
+    );
+  }
+
+  @override
+  Future<DuplicateScanResult> findDuplicates() async {
+    final raw = await _handle.findDuplicates();
+    return DuplicateScanResult.fromJson(
+      jsonDecode(raw) as Map<String, dynamic>,
+    );
+  }
   @override
   Future<void> onAppPaused() => _handle.onAppPaused();
   @override

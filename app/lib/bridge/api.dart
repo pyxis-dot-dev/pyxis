@@ -284,4 +284,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required String fileName,
     required String content,
   });
+
+  Future<String> searchTextFiles({required String query});
+
+  Future<String> stripImageMetadata({required String entryId});
+
+  Future<String> findDuplicates();
 }

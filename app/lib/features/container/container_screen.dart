@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
@@ -28,6 +29,8 @@ class _ContainerScreenState extends State<ContainerScreen> {
   FfiCompactionPlan? _compactionPlan;
   FfiCheckView? _checkReport;
   FfiSalvageView? _salvageReport;
+  DuplicateScanResult? _duplicates;
+  bool _scanningDuplicates = false;
   PyxisUiError? _error;
   String? _status;
   bool _loading = false;
@@ -111,6 +114,82 @@ class _ContainerScreenState extends State<ContainerScreen> {
               ? 'Compacted container: freed ${formatSize(compacted.freedBytes.toInt())}.'
               : 'Container is already at its smallest capacity bucket.',
         );
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = PyxisUiError.from(e));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _scanDuplicates() async {
+    setState(() {
+      _scanningDuplicates = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final res = await widget.app.backend.findDuplicates();
+      if (mounted) {
+        setState(() {
+          _duplicates = res;
+          if (res.groups.isEmpty) {
+            _status = 'No duplicate files found in this vault.';
+          }
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = PyxisUiError.from(e));
+    } finally {
+      if (mounted) setState(() => _scanningDuplicates = false);
+    }
+  }
+
+  Future<void> _deleteDuplicateIds(List<String> ids, String label) async {
+    if (ids.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove duplicate copies?'),
+        content: Text(
+          'Permanently delete $label from the encrypted vault? At least one copy of every file will be kept.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: PyxisColors.danger),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Delete copies'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final res = await widget.app.backend.fmDelete([
+        for (final id in ids) FfiItemRef.entry(id: id),
+      ]);
+      await widget.app.refreshVault();
+      final details = await widget.app.backend.vaultDetails();
+      final compact = await widget.app.backend.containerCompactionPlan();
+      final refreshedDups = await widget.app.backend.findDuplicates();
+      if (mounted) {
+        setState(() {
+          _details = details;
+          _compactionPlan = compact;
+          _duplicates = refreshedDups;
+          _status =
+              'Deleted ${plural(res.deleted.toInt(), 'duplicate file')}.'
+              '${compact != null ? ' Run Compact above to reclaim ${formatSize(compact.freedBytes.toInt())} on disk.' : ''}';
+        });
       }
     } catch (e) {
       if (mounted) setState(() => _error = PyxisUiError.from(e));
@@ -297,6 +376,162 @@ class _ContainerScreenState extends State<ContainerScreen> {
                         ),
                       ],
                     ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            // Encrypted content-hash duplicate finder card
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Duplicate files',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Streams encrypted entries through an ephemeral per-scan content digest in RAM to find exact byte-for-byte duplicates.',
+                      style: TextStyle(color: PyxisColors.muted, fontSize: 13),
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        OutlinedButton(
+                          onPressed: (_loading || _scanningDuplicates)
+                              ? null
+                              : _scanDuplicates,
+                          child: Text(
+                            _scanningDuplicates
+                                ? 'Scanning…'
+                                : 'Scan for duplicates',
+                          ),
+                        ),
+                        if (_duplicates != null &&
+                            _duplicates!.groups.isNotEmpty &&
+                            !readOnly)
+                          FilledButton(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: PyxisColors.danger,
+                            ),
+                            onPressed: _loading
+                                ? null
+                                : () {
+                                    final extraIds = <String>[
+                                      for (final g in _duplicates!.groups)
+                                        for (final e in g.entries.skip(1)) e.id,
+                                    ];
+                                    unawaited(
+                                      _deleteDuplicateIds(
+                                        extraIds,
+                                        '${plural(extraIds.length, 'duplicate copy')} (${formatSize(_duplicates!.reclaimableBytes)})',
+                                      ),
+                                    );
+                                  },
+                            child: Text(
+                              'Delete all ${_duplicates!.duplicateFiles} duplicates (${formatSize(_duplicates!.reclaimableBytes)})',
+                            ),
+                          ),
+                      ],
+                    ),
+                    if (_duplicates != null && _duplicates!.groups.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        'Found ${plural(_duplicates!.duplicateFiles, 'duplicate file')} in ${plural(_duplicates!.groups.length, 'group')} · ${formatSize(_duplicates!.reclaimableBytes)} reclaimable',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      for (final group in _duplicates!.groups)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: PyxisColors.panel2,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: PyxisColors.line),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${group.entries.length} identical copies · ${formatSize(group.size)} each',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: PyxisColors.muted,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              for (var i = 0; i < group.entries.length; i++)
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 3,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          group.entries[i].name,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 13),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      if (i == 0)
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: PyxisColors.success
+                                                .withValues(alpha: 0.14),
+                                            borderRadius: BorderRadius.circular(
+                                              6,
+                                            ),
+                                          ),
+                                          child: const Text(
+                                            'Keep',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: PyxisColors.success,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        )
+                                      else if (!readOnly)
+                                        TextButton(
+                                          onPressed: _loading
+                                              ? null
+                                              : () => unawaited(
+                                                  _deleteDuplicateIds(
+                                                    [group.entries[i].id],
+                                                    '"${group.entries[i].name}"',
+                                                  ),
+                                                ),
+                                          child: const Text(
+                                            'Delete',
+                                            style: TextStyle(
+                                              color: PyxisColors.danger,
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                    ],
                   ],
                 ),
               ),
