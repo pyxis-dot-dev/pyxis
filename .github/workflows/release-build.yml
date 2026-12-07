@@ -32,10 +32,6 @@ jobs:
             target: windows
             artifact: pyxis-windows-unsigned
             bundle_dir: app/build/windows/x64/runner/Release
-          - os: macos-latest
-            target: macos
-            artifact: pyxis-macos-unsigned
-            bundle_dir: app/build/macos/Build/Products/Release
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
