@@ -518,6 +518,51 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
 /// chunk turns out to be tampered with, we stop and close the connection;
 /// the player sees a cut-off answer (an error), never forged bytes. What it
 /// already got had passed its own checks.
+/// Slice timeout used during video streaming writes so `stop()` / Lock cuts a
+/// paused player within ~100 ms even on Windows Winsock, where `shutdown()` on
+/// a cloned socket does not reliably wake a thread blocked in a long `send()`.
+const WRITE_POLL_SLICE: Duration = Duration::from_millis(100);
+
+fn write_all_interruptible(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    shared: &Shared,
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut deadline = Instant::now() + timeout;
+    while !buf.is_empty() {
+        if shared.stopping.load(Ordering::SeqCst) || shared.session.upgrade().is_none() {
+            return Err(io::Error::other("locked"));
+        }
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "connection closed",
+                ));
+            }
+            Ok(n) => {
+                buf = &buf[n..];
+                deadline = Instant::now() + timeout;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "write timed out"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn stream_video(
     stream: &mut TcpStream,
     shared: &Shared,
@@ -530,6 +575,8 @@ fn stream_video(
     if is_head {
         return Ok(());
     }
+    let slice = shared.limits.write_timeout.min(WRITE_POLL_SLICE);
+    let _ = stream.set_write_timeout(Some(slice));
     let mut pos = plan.start;
     let mut left = plan.len;
     while left > 0 {
@@ -545,7 +592,7 @@ fn stream_video(
             video::read_source(&session, id, pos, left.min(MAX_RESPONSE_BYTES))
                 .map_err(|_| io::Error::other("piece failed"))?
         };
-        stream.write_all(&piece)?;
+        write_all_interruptible(stream, &piece, shared, shared.limits.write_timeout)?;
         pos += piece.len() as u64;
         left -= piece.len() as u64;
     }
