@@ -209,5 +209,93 @@ void main() {
       expect(find.text('img2.jpg'), findsNothing);
       expect(find.text('img10.jpg'), findsOneWidget);
     });
+
+    testWidgets('mobile VaultShell uses compact toolbar and system back walks up folders before exiting', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final backend = FakePyxisBackend(
+        initialEntries: sampleList.entries,
+        initialFolders: sampleList.folders,
+      );
+      final app = PyxisAppController(backend);
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      final browser = BrowserController(app);
+      addTearDown(() async {
+        browser.dispose();
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: ListenableBuilder(
+            listenable: Listenable.merge([app, browser]),
+            builder: (_, _) => VaultShell(app: app, browser: browser),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // At vault root: compact single-row controls (no SegmentedButton) and
+      // requires 2 quick back presses to exit (canPop starts false).
+      expect(find.byType(SegmentedButton<ViewMode>), findsNothing);
+      expect(find.byTooltip('Switch to list view'), findsOneWidget);
+      expect(
+        tester.widget<PopScope<void>>(find.byType(PopScope<void>)).canPop,
+        isFalse,
+      );
+
+      // Navigate two levels deep: Trips/Paris.
+      browser.navigateTo('Trips/Paris');
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Up one folder'), findsOneWidget);
+      expect(
+        tester.widget<PopScope<void>>(find.byType(PopScope<void>)).canPop,
+        isFalse,
+      );
+
+      // First system back goes up to Trips (does not exit).
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(browser.currentFolder, 'Trips');
+      expect(
+        tester.widget<PopScope<void>>(find.byType(PopScope<void>)).canPop,
+        isFalse,
+      );
+
+      // Second system back goes up to vault root (still does not exit).
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(browser.currentFolder, isEmpty);
+      expect(
+        tester.widget<PopScope<void>>(find.byType(PopScope<void>)).canPop,
+        isFalse,
+      );
+
+      // First back at vault root arms exit for 2s and prompts the user.
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(find.text('Press back again to exit'), findsOneWidget);
+      expect(
+        tester.widget<PopScope<void>>(find.byType(PopScope<void>)).canPop,
+        isTrue,
+      );
+
+      // After the 2s window expires, back is disarmed again.
+      await tester.pump(const Duration(seconds: 3));
+      expect(
+        tester.widget<PopScope<void>>(find.byType(PopScope<void>)).canPop,
+        isFalse,
+      );
+    });
   });
 }

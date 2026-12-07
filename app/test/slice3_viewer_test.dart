@@ -298,5 +298,46 @@ void main() {
       await o2.up();
       await tester.pump(const Duration(seconds: 1));
     });
+
+    testWidgets('mobile PhotoViewerScreen hides prev/next arrows and zoom buttons in favor of touch gestures', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final backend = FakePyxisBackend(initialEntries: images);
+      final app = PyxisAppController(backend);
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: PhotoViewerScreen(app: app, images: images, initialIndex: 0),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Clunky desktop-only buttons are omitted on phone viewports.
+      expect(find.byTooltip('Previous'), findsNothing);
+      expect(find.byTooltip('Next'), findsNothing);
+      expect(find.text('Fit'), findsNothing);
+      expect(find.text('−'), findsNothing);
+      expect(find.text('+'), findsNothing);
+
+      // Compact slideshow control and swipe navigation remain available.
+      expect(find.byTooltip('Slideshow'), findsOneWidget);
+      await tester.drag(find.byType(PageView), const Offset(-300, 0));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('2 / 2'), findsOneWidget);
+    });
   });
 }

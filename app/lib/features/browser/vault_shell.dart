@@ -50,11 +50,39 @@ class VaultShell extends StatefulWidget {
 class _VaultShellState extends State<VaultShell> {
   final TextEditingController _searchCtrl = TextEditingController();
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  bool _backArmedToExit = false;
+  Timer? _backExitTimer;
 
   @override
   void dispose() {
+    _backExitTimer?.cancel();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _armBackToExit() {
+    _backExitTimer?.cancel();
+    setState(() => _backArmedToExit = true);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('Press back again to exit'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    _backExitTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted && _backArmedToExit) {
+        setState(() => _backArmedToExit = false);
+      }
+    });
+  }
+
+  void _disarmBackToExit() {
+    if (_backArmedToExit) {
+      _backExitTimer?.cancel();
+      setState(() => _backArmedToExit = false);
+    }
   }
 
   Future<void> _onAddFiles() async {
@@ -109,11 +137,45 @@ class _VaultShellState extends State<VaultShell> {
     final features = app.vaultInfo?.features;
     final readOnly = app.vaultInfo?.readOnly ?? false;
     final crumbs = breadcrumbsOf(browser.currentFolder);
+    final rawVaultPath = app.pendingFolder?.path ?? 'Vault';
+    final vaultTitle = isMobile
+        ? rawVaultPath
+              .split(RegExp(r'[/\\]'))
+              .where((s) => s.isNotEmpty)
+              .lastOrNull ??
+            'Vault'
+        : rawVaultPath;
+    final canExitVault =
+        _backArmedToExit &&
+        !browser.hasSelection &&
+        browser.currentFolder.isEmpty;
 
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerDown: (_) => app.autoLock.recordActivity(),
-      child: Scaffold(
+    return PopScope<void>(
+      canPop: canExitVault,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+          _disarmBackToExit();
+          Navigator.of(context).pop();
+          return;
+        }
+        if (browser.hasSelection) {
+          _disarmBackToExit();
+          browser.clearSelection();
+          return;
+        }
+        if (browser.currentFolder.isNotEmpty) {
+          _disarmBackToExit();
+          browser.goUp();
+          return;
+        }
+        // At vault root: require a second quick back press within 2s to exit.
+        _armBackToExit();
+      },
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => app.autoLock.recordActivity(),
+        child: Scaffold(
         key: _scaffoldKey,
         drawer: isMobile
             ? Drawer(
@@ -145,7 +207,7 @@ class _VaultShellState extends State<VaultShell> {
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
-                  app.pendingFolder?.path ?? 'Vault',
+                  vaultTitle,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
                 ),
@@ -353,135 +415,368 @@ class _VaultShellState extends State<VaultShell> {
                       ],
                     ),
                   ),
-                // Sub-toolbar: breadcrumbs, search, sort, view mode
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                  decoration: const BoxDecoration(
-                    border: Border(bottom: BorderSide(color: PyxisColors.line)),
-                  ),
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      // Breadcrumbs
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          for (var i = 0; i < crumbs.length; i++) ...[
-                            if (i > 0)
-                              const Padding(
-                                padding: EdgeInsets.symmetric(horizontal: 2),
-                                child: PyxisIcon(
-                                  'chevron-right',
-                                  size: 14,
-                                  color: PyxisColors.muted,
+                // Sub-toolbar: adaptive mobile single-row bar vs. spacious desktop bar
+                if (isMobile)
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                    decoration: const BoxDecoration(
+                      border: Border(
+                        bottom: BorderSide(color: PyxisColors.line),
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: SizedBox(
+                                height: 40,
+                                child: TextField(
+                                  controller: _searchCtrl,
+                                  textAlignVertical: TextAlignVertical.center,
+                                  style: const TextStyle(fontSize: 14),
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 8,
+                                    ),
+                                    hintText: browser.searchWholeVault
+                                        ? 'Search vault…'
+                                        : 'Search folder…',
+                                    prefixIcon: const Padding(
+                                      padding: EdgeInsets.all(10),
+                                      child: PyxisIcon(
+                                        'search',
+                                        size: 15,
+                                        color: PyxisColors.muted,
+                                      ),
+                                    ),
+                                    prefixIconConstraints: const BoxConstraints(
+                                      minWidth: 36,
+                                      minHeight: 36,
+                                    ),
+                                    suffixIcon: browser.searchQuery.isNotEmpty
+                                        ? IconButton(
+                                            icon: const PyxisIcon('x', size: 14),
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            onPressed: () {
+                                              _searchCtrl.clear();
+                                              browser.setSearch('');
+                                            },
+                                          )
+                                        : null,
+                                  ),
+                                  onChanged: browser.setSearch,
                                 ),
                               ),
-                            TextButton(
-                              style: TextButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(horizontal: 6),
-                                minimumSize: const Size(0, 32),
+                            ),
+                            const SizedBox(width: 8),
+                            PopupMenuButton<SortKey>(
+                              tooltip:
+                                  'Sort (${browser.sortKey.name} ${browser.sortDir == SortDir.asc ? '↑' : '↓'})',
+                              onSelected: browser.setSort,
+                              itemBuilder: (_) => [
+                                for (final key in SortKey.values)
+                                  PopupMenuItem(
+                                    value: key,
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(switch (key) {
+                                            SortKey.name => 'Sort by Name',
+                                            SortKey.size => 'Sort by Size',
+                                            SortKey.type => 'Sort by Type',
+                                          }),
+                                        ),
+                                        if (browser.sortKey == key)
+                                          Text(
+                                            browser.sortDir == SortDir.asc
+                                                ? '↑'
+                                                : '↓',
+                                            style: const TextStyle(
+                                              color: PyxisColors.accent,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                              ],
+                              child: Container(
+                                width: 40,
+                                height: 40,
+                                decoration: BoxDecoration(
+                                  color: PyxisColors.panel,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(color: PyxisColors.line),
+                                ),
+                                alignment: Alignment.center,
+                                child: const PyxisIcon(
+                                  'arrow-up-down',
+                                  size: 16,
+                                ),
                               ),
-                              onPressed: () => browser.navigateTo(crumbs[i].path),
-                              child: Text(
-                                crumbs[i].label,
-                                style: TextStyle(
-                                  color: i == crumbs.length - 1
-                                      ? PyxisColors.text
-                                      : PyxisColors.muted,
-                                  fontWeight: i == crumbs.length - 1
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
+                            ),
+                            const SizedBox(width: 6),
+                            Tooltip(
+                              message: browser.viewMode == ViewMode.grid
+                                  ? 'Switch to list view'
+                                  : 'Switch to grid view',
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(8),
+                                onTap: () => browser.setViewMode(
+                                  browser.viewMode == ViewMode.grid
+                                      ? ViewMode.list
+                                      : ViewMode.grid,
+                                ),
+                                child: Container(
+                                  width: 40,
+                                  height: 40,
+                                  decoration: BoxDecoration(
+                                    color: PyxisColors.panel,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: PyxisColors.line),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: PyxisIcon(
+                                    browser.viewMode == ViewMode.grid
+                                        ? 'list'
+                                        : 'layout-grid',
+                                    size: 16,
+                                  ),
                                 ),
                               ),
                             ),
                           ],
-                        ],
-                      ),
-                      // Search field
-                      SizedBox(
-                        width: isMobile ? 180 : 240,
-                        child: TextField(
-                          controller: _searchCtrl,
-                          decoration: InputDecoration(
-                            isDense: true,
-                            hintText: browser.searchWholeVault
-                                ? 'Search vault…'
-                                : 'Search folder…',
-                            prefixIcon: const Padding(
-                              padding: EdgeInsets.all(10),
-                              child: PyxisIcon('search', size: 15, color: PyxisColors.muted),
-                            ),
-                            suffixIcon: browser.searchQuery.isNotEmpty
-                                ? IconButton(
-                                    icon: const PyxisIcon('x', size: 14),
-                                    onPressed: () {
-                                      _searchCtrl.clear();
-                                      browser.setSearch('');
-                                    },
-                                  )
-                                : null,
-                          ),
-                          onChanged: browser.setSearch,
                         ),
-                      ),
-                      // Sort menu
-                      PopupMenuButton<SortKey>(
-                        tooltip: 'Sort',
-                        onSelected: browser.setSort,
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(value: SortKey.name, child: Text('Sort by Name')),
-                          PopupMenuItem(value: SortKey.size, child: Text('Sort by Size')),
-                          PopupMenuItem(value: SortKey.type, child: Text('Sort by Type')),
+                        if (crumbs.length > 1) ...[
+                          const SizedBox(height: 6),
+                          SizedBox(
+                            height: 32,
+                            child: Row(
+                              children: [
+                                IconButton(
+                                  icon: const PyxisIcon('arrow-left', size: 16),
+                                  tooltip: 'Up one folder',
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 32,
+                                    minHeight: 32,
+                                  ),
+                                  onPressed: browser.goUp,
+                                ),
+                                const SizedBox(width: 2),
+                                Expanded(
+                                  child: SingleChildScrollView(
+                                    scrollDirection: Axis.horizontal,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        for (var i = 0; i < crumbs.length; i++) ...[
+                                          if (i > 0)
+                                            const Padding(
+                                              padding: EdgeInsets.symmetric(
+                                                horizontal: 2,
+                                              ),
+                                              child: PyxisIcon(
+                                                'chevron-right',
+                                                size: 13,
+                                                color: PyxisColors.muted,
+                                              ),
+                                            ),
+                                          TextButton(
+                                            style: TextButton.styleFrom(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 6,
+                                                  ),
+                                              minimumSize: const Size(0, 30),
+                                              tapTargetSize:
+                                                  MaterialTapTargetSize
+                                                      .shrinkWrap,
+                                            ),
+                                            onPressed: () => browser.navigateTo(
+                                              crumbs[i].path,
+                                            ),
+                                            child: Text(
+                                              crumbs[i].label,
+                                              style: TextStyle(
+                                                fontSize: 13,
+                                                color: i == crumbs.length - 1
+                                                    ? PyxisColors.text
+                                                    : PyxisColors.muted,
+                                                fontWeight:
+                                                    i == crumbs.length - 1
+                                                        ? FontWeight.w600
+                                                        : FontWeight.w400,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ],
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            color: PyxisColors.panel,
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: PyxisColors.line),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const PyxisIcon('arrow-up-down', size: 14),
-                              const SizedBox(width: 6),
-                              Text(
-                                '${browser.sortKey.name} ${browser.sortDir == SortDir.asc ? '↑' : '↓'}',
-                                style: const TextStyle(fontSize: 13),
+                      ],
+                    ),
+                  )
+                else
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: const BoxDecoration(
+                      border: Border(
+                        bottom: BorderSide(color: PyxisColors.line),
+                      ),
+                    ),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        // Breadcrumbs
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (var i = 0; i < crumbs.length; i++) ...[
+                              if (i > 0)
+                                const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 2),
+                                  child: PyxisIcon(
+                                    'chevron-right',
+                                    size: 14,
+                                    color: PyxisColors.muted,
+                                  ),
+                                ),
+                              TextButton(
+                                style: TextButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                  ),
+                                  minimumSize: const Size(0, 32),
+                                ),
+                                onPressed: () =>
+                                    browser.navigateTo(crumbs[i].path),
+                                child: Text(
+                                  crumbs[i].label,
+                                  style: TextStyle(
+                                    color: i == crumbs.length - 1
+                                        ? PyxisColors.text
+                                        : PyxisColors.muted,
+                                    fontWeight: i == crumbs.length - 1
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                  ),
+                                ),
                               ),
                             ],
+                          ],
+                        ),
+                        // Search field
+                        SizedBox(
+                          width: 240,
+                          child: TextField(
+                            controller: _searchCtrl,
+                            decoration: InputDecoration(
+                              isDense: true,
+                              hintText: browser.searchWholeVault
+                                  ? 'Search vault…'
+                                  : 'Search folder…',
+                              prefixIcon: const Padding(
+                                padding: EdgeInsets.all(10),
+                                child: PyxisIcon(
+                                  'search',
+                                  size: 15,
+                                  color: PyxisColors.muted,
+                                ),
+                              ),
+                              suffixIcon: browser.searchQuery.isNotEmpty
+                                  ? IconButton(
+                                      icon: const PyxisIcon('x', size: 14),
+                                      onPressed: () {
+                                        _searchCtrl.clear();
+                                        browser.setSearch('');
+                                      },
+                                    )
+                                  : null,
+                            ),
+                            onChanged: browser.setSearch,
                           ),
                         ),
-                      ),
-                      // Grid / List toggle
-                      SegmentedButton<ViewMode>(
-                        showSelectedIcon: false,
-                        segments: const [
-                          ButtonSegment(
-                            value: ViewMode.grid,
-                            icon: PyxisIcon('layout-grid', size: 15),
-                            tooltip: 'Grid view',
+                        // Sort menu
+                        PopupMenuButton<SortKey>(
+                          tooltip: 'Sort',
+                          onSelected: browser.setSort,
+                          itemBuilder: (_) => const [
+                            PopupMenuItem(
+                              value: SortKey.name,
+                              child: Text('Sort by Name'),
+                            ),
+                            PopupMenuItem(
+                              value: SortKey.size,
+                              child: Text('Sort by Size'),
+                            ),
+                            PopupMenuItem(
+                              value: SortKey.type,
+                              child: Text('Sort by Type'),
+                            ),
+                          ],
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 7,
+                            ),
+                            decoration: BoxDecoration(
+                              color: PyxisColors.panel,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: PyxisColors.line),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const PyxisIcon('arrow-up-down', size: 14),
+                                const SizedBox(width: 6),
+                                Text(
+                                  '${browser.sortKey.name} ${browser.sortDir == SortDir.asc ? '↑' : '↓'}',
+                                  style: const TextStyle(fontSize: 13),
+                                ),
+                              ],
+                            ),
                           ),
-                          ButtonSegment(
-                            value: ViewMode.list,
-                            icon: PyxisIcon('list', size: 15),
-                            tooltip: 'List view',
-                          ),
-                        ],
-                        selected: {browser.viewMode},
-                        onSelectionChanged: (s) => browser.setViewMode(s.first),
-                      ),
-                    ],
+                        ),
+                        // Grid / List toggle
+                        SegmentedButton<ViewMode>(
+                          showSelectedIcon: false,
+                          segments: const [
+                            ButtonSegment(
+                              value: ViewMode.grid,
+                              icon: PyxisIcon('layout-grid', size: 15),
+                              tooltip: 'Grid view',
+                            ),
+                            ButtonSegment(
+                              value: ViewMode.list,
+                              icon: PyxisIcon('list', size: 15),
+                              tooltip: 'List view',
+                            ),
+                          ],
+                          selected: {browser.viewMode},
+                          onSelectionChanged: (s) =>
+                              browser.setViewMode(s.first),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
                 // Selection action bar
                 if (browser.hasSelection)
                   Container(
@@ -677,6 +972,7 @@ class _VaultShellState extends State<VaultShell> {
               ),
           ],
         ),
+      ),
       ),
     );
   }

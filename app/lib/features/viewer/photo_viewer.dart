@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
@@ -267,6 +268,10 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     final bgOpacity = (1.0 - dismissFraction * 0.78).clamp(0.15, 1.0);
     final dragScale = 1.0 - dismissFraction * 0.14;
     final showHud = _hudVisible && _dismissDragY < 8.0;
+    final isTouchLayout =
+        Platform.isAndroid ||
+        Platform.isIOS ||
+        PyxisBreakpoints.isMobile(context);
 
     return Focus(
       focusNode: _focusNode,
@@ -428,8 +433,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
               ),
             ),
 
-            // Left / Right prev/next buttons
-            if (widget.images.length > 1) ...[
+            // Left / Right prev/next buttons (desktop only — mobile uses swipe)
+            if (!isTouchLayout && widget.images.length > 1) ...[
               Positioned(
                 left: 10,
                 top: 0,
@@ -477,88 +482,167 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
             ],
 
             // Bottom slideshow & zoom HUD
-            Positioned(
-              bottom: 0,
-              left: 0,
-              right: 0,
-              child: IgnorePointer(
-                ignoring: !showHud,
-                child: AnimatedOpacity(
-                  opacity: showHud ? 1.0 : 0.0,
-                  duration: const Duration(milliseconds: 180),
-                  child: Container(
-                    decoration: const BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.bottomCenter,
-                        end: Alignment.topCenter,
-                        colors: [Color(0xDD000000), Color(0x00000000)],
+            // On touch/mobile devices, omit the redundant zoom buttons (pinch &
+            // double-tap zoom work natively) and hide the bar completely for
+            // single-image views.
+            if (!isTouchLayout || widget.images.length > 1)
+              Positioned(
+                bottom: 0,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  ignoring: !showHud,
+                  child: AnimatedOpacity(
+                    opacity: showHud ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 180),
+                    child: Container(
+                      decoration: const BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.bottomCenter,
+                          end: Alignment.topCenter,
+                          colors: [Color(0xDD000000), Color(0x00000000)],
+                        ),
                       ),
-                    ),
-                    padding: EdgeInsets.only(
-                      bottom: MediaQuery.paddingOf(context).bottom + 10,
-                      top: 16,
-                      left: 12,
-                      right: 12,
-                    ),
-                    child: Wrap(
-                      alignment: WrapAlignment.center,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 10,
-                      children: [
-                        if (widget.images.length > 1) ...[
-                          FilledButton.icon(
-                            onPressed: _slideshow.togglePlay,
-                            icon: PyxisIcon(
-                              _slideshow.isPlaying ? 'x' : 'play',
-                              size: 15,
-                              color: PyxisColors.onAccent,
+                      padding: EdgeInsets.only(
+                        bottom: MediaQuery.paddingOf(context).bottom + 12,
+                        top: 16,
+                        left: 12,
+                        right: 12,
+                      ),
+                      child: isTouchLayout
+                          ? Center(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: PyxisColors.panel.withValues(alpha: 0.88),
+                                  borderRadius: BorderRadius.circular(28),
+                                  border: Border.all(color: PyxisColors.line),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    IconButton(
+                                      icon: PyxisIcon(
+                                        _slideshow.isPlaying ? 'x' : 'play',
+                                        size: 18,
+                                        color: _slideshow.isPlaying
+                                            ? PyxisColors.accent
+                                            : PyxisColors.text,
+                                      ),
+                                      tooltip: _slideshow.isPlaying
+                                          ? 'Pause slideshow'
+                                          : 'Slideshow',
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: _slideshow.togglePlay,
+                                    ),
+                                    IconButton(
+                                      icon: PyxisIcon(
+                                        'shuffle',
+                                        size: 17,
+                                        color: _slideshow.shuffle
+                                            ? PyxisColors.accent
+                                            : PyxisColors.muted,
+                                      ),
+                                      tooltip: 'Shuffle',
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: _slideshow.toggleShuffle,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    DropdownButton<int>(
+                                      value: _slideshow.intervalSec,
+                                      isDense: true,
+                                      dropdownColor: PyxisColors.panel,
+                                      underline: const SizedBox.shrink(),
+                                      style: const TextStyle(
+                                        fontSize: 13,
+                                        color: PyxisColors.text,
+                                      ),
+                                      items: [
+                                        for (final s in kSlideshowIntervalsSec)
+                                          DropdownMenuItem(
+                                            value: s,
+                                            child: Text('${s}s'),
+                                          ),
+                                      ],
+                                      onChanged: (v) {
+                                        if (v != null) {
+                                          _slideshow.setIntervalSec(v);
+                                        }
+                                      },
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          : Wrap(
+                              alignment: WrapAlignment.center,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 10,
+                              children: [
+                                if (widget.images.length > 1) ...[
+                                  FilledButton.icon(
+                                    onPressed: _slideshow.togglePlay,
+                                    icon: PyxisIcon(
+                                      _slideshow.isPlaying ? 'x' : 'play',
+                                      size: 15,
+                                      color: PyxisColors.onAccent,
+                                    ),
+                                    label: Text(
+                                      _slideshow.isPlaying
+                                          ? 'Pause slideshow'
+                                          : 'Slideshow',
+                                    ),
+                                  ),
+                                  IconButton(
+                                    icon: PyxisIcon(
+                                      'shuffle',
+                                      size: 18,
+                                      color: _slideshow.shuffle
+                                          ? PyxisColors.accent
+                                          : PyxisColors.muted,
+                                    ),
+                                    tooltip: 'Shuffle',
+                                    onPressed: _slideshow.toggleShuffle,
+                                  ),
+                                  DropdownButton<int>(
+                                    value: _slideshow.intervalSec,
+                                    dropdownColor: PyxisColors.panel,
+                                    underline: const SizedBox.shrink(),
+                                    items: [
+                                      for (final s in kSlideshowIntervalsSec)
+                                        DropdownMenuItem(
+                                          value: s,
+                                          child: Text('${s}s'),
+                                        ),
+                                    ],
+                                    onChanged: (v) {
+                                      if (v != null) {
+                                        _slideshow.setIntervalSec(v);
+                                      }
+                                    },
+                                  ),
+                                ],
+                                OutlinedButton(
+                                  onPressed: () => _zoomBy(0.8),
+                                  child: const Text('−'),
+                                ),
+                                OutlinedButton(
+                                  onPressed: _resetViewTransform,
+                                  child: const Text('Fit'),
+                                ),
+                                OutlinedButton(
+                                  onPressed: () => _zoomBy(1.25),
+                                  child: const Text('+'),
+                                ),
+                              ],
                             ),
-                            label: Text(
-                              _slideshow.isPlaying ? 'Pause slideshow' : 'Slideshow',
-                            ),
-                          ),
-                          IconButton(
-                            icon: PyxisIcon(
-                              'shuffle',
-                              size: 18,
-                              color: _slideshow.shuffle
-                                  ? PyxisColors.accent
-                                  : PyxisColors.muted,
-                            ),
-                            tooltip: 'Shuffle',
-                            onPressed: _slideshow.toggleShuffle,
-                          ),
-                          DropdownButton<int>(
-                            value: _slideshow.intervalSec,
-                            dropdownColor: PyxisColors.panel,
-                            underline: const SizedBox.shrink(),
-                            items: [
-                              for (final s in kSlideshowIntervalsSec)
-                                DropdownMenuItem(value: s, child: Text('${s}s')),
-                            ],
-                            onChanged: (v) {
-                              if (v != null) _slideshow.setIntervalSec(v);
-                            },
-                          ),
-                        ],
-                        OutlinedButton(
-                          onPressed: () => _zoomBy(0.8),
-                          child: const Text('−'),
-                        ),
-                        OutlinedButton(
-                          onPressed: _resetViewTransform,
-                          child: const Text('Fit'),
-                        ),
-                        OutlinedButton(
-                          onPressed: () => _zoomBy(1.25),
-                          child: const Text('+'),
-                        ),
-                      ],
                     ),
                   ),
                 ),
               ),
-            ),
 
             // Optional entry details panel
             if (_showInfo && showHud)
