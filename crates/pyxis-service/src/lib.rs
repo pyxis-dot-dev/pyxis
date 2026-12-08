@@ -41,6 +41,7 @@ pub mod platform;
 pub mod providers;
 pub mod quick;
 pub mod relocate;
+pub mod security;
 pub mod share;
 pub mod strength;
 pub mod tagcmds;
@@ -110,16 +111,31 @@ pub struct Session {
     pub image_thumb_persist_scheduled: AtomicBool,
     /// Currently open in-memory PDF viewing session (dropped & zeroized on Lock).
     pub(crate) active_pdf: Mutex<Option<Arc<pdf::ActivePdfSession>>>,
+    /// Active keyfile SHA-256 digest when the unlocked vault uses Keyfile 2FA
+    /// (kept strictly in RAM so password changes / rekey / recovery-key setup
+    /// work seamlessly while unlocked; wiped on Lock / drop).
+    pub(crate) keyfile_digest: Mutex<Option<Zeroizing<[u8; 32]>>>,
 }
 
 impl Session {
     pub fn new(dir: PathBuf, key: VaultKey, lock: store::VaultLock, container: Container) -> Self {
-        Self::with_optional_lock(dir, key, Some(lock), Some(container))
+        Self::with_optional_lock(dir, key, None, Some(lock), Some(container))
+    }
+
+    pub fn new_with_keyfile(
+        dir: PathBuf,
+        key: VaultKey,
+        keyfile_digest: Option<Zeroizing<[u8; 32]>>,
+        lock: store::VaultLock,
+        container: Container,
+    ) -> Self {
+        Self::with_optional_lock(dir, key, keyfile_digest, Some(lock), Some(container))
     }
 
     fn with_optional_lock(
         dir: PathBuf,
         key: VaultKey,
+        keyfile_digest: Option<Zeroizing<[u8; 32]>>,
         lock: Option<store::VaultLock>,
         container: Option<Container>,
     ) -> Self {
@@ -133,15 +149,24 @@ impl Session {
             pending_image_thumbs: Mutex::new(HashMap::new()),
             image_thumb_persist_scheduled: AtomicBool::new(false),
             active_pdf: Mutex::new(None),
+            keyfile_digest: Mutex::new(keyfile_digest),
             dir,
             key,
         }
     }
 
+    pub fn current_keyfile_digest(&self) -> Option<Zeroizing<[u8; 32]>> {
+        guard(&self.keyfile_digest).clone()
+    }
+
+    pub fn set_keyfile_digest(&self, digest: Option<Zeroizing<[u8; 32]>>) {
+        *guard(&self.keyfile_digest) = digest;
+    }
+
     #[cfg(test)]
     pub fn new_for_tests(dir: PathBuf, key: VaultKey) -> Self {
         let lock = store::VaultLock::try_exclusive(&dir).ok().flatten();
-        Self::with_optional_lock(dir, key, lock, None)
+        Self::with_optional_lock(dir, key, None, lock, None)
     }
 
     /// Moves the OS lock out of this session.
@@ -260,6 +285,7 @@ impl Session {
         if let Some(pdf) = guard(&self.active_pdf).take() {
             pdf.cancel();
         }
+        *guard(&self.keyfile_digest) = None;
     }
 }
 
@@ -304,6 +330,9 @@ pub struct AppService {
     pub(crate) quick: Arc<quick::QuickRuntime>,
     /// Main-thread lag watchdog state.
     pub watchdog: Arc<watchdog::Watchdog>,
+    /// Staged keyfile display name + SHA-256 digest (memory only; cleared on
+    /// unlock, create, lock, cancel, or folder switch).
+    pub(crate) pending_keyfile: Mutex<Option<(String, Zeroizing<[u8; 32]>)>>,
 }
 
 impl Default for AppService {
@@ -339,6 +368,7 @@ impl AppService {
             shared: Mutex::new(share::SharedInbox::default()),
             quick: Arc::new(quick::QuickRuntime::default()),
             watchdog: Arc::new(watchdog::Watchdog::default()),
+            pending_keyfile: Mutex::new(None),
         }
     }
 
@@ -363,10 +393,33 @@ pub fn rw_write<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 // ---- Data sent to the UI ---------------------------------------------------
 
 #[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct FolderInfo {
     pub path: String,
     /// "vault" (has a header), "empty" (can become a vault) or "other".
     pub kind: &'static str,
+    /// Non-secret header hint: true if this vault requires a keyfile 2FA.
+    pub requires_keyfile: bool,
+    /// Non-secret header hint: true if this vault has a Recovery Key slot (type 2).
+    pub has_recovery_key: bool,
+}
+
+impl FolderInfo {
+    pub fn for_dir(dir: &Path, path: String, kind: &'static str) -> Self {
+        let (requires_keyfile, has_recovery_key) = if kind == "vault" {
+            store::read_header(dir)
+                .map(|h| (h.requires_keyfile(), h.has_recovery_key()))
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
+        Self {
+            path,
+            kind,
+            requires_keyfile,
+            has_recovery_key,
+        }
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -920,7 +973,19 @@ impl AppService {
         lock: store::VaultLock,
         drain: DrainOps,
     ) -> Result<(), AppError> {
+        self.start_session_with_keyfile(dir, key, None, lock, drain)
+    }
+
+    pub(crate) fn start_session_with_keyfile(
+        &self,
+        dir: PathBuf,
+        key: VaultKey,
+        keyfile_digest: Option<Zeroizing<[u8; 32]>>,
+        lock: store::VaultLock,
+        drain: DrainOps,
+    ) -> Result<(), AppError> {
         let session = session_from_key(dir, key, lock)?;
+        session.set_keyfile_digest(keyfile_digest);
         self.install_session(session, drain);
         Ok(())
     }
@@ -942,6 +1007,7 @@ impl AppService {
         }
         *guard(&self.dropped) = None;
         *guard(&self.pending_import) = None;
+        *guard(&self.pending_keyfile) = None;
         self.stop_video_server();
         SessionEnd { session }
     }
@@ -952,6 +1018,7 @@ impl AppService {
 
     pub fn forget_picked_folder(&self) {
         *guard(&self.pending) = None;
+        *guard(&self.pending_keyfile) = None;
     }
 
     /// Synchronous lock (fail-closed immediately, then drain writers and drop OS lock).
@@ -1028,10 +1095,8 @@ impl AppService {
         self.check_vault_location(&dir)?;
         let kind = classify(&dir)?;
         *guard(&self.pending) = Some(dir.clone());
-        Ok(FolderInfo {
-            path: dir.display().to_string(),
-            kind,
-        })
+        self.clear_pending_keyfile();
+        Ok(FolderInfo::for_dir(&dir, dir.display().to_string(), kind))
     }
 
     /// "New vault…": native folder picker.
@@ -1042,10 +1107,12 @@ impl AppService {
         };
         let kind = classify(&path)?;
         *guard(&self.pending) = Some(path.clone());
-        Ok(Some(FolderInfo {
-            path: path.display().to_string(),
+        self.clear_pending_keyfile();
+        Ok(Some(FolderInfo::for_dir(
+            &path,
+            path.display().to_string(),
             kind,
-        }))
+        )))
     }
 
     /// "Open vault…": native header picker (or folder picker on Android sideload).
@@ -1063,10 +1130,12 @@ impl AppService {
                 ));
             }
             *guard(&self.pending) = Some(dir.clone());
-            return Ok(Some(FolderInfo {
-                path: dir.display().to_string(),
-                kind: "vault",
-            }));
+            self.clear_pending_keyfile();
+            return Ok(Some(FolderInfo::for_dir(
+                &dir,
+                dir.display().to_string(),
+                "vault",
+            )));
         }
         Platform::CURRENT.check(Feature::FolderPicker)?;
         let Some(file) =
@@ -1078,10 +1147,12 @@ impl AppService {
         };
         let dir = vault_dir_of_header(&file)?;
         *guard(&self.pending) = Some(dir.clone());
-        Ok(Some(FolderInfo {
-            path: dir.display().to_string(),
-            kind: "vault",
-        }))
+        self.clear_pending_keyfile();
+        Ok(Some(FolderInfo::for_dir(
+            &dir,
+            dir.display().to_string(),
+            "vault",
+        )))
     }
 
     pub fn platform_info(&self) -> platform::PlatformInfo {
@@ -1153,10 +1224,12 @@ impl AppService {
             ));
         }
         *guard(&self.pending) = Some(dir.clone());
-        Ok(FolderInfo {
-            path: dir.display().to_string(),
-            kind: "vault",
-        })
+        self.clear_pending_keyfile();
+        Ok(FolderInfo::for_dir(
+            &dir,
+            dir.display().to_string(),
+            "vault",
+        ))
     }
 
     pub fn move_vault(&self, vault: String) -> Result<Option<MoveResult>, AppError> {
@@ -1272,17 +1345,16 @@ impl AppService {
             ));
         }
         *guard(&self.pending) = Some(dir.clone());
-        Ok(FolderInfo {
-            path: if in_app {
-                dir.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default()
-                    .to_owned()
-            } else {
-                dir.display().to_string()
-            },
-            kind,
-        })
+        self.clear_pending_keyfile();
+        let display_path = if in_app {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            dir.display().to_string()
+        };
+        Ok(FolderInfo::for_dir(&dir, display_path, kind))
     }
 
     /// Turns the picked empty folder into a new vault and unlocks it.
@@ -1320,35 +1392,42 @@ impl AppService {
         let page_count = page_count.unwrap_or(64);
         pyxis_core::container::validate_create_params(page_size, page_count)
             .map_err(AppError::of)?;
+        let pending_kf = guard(&self.pending_keyfile).clone().map(|(_, d)| d);
         let cancel = self.reset_cancel();
         let mut last_sent = 0u32;
-        let (_header, key, lock, container) = pyxis_core::container::Container::create_with(
-            &dir,
-            password.as_bytes(),
-            algorithm,
-            strength.params(),
-            page_size,
-            page_count,
-            &mut |done, total| {
-                if done == total || done.saturating_sub(last_sent) >= 8 {
-                    last_sent = done;
-                    self.providers.events.progress(Progress {
-                        label: format!("Allocating reserved space… {done}/{total}"),
-                        done: done as u64,
-                        total: total as u64,
-                        cancellable: true,
-                    });
-                }
-            },
-            &|| cancel.load(Ordering::SeqCst),
-        )
-        .map_err(AppError::of)?;
+        let (_header, key, lock, container) =
+            pyxis_core::container::Container::create_with_keyfile(
+                &dir,
+                password.as_bytes(),
+                pending_kf.as_deref(),
+                algorithm,
+                strength.params(),
+                page_size,
+                page_count,
+                &mut |done, total| {
+                    if done == total || done.saturating_sub(last_sent) >= 8 {
+                        last_sent = done;
+                        self.providers.events.progress(Progress {
+                            label: format!("Allocating reserved space… {done}/{total}"),
+                            done: done as u64,
+                            total: total as u64,
+                            cancellable: true,
+                        });
+                    }
+                },
+                &|| cancel.load(Ordering::SeqCst),
+            )
+            .map_err(AppError::of)?;
         self.remember_vault(&dir);
-        self.install_session(Session::new(dir, key, lock, container), DrainOps::Yes);
+        self.clear_pending_keyfile();
+        self.install_session(
+            Session::new_with_keyfile(dir, key, pending_kf, lock, container),
+            DrainOps::Yes,
+        );
         Ok(())
     }
 
-    /// Unlocks the picked vault folder with the password.
+    /// Unlocks the picked vault folder with the password (and staged keyfile if required).
     pub fn unlock(&self, password: String) -> Result<(), AppError> {
         let password = Zeroizing::new(password);
         self.ensure_not_rekeying()?;
@@ -1362,10 +1441,18 @@ impl AppService {
                 pyxis_core::kdf::available_memory_kib(),
             )?;
         }
-        let key = vault::unlock(&header, password.as_bytes()).map_err(AppError::of)?;
+        let pending_kf = guard(&self.pending_keyfile).clone().map(|(_, d)| d);
+        let key = vault::unlock_with_keyfile(&header, password.as_bytes(), pending_kf.as_deref())
+            .map_err(AppError::of)?;
+        let session_kf = if header.requires_keyfile() {
+            pending_kf
+        } else {
+            None
+        };
         self.quick_on_password_typed(&dir);
         self.remember_vault(&dir);
-        self.start_session(dir, key, lock, DrainOps::Yes)?;
+        self.clear_pending_keyfile();
+        self.start_session_with_keyfile(dir, key, session_kf, lock, DrainOps::Yes)?;
         Ok(())
     }
 

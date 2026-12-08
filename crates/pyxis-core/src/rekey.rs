@@ -102,6 +102,9 @@ pub enum Recovery {
 pub struct RekeyOptions {
     pub algorithm: Option<crate::vault::Algorithm>,
     pub kdf: Option<crate::KdfParams>,
+    /// Required when rekeying a Keyfile 2FA vault: SHA-256 digest of the
+    /// keyfile, kept in `Zeroizing` memory.
+    pub keyfile_digest: Option<zeroize::Zeroizing<[u8; 32]>>,
 }
 
 /// Someone watching a rekey: a progress bar, a Cancel button, a "you can't

@@ -487,6 +487,40 @@ abstract class RustLibApi extends BaseApi {
 
   Future<String> crateApiPyxisHandleFindDuplicates({required PyxisHandle that});
 
+  Future<String?> crateApiPyxisHandlePickKeyfile({required PyxisHandle that});
+
+  Future<String?> crateApiPyxisHandleGenerateKeyfile({
+    required PyxisHandle that,
+  });
+
+  Future<void> crateApiPyxisHandleClearPendingKeyfile({
+    required PyxisHandle that,
+  });
+
+  Future<String> crateApiPyxisHandleGenerateRecoveryKey({
+    required PyxisHandle that,
+    required String currentPassword,
+  });
+
+  Future<void> crateApiPyxisHandleRemoveRecoveryKey({
+    required PyxisHandle that,
+    required String currentPassword,
+  });
+
+  Future<void> crateApiPyxisHandleUnlockWithRecoveryKey({
+    required PyxisHandle that,
+    required String recoveryKey,
+    required String newPassword,
+    required bool keepRecovery,
+    required bool usePendingKeyfile,
+  });
+
+  Future<void> crateApiPyxisHandleSetKeyfile({
+    required PyxisHandle that,
+    required String currentPassword,
+    required bool attachPending,
+  });
+
   PyxisHandle crateApiCreateApp({String? configDir, String? dataDir});
 
   FfiStrengthChoices crateApiKdfPresets();
@@ -3712,6 +3746,284 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<String?> crateApiPyxisHandlePickKeyfile({required PyxisHandle that}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 89,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandlePickKeyfileConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandlePickKeyfileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_pick_keyfile",
+        argNames: ["that"],
+      );
+
+  @override
+  Future<String?> crateApiPyxisHandleGenerateKeyfile({
+    required PyxisHandle that,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 90,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleGenerateKeyfileConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleGenerateKeyfileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_generate_keyfile",
+        argNames: ["that"],
+      );
+
+  @override
+  Future<void> crateApiPyxisHandleClearPendingKeyfile({
+    required PyxisHandle that,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 91,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiPyxisHandleClearPendingKeyfileConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleClearPendingKeyfileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_clear_pending_keyfile",
+        argNames: ["that"],
+      );
+
+  @override
+  Future<String> crateApiPyxisHandleGenerateRecoveryKey({
+    required PyxisHandle that,
+    required String currentPassword,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(currentPassword, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 92,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleGenerateRecoveryKeyConstMeta,
+        argValues: [that, currentPassword],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleGenerateRecoveryKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_generate_recovery_key",
+        argNames: ["that", "currentPassword"],
+      );
+
+  @override
+  Future<void> crateApiPyxisHandleRemoveRecoveryKey({
+    required PyxisHandle that,
+    required String currentPassword,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(currentPassword, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 93,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleRemoveRecoveryKeyConstMeta,
+        argValues: [that, currentPassword],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleRemoveRecoveryKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_remove_recovery_key",
+        argNames: ["that", "currentPassword"],
+      );
+
+  @override
+  Future<void> crateApiPyxisHandleUnlockWithRecoveryKey({
+    required PyxisHandle that,
+    required String recoveryKey,
+    required String newPassword,
+    required bool keepRecovery,
+    required bool usePendingKeyfile,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(recoveryKey, serializer);
+          sse_encode_String(newPassword, serializer);
+          sse_encode_bool(keepRecovery, serializer);
+          sse_encode_bool(usePendingKeyfile, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 94,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleUnlockWithRecoveryKeyConstMeta,
+        argValues: [
+          that,
+          recoveryKey,
+          newPassword,
+          keepRecovery,
+          usePendingKeyfile,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleUnlockWithRecoveryKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_unlock_with_recovery_key",
+        argNames: [
+          "that",
+          "recoveryKey",
+          "newPassword",
+          "keepRecovery",
+          "usePendingKeyfile",
+        ],
+      );
+
+  @override
+  Future<void> crateApiPyxisHandleSetKeyfile({
+    required PyxisHandle that,
+    required String currentPassword,
+    required bool attachPending,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(currentPassword, serializer);
+          sse_encode_bool(attachPending, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 95,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleSetKeyfileConstMeta,
+        argValues: [that, currentPassword, attachPending],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleSetKeyfileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_set_keyfile",
+        argNames: ["that", "currentPassword", "attachPending"],
+      );
+
+  @override
   PyxisHandle crateApiCreateApp({String? configDir, String? dataDir}) {
     return handler.executeSync(
       SyncTask(
@@ -4316,11 +4628,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiFolderInfo dco_decode_ffi_folder_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return FfiFolderInfo(
       path: dco_decode_String(arr[0]),
       kind: dco_decode_String(arr[1]),
+      requiresKeyfile: dco_decode_bool(arr[2]),
+      hasRecoveryKey: dco_decode_bool(arr[3]),
     );
   }
 
@@ -4797,8 +5111,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiVaultDetails dco_decode_ffi_vault_details(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 12)
-      throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
     return FfiVaultDetails(
       folder: dco_decode_String(arr[0]),
       algorithm: dco_decode_String(arr[1]),
@@ -4812,6 +5126,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       pageSize: dco_decode_opt_box_autoadd_u_32(arr[9]),
       nextPageCount: dco_decode_opt_box_autoadd_u_32(arr[10]),
       nextReservedBytes: dco_decode_opt_box_autoadd_u_64(arr[11]),
+      hasRecoveryKey: dco_decode_bool(arr[12]),
+      requiresKeyfile: dco_decode_bool(arr[13]),
+      memoryLocked: dco_decode_bool(arr[14]),
     );
   }
 
@@ -5885,7 +6202,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_path = sse_decode_String(deserializer);
     var var_kind = sse_decode_String(deserializer);
-    return FfiFolderInfo(path: var_path, kind: var_kind);
+    var var_requiresKeyfile = sse_decode_bool(deserializer);
+    var var_hasRecoveryKey = sse_decode_bool(deserializer);
+    return FfiFolderInfo(
+      path: var_path,
+      kind: var_kind,
+      requiresKeyfile: var_requiresKeyfile,
+      hasRecoveryKey: var_hasRecoveryKey,
+    );
   }
 
   @protected
@@ -6410,6 +6734,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_pageSize = sse_decode_opt_box_autoadd_u_32(deserializer);
     var var_nextPageCount = sse_decode_opt_box_autoadd_u_32(deserializer);
     var var_nextReservedBytes = sse_decode_opt_box_autoadd_u_64(deserializer);
+    var var_hasRecoveryKey = sse_decode_bool(deserializer);
+    var var_requiresKeyfile = sse_decode_bool(deserializer);
+    var var_memoryLocked = sse_decode_bool(deserializer);
     return FfiVaultDetails(
       folder: var_folder,
       algorithm: var_algorithm,
@@ -6423,6 +6750,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       pageSize: var_pageSize,
       nextPageCount: var_nextPageCount,
       nextReservedBytes: var_nextReservedBytes,
+      hasRecoveryKey: var_hasRecoveryKey,
+      requiresKeyfile: var_requiresKeyfile,
+      memoryLocked: var_memoryLocked,
     );
   }
 
@@ -7722,6 +8052,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.path, serializer);
     sse_encode_String(self.kind, serializer);
+    sse_encode_bool(self.requiresKeyfile, serializer);
+    sse_encode_bool(self.hasRecoveryKey, serializer);
   }
 
   @protected
@@ -8124,6 +8456,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_u_32(self.pageSize, serializer);
     sse_encode_opt_box_autoadd_u_32(self.nextPageCount, serializer);
     sse_encode_opt_box_autoadd_u_64(self.nextReservedBytes, serializer);
+    sse_encode_bool(self.hasRecoveryKey, serializer);
+    sse_encode_bool(self.requiresKeyfile, serializer);
+    sse_encode_bool(self.memoryLocked, serializer);
   }
 
   @protected
@@ -9290,4 +9625,49 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
 
   Future<String> findDuplicates() =>
       RustLib.instance.api.crateApiPyxisHandleFindDuplicates(that: this);
+
+  Future<String?> pickKeyfile() =>
+      RustLib.instance.api.crateApiPyxisHandlePickKeyfile(that: this);
+
+  Future<String?> generateKeyfile() =>
+      RustLib.instance.api.crateApiPyxisHandleGenerateKeyfile(that: this);
+
+  Future<void> clearPendingKeyfile() =>
+      RustLib.instance.api.crateApiPyxisHandleClearPendingKeyfile(that: this);
+
+  Future<String> generateRecoveryKey({required String currentPassword}) =>
+      RustLib.instance.api.crateApiPyxisHandleGenerateRecoveryKey(
+        that: this,
+        currentPassword: currentPassword,
+      );
+
+  Future<void> removeRecoveryKey({required String currentPassword}) => RustLib
+      .instance
+      .api
+      .crateApiPyxisHandleRemoveRecoveryKey(
+        that: this,
+        currentPassword: currentPassword,
+      );
+
+  Future<void> unlockWithRecoveryKey({
+    required String recoveryKey,
+    required String newPassword,
+    required bool keepRecovery,
+    required bool usePendingKeyfile,
+  }) => RustLib.instance.api.crateApiPyxisHandleUnlockWithRecoveryKey(
+    that: this,
+    recoveryKey: recoveryKey,
+    newPassword: newPassword,
+    keepRecovery: keepRecovery,
+    usePendingKeyfile: usePendingKeyfile,
+  );
+
+  Future<void> setKeyfile({
+    required String currentPassword,
+    required bool attachPending,
+  }) => RustLib.instance.api.crateApiPyxisHandleSetKeyfile(
+    that: this,
+    currentPassword: currentPassword,
+    attachPending: attachPending,
+  );
 }

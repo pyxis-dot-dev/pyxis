@@ -33,6 +33,9 @@ const Set<String> kPyxisErrorCodes = {
   'unsupported-media',
   'too-large',
   'tampered',
+  'keyfile-required',
+  'invalid-recovery-key',
+  'no-recovery-key',
 };
 
 /// Normalized structured error shown in plain language with collapsible details.

@@ -134,13 +134,16 @@ is visible without a password, so a grow reveals that capacity went up by a step
     let password = pw.read_new()?;
     check_new_password(password.as_bytes())?;
     let started = std::time::Instant::now();
-    let (header, _key, _lock, _c) = container::Container::create(
+    let (header, _key, _lock, _c) = container::Container::create_with_keyfile(
         dir,
         password.as_bytes(),
+        pw.keyfile_digest(),
         algorithm,
         strength.params(),
         page_size,
         pages,
+        &mut |_, _| {},
+        &|| false,
     )?;
     let took = started.elapsed();
     println!(
@@ -173,6 +176,22 @@ pub(crate) fn show_info(
         header.format_version()
     );
     println!("Key slots:  {}", header.slot_count());
+    println!(
+        "Keyfile 2FA:{}",
+        if header.requires_keyfile() {
+            " required"
+        } else {
+            " none"
+        }
+    );
+    println!(
+        "Recovery:   {}",
+        if header.has_recovery_key() {
+            "enabled (slot 2)"
+        } else {
+            "none"
+        }
+    );
     println!(
         "Algorithm:  {} (id {})",
         header.algorithm,
@@ -905,7 +924,8 @@ pub(crate) fn recover(
     // container's master key. It can be changed afterwards with `passwd`.
     let (lock, header) = store::open_exclusive(dir)?;
     let password = pw.read("Password: ")?;
-    let key = pyxis_core::vault::unlock(&header, password.as_bytes())?;
+    let key =
+        pyxis_core::vault::unlock_with_keyfile(&header, password.as_bytes(), pw.keyfile_digest())?;
     let bar = progress_bar(1, "Recovering");
     let report = container::salvage(
         dir,

@@ -839,7 +839,7 @@ proptest! {
         };
         let opts = RekeyOptions {
             algorithm: target_alg,
-            kdf: None,
+            ..RekeyOptions::default()
         };
         rekey_with_held_options(&lock, &dir, &new_pw, &opts, &mut Quiet).unwrap();
         let c = reopen(&dir, &new_pw, &lock).unwrap();
@@ -902,7 +902,9 @@ fn edited_header_bytes(header: &Header, edit: &HeaderEdit) -> Vec<u8> {
     let mut h = header.clone();
     let slot = |h: &mut Header| match &mut h.slots[0] {
         KeySlot::Password(p) => p.clone(),
-        KeySlot::Other { .. } => unreachable!("the first slot is the password slot"),
+        KeySlot::Recovery(_) | KeySlot::Other { .. } => {
+            unreachable!("the first slot is the password slot")
+        }
     };
     let set_slot = |h: &mut Header, p| h.slots[0] = KeySlot::Password(p);
     match edit {
@@ -1450,5 +1452,132 @@ proptest! {
                 prop_assert_eq!(thumb.as_deref(), Some(&b"\xFF\xD8\xFFthumb"[..]));
             }
         }
+    }
+}
+
+// ---- Law 15: recovery key slot (type 2) & keyfile 2FA integrity --------------
+
+proptest! {
+    #![proptest_config(config(64))]
+
+    /// Law 15: Recovery Key Slot 2 and Keyfile 2FA (`EXT_REQUIRE_KEYFILE`)
+    /// preserve exact master-key round-trip, detect any tampering or wrong
+    /// credential, catch single-character recovery typos via checksum, and
+    /// revoke Recovery Keys on removal or `rekey`.
+    #[test]
+    fn law15_recovery_key_and_keyfile_2fa_integrity(
+        alg in algorithm(),
+        master in any::<[u8; 32]>(),
+        kf1 in any::<[u8; 32]>(),
+        kf2 in any::<[u8; 32]>(),
+        new_pw in new_password(),
+        flip_pos in any::<usize>(),
+    ) {
+        prop_assume!(kf1 != kf2);
+        prop_assume!(new_pw != PW);
+
+        // 1. Keyfile 2FA round-trip + wrong/missing keyfile rejection.
+        let mut header = header_for(alg, &master, PW);
+        let key = vault::unlock(&header, PW).unwrap();
+        header = vault::change_password_with_keyfile(
+            &header,
+            PW,
+            None,
+            PW,
+            Some(&kf1),
+            None,
+        )
+        .unwrap();
+        prop_assert!(header.requires_keyfile());
+
+        let serialized = header.to_bytes();
+        let reparsed = vault::Header::from_bytes(&serialized).unwrap();
+        prop_assert!(reparsed.requires_keyfile());
+
+        // Missing keyfile -> explicit KeyfileRequired.
+        prop_assert_eq!(
+            vault::unlock(&reparsed, PW).map(|_| ()),
+            Err(VaultError::KeyfileRequired)
+        );
+        // Wrong keyfile -> fails closed.
+        prop_assert_eq!(
+            vault::unlock_with_keyfile(&reparsed, PW, Some(&kf2)).map(|_| ()),
+            Err(VaultError::WrongPasswordOrCorrupted)
+        );
+        // Correct password + keyfile -> exact master key.
+        let unlocked = vault::unlock_with_keyfile(&reparsed, PW, Some(&kf1)).unwrap();
+        prop_assert_eq!(unlocked.master(), &master);
+
+        // 2. Recovery Key Slot 2 add, Crockford Base32 round-trip + typo check.
+        let (with_rec, rec_key) = vault::add_recovery_slot(&reparsed, &unlocked).unwrap();
+        prop_assert!(with_rec.has_recovery_key());
+        let formatted = rec_key.to_formatted();
+        let parsed_rec = crate::recovery::RecoveryKey::parse(&formatted).unwrap();
+        prop_assert_eq!(parsed_rec.as_bytes(), rec_key.as_bytes());
+
+        // Flip one Base32 symbol -> checksum must fail.
+        let mut chars: Vec<char> = formatted.chars().collect();
+        let idx = 6 + (flip_pos % (chars.len() - 6));
+        if chars[idx] != '-' {
+            chars[idx] = if chars[idx] == 'A' { 'B' } else { 'A' };
+            let typo: String = chars.into_iter().collect();
+            prop_assert!(crate::recovery::RecoveryKey::parse(&typo).is_err());
+        }
+
+        // Recovery key unwraps exact master key.
+        let rec_bytes = with_rec.to_bytes();
+        let rec_header = vault::Header::from_bytes(&rec_bytes).unwrap();
+        let via_rec = vault::unlock_with_recovery_key(&rec_header, &rec_key).unwrap();
+        prop_assert_eq!(via_rec.master(), &master);
+
+        // Wrong recovery key -> fails closed.
+        let other_rec = crate::recovery::RecoveryKey::generate();
+        prop_assume!(other_rec != rec_key);
+        prop_assert_eq!(
+            vault::unlock_with_recovery_key(&rec_header, &other_rec).map(|_| ()),
+            Err(VaultError::InvalidRecoveryKey)
+        );
+
+        // Any single bit flip in the serialized header with Slot 2 + TLV must fail.
+        let mut tampered = rec_bytes.clone();
+        let byte_idx = flip_pos % tampered.len();
+        tampered[byte_idx] ^= 1 << (flip_pos % 8);
+        if let Ok(th) = vault::Header::from_bytes(&tampered) {
+            prop_assert!(vault::unlock_with_recovery_key(&th, &rec_key).is_err());
+            prop_assert!(vault::unlock_with_keyfile(&th, PW, Some(&kf1)).is_err());
+        }
+
+        // 3. Emergency reset with recovery key sets new password and clears keyfile/recovery.
+        let (reset_hdr, reset_key) = vault::reset_password_with_recovery_key(
+            &rec_header,
+            &rec_key,
+            &new_pw,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        prop_assert_eq!(reset_key.master(), &master);
+        prop_assert!(!reset_hdr.has_recovery_key());
+        prop_assert!(!reset_hdr.requires_keyfile());
+        prop_assert_eq!(
+            vault::unlock_with_recovery_key(&reset_hdr, &rec_key).map(|_| ()),
+            Err(VaultError::NoRecoveryKey)
+        );
+        let unlocked_reset = vault::unlock(&reset_hdr, &new_pw).unwrap();
+        prop_assert_eq!(unlocked_reset.master(), &master);
+
+        // 4. Rekey revokes any Recovery Key slot while preserving Keyfile 2FA.
+        let (with_rec2, rec_key2) = vault::add_recovery_slot(&rec_header, &key).unwrap();
+        let rekeyed = vault::rekey_header_with_keyfile(&with_rec2, PW, Some(&kf1), None, None).unwrap();
+        prop_assert!(rekeyed.new_header.requires_keyfile());
+        prop_assert!(!rekeyed.new_header.has_recovery_key());
+        prop_assert_eq!(
+            vault::unlock_with_recovery_key(&rekeyed.new_header, &rec_key2).map(|_| ()),
+            Err(VaultError::NoRecoveryKey)
+        );
+        let unlocked_rekeyed =
+            vault::unlock_with_keyfile(&rekeyed.new_header, PW, Some(&kf1)).unwrap();
+        prop_assert_eq!(unlocked_rekeyed.master(), rekeyed.new.master());
     }
 }

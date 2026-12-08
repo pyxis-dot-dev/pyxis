@@ -291,16 +291,40 @@ in memory and save it as that video's encrypted thumbnail (works on Android and 
     `pyxis passwd` followed by `pyxis rekey`). Snapshots copied *before* the rekey remain readable
     with their old header and password.
 
+### Optional Keyfile Second Factor (2FA) & Printable Recovery Key
+
+- **Keyfile 2FA (off by default):** Attach any file (or generate a random 64-byte `.key` file) on
+  the **Create new vault** screen, in **Settings & Security → Keyfile Second Factor (2FA)**, or on
+  the CLI via `pyxis keyfile generate <out>` + `--keyfile <path>`. When enabled, unlocking requires
+  **both** your password and that exact keyfile (a USB stick or separate device is ideal). Keep a
+  backup of your keyfile — losing it without a Recovery Key means permanent loss of access.
+- **Printable Recovery Key (off by default):** Enable in **Settings & Security → Recovery Key** or
+  via `pyxis recovery create <vault>`. Pyxis shows a one-time 256-bit Crockford Base32 key
+  (`PYXIS-XXXX-...`) that can unlock the vault and reset your password even if you forget your
+  password *and* lose your keyfile (**Unlock screen → Unlock with Recovery Key…** or
+  `pyxis recovery unlock <vault>`). Store the printed key physically separate from your vault,
+  never photograph it, and run **Rekey** if it is ever lost or exposed (Rekey automatically revokes
+  the recovery slot and rotates the master key).
+- **30-second auto-clearing clipboard & master-key `mlock`:** Copying a recovery key or using the
+  Text/Markdown editor's **Copy (auto-clears in 30s)** toolbar button automatically wipes the
+  clipboard after 30 seconds and immediately on Lock. You can verify whether OS master-key memory
+  locking (`mlock` / `VirtualLock`) is active in **Settings & Security → About Pyxis**.
+
 ---
 
 ## 8. CLI quick reference
 
-All subcommands accept `--help` and `--password-stdin` (reads passwords one per line for scripts):
+All subcommands accept `--help`, `--password-stdin` (reads passwords one per line for scripts), and
+the global `--keyfile <PATH>` flag for vaults using Keyfile 2FA:
 
 | Command | Purpose |
 | :--- | :--- |
-| `pyxis create <dir> [--algorithm xchacha20poly1305\|aes256gcm] [--strength low\|balanced\|high\|paranoid] [--pages N] [--page-size B]` | Create a new container vault |
-| `pyxis info <vault>` | Show public header metadata & capacity (no password, no lock) |
+| `pyxis create <dir> [--keyfile <path>] [--algorithm xchacha20poly1305\|aes256gcm] [--strength low\|balanced\|high\|paranoid] [--pages N] [--page-size B]` | Create a new container vault (optionally with Keyfile 2FA) |
+| `pyxis info <vault>` | Show public header metadata, Keyfile 2FA & Recovery Key status, and capacity (no password, no lock) |
+| `pyxis keyfile generate <out>` | Generate a fresh 64-byte random keyfile (mode `0600` on Unix) |
+| `pyxis recovery create <vault>` | Add or rotate an optional 256-bit Printable Recovery Key (Header v3 Slot `2`) |
+| `pyxis recovery remove <vault>` | Remove the Recovery Key slot from the current `vault.pxh` |
+| `pyxis recovery unlock <vault>` | Emergency unlock with a Recovery Key to set a new password (and optional `--keyfile`) |
 | `pyxis add <vault> <path>... [--auto-grow] [--wipe-originals] [--yes]` | Encrypt files/folders into the vault |
 | `pyxis list <vault> [--tag <name>]` | List entry ids, sizes, and vault paths |
 | `pyxis extract <vault> <id> <out-file>` | Decrypt one entry by id |

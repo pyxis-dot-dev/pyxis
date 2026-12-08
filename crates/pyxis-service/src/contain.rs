@@ -243,14 +243,52 @@ impl Session {
         new_password: &[u8],
         new_kdf: Option<pyxis_core::KdfParams>,
     ) -> Result<pyxis_core::vault::Header, AppError> {
+        let kf = self.current_keyfile_digest();
+        self.container_change_password_with_keyfile(
+            old_password,
+            kf.as_deref(),
+            new_password,
+            kf.as_deref(),
+            new_kdf,
+        )
+    }
+
+    pub fn container_change_password_with_keyfile(
+        &self,
+        old_password: &[u8],
+        old_keyfile_digest: Option<&[u8; 32]>,
+        new_password: &[u8],
+        new_keyfile_digest: Option<&[u8; 32]>,
+        new_kdf: Option<pyxis_core::KdfParams>,
+    ) -> Result<pyxis_core::vault::Header, AppError> {
         self.require_mutable()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
         self.with_held_lock(|lock| {
             self.with_container_mut_res(|c| {
-                c.change_password(lock, old_password, new_password, new_kdf)
+                c.change_password_with_keyfile(
+                    lock,
+                    old_password,
+                    old_keyfile_digest,
+                    new_password,
+                    new_keyfile_digest,
+                    new_kdf,
+                )
             })
+        })
+    }
+
+    pub fn container_write_updated_header(
+        &self,
+        new_header: &pyxis_core::vault::Header,
+    ) -> Result<(), AppError> {
+        self.require_mutable()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        self.with_held_lock(|lock| {
+            self.with_container_res(|c| c.write_updated_header(lock, new_header))
         })
     }
 

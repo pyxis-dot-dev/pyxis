@@ -290,4 +290,26 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   Future<String> stripImageMetadata({required String entryId});
 
   Future<String> findDuplicates();
+
+  Future<String?> pickKeyfile();
+
+  Future<String?> generateKeyfile();
+
+  Future<void> clearPendingKeyfile();
+
+  Future<String> generateRecoveryKey({required String currentPassword});
+
+  Future<void> removeRecoveryKey({required String currentPassword});
+
+  Future<void> unlockWithRecoveryKey({
+    required String recoveryKey,
+    required String newPassword,
+    required bool keepRecovery,
+    required bool usePendingKeyfile,
+  });
+
+  Future<void> setKeyfile({
+    required String currentPassword,
+    required bool attachPending,
+  });
 }

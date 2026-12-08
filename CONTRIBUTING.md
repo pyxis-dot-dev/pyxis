@@ -22,14 +22,14 @@ Flutter checks, skipping Android cross-compilation):
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace            # includes all 14 laws in LAWS.md
+cargo test --workspace            # includes all 15 laws in LAWS.md
 cargo build -p pyxis-ffi
 cd app && flutter analyze
 cd app && flutter test            # auto-detects ../target/debug/libpyxis_ffi.so (or set PYXIS_FFI_LIB)
 ```
 
-`cargo test --workspace` runs the **14 property-test laws** across `crates/pyxis-core/src/laws.rs`
-(Laws 1–13) and `crates/pyxis-service/src/laws.rs` (Laws 11 & 14). For a longer soak before a
+`cargo test --workspace` runs the **15 property-test laws** across `crates/pyxis-core/src/laws.rs`
+(Laws 1–13 & 15) and `crates/pyxis-service/src/laws.rs` (Laws 11 & 14). For a longer soak before a
 release, raise the case count (see [LAWS.md](LAWS.md)):
 
 ```bash
@@ -89,10 +89,11 @@ For Android APK builds (sideload and Play Store flavors), see [docs/ANDROID.md](
 ## Rules
 
 - **Code style & `unsafe`:** `pyxis-core`, `pyxis-cli`, and `pyxis-service` strictly forbid `unsafe`
-  via workspace lints (`unsafe_code = "forbid"`). Only the narrow `pyxis-ffi` crate permits `unsafe`
-  for `flutter_rust_bridge`, `libmpv` `mpv_stream_cb_add_ro` C-ABI callbacks, and Android JNI, and
-  every `unsafe` block must carry a `// SAFETY:` comment. Comments explain *why*; crypto changes
-  always include tamper tests for both algorithms.
+  via workspace lints (`unsafe_code = "forbid"`). Only `pyxis-mlock` (tiny OS `mlock`/`VirtualLock`
+  helper) and the narrow `pyxis-ffi` crate (`flutter_rust_bridge`, `libmpv` `mpv_stream_cb_add_ro`
+  C-ABI callbacks, and Android JNI) permit `unsafe`, and every `unsafe` block must carry a
+  `// SAFETY:` comment. Comments explain *why*; crypto changes always include tamper tests for both
+  algorithms.
 - **Format changes:** never change how existing vaults are read. Update
   [docs/FORMAT.md](docs/FORMAT.md); `cargo test -p pyxis-core --test format_doc` verifies that header
   sizes, container/rekey constants, and every `pyxis/` key-derivation label remain byte-identical

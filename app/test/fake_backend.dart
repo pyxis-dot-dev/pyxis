@@ -36,6 +36,15 @@ class FakePyxisBackend implements PyxisBackend {
   int growCalls = 0;
   int saveSettingsCalls = 0;
   bool throwOnLock = false;
+  bool requiresKeyfile = false;
+  bool hasRecoveryKey = false;
+  bool memoryLocked = true;
+  String? activeRecoveryKey;
+  String? pendingKeyfile;
+  String? activeKeyfile;
+  String nextPickedKeyfileName = 'usb.key';
+  String nextGeneratedKeyfileName = 'vault.key';
+  int recoveryGenerateCount = 0;
 
   FfiSettingsView _settings = FfiSettingsView(
     autoLockMinutes: 15,
@@ -176,13 +185,23 @@ class FakePyxisBackend implements PyxisBackend {
   @override
   Future<FfiFolderInfo?> pickVault() async {
     selectedPath = '/tmp/my-vault';
-    return const FfiFolderInfo(path: '/tmp/my-vault', kind: 'vault');
+    return FfiFolderInfo(
+      path: '/tmp/my-vault',
+      kind: 'vault',
+      requiresKeyfile: requiresKeyfile,
+      hasRecoveryKey: hasRecoveryKey,
+    );
   }
 
   @override
   Future<FfiFolderInfo> selectFolderPath(String path) async {
     selectedPath = path;
-    return FfiFolderInfo(path: path, kind: 'vault');
+    return FfiFolderInfo(
+      path: path,
+      kind: 'vault',
+      requiresKeyfile: requiresKeyfile,
+      hasRecoveryKey: hasRecoveryKey,
+    );
   }
 
   @override
@@ -197,13 +216,23 @@ class FakePyxisBackend implements PyxisBackend {
       );
     }
     selectedPath = last.path;
-    return FfiFolderInfo(path: last.path, kind: 'vault');
+    return FfiFolderInfo(
+      path: last.path,
+      kind: 'vault',
+      requiresKeyfile: requiresKeyfile,
+      hasRecoveryKey: hasRecoveryKey,
+    );
   }
 
   @override
   Future<FfiFolderInfo> openKnownVault(String path) async {
     selectedPath = path;
-    return FfiFolderInfo(path: path, kind: 'vault');
+    return FfiFolderInfo(
+      path: path,
+      kind: 'vault',
+      requiresKeyfile: requiresKeyfile,
+      hasRecoveryKey: hasRecoveryKey,
+    );
   }
 
   @override
@@ -255,6 +284,14 @@ class FakePyxisBackend implements PyxisBackend {
       );
     }
     this.password = password;
+    if (pendingKeyfile != null) {
+      requiresKeyfile = true;
+      activeKeyfile = pendingKeyfile;
+      pendingKeyfile = null;
+    } else {
+      requiresKeyfile = false;
+      activeKeyfile = null;
+    }
     unlocked = true;
   }
 
@@ -265,7 +302,16 @@ class FakePyxisBackend implements PyxisBackend {
       nextError = null;
       throw err;
     }
-    if (password != this.password) {
+    if (requiresKeyfile && pendingKeyfile == null) {
+      throw const FfiError(
+        code: 'keyfile-required',
+        message: 'This vault requires a keyfile as well as its password.',
+        hint: 'Pick the keyfile and try again.',
+        detail: '',
+      );
+    }
+    if (password != this.password ||
+        (requiresKeyfile && activeKeyfile != null && pendingKeyfile != activeKeyfile)) {
       throw const FfiError(
         code: 'wrong-password',
         message: 'Wrong password.',
@@ -273,6 +319,7 @@ class FakePyxisBackend implements PyxisBackend {
         detail: '',
       );
     }
+    pendingKeyfile = null;
     unlocked = true;
   }
 
@@ -560,6 +607,9 @@ class FakePyxisBackend implements PyxisBackend {
     pageSize: 65536,
     nextPageCount: 512,
     nextReservedBytes: BigInt.from(32 * 1024 * 1024),
+    hasRecoveryKey: hasRecoveryKey,
+    requiresKeyfile: requiresKeyfile,
+    memoryLocked: memoryLocked,
   );
 
   @override
@@ -631,11 +681,15 @@ class FakePyxisBackend implements PyxisBackend {
   }
 
   @override
-  Future<FfiRekeyResult> rekeyVault(String password) async => FfiRekeyResult(
-    reencrypted: BigInt.from(entries.length),
-    cancelled: false,
-    locked: false,
-  );
+  Future<FfiRekeyResult> rekeyVault(String password) async {
+    hasRecoveryKey = false;
+    activeRecoveryKey = null;
+    return FfiRekeyResult(
+      reencrypted: BigInt.from(entries.length),
+      cancelled: false,
+      locked: false,
+    );
+  }
 
   @override
   Future<FfiQuickStatus> quickStatus() async =>
@@ -1097,6 +1151,165 @@ class FakePyxisBackend implements PyxisBackend {
       duplicateFiles: 0,
       reclaimableBytes: 0,
     );
+  }
+
+  @override
+  Future<String?> pickKeyfile() async {
+    pendingKeyfile = nextPickedKeyfileName;
+    return pendingKeyfile;
+  }
+
+  @override
+  Future<String?> generateKeyfile() async {
+    pendingKeyfile = nextGeneratedKeyfileName;
+    return pendingKeyfile;
+  }
+
+  @override
+  Future<void> clearPendingKeyfile() async {
+    pendingKeyfile = null;
+  }
+
+  @override
+  Future<String> generateRecoveryKey({required String currentPassword}) async {
+    if (!unlocked) {
+      throw const FfiError(
+        code: 'vault-locked',
+        message: 'The vault is locked.',
+        hint: '',
+        detail: '',
+      );
+    }
+    if (currentPassword != password) {
+      throw const FfiError(
+        code: 'wrong-password',
+        message: 'Wrong password.',
+        hint: '',
+        detail: '',
+      );
+    }
+    recoveryGenerateCount++;
+    final n = recoveryGenerateCount.toString().padLeft(4, '0');
+    activeRecoveryKey =
+        'PYXIS-$n-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-JJJJ-KKKK-MMMM-NNNN-PPPP';
+    hasRecoveryKey = true;
+    return activeRecoveryKey!;
+  }
+
+  @override
+  Future<void> removeRecoveryKey({required String currentPassword}) async {
+    if (!unlocked) {
+      throw const FfiError(
+        code: 'vault-locked',
+        message: 'The vault is locked.',
+        hint: '',
+        detail: '',
+      );
+    }
+    if (currentPassword != password) {
+      throw const FfiError(
+        code: 'wrong-password',
+        message: 'Wrong password.',
+        hint: '',
+        detail: '',
+      );
+    }
+    if (!hasRecoveryKey) {
+      throw const FfiError(
+        code: 'no-recovery-key',
+        message: 'This vault does not have a recovery key.',
+        hint: '',
+        detail: '',
+      );
+    }
+    hasRecoveryKey = false;
+    activeRecoveryKey = null;
+  }
+
+  @override
+  Future<void> unlockWithRecoveryKey({
+    required String recoveryKey,
+    required String newPassword,
+    required bool keepRecovery,
+    required bool usePendingKeyfile,
+  }) async {
+    if (!hasRecoveryKey || activeRecoveryKey == null) {
+      throw const FfiError(
+        code: 'no-recovery-key',
+        message: 'This vault does not have a recovery key enabled.',
+        hint: '',
+        detail: '',
+      );
+    }
+    if (recoveryKey.trim().toUpperCase() != activeRecoveryKey!.toUpperCase()) {
+      throw const FfiError(
+        code: 'invalid-recovery-key',
+        message: 'That recovery key is invalid or does not match this vault.',
+        hint: '',
+        detail: '',
+      );
+    }
+    password = newPassword;
+    if (!keepRecovery) {
+      hasRecoveryKey = false;
+      activeRecoveryKey = null;
+    }
+    if (usePendingKeyfile) {
+      if (pendingKeyfile == null) {
+        throw const FfiError(
+          code: 'keyfile-required',
+          message: 'Choose a keyfile first.',
+          hint: '',
+          detail: '',
+        );
+      }
+      requiresKeyfile = true;
+      activeKeyfile = pendingKeyfile;
+      pendingKeyfile = null;
+    } else {
+      requiresKeyfile = false;
+      activeKeyfile = null;
+    }
+    unlocked = true;
+  }
+
+  @override
+  Future<void> setKeyfile({
+    required String currentPassword,
+    required bool attachPending,
+  }) async {
+    if (!unlocked) {
+      throw const FfiError(
+        code: 'vault-locked',
+        message: 'The vault is locked.',
+        hint: '',
+        detail: '',
+      );
+    }
+    if (currentPassword != password) {
+      throw const FfiError(
+        code: 'wrong-password',
+        message: 'Wrong password.',
+        hint: '',
+        detail: '',
+      );
+    }
+    if (attachPending) {
+      if (pendingKeyfile == null) {
+        throw const FfiError(
+          code: 'keyfile-required',
+          message: 'Choose or generate a keyfile first.',
+          hint: '',
+          detail: '',
+        );
+      }
+      requiresKeyfile = true;
+      activeKeyfile = pendingKeyfile;
+      pendingKeyfile = null;
+    } else {
+      requiresKeyfile = false;
+      activeKeyfile = null;
+    }
   }
 
   @override

@@ -1525,9 +1525,36 @@ impl Container {
         progress: &mut dyn FnMut(u32, u32),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<(Header, VaultKey, VaultLock, Container), ContainerError> {
+        Self::create_with_keyfile(
+            dir,
+            password,
+            None,
+            algorithm,
+            kdf,
+            page_size,
+            page_count,
+            progress,
+            should_stop,
+        )
+    }
+
+    /// Like [`create_with`], with an optional SHA-256 keyfile digest for 2FA.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_keyfile(
+        dir: &Path,
+        password: &[u8],
+        keyfile_digest: Option<&[u8; 32]>,
+        algorithm: vault::Algorithm,
+        kdf: KdfParams,
+        page_size: u32,
+        page_count: u32,
+        progress: &mut dyn FnMut(u32, u32),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<(Header, VaultKey, VaultLock, Container), ContainerError> {
         create_inner(
             dir,
             password,
+            keyfile_digest,
             algorithm,
             kdf,
             page_size,
@@ -1556,6 +1583,7 @@ impl Container {
         create_inner(
             dir,
             password,
+            None,
             algorithm,
             cheap,
             page_size,
@@ -1584,6 +1612,7 @@ impl Container {
         create_inner(
             dir,
             password,
+            None,
             algorithm,
             cheap,
             page_size,
@@ -3129,6 +3158,7 @@ fn check_allocation(c: &Container) -> Result<(), ContainerError> {
 fn create_inner(
     dir: &Path,
     password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
     algorithm: vault::Algorithm,
     kdf: KdfParams,
     page_size: u32,
@@ -3212,15 +3242,21 @@ fn create_inner(
 
     let mut master = zeroize::Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *master);
-    let header =
-        match vault::wrap_container_header(algorithm, &master, password, kdf, params.clone()) {
-            Ok(h) => h,
-            Err(e) => {
-                drop(lock);
-                cleanup_failed_create(dir, created_dir, false, false);
-                return Err(e.into());
-            }
-        };
+    let header = match vault::wrap_container_header_with_keyfile(
+        algorithm,
+        &master,
+        password,
+        keyfile_digest,
+        kdf,
+        params.clone(),
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            drop(lock);
+            cleanup_failed_create(dir, created_dir, false, false);
+            return Err(e.into());
+        }
+    };
     if should_stop() {
         drop(lock);
         cleanup_failed_create(dir, created_dir, false, false);

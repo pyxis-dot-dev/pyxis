@@ -681,6 +681,7 @@ impl Inspector {
         let created = create_inner(
             &temp,
             password,
+            None,
             self.algorithm,
             self.kdf,
             live.page_size,

@@ -15,6 +15,7 @@ pub mod kdf;
 pub mod ops;
 pub mod problem;
 pub mod quick;
+pub mod recovery;
 pub mod rekey;
 pub mod single_file;
 pub mod store;

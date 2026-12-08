@@ -19,6 +19,10 @@ fn header_layout_matches_the_document() {
     assert!(DOC.contains("**Fixed part** (34 bytes)"));
     assert_eq!(vault::PASSWORD_SLOT_LEN, 101);
     assert!(DOC.contains("Password slot body (101 bytes)"));
+    assert_eq!(vault::RECOVERY_SLOT_LEN, 88);
+    assert!(DOC.contains("Recovery key slot body (type `2`, 88 bytes"));
+    assert_eq!(vault::EXT_REQUIRE_KEYFILE, 0x8001);
+    assert!(DOC.contains("`0x8001` (`EXT_REQUIRE_KEYFILE`"));
     assert_eq!(vault::MAX_HEADER_LEN, 16 * 1024);
     assert!(DOC.contains("larger than **16 KiB**"));
     assert_eq!(vault::MAX_SLOTS, 8);
@@ -52,6 +56,7 @@ fn every_label_in_the_code_is_documented() {
         include_str!("../src/container/recover.rs"),
         include_str!("../src/container/rekey.rs"),
         include_str!("../src/quick.rs"),
+        include_str!("../src/recovery.rs"),
     ];
     let mut labels = 0;
     for src in sources {
@@ -64,8 +69,8 @@ fn every_label_in_the_code_is_documented() {
         }
     }
     assert!(
-        labels >= 5,
-        "expected container-page, header-mac, single-file, quick-unlock, and subkey labels"
+        labels >= 8,
+        "expected container-page, header-mac, recovery-slot, keyfile-kek, recovery-checksum, single-file, quick-unlock, and subkey labels"
     );
 }
 
@@ -79,6 +84,7 @@ fn domain_separation_labels_are_byte_identical() {
         include_str!("../src/single_file.rs"),
         include_str!("../src/container.rs"),
         include_str!("../src/quick.rs"),
+        include_str!("../src/recovery.rs"),
     ]
     .concat();
     for label in [
@@ -87,6 +93,9 @@ fn domain_separation_labels_are_byte_identical() {
         "b\"pyxis/v1/container-page\"",
         "b\"pyxis/v1/quick-unlock\"",
         "b\"pyxis/v1/header-mac\"",
+        "b\"pyxis/v1/recovery-slot\"",
+        "b\"pyxis/v1/keyfile-kek\"",
+        "b\"pyxis/v1/recovery-checksum\"",
     ] {
         assert!(all.contains(label), "label changed or missing: {label}");
     }

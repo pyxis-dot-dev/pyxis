@@ -2115,6 +2115,7 @@ dependencies = [
  "hmac 0.12.1",
  "polyval",
  "proptest",
+ "pyxis-mlock",
  "rustix",
  "sha2 0.10.9",
  "subtle",
@@ -2135,6 +2136,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "pyxis-mlock"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

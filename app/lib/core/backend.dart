@@ -264,6 +264,22 @@ abstract class PyxisBackend {
   Future<StripMetadataResult> stripImageMetadata({required String entryId});
   Future<DuplicateScanResult> findDuplicates();
 
+  Future<String?> pickKeyfile();
+  Future<String?> generateKeyfile();
+  Future<void> clearPendingKeyfile();
+  Future<String> generateRecoveryKey({required String currentPassword});
+  Future<void> removeRecoveryKey({required String currentPassword});
+  Future<void> unlockWithRecoveryKey({
+    required String recoveryKey,
+    required String newPassword,
+    required bool keepRecovery,
+    required bool usePendingKeyfile,
+  });
+  Future<void> setKeyfile({
+    required String currentPassword,
+    required bool attachPending,
+  });
+
   Future<void> onAppPaused();
   Future<int> onAppResumed();
   void onWindowHidden();
@@ -585,6 +601,40 @@ class FfiPyxisBackend implements PyxisBackend {
       jsonDecode(raw) as Map<String, dynamic>,
     );
   }
+
+  @override
+  Future<String?> pickKeyfile() => _handle.pickKeyfile();
+  @override
+  Future<String?> generateKeyfile() => _handle.generateKeyfile();
+  @override
+  Future<void> clearPendingKeyfile() => _handle.clearPendingKeyfile();
+  @override
+  Future<String> generateRecoveryKey({required String currentPassword}) =>
+      _handle.generateRecoveryKey(currentPassword: currentPassword);
+  @override
+  Future<void> removeRecoveryKey({required String currentPassword}) =>
+      _handle.removeRecoveryKey(currentPassword: currentPassword);
+  @override
+  Future<void> unlockWithRecoveryKey({
+    required String recoveryKey,
+    required String newPassword,
+    required bool keepRecovery,
+    required bool usePendingKeyfile,
+  }) => _handle.unlockWithRecoveryKey(
+    recoveryKey: recoveryKey,
+    newPassword: newPassword,
+    keepRecovery: keepRecovery,
+    usePendingKeyfile: usePendingKeyfile,
+  );
+  @override
+  Future<void> setKeyfile({
+    required String currentPassword,
+    required bool attachPending,
+  }) => _handle.setKeyfile(
+    currentPassword: currentPassword,
+    attachPending: attachPending,
+  );
+
   @override
   Future<void> onAppPaused() => _handle.onAppPaused();
   @override

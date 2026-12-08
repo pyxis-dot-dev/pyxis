@@ -821,6 +821,59 @@ impl PyxisHandle {
             detail: String::new(),
         })
     }
+
+    // ---- Phase 3: Keyfile 2FA & Printable Recovery Key (Header v3 Slot 2) --
+
+    pub fn pick_keyfile(&self) -> Result<Option<String>, FfiError> {
+        self.service.pick_keyfile().map_err(Into::into)
+    }
+
+    pub fn generate_keyfile(&self) -> Result<Option<String>, FfiError> {
+        self.service.generate_keyfile().map_err(Into::into)
+    }
+
+    pub fn clear_pending_keyfile(&self) {
+        self.service.clear_pending_keyfile();
+    }
+
+    pub fn generate_recovery_key(&self, current_password: String) -> Result<String, FfiError> {
+        self.service
+            .generate_recovery_key(current_password)
+            .map_err(Into::into)
+    }
+
+    pub fn remove_recovery_key(&self, current_password: String) -> Result<(), FfiError> {
+        self.service
+            .remove_recovery_key(current_password)
+            .map_err(Into::into)
+    }
+
+    pub fn unlock_with_recovery_key(
+        &self,
+        recovery_key: String,
+        new_password: String,
+        keep_recovery: bool,
+        use_pending_keyfile: bool,
+    ) -> Result<(), FfiError> {
+        self.service
+            .unlock_with_recovery_key(
+                recovery_key,
+                new_password,
+                keep_recovery,
+                use_pending_keyfile,
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn set_keyfile(
+        &self,
+        current_password: String,
+        attach_pending: bool,
+    ) -> Result<(), FfiError> {
+        self.service
+            .update_vault_keyfile(current_password, attach_pending)
+            .map_err(Into::into)
+    }
 }
 
 fn media_reply_to_bytes(reply: pyxis_service::media::Reply) -> Result<MediaBytes, FfiError> {
@@ -1021,6 +1074,29 @@ mod tests {
             .unwrap();
         assert_eq!(saved_note.id, note.id);
         assert_eq!(app.read_text_file(note.id).unwrap(), "# Hello\nFinal");
+
+        // Phase 3: Recovery key generation, emergency reset, and removal over FFI.
+        let rec = app
+            .generate_recovery_key("test-passphrase-123".into())
+            .unwrap();
+        assert!(rec.starts_with("PYXIS-"));
+        let details = app.vault_details().unwrap();
+        assert!(details.has_recovery_key);
+        assert!(!details.requires_keyfile);
+
+        app.lock();
+        let folder_info = app
+            .select_folder_path(vault.path().to_string_lossy().into_owned())
+            .unwrap();
+        assert!(folder_info.has_recovery_key);
+        assert!(!folder_info.requires_keyfile);
+
+        app.unlock_with_recovery_key(rec, "new-emergency-pass".into(), true, false)
+            .unwrap();
+        assert!(app.vault_details().unwrap().has_recovery_key);
+        app.remove_recovery_key("new-emergency-pass".into())
+            .unwrap();
+        assert!(!app.vault_details().unwrap().has_recovery_key);
 
         app.shutdown();
     }

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/errors.dart';
+import 'package:pyxis/core/secure_clipboard.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/media/audio_controller.dart';
 import 'package:pyxis/media/media_cache.dart';
@@ -30,8 +31,12 @@ class ProgressState {
 
 /// Top-level application state coordinator shared across all 4 UI slices.
 class PyxisAppController extends ChangeNotifier {
-  PyxisAppController(this.backend, {MediaMemoryCache? cache})
-    : mediaCache = cache ?? MediaMemoryCache() {
+  PyxisAppController(
+    this.backend, {
+    MediaMemoryCache? cache,
+    SecureClipboardController? secureClipboard,
+  }) : mediaCache = cache ?? MediaMemoryCache(),
+       secureClipboard = secureClipboard ?? SecureClipboardController() {
     appInfo = backend.appInfo();
     platformInfo = backend.platformInfo();
     settings = backend.getSettings();
@@ -68,6 +73,7 @@ class PyxisAppController extends ChangeNotifier {
 
   final PyxisBackend backend;
   final MediaMemoryCache mediaCache;
+  final SecureClipboardController secureClipboard;
   MediaSession? mediaSession;
   late final PyxisAudioController audio;
   late final AutoLockController autoLock;
@@ -79,6 +85,7 @@ class PyxisAppController extends ChangeNotifier {
 
   AppScreen screen = AppScreen.start;
   FfiFolderInfo? pendingFolder;
+  String? pendingKeyfileName;
   List<FfiVaultEntry> mobileVaults = const [];
   FfiVaultInfo? vaultInfo;
   FfiEntryList? entryList;
@@ -313,7 +320,9 @@ class PyxisAppController extends ChangeNotifier {
 
   Future<void> _openFolderInfo(FfiFolderInfo info) async {
     pendingFolder = info;
+    pendingKeyfileName = null;
     quickStatus = null;
+    unawaited(backend.clearPendingKeyfile().catchError((_) {}));
     if (info.kind == 'vault') {
       screen = AppScreen.unlock;
       notifyListeners();
@@ -337,9 +346,85 @@ class PyxisAppController extends ChangeNotifier {
   void backToStart() {
     clearError();
     pendingFolder = null;
+    pendingKeyfileName = null;
     quickStatus = null;
+    unawaited(backend.clearPendingKeyfile().catchError((_) {}));
     screen = AppScreen.start;
     notifyListeners();
+  }
+
+  // ---- Keyfile 2FA & Recovery Key (Phase 3) ------------------------------
+
+  Future<String?> pickKeyfile() async {
+    clearError();
+    try {
+      final name = await backend.pickKeyfile();
+      if (name != null) {
+        pendingKeyfileName = name;
+        notifyListeners();
+      }
+      return name;
+    } catch (e) {
+      error = PyxisUiError.from(e);
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<String?> generateKeyfile() async {
+    clearError();
+    try {
+      final name = await backend.generateKeyfile();
+      if (name != null) {
+        pendingKeyfileName = name;
+        notifyListeners();
+      }
+      return name;
+    } catch (e) {
+      error = PyxisUiError.from(e);
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<void> clearPendingKeyfile() async {
+    try {
+      await backend.clearPendingKeyfile();
+    } catch (_) {}
+    if (pendingKeyfileName != null) {
+      pendingKeyfileName = null;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> unlockWithRecoveryKey({
+    required String recoveryKey,
+    required String newPassword,
+    required bool keepRecovery,
+    required bool usePendingKeyfile,
+  }) async {
+    clearError();
+    _setBusy(true);
+    try {
+      await backend.unlockWithRecoveryKey(
+        recoveryKey: recoveryKey,
+        newPassword: newPassword,
+        keepRecovery: keepRecovery,
+        usePendingKeyfile: usePendingKeyfile,
+      );
+      await _enterUnlockedVault();
+      statusBanner = keepRecovery
+          ? 'Unlocked with recovery key. Your new password is active.'
+          : 'Unlocked with recovery key. Your new password is active and the old recovery key was revoked.';
+      notifyListeners();
+      return true;
+    } catch (e) {
+      error = PyxisUiError.from(e);
+      return false;
+    } finally {
+      progress = null;
+      _setBusy(false);
+    }
   }
 
   // ---- KDF benchmark, create, unlock, quick-unlock, lock -----------------
@@ -430,6 +515,7 @@ class PyxisAppController extends ChangeNotifier {
   }
 
   Future<void> _enterUnlockedVault() async {
+    pendingKeyfileName = null;
     settings = backend.getSettings();
     autoLock.configure(
       autoLockMinutes: settings.autoLockMinutes,
@@ -465,6 +551,7 @@ class PyxisAppController extends ChangeNotifier {
 
   Future<void> lockVault({String? reason, bool requirePassword = false}) async {
     autoLock.setUnlocked(false);
+    unawaited(secureClipboard.clearNow());
     await audio.stopOnLock();
     await mediaSession?.onVaultLocked();
     mediaCache.clearOnLock();
@@ -482,9 +569,11 @@ class PyxisAppController extends ChangeNotifier {
 
   Future<void> _handleLockedLocally({String? reason}) async {
     autoLock.setUnlocked(false);
+    unawaited(secureClipboard.clearNow());
     await audio.stopOnLock();
     await mediaSession?.onVaultLocked();
     mediaCache.clearOnLock();
+    pendingKeyfileName = null;
     vaultInfo = null;
     entryList = null;
     progress = null;
@@ -536,6 +625,7 @@ class PyxisAppController extends ChangeNotifier {
   @override
   void dispose() {
     unawaited(_eventSub?.cancel());
+    secureClipboard.dispose();
     autoLock.dispose();
     audio.dispose();
     final media = mediaSession;

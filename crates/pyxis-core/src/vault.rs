@@ -1,6 +1,7 @@
 //! The vault header: a random master key, locked by a key made from the password.
 
 use crate::cipher::{open_once, seal_once};
+use crate::recovery::RecoveryKey;
 use crate::{
     KdfParams, MIN_PASSWORD_CHARS, NONCE_LEN, SALT_LEN, TAG_LEN, derive_key_with_params,
     generate_salt, new_password_ok,
@@ -89,13 +90,24 @@ pub const SLOT_MLKEM: u8 = 3;
 pub const KDF_ARGON2ID: u8 = 1;
 /// Extension types with this bit set must be understood by the reader.
 pub const EXT_CRITICAL: u16 = 0x8000;
+/// Critical extension (empty value): this vault's password slot mixes a
+/// user-supplied keyfile (`HKDF-SHA256` with `SHA-256(keyfile)`).
+/// FORMAT: never renumber.
+pub const EXT_REQUIRE_KEYFILE: u16 = EXT_CRITICAL | 0x0001;
 /// HKDF label of the header MAC key. FORMAT: never change it.
 const HEADER_MAC_LABEL: &[u8] = b"pyxis/v1/header-mac";
+/// HKDF label of the recovery-key slot KEK (Key Slot Type 2). FORMAT: never change it.
+const RECOVERY_SLOT_LABEL: &[u8] = b"pyxis/v1/recovery-slot";
+/// HKDF label mixing a keyfile SHA-256 digest into the password KEK. FORMAT: never change it.
+const KEYFILE_KEK_LABEL: &[u8] = b"pyxis/v1/keyfile-kek";
 
 const WRAPPED_KEY_LEN: usize = 32 + TAG_LEN;
 /// KDF id + 3 x u32 settings + salt + nonce, then the wrapped key.
 const PASSWORD_DESC_LEN: usize = 1 + 12 + SALT_LEN + NONCE_LEN;
 pub const PASSWORD_SLOT_LEN: usize = PASSWORD_DESC_LEN + WRAPPED_KEY_LEN;
+/// Recovery slot (type 2): salt (16) + wrap nonce (24) + wrapped master key (48) = 88 bytes.
+const RECOVERY_DESC_LEN: usize = SALT_LEN + NONCE_LEN;
+pub const RECOVERY_SLOT_LEN: usize = RECOVERY_DESC_LEN + WRAPPED_KEY_LEN;
 /// Size of a header with one password slot and no extensions.
 pub const HEADER_LEN: usize = FIXED_LEN + 1 + 3 + PASSWORD_SLOT_LEN + 4 + HEADER_MAC_LEN;
 
@@ -128,6 +140,12 @@ pub enum VaultError {
     /// `kdf::acceptable_for_new`. Old vaults with such settings still open;
     /// this is only refused when creating a vault or changing a password.
     WeakKdf,
+    /// This vault requires a keyfile (2FA) in addition to the password.
+    KeyfileRequired,
+    /// The recovery key was malformed or failed its checksum / authentication.
+    InvalidRecoveryKey,
+    /// This vault does not have a recovery key slot enabled.
+    NoRecoveryKey,
 }
 
 impl fmt::Display for VaultError {
@@ -178,6 +196,18 @@ impl fmt::Display for VaultError {
                 KdfParams::MAX_MEM_KIB,
                 KdfParams::MAX_ITERATIONS
             ),
+            VaultError::KeyfileRequired => {
+                write!(
+                    f,
+                    "this vault requires its keyfile in addition to the password"
+                )
+            }
+            VaultError::InvalidRecoveryKey => {
+                write!(f, "wrong recovery key, or the vault header was damaged")
+            }
+            VaultError::NoRecoveryKey => {
+                write!(f, "this vault does not have a recovery key enabled")
+            }
         }
     }
 }
@@ -203,10 +233,20 @@ pub(crate) struct PasswordSlot {
     pub(crate) wrapped: [u8; WRAPPED_KEY_LEN],
 }
 
+/// A recovery key slot (type 2): the master key wrapped under an HKDF KEK
+/// derived from a random 256-bit recovery key and per-slot salt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecoverySlot {
+    pub(crate) salt: [u8; SALT_LEN],
+    pub(crate) nonce: [u8; NONCE_LEN],
+    pub(crate) wrapped: [u8; WRAPPED_KEY_LEN],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KeySlot {
     Password(PasswordSlot),
-    /// A slot this version can't use (recovery, ML-KEM, a newer KDF):
+    Recovery(RecoverySlot),
+    /// A slot this version can't use (ML-KEM, a newer KDF):
     /// kept byte for byte so a password change doesn't drop it.
     Other {
         kind: u8,
@@ -278,12 +318,25 @@ impl Header {
         self.slots.len()
     }
 
+    /// `true` if the header includes a Recovery Key slot (Key Slot Type 2).
+    pub fn has_recovery_key(&self) -> bool {
+        self.slots.iter().any(|s| matches!(s, KeySlot::Recovery(_)))
+    }
+
+    /// `true` if the header carries the critical `EXT_REQUIRE_KEYFILE` extension
+    /// (meaning unlocking with a password also requires the vault's keyfile).
+    pub fn requires_keyfile(&self) -> bool {
+        self.extensions
+            .iter()
+            .any(|e| e.kind == EXT_REQUIRE_KEYFILE)
+    }
+
     pub(crate) fn password_slot(&self) -> &PasswordSlot {
         self.slots
             .iter()
             .find_map(|s| match s {
                 KeySlot::Password(p) => Some(p),
-                KeySlot::Other { .. } => None,
+                KeySlot::Recovery(_) | KeySlot::Other { .. } => None,
             })
             // Parsing and every constructor guarantee one password slot.
             .expect("a header always has a password slot")
@@ -376,12 +429,18 @@ impl Header {
         let ext_len = r.u32()? as usize;
         let ext = r.take(ext_len)?;
         let mut er = Reader { data: ext, pos: 0 };
-        let mut extensions = Vec::new();
+        let mut extensions: Vec<Extension> = Vec::new();
         while er.pos < ext.len() {
             let kind = er.u16()?;
             let len = er.u32()? as usize;
             let value = er.take(len)?.to_vec();
-            // No extension type is defined yet: every one is unknown here.
+            if kind == EXT_REQUIRE_KEYFILE {
+                if !value.is_empty() || extensions.iter().any(|e| e.kind == EXT_REQUIRE_KEYFILE) {
+                    return Err(VaultError::BadHeader);
+                }
+                extensions.push(Extension { kind, value });
+                continue;
+            }
             if kind & EXT_CRITICAL != 0 {
                 return Err(VaultError::NewerFeature);
             }
@@ -409,6 +468,15 @@ impl Header {
         aad.push(SLOT_PASSWORD);
         aad.extend_from_slice(&(PASSWORD_SLOT_LEN as u16).to_le_bytes());
         aad.extend_from_slice(&password_desc(slot));
+        aad
+    }
+
+    /// The AAD for wrapping the master key in recovery slot `slot` (Type 2).
+    fn recovery_aad(&self, slot: &RecoverySlot) -> Vec<u8> {
+        let mut aad = self.fixed_bytes();
+        aad.push(SLOT_RECOVERY);
+        aad.extend_from_slice(&(RECOVERY_SLOT_LEN as u16).to_le_bytes());
+        aad.extend_from_slice(&recovery_desc(slot));
         aad
     }
 
@@ -493,8 +561,22 @@ pub(crate) fn checked_nonce(
 }
 
 fn parse_slot(kind: u8, body: &[u8], algorithm: Algorithm) -> Result<KeySlot, VaultError> {
+    if kind == SLOT_RECOVERY {
+        if body.len() != RECOVERY_SLOT_LEN {
+            return Err(VaultError::BadHeader);
+        }
+        let mut r = Reader { data: body, pos: 0 };
+        let salt = r.take(SALT_LEN)?.try_into().unwrap();
+        let nonce = checked_nonce(algorithm, r.take(NONCE_LEN)?.try_into().unwrap())?;
+        let wrapped = r.take(WRAPPED_KEY_LEN)?.try_into().unwrap();
+        return Ok(KeySlot::Recovery(RecoverySlot {
+            salt,
+            nonce,
+            wrapped,
+        }));
+    }
     if kind != SLOT_PASSWORD || body.first() != Some(&KDF_ARGON2ID) {
-        // Recovery / ML-KEM / a newer KDF: not usable here, kept as is.
+        // ML-KEM / a newer KDF: not usable here, kept as is.
         return Ok(KeySlot::Other {
             kind,
             body: body.to_vec(),
@@ -532,6 +614,14 @@ fn password_desc(slot: &PasswordSlot) -> Vec<u8> {
     d
 }
 
+/// A recovery slot's body without the wrapped key (part of its AAD).
+fn recovery_desc(slot: &RecoverySlot) -> Vec<u8> {
+    let mut d = Vec::with_capacity(RECOVERY_DESC_LEN);
+    d.extend_from_slice(&slot.salt);
+    d.extend_from_slice(&slot.nonce);
+    d
+}
+
 fn slot_kind_and_body(slot: &KeySlot) -> (u8, Vec<u8>) {
     match slot {
         KeySlot::Password(p) => {
@@ -539,27 +629,70 @@ fn slot_kind_and_body(slot: &KeySlot) -> (u8, Vec<u8>) {
             b.extend_from_slice(&p.wrapped);
             (SLOT_PASSWORD, b)
         }
+        KeySlot::Recovery(r) => {
+            let mut b = recovery_desc(r);
+            b.extend_from_slice(&r.wrapped);
+            (SLOT_RECOVERY, b)
+        }
         KeySlot::Other { kind, body } => (*kind, body.clone()),
+    }
+}
+
+fn derive_password_kek(
+    password: &[u8],
+    salt: &[u8; SALT_LEN],
+    kdf: &KdfParams,
+    keyfile_digest: Option<&[u8; 32]>,
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    let argon_kek =
+        derive_key_with_params(password, salt, kdf).map_err(|_| VaultError::KeyDerivation)?;
+    let Some(kf) = keyfile_digest else {
+        return Ok(argon_kek);
+    };
+    let hk = Hkdf::<Sha256>::new(Some(kf), &*argon_kek);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(KEYFILE_KEK_LABEL, &mut *okm)
+        .expect("32 bytes is always a valid HKDF-SHA256 output length");
+    Ok(okm)
+}
+
+fn derive_recovery_kek(recovery_key: &RecoveryKey, salt: &[u8; SALT_LEN]) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(salt), recovery_key.as_bytes());
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(RECOVERY_SLOT_LABEL, &mut *okm)
+        .expect("32 bytes is always a valid HKDF-SHA256 output length");
+    okm
+}
+
+fn set_require_keyfile_extension(extensions: &mut Vec<Extension>, required: bool) {
+    extensions.retain(|e| e.kind != EXT_REQUIRE_KEYFILE);
+    if required {
+        extensions.push(Extension {
+            kind: EXT_REQUIRE_KEYFILE,
+            value: Vec::new(),
+        });
     }
 }
 
 /// A fresh password slot (fresh salt, fresh nonce) for `master`, sealed
 /// against `header`'s fixed part. Returns the slot; the caller puts it in
 /// place and then re-MACs the header.
-pub(crate) fn new_password_slot(
+pub(crate) fn new_password_slot_with_keyfile(
     header: &Header,
     master: &[u8; 32],
     password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
     kdf: KdfParams,
 ) -> Result<PasswordSlot, VaultError> {
     let salt = generate_salt();
     // Only the first `nonce_len()` bytes are used; the rest stay zero.
     let mut nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce[..header.algorithm.nonce_len()]);
-    password_slot_with(header, master, password, kdf, salt, nonce)
+    password_slot_with_keyfile(header, master, password, keyfile_digest, kdf, salt, nonce)
 }
 
 /// `new_password_slot` with the random parts supplied (tests use this).
+#[cfg_attr(not(test), allow(dead_code))]
 fn password_slot_with(
     header: &Header,
     master: &[u8; 32],
@@ -568,8 +701,19 @@ fn password_slot_with(
     salt: [u8; SALT_LEN],
     nonce: [u8; NONCE_LEN],
 ) -> Result<PasswordSlot, VaultError> {
-    let kek = derive_key_with_params(password, &salt, &kdf) // "key-encrypting key"
-        .map_err(|_| VaultError::KeyDerivation)?;
+    password_slot_with_keyfile(header, master, password, None, kdf, salt, nonce)
+}
+
+fn password_slot_with_keyfile(
+    header: &Header,
+    master: &[u8; 32],
+    password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
+    kdf: KdfParams,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+) -> Result<PasswordSlot, VaultError> {
+    let kek = derive_password_kek(password, &salt, &kdf, keyfile_digest)?;
     let mut slot = PasswordSlot {
         kdf,
         salt,
@@ -589,7 +733,35 @@ fn password_slot_with(
     Ok(slot)
 }
 
-/// A brand-new version-3 header: one password slot, no extensions, MAC.
+fn new_recovery_slot(
+    header: &Header,
+    master: &[u8; 32],
+    recovery_key: &RecoveryKey,
+) -> Result<RecoverySlot, VaultError> {
+    let salt = generate_salt();
+    let mut nonce = [0u8; NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce[..header.algorithm.nonce_len()]);
+    let kek = derive_recovery_kek(recovery_key, &salt);
+    let mut slot = RecoverySlot {
+        salt,
+        nonce,
+        wrapped: [0u8; WRAPPED_KEY_LEN],
+    };
+    let aad = header.recovery_aad(&slot);
+    let wrapped = seal_once(
+        header.algorithm,
+        &kek,
+        &nonce[..header.algorithm.nonce_len()],
+        &aad,
+        master,
+    )
+    .map_err(|_| VaultError::InvalidRecoveryKey)?;
+    slot.wrapped.copy_from_slice(&wrapped);
+    Ok(slot)
+}
+
+/// A brand-new version-3 header: one password slot, optional keyfile extension, MAC.
+#[cfg_attr(not(test), allow(dead_code))]
 fn wrap_master_key(
     algorithm: Algorithm,
     master: &[u8; 32],
@@ -597,8 +769,20 @@ fn wrap_master_key(
     kdf: KdfParams,
     container: ContainerParams,
 ) -> Result<Header, VaultError> {
+    wrap_master_key_with_keyfile(algorithm, master, password, None, kdf, container)
+}
+
+fn wrap_master_key_with_keyfile(
+    algorithm: Algorithm,
+    master: &[u8; 32],
+    password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
+    kdf: KdfParams,
+    container: ContainerParams,
+) -> Result<Header, VaultError> {
     let mut header = empty_header(algorithm, container);
-    let slot = new_password_slot(&header, master, password, kdf)?;
+    set_require_keyfile_extension(&mut header.extensions, keyfile_digest.is_some());
+    let slot = new_password_slot_with_keyfile(&header, master, password, keyfile_digest, kdf)?;
     header.slots.push(KeySlot::Password(slot));
     header.seal(master);
     Ok(header)
@@ -617,17 +801,19 @@ fn empty_header(algorithm: Algorithm, container: ContainerParams) -> Header {
 }
 
 /// `header` as version 3 with its first password slot replaced by a new
-/// wrap of `master` under `password`. Other slots and extensions are kept
-/// (they still wrap or describe the same master key). The MAC is redone.
-pub(crate) fn rewrap_password(
+/// wrap of `master` under `password` (+ optional keyfile). Other slots and
+/// unrelated extensions are kept. The MAC is redone.
+pub(crate) fn rewrap_password_with_keyfile(
     header: &Header,
     master: &[u8; 32],
     password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
     kdf: KdfParams,
 ) -> Result<Header, VaultError> {
     let mut new = header.clone();
     new.version = HEADER_VERSION;
-    let slot = new_password_slot(&new, master, password, kdf)?;
+    set_require_keyfile_extension(&mut new.extensions, keyfile_digest.is_some());
+    let slot = new_password_slot_with_keyfile(&new, master, password, keyfile_digest, kdf)?;
     let first = new
         .slots
         .iter()
@@ -640,6 +826,7 @@ pub(crate) fn rewrap_password(
 
 /// Wraps a master key as a container header. `container` params
 /// go into the authenticated fixed part (capacity is visible; used count is not).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wrap_container_header(
     algorithm: Algorithm,
     master: &[u8; 32],
@@ -647,19 +834,47 @@ pub(crate) fn wrap_container_header(
     kdf: KdfParams,
     container: ContainerParams,
 ) -> Result<Header, VaultError> {
-    wrap_master_key(algorithm, master, password, kdf, container)
+    wrap_master_key_with_keyfile(algorithm, master, password, None, kdf, container)
 }
 
-/// Unlocks a vault: password -> key-encrypting key -> master key, then the
-/// header MAC is checked with that key before it is returned. The returned
-/// key remembers the vault's algorithm.
+pub(crate) fn wrap_container_header_with_keyfile(
+    algorithm: Algorithm,
+    master: &[u8; 32],
+    password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
+    kdf: KdfParams,
+    container: ContainerParams,
+) -> Result<Header, VaultError> {
+    wrap_master_key_with_keyfile(algorithm, master, password, keyfile_digest, kdf, container)
+}
+
+/// Unlocks a vault with password only. Fails with [`VaultError::KeyfileRequired`]
+/// if the vault requires a keyfile 2FA.
 pub fn unlock(header: &Header, password: &[u8]) -> Result<VaultKey, VaultError> {
+    unlock_with_keyfile(header, password, None)
+}
+
+/// Unlocks a vault with password and optional keyfile SHA-256 digest:
+/// `(password, keyfile?) -> KEK -> master key`, then checks the header MAC
+/// before returning the key.
+pub fn unlock_with_keyfile(
+    header: &Header,
+    password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
+) -> Result<VaultKey, VaultError> {
+    if header.requires_keyfile() && keyfile_digest.is_none() {
+        return Err(VaultError::KeyfileRequired);
+    }
     for slot in &header.slots {
         let KeySlot::Password(slot) = slot else {
             continue;
         };
-        let kek = derive_key_with_params(password, &slot.salt, &checked_kdf(slot.kdf)?)
-            .map_err(|_| VaultError::KeyDerivation)?;
+        let kek = derive_password_kek(
+            password,
+            &slot.salt,
+            &checked_kdf(slot.kdf)?,
+            keyfile_digest,
+        )?;
         let nonce = &slot.nonce[..header.algorithm.nonce_len()];
         let Ok(plain) = open_once(
             header.algorithm,
@@ -682,6 +897,104 @@ pub fn unlock(header: &Header, password: &[u8]) -> Result<VaultKey, VaultError> 
     Err(VaultError::WrongPasswordOrCorrupted)
 }
 
+/// Unlocks a vault using its 256-bit Recovery Key (Key Slot Type 2).
+/// Checks the header MAC before returning the master key.
+pub fn unlock_with_recovery_key(
+    header: &Header,
+    recovery_key: &RecoveryKey,
+) -> Result<VaultKey, VaultError> {
+    if !header.has_recovery_key() {
+        return Err(VaultError::NoRecoveryKey);
+    }
+    for slot in &header.slots {
+        let KeySlot::Recovery(slot) = slot else {
+            continue;
+        };
+        let kek = derive_recovery_kek(recovery_key, &slot.salt);
+        let nonce = &slot.nonce[..header.algorithm.nonce_len()];
+        let Ok(plain) = open_once(
+            header.algorithm,
+            &kek,
+            nonce,
+            &header.recovery_aad(slot),
+            &slot.wrapped,
+        ) else {
+            continue;
+        };
+        if plain.len() != 32 {
+            return Err(VaultError::InvalidRecoveryKey);
+        }
+        let mut master = Zeroizing::new([0u8; 32]);
+        master.copy_from_slice(&plain);
+        let key = VaultKey::new(header.algorithm, master);
+        header
+            .verify_mac(&key)
+            .map_err(|_| VaultError::InvalidRecoveryKey)?;
+        return Ok(key);
+    }
+    Err(VaultError::InvalidRecoveryKey)
+}
+
+/// Adds (or rotates) a Recovery Key slot (Key Slot Type 2) on `header`.
+/// Caller must already hold the authentic unlocked `key`. Returns the newly
+/// MAC'd header and the one-time `RecoveryKey`.
+pub fn add_recovery_slot(
+    header: &Header,
+    key: &VaultKey,
+) -> Result<(Header, RecoveryKey), VaultError> {
+    header.verify_mac(key)?;
+    let recovery_key = RecoveryKey::generate();
+    let mut new = header.clone();
+    new.version = HEADER_VERSION;
+    new.slots.retain(|s| !matches!(s, KeySlot::Recovery(_)));
+    if new.slots.len() >= MAX_SLOTS {
+        return Err(VaultError::BadHeader);
+    }
+    let slot = new_recovery_slot(&new, key.master(), &recovery_key)?;
+    new.slots.push(KeySlot::Recovery(slot));
+    new.seal(key.master());
+    Ok((new, recovery_key))
+}
+
+/// Removes any Recovery Key slot (Key Slot Type 2) from `header` and re-MACs it.
+pub fn remove_recovery_slot(header: &Header, key: &VaultKey) -> Result<Header, VaultError> {
+    header.verify_mac(key)?;
+    let mut new = header.clone();
+    new.version = HEADER_VERSION;
+    new.slots.retain(|s| !matches!(s, KeySlot::Recovery(_)));
+    new.seal(key.master());
+    Ok(new)
+}
+
+/// Emergency password (and optional keyfile) reset using a Recovery Key.
+/// Unwraps the master key from Slot 2, re-wraps the password slot under
+/// `(new_password, new_keyfile_digest, kdf)`, optionally drops Slot 2 if
+/// `!keep_recovery`, and returns the new header + unlocked `VaultKey`.
+pub fn reset_password_with_recovery_key(
+    header: &Header,
+    recovery_key: &RecoveryKey,
+    new_password: &[u8],
+    new_keyfile_digest: Option<&[u8; 32]>,
+    new_kdf: Option<KdfParams>,
+    keep_recovery: bool,
+) -> Result<(Header, VaultKey), VaultError> {
+    if !new_password_ok(new_password) {
+        return Err(VaultError::PasswordTooShort);
+    }
+    let kdf = new_kdf.unwrap_or(header.kdf());
+    if new_kdf.is_some() && !crate::kdf::acceptable_for_new(&kdf) {
+        return Err(VaultError::WeakKdf);
+    }
+    let key = unlock_with_recovery_key(header, recovery_key)?;
+    let mut new =
+        rewrap_password_with_keyfile(header, key.master(), new_password, new_keyfile_digest, kdf)?;
+    if !keep_recovery {
+        new.slots.retain(|s| !matches!(s, KeySlot::Recovery(_)));
+        new.seal(key.master());
+    }
+    Ok((new, key))
+}
+
 /// Changes the password by re-wrapping the SAME master key. No file in the
 /// vault needs to be touched, and the algorithm stays the same.
 ///
@@ -696,15 +1009,25 @@ pub fn change_password(
 }
 
 /// `change_password` that can also change the Argon2 strength.
-///
-/// Why here and not in rekey? The Argon2 settings only protect the WRAPPED
-/// master key in vault.pxh. A password change already re-wraps that key with
-/// a new salt, so new settings cost nothing extra: no file is touched.
-/// `None` keeps the current settings. New settings must pass the floors.
 pub fn change_password_with(
     header: &Header,
     old_password: &[u8],
     new_password: &[u8],
+    new_kdf: Option<KdfParams>,
+) -> Result<Header, VaultError> {
+    change_password_with_keyfile(header, old_password, None, new_password, None, new_kdf)
+}
+
+/// `change_password` with full Keyfile 2FA support: authenticates with
+/// `(old_password, old_keyfile_digest)` and re-wraps under
+/// `(new_password, new_keyfile_digest, kdf)` (attaching, changing, or removing
+/// `EXT_REQUIRE_KEYFILE` accordingly).
+pub fn change_password_with_keyfile(
+    header: &Header,
+    old_password: &[u8],
+    old_keyfile_digest: Option<&[u8; 32]>,
+    new_password: &[u8],
+    new_keyfile_digest: Option<&[u8; 32]>,
     new_kdf: Option<KdfParams>,
 ) -> Result<Header, VaultError> {
     // Check the new password first: no point running Argon2 if we'll refuse.
@@ -715,26 +1038,33 @@ pub fn change_password_with(
     if new_kdf.is_some() && !crate::kdf::acceptable_for_new(&kdf) {
         return Err(VaultError::WeakKdf);
     }
-    let key = unlock(header, old_password)?;
-    rewrap_password(header, key.master(), new_password, kdf)
+    let key = unlock_with_keyfile(header, old_password, old_keyfile_digest)?;
+    rewrap_password_with_keyfile(header, key.master(), new_password, new_keyfile_digest, kdf)
 }
 
 /// The header half of `rekey`: unlocks with `password`, then makes a
 /// brand-new random master key and wraps it with the SAME password and a
 /// new salt. Returns the new header plus BOTH keys (old to read, new to
-/// write). Nothing is written to disk here. It can also switch the vault
-/// algorithm and/or Argon2 settings. `None` keeps the current value. New KDF settings must pass
-/// the floors. Container parameters in the header are kept (the live
-/// reserved size still comes from the superblock). Other key slots
-/// (recovery, ML-KEM) wrap the OLD master key, so they are dropped;
-/// extensions are kept.
+/// write). Other key slots (recovery, ML-KEM) wrap the OLD master key, so
+/// they are dropped; extensions (including `EXT_REQUIRE_KEYFILE`) are kept.
 pub fn rekey_header_with(
     header: &Header,
     password: &[u8],
     algorithm: Option<Algorithm>,
     new_kdf: Option<KdfParams>,
 ) -> Result<RekeyKeys, VaultError> {
-    let old = unlock(header, password)?;
+    rekey_header_with_keyfile(header, password, None, algorithm, new_kdf)
+}
+
+/// Like [`rekey_header_with`], supporting Keyfile 2FA vaults.
+pub fn rekey_header_with_keyfile(
+    header: &Header,
+    password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
+    algorithm: Option<Algorithm>,
+    new_kdf: Option<KdfParams>,
+) -> Result<RekeyKeys, VaultError> {
+    let old = unlock_with_keyfile(header, password, keyfile_digest)?;
     let algorithm = algorithm.unwrap_or(header.algorithm);
     let kdf = new_kdf.unwrap_or(header.kdf());
     if new_kdf.is_some() && !crate::kdf::acceptable_for_new(&kdf) {
@@ -744,7 +1074,7 @@ pub fn rekey_header_with(
     OsRng.fill_bytes(&mut *master);
     let mut new_header = empty_header(algorithm, header.container.clone());
     new_header.extensions = header.extensions.clone();
-    let slot = new_password_slot(&new_header, &master, password, kdf)?;
+    let slot = new_password_slot_with_keyfile(&new_header, &master, password, keyfile_digest, kdf)?;
     new_header.slots.push(KeySlot::Password(slot));
     new_header.seal(&master);
     Ok(RekeyKeys {
@@ -955,7 +1285,7 @@ mod tests {
         // password slot still unwraps, but the MAC check refuses.
         let mut added = header.clone();
         added.slots.push(KeySlot::Other {
-            kind: SLOT_RECOVERY,
+            kind: SLOT_MLKEM,
             body: vec![1, 2, 3],
         });
         let added = Header::from_bytes(&added.to_bytes()).unwrap();
@@ -1000,11 +1330,17 @@ mod tests {
         assert_eq!(rk.new_header.slot_count(), 1);
         assert_eq!(rk.new_header.extensions, h.extensions);
 
-        // Critical extension, unknown flag, no password slot: "newer".
-        let crit = with_extension(&header, &master, EXT_CRITICAL | 1, b"x");
+        // Unknown critical extension, unknown flag, no password slot: "newer".
+        let crit = with_extension(&header, &master, EXT_CRITICAL | 0x0042, b"x");
         assert_eq!(
             Header::from_bytes(&crit.to_bytes()),
             Err(VaultError::NewerFeature)
+        );
+        // Defined EXT_REQUIRE_KEYFILE must have an empty value.
+        let bad_kf_ext = with_extension(&header, &master, EXT_REQUIRE_KEYFILE, b"x");
+        assert_eq!(
+            Header::from_bytes(&bad_kf_ext.to_bytes()),
+            Err(VaultError::BadHeader)
         );
         let mut flags = header.to_bytes();
         flags[5] = 1;

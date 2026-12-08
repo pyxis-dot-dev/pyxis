@@ -168,8 +168,14 @@ pub(crate) fn rekey_container(
     recover(dir, lock)?;
 
     let header = store::read_header(dir)?;
-    let keys = vault::rekey_header_with(&header, password, options.algorithm, options.kdf)
-        .map_err(RekeyError::Vault)?;
+    let keys = vault::rekey_header_with_keyfile(
+        &header,
+        password,
+        options.keyfile_digest.as_deref(),
+        options.algorithm,
+        options.kdf,
+    )
+    .map_err(RekeyError::Vault)?;
 
     match prepare_and_commit(dir, &keys, observer, crash_at, lock) {
         Ok(report) => {

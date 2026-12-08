@@ -2,7 +2,7 @@
 
 Pyxis is an encrypted vault. These are the rules it must never break. Each
 rule is checked by property tests (`proptest`) in
-`crates/pyxis-core/src/laws.rs` (Laws 1–13) and
+`crates/pyxis-core/src/laws.rs` (Laws 1–13 & 15) and
 `crates/pyxis-service/src/laws.rs` (Laws 11 & 14): each test states the rule
 once, then `proptest` tries it against many generated inputs (file sizes, keys,
 passwords, names, paths, malformed containers, kinds of damage). If a case
@@ -56,6 +56,7 @@ cryptographic law.
 | 12 | Quick unlock (`PXQU`) binding & tamper | `pyxis-core` | `law12_quick_unlock_binding_and_tamper` |
 | 13 | Crash-safe compaction & page relocation | `pyxis-core` | `law13_compact_relocates_pages_and_survives_crashes` |
 | 14 | Untrusted media, archive & scratch safety | `pyxis-service` | `law14_avi_and_pdf_parsers_never_panic`, `law14_archive_scratch_hides_plaintext_and_detects_tamper` |
+| 15 | Recovery key & keyfile 2FA integrity | `pyxis-core` | `law15_recovery_key_and_keyfile_2fa_integrity` |
 
 ## 1. Round trip
 
@@ -254,6 +255,31 @@ and deletes itself on drop.
 formats in-process. Safe parsing, strict resource caps, and encrypted scratch
 spillover ensure hostile files cannot crash the app or leave decrypted bytes
 on disk.
+
+## 15. Recovery key & keyfile 2FA integrity
+
+**Rule:** across both ciphers (XChaCha20-Poly1305 and AES-256-GCM):
+
+* Every generated 256-bit `RecoveryKey` round-trips cleanly through Crockford
+  Base32 formatting and parsing (case- and separator-insensitive), and any
+  single-character corruption fails checksum verification immediately.
+* A Key Slot Type `2` recovery slot unwraps the exact vault master key for its
+  recovery key, refuses any wrong recovery key, and catches any bit flip inside
+  the slot or header MAC.
+* Emergency reset (`reset_password_with_recovery_key`) works even when the
+  original password and keyfile are unknown, atomically writes the new password
+  slot (with or without a new keyfile), and revokes Slot `2` when
+  `keep_recovery = false`.
+* Full master-key rotation (`rekey`) automatically strips Slot `2` so the old
+  recovery key cannot unlock the rekeyed vault.
+* A keyfile-2FA vault (`EXT_REQUIRE_KEYFILE = 0x8001`) refuses unlocking with
+  no keyfile (`KeyfileRequired`) or any wrong keyfile digest (`WrongPassword`),
+  and succeeds only with both the right password and the exact right keyfile.
+
+**Why:** recovery keys and keyfile 2FA sit directly on the vault's root of
+trust. Any flaw in slot authentication, checksum validation, keyfile mixing, or
+revocation on `rekey` would either lock users out permanently or leave an
+unintended backdoor open.
 
 ## Review rule: plaintext never touches disk
 

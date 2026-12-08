@@ -517,6 +517,29 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     _recomputeMatches(selectCurrent: false);
   }
 
+  Future<void> _copySensitive() async {
+    final text = _textCtrl.text;
+    final sel = _textCtrl.selection;
+    final hasSelection =
+        sel.isValid && !sel.isCollapsed && sel.start >= 0 && sel.end <= text.length;
+    final snippet = hasSelection ? sel.textInside(text) : text;
+    if (snippet.isEmpty) return;
+    await widget.app.secureClipboard.copySensitive(snippet);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            hasSelection
+                ? 'Selection copied — clipboard auto-clears in 30s.'
+                : 'Note copied — clipboard auto-clears in 30s.',
+          ),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+  }
+
   // ---- Build -------------------------------------------------------------
 
   @override
@@ -676,6 +699,11 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                   ),
                 ),
               if (!_loading && _error == null) ...[
+                IconButton(
+                  icon: const PyxisIcon('copy', size: 18),
+                  tooltip: 'Copy (auto-clears in 30s)',
+                  onPressed: () => unawaited(_copySensitive()),
+                ),
                 IconButton(
                   icon: PyxisIcon(
                     'search',

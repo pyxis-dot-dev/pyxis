@@ -796,11 +796,22 @@ class FfiFileProblem {
 class FfiFolderInfo {
   final String path;
   final String kind;
+  final bool requiresKeyfile;
+  final bool hasRecoveryKey;
 
-  const FfiFolderInfo({required this.path, required this.kind});
+  const FfiFolderInfo({
+    required this.path,
+    required this.kind,
+    this.requiresKeyfile = false,
+    this.hasRecoveryKey = false,
+  });
 
   @override
-  int get hashCode => path.hashCode ^ kind.hashCode;
+  int get hashCode =>
+      path.hashCode ^
+      kind.hashCode ^
+      requiresKeyfile.hashCode ^
+      hasRecoveryKey.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -808,7 +819,9 @@ class FfiFolderInfo {
       other is FfiFolderInfo &&
           runtimeType == other.runtimeType &&
           path == other.path &&
-          kind == other.kind;
+          kind == other.kind &&
+          requiresKeyfile == other.requiresKeyfile &&
+          hasRecoveryKey == other.hasRecoveryKey;
 }
 
 class FfiGrowPendingView {
@@ -1789,6 +1802,9 @@ class FfiVaultDetails {
   final int? pageSize;
   final int? nextPageCount;
   final BigInt? nextReservedBytes;
+  final bool hasRecoveryKey;
+  final bool requiresKeyfile;
+  final bool memoryLocked;
 
   const FfiVaultDetails({
     required this.folder,
@@ -1803,6 +1819,9 @@ class FfiVaultDetails {
     this.pageSize,
     this.nextPageCount,
     this.nextReservedBytes,
+    this.hasRecoveryKey = false,
+    this.requiresKeyfile = false,
+    this.memoryLocked = false,
   });
 
   @override
@@ -1818,7 +1837,10 @@ class FfiVaultDetails {
       freePages.hashCode ^
       pageSize.hashCode ^
       nextPageCount.hashCode ^
-      nextReservedBytes.hashCode;
+      nextReservedBytes.hashCode ^
+      hasRecoveryKey.hashCode ^
+      requiresKeyfile.hashCode ^
+      memoryLocked.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1836,7 +1858,10 @@ class FfiVaultDetails {
           freePages == other.freePages &&
           pageSize == other.pageSize &&
           nextPageCount == other.nextPageCount &&
-          nextReservedBytes == other.nextReservedBytes;
+          nextReservedBytes == other.nextReservedBytes &&
+          hasRecoveryKey == other.hasRecoveryKey &&
+          requiresKeyfile == other.requiresKeyfile &&
+          memoryLocked == other.memoryLocked;
 }
 
 class FfiVaultEntry {

@@ -1,25 +1,18 @@
 # Metadata-private storage
 
-**Status: Container storage core is implemented in `pyxis-core`.
-The CLI and desktop app create, unlock, list, import known-size files, export,
-delete, rename, move, copy, change the password (header-only) and view
-images and streamed video, empty folders and tags in a container vault,
-and grow reserved capacity in fixed size buckets (the app asks first
-by default, or grows automatically if that setting is on; the CLI needs
-`--auto-grow` or `pyxis grow`). A crash-safe master-key rekey of every
-container page is implemented. A damaged container can be checked and
-recovered into a new container (`pyxis check`, `pyxis recover`). Shrink/compaction
-is implemented (`pyxis compact`).**
-This document describes the design plus a record of which
-choices the core actually took. External review is still required before
-any production confidence or privacy claims.
+**Status: Implemented and sole vault format.** Container storage (`vault.pxh` + `vault.pxc`) is
+implemented in `pyxis-core` and used across the CLI, desktop app, and Android app — including
+bucketed capacity growth (`grow` / `--auto-grow`), compaction (`compact`), crash-safe master-key
+rekey (`rekey`), integrity checking (`check`), and salvage recovery (`recover`). This document
+describes the design and the tradeoffs the core actually made. External review is still required
+before any production confidence or privacy claims.
 
-Related reading: [FORMAT.md](FORMAT.md) (today's on-disk layout),
-[THREAT_MODEL.md](THREAT_MODEL.md) §2 (what a listing already reveals),
-[ROADMAP.md](../ROADMAP.md) (where this plan is listed).
+Related reading: [FORMAT.md](FORMAT.md) (on-disk layout),
+[THREAT_MODEL.md](THREAT_MODEL.md) §2 (what a listing reveals),
+[ROADMAP.md](../ROADMAP.md) (project status and known limitations).
 
 Pyxis only combines well-reviewed crates (`chacha20poly1305`, `aes-gcm`,
-`hkdf`, `sha2`, `argon2`, `zeroize`). This plan does not invent primitives
+`hkdf`, `sha2`, `argon2`, `zeroize`). This design does not invent primitives
 and does not call for ORAM or other machinery that would hide disk access
 patterns from someone watching the machine while the vault is unlocked.
 
@@ -144,7 +137,7 @@ Padding and reserved dummy pages live **inside** the container (size
 buckets for stored objects, plus filled unused pages so the visible
 size is capacity, not the live count).
 
-**What this would hide** from a single snapshot:
+**What this hides** from a single snapshot:
 
 * The exact live file count, *if* unused pages are reserved and filled.
   The visible number is the **capacity** (how many pages the container
@@ -155,7 +148,7 @@ size is capacity, not the live count).
   bucket).
 * Sidecars of every kind, because they live inside the container.
 
-**What it would still not hide:**
+**What it still does not hide:**
 
 * Capacity, and therefore an upper bound on how much is stored.
 * Growth of the container when reserved slack runs out.

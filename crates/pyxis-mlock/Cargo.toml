@@ -1,0 +1,18 @@
+[package]
+name = "pyxis-mlock"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license.workspace = true
+
+# Narrow, self-contained OS memory-locking crate so `pyxis-core`, `pyxis-cli`,
+# and `pyxis-service` can keep `unsafe_code = "forbid"` workspace-wide.
+
+[dependencies]
+zeroize = "1.9.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }

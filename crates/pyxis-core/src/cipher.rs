@@ -175,27 +175,39 @@ impl fmt::Display for Algorithm {
 /// `VaultKey` (in a log or a panic message) never shows the key.
 pub struct VaultKey {
     algorithm: Algorithm,
-    master: Zeroizing<[u8; 32]>,
+    master: pyxis_mlock::LockedKey32,
 }
 
 impl VaultKey {
     pub fn new(algorithm: Algorithm, master: Zeroizing<[u8; 32]>) -> VaultKey {
-        VaultKey { algorithm, master }
+        VaultKey {
+            algorithm,
+            master: pyxis_mlock::LockedKey32::new(master),
+        }
     }
 
     pub fn algorithm(&self) -> Algorithm {
         self.algorithm
     }
 
+    /// `true` if the OS pinned the master key in non-swappable RAM
+    /// (`mlock` on Unix, `VirtualLock` on Windows).
+    pub fn is_memory_locked(&self) -> bool {
+        self.master.is_locked()
+    }
+
     /// A second copy of the same key. The session keeps one for header-only
     /// password changes; `Container::open` takes another by value.
     pub fn duplicate(&self) -> VaultKey {
-        VaultKey::new(self.algorithm, Zeroizing::new(*self.master()))
+        VaultKey {
+            algorithm: self.algorithm,
+            master: self.master.duplicate(),
+        }
     }
 
     /// The raw master key. Only `pyxis-core` itself needs it.
     pub(crate) fn master(&self) -> &[u8; 32] {
-        &self.master
+        self.master.as_bytes()
     }
 }
 

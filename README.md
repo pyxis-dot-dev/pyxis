@@ -13,7 +13,7 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-8b5cf6?style=flat" alt="License: MIT OR Apache-2.0" /></a>
   <a href="#getting-and-building-pyxis"><img src="https://img.shields.io/badge/rust-2024%20edition-2dd4bf?style=flat&logo=rust&logoColor=white" alt="Rust 2024 edition" /></a>
   <a href="#getting-and-building-pyxis"><img src="https://img.shields.io/badge/flutter-Dart%203.14%2B-38bdf8?style=flat&logo=flutter&logoColor=white" alt="Flutter / Dart 3.14+" /></a>
-  <a href="LAWS.md"><img src="https://img.shields.io/badge/security%20laws-14%20proptest%20invariants-0d9488?style=flat" alt="14 Security Laws" /></a>
+  <a href="LAWS.md"><img src="https://img.shields.io/badge/security%20laws-15%20proptest%20invariants-0d9488?style=flat" alt="15 Security Laws" /></a>
 </p>
 
 <p>
@@ -43,7 +43,7 @@ View photos (with on-demand EXIF/GPS scrubbing), stream video & audio (`libmpv`)
 
 | Pillar | What Pyxis Does |
 | :--- | :--- |
-| **Authenticated Container Vault** | Per-vault **XChaCha20-Poly1305** (default) or **AES-256-GCM** with **Argon2id** key wrapping (`Low`, `Balanced`, `High`, `Paranoid` presets + live hardware timing). Fixed-size authenticated pages in `vault.pxc` padded with real dummy ciphertext; keys wiped on drop via `zeroize`. |
+| **Authenticated Container Vault** | Per-vault **XChaCha20-Poly1305** (default) or **AES-256-GCM** with **Argon2id** key wrapping (`Low`, `Balanced`, `High`, `Paranoid` presets + live hardware timing), optional **Keyfile 2FA**, and strictly opt-in **256-bit Printable Recovery Key** (Header v3 Slot `2`). Fixed-size authenticated pages in `vault.pxc` padded with real dummy ciphertext; master key OS memory-locked (`mlock`/`VirtualLock`) and wiped on drop via `zeroize`; 30 s auto-clearing clipboard. |
 | **Zero-Disk-Plaintext Media & Notes** | In-memory **image viewer** (zoom, pan, rotate, slideshow, pure-Rust **EXIF/GPS scrubber**), direct in-memory **`libmpv` video & audio streaming** (`pyxis://` with docked **audio mini-player**, queue/shuffle/repeat/speed, and `.avi` RIFF pre-validation), pure-Rust **`hayro` PDF reader** (up to **512 MiB** desktop / 64 MiB Android, Page-1 thumbnails, dark invert, text search), and an offline **Text & Markdown editor** with live preview and full-text note search. |
 | **Pure-Rust In-Vault Archives** | Inspect, create, and extract password-protected **`.7z`** (LZMA2 + AES-256, encrypted headers), **`.zip`** (WinZip AES-256), and **`.rar`** (RAR5 AES-256, encrypted headers) right inside the vault. Large payloads spill to ephemeral **XChaCha20-Poly1305** encrypted scratch pages (`0o600`), with Zip-Slip, symlink, and bomb defenses. |
 | **Vault Maintenance & Privacy** | Instant header-only password change (`passwd`), crash-safe master-key rotation (`rekey`), bucketed capacity expansion (`grow` / auto-grow), space reclamation (`compact`), full-container verification (`check`), salvage of authentic entries (`recover`), and an **encrypted duplicate finder** (streaming ephemeral-keyed HMAC-SHA256). |
@@ -70,9 +70,10 @@ flowchart LR
 ```
 
 <details>
-<summary><strong>Project layout (4 Rust crates + Flutter app)</strong></summary>
+<summary><strong>Project layout (5 Rust crates + Flutter app)</strong></summary>
 
-- `crates/pyxis-core` — Cryptography, container format (`vault.pxh` v3 / `vault.pxc`), single-file streaming (`PXSF`), quick-unlock blob (`PXQU`), best-effort wipe, encrypted tags, error codes, and property-test Laws 1–13 (`unsafe_code = "forbid"`).
+- `crates/pyxis-mlock` — Tiny internal OS memory-locking helper (`mlock` on Unix, `VirtualLock` on Windows, zeroize-before-unlock on Drop) keeping `pyxis-core` 100% `unsafe`-free.
+- `crates/pyxis-core` — Cryptography, container format (`vault.pxh` v3 with Keyfile 2FA & Slot `2` Recovery Key / `vault.pxc`), single-file streaming (`PXSF`), quick-unlock blob (`PXQU`), best-effort wipe, encrypted tags, error codes, and property-test Laws 1–13 & 15 (`unsafe_code = "forbid"`).
 - `crates/pyxis-cli` — The `pyxis` command-line tool (`unsafe_code = "forbid"`).
 - `crates/pyxis-service` — UI-agnostic application service layer: sessions, import/export/wipe, media & thumbnail cache, pure-Rust EXIF/GPS scrubber (`exif.rs`), in-vault UTF-8 text/Markdown & full-text search (`text.rs`), pure-Rust `hayro` PDF engine, pure-Rust `.zip`/`.7z`/`.rar` archive manager + encrypted `ArchiveScratch`, `.avi` RIFF pre-validator, encrypted duplicate finder, desktop `ffmpeg` thumbnail loopback server, quick-unlock policy/state, and Laws 11 & 14 (`unsafe_code = "forbid"`).
 - `crates/pyxis-ffi` — Narrow `flutter_rust_bridge` v2 adapter, direct in-memory `libmpv` `mpv_stream_cb_add_ro` C-ABI callbacks (`pyxis://` video & audio), and direct Rust ↔ Kotlin JNI for Android Keystore and SAF file descriptors.
@@ -133,7 +134,7 @@ Requires Android SDK (`compileSdk 36`, `targetSdk 35`, `minSdk 24`), NDK `28.2.1
 # Install the CLI tool (`pyxis`)
 cargo install --path crates/pyxis-cli
 
-# Build the Rust workspace & run all local checks (fmt, clippy, Rust tests + 14 laws, Flutter analyze & test)
+# Build the Rust workspace & run all local checks (fmt, clippy, Rust tests + 15 laws, Flutter analyze & test)
 cargo build --workspace
 ./test.sh --quick                 # Rust + Flutter checks (skips Android cross-check)
 ./test.sh                         # Full suite including Android Rust FFI check
@@ -183,6 +184,14 @@ pyxis tag rename my-vault Beach Sea
 pyxis tag delete my-vault Sea
 pyxis list my-vault --tag sea
 
+# Keyfile 2FA & optional Printable Recovery Key
+pyxis keyfile generate usb.key                    # 64 random bytes (mode 0600 on Unix)
+pyxis create my-vault --keyfile usb.key           # require both password + keyfile
+pyxis --keyfile usb.key list my-vault
+pyxis recovery create my-vault                    # opt-in 256-bit Crockford Base32 recovery key
+pyxis recovery unlock my-vault                    # emergency unlock & password reset
+pyxis recovery remove my-vault
+
 # Passwords, master key rotation, capacity, and integrity
 pyxis passwd my-vault --strength paranoid         # fast header-only re-wrap + new Argon2 strength
 pyxis rekey my-vault                              # new master key, crash-safely re-encrypts all pages
@@ -203,7 +212,7 @@ pyxis decrypt out.pxsf in-copy.jpg
 ## Security Model
 
 - **Password vs. master key:** Files are encrypted under a random 32-byte master key wrapped by your Argon2id KEK inside `vault.pxh`. Changing your password (`passwd`) only re-wraps those 32 bytes; if an old password and old `vault.pxh` may have leaked, run `rekey` to replace the master key and re-encrypt every page.
-- **14 enforced property-test laws:** Every cryptographic, container, path-confinement, quick-unlock, compaction, parser, and encrypted-scratch invariant is continuously checked by `proptest` suites in `pyxis-core` and `pyxis-service` (see [LAWS.md](LAWS.md)).
+- **15 enforced property-test laws:** Every cryptographic, container, path-confinement, quick-unlock, compaction, parser, encrypted-scratch, recovery-key, and keyfile-2FA invariant is continuously checked by `proptest` suites in `pyxis-core` and `pyxis-service` (see [LAWS.md](LAWS.md)).
 - **Best-effort wipe limits:** Deleting originals (`--wipe-originals` or Settings) only touches an original after its vault copy is flushed, decrypted, and verified by length and SHA-256. Symlinks, special files, multi-hard-link files, and files modified mid-import are never wiped. On SSDs, CoW/journaling filesystems, snapshots, and cloud-synced folders, copies can still survive—use full-disk encryption for strong erasure.
 - **Known limitations:** No independent audit; reserved container size (`vault.pxc`), timestamps, algorithm id, and Argon2 parameters (`vault.pxh`) are visible without the password; no whole-container rollback protection; unlocked keys and decoded Flutter/GPU/`libmpv` buffers live in RAM and may reach swap; local malware running as your user is out of scope. See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and [ROADMAP.md](ROADMAP.md) §6 for the full, candid analysis.
 
@@ -220,7 +229,7 @@ pyxis decrypt out.pxsf in-copy.jpg
 | [docs/ANDROID.md](docs/ANDROID.md) | Android rules, sideload vs. Play Store flavors, SDK setup, and APK build instructions |
 | [docs/MOBILE-UI.md](docs/MOBILE-UI.md) | Adaptive Flutter phone layout, gestures, navigation, and media caching |
 | [docs/BIOMETRIC.md](docs/BIOMETRIC.md) | Android 9+ Keystore quick-unlock design, JNI isolation, and policy expiry rules |
-| [LAWS.md](LAWS.md) | The **14 security laws** Pyxis must never break, and the `proptest` suites that enforce them |
+| [LAWS.md](LAWS.md) | The **15 security laws** Pyxis must never break, and the `proptest` suites that enforce them |
 | [SECURITY.md](SECURITY.md) | Private vulnerability reporting policy, scope, and documented non-vulnerabilities |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Local checks (`./test.sh`), GitHub Actions CI, manual release builds, and code/format rules |
 | [ROADMAP.md](ROADMAP.md) | Architecture, shipped vs. planned status, benchmarks, known limitations, and backlog |

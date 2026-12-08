@@ -6,6 +6,7 @@ import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/kdf_text.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/settings/recovery_dialogs.dart';
 
 /// Start screen: Desktop vault/folder picker + Remembered last vault, or
 /// Android vault list + New/Open/Move vault controls.
@@ -480,6 +481,74 @@ class _UnlockScreenState extends State<UnlockScreen> {
                   ),
                   onSubmitted: (_) => _submit(),
                 ),
+                if (folder?.requiresKeyfile == true) ...[
+                  const SizedBox(height: 12),
+                  ListenableBuilder(
+                    listenable: c,
+                    builder: (_, _) => Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: p.panel,
+                        border: Border.all(
+                          color: c.pendingKeyfileName != null
+                              ? p.accent.withValues(alpha: 0.6)
+                              : p.warning.withValues(alpha: 0.55),
+                        ),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              PyxisIcon(
+                                'shield-check',
+                                size: 16,
+                                color: c.pendingKeyfileName != null
+                                    ? p.accent
+                                    : p.warning,
+                              ),
+                              const SizedBox(width: 6),
+                              const Text(
+                                'Keyfile required (2FA)',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'This vault requires both your password and its keyfile.',
+                            style: TextStyle(color: p.muted, fontSize: 12),
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              OutlinedButton(
+                                onPressed: c.busy
+                                    ? null
+                                    : () => unawaited(c.pickKeyfile()),
+                                child: const Text('Choose keyfile…'),
+                              ),
+                              if (c.pendingKeyfileName != null)
+                                InputChip(
+                                  label: Text(c.pendingKeyfileName!),
+                                  onDeleted: c.busy
+                                      ? null
+                                      : () => unawaited(c.clearPendingKeyfile()),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 14),
                 FilledButton(
                   onPressed: c.busy ? null : _submit,
@@ -497,6 +566,18 @@ class _UnlockScreenState extends State<UnlockScreen> {
                 if (c.error != null) ...[
                   const SizedBox(height: 14),
                   PyxisErrorBanner(error: c.error!, onDismiss: c.clearError),
+                ],
+                if (folder?.hasRecoveryKey == true) ...[
+                  const SizedBox(height: 14),
+                  OutlinedButton.icon(
+                    onPressed: c.busy
+                        ? null
+                        : () => unawaited(
+                            showRecoveryKeyUnlockDialog(context, app: c),
+                          ),
+                    icon: const PyxisIcon('shield-check', size: 16),
+                    label: const Text('Unlock with Recovery Key…'),
+                  ),
                 ],
                 if (widget.onOpenRecover != null) ...[
                   const SizedBox(height: 18),
@@ -746,6 +827,78 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                   estimatesMs: c.kdfEstimatesMs,
                   enabled: !c.busy,
                   onChanged: (v) => setState(() => _strength = v),
+                ),
+                const SizedBox(height: 16),
+                ListenableBuilder(
+                  listenable: c,
+                  builder: (_, _) => Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: p.panel,
+                      border: Border.all(
+                        color: c.pendingKeyfileName != null
+                            ? p.accent.withValues(alpha: 0.6)
+                            : p.line,
+                      ),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            PyxisIcon(
+                              'shield-check',
+                              size: 16,
+                              color: c.pendingKeyfileName != null
+                                  ? p.accent
+                                  : p.muted,
+                            ),
+                            const SizedBox(width: 6),
+                            const Text(
+                              'Optional Keyfile 2FA',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Require a separate file (for example on a USB stick) in addition to your password. Back up your keyfile safely — losing it without a recovery key means permanent loss of access.',
+                          style: TextStyle(color: p.muted, fontSize: 12),
+                        ),
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            OutlinedButton(
+                              onPressed: c.busy
+                                  ? null
+                                  : () => unawaited(c.pickKeyfile()),
+                              child: const Text('Pick keyfile…'),
+                            ),
+                            OutlinedButton(
+                              onPressed: c.busy
+                                  ? null
+                                  : () => unawaited(c.generateKeyfile()),
+                              child: const Text('Generate keyfile…'),
+                            ),
+                            if (c.pendingKeyfileName != null)
+                              InputChip(
+                                label: Text(c.pendingKeyfileName!),
+                                onDeleted: c.busy
+                                    ? null
+                                    : () => unawaited(c.clearPendingKeyfile()),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
                 if (_localError != null) ...[
                   const SizedBox(height: 12),

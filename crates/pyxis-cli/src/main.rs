@@ -27,6 +27,11 @@ struct Cli {
     #[arg(long, global = true)]
     password_stdin: bool,
 
+    /// Optional keyfile for Keyfile 2FA vaults (hashed with SHA-256 and mixed
+    /// into the password KEK via HKDF-SHA256).
+    #[arg(long, global = true)]
+    keyfile: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -270,6 +275,40 @@ enum Command {
         #[command(subcommand)]
         action: TagAction,
     },
+    /// Keyfile 2FA utilities (generate a random 64-byte keyfile).
+    Keyfile {
+        #[command(subcommand)]
+        action: KeyfileAction,
+    },
+    /// Printable 256-bit Recovery Key (Header v3 Key Slot Type 2, opt-in):
+    /// create/rotate, remove, or perform an emergency password reset.
+    Recovery {
+        #[command(subcommand)]
+        action: RecoveryAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum KeyfileAction {
+    /// Generate a fresh 64-byte CSPRNG keyfile at OUTPUT (never overwrites).
+    Generate { output: PathBuf },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RecoveryAction {
+    /// Create (or rotate) a 256-bit Recovery Key slot on the vault.
+    Create { dir: PathBuf },
+    /// Remove any Recovery Key slot from the vault header.
+    Remove { dir: PathBuf },
+    /// Emergency password reset using a Recovery Key (resets password and
+    /// optionally attaches `--keyfile`, or clears keyfile 2FA if omitted).
+    Unlock {
+        dir: PathBuf,
+        /// Keep the Recovery Key slot active after resetting the password
+        /// (off by default: revokes the used Recovery Key).
+        #[arg(long)]
+        keep_recovery: bool,
+    },
 }
 
 /// `pyxis tag ...`. NAMES are vault names as shown by `list`; a folder
@@ -393,7 +432,14 @@ fn error_text(e: &(dyn Error + 'static)) -> String {
 }
 
 fn run(cli: Cli) -> CliResult {
-    let mut pw = Passwords::new(cli.password_stdin);
+    let keyfile_digest = match cli.keyfile.as_deref() {
+        Some(path) => Some(
+            pyxis_core::recovery::keyfile_digest_path(path)
+                .map_err(|e| context(format!("couldn't read keyfile {}", path.display()), e))?,
+        ),
+        None => None,
+    };
+    let mut pw = Passwords::new(cli.password_stdin, keyfile_digest);
     let pw = &mut pw;
     // `match` runs the branch that matches which variant we got.
     match cli.command {
@@ -522,6 +568,16 @@ fn run(cli: Cli) -> CliResult {
             let unlocked = unlock_vault(pw, dir)?;
             container_cli::tag(action, unlocked)
         }
+        Command::Keyfile { action } => match action {
+            KeyfileAction::Generate { output } => generate_keyfile_cmd(&output),
+        },
+        Command::Recovery { action } => match action {
+            RecoveryAction::Create { dir } => recovery_create(pw, &dir),
+            RecoveryAction::Remove { dir } => recovery_remove(pw, &dir),
+            RecoveryAction::Unlock { dir, keep_recovery } => {
+                recovery_unlock(pw, &dir, keep_recovery)
+            }
+        },
     }
 }
 
@@ -663,12 +719,15 @@ fn change_password(pw: &mut Passwords, dir: &Path, strength: Option<Strength>) -
     let old = pw.read("Current password: ")?;
     let new = pw.read_new()?;
     check_new_password(new.as_bytes())?;
+    let kf = pw.keyfile_digest();
     // The Argon2 settings only protect the wrapped master key in vault.pxh,
     // which a password change rewrites anyway: changing them here is free.
-    let new_header = vault::change_password_with(
+    let new_header = vault::change_password_with_keyfile(
         &header,
         old.as_bytes(),
+        kf,
         new.as_bytes(),
+        kf,
         strength.map(Strength::params),
     )?;
 
@@ -703,10 +762,26 @@ fn rekey_vault(pw: &mut Passwords, dir: &Path) -> CliResult {
     let started = std::time::Instant::now();
     // The bar is made once we know the total (the first progress call).
     let mut bar: Option<ProgressBar> = None;
-    let result = rekey::rekey(dir, password.as_bytes(), &mut |done, total| {
-        bar.get_or_insert_with(|| progress_bar(total, "Re-encrypting"))
-            .set_position(done);
-    });
+    let lock = store::VaultLock::try_exclusive(dir)?.ok_or(rekey::RekeyError::Busy)?;
+    let opts = rekey::RekeyOptions {
+        keyfile_digest: pw.keyfile_digest().map(|d| Zeroizing::new(*d)),
+        ..rekey::RekeyOptions::default()
+    };
+    struct CliRekeyObserver<'a>(&'a mut Option<ProgressBar>);
+    impl rekey::RekeyObserver for CliRekeyObserver<'_> {
+        fn progress(&mut self, done: u64, total: u64) {
+            self.0
+                .get_or_insert_with(|| progress_bar(total, "Re-encrypting"))
+                .set_position(done);
+        }
+    }
+    let result = rekey::rekey_with_held_options(
+        &lock,
+        dir,
+        password.as_bytes(),
+        &opts,
+        &mut CliRekeyObserver(&mut bar),
+    );
     if let Some(bar) = bar {
         bar.finish_and_clear();
     }
@@ -736,6 +811,79 @@ struct Unlocked {
     header: vault::Header,
 }
 
+fn generate_keyfile_cmd(output: &Path) -> CliResult {
+    let bytes = pyxis_core::recovery::generate_keyfile_bytes();
+    let mut out = create_new_file(output)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = out.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    out.write_all(&*bytes)?;
+    out.sync_all()?;
+    println!(
+        "Generated 64-byte random keyfile at {}. Keep a backup in a safe place (e.g. USB drive).",
+        output.display()
+    );
+    Ok(())
+}
+
+fn recovery_create(pw: &mut Passwords, dir: &Path) -> CliResult {
+    let unlocked = unlock_vault(pw, dir)?;
+    let (new_header, rec_key) = vault::add_recovery_slot(&unlocked.header, &unlocked.key)?;
+    store::write_header_atomic(dir, &new_header)?;
+    let formatted = rec_key.to_formatted();
+    println!("{}", *formatted);
+    eprintln!(
+        "Warning: shown ONCE only. Write or print this recovery key and store it physically \
+         (safe / deposit box). Never store it inside or next to the vault. Running `pyxis rekey` \
+         revokes this recovery key."
+    );
+    Ok(())
+}
+
+fn recovery_remove(pw: &mut Passwords, dir: &Path) -> CliResult {
+    let unlocked = unlock_vault(pw, dir)?;
+    if !unlocked.header.has_recovery_key() {
+        println!("This vault does not have a recovery key enabled.");
+        return Ok(());
+    }
+    let new_header = vault::remove_recovery_slot(&unlocked.header, &unlocked.key)?;
+    store::write_header_atomic(dir, &new_header)?;
+    println!(
+        "Recovery key removed from vault.pxh. Run `pyxis rekey {}` if an older header copy may exist.",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn recovery_unlock(pw: &mut Passwords, dir: &Path, keep_recovery: bool) -> CliResult {
+    let (_lock, header) = store::open_exclusive(dir)?;
+    let rec_str = pw.read("Recovery key: ")?;
+    let rec_key = pyxis_core::recovery::RecoveryKey::parse(&rec_str)
+        .map_err(|_| vault::VaultError::InvalidRecoveryKey)?;
+    let new_password = pw.read_new()?;
+    check_new_password(new_password.as_bytes())?;
+    let (new_header, _key) = vault::reset_password_with_recovery_key(
+        &header,
+        &rec_key,
+        new_password.as_bytes(),
+        pw.keyfile_digest(),
+        None,
+        keep_recovery,
+    )?;
+    store::write_header_atomic(dir, &new_header)?;
+    println!(
+        "Password reset using recovery key. Recovery key is now {}.",
+        if keep_recovery {
+            "still active"
+        } else {
+            "revoked"
+        }
+    );
+    Ok(())
+}
+
 /// Reads the header and asks for the password. Argon2 runs exactly once here;
 /// everything after this uses the master key, which is fast. The returned
 /// `VaultKey` also knows the vault's algorithm, so every later call picks the
@@ -746,7 +894,7 @@ fn unlock_vault(pw: &mut Passwords, dir: &Path) -> Result<Unlocked, Box<dyn Erro
     // never waits on the lock.
     let (lock, header) = store::open_exclusive(dir)?;
     let password = pw.read("Password: ")?;
-    let key = vault::unlock(&header, password.as_bytes())?;
+    let key = vault::unlock_with_keyfile(&header, password.as_bytes(), pw.keyfile_digest())?;
     Ok(Unlocked {
         key,
         _lock: lock,
@@ -762,11 +910,19 @@ fn unlock_vault(pw: &mut Passwords, dir: &Path) -> Result<Unlocked, Box<dyn Erro
 /// A pipe is only readable by this process.
 struct Passwords {
     from_stdin: bool,
+    keyfile_digest: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl Passwords {
-    fn new(from_stdin: bool) -> Self {
-        Passwords { from_stdin }
+    fn new(from_stdin: bool, keyfile_digest: Option<Zeroizing<[u8; 32]>>) -> Self {
+        Passwords {
+            from_stdin,
+            keyfile_digest,
+        }
+    }
+
+    fn keyfile_digest(&self) -> Option<&[u8; 32]> {
+        self.keyfile_digest.as_deref()
     }
 
     /// Asks for a password without echoing it, and wipes it from memory

@@ -25,7 +25,7 @@ For an overview, start with the [README](README.md).
 
 ### Non-goals (for now)
 
-- No cloud sync or accounts. The vault is just a folder you can sync yourself.
+- No built-in cloud sync or accounts. Pyxis stays 100% offline; the vault is just a folder you can sync yourself.
 - No hand-rolled crypto. Pyxis only combines well-reviewed crates.
 - Not claiming protection against malware running as your user or someone watching your screen.
 
@@ -41,7 +41,7 @@ For an overview, start with the [README](README.md).
 | Key design | Random 32-byte master key wrapped by a password-derived KEK | Changing the password re-wraps 32 bytes instead of re-encrypting everything |
 | Storage format | Authenticated fixed-size container pages (`vault.pxc`) + header v3 (`vault.pxh`) | Hides file count & individual sizes; streaming random access; tamper detection |
 | UI & bridge | **Flutter** (`app/`, Dart `^3.14.2`) + `flutter_rust_bridge` v2 (`pyxis-ffi`) + `media_kit` (`libmpv`) | Native desktop & Android UI, zero WebView quirks, direct in-memory video callbacks |
-| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`; narrow `unsafe` only in `pyxis-ffi` C-ABI/JNI; Clippy `-D warnings`; `rustfmt`; 14 property-test laws | Minimizes memory-safety attack surface while keeping zero-copy C/JNI interop |
+| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`; narrow `unsafe` only in `pyxis-mlock` (OS `mlock`/`VirtualLock`) and `pyxis-ffi` (C-ABI/JNI); Clippy `-D warnings`; `rustfmt`; 15 property-test laws | Minimizes memory-safety attack surface while keeping OS key locking and zero-copy C/JNI interop |
 
 ---
 
@@ -50,13 +50,15 @@ For an overview, start with the [README](README.md).
 ```text
 pyxis/
   crates/
+    pyxis-mlock/        tiny OS memory-lock helper (mlock/VirtualLock + zeroize-before-unlock for 32-byte keys)
     pyxis-core/         cryptography + container format (no UI, unsafe_code = "forbid")
       lib.rs            Argon2id key derivation, single-blob encrypt/decrypt
-      vault.rs          header v3 (key slots, TLV extensions, header MAC), algorithms, clean_entry_path (incl. BiDi rejection)
+      vault.rs          header v3 (password & recovery Slot 2, EXT_REQUIRE_KEYFILE 0x8001, header MAC), algorithms, clean_entry_path
+      recovery.rs       256-bit Crockford Base32 Recovery Key (+ 24-bit checksum) & streaming SHA-256 keyfile digest
       chunked.rs        chunked authenticated stream, random access reader
       container.rs      authenticated fixed-size page container (vault.pxc), superblocks, index, CRUD, add_batch
       container/        grow, compact, mutate, plan, recover, rekey, tests
-      laws.rs           property tests for Laws 1-13 (LAWS.md)
+      laws.rs           property tests for Laws 1-13 & 15 (LAWS.md)
       store.rs          folder layout on disk (vault.pxh, vault.pxc, .pyxis.lock), atomic writes
       cipher.rs         algorithms (XChaCha20-Poly1305 / AES-256-GCM), master key, HKDF subkeys
       ops.rs            file-manager operations: conflicts, move/copy planning, folder markers
@@ -75,6 +77,7 @@ pyxis/
       files.rs          file-manager commands (fm_check / fm_apply / fm_undo / fm_mkdir / fm_delete / fm_export)
       config.rs         settings.json (auto-lock, remember last vault, container grow, wipe/delete)
       panel.rs          Settings, change password, rekey, grow/compact, OS drag-and-drop
+      security.rs       Phase 3 Recovery Key create/remove/emergency unlock & Keyfile 2FA session management
       errors.rs         AppError {code, message, hint, detail}
       tagcmds.rs        tag commands (tags_add / tags_remove / tags_rename / tags_delete)
       strength.rs       Argon2 presets and off-thread benchmark
@@ -184,11 +187,21 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 - ✅ Plain-language errors with stable codes (`problem.rs`), minimum 8-character rule for new
   passwords (`MIN_PASSWORD_CHARS`), and Unicode BiDi/invisible-character rejection in
   `clean_entry_path`.
+- ✅ **Printable 256-bit Recovery Key (Header v3 Slot `2`, strictly opt-in):** Crockford Base32 +
+  24-bit `pyxis/v1/recovery-checksum`, HKDF `pyxis/v1/recovery-slot`, emergency unlock bypassing
+  both forgotten password and lost keyfile, automatic slot revocation on `rekey`, enforced by Law 15.
+- ✅ **Optional Keyfile Second Factor (Password + Keyfile 2FA):** streaming `SHA-256(keyfile)` mixed
+  via `HKDF-SHA256(..., info = "pyxis/v1/keyfile-kek")`, authenticated critical header TLV flag
+  `EXT_REQUIRE_KEYFILE = 0x8001`.
+- ✅ **Best-effort OS Master-Key Memory Locking (`crates/pyxis-mlock`):** heap-pinned 32-byte
+  `VaultKey` locked via `mlock` (Unix) / `VirtualLock` (Windows), zeroized before unlocking on Drop,
+  while keeping `unsafe_code = "forbid"` across `pyxis-core`, `pyxis-service`, and `pyxis-cli`.
 
 #### Command line (`crates/pyxis-cli`)
 
-- ✅ `create` (`--algorithm`, `--strength`, `--pages`, `--page-size`), `info`, `add`
-  (`--wipe-originals`, `--auto-grow`), `list` (`--tag`), `extract`, `export`, `mkdir`, `mv`
+- ✅ `create` (`--algorithm`, `--strength`, `--pages`, `--page-size`), `info` (shows Keyfile 2FA &
+  Recovery Key status), global `--keyfile <PATH>`, `keyfile generate`, `recovery create|remove|unlock`,
+  `add` (`--wipe-originals`, `--auto-grow`), `list` (`--tag`), `extract`, `export`, `mkdir`, `mv`
   (`--auto-grow`), `cp` (`--auto-grow`), `rm`, `tag` (`add`/`remove`/`list`/`rename`/`delete`),
   `passwd` (`--strength`), `rekey`, `grow`, `compact`, `check`, `recover`, `encrypt`, `decrypt`;
   progress bars; `--password-stdin` for scripts.
@@ -246,11 +259,14 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   move/rename, safe export, and vault-wide tag add/remove/rename/delete.
 - ✅ **Settings, lock safety & container tools:** auto-lock (`IdleController`), optional lock on
   minimize/background, automatic route-popping on lock (`popUntil` clears viewers, settings, and
-  dialogs), optional "Remember last vault" (path only in `settings.json`, mode `0600`), container
-  growth preference, Vault Info & Maintenance (`Grow`, `Compact`, `Check`, `Recover`, and
-  **Encrypted Duplicate Finder** using size pre-filter + streaming ephemeral-keyed `HMAC-SHA256`),
-  change password (with optional rekey), standalone rekey, optional best-effort wipe, and in-memory
-  Diagnostics log.
+  dialogs), **30-second auto-clearing clipboard** (`SecureClipboardController`, wiped immediately on
+  Lock, wired into Recovery Key reveal and Text/Markdown editor), **Recovery Key** one-time reveal &
+  emergency unlock dialogs, **Keyfile 2FA** controls on Create/Unlock/Settings, live master-key
+  `mlock`/`VirtualLock` status in About Pyxis, optional "Remember last vault" (path only in
+  `settings.json`, mode `0600`), container growth preference, Vault Info & Maintenance (`Grow`,
+  `Compact`, `Check`, `Recover`, and **Encrypted Duplicate Finder** using size pre-filter +
+  streaming ephemeral-keyed `HMAC-SHA256`), change password (with optional rekey), standalone rekey,
+  optional best-effort wipe, and in-memory Diagnostics log.
 
 #### Android (🧪 experimental; [docs/ANDROID.md](docs/ANDROID.md))
 
@@ -271,12 +287,12 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 
 #### Testing and CI
 
-- ✅ **537 Rust tests** across `pyxis-core`, `pyxis-cli`, `pyxis-service`, and `pyxis-ffi`, including
-  all **14 property-test laws** in [LAWS.md](LAWS.md) (`proptest`, configurable via
+- ✅ **Rust test suite** across `pyxis-mlock`, `pyxis-core`, `pyxis-cli`, `pyxis-service`, and `pyxis-ffi`, including
+  all **15 property-test laws** in [LAWS.md](LAWS.md) (`proptest`, configurable via
   `PYXIS_LAWS_CASES`), `format_doc` spec-contract tests, crash-recovery simulations, hostile
-  ZIP/7z/RAR/AVI/PDF tests, EXIF scrubber, full-text note search, encrypted duplicate finder, and
-  C-ABI null/tamper/use-after-drop tests for `mpv_stream.rs`.
-- ✅ **Flutter test suite** (`app/test/`): `flutter analyze` + 77 widget, controller, static security
+  ZIP/7z/RAR/AVI/PDF tests, EXIF scrubber, full-text note search, encrypted duplicate finder,
+  Recovery Key + Keyfile 2FA E2E tests, and C-ABI null/tamper/use-after-drop tests for `mpv_stream.rs`.
+- ✅ **Flutter test suite** (`app/test/`): `flutter analyze` + widget, controller, static security
   & theme invariant (`security_and_invariants_test.dart`), PDF/archive/text/audio/EXIF/duplicate UI,
   media pipeline, and live-FFI round-trip tests (`ffi_roundtrip_test.dart`, auto-detecting
   `libpyxis_ffi.so` when `PYXIS_FFI_LIB` is unset).
@@ -305,39 +321,45 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 | :--- | :--- | :--- |
 | **Phase 1 — Polish & Quick Wins** | AMOLED & 4 WCAG AAA accent presets · `Ctrl+K` Command Palette · Desktop browser shortcuts · Hero gallery transitions · Mobile bottom sheets & haptics · Auto-detect `libpyxis_ffi.so` in `flutter test` | ✅ Completed |
 | **Phase 2 — Complete Media, Search & Privacy** | In-Vault Audio Player (mini-player + `pyxis://`) · Desktop right-click context menus · Full-text search across notes/Markdown · Pure-Rust EXIF/GPS privacy scrubber · Encrypted duplicate finder | ✅ Completed |
-| **Phase 3 — Cryptographic Superpowers** | Printable 256-bit Recovery Key (Header v3 Slot `2` + Law 15) · Optional Keyfile 2FA · Master-key `mlock`/`VirtualLock` + 30 s auto-clearing clipboard | ⬜ Planned |
-| **Phase 4 — Sync & Resilience** | Sync-Conflict Vault Merger · One-Click Verified Encrypted Backup · Multi-step Session Undo/Redo (`Ctrl+Z`/`Ctrl+Shift+Z`) · Drag-to-Move onto folders & sidebar · Opt-in Strip EXIF on Import | ⬜ Planned |
-| **Phase 5 — Moonshots** | Android Direct-to-Vault Camera & Voice Memo Capture (zero `/DCIM`/MediaStore leak) · Post-Quantum Hybrid Sharing (Header v3 Slot `3`, ML-KEM-768 + X25519) | ⬜ Planned |
+| **Phase 3 — Cryptographic Superpowers** | Printable 256-bit Recovery Key (Header v3 Slot `2` + Law 15) · Optional Keyfile 2FA · Master-key `mlock`/`VirtualLock` + 30 s auto-clearing clipboard | ✅ Completed |
+| **Phase 4 — Resilience & Workflow** | One-Click Verified Encrypted Backup · Multi-step Session Undo/Redo (`Ctrl+Z`/`Ctrl+Shift+Z`) · Drag-to-Move onto folders & sidebar · Opt-in Strip EXIF on Import | ⬜ Planned |
+| **Phase 5 — Cloud-Friendly Sync** | Cloud-Friendly Sharded Container (`shards/` for Google Drive / OneDrive / Nextcloud / iCloud) · Sync-Conflict Vault Merger | ⬜ Planned |
+| **Phase 6 — Moonshots** | Android Direct-to-Vault Camera & Voice Memo Capture (zero `/DCIM`/MediaStore leak) · Post-Quantum Hybrid Sharing (Header v3 Slot `3`, ML-KEM-768 + X25519) | ⬜ Planned |
 
-#### Phase 3 — Cryptographic Superpowers ⬜
+#### Phase 3 — Cryptographic Superpowers ✅
 
-- ⬜ **Printable 256-bit Recovery Key (Header v3 Key Slot Type `2`):**
-  - Generate a random 256-bit recovery secret formatted as 8 checksummed Crockford Base32 groups
-    (`PYXIS-XXXX-XXXX-...`, ~52 readable chars, immune to `0/O` & `1/I/L` confusion).
-  - Wrap the 32-byte master key in Key Slot Type `2` using the vault's AEAD + HKDF label
-    `pyxis/v1/recovery-slot`, authenticated by the header HMAC.
-  - Support `unlock_with_recovery_key` (prompting immediately to set a new password via header-only
-    password change), automatic slot invalidation on `rekey`, one-time reveal + offline printable
-    view in **Settings → Security**, and **Law 15** verifying tamper detection, wrong-key refusal,
-    and revocation on `rekey`.
-- ⬜ **Optional Keyfile Second Factor (Password + Keyfile):**
-  - Mix `HKDF-SHA256(ikm = argon2_kek, salt = SHA256(keyfile_bytes), info = "pyxis/v1/keyfile-kek")`
-    when a keyfile is attached, recording a non-secret header TLV flag (`require_keyfile = true`) so
-    Pyxis gives a clear unlock hint without revealing which file it is.
-  - Supports keeping a keyfile on a USB drive, microSD card, or separate device.
-- ⬜ **Master-Key `mlock` / `VirtualLock` & Auto-Clearing Clipboard:**
-  - Best-effort OS memory locking (`mlock` on Unix, `VirtualLock` on Windows) for the 32-byte
-    `VaultKey` so the OS avoids swapping master-key pages to disk.
-  - Optional 30-second clipboard auto-clear whenever a Recovery Key or sensitive text is copied.
+- ✅ **Printable 256-bit Recovery Key (Header v3 Key Slot Type `2`):**
+  - Strictly opt-in 256-bit random recovery secret formatted as 14 Crockford Base32 groups with a
+    24-bit `pyxis/v1/recovery-checksum` (`PYXIS-XXXX-XXXX-...`, immune to `0/O` & `1/I/L` confusion).
+  - Wraps the 32-byte master key in Key Slot Type `2` using the vault's AEAD + HKDF label
+    `pyxis/v1/recovery-slot`, authenticated by the header MAC.
+  - Supports `unlock_with_recovery_key` (bypassing both forgotten password and lost keyfile and
+    atomically setting a new password), automatic slot revocation on `rekey`, one-time reveal +
+    emergency unlock dialogs in Flutter, `pyxis recovery create|remove|unlock` in CLI, and **Law 15**
+    verifying tamper detection, wrong-key refusal, and revocation on `rekey`.
+- ✅ **Optional Keyfile Second Factor (Password + Keyfile):**
+  - Mixes `HKDF-SHA256(ikm = argon2_kek, salt = SHA256(keyfile_bytes), info = "pyxis/v1/keyfile-kek")`
+    when a keyfile is attached, recording the critical header TLV flag `EXT_REQUIRE_KEYFILE = 0x8001`
+    (0-byte value) so Pyxis gives a clear unlock hint without revealing which file it is.
+  - Supported across Create / Unlock / Settings UI and CLI (`--keyfile`, `pyxis keyfile generate`).
+- ✅ **Master-Key `mlock` / `VirtualLock` & Auto-Clearing Clipboard:**
+  - Best-effort OS memory locking (`crates/pyxis-mlock`: `mlock` on Unix, `VirtualLock` on Windows,
+    zeroized before unlocking on Drop) for the 32-byte `VaultKey` with live status in Settings → About.
+  - 30-second auto-clearing clipboard (`SecureClipboardController`, wiped immediately on Lock) for
+    Recovery Key copies and Text/Markdown editor secure copies.
 
-#### Phase 4 — Sync & Resilience ⬜
+#### Immediate Follow-Ups & Known Bugs ⬜
 
-- ⬜ **Sync-Conflict Vault Merger (Syncthing / Nextcloud / USB friendly):**
-  - Detect sibling conflict containers (`*.sync-conflict-*.pxc`) or allow selecting a second vault.
-  - Unlock both containers strictly in RAM, diff entries, folders, and tags using sizes & keyed
-    content hashes, and present a guided **Merge Vaults** UI (keep both / keep newer / keep left or
-    right) that commits missing/chosen files cleanly into the primary vault with zero plaintext on
-    disk.
+- ⬜ **Fix in-vault audio playback protocol error:** Playing audio files currently fails with
+  *"the protocol is either unsupported, or was disabled at compile time"* (check `pyxis://`
+  `mpv_stream_cb_add_ro` protocol registration / `audio_controller.dart` `libmpv` player attach).
+- ⬜ **Keyfile 2FA optional Rekey checkbox:** Add an **"Also replace master key (Rekey)"** checkbox
+  with a short explainer on the Settings **Keyfile Second Factor (2FA)** card (matching **Change
+  password**), so users replacing or adding a keyfile on a vault with older `vault.pxh` backups can
+  rotate the master key in one step.
+
+#### Phase 4 — Resilience & Workflow ⬜
+
 - ⬜ **One-Click Verified Encrypted Backup:**
   - Copy an encrypted vault snapshot (`vault.pxh` + `vault.pxc`) to a chosen backup folder/USB drive
     with byte-for-byte hash verification, progress, and cancel — without decrypting a single byte.
@@ -351,7 +373,27 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   - Settings toggle to automatically run the pure-Rust EXIF scrubber (`exif.rs`) on imported
     JPEG/PNG/WebP photos before encrypting them into `vault.pxc`.
 
-#### Phase 5 — Moonshots ⬜
+#### Phase 5 — Cloud-Friendly Sync ⬜
+
+- ⬜ **Cloud-Friendly Sharded Container (Google Drive / OneDrive / Nextcloud / iCloud friendly):**
+  - Keep Pyxis **100% offline** (zero `INTERNET` permission on Android; users sync the vault folder
+    with Google Drive for Desktop, rclone, FolderSync, Nextcloud, or Syncthing).
+  - Introduce a `PageStore` storage backend trait in `pyxis-core` so vaults can optionally use a
+    **sharded layout** (`vault.pxh` + `superblock.pxs` + fixed-size 16–32 MiB padded `shards/*.pxs`
+    — or immutable append-only packfiles) instead of monolithic `vault.pxc`.
+  - Editing a note or adding a photo only rewrites 1–2 shards instead of forcing cloud providers to
+    re-upload the entire vault, while keeping file count, names, folder structure, and exact file
+    sizes hidden inside padded fixed-size shards.
+  - Detect mid-sync partial uploads cleanly (via authenticated shard digests / superblock fallback)
+    so non-atomic cloud sync can never cause silent corruption.
+- ⬜ **Sync-Conflict Vault Merger (Syncthing / Nextcloud / USB friendly):**
+  - Detect sibling conflict containers (`*.sync-conflict-*.pxc`) or allow selecting a second vault.
+  - Unlock both containers strictly in RAM, diff entries, folders, and tags using sizes & keyed
+    content hashes, and present a guided **Merge Vaults** UI (keep both / keep newer / keep left or
+    right) that commits missing/chosen files cleanly into the primary vault with zero plaintext on
+    disk.
+
+#### Phase 6 — Moonshots ⬜
 
 - ⬜ **Android Direct-to-Vault Camera & Voice Memo Capture:**
   - Snap a photo or record a voice memo directly into Rust RAM → `vault.pxc` without **ever**
@@ -398,7 +440,7 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   opens read-only until recovered with `recover`.
 - **No vault-wide rollback protection.** Every container page and superblock is authenticated, so
   tampering is detected, but replacing the entire `vault.pxc` with an older copy is not detected.
-  Emoji joined with a zero-width joiner are refused in tags.
+- **Tag character restrictions.** Emoji joined with a zero-width joiner are refused in tags.
 - **Big vaults rewrite the logical index (`PXCI`)** on each commit inside `vault.pxc`.
 - **Size caps:** Images over 100 MiB aren't shown inline (export instead); very large dimensions
   (> 20,000 px) get no thumbnail; PDFs are capped at **512 MiB** desktop (guarded by a dynamic
@@ -431,11 +473,11 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 
 ---
 
-## 7. Feature backlog (beyond Phases 3–5, not committed)
+## 7. Feature backlog (beyond Phases 3–6, not committed)
 
-Status key: 💭 idea, not committed. *(Recovery Key, Keyfile 2FA, `mlock`, Sync-Conflict Merger,
-Verified Backup, Multi-Step Undo, Drag-to-Move, Direct-to-Vault Camera, and Post-Quantum Hybrid
-Sharing are tracked in **Phases 3–5** under §5 above.)*
+Status key: 💭 idea, not committed. *(Recovery Key, Keyfile 2FA, `mlock`, Verified Backup,
+Multi-Step Undo, Drag-to-Move, Sharded Container, Sync-Conflict Merger, Direct-to-Vault Camera, and
+Post-Quantum Hybrid Sharing are tracked in **Phases 3–6** under §5 above.)*
 
 - 💭 **Hardware keys (YubiKey HMAC / FIDO2)** as an unlock factor via a dedicated key slot.
 - 💭 **Duress / hidden vault** (plausible deniability). Hard to do honestly; study first.
@@ -489,40 +531,3 @@ Sharing are tracked in **Phases 3–5** under §5 above.)*
       Windows; macOS CI can be re-enabled when needed).
 - [ ] Ask experienced reviewers to read `vault.rs`, `container.rs`, `chunked.rs`, and `mpv_stream.rs` first.
 - [ ] Verify no test data with real passwords or personal files in git history.
-
----
-
-## 10. Development practice
-
-- Design, implement in small steps, test, and document each change before committing.
-- Review every line of cryptographic code before merging; comments explain *why*.
-- Run the checks in [CONTRIBUTING.md](CONTRIBUTING.md#checks) before each commit.
-- Commit messages say *what* and *why*, for example `Add chunked streaming encryption`.
-
----
-
-## 11. Quick reference
-
-CLI commands are in [README.md](README.md#cli-quick-start) (`pyxis <command> --help`), and full app
-usage and shortcuts are in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
-
-```bash
-# Desktop app (build FFI library, then run Flutter)
-cargo build -p pyxis-ffi
-cd app && flutter run -d linux
-
-# Checks
-./test.sh
-./test.sh --quick
-cargo run --release -p pyxis-core --example cipher_throughput   # MiB/s of both algorithms
-```
-
-Browser keys (desktop): `Ctrl/⌘+K` Command Palette (files, folders, `#tags`, actions, full-text note search) · `Ctrl/⌘+N` new note · `Ctrl+Shift+N` new folder · `Ctrl/⌘+A` select all · `Ctrl/⌘+Z` undo last move/rename · `F2` rename · `Delete` delete · `Backspace` up folder · `Esc` clear selection/search · Right-click context menus
-
-Text editor keys: `Ctrl/⌘+S` save · `Ctrl/⌘+F` find · `Ctrl/⌘+H` find & replace · `Esc` close find / close editor
-
-Photo viewer keys: `←`/`→` prev/next · `+`/`−` zoom · `0` reset · `R` rotate 90° CW · `I` info (incl. EXIF/GPS scrub) · `Space` slideshow · `Esc` close
-
-Video player keys: `Space` play/pause · `←`/`→` −/+5 s · `PageUp`/`P`/`Shift+←` prev · `PageDown`/`N`/`Shift+→` next · `F` fullscreen · `Esc` exit fullscreen / close
-
-PDF viewer keys: `←`/`PageUp` prev page · `→`/`PageDown` next page · `Home`/`End` first/last page · `Esc` close search / close

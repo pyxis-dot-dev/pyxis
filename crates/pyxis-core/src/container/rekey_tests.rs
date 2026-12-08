@@ -242,7 +242,7 @@ fn algorithm_switch_xchacha_to_aes() {
     assert_eq!(old_header.algorithm, Algorithm::XChaCha20Poly1305);
     let options = RekeyOptions {
         algorithm: Some(Algorithm::Aes256Gcm),
-        kdf: None,
+        ..RekeyOptions::default()
     };
     run(&dir, &lock, &options, None).unwrap();
     let new_header = live_header(&dir);
@@ -446,7 +446,7 @@ fn algorithm_switch_aes_to_xchacha_and_empty_vault_rekey() {
     assert_eq!(old_header.algorithm, Algorithm::Aes256Gcm);
     let options = RekeyOptions {
         algorithm: Some(Algorithm::XChaCha20Poly1305),
-        kdf: None,
+        ..RekeyOptions::default()
     };
     run(&dir, &lock, &options, None).unwrap();
     let new_header = live_header(&dir);
@@ -486,12 +486,12 @@ fn rekey_rejects_weak_kdf_and_corrupt_source_page_leaves_live_vault_intact() {
 
     // Weak KDF option is refused before touching disk.
     let weak = RekeyOptions {
-        algorithm: None,
         kdf: Some(crate::KdfParams {
             mem_kib: 64,
             iterations: 1,
             parallelism: 1,
         }),
+        ..RekeyOptions::default()
     };
     assert!(matches!(
         run(&dir, &lock, &weak, None).unwrap_err(),

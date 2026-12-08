@@ -73,10 +73,59 @@ password **will** be found. Use a long passphrase (for example several random wo
   the file count, individual file sizes, names, and tags are hidden.
 * **Timestamps**: file-system times of `vault.pxh` (creation, last password change or rekey) and
   `vault.pxc` (last write/mutation).
-* **Header fields**: header version (3), flags, algorithm id, the number and types of key slots, each
-  password slot's Argon2 parameters and salt, and any extensions (stored in the clear in `vault.pxh`).
+* **Header fields**: header version (3), flags, algorithm id, the number and types of key slots
+  (including whether an optional Recovery Key Slot `2` is present), each password slot's Argon2
+  parameters and salt, and any extensions (including the 0-byte `require_keyfile` TLV flag `0x8001`
+  when Keyfile 2FA is enabled — which reveals *that* a keyfile is required, never which file or its
+  contents).
 * **Quick unlock** (if enabled on Android): the presence of `quick.gvq` and `quick.gvs` in the app's
   private storage shows that quick unlock was enrolled on this device.
+
+### Optional Keyfile Second Factor (Password + Keyfile 2FA)
+
+Vaults can optionally require a **keyfile** alongside the password (`pyxis create --keyfile`,
+`--keyfile` on unlock/maintenance, or the app's Create / Unlock / Settings screens). Pyxis streams
+the keyfile through `SHA-256` and mixes it with the Argon2id key via
+`HKDF-SHA256(ikm = argon2_kek, salt = SHA256(keyfile), info = "pyxis/v1/keyfile-kek")` before
+wrapping or unwrapping the master key, and marks the header with the authenticated critical TLV
+extension `0x8001` (`require_keyfile`).
+
+* **What it protects against:** an attacker who guesses, phishes, or keylogs your password alone
+  still lacks the 256-bit keyfile entropy (e.g. a file stored on a removable USB stick or separate
+  device) and cannot unlock the vault.
+* **What it does not protect against:** an attacker who obtains *both* the keyfile (e.g. stored in
+  the same folder or cloud drive as the vault) and your password. Never store the keyfile inside or
+  alongside the vault folder.
+* **Operational risk:** modifying a single byte of the keyfile or losing it permanently locks you
+  out of the vault **unless** you also created a Recovery Key. Always keep a separate backup of
+  your keyfile.
+
+### Optional Printable Recovery Key (Header v3 Key Slot Type `2`)
+
+Recovery keys are **strictly opt-in and off by default**. A vault without a recovery key has no
+Slot `2` in `vault.pxh` and zero added attack surface.
+
+When you choose to generate one (**Settings & Security → Recovery Key** or `pyxis recovery create`),
+Pyxis draws 32 fresh OS-random bytes (full 256-bit entropy — immune to brute force), derives a
+wrap key via `HKDF-SHA256(ikm = recovery_secret, salt = vault_id || slot_salt, info = "pyxis/v1/recovery-slot")`,
+wraps the existing 32-byte master key with the vault's AEAD inside Key Slot Type `2` (covered by the
+header MAC), and displays the key **once** in Crockford Base32 with a 24-bit integrity checksum
+(`PYXIS-XXXX-...`). Pyxis never stores the recovery key in plaintext.
+
+* **Emergency access:** unlocking with the recovery key bypasses *both* a forgotten password and a
+  lost keyfile, and immediately prompts you to set a new password (revoking the used recovery key
+  by default unless you explicitly keep it).
+* **Revocation (`remove` vs. `rekey`):** removing the recovery key deletes Slot `2` from the
+  *current* `vault.pxh`, which blocks use against the current folder. Just like `passwd`, however,
+  an attacker who already copied an *older* `vault.pxh` containing Slot `2` plus the leaked printed
+  key could still unwrap the old master key. If a printed recovery key is ever lost or exposed, run
+  **`rekey`** — `rekey` generates a brand-new master key, re-encrypts every page of `vault.pxc`,
+  and automatically strips Slot `2`.
+* **Physical security tradeoff (honest limit):** anyone who holds **both** your vault folder and
+  your printed recovery key can decrypt the vault without your password or keyfile. Store the
+  printed sheet in a genuinely separate physical location (fireproof safe, locked filing cabinet,
+  or bank safe deposit box) — never take a photo of it, never save it in cloud notes, and never
+  store it next to the vault.
 
 ### Tampering, deletion and rollback (honest limits)
 
@@ -145,10 +194,23 @@ costs one more Argon2 run.
 When you unlock, the master key and decrypted data exist on your machine. Pyxis reduces this where
 it can, but cannot guarantee it:
 
-* **Keys in RAM**: the master key and derived keys live in `Zeroizing` buffers that are wiped when
-  dropped (on Lock and exit), and AES/GHASH key schedules are wiped too. Memory is **not** locked
-  (no `mlock`), so it can be written to **swap** or a **hibernation** file, and may appear in crash
-  dumps. Use full-disk encryption (including swap) for real protection.
+* **Keys in RAM (`mlock` / `VirtualLock`):** the 32-byte master key (`VaultKey`) is heap-pinned in
+  `crates/pyxis-mlock` and best-effort locked into physical RAM with `mlock` on Unix and
+  `VirtualLock` on Windows so the OS avoids paging it to swap. On Drop (Lock or exit), the bytes are
+  zeroized **before** calling `munlock`/`VirtualUnlock`. Derived page/chunk keys and AES/GHASH key
+  schedules live in `Zeroizing` buffers and are wiped on drop too. **Settings & Security → About
+  Pyxis** shows whether OS memory locking succeeded for the current session. **Honest limits:** OS
+  per-process limits (`RLIMIT_MEMLOCK` on Linux/macOS, working-set quota on Windows) may cause
+  locking to fall back gracefully to unlocked `Zeroizing` RAM; `mlock`/`VirtualLock` does **not**
+  protect against OS hibernation images, crash dumps, root/debugger memory inspection, or unlocked
+  file/media buffers in Rust/Dart/GPU RAM. Use full-disk encryption (including swap) for real
+  protection.
+* **Auto-clearing clipboard (30 s):** copying a Recovery Key or using the Text/Markdown editor's
+  **Copy (auto-clears in 30s)** action schedules a 30-second countdown (`SecureClipboardController`)
+  and immediately clears the clipboard on vault Lock (only if the clipboard still holds the exact
+  text Pyxis copied, so unrelated copies are never overwritten). **Honest limit:** OS clipboard
+  history managers (such as Windows Clipboard History, KDE Klipper, or Android clipboard history) or
+  other local apps reading the clipboard within the 30-second window can still capture copied text.
 * **Names in RAM**: the list of names and sizes is held in Rust (the index catalog, ordinary strings
   not wiped on drop) and in the Flutter UI's Dart state until Lock. The decrypted index buffer is
   wiped, but intermediate copies made while it grew may not be.

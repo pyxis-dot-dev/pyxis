@@ -7,6 +7,7 @@ import 'package:pyxis/core/kdf_text.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/auth_screens.dart';
+import 'package:pyxis/features/settings/recovery_dialogs.dart';
 
 /// Settings, Password Change, Master-Key Rekey, Android Biometric QuickUnlock,
 /// and About screen.
@@ -34,6 +35,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late String _containerGrow;
 
   FfiVaultSize? _vaultSize;
+  FfiVaultDetails? _vaultDetails;
   String? _message;
   PyxisUiError? _error;
   bool _busy = false;
@@ -57,6 +59,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _strength = widget.app.strengthChoices.defaultPreset;
     if (widget.app.screen == AppScreen.vault) {
       unawaited(_loadVaultSize());
+      unawaited(_loadVaultDetails());
       unawaited(widget.app.runKdfBenchmark());
       if (widget.app.platformInfo.quickUnlock) {
         unawaited(widget.app.refreshQuickStatus());
@@ -80,6 +83,170 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final sz = await widget.app.backend.vaultSize();
       if (mounted) setState(() => _vaultSize = sz);
     } catch (_) {}
+  }
+
+  Future<void> _loadVaultDetails() async {
+    try {
+      final details = await widget.app.backend.vaultDetails();
+      if (mounted) setState(() => _vaultDetails = details);
+    } catch (_) {}
+  }
+
+  Future<String?> _promptPassword({
+    required String title,
+    required String message,
+    required String confirmLabel,
+  }) async {
+    final pass = await showDialog<String>(
+      context: context,
+      builder: (_) => _PasswordPromptDialog(
+        title: title,
+        message: message,
+        confirmLabel: confirmLabel,
+      ),
+    );
+    if (pass == null || pass.isEmpty) return null;
+    return pass;
+  }
+
+  Future<void> _generateRecoveryKey() async {
+    final hadExisting = _vaultDetails?.hasRecoveryKey ?? false;
+    final pass = await _promptPassword(
+      title: hadExisting ? 'Rotate recovery key' : 'Generate recovery key',
+      message: hadExisting
+          ? 'This creates a brand-new 256-bit recovery key and replaces the existing recovery slot in the current vault header. If you also want to invalidate old backup headers, run Rekey afterward.'
+          : 'This creates a one-time 256-bit recovery key that can unlock this vault if you forget your password or lose your keyfile. Keep it physically secure and separate from your vault.',
+      confirmLabel: hadExisting ? 'Rotate key' : 'Generate key',
+    );
+    if (pass == null || !mounted) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+      _message = null;
+    });
+    try {
+      final key = await widget.app.backend.generateRecoveryKey(
+        currentPassword: pass,
+      );
+      await _loadVaultDetails();
+      if (!mounted) return;
+      setState(() => _busy = false);
+      await showRecoveryKeyRevealDialog(
+        context,
+        app: widget.app,
+        recoveryKey: key,
+      );
+      if (mounted) {
+        setState(
+          () => _message = hadExisting
+              ? 'Recovery key rotated.'
+              : 'Recovery key enabled for this vault.',
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = PyxisUiError.from(e);
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _removeRecoveryKey() async {
+    final pass = await _promptPassword(
+      title: 'Remove recovery key',
+      message:
+          'This removes the recovery key slot from the current vault header. Note: removing the slot does not invalidate older backup copies of vault.pxh — run Rekey if your recovery key may have been exposed.',
+      confirmLabel: 'Remove recovery key',
+    );
+    if (pass == null || !mounted) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+      _message = null;
+    });
+    try {
+      await widget.app.backend.removeRecoveryKey(currentPassword: pass);
+      await _loadVaultDetails();
+      if (mounted) {
+        setState(
+          () => _message =
+              'Recovery key removed from this vault header. Run Rekey if you need to revoke older backup headers.',
+        );
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = PyxisUiError.from(e));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _attachPendingKeyfile() async {
+    final fileName = widget.app.pendingKeyfileName;
+    if (fileName == null) return;
+    final hadExisting = _vaultDetails?.requiresKeyfile ?? false;
+    final pass = await _promptPassword(
+      title: hadExisting ? 'Replace keyfile (2FA)' : 'Enable keyfile 2FA',
+      message:
+          'Require "$fileName" together with your password to unlock this vault. Make sure you keep a safe backup of this keyfile.',
+      confirmLabel: hadExisting ? 'Replace keyfile' : 'Enable keyfile 2FA',
+    );
+    if (pass == null || !mounted) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+      _message = null;
+    });
+    try {
+      await widget.app.backend.setKeyfile(
+        currentPassword: pass,
+        attachPending: true,
+      );
+      await widget.app.clearPendingKeyfile();
+      await _loadVaultDetails();
+      if (mounted) {
+        setState(
+          () => _message =
+              'Keyfile 2FA updated. Both your password and "$fileName" are now required to unlock this vault.',
+        );
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = PyxisUiError.from(e));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _removeKeyfile() async {
+    final pass = await _promptPassword(
+      title: 'Remove keyfile 2FA',
+      message:
+          'Switch this vault back to password-only unlock? You will no longer need the keyfile to open it.',
+      confirmLabel: 'Remove keyfile',
+    );
+    if (pass == null || !mounted) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+      _message = null;
+    });
+    try {
+      await widget.app.backend.setKeyfile(
+        currentPassword: pass,
+        attachPending: false,
+      );
+      await _loadVaultDetails();
+      if (mounted) {
+        setState(
+          () => _message = 'Keyfile 2FA removed. Vault now unlocks with password only.',
+        );
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = PyxisUiError.from(e));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _persistSettings() async {
@@ -138,6 +305,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (_alsoRekey) {
         try {
           final res = await widget.app.backend.rekeyVault(next);
+          await _loadVaultDetails();
           if (mounted) {
             setState(
               () => _message = describeRekey(res, afterPasswordChange: true),
@@ -211,6 +379,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final res = await widget.app.backend.rekeyVault(pass);
       await widget.app.refreshVault();
+      await _loadVaultDetails();
       if (mounted) setState(() => _message = describeRekey(res));
     } catch (e) {
       if (mounted) setState(() => _error = PyxisUiError.from(e));
@@ -443,6 +612,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     onChanged: (v) {
                       setState(() => _rememberLastVault = v);
                       unawaited(_persistSettings());
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  ListenableBuilder(
+                    listenable: app.secureClipboard,
+                    builder: (_, _) {
+                      final rem = app.secureClipboard.remainingSeconds;
+                      if (rem == null) {
+                        return Text(
+                          'Sensitive copies (recovery keys & secure note copy) auto-clear from the clipboard after 30 seconds and immediately on Lock.',
+                          style: TextStyle(color: p.muted, fontSize: 12),
+                        );
+                      }
+                      return Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.panel2,
+                          border: Border.all(
+                            color: p.accent.withValues(alpha: 0.45),
+                          ),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Clipboard clears in ${rem}s',
+                                style: TextStyle(
+                                  color: p.accent,
+                                  fontWeight: FontWeight.w500,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () =>
+                                  unawaited(app.secureClipboard.clearNow()),
+                              child: const Text('Clear now'),
+                            ),
+                          ],
+                        ),
+                      );
                     },
                   ),
                 ],
@@ -680,6 +894,156 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Text(
+                      'Recovery Key (Emergency Access)',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      _vaultDetails?.hasRecoveryKey == true
+                          ? 'Status: Enabled (Header v3 Slot 2)'
+                          : 'Status: Not enabled (off by default)',
+                      style: TextStyle(
+                        color: _vaultDetails?.hasRecoveryKey == true
+                            ? p.success
+                            : p.muted,
+                        fontWeight: FontWeight.w500,
+                        fontSize: 13,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Optional 256-bit offline recovery key that unlocks this vault if you forget your password or lose your keyfile. '
+                      'It is shown once and never saved by Pyxis. Removing a recovery key updates the current header; run Rekey if a printed key may have been exposed and old backups exist.',
+                      style: TextStyle(color: p.muted, fontSize: 12.5),
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.icon(
+                          onPressed: _busy ? null : _generateRecoveryKey,
+                          icon: PyxisIcon(
+                            'shield-check',
+                            size: 16,
+                            color: p.onAccent,
+                          ),
+                          label: Text(
+                            _vaultDetails?.hasRecoveryKey == true
+                                ? 'Rotate recovery key…'
+                                : 'Generate recovery key…',
+                          ),
+                        ),
+                        if (_vaultDetails?.hasRecoveryKey == true)
+                          OutlinedButton(
+                            onPressed: _busy ? null : _removeRecoveryKey,
+                            child: const Text('Remove recovery key…'),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Keyfile Second Factor (2FA)',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      _vaultDetails?.requiresKeyfile == true
+                          ? 'Status: Enabled (Password + Keyfile)'
+                          : 'Status: Disabled (Password only)',
+                      style: TextStyle(
+                        color: _vaultDetails?.requiresKeyfile == true
+                            ? p.success
+                            : p.muted,
+                        fontWeight: FontWeight.w500,
+                        fontSize: 13,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Mixes SHA-256 of any chosen file into the vault key-encryption key. Keep a separate backup of your keyfile — losing it without a recovery key means permanent loss of access.',
+                      style: TextStyle(color: p.muted, fontSize: 12.5),
+                    ),
+                    const SizedBox(height: 12),
+                    ListenableBuilder(
+                      listenable: app,
+                      builder: (_, _) => Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              OutlinedButton(
+                                onPressed: _busy
+                                    ? null
+                                    : () => unawaited(app.pickKeyfile()),
+                                child: const Text('Pick keyfile…'),
+                              ),
+                              OutlinedButton(
+                                onPressed: _busy
+                                    ? null
+                                    : () => unawaited(app.generateKeyfile()),
+                                child: const Text('Generate keyfile…'),
+                              ),
+                              if (app.pendingKeyfileName != null)
+                                InputChip(
+                                  label: Text(app.pendingKeyfileName!),
+                                  onDeleted: _busy
+                                      ? null
+                                      : () => unawaited(app.clearPendingKeyfile()),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 8,
+                            children: [
+                              FilledButton(
+                                onPressed:
+                                    (_busy || app.pendingKeyfileName == null)
+                                    ? null
+                                    : _attachPendingKeyfile,
+                                child: Text(
+                                  _vaultDetails?.requiresKeyfile == true
+                                      ? 'Replace keyfile…'
+                                      : 'Enable keyfile 2FA…',
+                                ),
+                              ),
+                              if (_vaultDetails?.requiresKeyfile == true)
+                                OutlinedButton(
+                                  onPressed: _busy ? null : _removeKeyfile,
+                                  child: const Text('Remove keyfile 2FA…'),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
                       'Replace vault master key (Rekey)',
                       style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                     ),
@@ -717,6 +1081,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const SizedBox(height: 8),
                   Text('Version: ${app.appInfo.version} (${app.appInfo.git})'),
                   Text('License: ${app.appInfo.license}'),
+                  if (unlocked && _vaultDetails != null)
+                    Text(
+                      _vaultDetails!.memoryLocked
+                          ? 'Master key memory lock: Active (mlock / VirtualLock)'
+                          : 'Master key memory lock: Unavailable (OS limit)',
+                      style: TextStyle(
+                        color: _vaultDetails!.memoryLocked
+                            ? p.success
+                            : p.muted,
+                      ),
+                    ),
                   if (app.appInfo.configFile != null)
                     SelectableText(
                       'Settings file: ${app.appInfo.configFile}',
@@ -739,6 +1114,70 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _PasswordPromptDialog extends StatefulWidget {
+  const _PasswordPromptDialog({
+    required this.title,
+    required this.message,
+    required this.confirmLabel,
+  });
+
+  final String title;
+  final String message;
+  final String confirmLabel;
+
+  @override
+  State<_PasswordPromptDialog> createState() => _PasswordPromptDialogState();
+}
+
+class _PasswordPromptDialogState extends State<_PasswordPromptDialog> {
+  final TextEditingController _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.clear();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    Navigator.of(context).pop(_ctrl.text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(widget.message),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _ctrl,
+            obscureText: true,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: 'Current vault password',
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: Text(widget.confirmLabel),
+        ),
+      ],
     );
   }
 }

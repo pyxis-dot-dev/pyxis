@@ -582,3 +582,81 @@ fn container_check_and_recover() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn container_keyfile_2fa_and_recovery_key_cli() {
+    let tmp = scratch("keyfile-recovery");
+    let vault = tmp.join("vault");
+    let keyfile = tmp.join("my.keyfile");
+
+    // 1. Generate a 64-byte random keyfile.
+    ok(&["keyfile", "generate", s(&keyfile)], "");
+    assert_eq!(fs::metadata(&keyfile).unwrap().len(), 64);
+
+    // 2. Create a Keyfile 2FA vault using --keyfile.
+    ok(
+        &[
+            "create",
+            s(&vault),
+            "--strength",
+            "low",
+            "--pages",
+            "8",
+            "--page-size",
+            "16384",
+            "--keyfile",
+            s(&keyfile),
+        ],
+        PW,
+    );
+
+    // 3. `pyxis info` reports Keyfile 2FA without needing a password.
+    let info = ok(&["info", s(&vault)], "");
+    assert!(info.contains("Keyfile 2FA: required"), "{info}");
+    assert!(info.contains("Recovery:   none"), "{info}");
+
+    // 4. Listing without --keyfile fails with keyfile-required.
+    let missing = run(&["list", s(&vault)], PW);
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("keyfile-required"), "{stderr}");
+
+    // 5. Add a file using --keyfile, then create a Recovery Key.
+    let sample = tmp.join("secret.txt");
+    fs::write(&sample, b"phase3-cli-payload").unwrap();
+    ok(
+        &["add", s(&vault), s(&sample), "--keyfile", s(&keyfile)],
+        PW,
+    );
+
+    let rec_out = ok(
+        &["recovery", "create", s(&vault), "--keyfile", s(&keyfile)],
+        PW,
+    );
+    let rec_key = rec_out.trim();
+    assert!(rec_key.starts_with("PYXIS-"), "{rec_key}");
+
+    let info2 = ok(&["info", s(&vault)], "");
+    assert!(info2.contains("Recovery:   enabled"), "{info2}");
+
+    // 6. Emergency recovery resets password & clears keyfile 2FA and recovery slot.
+    let new_pw = "emergency reset password\n";
+    let unlock_stdin = format!("{rec_key}\n{new_pw}");
+    ok(&["recovery", "unlock", s(&vault)], &unlock_stdin);
+
+    let info3 = ok(&["info", s(&vault)], "");
+    assert!(info3.contains("Keyfile 2FA: none"), "{info3}");
+    assert!(info3.contains("Recovery:   none"), "{info3}");
+
+    // 7. Vault now opens with the new password alone and retains all files.
+    let listing = ok(&["list", s(&vault)], new_pw);
+    assert!(listing.contains("secret.txt"), "{listing}");
+
+    // 8. Re-add and remove recovery key cleanly.
+    ok(&["recovery", "create", s(&vault)], new_pw);
+    ok(&["recovery", "remove", s(&vault)], new_pw);
+    let info4 = ok(&["info", s(&vault)], "");
+    assert!(info4.contains("Recovery:   none"), "{info4}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

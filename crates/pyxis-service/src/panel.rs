@@ -110,6 +110,9 @@ pub struct VaultDetails {
     pub page_size: Option<u32>,
     pub next_page_count: Option<u32>,
     pub next_reserved_bytes: Option<u64>,
+    pub has_recovery_key: bool,
+    pub requires_keyfile: bool,
+    pub master_key_locked: bool,
 }
 
 // ---- Vault size and free space (for the rekey hints) ---------------------------
@@ -214,9 +217,13 @@ impl RekeyObserver for SinkObserver<'_> {
 
 /// Reads the (possibly new) header and unlocks it. Does not take the
 /// vault lock: the caller already holds it.
-fn reopen_key(dir: &Path, password: &[u8]) -> Result<pyxis_core::vault::VaultKey, AppError> {
+fn reopen_key(
+    dir: &Path,
+    password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
+) -> Result<pyxis_core::vault::VaultKey, AppError> {
     let header = store::read_header(dir).map_err(AppError::of)?;
-    pyxis_core::vault::unlock(&header, password).map_err(|_| {
+    pyxis_core::vault::unlock_with_keyfile(&header, password, keyfile_digest).map_err(|_| {
         AppError::with(
             pyxis_core::problem::Problem::VaultChanged,
             "Couldn't reopen the vault after the rekey.",
@@ -418,10 +425,8 @@ impl AppService {
             return Err("The remembered folder is no longer a vault.".into());
         }
         *guard(&self.pending) = Some(path.clone());
-        Ok(FolderInfo {
-            path: path.display().to_string(),
-            kind,
-        })
+        self.clear_pending_keyfile();
+        Ok(FolderInfo::for_dir(&path, path.display().to_string(), kind))
     }
 
     /// Facts about the app.
@@ -460,6 +465,9 @@ impl AppService {
                 page_size: cap.as_ref().map(|c| c.page_size),
                 next_page_count: cap.as_ref().and_then(|c| c.next_page_count),
                 next_reserved_bytes: cap.as_ref().and_then(|c| c.next_reserved_bytes),
+                has_recovery_key: header.has_recovery_key(),
+                requires_keyfile: header.requires_keyfile(),
+                master_key_locked: session.key.is_memory_locked(),
             })
         })
     }
@@ -572,11 +580,16 @@ impl AppService {
             last_sent: 0,
         };
         observer.send("Rekey: checking the password…", 0, 1);
+        let active_kf = session.current_keyfile_digest();
+        let rekey_opts = rekey::RekeyOptions {
+            keyfile_digest: active_kf.clone(),
+            ..rekey::RekeyOptions::default()
+        };
         let outcome = rekey::rekey_with_held_options(
             &vault_lock,
             &session.dir,
             password.as_bytes(),
-            &rekey::RekeyOptions::default(),
+            &rekey_opts,
             &mut observer,
         );
         let locked = session.closed.load(Ordering::SeqCst);
@@ -601,10 +614,14 @@ impl AppService {
                     self.end_current_session(DrainOps::No);
                     drop(vault_lock);
                 } else {
-                    match reopen_key(&session.dir, password.as_bytes()) {
-                        Ok(key) => {
-                            self.start_session(session.dir.clone(), key, vault_lock, DrainOps::No)?
-                        }
+                    match reopen_key(&session.dir, password.as_bytes(), active_kf.as_deref()) {
+                        Ok(key) => self.start_session_with_keyfile(
+                            session.dir.clone(),
+                            key,
+                            active_kf,
+                            vault_lock,
+                            DrainOps::No,
+                        )?,
                         Err(e) => {
                             *guard(&session.lock) = Some(vault_lock);
                             return Err(e);

@@ -236,13 +236,22 @@ void main() {
       final fields = find.byType(TextField);
       await tester.enterText(fields.at(0), 'short');
       await tester.enterText(fields.at(1), 'short');
-      await tester.tap(find.widgetWithText(FilledButton, 'Create vault'));
+      await tester.pumpAndSettle();
+      final createBtn = find.widgetWithText(FilledButton, 'Create vault');
+      await tester.ensureVisible(createBtn);
+      await tester.pump();
+      await tester.tap(createBtn);
       await tester.pump();
       expect(find.textContaining('at least 8 characters'), findsOneWidget);
 
+      await tester.ensureVisible(fields.at(0));
+      await tester.pump();
       await tester.enterText(fields.at(0), 'my-strong-passphrase');
       await tester.enterText(fields.at(1), 'my-strong-passphrase');
-      await tester.tap(find.widgetWithText(FilledButton, 'Create vault'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(createBtn);
+      await tester.pump();
+      await tester.tap(createBtn);
       await tester.pumpAndSettle();
       expect(find.text('CREATED_OK'), findsOneWidget);
     });
@@ -299,7 +308,11 @@ void main() {
       final fields = find.byType(TextField);
       await tester.enterText(fields.at(0), 'mobile-strong-passphrase');
       await tester.enterText(fields.at(1), 'mobile-strong-passphrase');
-      await tester.tap(find.widgetWithText(FilledButton, 'Create vault'));
+      await tester.pumpAndSettle();
+      final createBtn = find.widgetWithText(FilledButton, 'Create vault');
+      await tester.ensureVisible(createBtn);
+      await tester.pump();
+      await tester.tap(createBtn);
       await tester.pumpAndSettle();
       expect(find.text('MOBILE_UNLOCKED'), findsOneWidget);
     });

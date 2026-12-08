@@ -25,6 +25,9 @@ hkdf = "0.12"
 hmac = "0.12"
 sha2 = "0.10"
 zeroize = "1.9.1"
+# Best-effort OS memory locking (`mlock` / `VirtualLock`) for VaultKey, isolated
+# in its own tiny crate so pyxis-core keeps `unsafe_code = "forbid"`.
+pyxis-mlock = { path = "../pyxis-mlock" }
 # Unicode NFC normalization for tags (tags.rs), so "é" typed two ways is one
 # tag. The standard crate for this; already in the app's dependency tree.
 unicode-normalization = "0.1.25"

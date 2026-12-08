@@ -89,10 +89,10 @@ Readers refuse a file larger than **16 KiB** before reading it, and at most **8*
 | 30 | 4 | page count (u32 LE, create-time minimum) |
 
 **Key slots**: at offset 34, a slot count (u8, 1..8), then per slot: type (u8), body length
-(u16), body. Types: `1` password, `2` recovery key (reserved), `3` ML-KEM shared key (reserved).
+(u16), body. Types: `1` password, `2` recovery key, `3` ML-KEM shared key (reserved).
 A slot this version can't use is skipped and kept byte for byte when the header is rewritten for a
-password change; a rekey drops it (it wraps the old master key). At least one usable password slot
-is required.
+password change; a rekey drops all non-password slots (including any recovery key slot, since they
+wrap the old master key). At least one usable password slot is required.
 
 Password slot body (101 bytes):
 
@@ -107,7 +107,12 @@ Password slot body (101 bytes):
 | 53 | 48 | wrapped master key: 32 bytes ciphertext ‖ 16-byte tag |
 
 ```text
-KEK = Argon2id(password, salt, memory, iterations, parallelism, key_len = 32)
+argon2_kek = Argon2id(password, salt, memory, iterations, parallelism, key_len = 32)
+# Without keyfile 2FA:
+KEK = argon2_kek
+# With keyfile 2FA (when critical extension 0x8001 is present):
+KEK = HKDF-SHA256(ikm = argon2_kek, salt = SHA-256(keyfile_bytes), info = "pyxis/v1/keyfile-kek")
+
 aad = fixed part ‖ slot type ‖ slot length ‖ slot body bytes 0..53
 wrapped_key = AEAD_Encrypt(key = KEK, nonce = wrap_nonce, aad, plaintext = master_key)
 ```
@@ -115,9 +120,32 @@ wrapped_key = AEAD_Encrypt(key = KEK, nonce = wrap_nonce, aad, plaintext = maste
 Argon2 settings are checked before Argon2 runs: memory at least 8 KiB per lane and at most 1 GiB
 (512 MiB on Android), 1..20 passes, 1..16 lanes. Anything else is refused with a clear error.
 
-**Extensions**: a u32 total length, then records `type (u16) ‖ length (u32) ‖ value`. None are
-defined yet. A type with the top bit set (`0x8000`) is critical: a reader that doesn't know it
-refuses the vault. Other unknown types are skipped and kept.
+Recovery key slot body (type `2`, 88 bytes, optional — off by default):
+
+| offset | size | field |
+| --- | --- | --- |
+| 0 | 16 | random salt (16 bytes) |
+| 16 | 24 | wrap nonce (id 1: 24 random bytes; id 2: 12 random bytes ‖ 12 zero bytes) |
+| 40 | 48 | wrapped master key: 32 bytes ciphertext ‖ 16-byte tag |
+
+```text
+recovery_kek = HKDF-SHA256(ikm = raw_32_byte_recovery_key, salt = slot_salt, info = "pyxis/v1/recovery-slot")
+aad = fixed part ‖ slot type (2) ‖ slot length (88 LE) ‖ slot body bytes 0..40
+wrapped_key = AEAD_Encrypt(key = recovery_kek, nonce = wrap_nonce, aad, plaintext = master_key)
+```
+
+For human transcription, the 32-byte random recovery key is paired with a 3-byte (24-bit) checksum
+`SHA-256("pyxis/v1/recovery-checksum" ‖ raw_32_byte_recovery_key)[0..3]` (35 bytes = 280 bits =
+56 Crockford Base32 characters, formatted as `PYXIS-` followed by 14 groups of 4 characters).
+
+**Extensions**: a u32 total length, then records `type (u16) ‖ length (u32) ‖ value`. A type with
+the top bit set (`0x8000`) is critical: a reader that doesn't know it refuses the vault. Other
+unknown types are skipped and kept.
+
+Defined extensions:
+* `0x8001` (`EXT_REQUIRE_KEYFILE`, critical, length `0`, empty value): indicates that the vault's
+  password slot mixes a keyfile (`pyxis/v1/keyfile-kek`). Non-empty values or duplicate `0x8001`
+  records are rejected as `BadHeader`. No keyfile path or identifier is stored.
 
 **MAC** (last 32 bytes): `HMAC-SHA256(key = HKDF-SHA256(ikm = master, info = "pyxis/v1/header-mac"),
 every header byte before the MAC)`. It is checked right after the master key is unwrapped (and
@@ -200,7 +228,10 @@ Readers return exactly the logical size. Padding inside a page is never returned
 
 | Purpose | Function | Label / Info |
 | --- | --- | --- |
-| Header KEK | Argon2id(password, salt) | — |
+| Header KEK (password only) | Argon2id(password, salt) | — |
+| Header KEK (password + keyfile 2FA) | HKDF-SHA256(ikm = argon2_kek, salt = SHA-256(keyfile)) | `pyxis/v1/keyfile-kek` |
+| Recovery key slot (type 2) | HKDF-SHA256(ikm = recovery_key, salt = slot_salt) | `pyxis/v1/recovery-slot` |
+| Recovery key checksum (24-bit) | SHA-256(label ‖ recovery_key)[0..3] | `pyxis/v1/recovery-checksum` |
 | Header MAC key | HKDF-SHA256(ikm = master) | `pyxis/v1/header-mac` |
 | Container page | HKDF-SHA256(ikm = master, salt = R, info) | `pyxis/v1/container-page` ‖ algorithm id ‖ context |
 | AES-256-GCM subkey | HKDF-SHA256(ikm = master, salt = R, info) | `pyxis/v1/entry-subkey/aes-256-gcm` ‖ `02` ‖ entry id |

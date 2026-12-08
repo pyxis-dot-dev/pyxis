@@ -175,12 +175,31 @@ impl Container {
         new_password: &[u8],
         new_kdf: Option<KdfParams>,
     ) -> Result<Header, ContainerError> {
+        self.change_password_with_keyfile(lock, old_password, None, new_password, None, new_kdf)
+    }
+
+    /// Re-wraps the master key in `vault.pxh` under a new password and optional
+    /// keyfile 2FA (authenticating with `old_password` + `old_keyfile_digest`).
+    pub fn change_password_with_keyfile(
+        &self,
+        lock: &VaultLock,
+        old_password: &[u8],
+        old_keyfile_digest: Option<&[u8; 32]>,
+        new_password: &[u8],
+        new_keyfile_digest: Option<&[u8; 32]>,
+        new_kdf: Option<KdfParams>,
+    ) -> Result<Header, ContainerError> {
         check_lock(lock, &self.dir)?;
         self.ensure_can_commit()?;
         let header = store::read_header(&self.dir)?;
-        // The session already unlocked this header; a failure here means
-        // the typed current password is wrong (or the header changed).
-        let new_header = vault::change_password_with(&header, old_password, new_password, new_kdf)?;
+        let new_header = vault::change_password_with_keyfile(
+            &header,
+            old_password,
+            old_keyfile_digest,
+            new_password,
+            new_keyfile_digest,
+            new_kdf,
+        )?;
         if new_header.container() != header.container() {
             return Err(ContainerError::Damaged(
                 "password change would drop the container parameters",
@@ -188,6 +207,28 @@ impl Container {
         }
         store::write_header_atomic(&self.dir, &new_header)?;
         Ok(new_header)
+    }
+
+    /// Atomically replaces `vault.pxh` after checking the exclusive lock,
+    /// container health, matching container parameters, and header MAC against
+    /// this container's unlocked master key (used for adding/removing Recovery
+    /// Key slots or toggling Keyfile 2FA).
+    pub fn write_updated_header(
+        &self,
+        lock: &VaultLock,
+        new_header: &Header,
+    ) -> Result<(), ContainerError> {
+        check_lock(lock, &self.dir)?;
+        self.ensure_can_commit()?;
+        let current = store::read_header(&self.dir)?;
+        if new_header.container() != current.container() {
+            return Err(ContainerError::Damaged(
+                "header update would change the container parameters",
+            ));
+        }
+        new_header.verify_mac(&self.key)?;
+        store::write_header_atomic(&self.dir, new_header)?;
+        Ok(())
     }
 
     /// True if some other entry already uses this exact name.

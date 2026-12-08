@@ -131,6 +131,8 @@ impl From<PlatformInfo> for FfiPlatformInfo {
 pub struct FfiFolderInfo {
     pub path: String,
     pub kind: String,
+    pub requires_keyfile: bool,
+    pub has_recovery_key: bool,
 }
 
 impl From<FolderInfo> for FfiFolderInfo {
@@ -138,6 +140,8 @@ impl From<FolderInfo> for FfiFolderInfo {
         Self {
             path: v.path,
             kind: v.kind.to_owned(),
+            requires_keyfile: v.requires_keyfile,
+            has_recovery_key: v.has_recovery_key,
         }
     }
 }
@@ -829,6 +833,9 @@ pub struct FfiVaultDetails {
     pub page_size: Option<u32>,
     pub next_page_count: Option<u32>,
     pub next_reserved_bytes: Option<u64>,
+    pub has_recovery_key: bool,
+    pub requires_keyfile: bool,
+    pub memory_locked: bool,
 }
 
 impl From<VaultDetails> for FfiVaultDetails {
@@ -846,6 +853,9 @@ impl From<VaultDetails> for FfiVaultDetails {
             page_size: v.page_size,
             next_page_count: v.next_page_count,
             next_reserved_bytes: v.next_reserved_bytes,
+            has_recovery_key: v.has_recovery_key,
+            requires_keyfile: v.requires_keyfile,
+            memory_locked: v.master_key_locked,
         }
     }
 }

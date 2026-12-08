@@ -79,10 +79,16 @@ pub enum Problem {
     /// A container write needs more reserved space; the caller should ask
     /// before growing (auto-grow is off).
     NeedsGrowth,
+    /// This vault requires a keyfile (2FA) in addition to the password.
+    KeyfileRequired,
+    /// The recovery key was malformed, failed its checksum, or didn't unlock the vault.
+    InvalidRecoveryKey,
+    /// This vault does not have a recovery key slot enabled.
+    NoRecoveryKey,
 }
 
 impl Problem {
-    pub const ALL: [Problem; 25] = [
+    pub const ALL: [Problem; 28] = [
         Problem::WrongPassword,
         Problem::NotAVault,
         Problem::UnsupportedVersion,
@@ -108,6 +114,9 @@ impl Problem {
         Problem::QuickUnlockFailed,
         Problem::QuickUnlockLockout,
         Problem::NeedsGrowth,
+        Problem::KeyfileRequired,
+        Problem::InvalidRecoveryKey,
+        Problem::NoRecoveryKey,
     ];
 
     /// The stable code ("disk-full"). Shared with ui/errors.js.
@@ -138,6 +147,9 @@ impl Problem {
             Problem::QuickUnlockFailed => "quick-unlock-failed",
             Problem::QuickUnlockLockout => "quick-unlock-lockout",
             Problem::NeedsGrowth => "container-needs-growth",
+            Problem::KeyfileRequired => "keyfile-required",
+            Problem::InvalidRecoveryKey => "invalid-recovery-key",
+            Problem::NoRecoveryKey => "no-recovery-key",
         }
     }
 
@@ -201,6 +213,13 @@ impl Problem {
             Problem::NeedsGrowth => {
                 "This container needs more reserved space before that write can fit."
             }
+            Problem::KeyfileRequired => {
+                "This vault requires a keyfile in addition to your password."
+            }
+            Problem::InvalidRecoveryKey => {
+                "That recovery key is invalid, has a typo, or doesn't belong to this vault."
+            }
+            Problem::NoRecoveryKey => "This vault does not have a recovery key enabled.",
         }
     }
 
@@ -267,6 +286,18 @@ impl Problem {
             Problem::QuickUnlockFailed => "Try again, or unlock with the password.",
             Problem::NeedsGrowth => {
                 "Grow the container first, or allow it to grow automatically. The larger file                  is visible without a password."
+            }
+            Problem::KeyfileRequired => {
+                "Select the vault's keyfile and try again. If you lost the keyfile and enabled a \
+                 recovery key, use Unlock with Recovery Key."
+            }
+            Problem::InvalidRecoveryKey => {
+                "Double-check every group of 4 characters (0/O and 1/I/L are treated the same). \
+                 A recovery key is invalidated whenever the vault is rekeyed."
+            }
+            Problem::NoRecoveryKey => {
+                "Unlock the vault with your password (and keyfile, if required). Recovery keys \
+                 are optional and can be enabled in Settings → Security."
             }
         }
     }
@@ -394,6 +425,9 @@ fn explain_vault(e: &VaultError) -> Explained {
              not have enough free memory for this vault's settings.",
             detail,
         ),
+        VaultError::KeyfileRequired => Explained::new(Problem::KeyfileRequired, detail),
+        VaultError::InvalidRecoveryKey => Explained::new(Problem::InvalidRecoveryKey, detail),
+        VaultError::NoRecoveryKey => Explained::new(Problem::NoRecoveryKey, detail),
     }
 }
 
