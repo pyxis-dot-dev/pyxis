@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart' show ThemeMode;
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/errors.dart';
@@ -40,9 +41,12 @@ class PyxisAppController extends ChangeNotifier {
     appInfo = backend.appInfo();
     platformInfo = backend.platformInfo();
     settings = backend.getSettings();
+    _syncThemeFromSettings();
     strengthChoices = backend.kdfPresets();
 
-    autoLock = AutoLockController(onAutoLock: () => lockVault(reason: 'Auto-locked after inactivity.'));
+    autoLock = AutoLockController(
+      onAutoLock: () => lockVault(reason: 'Auto-locked after inactivity.'),
+    );
     autoLock.configure(
       autoLockMinutes: settings.autoLockMinutes,
       playbackKeepsUnlocked: settings.playbackKeepsUnlocked,
@@ -99,27 +103,210 @@ class PyxisAppController extends ChangeNotifier {
   bool busy = false;
   bool dropOverlayVisible = false;
   bool dropAccepted = false;
-  PyxisSurfaceTheme surfaceTheme = PyxisSurfaceTheme.midnight;
+  PyxisThemeMode themeMode = PyxisThemeMode.dark;
+  PyxisDarkSurface darkSurface = PyxisDarkSurface.midnight;
+  PyxisLightSurface lightSurface = PyxisLightSurface.daylight;
   PyxisAccentPreset accentPreset = PyxisAccentPreset.blue;
+  String? customAccentHex;
+  PyxisUiDensity uiDensity = PyxisUiDensity.comfortable;
+  PyxisTextScale textScale = PyxisTextScale.normal;
+  bool reducedMotion = false;
 
-  void setSurfaceTheme(PyxisSurfaceTheme next) {
-    if (surfaceTheme == next) return;
-    surfaceTheme = next;
-    notifyListeners();
+  /// Backwards-compatible alias for the active dark surface.
+  PyxisDarkSurface get surfaceTheme => darkSurface;
+
+  ThemeMode get flutterThemeMode => switch (themeMode) {
+    PyxisThemeMode.dark => ThemeMode.dark,
+    PyxisThemeMode.light => ThemeMode.light,
+    PyxisThemeMode.system => ThemeMode.system,
+  };
+
+  double get textScaleFactor => textScale.factor;
+
+  void _syncThemeFromSettings() {
+    themeMode = PyxisThemeMode.parse(settings.themeMode) ?? PyxisThemeMode.dark;
+    darkSurface =
+        PyxisDarkSurface.parse(settings.darkSurface) ??
+        PyxisDarkSurface.midnight;
+    lightSurface =
+        PyxisLightSurface.parse(settings.lightSurface) ??
+        PyxisLightSurface.daylight;
+    accentPreset =
+        PyxisAccentPreset.parse(settings.accentPreset) ??
+        PyxisAccentPreset.blue;
+    customAccentHex =
+        PyxisPalette.colorFromHex(settings.customAccentHex) == null
+        ? null
+        : settings.customAccentHex;
+    uiDensity =
+        PyxisUiDensity.parse(settings.uiDensity) ?? PyxisUiDensity.comfortable;
+    textScale =
+        PyxisTextScale.parse(settings.textScale) ?? PyxisTextScale.normal;
+    reducedMotion = settings.reducedMotion;
   }
 
+  /// All current settings, with the in-memory appearance values filled in.
+  /// Sending every field keeps one setter from clobbering the others.
+  FfiSettingsInput _currentSettingsInput() => FfiSettingsInput(
+    autoLockMinutes: settings.autoLockMinutes,
+    lockWhenHidden: settings.lockWhenHidden,
+    playbackKeepsUnlocked: settings.playbackKeepsUnlocked,
+    rememberLastVault: settings.rememberLastVault,
+    wipeAfterImport: settings.wipeAfterImport,
+    containerGrow: settings.containerGrow,
+    deleteAfterImport: settings.deleteAfterImport,
+    themeMode: themeMode.id,
+    darkSurface: darkSurface.id,
+    lightSurface: lightSurface.id,
+    accentPreset: accentPreset.id,
+    // An empty string clears the stored custom color; null would leave it.
+    customAccentHex: customAccentHex ?? '',
+    uiDensity: uiDensity.id,
+    textScale: textScale.id,
+    reducedMotion: reducedMotion,
+  );
+
+  /// Serialized appearance saves. Each save carries the state snapshot taken
+  /// when its setter ran — the user's actual choice — and is only SENT after
+  /// the previous save finished, so saves always hit the backend in tap
+  /// order and the final persisted state is the newest tap's.
+  Future<void>? _appearanceSave;
+
+  /// Monotonic id of the newest appearance save. Only the newest save's
+  /// response is applied: when tap A finishes while tap B is still queued,
+  /// A's older response is skipped instead of briefly flashing the theme
+  /// back to A for a frame before B lands.
+  int _appearanceSaveGen = 0;
+
+  /// Set in [dispose]: a save that is still queued (or in flight) must never
+  /// write to a dead notifier afterwards.
+  bool _appearanceDisposed = false;
+
+  /// Completes when every appearance save queued so far has finished.
+  /// Production code never awaits this; tests drain the save queue with it.
+  @visibleForTesting
+  Future<void> get appearanceSavesDone =>
+      _appearanceSave ?? Future<void>.value();
+
+  void _persistAppearance() {
+    // Snapshot at tap time: this input is exactly what the user chose.
+    final input = _currentSettingsInput();
+    final gen = ++_appearanceSaveGen;
+    _appearanceSave = _appearanceSave == null
+        ? _saveAppearance(input, gen)
+        : _appearanceSave!.then((_) => _saveAppearance(input, gen));
+  }
+
+  Future<void> _saveAppearance(FfiSettingsInput input, int gen) async {
+    if (_appearanceDisposed) return;
+    try {
+      final view = await backend.saveSettings(input);
+      // Skip if a newer tap superseded this save, or if the controller was
+      // disposed while it was in flight.
+      if (_appearanceDisposed || gen != _appearanceSaveGen) return;
+      settings = view;
+      _syncThemeFromSettings();
+      notifyListeners();
+    } catch (e) {
+      if (_appearanceDisposed || gen != _appearanceSaveGen) return;
+      error = PyxisUiError.from(e);
+      notifyListeners();
+    }
+  }
+
+  void setThemeMode(PyxisThemeMode next) {
+    if (themeMode == next) return;
+    themeMode = next;
+    notifyListeners();
+    _persistAppearance();
+  }
+
+  void setDarkSurface(PyxisDarkSurface next) {
+    if (darkSurface == next) return;
+    darkSurface = next;
+    notifyListeners();
+    _persistAppearance();
+  }
+
+  void setLightSurface(PyxisLightSurface next) {
+    if (lightSurface == next) return;
+    lightSurface = next;
+    notifyListeners();
+    _persistAppearance();
+  }
+
+  /// Backwards-compatible setter for the dark surface.
+  void setSurfaceTheme(PyxisDarkSurface next) => setDarkSurface(next);
+
   void toggleAmoledTheme() {
-    setSurfaceTheme(
-      surfaceTheme == PyxisSurfaceTheme.amoled
-          ? PyxisSurfaceTheme.midnight
-          : PyxisSurfaceTheme.amoled,
-    );
+    if (themeMode == PyxisThemeMode.light) {
+      themeMode = PyxisThemeMode.dark;
+    }
+    darkSurface = darkSurface == PyxisDarkSurface.amoled
+        ? PyxisDarkSurface.midnight
+        : PyxisDarkSurface.amoled;
+    notifyListeners();
+    _persistAppearance();
   }
 
   void setAccentPreset(PyxisAccentPreset next) {
-    if (accentPreset == next) return;
+    if (accentPreset == next && customAccentHex == null) return;
     accentPreset = next;
+    customAccentHex = null;
     notifyListeners();
+    _persistAppearance();
+  }
+
+  /// Sets a custom `#RRGGBB` accent, or clears it back to [accentPreset]
+  /// when [hex] is null/empty. Returns false for a malformed value.
+  bool setCustomAccentHex(String? hex) {
+    final trimmed = hex?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      if (customAccentHex == null) return true;
+      customAccentHex = null;
+      notifyListeners();
+      _persistAppearance();
+      return true;
+    }
+    if (PyxisPalette.colorFromHex(trimmed) == null) return false;
+    customAccentHex = trimmed.toUpperCase();
+    notifyListeners();
+    _persistAppearance();
+    return true;
+  }
+
+  void setUiDensity(PyxisUiDensity next) {
+    if (uiDensity == next) return;
+    uiDensity = next;
+    notifyListeners();
+    _persistAppearance();
+  }
+
+  void setTextScale(PyxisTextScale next) {
+    if (textScale == next) return;
+    textScale = next;
+    notifyListeners();
+    _persistAppearance();
+  }
+
+  void setReducedMotion(bool next) {
+    if (reducedMotion == next) return;
+    reducedMotion = next;
+    notifyListeners();
+    _persistAppearance();
+  }
+
+  void resetAppearanceToDefaults() {
+    themeMode = PyxisThemeMode.dark;
+    darkSurface = PyxisDarkSurface.midnight;
+    lightSurface = PyxisLightSurface.daylight;
+    accentPreset = PyxisAccentPreset.blue;
+    customAccentHex = null;
+    uiDensity = PyxisUiDensity.comfortable;
+    textScale = PyxisTextScale.normal;
+    reducedMotion = false;
+    notifyListeners();
+    _persistAppearance();
   }
 
   final Map<String, int> _thumbVersions = {};
@@ -433,9 +620,7 @@ class PyxisAppController extends ChangeNotifier {
     if (kdfEstimatesMs != null) return;
     try {
       final estimates = await backend.kdfBenchmark();
-      kdfEstimatesMs = {
-        for (final e in estimates) e.id: e.millis.toInt(),
-      };
+      kdfEstimatesMs = {for (final e in estimates) e.id: e.millis.toInt()};
       notifyListeners();
     } catch (_) {
       // Non-fatal: UI stays functional without timing estimates.
@@ -517,6 +702,7 @@ class PyxisAppController extends ChangeNotifier {
   Future<void> _enterUnlockedVault() async {
     pendingKeyfileName = null;
     settings = backend.getSettings();
+    _syncThemeFromSettings();
     autoLock.configure(
       autoLockMinutes: settings.autoLockMinutes,
       playbackKeepsUnlocked: settings.playbackKeepsUnlocked,
@@ -581,6 +767,7 @@ class PyxisAppController extends ChangeNotifier {
     dropOverlayVisible = false;
     _thumbVersions.clear();
     settings = backend.getSettings();
+    _syncThemeFromSettings();
     screen = AppScreen.start;
     if (reason != null) {
       statusBanner = reason;
@@ -595,6 +782,7 @@ class PyxisAppController extends ChangeNotifier {
     clearError();
     try {
       settings = await backend.saveSettings(input);
+      _syncThemeFromSettings();
       autoLock.configure(
         autoLockMinutes: settings.autoLockMinutes,
         playbackKeepsUnlocked: settings.playbackKeepsUnlocked,
@@ -624,6 +812,9 @@ class PyxisAppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    // Queued appearance saves check this instead of notifying a dead
+    // notifier if they finish after dispose (teardown, app shutdown).
+    _appearanceDisposed = true;
     unawaited(_eventSub?.cancel());
     secureClipboard.dispose();
     autoLock.dispose();

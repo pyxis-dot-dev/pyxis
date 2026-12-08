@@ -39,6 +39,29 @@ String _stripXmlComments(String xml) {
   return xml.replaceAll(RegExp(r'<!--[\s\S]*?-->'), '');
 }
 
+void _expectPaletteContrast(PyxisPalette p, String label) {
+  expect(
+    _contrastRatio(p.text, p.bg),
+    greaterThanOrEqualTo(7.0),
+    reason: '$label text on bg',
+  );
+  expect(
+    _contrastRatio(p.text, p.panel),
+    greaterThanOrEqualTo(7.0),
+    reason: '$label text on panel',
+  );
+  expect(
+    _contrastRatio(p.muted, p.bg),
+    greaterThanOrEqualTo(4.5),
+    reason: '$label muted on bg',
+  );
+  expect(
+    _contrastRatio(p.onAccent, p.accent),
+    greaterThanOrEqualTo(7.0),
+    reason: '$label onAccent on accent',
+  );
+}
+
 void main() {
   group('WCAG contrast invariants (ported from contrast.test.mjs)', () {
     test('PyxisColors meets WCAG AA/AAA contrast requirements', () {
@@ -51,31 +74,36 @@ void main() {
       expect(_contrastRatio(PyxisColors.danger, PyxisColors.bg), greaterThanOrEqualTo(4.5));
       expect(_contrastRatio(PyxisColors.warning, PyxisColors.bg), greaterThanOrEqualTo(4.5));
 
-      // Verify every surface theme (Midnight & AMOLED) and accent preset meets WCAG AA/AAA.
-      for (final surface in PyxisSurfaceTheme.values) {
+      // Verify every surface palette and accent preset meets WCAG AA/AAA.
+      for (final surface in PyxisDarkSurface.values) {
         for (final accent in PyxisAccentPreset.values) {
-          final p = PyxisPalette.from(surface: surface, accent: accent);
-          expect(
-            _contrastRatio(p.text, p.bg),
-            greaterThanOrEqualTo(7.0),
-            reason: '$surface/$accent text on bg',
+          final p = PyxisPalette.from(
+            brightness: Brightness.dark,
+            darkSurface: surface,
+            accent: accent,
           );
-          expect(
-            _contrastRatio(p.text, p.panel),
-            greaterThanOrEqualTo(7.0),
-            reason: '$surface/$accent text on panel',
-          );
-          expect(
-            _contrastRatio(p.muted, p.bg),
-            greaterThanOrEqualTo(4.5),
-            reason: '$surface/$accent muted on bg',
-          );
-          expect(
-            _contrastRatio(p.onAccent, p.accent),
-            greaterThanOrEqualTo(7.0),
-            reason: '$surface/$accent onAccent on accent',
-          );
+          _expectPaletteContrast(p, '$surface/$accent');
         }
+      }
+      for (final surface in PyxisLightSurface.values) {
+        for (final accent in PyxisAccentPreset.values) {
+          final p = PyxisPalette.from(
+            brightness: Brightness.light,
+            lightSurface: surface,
+            accent: accent,
+          );
+          _expectPaletteContrast(p, '$surface/$accent');
+        }
+      }
+      // Custom hex accents pick the best onAccent automatically.
+      for (final hex in ['#60A5FA', '#FFFFFF', '#000000', '#7C3AED', '#FACC15']) {
+        final accent = PyxisPalette.colorFromHex(hex)!;
+        final onAccent = PyxisPalette.bestOnAccent(accent);
+        expect(
+          _contrastRatio(onAccent, accent),
+          greaterThanOrEqualTo(4.5),
+          reason: 'custom accent $hex onAccent',
+        );
       }
     });
   });

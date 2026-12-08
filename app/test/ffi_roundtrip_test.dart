@@ -31,6 +31,48 @@ void main() {
         final presets = kdfPresets();
         expect(presets.presets, isNotEmpty);
 
+        // Appearance settings survive a full save -> get round trip over FFI.
+        final initialSettings = app.getSettings();
+        final themed = await app.saveSettings(
+          settings: FfiSettingsInput(
+            autoLockMinutes: initialSettings.autoLockMinutes,
+            lockWhenHidden: initialSettings.lockWhenHidden,
+            playbackKeepsUnlocked: initialSettings.playbackKeepsUnlocked,
+            rememberLastVault: initialSettings.rememberLastVault,
+            themeMode: 'system',
+            darkSurface: 'nord',
+            lightSurface: 'paper',
+            accentPreset: 'teal',
+            customAccentHex: '#00ff00',
+            uiDensity: 'compact',
+            textScale: 'large',
+            reducedMotion: true,
+          ),
+        );
+        expect(themed.themeMode, 'system');
+        expect(themed.darkSurface, 'nord');
+        expect(themed.lightSurface, 'paper');
+        expect(themed.accentPreset, 'teal');
+        expect(themed.customAccentHex, '#00FF00');
+        expect(themed.uiDensity, 'compact');
+        expect(themed.textScale, 'large');
+        expect(themed.reducedMotion, isTrue);
+        final reloadedSettings = app.getSettings();
+        expect(reloadedSettings.themeMode, 'system');
+        expect(reloadedSettings.customAccentHex, '#00FF00');
+        // Clearing the custom color keeps the preset active.
+        final cleared = await app.saveSettings(
+          settings: FfiSettingsInput(
+            autoLockMinutes: initialSettings.autoLockMinutes,
+            lockWhenHidden: initialSettings.lockWhenHidden,
+            playbackKeepsUnlocked: initialSettings.playbackKeepsUnlocked,
+            rememberLastVault: initialSettings.rememberLastVault,
+            customAccentHex: '',
+          ),
+        );
+        expect(cleared.customAccentHex, isNull);
+        expect(cleared.accentPreset, 'teal');
+
         final folder = await app.selectFolderPath(path: vaultDir.path);
         expect(folder.kind, 'empty');
 

@@ -114,9 +114,13 @@ management **without writing plaintext to disk**:
   toast banner to restore the previous names in the same session.
 - **Conflicts:** When moving or copying onto an existing name, choose **Replace**, **Keep both**
   (`name (2).ext`), or **Skip**.
-- **Appearance:** In **Settings & Security → Appearance**, switch between **Midnight Slate** and
-  **AMOLED Pure Black** (`#000000`) and pick from 4 high-contrast accent colors (Blue, Emerald,
-  Violet, Amber).
+- **Appearance:** In **Settings & Security → Appearance → Customize theme & appearance…**, choose
+  **Dark**, **Light**, or **System** mode; curated dark palettes (**Midnight Slate**, **AMOLED Pure
+  Black**, **Nord Arctic**, **Graphite**) and light palettes (**Daylight**, **Warm Paper**); 7
+  high-contrast accent colors (Blue, Emerald, Violet, Amber, Rose, Teal, Coral) or a validated custom
+  `#RRGGBB` color with a live WCAG contrast badge; plus UI density, text size, and reduced motion.
+  All choices are saved in `settings.json` and survive restarts. `Ctrl+K` also has quick
+  Light/Dark/System theme commands.
 - **Stripping photo metadata (EXIF/GPS):** Open any JPEG, PNG, or WebP photo and open **Details**
   (`I`) → **Strip EXIF/GPS metadata** (or right-click the image on desktop). Pyxis strips GPS
   coordinates, camera/software tags, comments, and embedded EXIF thumbnails in pure Rust memory and

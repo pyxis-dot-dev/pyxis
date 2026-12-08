@@ -5012,8 +5012,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiSettingsInput dco_decode_ffi_settings_input(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
     return FfiSettingsInput(
       autoLockMinutes: dco_decode_u_32(arr[0]),
       lockWhenHidden: dco_decode_bool(arr[1]),
@@ -5022,6 +5022,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       wipeAfterImport: dco_decode_opt_box_autoadd_bool(arr[4]),
       containerGrow: dco_decode_opt_String(arr[5]),
       deleteAfterImport: dco_decode_opt_box_autoadd_bool(arr[6]),
+      themeMode: dco_decode_opt_String(arr[7]),
+      darkSurface: dco_decode_opt_String(arr[8]),
+      lightSurface: dco_decode_opt_String(arr[9]),
+      accentPreset: dco_decode_opt_String(arr[10]),
+      customAccentHex: dco_decode_opt_String(arr[11]),
+      uiDensity: dco_decode_opt_String(arr[12]),
+      textScale: dco_decode_opt_String(arr[13]),
+      reducedMotion: dco_decode_opt_box_autoadd_bool(arr[14]),
     );
   }
 
@@ -5029,8 +5037,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiSettingsView dco_decode_ffi_settings_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 18)
+      throw Exception('unexpected arr length: expect 18 but see ${arr.length}');
     return FfiSettingsView(
       autoLockMinutes: dco_decode_u_32(arr[0]),
       lockWhenHidden: dco_decode_bool(arr[1]),
@@ -5040,8 +5048,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       wipeAfterImport: dco_decode_bool(arr[5]),
       containerGrow: dco_decode_String(arr[6]),
       deleteAfterImport: dco_decode_bool(arr[7]),
-      autoLockChoices: dco_decode_list_prim_u_32_strict(arr[8]),
-      notice: dco_decode_opt_String(arr[9]),
+      themeMode: dco_decode_String(arr[8]),
+      darkSurface: dco_decode_String(arr[9]),
+      lightSurface: dco_decode_String(arr[10]),
+      accentPreset: dco_decode_String(arr[11]),
+      customAccentHex: dco_decode_opt_String(arr[12]),
+      uiDensity: dco_decode_String(arr[13]),
+      textScale: dco_decode_String(arr[14]),
+      reducedMotion: dco_decode_bool(arr[15]),
+      autoLockChoices: dco_decode_list_prim_u_32_strict(arr[16]),
+      notice: dco_decode_opt_String(arr[17]),
     );
   }
 
@@ -6630,6 +6646,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_wipeAfterImport = sse_decode_opt_box_autoadd_bool(deserializer);
     var var_containerGrow = sse_decode_opt_String(deserializer);
     var var_deleteAfterImport = sse_decode_opt_box_autoadd_bool(deserializer);
+    var var_themeMode = sse_decode_opt_String(deserializer);
+    var var_darkSurface = sse_decode_opt_String(deserializer);
+    var var_lightSurface = sse_decode_opt_String(deserializer);
+    var var_accentPreset = sse_decode_opt_String(deserializer);
+    var var_customAccentHex = sse_decode_opt_String(deserializer);
+    var var_uiDensity = sse_decode_opt_String(deserializer);
+    var var_textScale = sse_decode_opt_String(deserializer);
+    var var_reducedMotion = sse_decode_opt_box_autoadd_bool(deserializer);
     return FfiSettingsInput(
       autoLockMinutes: var_autoLockMinutes,
       lockWhenHidden: var_lockWhenHidden,
@@ -6638,6 +6662,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       wipeAfterImport: var_wipeAfterImport,
       containerGrow: var_containerGrow,
       deleteAfterImport: var_deleteAfterImport,
+      themeMode: var_themeMode,
+      darkSurface: var_darkSurface,
+      lightSurface: var_lightSurface,
+      accentPreset: var_accentPreset,
+      customAccentHex: var_customAccentHex,
+      uiDensity: var_uiDensity,
+      textScale: var_textScale,
+      reducedMotion: var_reducedMotion,
     );
   }
 
@@ -6652,6 +6684,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_wipeAfterImport = sse_decode_bool(deserializer);
     var var_containerGrow = sse_decode_String(deserializer);
     var var_deleteAfterImport = sse_decode_bool(deserializer);
+    var var_themeMode = sse_decode_String(deserializer);
+    var var_darkSurface = sse_decode_String(deserializer);
+    var var_lightSurface = sse_decode_String(deserializer);
+    var var_accentPreset = sse_decode_String(deserializer);
+    var var_customAccentHex = sse_decode_opt_String(deserializer);
+    var var_uiDensity = sse_decode_String(deserializer);
+    var var_textScale = sse_decode_String(deserializer);
+    var var_reducedMotion = sse_decode_bool(deserializer);
     var var_autoLockChoices = sse_decode_list_prim_u_32_strict(deserializer);
     var var_notice = sse_decode_opt_String(deserializer);
     return FfiSettingsView(
@@ -6663,6 +6703,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       wipeAfterImport: var_wipeAfterImport,
       containerGrow: var_containerGrow,
       deleteAfterImport: var_deleteAfterImport,
+      themeMode: var_themeMode,
+      darkSurface: var_darkSurface,
+      lightSurface: var_lightSurface,
+      accentPreset: var_accentPreset,
+      customAccentHex: var_customAccentHex,
+      uiDensity: var_uiDensity,
+      textScale: var_textScale,
+      reducedMotion: var_reducedMotion,
       autoLockChoices: var_autoLockChoices,
       notice: var_notice,
     );
@@ -8378,6 +8426,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_bool(self.wipeAfterImport, serializer);
     sse_encode_opt_String(self.containerGrow, serializer);
     sse_encode_opt_box_autoadd_bool(self.deleteAfterImport, serializer);
+    sse_encode_opt_String(self.themeMode, serializer);
+    sse_encode_opt_String(self.darkSurface, serializer);
+    sse_encode_opt_String(self.lightSurface, serializer);
+    sse_encode_opt_String(self.accentPreset, serializer);
+    sse_encode_opt_String(self.customAccentHex, serializer);
+    sse_encode_opt_String(self.uiDensity, serializer);
+    sse_encode_opt_String(self.textScale, serializer);
+    sse_encode_opt_box_autoadd_bool(self.reducedMotion, serializer);
   }
 
   @protected
@@ -8394,6 +8450,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.wipeAfterImport, serializer);
     sse_encode_String(self.containerGrow, serializer);
     sse_encode_bool(self.deleteAfterImport, serializer);
+    sse_encode_String(self.themeMode, serializer);
+    sse_encode_String(self.darkSurface, serializer);
+    sse_encode_String(self.lightSurface, serializer);
+    sse_encode_String(self.accentPreset, serializer);
+    sse_encode_opt_String(self.customAccentHex, serializer);
+    sse_encode_String(self.uiDensity, serializer);
+    sse_encode_String(self.textScale, serializer);
+    sse_encode_bool(self.reducedMotion, serializer);
     sse_encode_list_prim_u_32_strict(self.autoLockChoices, serializer);
     sse_encode_opt_String(self.notice, serializer);
   }

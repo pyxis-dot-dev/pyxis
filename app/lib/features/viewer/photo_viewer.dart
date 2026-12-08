@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
+import 'package:pyxis/core/media_theme.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/context_menu.dart';
@@ -235,7 +236,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
       setState(() => _showInfo = !_showInfo);
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.equal || key == LogicalKeyboardKey.numpadAdd) {
+    if (key == LogicalKeyboardKey.equal ||
+        key == LogicalKeyboardKey.numpadAdd) {
       _zoomBy(1.25);
       return KeyEventResult.handled;
     }
@@ -300,7 +302,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
         ..showSnackBar(
           SnackBar(
             content: Text(PyxisUiError.from(e).message),
-            backgroundColor: PyxisPalette.of(context).danger.withValues(alpha: 0.9),
+            backgroundColor: PyxisPalette.of(context).danger
+                .withValues(alpha: 0.9),
           ),
         );
     } finally {
@@ -393,7 +396,16 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final p = PyxisPalette.of(context);
+    // The black media backdrop stays in every theme on purpose, so this
+    // screen always reads the user's DARK palette for its HUD — the dark text
+    // a Light theme would give is unreadable on black. PyxisMediaDarkTheme
+    // below makes every descendant resolve the same dark tokens.
+    final p = PyxisPalette.from(
+      brightness: Brightness.dark,
+      darkSurface: widget.app.darkSurface,
+      accent: widget.app.accentPreset,
+      customAccentHex: widget.app.customAccentHex,
+    );
     if (widget.images.isEmpty) {
       return const Scaffold(body: Center(child: Text('No images to view.')));
     }
@@ -408,227 +420,100 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
         Platform.isIOS ||
         PyxisBreakpoints.isMobile(context);
 
-    return Focus(
-      focusNode: _focusNode,
-      autofocus: true,
-      onKeyEvent: _onKeyEvent,
-      child: Scaffold(
-        backgroundColor: Colors.black.withValues(alpha: bgOpacity),
-        body: Stack(
-          children: [
-            // Interactive swipeable PageView with live swipe-down-to-dismiss
-            Positioned.fill(
-              child: Listener(
-                onPointerDown: (e) {
-                  final wasMulti = _multiTouch;
-                  _activePointers.add(e.pointer);
-                  if (_multiTouch != wasMulti) {
-                    setState(() {
-                      if (_multiTouch) _dismissDragY = 0.0;
-                    });
-                  }
-                },
-                onPointerUp: (e) {
-                  final wasMulti = _multiTouch;
-                  _activePointers.remove(e.pointer);
-                  if (_multiTouch != wasMulti && mounted) {
-                    setState(() {});
-                  }
-                },
-                onPointerCancel: (e) {
-                  final wasMulti = _multiTouch;
-                  _activePointers.remove(e.pointer);
-                  if (_multiTouch != wasMulti && mounted) {
-                    setState(() {});
-                  }
-                },
-                child: GestureDetector(
-                  onVerticalDragUpdate: _lockPageScroll ? null : _onVerticalDragUpdate,
-                  onVerticalDragEnd: _lockPageScroll ? null : _onVerticalDragEnd,
-                  onVerticalDragCancel: () {
-                    if (_dismissDragY != 0.0) {
-                      setState(() => _dismissDragY = 0.0);
+    return PyxisMediaDarkTheme(
+      app: widget.app,
+      child: Focus(
+        focusNode: _focusNode,
+        autofocus: true,
+        onKeyEvent: _onKeyEvent,
+        child: Scaffold(
+          backgroundColor: Colors.black.withValues(alpha: bgOpacity),
+          body: Stack(
+            children: [
+              // Interactive swipeable PageView with live swipe-down-to-dismiss
+              Positioned.fill(
+                child: Listener(
+                  onPointerDown: (e) {
+                    final wasMulti = _multiTouch;
+                    _activePointers.add(e.pointer);
+                    if (_multiTouch != wasMulti) {
+                      setState(() {
+                        if (_multiTouch) _dismissDragY = 0.0;
+                      });
                     }
                   },
-                  child: AnimatedContainer(
-                    duration: _dismissDragY == 0.0
-                        ? const Duration(milliseconds: 180)
-                        : Duration.zero,
-                    curve: Curves.easeOutCubic,
-                    transform: Matrix4.identity()
-                      ..translateByDouble(0.0, _dismissDragY, 0.0, 1.0)
-                      ..scaleByDouble(dragScale, dragScale, 1.0, 1.0),
-                    transformAlignment: Alignment.center,
-                    child: PageView.builder(
-                      controller: _pageCtrl,
-                      physics: _lockPageScroll
-                          ? const NeverScrollableScrollPhysics()
-                          : const BouncingScrollPhysics(),
-                      itemCount: widget.images.length,
-                      onPageChanged: _onPageChanged,
-                      itemBuilder: (context, index) {
-                        final pageEntry = widget.images[index];
-                        return Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                          child: _ZoomablePhotoPage(
-                            key: _pageKeyFor(index),
-                            app: widget.app,
-                            entry: pageEntry,
-                            quarterTurns: index == currentIndex ? _quarterTurns : 0,
-                            onTap: () => setState(() => _hudVisible = !_hudVisible),
-                            onScaleChanged: (s) {
-                              if (index == _slideshow.currentIndex) {
-                                _onScaleChanged(s);
-                              }
-                            },
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ),
-              ),
-            ),
-
-            // Top HUD bar
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: IgnorePointer(
-                ignoring: !showHud,
-                child: AnimatedOpacity(
-                  opacity: showHud ? 1.0 : 0.0,
-                  duration: const Duration(milliseconds: 180),
-                  child: Container(
-                    decoration: const BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [Color(0xDD000000), Color(0x00000000)],
+                  onPointerUp: (e) {
+                    final wasMulti = _multiTouch;
+                    _activePointers.remove(e.pointer);
+                    if (_multiTouch != wasMulti && mounted) {
+                      setState(() {});
+                    }
+                  },
+                  onPointerCancel: (e) {
+                    final wasMulti = _multiTouch;
+                    _activePointers.remove(e.pointer);
+                    if (_multiTouch != wasMulti && mounted) {
+                      setState(() {});
+                    }
+                  },
+                  child: GestureDetector(
+                    onVerticalDragUpdate: _lockPageScroll
+                        ? null
+                        : _onVerticalDragUpdate,
+                    onVerticalDragEnd: _lockPageScroll
+                        ? null
+                        : _onVerticalDragEnd,
+                    onVerticalDragCancel: () {
+                      if (_dismissDragY != 0.0) {
+                        setState(() => _dismissDragY = 0.0);
+                      }
+                    },
+                    child: AnimatedContainer(
+                      duration: _dismissDragY == 0.0
+                          ? const Duration(milliseconds: 180)
+                          : Duration.zero,
+                      curve: Curves.easeOutCubic,
+                      transform: Matrix4.identity()
+                        ..translateByDouble(0.0, _dismissDragY, 0.0, 1.0)
+                        ..scaleByDouble(dragScale, dragScale, 1.0, 1.0),
+                      transformAlignment: Alignment.center,
+                      child: PageView.builder(
+                        controller: _pageCtrl,
+                        physics: _lockPageScroll
+                            ? const NeverScrollableScrollPhysics()
+                            : const BouncingScrollPhysics(),
+                        itemCount: widget.images.length,
+                        onPageChanged: _onPageChanged,
+                        itemBuilder: (context, index) {
+                          final pageEntry = widget.images[index];
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            child: _ZoomablePhotoPage(
+                              key: _pageKeyFor(index),
+                              app: widget.app,
+                              entry: pageEntry,
+                              quarterTurns: index == currentIndex
+                                  ? _quarterTurns
+                                  : 0,
+                              onTap: () =>
+                                  setState(() => _hudVisible = !_hudVisible),
+                              onScaleChanged: (s) {
+                                if (index == _slideshow.currentIndex) {
+                                  _onScaleChanged(s);
+                                }
+                              },
+                            ),
+                          );
+                        },
                       ),
                     ),
-                    padding: EdgeInsets.only(
-                      top: MediaQuery.paddingOf(context).top + 4,
-                      left: 8,
-                      right: 8,
-                      bottom: 14,
-                    ),
-                    child: Row(
-                      children: [
-                        IconButton(
-                          icon: const PyxisIcon('x', size: 20),
-                          tooltip: 'Close (Esc)',
-                          onPressed: () => Navigator.of(context).pop(),
-                        ),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                entry.name,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 14,
-                                ),
-                              ),
-                              Text(
-                                '${currentIndex + 1} / ${widget.images.length} · ${formatSize(entry.size.toInt())} · $_zoomPct%',
-                                style: TextStyle(
-                                  color: p.muted,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        IconButton(
-                          icon: const PyxisIcon('rotate-cw', size: 18),
-                          tooltip: 'Rotate (R)',
-                          onPressed: () =>
-                              setState(() => _quarterTurns = (_quarterTurns + 1) % 4),
-                        ),
-                        IconButton(
-                          icon: const PyxisIcon('info', size: 18),
-                          tooltip: 'Details (I)',
-                          onPressed: () {
-                            if (isTouchLayout) {
-                              unawaited(_showMobileDetailsSheet(context, entry));
-                            } else {
-                              setState(() => _showInfo = !_showInfo);
-                            }
-                          },
-                        ),
-                        if (widget.onExportEntry != null)
-                          IconButton(
-                            icon: const PyxisIcon('folder-up', size: 18),
-                            tooltip: 'Export',
-                            onPressed: () => unawaited(widget.onExportEntry!(entry)),
-                          ),
-                      ],
-                    ),
                   ),
                 ),
               ),
-            ),
 
-            // Left / Right prev/next buttons (desktop only — mobile uses swipe)
-            if (!isTouchLayout && widget.images.length > 1) ...[
+              // Top HUD bar
               Positioned(
-                left: 10,
                 top: 0,
-                bottom: 0,
-                child: IgnorePointer(
-                  ignoring: !showHud,
-                  child: AnimatedOpacity(
-                    opacity: showHud ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 180),
-                    child: Center(
-                      child: IconButton.filledTonal(
-                        style: IconButton.styleFrom(
-                          backgroundColor: p.overlay,
-                        ),
-                        icon: const PyxisIcon('chevron-left', size: 22),
-                        tooltip: 'Previous',
-                        onPressed: _slideshow.previous,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                right: 10,
-                top: 0,
-                bottom: 0,
-                child: IgnorePointer(
-                  ignoring: !showHud,
-                  child: AnimatedOpacity(
-                    opacity: showHud ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 180),
-                    child: Center(
-                      child: IconButton.filledTonal(
-                        style: IconButton.styleFrom(
-                          backgroundColor: p.overlay,
-                        ),
-                        icon: const PyxisIcon('chevron-right', size: 22),
-                        tooltip: 'Next',
-                        onPressed: _slideshow.next,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-
-            // Bottom slideshow & zoom HUD
-            // On touch/mobile devices, omit the redundant zoom buttons (pinch &
-            // double-tap zoom work natively) and hide the bar completely for
-            // single-image views.
-            if (!isTouchLayout || widget.images.length > 1)
-              Positioned(
-                bottom: 0,
                 left: 0,
                 right: 0,
                 child: IgnorePointer(
@@ -639,68 +524,260 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                     child: Container(
                       decoration: const BoxDecoration(
                         gradient: LinearGradient(
-                          begin: Alignment.bottomCenter,
-                          end: Alignment.topCenter,
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
                           colors: [Color(0xDD000000), Color(0x00000000)],
                         ),
                       ),
                       padding: EdgeInsets.only(
-                        bottom: MediaQuery.paddingOf(context).bottom + 12,
-                        top: 16,
-                        left: 12,
-                        right: 12,
+                        top: MediaQuery.paddingOf(context).top + 4,
+                        left: 8,
+                        right: 8,
+                        bottom: 14,
                       ),
-                      child: isTouchLayout
-                          ? Center(
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 4,
+                      child: Row(
+                        children: [
+                          IconButton(
+                            icon: const PyxisIcon('x', size: 20),
+                            tooltip: 'Close (Esc)',
+                            onPressed: () => Navigator.of(context).pop(),
+                          ),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  entry.name,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14,
+                                  ),
                                 ),
-                                decoration: BoxDecoration(
-                                  color: p.panel.withValues(alpha: 0.88),
-                                  borderRadius: BorderRadius.circular(28),
-                                  border: Border.all(color: p.line),
+                                Text(
+                                  '${currentIndex + 1} / ${widget.images.length} · ${formatSize(entry.size.toInt())} · $_zoomPct%',
+                                  style: TextStyle(
+                                    color: p.muted,
+                                    fontSize: 12,
+                                  ),
                                 ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    IconButton(
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            icon: const PyxisIcon('rotate-cw', size: 18),
+                            tooltip: 'Rotate (R)',
+                            onPressed: () => setState(
+                              () => _quarterTurns = (_quarterTurns + 1) % 4,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const PyxisIcon('info', size: 18),
+                            tooltip: 'Details (I)',
+                            onPressed: () {
+                              if (isTouchLayout) {
+                                unawaited(
+                                  _showMobileDetailsSheet(context, entry),
+                                );
+                              } else {
+                                setState(() => _showInfo = !_showInfo);
+                              }
+                            },
+                          ),
+                          if (widget.onExportEntry != null)
+                            IconButton(
+                              icon: const PyxisIcon('folder-up', size: 18),
+                              tooltip: 'Export',
+                              onPressed: () =>
+                                  unawaited(widget.onExportEntry!(entry)),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+
+              // Left / Right prev/next buttons (desktop only — mobile uses swipe)
+              if (!isTouchLayout && widget.images.length > 1) ...[
+                Positioned(
+                  left: 10,
+                  top: 0,
+                  bottom: 0,
+                  child: IgnorePointer(
+                    ignoring: !showHud,
+                    child: AnimatedOpacity(
+                      opacity: showHud ? 1.0 : 0.0,
+                      duration: const Duration(milliseconds: 180),
+                      child: Center(
+                        child: IconButton.filledTonal(
+                          style: IconButton.styleFrom(
+                            backgroundColor: p.overlay,
+                          ),
+                          icon: const PyxisIcon('chevron-left', size: 22),
+                          tooltip: 'Previous',
+                          onPressed: _slideshow.previous,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: 10,
+                  top: 0,
+                  bottom: 0,
+                  child: IgnorePointer(
+                    ignoring: !showHud,
+                    child: AnimatedOpacity(
+                      opacity: showHud ? 1.0 : 0.0,
+                      duration: const Duration(milliseconds: 180),
+                      child: Center(
+                        child: IconButton.filledTonal(
+                          style: IconButton.styleFrom(
+                            backgroundColor: p.overlay,
+                          ),
+                          icon: const PyxisIcon('chevron-right', size: 22),
+                          tooltip: 'Next',
+                          onPressed: _slideshow.next,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+
+              // Bottom slideshow & zoom HUD
+              // On touch/mobile devices, omit the redundant zoom buttons (pinch &
+              // double-tap zoom work natively) and hide the bar completely for
+              // single-image views.
+              if (!isTouchLayout || widget.images.length > 1)
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    ignoring: !showHud,
+                    child: AnimatedOpacity(
+                      opacity: showHud ? 1.0 : 0.0,
+                      duration: const Duration(milliseconds: 180),
+                      child: Container(
+                        decoration: const BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.bottomCenter,
+                            end: Alignment.topCenter,
+                            colors: [Color(0xDD000000), Color(0x00000000)],
+                          ),
+                        ),
+                        padding: EdgeInsets.only(
+                          bottom: MediaQuery.paddingOf(context).bottom + 12,
+                          top: 16,
+                          left: 12,
+                          right: 12,
+                        ),
+                        child: isTouchLayout
+                            ? Center(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: p.panel.withValues(alpha: 0.88),
+                                    borderRadius: BorderRadius.circular(28),
+                                    border: Border.all(color: p.line),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      IconButton(
+                                        icon: PyxisIcon(
+                                          _slideshow.isPlaying ? 'x' : 'play',
+                                          size: 18,
+                                          color: _slideshow.isPlaying
+                                              ? p.accent
+                                              : p.text,
+                                        ),
+                                        tooltip: _slideshow.isPlaying
+                                            ? 'Pause slideshow'
+                                            : 'Slideshow',
+                                        visualDensity: VisualDensity.compact,
+                                        onPressed: _slideshow.togglePlay,
+                                      ),
+                                      IconButton(
+                                        icon: PyxisIcon(
+                                          'shuffle',
+                                          size: 17,
+                                          color: _slideshow.shuffle
+                                              ? p.accent
+                                              : p.muted,
+                                        ),
+                                        tooltip: 'Shuffle',
+                                        visualDensity: VisualDensity.compact,
+                                        onPressed: _slideshow.toggleShuffle,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      DropdownButton<int>(
+                                        value: _slideshow.intervalSec,
+                                        isDense: true,
+                                        dropdownColor: p.panel,
+                                        underline: const SizedBox.shrink(),
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          color: p.text,
+                                        ),
+                                        items: [
+                                          for (final s
+                                              in kSlideshowIntervalsSec)
+                                            DropdownMenuItem(
+                                              value: s,
+                                              child: Text('${s}s'),
+                                            ),
+                                        ],
+                                        onChanged: (v) {
+                                          if (v != null) {
+                                            _slideshow.setIntervalSec(v);
+                                          }
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              )
+                            : Wrap(
+                                alignment: WrapAlignment.center,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                spacing: 10,
+                                children: [
+                                  if (widget.images.length > 1) ...[
+                                    FilledButton.icon(
+                                      onPressed: _slideshow.togglePlay,
                                       icon: PyxisIcon(
                                         _slideshow.isPlaying ? 'x' : 'play',
-                                        size: 18,
-                                        color: _slideshow.isPlaying
-                                            ? p.accent
-                                            : p.text,
+                                        size: 15,
+                                        color: p.onAccent,
                                       ),
-                                      tooltip: _slideshow.isPlaying
-                                          ? 'Pause slideshow'
-                                          : 'Slideshow',
-                                      visualDensity: VisualDensity.compact,
-                                      onPressed: _slideshow.togglePlay,
+                                      label: Text(
+                                        _slideshow.isPlaying
+                                            ? 'Pause slideshow'
+                                            : 'Slideshow',
+                                      ),
                                     ),
                                     IconButton(
                                       icon: PyxisIcon(
                                         'shuffle',
-                                        size: 17,
+                                        size: 18,
                                         color: _slideshow.shuffle
                                             ? p.accent
                                             : p.muted,
                                       ),
                                       tooltip: 'Shuffle',
-                                      visualDensity: VisualDensity.compact,
                                       onPressed: _slideshow.toggleShuffle,
                                     ),
-                                    const SizedBox(width: 4),
                                     DropdownButton<int>(
                                       value: _slideshow.intervalSec,
-                                      isDense: true,
                                       dropdownColor: p.panel,
                                       underline: const SizedBox.shrink(),
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        color: p.text,
-                                      ),
                                       items: [
                                         for (final s in kSlideshowIntervalsSec)
                                           DropdownMenuItem(
@@ -715,128 +792,81 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                       },
                                     ),
                                   ],
-                                ),
-                              ),
-                            )
-                          : Wrap(
-                              alignment: WrapAlignment.center,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              spacing: 10,
-                              children: [
-                                if (widget.images.length > 1) ...[
-                                  FilledButton.icon(
-                                    onPressed: _slideshow.togglePlay,
-                                    icon: PyxisIcon(
-                                      _slideshow.isPlaying ? 'x' : 'play',
-                                      size: 15,
-                                      color: p.onAccent,
-                                    ),
-                                    label: Text(
-                                      _slideshow.isPlaying
-                                          ? 'Pause slideshow'
-                                          : 'Slideshow',
-                                    ),
+                                  OutlinedButton(
+                                    onPressed: () => _zoomBy(0.8),
+                                    child: const Text('−'),
                                   ),
-                                  IconButton(
-                                    icon: PyxisIcon(
-                                      'shuffle',
-                                      size: 18,
-                                      color: _slideshow.shuffle
-                                          ? p.accent
-                                          : p.muted,
-                                    ),
-                                    tooltip: 'Shuffle',
-                                    onPressed: _slideshow.toggleShuffle,
+                                  OutlinedButton(
+                                    onPressed: _resetViewTransform,
+                                    child: const Text('Fit'),
                                   ),
-                                  DropdownButton<int>(
-                                    value: _slideshow.intervalSec,
-                                    dropdownColor: p.panel,
-                                    underline: const SizedBox.shrink(),
-                                    items: [
-                                      for (final s in kSlideshowIntervalsSec)
-                                        DropdownMenuItem(
-                                          value: s,
-                                          child: Text('${s}s'),
-                                        ),
-                                    ],
-                                    onChanged: (v) {
-                                      if (v != null) {
-                                        _slideshow.setIntervalSec(v);
-                                      }
-                                    },
+                                  OutlinedButton(
+                                    onPressed: () => _zoomBy(1.25),
+                                    child: const Text('+'),
                                   ),
                                 ],
-                                OutlinedButton(
-                                  onPressed: () => _zoomBy(0.8),
-                                  child: const Text('−'),
-                                ),
-                                OutlinedButton(
-                                  onPressed: _resetViewTransform,
-                                  child: const Text('Fit'),
-                                ),
-                                OutlinedButton(
-                                  onPressed: () => _zoomBy(1.25),
-                                  child: const Text('+'),
-                                ),
-                              ],
-                            ),
-                    ),
-                  ),
-                ),
-              ),
-
-            // Optional entry details panel (desktop; mobile uses a bottom sheet)
-            if (!isTouchLayout && _showInfo && showHud)
-              Positioned(
-                top: MediaQuery.paddingOf(context).top + 60,
-                right: 14,
-                child: Card(
-                  color: p.panel,
-                  child: Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 280),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Text(
-                            'File info',
-                            style: TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                          const SizedBox(height: 8),
-                          Text('Path: ${entry.name}', style: const TextStyle(fontSize: 12)),
-                          Text(
-                            'Size: ${formatSize(_updatedSizes[entry.id] ?? entry.size.toInt())}',
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                          if (entry.tags.isNotEmpty)
-                            Text(
-                              'Tags: ${entry.tags.join(', ')}',
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                          if (!(widget.app.vaultInfo?.readOnly ?? false) &&
-                              canStripExifMetadata(entry.name)) ...[
-                            const SizedBox(height: 10),
-                            OutlinedButton.icon(
-                              icon: const PyxisIcon('shield-check', size: 14),
-                              onPressed: _strippingExif
-                                  ? null
-                                  : () => unawaited(_stripMetadata(entry)),
-                              label: Text(
-                                _strippingExif
-                                    ? 'Stripping metadata…'
-                                    : 'Strip EXIF metadata',
                               ),
-                            ),
-                          ],
-                        ],
                       ),
                     ),
                   ),
                 ),
-              ),
-          ],
+
+              // Optional entry details panel (desktop; mobile uses a bottom sheet)
+              if (!isTouchLayout && _showInfo && showHud)
+                Positioned(
+                  top: MediaQuery.paddingOf(context).top + 60,
+                  right: 14,
+                  child: Card(
+                    color: p.panel,
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 280),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text(
+                              'File info',
+                              style: TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              'Path: ${entry.name}',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            Text(
+                              'Size: ${formatSize(_updatedSizes[entry.id] ?? entry.size.toInt())}',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            if (entry.tags.isNotEmpty)
+                              Text(
+                                'Tags: ${entry.tags.join(', ')}',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            if (!(widget.app.vaultInfo?.readOnly ?? false) &&
+                                canStripExifMetadata(entry.name)) ...[
+                              const SizedBox(height: 10),
+                              OutlinedButton.icon(
+                                icon: const PyxisIcon('shield-check', size: 14),
+                                onPressed: _strippingExif
+                                    ? null
+                                    : () => unawaited(_stripMetadata(entry)),
+                                label: Text(
+                                  _strippingExif
+                                      ? 'Stripping metadata…'
+                                      : 'Strip EXIF metadata',
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
@@ -884,16 +914,17 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
   @override
   void initState() {
     super.initState();
-    _zoomAnim = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 220),
-    )..addListener(() {
-        final anim = _matrixTween;
-        if (anim != null) {
-          _transformCtrl.value = anim.value;
-          _emitScale();
-        }
-      });
+    _zoomAnim =
+        AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 220),
+        )..addListener(() {
+          final anim = _matrixTween;
+          if (anim != null) {
+            _transformCtrl.value = anim.value;
+            _emitScale();
+          }
+        });
     _transformCtrl.addListener(_emitScale);
   }
 
@@ -999,7 +1030,8 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
       _applyFocalScale(e.scale, e.localPosition);
     } else if (e is PointerScrollEvent) {
       final keys = HardwareKeyboard.instance.logicalKeysPressed;
-      final ctrl = keys.contains(LogicalKeyboardKey.controlLeft) ||
+      final ctrl =
+          keys.contains(LogicalKeyboardKey.controlLeft) ||
           keys.contains(LogicalKeyboardKey.controlRight) ||
           keys.contains(LogicalKeyboardKey.metaLeft) ||
           keys.contains(LogicalKeyboardKey.metaRight);
@@ -1123,93 +1155,90 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
           child: RotatedBox(
             quarterTurns: widget.quarterTurns,
             child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // Layer 1: Instant cached thumbnail backdrop (visible in <16ms,
-              // stays visible until full-res cross-fade finishes so there is zero flash).
-              if (!_hideThumb)
+              fit: StackFit.expand,
+              children: [
+                // Layer 1: Instant cached thumbnail backdrop (visible in <16ms,
+                // stays visible until full-res cross-fade finishes so there is zero flash).
+                if (!_hideThumb)
+                  Image(
+                    image: thumbProvider,
+                    fit: BoxFit.contain,
+                    filterQuality: FilterQuality.medium,
+                    gaplessPlayback: true,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
+
+                // Layer 2: Full-resolution image smoothly cross-fading in
                 Image(
-                  image: thumbProvider,
+                  key: ValueKey('full:${entry.id}'),
+                  image: fullProvider,
                   fit: BoxFit.contain,
                   filterQuality: FilterQuality.medium,
                   gaplessPlayback: true,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                ),
-
-              // Layer 2: Full-resolution image smoothly cross-fading in
-              Image(
-                key: ValueKey('full:${entry.id}'),
-                image: fullProvider,
-                fit: BoxFit.contain,
-                filterQuality: FilterQuality.medium,
-                gaplessPlayback: true,
-                frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-                  if (wasSynchronouslyLoaded) {
-                    if (!_hideThumb) {
-                      WidgetsBinding.instance.addPostFrameCallback((_) {
-                        if (mounted && !_hideThumb) {
-                          setState(() => _hideThumb = true);
-                        }
-                      });
-                    }
-                    return child;
-                  }
-                  final ready = frame != null;
-                  return Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      AnimatedOpacity(
-                        opacity: ready ? 1.0 : 0.0,
-                        duration: const Duration(milliseconds: 140),
-                        curve: Curves.easeOut,
-                        onEnd: () {
-                          if (ready && mounted && !_hideThumb) {
-                            setState(() => _hideThumb = true);
+                  frameBuilder:
+                      (context, child, frame, wasSynchronouslyLoaded) {
+                        if (wasSynchronouslyLoaded) {
+                          if (!_hideThumb) {
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              if (mounted && !_hideThumb) {
+                                setState(() => _hideThumb = true);
+                              }
+                            });
                           }
-                        },
-                        child: child,
-                      ),
-                      if (!ready)
-                        Positioned(
-                          right: 16,
-                          bottom: math.max(
-                            72.0,
-                            MediaQuery.paddingOf(context).bottom + 72.0,
-                          ),
-                          child: SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: p.muted,
+                          return child;
+                        }
+                        final ready = frame != null;
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            AnimatedOpacity(
+                              opacity: ready ? 1.0 : 0.0,
+                              duration: const Duration(milliseconds: 140),
+                              curve: Curves.easeOut,
+                              onEnd: () {
+                                if (ready && mounted && !_hideThumb) {
+                                  setState(() => _hideThumb = true);
+                                }
+                              },
+                              child: child,
                             ),
-                          ),
+                            if (!ready)
+                              Positioned(
+                                right: 16,
+                                bottom: math.max(
+                                  72.0,
+                                  MediaQuery.paddingOf(context).bottom + 72.0,
+                                ),
+                                child: SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: p.muted,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                  errorBuilder: (_, error, _) => Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        PyxisIcon('image', size: 48, color: p.muted),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Could not display ${entry.name}',
+                          style: TextStyle(color: p.muted),
                         ),
-                    ],
-                  );
-                },
-                errorBuilder: (_, error, _) => Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      PyxisIcon(
-                        'image',
-                        size: 48,
-                        color: p.muted,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'Could not display ${entry.name}',
-                        style: TextStyle(color: p.muted),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
-      ),
       ),
     );
   }

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:pyxis/bridge/api.dart';
 import 'package:pyxis/bridge/dto.dart';
@@ -16,6 +17,7 @@ import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/container/container_screen.dart';
 import 'package:pyxis/features/diagnostics/diagnostics_screen.dart';
 import 'package:pyxis/features/player/video_player_screen.dart';
+import 'package:pyxis/features/settings/appearance_screen.dart';
 import 'package:pyxis/features/settings/settings_screen.dart';
 import 'package:pyxis/features/viewer/gallery_view.dart';
 import 'package:pyxis/features/viewer/pdf_viewer.dart';
@@ -238,7 +240,9 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     if (images.isEmpty) return;
     final idx = entry == null
         ? 0
-        : images.indexWhere((e) => e.id == entry.id).clamp(0, images.length - 1);
+        : images
+              .indexWhere((e) => e.id == entry.id)
+              .clamp(0, images.length - 1);
     _imageViewerOpen = true;
     unawaited(
       Navigator.of(context)
@@ -320,10 +324,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   }
 
   void _openContainerTools(BuildContext context, {bool recoveryOnly = false}) {
-    _push(
-      context,
-      ContainerScreen(app: _app, recoveryOnly: recoveryOnly),
-    );
+    _push(context, ContainerScreen(app: _app, recoveryOnly: recoveryOnly));
   }
 
   @override
@@ -335,9 +336,55 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
         title: 'Pyxis',
         debugShowCheckedModeBanner: false,
         theme: buildPyxisTheme(
-          surface: _app.surfaceTheme,
+          brightness: Brightness.light,
+          lightSurface: _app.lightSurface,
           accent: _app.accentPreset,
+          customAccentHex: _app.customAccentHex,
+          density: _app.uiDensity,
+          reducedMotion: _app.reducedMotion,
         ),
+        darkTheme: buildPyxisTheme(
+          brightness: Brightness.dark,
+          darkSurface: _app.darkSurface,
+          accent: _app.accentPreset,
+          customAccentHex: _app.customAccentHex,
+          density: _app.uiDensity,
+          reducedMotion: _app.reducedMotion,
+        ),
+        themeMode: _app.flutterThemeMode,
+        themeAnimationDuration: _app.reducedMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 200),
+        themeAnimationCurve: Curves.easeOut,
+        builder: (context, child) {
+          final brightness = Theme.of(context).brightness;
+          final systemScale = MediaQuery.textScalerOf(context).scale(1.0);
+          // AnnotatedRegion instead of a SystemChrome call in build: the
+          // framework applies the style when it changes, with no platform
+          // channel traffic on every rebuild. Routes can still override it
+          // (the media viewers annotate for light icons on black).
+          return AnnotatedRegion<SystemUiOverlayStyle>(
+            value: brightness == Brightness.dark
+                ? SystemUiOverlayStyle.light
+                : SystemUiOverlayStyle.dark,
+            // Reduce motion really means it: no Hero flights on top of the
+            // zero-duration page transitions and theme animation above.
+            child: HeroMode(
+              enabled: !_app.reducedMotion,
+              child: MediaQuery(
+                data: MediaQuery.of(context).copyWith(
+                  textScaler: TextScaler.linear(
+                    systemScale * _app.textScaleFactor,
+                  ),
+                  disableAnimations:
+                      MediaQuery.disableAnimationsOf(context) ||
+                      _app.reducedMotion,
+                ),
+                child: child ?? const SizedBox.shrink(),
+              ),
+            ),
+          );
+        },
         home: Builder(
           builder: (context) => switch (_app.screen) {
             AppScreen.start => StartScreen(
@@ -358,21 +405,20 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               onOpenAudio: _openAudioPlayer,
               onOpenArchive: (e) => _openArchiveDialog(context, e),
               onOpenPdf: (e) => _openPdfViewer(context, e),
-              onOpenText: (
-                e, {
-                initialContent,
-                initialLine,
-                initialSearchQuery,
-              }) => _openTextEditor(
-                context,
-                e,
-                initialContent: initialContent,
-                initialLine: initialLine,
-                initialSearchQuery: initialSearchQuery,
-              ),
+              onOpenText:
+                  (e, {initialContent, initialLine, initialSearchQuery}) =>
+                      _openTextEditor(
+                        context,
+                        e,
+                        initialContent: initialContent,
+                        initialLine: initialLine,
+                        initialSearchQuery: initialSearchQuery,
+                      ),
               onStartSlideshow: () =>
                   _openImageViewer(context, startSlideshow: true),
               onOpenSettings: () => _openSettings(context),
+              onOpenAppearance: () =>
+                  _push(context, AppearanceScreen(app: _app)),
               onOpenContainerTools: () => _openContainerTools(context),
               galleryBuilder: (ctx, items) => VaultGalleryView(
                 app: _app,

@@ -140,6 +140,14 @@ class FakePyxisBackend implements PyxisBackend {
     wipeAfterImport: _settings.wipeAfterImport,
     containerGrow: _settings.containerGrow,
     deleteAfterImport: _settings.deleteAfterImport,
+    themeMode: _settings.themeMode,
+    darkSurface: _settings.darkSurface,
+    lightSurface: _settings.lightSurface,
+    accentPreset: _settings.accentPreset,
+    customAccentHex: _settings.customAccentHex,
+    uiDensity: _settings.uiDensity,
+    textScale: _settings.textScale,
+    reducedMotion: _settings.reducedMotion,
     autoLockChoices: _settings.autoLockChoices,
     notice: _settings.notice,
   );
@@ -156,6 +164,16 @@ class FakePyxisBackend implements PyxisBackend {
       wipeAfterImport: input.wipeAfterImport ?? _settings.wipeAfterImport,
       containerGrow: input.containerGrow ?? _settings.containerGrow,
       deleteAfterImport: input.deleteAfterImport ?? _settings.deleteAfterImport,
+      themeMode: input.themeMode ?? _settings.themeMode,
+      darkSurface: input.darkSurface ?? _settings.darkSurface,
+      lightSurface: input.lightSurface ?? _settings.lightSurface,
+      accentPreset: input.accentPreset ?? _settings.accentPreset,
+      customAccentHex: input.customAccentHex == null
+          ? _settings.customAccentHex
+          : (input.customAccentHex!.isEmpty ? null : input.customAccentHex),
+      uiDensity: input.uiDensity ?? _settings.uiDensity,
+      textScale: input.textScale ?? _settings.textScale,
+      reducedMotion: input.reducedMotion ?? _settings.reducedMotion,
       autoLockChoices: _settings.autoLockChoices,
       notice: null,
     );

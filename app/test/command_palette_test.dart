@@ -11,6 +11,12 @@ import 'package:pyxis/features/settings/settings_screen.dart';
 
 import 'fake_backend.dart';
 
+/// The AppearanceScreen body's vertical ListView — the hex TextField adds a
+/// second (horizontal) Scrollable, so scrolls must target this one exactly.
+final Finder _verticalScroll = find.byWidgetPredicate(
+  (Widget w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+);
+
 void main() {
   group('Command palette fuzzy matching', () {
     test('ranks exact > prefix > boundary > substring > subsequence and rejects misses', () {
@@ -66,7 +72,7 @@ void main() {
           listenable: Listenable.merge([app, browser]),
           builder: (_, _) => MaterialApp(
             theme: buildPyxisTheme(
-              surface: app.surfaceTheme,
+              darkSurface: app.darkSurface,
               accent: app.accentPreset,
             ),
             home: VaultShell(
@@ -124,7 +130,7 @@ void main() {
       await tester.tap(find.textContaining('AMOLED'));
       await tester.pumpAndSettle();
 
-      expect(app.surfaceTheme, PyxisSurfaceTheme.amoled);
+      expect(app.surfaceTheme, PyxisDarkSurface.amoled);
     });
 
     testWidgets('SettingsScreen toggles AMOLED pure black and accent color presets', (
@@ -142,7 +148,7 @@ void main() {
           listenable: app,
           builder: (_, _) => MaterialApp(
             theme: buildPyxisTheme(
-              surface: app.surfaceTheme,
+              darkSurface: app.darkSurface,
               accent: app.accentPreset,
             ),
             home: SettingsScreen(app: app),
@@ -151,13 +157,27 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(app.surfaceTheme, PyxisSurfaceTheme.midnight);
+      expect(app.darkSurface, PyxisDarkSurface.midnight);
       expect(app.accentPreset, PyxisAccentPreset.blue);
 
-      await tester.tap(find.text('AMOLED pure black background'));
+      await tester.tap(find.textContaining('Customize theme'));
       await tester.pumpAndSettle();
-      expect(app.surfaceTheme, PyxisSurfaceTheme.amoled);
+      expect(find.text('Appearance & Theme'), findsOneWidget);
 
+      await tester.scrollUntilVisible(
+        find.text('AMOLED Pure Black'),
+        120,
+        scrollable: _verticalScroll,
+      );
+      await tester.tap(find.text('AMOLED Pure Black'));
+      await tester.pumpAndSettle();
+      expect(app.darkSurface, PyxisDarkSurface.amoled);
+
+      await tester.scrollUntilVisible(
+        find.text('Emerald'),
+        120,
+        scrollable: _verticalScroll,
+      );
       await tester.tap(find.text('Emerald'));
       await tester.pumpAndSettle();
       expect(app.accentPreset, PyxisAccentPreset.emerald);
@@ -207,7 +227,7 @@ void main() {
             listenable: Listenable.merge([app, browser]),
             builder: (_, _) => MaterialApp(
               theme: buildPyxisTheme(
-                surface: app.surfaceTheme,
+                darkSurface: app.darkSurface,
                 accent: app.accentPreset,
               ),
               home: VaultShell(

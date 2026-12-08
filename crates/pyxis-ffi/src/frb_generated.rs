@@ -5925,6 +5925,14 @@ impl SseDecode for crate::dto::FfiSettingsInput {
         let mut var_wipeAfterImport = <Option<bool>>::sse_decode(deserializer);
         let mut var_containerGrow = <Option<String>>::sse_decode(deserializer);
         let mut var_deleteAfterImport = <Option<bool>>::sse_decode(deserializer);
+        let mut var_themeMode = <Option<String>>::sse_decode(deserializer);
+        let mut var_darkSurface = <Option<String>>::sse_decode(deserializer);
+        let mut var_lightSurface = <Option<String>>::sse_decode(deserializer);
+        let mut var_accentPreset = <Option<String>>::sse_decode(deserializer);
+        let mut var_customAccentHex = <Option<String>>::sse_decode(deserializer);
+        let mut var_uiDensity = <Option<String>>::sse_decode(deserializer);
+        let mut var_textScale = <Option<String>>::sse_decode(deserializer);
+        let mut var_reducedMotion = <Option<bool>>::sse_decode(deserializer);
         return crate::dto::FfiSettingsInput {
             auto_lock_minutes: var_autoLockMinutes,
             lock_when_hidden: var_lockWhenHidden,
@@ -5933,6 +5941,14 @@ impl SseDecode for crate::dto::FfiSettingsInput {
             wipe_after_import: var_wipeAfterImport,
             container_grow: var_containerGrow,
             delete_after_import: var_deleteAfterImport,
+            theme_mode: var_themeMode,
+            dark_surface: var_darkSurface,
+            light_surface: var_lightSurface,
+            accent_preset: var_accentPreset,
+            custom_accent_hex: var_customAccentHex,
+            ui_density: var_uiDensity,
+            text_scale: var_textScale,
+            reduced_motion: var_reducedMotion,
         };
     }
 }
@@ -5948,6 +5964,14 @@ impl SseDecode for crate::dto::FfiSettingsView {
         let mut var_wipeAfterImport = <bool>::sse_decode(deserializer);
         let mut var_containerGrow = <String>::sse_decode(deserializer);
         let mut var_deleteAfterImport = <bool>::sse_decode(deserializer);
+        let mut var_themeMode = <String>::sse_decode(deserializer);
+        let mut var_darkSurface = <String>::sse_decode(deserializer);
+        let mut var_lightSurface = <String>::sse_decode(deserializer);
+        let mut var_accentPreset = <String>::sse_decode(deserializer);
+        let mut var_customAccentHex = <Option<String>>::sse_decode(deserializer);
+        let mut var_uiDensity = <String>::sse_decode(deserializer);
+        let mut var_textScale = <String>::sse_decode(deserializer);
+        let mut var_reducedMotion = <bool>::sse_decode(deserializer);
         let mut var_autoLockChoices = <Vec<u32>>::sse_decode(deserializer);
         let mut var_notice = <Option<String>>::sse_decode(deserializer);
         return crate::dto::FfiSettingsView {
@@ -5959,6 +5983,14 @@ impl SseDecode for crate::dto::FfiSettingsView {
             wipe_after_import: var_wipeAfterImport,
             container_grow: var_containerGrow,
             delete_after_import: var_deleteAfterImport,
+            theme_mode: var_themeMode,
+            dark_surface: var_darkSurface,
+            light_surface: var_lightSurface,
+            accent_preset: var_accentPreset,
+            custom_accent_hex: var_customAccentHex,
+            ui_density: var_uiDensity,
+            text_scale: var_textScale,
+            reduced_motion: var_reducedMotion,
             auto_lock_choices: var_autoLockChoices,
             notice: var_notice,
         };
@@ -8046,6 +8078,14 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FfiSettingsInput {
             self.wipe_after_import.into_into_dart().into_dart(),
             self.container_grow.into_into_dart().into_dart(),
             self.delete_after_import.into_into_dart().into_dart(),
+            self.theme_mode.into_into_dart().into_dart(),
+            self.dark_surface.into_into_dart().into_dart(),
+            self.light_surface.into_into_dart().into_dart(),
+            self.accent_preset.into_into_dart().into_dart(),
+            self.custom_accent_hex.into_into_dart().into_dart(),
+            self.ui_density.into_into_dart().into_dart(),
+            self.text_scale.into_into_dart().into_dart(),
+            self.reduced_motion.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -8070,6 +8110,14 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FfiSettingsView {
             self.wipe_after_import.into_into_dart().into_dart(),
             self.container_grow.into_into_dart().into_dart(),
             self.delete_after_import.into_into_dart().into_dart(),
+            self.theme_mode.into_into_dart().into_dart(),
+            self.dark_surface.into_into_dart().into_dart(),
+            self.light_surface.into_into_dart().into_dart(),
+            self.accent_preset.into_into_dart().into_dart(),
+            self.custom_accent_hex.into_into_dart().into_dart(),
+            self.ui_density.into_into_dart().into_dart(),
+            self.text_scale.into_into_dart().into_dart(),
+            self.reduced_motion.into_into_dart().into_dart(),
             self.auto_lock_choices.into_into_dart().into_dart(),
             self.notice.into_into_dart().into_dart(),
         ]
@@ -9049,6 +9097,14 @@ impl SseEncode for crate::dto::FfiSettingsInput {
         <Option<bool>>::sse_encode(self.wipe_after_import, serializer);
         <Option<String>>::sse_encode(self.container_grow, serializer);
         <Option<bool>>::sse_encode(self.delete_after_import, serializer);
+        <Option<String>>::sse_encode(self.theme_mode, serializer);
+        <Option<String>>::sse_encode(self.dark_surface, serializer);
+        <Option<String>>::sse_encode(self.light_surface, serializer);
+        <Option<String>>::sse_encode(self.accent_preset, serializer);
+        <Option<String>>::sse_encode(self.custom_accent_hex, serializer);
+        <Option<String>>::sse_encode(self.ui_density, serializer);
+        <Option<String>>::sse_encode(self.text_scale, serializer);
+        <Option<bool>>::sse_encode(self.reduced_motion, serializer);
     }
 }
 
@@ -9063,6 +9119,14 @@ impl SseEncode for crate::dto::FfiSettingsView {
         <bool>::sse_encode(self.wipe_after_import, serializer);
         <String>::sse_encode(self.container_grow, serializer);
         <bool>::sse_encode(self.delete_after_import, serializer);
+        <String>::sse_encode(self.theme_mode, serializer);
+        <String>::sse_encode(self.dark_surface, serializer);
+        <String>::sse_encode(self.light_surface, serializer);
+        <String>::sse_encode(self.accent_preset, serializer);
+        <Option<String>>::sse_encode(self.custom_accent_hex, serializer);
+        <String>::sse_encode(self.ui_density, serializer);
+        <String>::sse_encode(self.text_scale, serializer);
+        <bool>::sse_encode(self.reduced_motion, serializer);
         <Vec<u32>>::sse_encode(self.auto_lock_choices, serializer);
         <Option<String>>::sse_encode(self.notice, serializer);
     }

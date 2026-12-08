@@ -1597,6 +1597,14 @@ class FfiSettingsInput {
   final bool? wipeAfterImport;
   final String? containerGrow;
   final bool? deleteAfterImport;
+  final String? themeMode;
+  final String? darkSurface;
+  final String? lightSurface;
+  final String? accentPreset;
+  final String? customAccentHex;
+  final String? uiDensity;
+  final String? textScale;
+  final bool? reducedMotion;
 
   const FfiSettingsInput({
     required this.autoLockMinutes,
@@ -1606,6 +1614,14 @@ class FfiSettingsInput {
     this.wipeAfterImport,
     this.containerGrow,
     this.deleteAfterImport,
+    this.themeMode,
+    this.darkSurface,
+    this.lightSurface,
+    this.accentPreset,
+    this.customAccentHex,
+    this.uiDensity,
+    this.textScale,
+    this.reducedMotion,
   });
 
   @override
@@ -1616,7 +1632,15 @@ class FfiSettingsInput {
       rememberLastVault.hashCode ^
       wipeAfterImport.hashCode ^
       containerGrow.hashCode ^
-      deleteAfterImport.hashCode;
+      deleteAfterImport.hashCode ^
+      themeMode.hashCode ^
+      darkSurface.hashCode ^
+      lightSurface.hashCode ^
+      accentPreset.hashCode ^
+      customAccentHex.hashCode ^
+      uiDensity.hashCode ^
+      textScale.hashCode ^
+      reducedMotion.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1629,7 +1653,15 @@ class FfiSettingsInput {
           rememberLastVault == other.rememberLastVault &&
           wipeAfterImport == other.wipeAfterImport &&
           containerGrow == other.containerGrow &&
-          deleteAfterImport == other.deleteAfterImport;
+          deleteAfterImport == other.deleteAfterImport &&
+          themeMode == other.themeMode &&
+          darkSurface == other.darkSurface &&
+          lightSurface == other.lightSurface &&
+          accentPreset == other.accentPreset &&
+          customAccentHex == other.customAccentHex &&
+          uiDensity == other.uiDensity &&
+          textScale == other.textScale &&
+          reducedMotion == other.reducedMotion;
 }
 
 class FfiSettingsView {
@@ -1641,6 +1673,14 @@ class FfiSettingsView {
   final bool wipeAfterImport;
   final String containerGrow;
   final bool deleteAfterImport;
+  final String themeMode;
+  final String darkSurface;
+  final String lightSurface;
+  final String accentPreset;
+  final String? customAccentHex;
+  final String uiDensity;
+  final String textScale;
+  final bool reducedMotion;
   final Uint32List autoLockChoices;
   final String? notice;
 
@@ -1653,6 +1693,14 @@ class FfiSettingsView {
     required this.wipeAfterImport,
     required this.containerGrow,
     required this.deleteAfterImport,
+    this.themeMode = 'dark',
+    this.darkSurface = 'midnight',
+    this.lightSurface = 'daylight',
+    this.accentPreset = 'blue',
+    this.customAccentHex,
+    this.uiDensity = 'comfortable',
+    this.textScale = 'normal',
+    this.reducedMotion = false,
     required this.autoLockChoices,
     this.notice,
   });
@@ -1667,6 +1715,14 @@ class FfiSettingsView {
       wipeAfterImport.hashCode ^
       containerGrow.hashCode ^
       deleteAfterImport.hashCode ^
+      themeMode.hashCode ^
+      darkSurface.hashCode ^
+      lightSurface.hashCode ^
+      accentPreset.hashCode ^
+      customAccentHex.hashCode ^
+      uiDensity.hashCode ^
+      textScale.hashCode ^
+      reducedMotion.hashCode ^
       autoLockChoices.hashCode ^
       notice.hashCode;
 
@@ -1683,6 +1739,14 @@ class FfiSettingsView {
           wipeAfterImport == other.wipeAfterImport &&
           containerGrow == other.containerGrow &&
           deleteAfterImport == other.deleteAfterImport &&
+          themeMode == other.themeMode &&
+          darkSurface == other.darkSurface &&
+          lightSurface == other.lightSurface &&
+          accentPreset == other.accentPreset &&
+          customAccentHex == other.customAccentHex &&
+          uiDensity == other.uiDensity &&
+          textScale == other.textScale &&
+          reducedMotion == other.reducedMotion &&
           autoLockChoices == other.autoLockChoices &&
           notice == other.notice;
 }

@@ -32,6 +32,7 @@ class VaultShell extends StatefulWidget {
     this.onOpenText,
     this.onStartSlideshow,
     this.onOpenSettings,
+    this.onOpenAppearance,
     this.onOpenContainerTools,
     this.galleryBuilder,
   });
@@ -51,6 +52,7 @@ class VaultShell extends StatefulWidget {
   })? onOpenText;
   final VoidCallback? onStartSlideshow;
   final VoidCallback? onOpenSettings;
+  final VoidCallback? onOpenAppearance;
   final VoidCallback? onOpenContainerTools;
   final Widget Function(BuildContext context, List<BrowserItem> items)? galleryBuilder;
 
@@ -140,6 +142,7 @@ class _VaultShellState extends State<VaultShell> {
       onAddFiles: () => unawaited(_onAddFiles()),
       onStartSlideshow: widget.onStartSlideshow,
       onOpenSettings: widget.onOpenSettings,
+      onOpenAppearance: widget.onOpenAppearance,
       onOpenContainerTools: widget.onOpenContainerTools,
     );
     unawaited(

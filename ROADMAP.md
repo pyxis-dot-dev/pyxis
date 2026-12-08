@@ -216,9 +216,11 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   on dismiss), global **`Ctrl+K` / `⌘+K` Command Palette** (fuzzy jump across files, folders,
   `#tags`, actions, and live full-text note search), and desktop keyboard shortcuts (`Ctrl+N`,
   `Ctrl+Shift+N`, `Ctrl+A`, `Ctrl+Z`, `F2`, `Delete`, `Backspace`, `Esc`).
-- ✅ **Themes & visual polish:** **Midnight Slate** & **AMOLED Pure Black** (`#000000` canvas,
-  `#0A0A0C` panels) surface themes + 4 WCAG AAA accent presets (Blue, Emerald, Violet, Amber)
-  propagated cleanly through `PyxisPalette` `ThemeExtension`, shared-element `Hero` photo
+- ✅ **Themes & visual polish:** Persistent **Dark / Light / System** modes with four dark
+  palettes (Midnight Slate, AMOLED Pure Black, Nord Arctic, Graphite), two light palettes
+  (Daylight, Warm Paper), 7 WCAG AAA accent presets (Blue, Emerald, Violet, Amber, Rose, Teal,
+  Coral) plus a validated custom `#RRGGBB` accent, UI density / text-size / reduced-motion
+  options, propagated cleanly through `PyxisPalette` `ThemeExtension`, shared-element `Hero` photo
   transitions, subtle mobile haptics, and native mobile bottom sheets (`< 680 px`).
 - ✅ **In-memory image viewer & EXIF/GPS scrubber:** raw decrypted bytes returned over FFI (100 MiB
   cap, SVG/HTML refused, bounded 48 MiB RAM thumbnail LRU cache cleared on Lock, max 3 concurrent
@@ -357,10 +359,12 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   with a short explainer on the Settings **Keyfile Second Factor (2FA)** card (matching **Change
   password**), so users replacing or adding a keyfile on a vault with older `vault.pxh` backups can
   rotate the master key in one step.
-- ⬜ **Persistent & more robust theming / theme settings:** Persist appearance choices in
-  `settings.json` so they survive restarts, and expand theming with richer theme presets (e.g.
-  Light / System-follow / additional curated palettes beyond Midnight Slate & AMOLED Pure Black),
-  more flexible accent & typography/density options, and a dedicated theme customization section.
+- ✅ **Persistent & more robust theming / theme settings:** Appearance choices now persist in
+  `settings.json` and survive restarts and lock/unlock: Dark / Light / System-follow mode, curated
+  dark palettes (Midnight Slate, AMOLED Pure Black, Nord Arctic, Graphite), light palettes (Daylight,
+  Warm Paper), seven WCAG AAA accent presets plus a validated custom `#RRGGBB` accent, UI density,
+  text size, and reduced motion — all editable from a dedicated **Appearance & Theme** screen with a
+  live preview.
 
 #### Phase 4 — Resilience & Workflow ⬜
 

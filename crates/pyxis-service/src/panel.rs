@@ -55,6 +55,22 @@ pub struct SettingsView {
     pub delete_after_import: bool,
     /// The choices for the auto-lock menu (minutes, 0 = off).
     pub auto_lock_choices: Vec<u32>,
+    /// Appearance: follow OS brightness, or pin dark/light.
+    pub theme_mode: config::ThemeModePref,
+    /// Appearance: the dark surface palette.
+    pub dark_surface: config::DarkSurface,
+    /// Appearance: the light surface palette.
+    pub light_surface: config::LightSurface,
+    /// Appearance: the curated accent preset.
+    pub accent_preset: config::AccentPreset,
+    /// Appearance: a validated `#RRGGBB` overriding the preset, if any.
+    pub custom_accent_hex: Option<String>,
+    /// Appearance: UI spacing density.
+    pub ui_density: config::UiDensity,
+    /// Appearance: text scaling preference.
+    pub text_scale: config::TextScale,
+    /// Appearance: minimize route/Hero/fade transitions.
+    pub reduced_motion: bool,
     /// A calm note if the settings file couldn't be used or saved.
     pub notice: Option<String>,
 }
@@ -76,6 +92,26 @@ pub struct SettingsInput {
     /// Android: the plain delete. Optional, like the two above.
     #[serde(default)]
     pub delete_after_import: Option<bool>,
+    /// Appearance fields. All optional so older callers keep working; a
+    /// missing field leaves the stored value untouched.
+    #[serde(default)]
+    pub theme_mode: Option<String>,
+    #[serde(default)]
+    pub dark_surface: Option<String>,
+    #[serde(default)]
+    pub light_surface: Option<String>,
+    #[serde(default)]
+    pub accent_preset: Option<String>,
+    /// Special: `None` leaves the stored value untouched, `Some("")` clears
+    /// it back to the preset, and `Some("#RRGGBB")` sets a custom color.
+    #[serde(default)]
+    pub custom_accent_hex: Option<String>,
+    #[serde(default)]
+    pub ui_density: Option<String>,
+    #[serde(default)]
+    pub text_scale: Option<String>,
+    #[serde(default)]
+    pub reduced_motion: Option<bool>,
 }
 
 // ---- About / security notes --------------------------------------------------
@@ -353,6 +389,14 @@ impl AppService {
                 path: p.display().to_string(),
             }),
             auto_lock_choices: config::AUTO_LOCK_CHOICES.to_vec(),
+            theme_mode: s.theme_mode,
+            dark_surface: s.dark_surface,
+            light_surface: s.light_surface,
+            accent_preset: s.accent_preset,
+            custom_accent_hex: s.custom_accent_hex,
+            ui_density: s.ui_density,
+            text_scale: s.text_scale,
+            reduced_motion: s.reduced_motion,
             notice,
         }
     }
@@ -362,6 +406,10 @@ impl AppService {
     }
 
     /// Saves new settings. Switching "remember" off also forgets the folder.
+    ///
+    /// Every optional field is parsed and validated BEFORE the stored
+    /// settings are touched: a bad value must fail the whole call without
+    /// leaving a half-applied in-memory state behind.
     pub fn save_settings(&self, settings: SettingsInput) -> Result<SettingsView, AppError> {
         if !config::Settings::valid_auto_lock(settings.auto_lock_minutes) {
             return Err("That auto-lock time isn't one of the choices.".into());
@@ -369,21 +417,105 @@ impl AppService {
         if settings.delete_after_import == Some(true) {
             crate::Platform::CURRENT.check(crate::Feature::DeleteOriginals)?;
         }
+        let wipe = settings
+            .wipe_after_import
+            .map(|wipe| crate::Platform::CURRENT.effective_wipe(wipe));
+        let container_grow = match settings.container_grow.as_deref() {
+            Some(text) => Some(
+                config::ContainerGrow::parse(text)
+                    .ok_or("That container growth setting isn't one of the choices.")?,
+            ),
+            None => None,
+        };
+        let theme_mode = match settings.theme_mode.as_deref() {
+            Some(text) => Some(
+                config::ThemeModePref::parse(text)
+                    .ok_or("That theme mode isn't one of the choices.")?,
+            ),
+            None => None,
+        };
+        let dark_surface = match settings.dark_surface.as_deref() {
+            Some(text) => Some(
+                config::DarkSurface::parse(text)
+                    .ok_or("That dark surface isn't one of the choices.")?,
+            ),
+            None => None,
+        };
+        let light_surface = match settings.light_surface.as_deref() {
+            Some(text) => Some(
+                config::LightSurface::parse(text)
+                    .ok_or("That light surface isn't one of the choices.")?,
+            ),
+            None => None,
+        };
+        let accent_preset = match settings.accent_preset.as_deref() {
+            Some(text) => Some(
+                config::AccentPreset::parse(text)
+                    .ok_or("That accent preset isn't one of the choices.")?,
+            ),
+            None => None,
+        };
+        // `None` leaves it alone; an empty string clears it; anything else
+        // must be a valid #RRGGBB.
+        let custom_accent_hex = match settings.custom_accent_hex.as_deref() {
+            Some("") => Some(None),
+            Some(text) => Some(Some(
+                config::sanitize_hex_color(text)
+                    .ok_or("That custom accent isn't a #RRGGBB color.")?,
+            )),
+            None => None,
+        };
+        let ui_density = match settings.ui_density.as_deref() {
+            Some(text) => Some(
+                config::UiDensity::parse(text)
+                    .ok_or("That UI density isn't one of the choices.")?,
+            ),
+            None => None,
+        };
+        let text_scale = match settings.text_scale.as_deref() {
+            Some(text) => Some(
+                config::TextScale::parse(text).ok_or("That text size isn't one of the choices.")?,
+            ),
+            None => None,
+        };
         {
             let mut s = guard(&self.settings);
             s.auto_lock_minutes = settings.auto_lock_minutes;
             s.lock_when_hidden = settings.lock_when_hidden;
             s.playback_keeps_unlocked = settings.playback_keeps_unlocked;
             s.remember_last_vault = settings.remember_last_vault;
-            if let Some(wipe) = settings.wipe_after_import {
-                s.wipe_after_import = crate::Platform::CURRENT.effective_wipe(wipe);
+            if let Some(wipe) = wipe {
+                s.wipe_after_import = wipe;
             }
-            if let Some(text) = settings.container_grow.as_deref() {
-                s.container_grow = config::ContainerGrow::parse(text)
-                    .ok_or("That container growth setting isn't one of the choices.")?;
+            if let Some(grow) = container_grow {
+                s.container_grow = grow;
             }
             if let Some(delete) = settings.delete_after_import {
                 s.delete_after_import = delete;
+            }
+            if let Some(mode) = theme_mode {
+                s.theme_mode = mode;
+            }
+            if let Some(surface) = dark_surface {
+                s.dark_surface = surface;
+            }
+            if let Some(surface) = light_surface {
+                s.light_surface = surface;
+            }
+            if let Some(preset) = accent_preset {
+                s.accent_preset = preset;
+            }
+            if let Some(hex) = custom_accent_hex {
+                s.custom_accent_hex = hex;
+            }
+            if let Some(density) = ui_density {
+                s.ui_density = density;
+            }
+            if let Some(scale) = text_scale {
+                s.text_scale = scale;
+            }
+            if let Some(reduced) = settings.reduced_motion {
+                s.reduced_motion = reduced;
             }
             if !s.remember_last_vault {
                 s.last_vault = None;
@@ -778,6 +910,14 @@ mod tests {
             wipe_after_import: None,
             delete_after_import: None,
             container_grow: None,
+            theme_mode: None,
+            dark_surface: None,
+            light_surface: None,
+            accent_preset: None,
+            custom_accent_hex: None,
+            ui_density: None,
+            text_scale: None,
+            reduced_motion: None,
         };
         assert!(svc.save_settings(bad_lock).is_err());
 
@@ -791,6 +931,14 @@ mod tests {
                 wipe_after_import: None,
                 delete_after_import: Some(true),
                 container_grow: None,
+                theme_mode: None,
+                dark_surface: None,
+                light_surface: None,
+                accent_preset: None,
+                custom_accent_hex: None,
+                ui_density: None,
+                text_scale: None,
+                reduced_motion: None,
             };
             let err = svc
                 .save_settings(android_only)
@@ -798,6 +946,74 @@ mod tests {
                 .expect("desktop must refuse Android-only delete_after_import");
             assert_eq!(err.code, "not-on-this-device");
         }
+    }
+
+    #[test]
+    fn save_settings_persists_appearance_and_special_custom_hex_semantics() {
+        let (_dir, svc) = unlocked_panel_service();
+        let input =
+            |custom: Option<&str>, theme: Option<&str>, accent: Option<&str>| SettingsInput {
+                auto_lock_minutes: 5,
+                lock_when_hidden: false,
+                playback_keeps_unlocked: true,
+                remember_last_vault: false,
+                wipe_after_import: None,
+                delete_after_import: None,
+                container_grow: None,
+                theme_mode: theme.map(str::to_owned),
+                dark_surface: Some("graphite".into()),
+                light_surface: Some("paper".into()),
+                accent_preset: accent.map(str::to_owned),
+                custom_accent_hex: custom.map(str::to_owned),
+                ui_density: Some("compact".into()),
+                text_scale: Some("large".into()),
+                reduced_motion: Some(true),
+            };
+
+        let view = svc
+            .save_settings(input(Some("#00ff00"), Some("system"), Some("teal")))
+            .unwrap();
+        assert_eq!(view.theme_mode, config::ThemeModePref::System);
+        assert_eq!(view.dark_surface, config::DarkSurface::Graphite);
+        assert_eq!(view.light_surface, config::LightSurface::Paper);
+        assert_eq!(view.accent_preset, config::AccentPreset::Teal);
+        assert_eq!(view.custom_accent_hex.as_deref(), Some("#00FF00"));
+        assert_eq!(view.ui_density, config::UiDensity::Compact);
+        assert_eq!(view.text_scale, config::TextScale::Large);
+        assert!(view.reduced_motion);
+
+        // A bad value fails the WHOLE call: nothing is half-applied. (The
+        // input also carries a valid different theme mode and accent preset;
+        // before the validate-then-mutate rework those were already applied
+        // when the custom hex failed.)
+        assert!(
+            svc.save_settings(input(Some("red"), Some("dark"), Some("rose")))
+                .is_err()
+        );
+        let unchanged = svc.get_settings();
+        assert_eq!(unchanged.theme_mode, config::ThemeModePref::System);
+        assert_eq!(unchanged.dark_surface, config::DarkSurface::Graphite);
+        assert_eq!(unchanged.accent_preset, config::AccentPreset::Teal);
+        assert_eq!(unchanged.custom_accent_hex.as_deref(), Some("#00FF00"));
+        assert_eq!(unchanged.ui_density, config::UiDensity::Compact);
+
+        // `None` leaves the custom color untouched...
+        let view = svc.save_settings(input(None, None, None)).unwrap();
+        assert_eq!(view.custom_accent_hex.as_deref(), Some("#00FF00"));
+        assert_eq!(view.theme_mode, config::ThemeModePref::System);
+        assert_eq!(view.accent_preset, config::AccentPreset::Teal);
+
+        // ...and an empty string clears it back to the preset.
+        let view = svc.save_settings(input(Some(""), None, None)).unwrap();
+        assert_eq!(view.custom_accent_hex, None);
+
+        // Bad values are refused cleanly.
+        assert!(svc.save_settings(input(Some("red"), None, None)).is_err());
+        assert!(svc.save_settings(input(None, Some("sepia"), None)).is_err());
+        assert!(
+            svc.save_settings(input(None, None, Some("chartreuse")))
+                .is_err()
+        );
     }
 
     #[test]

@@ -113,10 +113,270 @@ pub struct Settings {
     /// only while "remember" is on. Not written while empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub known_vaults: Vec<String>,
+    /// Whether the UI follows the OS light/dark setting or stays pinned.
+    #[serde(skip_serializing_if = "ThemeModePref::is_default")]
+    pub theme_mode: ThemeModePref,
+    /// The surface palette used while the resolved brightness is dark.
+    #[serde(skip_serializing_if = "DarkSurface::is_default")]
+    pub dark_surface: DarkSurface,
+    /// The surface palette used while the resolved brightness is light.
+    #[serde(skip_serializing_if = "LightSurface::is_default")]
+    pub light_surface: LightSurface,
+    /// The curated accent color preset.
+    #[serde(skip_serializing_if = "AccentPreset::is_default")]
+    pub accent_preset: AccentPreset,
+    /// A validated `#RRGGBB` accent overriding `accent_preset`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_accent_hex: Option<String>,
+    /// How tightly the UI is spaced.
+    #[serde(skip_serializing_if = "UiDensity::is_default")]
+    pub ui_density: UiDensity,
+    /// The text scaling preference.
+    #[serde(skip_serializing_if = "TextScale::is_default")]
+    pub text_scale: TextScale,
+    /// Minimizes route/Hero/fade transitions.
+    #[serde(skip_serializing_if = "is_false")]
+    pub reduced_motion: bool,
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+/// Whether the app follows the operating system's light/dark setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeModePref {
+    /// Always use the dark surfaces.
+    #[default]
+    Dark,
+    /// Always use the light surfaces.
+    Light,
+    /// Follow the OS brightness.
+    System,
+}
+
+impl ThemeModePref {
+    pub fn is_default(&self) -> bool {
+        matches!(self, ThemeModePref::Dark)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ThemeModePref::Dark => "dark",
+            ThemeModePref::Light => "light",
+            ThemeModePref::System => "system",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<ThemeModePref> {
+        match text {
+            "dark" => Some(ThemeModePref::Dark),
+            "light" => Some(ThemeModePref::Light),
+            "system" => Some(ThemeModePref::System),
+            _ => None,
+        }
+    }
+}
+
+/// Curated dark surface palettes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DarkSurface {
+    #[default]
+    Midnight,
+    Amoled,
+    Nord,
+    Graphite,
+}
+
+impl DarkSurface {
+    pub fn is_default(&self) -> bool {
+        matches!(self, DarkSurface::Midnight)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DarkSurface::Midnight => "midnight",
+            DarkSurface::Amoled => "amoled",
+            DarkSurface::Nord => "nord",
+            DarkSurface::Graphite => "graphite",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<DarkSurface> {
+        match text {
+            "midnight" => Some(DarkSurface::Midnight),
+            "amoled" => Some(DarkSurface::Amoled),
+            "nord" => Some(DarkSurface::Nord),
+            "graphite" => Some(DarkSurface::Graphite),
+            _ => None,
+        }
+    }
+}
+
+/// Curated light surface palettes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LightSurface {
+    #[default]
+    Daylight,
+    Paper,
+}
+
+impl LightSurface {
+    pub fn is_default(&self) -> bool {
+        matches!(self, LightSurface::Daylight)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LightSurface::Daylight => "daylight",
+            LightSurface::Paper => "paper",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<LightSurface> {
+        match text {
+            "daylight" => Some(LightSurface::Daylight),
+            "paper" => Some(LightSurface::Paper),
+            _ => None,
+        }
+    }
+}
+
+/// Curated accent presets (WCAG AAA against both dark and light surfaces).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AccentPreset {
+    #[default]
+    Blue,
+    Emerald,
+    Violet,
+    Amber,
+    Rose,
+    Teal,
+    Coral,
+}
+
+impl AccentPreset {
+    pub fn is_default(&self) -> bool {
+        matches!(self, AccentPreset::Blue)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AccentPreset::Blue => "blue",
+            AccentPreset::Emerald => "emerald",
+            AccentPreset::Violet => "violet",
+            AccentPreset::Amber => "amber",
+            AccentPreset::Rose => "rose",
+            AccentPreset::Teal => "teal",
+            AccentPreset::Coral => "coral",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<AccentPreset> {
+        match text {
+            "blue" => Some(AccentPreset::Blue),
+            "emerald" => Some(AccentPreset::Emerald),
+            "violet" => Some(AccentPreset::Violet),
+            "amber" => Some(AccentPreset::Amber),
+            "rose" => Some(AccentPreset::Rose),
+            "teal" => Some(AccentPreset::Teal),
+            "coral" => Some(AccentPreset::Coral),
+            _ => None,
+        }
+    }
+}
+
+/// How tightly the UI is spaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Comfortable,
+    Spacious,
+}
+
+impl UiDensity {
+    pub fn is_default(&self) -> bool {
+        matches!(self, UiDensity::Comfortable)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UiDensity::Compact => "compact",
+            UiDensity::Comfortable => "comfortable",
+            UiDensity::Spacious => "spacious",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<UiDensity> {
+        match text {
+            "compact" => Some(UiDensity::Compact),
+            "comfortable" => Some(UiDensity::Comfortable),
+            "spacious" => Some(UiDensity::Spacious),
+            _ => None,
+        }
+    }
+}
+
+/// The text scaling preference (1.0 = normal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TextScale {
+    Small,
+    #[default]
+    Normal,
+    Large,
+    XLarge,
+}
+
+impl TextScale {
+    pub fn is_default(&self) -> bool {
+        matches!(self, TextScale::Normal)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TextScale::Small => "small",
+            TextScale::Normal => "normal",
+            TextScale::Large => "large",
+            TextScale::XLarge => "xlarge",
+        }
+    }
+
+    /// The scale factor this preference maps to.
+    pub fn factor(&self) -> f64 {
+        match self {
+            TextScale::Small => 0.92,
+            TextScale::Normal => 1.0,
+            TextScale::Large => 1.10,
+            TextScale::XLarge => 1.20,
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<TextScale> {
+        match text {
+            "small" => Some(TextScale::Small),
+            "normal" => Some(TextScale::Normal),
+            "large" => Some(TextScale::Large),
+            "xlarge" => Some(TextScale::XLarge),
+            _ => None,
+        }
+    }
+}
+
+/// Accepts exactly `#RRGGBB` (6 ASCII hex digits), normalized to uppercase.
+/// Anything else (short forms, names, `javascript:` and friends) is refused.
+pub fn sanitize_hex_color(text: &str) -> Option<String> {
+    let rest = text.strip_prefix('#')?;
+    if rest.len() != 6 || !rest.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("#{}", rest.to_ascii_uppercase()))
 }
 
 /// What to do when a container write needs more reserved space.
@@ -164,6 +424,14 @@ impl Default for Settings {
             container_grow: ContainerGrow::Ask,
             delete_after_import: false,
             known_vaults: Vec::new(),
+            theme_mode: ThemeModePref::Dark,
+            dark_surface: DarkSurface::Midnight,
+            light_surface: LightSurface::Daylight,
+            accent_preset: AccentPreset::Blue,
+            custom_accent_hex: None,
+            ui_density: UiDensity::Comfortable,
+            text_scale: TextScale::Normal,
+            reduced_motion: false,
         }
     }
 }
@@ -296,6 +564,28 @@ pub fn parse(text: &str) -> (Settings, LoadNote) {
         delete_after_import: read_bool(&map, "deleteAfterImport")
             .unwrap_or(defaults.delete_after_import),
         known_vaults: read_known(&map),
+        // Appearance preferences. Each is read independently: a corrupt value
+        // resets only itself.
+        theme_mode: read_str(&map, "themeMode")
+            .and_then(ThemeModePref::parse)
+            .unwrap_or(defaults.theme_mode),
+        dark_surface: read_str(&map, "darkSurface")
+            .and_then(DarkSurface::parse)
+            .unwrap_or(defaults.dark_surface),
+        light_surface: read_str(&map, "lightSurface")
+            .and_then(LightSurface::parse)
+            .unwrap_or(defaults.light_surface),
+        accent_preset: read_str(&map, "accentPreset")
+            .and_then(AccentPreset::parse)
+            .unwrap_or(defaults.accent_preset),
+        custom_accent_hex: read_str(&map, "customAccentHex").and_then(sanitize_hex_color),
+        ui_density: read_str(&map, "uiDensity")
+            .and_then(UiDensity::parse)
+            .unwrap_or(defaults.ui_density),
+        text_scale: read_str(&map, "textScale")
+            .and_then(TextScale::parse)
+            .unwrap_or(defaults.text_scale),
+        reduced_motion: read_bool(&map, "reducedMotion").unwrap_or(defaults.reduced_motion),
     };
     // Remembering switched off but a path still there (edited by hand, or
     // an old bug): don't keep it.
@@ -343,6 +633,10 @@ fn read_u32(map: &Map<String, Value>, key: &str) -> Option<u32> {
     map.get(key)
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
+}
+
+fn read_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key).and_then(Value::as_str)
 }
 
 /// Reads the settings from `dir/settings.json`. Never fails (see `parse`).
@@ -547,6 +841,14 @@ mod tests {
         // from inside a vault), then add it to the list.
         let s = Settings {
             last_vault: Some("/v".into()),
+            theme_mode: ThemeModePref::Light,
+            dark_surface: DarkSurface::Nord,
+            light_surface: LightSurface::Paper,
+            accent_preset: AccentPreset::Teal,
+            custom_accent_hex: Some("#112233".into()),
+            ui_density: UiDensity::Compact,
+            text_scale: TextScale::Large,
+            reduced_motion: true,
             ..Settings::default()
         };
         let value = serde_json::to_value(&s).unwrap();
@@ -560,15 +862,26 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "accentPreset",
                 "autoLockMinutes",
+                "customAccentHex",
+                "darkSurface",
                 "lastVault",
+                "lightSurface",
                 "lockWhenHidden",
                 "playbackKeepsUnlocked",
+                "reducedMotion",
                 "rememberLastVault",
+                "textScale",
+                "themeMode",
+                "uiDensity",
                 "version",
                 "wipeAfterImport"
             ]
         );
+        // The values themselves are harmless preferences too.
+        assert_eq!(value["themeMode"], serde_json::json!("light"));
+        assert_eq!(value["customAccentHex"], serde_json::json!("#112233"));
         // Android's list of vault folders: written only when not empty.
         let with_known = Settings {
             known_vaults: vec!["/v".into()],
@@ -581,6 +894,76 @@ mod tests {
             // "key" would also match e.g. "monkey"; there is no such field.
             assert!(!text.contains(word), "{word} in {text}");
         }
+    }
+
+    #[test]
+    fn appearance_defaults_are_omitted_from_the_file() {
+        let text = serde_json::to_string(&Settings::default()).unwrap();
+        for key in [
+            "themeMode",
+            "darkSurface",
+            "lightSurface",
+            "accentPreset",
+            "customAccentHex",
+            "uiDensity",
+            "textScale",
+            "reducedMotion",
+        ] {
+            assert!(!text.contains(key), "{key} should be omitted: {text}");
+        }
+    }
+
+    #[test]
+    fn appearance_round_trips_and_bad_values_reset_only_themselves() {
+        let s = Settings {
+            theme_mode: ThemeModePref::System,
+            dark_surface: DarkSurface::Graphite,
+            light_surface: LightSurface::Paper,
+            accent_preset: AccentPreset::Rose,
+            custom_accent_hex: Some("#A1B2C3".into()),
+            ui_density: UiDensity::Spacious,
+            text_scale: TextScale::XLarge,
+            reduced_motion: true,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(parse(&text).0, s);
+
+        let (s, note) = parse(
+            r##"{"version":1,"themeMode":"sepia","darkSurface":"nord",
+                "lightSurface":"paper","accentPreset":"chartreuse",
+                "uiDensity":"wide","textScale":"huge","reducedMotion":"yes",
+                "customAccentHex":"javascript:alert(1)"}"##,
+        );
+        assert_eq!(note, LoadNote::Loaded);
+        assert_eq!(s.theme_mode, ThemeModePref::Dark, "unknown mode -> default");
+        assert_eq!(s.dark_surface, DarkSurface::Nord, "good field survives");
+        assert_eq!(s.light_surface, LightSurface::Paper);
+        assert_eq!(s.accent_preset, AccentPreset::Blue);
+        assert_eq!(s.custom_accent_hex, None, "malformed hex dropped");
+        assert_eq!(s.ui_density, UiDensity::Comfortable);
+        assert_eq!(s.text_scale, TextScale::Normal);
+        assert!(!s.reduced_motion, "a string isn't a bool");
+    }
+
+    #[test]
+    fn custom_accent_hex_accepts_only_rrggbb() {
+        assert_eq!(sanitize_hex_color("#a1b2c3").as_deref(), Some("#A1B2C3"));
+        for bad in [
+            "red",
+            "#fff",
+            "#GGGGGG",
+            "javascript:alert(1)",
+            "A1B2C3",
+            "#A1B2C33",
+            "",
+        ] {
+            assert_eq!(sanitize_hex_color(bad), None, "{bad}");
+        }
+        let (s, _) = parse(r##"{"version":1,"customAccentHex":"#00ff00"}"##);
+        assert_eq!(s.custom_accent_hex.as_deref(), Some("#00FF00"));
+        let (s, _) = parse(r#"{"version":1,"customAccentHex":42}"#);
+        assert_eq!(s.custom_accent_hex, None);
     }
 
     #[test]

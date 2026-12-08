@@ -749,6 +749,14 @@ pub struct FfiSettingsView {
     pub wipe_after_import: bool,
     pub container_grow: String,
     pub delete_after_import: bool,
+    pub theme_mode: String,
+    pub dark_surface: String,
+    pub light_surface: String,
+    pub accent_preset: String,
+    pub custom_accent_hex: Option<String>,
+    pub ui_density: String,
+    pub text_scale: String,
+    pub reduced_motion: bool,
     pub auto_lock_choices: Vec<u32>,
     pub notice: Option<String>,
 }
@@ -767,6 +775,14 @@ impl From<SettingsView> for FfiSettingsView {
                 ContainerGrow::Auto => "auto".into(),
             },
             delete_after_import: v.delete_after_import,
+            theme_mode: v.theme_mode.as_str().into(),
+            dark_surface: v.dark_surface.as_str().into(),
+            light_surface: v.light_surface.as_str().into(),
+            accent_preset: v.accent_preset.as_str().into(),
+            custom_accent_hex: v.custom_accent_hex,
+            ui_density: v.ui_density.as_str().into(),
+            text_scale: v.text_scale.as_str().into(),
+            reduced_motion: v.reduced_motion,
             auto_lock_choices: v.auto_lock_choices,
             notice: v.notice,
         }
@@ -782,6 +798,14 @@ pub struct FfiSettingsInput {
     pub wipe_after_import: Option<bool>,
     pub container_grow: Option<String>,
     pub delete_after_import: Option<bool>,
+    pub theme_mode: Option<String>,
+    pub dark_surface: Option<String>,
+    pub light_surface: Option<String>,
+    pub accent_preset: Option<String>,
+    pub custom_accent_hex: Option<String>,
+    pub ui_density: Option<String>,
+    pub text_scale: Option<String>,
+    pub reduced_motion: Option<bool>,
 }
 
 impl From<FfiSettingsInput> for SettingsInput {
@@ -794,6 +818,14 @@ impl From<FfiSettingsInput> for SettingsInput {
             wipe_after_import: v.wipe_after_import,
             container_grow: v.container_grow,
             delete_after_import: v.delete_after_import,
+            theme_mode: v.theme_mode,
+            dark_surface: v.dark_surface,
+            light_surface: v.light_surface,
+            accent_preset: v.accent_preset,
+            custom_accent_hex: v.custom_accent_hex,
+            ui_density: v.ui_density,
+            text_scale: v.text_scale,
+            reduced_motion: v.reduced_motion,
         }
     }
 }

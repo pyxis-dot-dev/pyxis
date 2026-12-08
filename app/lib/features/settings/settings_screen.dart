@@ -7,7 +7,19 @@ import 'package:pyxis/core/kdf_text.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/auth_screens.dart';
+import 'package:pyxis/features/settings/appearance_screen.dart';
 import 'package:pyxis/features/settings/recovery_dialogs.dart';
+
+String _appearanceSummary(PyxisAppController app) {
+  final surface = switch (app.themeMode) {
+    PyxisThemeMode.dark => app.darkSurface.label,
+    PyxisThemeMode.light => app.lightSurface.label,
+    PyxisThemeMode.system =>
+      '${app.darkSurface.label} / ${app.lightSurface.label}',
+  };
+  final accent = app.customAccentHex ?? app.accentPreset.label;
+  return '${app.themeMode.label} · $surface · $accent';
+}
 
 /// Settings, Password Change, Master-Key Rekey, Android Biometric QuickUnlock,
 /// and About screen.
@@ -486,7 +498,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 12),
           ],
 
-          // Appearance (Midnight Slate vs. AMOLED Pure Black & accent color)
+          // Appearance summary; the full editor lives in AppearanceScreen.
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -495,51 +507,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   const Text(
                     'Appearance',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 12),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('AMOLED pure black background'),
-                    subtitle: const Text(
-                      'Uses #000000 surfaces for higher contrast and OLED battery savings.',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
                     ),
-                    value: app.surfaceTheme == PyxisSurfaceTheme.amoled,
-                    onChanged: (v) {
-                      app.setSurfaceTheme(
-                        v ? PyxisSurfaceTheme.amoled : PyxisSurfaceTheme.midnight,
-                      );
-                      setState(() {});
-                    },
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   Text(
-                    'Accent color',
+                    _appearanceSummary(app),
                     style: TextStyle(fontSize: 13, color: p.muted),
                   ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (final preset in PyxisAccentPreset.values)
-                        ChoiceChip(
-                          avatar: Container(
-                            width: 14,
-                            height: 14,
-                            decoration: BoxDecoration(
-                              color: PyxisPalette.accentColorFor(preset),
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          label: Text(PyxisPalette.accentLabel(preset)),
-                          selected: app.accentPreset == preset,
-                          onSelected: (_) {
-                            app.setAccentPreset(preset);
-                            setState(() {});
-                          },
+                  const SizedBox(height: 12),
+                  FilledButton.tonalIcon(
+                    onPressed: () async {
+                      await Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => AppearanceScreen(app: app),
                         ),
-                    ],
+                      );
+                      if (mounted) setState(() {});
+                    },
+                    icon: const PyxisIcon('sliders-horizontal'),
+                    label: const Text('Customize theme & appearance…'),
                   ),
                 ],
               ),

@@ -78,6 +78,7 @@ List<CommandPaletteItem> buildCommandPaletteItems({
   VoidCallback? onAddFiles,
   VoidCallback? onStartSlideshow,
   VoidCallback? onOpenSettings,
+  VoidCallback? onOpenAppearance,
   VoidCallback? onOpenContainerTools,
 }) {
   final readOnly = app.vaultInfo?.readOnly ?? false;
@@ -135,7 +136,7 @@ List<CommandPaletteItem> buildCommandPaletteItems({
   }
   items.add(
     CommandPaletteItem(
-      title: app.surfaceTheme == PyxisSurfaceTheme.amoled
+      title: app.surfaceTheme == PyxisDarkSurface.amoled
           ? 'Switch to Midnight Slate theme'
           : 'Switch to AMOLED Pure Black theme',
       subtitle: 'Toggle OLED true-black background',
@@ -144,6 +145,44 @@ List<CommandPaletteItem> buildCommandPaletteItems({
       onSelected: app.toggleAmoledTheme,
     ),
   );
+  items.add(
+    CommandPaletteItem(
+      title: 'Switch to Light theme',
+      subtitle: 'Use the light surface palette',
+      category: 'Appearance',
+      icon: 'sliders-horizontal',
+      onSelected: () => app.setThemeMode(PyxisThemeMode.light),
+    ),
+  );
+  items.add(
+    CommandPaletteItem(
+      title: 'Switch to Dark theme',
+      subtitle: 'Use the dark surface palette',
+      category: 'Appearance',
+      icon: 'sliders-horizontal',
+      onSelected: () => app.setThemeMode(PyxisThemeMode.dark),
+    ),
+  );
+  items.add(
+    CommandPaletteItem(
+      title: 'Follow System theme',
+      subtitle: 'Automatically switch with the OS light/dark setting',
+      category: 'Appearance',
+      icon: 'sliders-horizontal',
+      onSelected: () => app.setThemeMode(PyxisThemeMode.system),
+    ),
+  );
+  if (onOpenAppearance != null) {
+    items.add(
+      CommandPaletteItem(
+        title: 'Open Appearance & Theme settings',
+        subtitle: 'Palettes, accent colors, density, text size, motion',
+        category: 'Appearance',
+        icon: 'sliders-horizontal',
+        onSelected: onOpenAppearance,
+      ),
+    );
+  }
   if (onOpenContainerTools != null) {
     items.add(
       CommandPaletteItem(

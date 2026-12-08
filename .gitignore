@@ -34,6 +34,8 @@
 /app/android/app/src/main/jniLibs/
 /app/android/local.properties
 /app/android/key.properties
+# Kotlin/Gradle daemon session data (recreated on every android build).
+/app/android/.kotlin/
 *.jks
 *.keystore
 *.pem
