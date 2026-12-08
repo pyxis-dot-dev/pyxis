@@ -357,6 +357,9 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   with a short explainer on the Settings **Keyfile Second Factor (2FA)** card (matching **Change
   password**), so users replacing or adding a keyfile on a vault with older `vault.pxh` backups can
   rotate the master key in one step.
+- ⬜ **Persistent theme settings:** Persist the chosen surface theme (`Midnight Slate` vs. `AMOLED
+  Pure Black`) and accent color preset (`Blue` / `Emerald` / `Violet` / `Amber`) in `settings.json`
+  so appearance choices survive app restarts.
 
 #### Phase 4 — Resilience & Workflow ⬜
 
