@@ -573,7 +573,13 @@ fn decode_body(plain: &[u8]) -> Result<Tags, TagError> {
         pos = end;
         Ok(s)
     };
-    let tag_count = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+    let tag_count = u32::from_le_bytes(
+        // `take` already guarantees the length, so this cannot fail; the
+        // map_err keeps the (unreachable) failure a proper error, not a panic.
+        take(4)?
+            .try_into()
+            .map_err(|_| TagError::Invalid("truncated"))?,
+    ) as usize;
     if tag_count > MAX_DISTINCT_TAGS {
         return Err(TagError::Invalid("too many tags"));
     }
@@ -592,7 +598,11 @@ fn decode_body(plain: &[u8]) -> Result<Tags, TagError> {
         }
         dictionary.push(text.to_owned());
     }
-    let entry_count = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+    let entry_count = u32::from_le_bytes(
+        take(4)?
+            .try_into()
+            .map_err(|_| TagError::Invalid("truncated"))?,
+    ) as usize;
     if entry_count > MAX_TAGGED_ENTRIES {
         return Err(TagError::Invalid("too many items"));
     }
@@ -602,7 +612,9 @@ fn decode_body(plain: &[u8]) -> Result<Tags, TagError> {
     // unused tag, so one in the file means it wasn't written by us.
     let mut used_counts = vec![0usize; dictionary.len()];
     for _ in 0..entry_count {
-        let id: EntryId = take(ID_LEN)?.try_into().unwrap();
+        let id: EntryId = take(ID_LEN)?
+            .try_into()
+            .map_err(|_| TagError::Invalid("truncated"))?;
         if last_id.is_some_and(|last| id <= last) {
             return Err(TagError::Invalid("items out of order"));
         }
@@ -614,7 +626,11 @@ fn decode_body(plain: &[u8]) -> Result<Tags, TagError> {
         let mut tags = Vec::with_capacity(n);
         let mut last: Option<u16> = None;
         for _ in 0..n {
-            let i = u16::from_le_bytes(take(2)?.try_into().unwrap());
+            let i = u16::from_le_bytes(
+                take(2)?
+                    .try_into()
+                    .map_err(|_| TagError::Invalid("truncated"))?,
+            );
             if last.is_some_and(|l| i <= l) {
                 return Err(TagError::Invalid("tags out of order"));
             }

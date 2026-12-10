@@ -238,18 +238,24 @@ impl QuickBlob {
         let level = KeyLevel::from_id(data[54]).ok_or(QuickError::BadFile)?;
         let at = |from: usize, len: usize| &data[from..from + len];
         let mut o = PREFIX_LEN;
-        let keystore_iv = at(o, KEYSTORE_IV_LEN).try_into().unwrap();
+        // The length check above pins every field, so these conversions
+        // cannot fail; map_err keeps any (unreachable) failure an error.
+        let conv_err = || QuickError::BadFile;
+        let keystore_iv: [u8; KEYSTORE_IV_LEN] =
+            at(o, KEYSTORE_IV_LEN).try_into().map_err(|_| conv_err())?;
         o += KEYSTORE_IV_LEN;
-        let keystore_sealed = at(o, KEYSTORE_SEALED_LEN).try_into().unwrap();
+        let keystore_sealed: [u8; KEYSTORE_SEALED_LEN] = at(o, KEYSTORE_SEALED_LEN)
+            .try_into()
+            .map_err(|_| conv_err())?;
         o += KEYSTORE_SEALED_LEN;
-        let nonce = at(o, NONCE_LEN).try_into().unwrap();
+        let nonce: [u8; NONCE_LEN] = at(o, NONCE_LEN).try_into().map_err(|_| conv_err())?;
         o += NONCE_LEN;
-        let wrapped = at(o, WRAPPED_LEN).try_into().unwrap();
+        let wrapped: [u8; WRAPPED_LEN] = at(o, WRAPPED_LEN).try_into().map_err(|_| conv_err())?;
         Ok(QuickBlob {
             binding: QuickBinding {
                 algorithm,
-                enrollment: data[6..22].try_into().unwrap(),
-                header_hash: data[22..54].try_into().unwrap(),
+                enrollment: data[6..22].try_into().map_err(|_| conv_err())?,
+                header_hash: data[22..54].try_into().map_err(|_| conv_err())?,
                 level,
             },
             keystore_iv,

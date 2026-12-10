@@ -285,14 +285,19 @@ impl<'a> Reader<'a> {
         self.pos = end;
         Ok(s)
     }
+    /// `take` already guarantees the length, so this cannot fail; the
+    /// map_err keeps the (unreachable) failure an error, not a panic.
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], VaultError> {
+        self.take(N)?.try_into().map_err(|_| VaultError::BadHeader)
+    }
     fn u8(&mut self) -> Result<u8, VaultError> {
         Ok(self.take(1)?[0])
     }
     fn u16(&mut self) -> Result<u16, VaultError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        Ok(u16::from_le_bytes(self.take_array()?))
     }
     fn u32(&mut self) -> Result<u32, VaultError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.take_array()?))
     }
 }
 
@@ -309,8 +314,8 @@ impl Header {
 
     /// The Argon2 settings of the first password slot (the one the app
     /// and CLI show and change).
-    pub fn kdf(&self) -> KdfParams {
-        self.password_slot().kdf
+    pub fn kdf(&self) -> Result<KdfParams, VaultError> {
+        Ok(self.password_slot()?.kdf)
     }
 
     /// How many key slots the header has (of any type).
@@ -331,15 +336,16 @@ impl Header {
             .any(|e| e.kind == EXT_REQUIRE_KEYFILE)
     }
 
-    pub(crate) fn password_slot(&self) -> &PasswordSlot {
+    pub(crate) fn password_slot(&self) -> Result<&PasswordSlot, VaultError> {
         self.slots
             .iter()
             .find_map(|s| match s {
                 KeySlot::Password(p) => Some(p),
                 KeySlot::Recovery(_) | KeySlot::Other { .. } => None,
             })
-            // Parsing and every constructor guarantee one password slot.
-            .expect("a header always has a password slot")
+            // Parsing and every constructor guarantee one password slot;
+            // a header without one is malformed, not a panic.
+            .ok_or(VaultError::BadHeader)
     }
 
     /// The fixed part (34 bytes); the start of every wrap's AAD.
@@ -406,7 +412,7 @@ impl Header {
         let alg_id = r.u8()?;
         let algorithm =
             Algorithm::from_id(alg_id).ok_or(VaultError::UnsupportedAlgorithm(alg_id))?;
-        let vault_id: [u8; 16] = r.take(16)?.try_into().unwrap();
+        let vault_id: [u8; 16] = r.take_array()?;
         let page_size = r.u32()?;
         let page_count = r.u32()?;
         let container = checked_container_params(vault_id, page_size, page_count)?;
@@ -447,7 +453,7 @@ impl Header {
             extensions.push(Extension { kind, value });
         }
 
-        let mac: [u8; HEADER_MAC_LEN] = r.take(HEADER_MAC_LEN)?.try_into().unwrap();
+        let mac: [u8; HEADER_MAC_LEN] = r.take_array()?;
         if r.pos != data.len() {
             return Err(VaultError::BadHeader);
         }
@@ -480,12 +486,15 @@ impl Header {
         aad
     }
 
-    fn compute_mac(&self, master: &[u8; 32]) -> [u8; HEADER_MAC_LEN] {
-        let mac_key = header_mac_key(master);
-        let mut m =
-            <HmacSha256 as Mac>::new_from_slice(&*mac_key).expect("HMAC takes a key of any length");
+    fn compute_mac(&self, master: &[u8; 32]) -> Result<[u8; HEADER_MAC_LEN], VaultError> {
+        let mac_key = header_mac_key(master)?;
+        // HMAC accepts any key length, so this cannot fail for our 32-byte
+        // MAC key; the map_err keeps the (unreachable) failure an error,
+        // not a panic.
+        let mut m = <HmacSha256 as Mac>::new_from_slice(&*mac_key)
+            .map_err(|_| VaultError::KeyDerivation)?;
         m.update(&self.body_bytes());
-        m.finalize().into_bytes().into()
+        Ok(m.finalize().into_bytes().into())
     }
 
     /// Checks the header MAC with an unwrapped master key. Every path that
@@ -495,9 +504,12 @@ impl Header {
         if key.algorithm() != self.algorithm {
             return Err(VaultError::WrongPasswordOrCorrupted);
         }
-        let mac_key = header_mac_key(key.master());
-        let mut m =
-            <HmacSha256 as Mac>::new_from_slice(&*mac_key).expect("HMAC takes a key of any length");
+        let mac_key = header_mac_key(key.master())?;
+        // HMAC accepts any key length, so this cannot fail for our 32-byte
+        // MAC key; the map_err keeps the (unreachable) failure an error,
+        // not a panic.
+        let mut m = <HmacSha256 as Mac>::new_from_slice(&*mac_key)
+            .map_err(|_| VaultError::KeyDerivation)?;
         m.update(&self.body_bytes());
         // `verify_slice` compares in constant time.
         m.verify_slice(&self.mac)
@@ -505,19 +517,23 @@ impl Header {
     }
 
     /// Recomputes the MAC after any change (new slot, new wrap).
-    fn seal(&mut self, master: &[u8; 32]) {
-        self.mac = self.compute_mac(master);
+    fn seal(&mut self, master: &[u8; 32]) -> Result<(), VaultError> {
+        self.mac = self.compute_mac(master)?;
+        Ok(())
     }
 }
 
 type HmacSha256 = Hmac<Sha256>;
 
-fn header_mac_key(master: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+fn header_mac_key(master: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     let hk = Hkdf::<Sha256>::new(None, master);
     let mut okm = Zeroizing::new([0u8; 32]);
+    // `expand` only fails when the output is longer than 255 * 32 bytes, so
+    // 32 is always valid; the Result keeps the (unreachable) failure an
+    // error instead of a panic.
     hk.expand(HEADER_MAC_LABEL, &mut *okm)
-        .expect("32 bytes is always a valid HKDF-SHA256 output length");
-    okm
+        .map_err(|_| VaultError::KeyDerivation)?;
+    Ok(okm)
 }
 
 pub(crate) fn checked_container_params(
@@ -566,9 +582,9 @@ fn parse_slot(kind: u8, body: &[u8], algorithm: Algorithm) -> Result<KeySlot, Va
             return Err(VaultError::BadHeader);
         }
         let mut r = Reader { data: body, pos: 0 };
-        let salt = r.take(SALT_LEN)?.try_into().unwrap();
-        let nonce = checked_nonce(algorithm, r.take(NONCE_LEN)?.try_into().unwrap())?;
-        let wrapped = r.take(WRAPPED_KEY_LEN)?.try_into().unwrap();
+        let salt = r.take_array()?;
+        let nonce = checked_nonce(algorithm, r.take_array()?)?;
+        let wrapped = r.take_array()?;
         return Ok(KeySlot::Recovery(RecoverySlot {
             salt,
             nonce,
@@ -591,9 +607,9 @@ fn parse_slot(kind: u8, body: &[u8], algorithm: Algorithm) -> Result<KeySlot, Va
         iterations: r.u32()?,
         parallelism: r.u32()?,
     })?;
-    let salt = r.take(SALT_LEN)?.try_into().unwrap();
-    let nonce = checked_nonce(algorithm, r.take(NONCE_LEN)?.try_into().unwrap())?;
-    let wrapped = r.take(WRAPPED_KEY_LEN)?.try_into().unwrap();
+    let salt = r.take_array()?;
+    let nonce = checked_nonce(algorithm, r.take_array()?)?;
+    let wrapped = r.take_array()?;
     Ok(KeySlot::Password(PasswordSlot {
         kdf,
         salt,
@@ -651,17 +667,23 @@ fn derive_password_kek(
     };
     let hk = Hkdf::<Sha256>::new(Some(kf), &*argon_kek);
     let mut okm = Zeroizing::new([0u8; 32]);
+    // A 32-byte HKDF-SHA256 output can never be too long (the cap is
+    // 255 * 32 bytes), so this cannot fail; the Result keeps it panic-free.
     hk.expand(KEYFILE_KEK_LABEL, &mut *okm)
-        .expect("32 bytes is always a valid HKDF-SHA256 output length");
+        .map_err(|_| VaultError::KeyDerivation)?;
     Ok(okm)
 }
 
-fn derive_recovery_kek(recovery_key: &RecoveryKey, salt: &[u8; SALT_LEN]) -> Zeroizing<[u8; 32]> {
+fn derive_recovery_kek(
+    recovery_key: &RecoveryKey,
+    salt: &[u8; SALT_LEN],
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     let hk = Hkdf::<Sha256>::new(Some(salt), recovery_key.as_bytes());
     let mut okm = Zeroizing::new([0u8; 32]);
+    // Same as `derive_password_kek`: a 32-byte output cannot fail.
     hk.expand(RECOVERY_SLOT_LABEL, &mut *okm)
-        .expect("32 bytes is always a valid HKDF-SHA256 output length");
-    okm
+        .map_err(|_| VaultError::KeyDerivation)?;
+    Ok(okm)
 }
 
 fn set_require_keyfile_extension(extensions: &mut Vec<Extension>, required: bool) {
@@ -741,7 +763,7 @@ fn new_recovery_slot(
     let salt = generate_salt();
     let mut nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce[..header.algorithm.nonce_len()]);
-    let kek = derive_recovery_kek(recovery_key, &salt);
+    let kek = derive_recovery_kek(recovery_key, &salt)?;
     let mut slot = RecoverySlot {
         salt,
         nonce,
@@ -784,7 +806,7 @@ fn wrap_master_key_with_keyfile(
     set_require_keyfile_extension(&mut header.extensions, keyfile_digest.is_some());
     let slot = new_password_slot_with_keyfile(&header, master, password, keyfile_digest, kdf)?;
     header.slots.push(KeySlot::Password(slot));
-    header.seal(master);
+    header.seal(master)?;
     Ok(header)
 }
 
@@ -818,9 +840,11 @@ pub(crate) fn rewrap_password_with_keyfile(
         .slots
         .iter()
         .position(|s| matches!(s, KeySlot::Password(_)))
-        .expect("a header always has a password slot");
+        // Parsing and every constructor guarantee one password slot; a
+        // header without one is malformed, not a panic.
+        .ok_or(VaultError::BadHeader)?;
     new.slots[first] = KeySlot::Password(slot);
-    new.seal(master);
+    new.seal(master)?;
     Ok(new)
 }
 
@@ -910,7 +934,7 @@ pub fn unlock_with_recovery_key(
         let KeySlot::Recovery(slot) = slot else {
             continue;
         };
-        let kek = derive_recovery_kek(recovery_key, &slot.salt);
+        let kek = derive_recovery_kek(recovery_key, &slot.salt)?;
         let nonce = &slot.nonce[..header.algorithm.nonce_len()];
         let Ok(plain) = open_once(
             header.algorithm,
@@ -952,7 +976,7 @@ pub fn add_recovery_slot(
     }
     let slot = new_recovery_slot(&new, key.master(), &recovery_key)?;
     new.slots.push(KeySlot::Recovery(slot));
-    new.seal(key.master());
+    new.seal(key.master())?;
     Ok((new, recovery_key))
 }
 
@@ -962,7 +986,7 @@ pub fn remove_recovery_slot(header: &Header, key: &VaultKey) -> Result<Header, V
     let mut new = header.clone();
     new.version = HEADER_VERSION;
     new.slots.retain(|s| !matches!(s, KeySlot::Recovery(_)));
-    new.seal(key.master());
+    new.seal(key.master())?;
     Ok(new)
 }
 
@@ -981,7 +1005,7 @@ pub fn reset_password_with_recovery_key(
     if !new_password_ok(new_password) {
         return Err(VaultError::PasswordTooShort);
     }
-    let kdf = new_kdf.unwrap_or(header.kdf());
+    let kdf = new_kdf.unwrap_or(header.kdf()?);
     if new_kdf.is_some() && !crate::kdf::acceptable_for_new(&kdf) {
         return Err(VaultError::WeakKdf);
     }
@@ -990,7 +1014,7 @@ pub fn reset_password_with_recovery_key(
         rewrap_password_with_keyfile(header, key.master(), new_password, new_keyfile_digest, kdf)?;
     if !keep_recovery {
         new.slots.retain(|s| !matches!(s, KeySlot::Recovery(_)));
-        new.seal(key.master());
+        new.seal(key.master())?;
     }
     Ok((new, key))
 }
@@ -1034,7 +1058,7 @@ pub fn change_password_with_keyfile(
     if !new_password_ok(new_password) {
         return Err(VaultError::PasswordTooShort);
     }
-    let kdf = new_kdf.unwrap_or(header.kdf());
+    let kdf = new_kdf.unwrap_or(header.kdf()?);
     if new_kdf.is_some() && !crate::kdf::acceptable_for_new(&kdf) {
         return Err(VaultError::WeakKdf);
     }
@@ -1066,7 +1090,7 @@ pub fn rekey_header_with_keyfile(
 ) -> Result<RekeyKeys, VaultError> {
     let old = unlock_with_keyfile(header, password, keyfile_digest)?;
     let algorithm = algorithm.unwrap_or(header.algorithm);
-    let kdf = new_kdf.unwrap_or(header.kdf());
+    let kdf = new_kdf.unwrap_or(header.kdf()?);
     if new_kdf.is_some() && !crate::kdf::acceptable_for_new(&kdf) {
         return Err(VaultError::WeakKdf);
     }
@@ -1076,7 +1100,7 @@ pub fn rekey_header_with_keyfile(
     new_header.extensions = header.extensions.clone();
     let slot = new_password_slot_with_keyfile(&new_header, &master, password, keyfile_digest, kdf)?;
     new_header.slots.push(KeySlot::Password(slot));
-    new_header.seal(&master);
+    new_header.seal(&master)?;
     Ok(RekeyKeys {
         new_header,
         old,
@@ -1202,7 +1226,7 @@ mod tests {
             kind,
             value: value.to_vec(),
         });
-        h.seal(master);
+        h.seal(master).unwrap();
         h
     }
 
@@ -1315,7 +1339,7 @@ mod tests {
             kind: SLOT_MLKEM,
             body: vec![9; 40],
         });
-        h.seal(&master);
+        h.seal(&master).unwrap();
         let loaded = Header::from_bytes(&h.to_bytes()).unwrap();
         assert_eq!(loaded, h);
         assert_eq!(loaded.slot_count(), 2);
@@ -1397,7 +1421,7 @@ mod tests {
         let mut h = empty_header(XChaCha, params());
         let slot = password_slot_with(&h, &[4; 32], b"pw", CHEAP, [1; 16], nonce).unwrap();
         h.slots.push(KeySlot::Password(slot));
-        h.seal(&[4; 32]);
+        h.seal(&[4; 32]).unwrap();
         let mut bytes = h.to_bytes();
         bytes[ALG_AT] = Aes.id();
         let h = Header::from_bytes(&bytes).unwrap();
@@ -1470,8 +1494,8 @@ mod tests {
             let new_header = change_password(&header, b"old", b"new password").unwrap();
             assert_eq!(new_header.algorithm, alg);
             assert_ne!(
-                new_header.password_slot().salt,
-                header.password_slot().salt,
+                new_header.password_slot().unwrap().salt,
+                header.password_slot().unwrap().salt,
                 "new salt -> new KEK"
             );
             assert_ne!(new_header.mac, header.mac, "the MAC is redone");
@@ -1504,14 +1528,14 @@ mod tests {
         let header = fast_header(Aes, &[8; 32], b"old");
         let low = Strength::Low.params();
         let changed = change_password_with(&header, b"old", b"new password", Some(low)).unwrap();
-        assert_eq!(changed.kdf(), low);
+        assert_eq!(changed.kdf().unwrap(), low);
         assert_eq!(
             unlock(&changed, b"new password").unwrap().master(),
             &[8; 32]
         );
         // `None` keeps the settings it had.
         let same = change_password_with(&header, b"old", b"new password", None).unwrap();
-        assert_eq!(same.kdf(), CHEAP);
+        assert_eq!(same.kdf().unwrap(), CHEAP);
         // Weak new settings are refused; the wrong old password still fails.
         assert_eq!(
             change_password_with(&header, b"old", b"new password", Some(CHEAP)).err(),

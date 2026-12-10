@@ -276,7 +276,9 @@ fn random_doc_token() -> Result<String, AppError> {
 }
 
 /// Converts an opaque white-background `hayro` `Pixmap` into a compact `RgbImage`.
-fn pixmap_to_rgb(pixmap: &hayro::vello_cpu::Pixmap) -> RgbImage {
+/// `Err` only if the renderer produced a buffer that does not match its own
+/// dimensions (a renderer bug or OOM corruption, never user data).
+fn pixmap_to_rgb(pixmap: &hayro::vello_cpu::Pixmap) -> Result<RgbImage, &'static str> {
     let w = u32::from(pixmap.width());
     let h = u32::from(pixmap.height());
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
@@ -285,7 +287,7 @@ fn pixmap_to_rgb(pixmap: &hayro::vello_cpu::Pixmap) -> RgbImage {
         rgb.push(px.g);
         rgb.push(px.b);
     }
-    RgbImage::from_raw(w, h, rgb).expect("pixmap dimensions match RGB buffer")
+    RgbImage::from_raw(w, h, rgb).ok_or("rendered PDF page has unexpected dimensions")
 }
 
 /// Renders Page 1 of an unencrypted PDF into a `<= 256×256` JPEG thumbnail
@@ -329,7 +331,7 @@ pub fn make_pdf_thumbnail(data: &[u8]) -> Result<Thumb, String> {
     if pixmap.width() == 0 || pixmap.height() == 0 {
         return Err(format!("empty PDF thumbnail ({w}x{h})"));
     }
-    let rgb = pixmap_to_rgb(&pixmap);
+    let rgb = pixmap_to_rgb(&pixmap)?;
     let mut out = Zeroizing::new(Vec::new());
     JpegEncoder::new_with_quality(&mut *out, 85)
         .encode_image(&rgb)
@@ -644,7 +646,7 @@ impl AppService {
             return Err(AppError::locked());
         }
 
-        let rgb = pixmap_to_rgb(&pixmap);
+        let rgb = pixmap_to_rgb(&pixmap)?;
         let mut png_bytes = Zeroizing::new(Vec::new());
         let encoder = PngEncoder::new_with_quality(
             Cursor::new(&mut *png_bytes),

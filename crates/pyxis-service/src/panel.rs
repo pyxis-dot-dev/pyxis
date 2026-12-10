@@ -583,14 +583,15 @@ impl AppService {
         self.ensure_not_rekeying()?;
         self.with_session(|session| {
             let header = store::read_header(&session.dir).map_err(AppError::of)?;
+            let kdf = header.kdf().map_err(AppError::of)?;
             let cap = session.capacity_status();
             Ok(VaultDetails {
                 folder: session.dir.display().to_string(),
                 algorithm: session.key.algorithm().display_name(),
-                kdf_memory_kib: header.kdf().mem_kib,
-                kdf_iterations: header.kdf().iterations,
-                kdf_parallelism: header.kdf().parallelism,
-                strength: pyxis_core::kdf::Strength::of(&header.kdf()).map(|s| s.label()),
+                kdf_memory_kib: kdf.mem_kib,
+                kdf_iterations: kdf.iterations,
+                kdf_parallelism: kdf.parallelism,
+                strength: pyxis_core::kdf::Strength::of(&kdf).map(|s| s.label()),
                 reserved_bytes: cap.as_ref().map(|c| c.reserved_bytes),
                 page_count: cap.as_ref().map(|c| c.page_count),
                 free_pages: cap.as_ref().map(|c| c.free_pages),

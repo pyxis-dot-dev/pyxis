@@ -228,12 +228,13 @@ impl Inspector {
             .read(true)
             .write(false)
             .open(dir.join(CONTAINER_FILE))?;
+        let kdf = header.kdf()?;
         Ok(Inspector {
             file,
             key,
             header_params: params,
             algorithm: header.algorithm,
-            kdf: header.kdf(),
+            kdf,
         })
     }
 
@@ -244,12 +245,13 @@ impl Inspector {
             .read(true)
             .write(false)
             .open(container.dir.join(CONTAINER_FILE))?;
+        let kdf = header.kdf()?;
         Ok(Inspector {
             file,
             key: container.key_ref_clone(),
             header_params: params,
             algorithm: header.algorithm,
-            kdf: header.kdf(),
+            kdf,
         })
     }
 
@@ -361,11 +363,21 @@ impl Inspector {
             if plain.len() < 9 || plain[0] != KIND_INDEX {
                 return Err(ContainerError::Damaged("index page has the wrong kind"));
             }
-            let seq = u32::from_le_bytes(plain[1..5].try_into().unwrap()) as usize;
+            // The length check above pins these fields; map_err keeps any
+            // (unreachable) conversion failure an error, not a panic.
+            let seq = u32::from_le_bytes(
+                plain[1..5]
+                    .try_into()
+                    .map_err(|_| ContainerError::Damaged("index page is truncated"))?,
+            ) as usize;
             if seq != want_seq {
                 return Err(ContainerError::Damaged("index pages are out of order"));
             }
-            let n = u32::from_le_bytes(plain[5..9].try_into().unwrap()) as usize;
+            let n = u32::from_le_bytes(
+                plain[5..9]
+                    .try_into()
+                    .map_err(|_| ContainerError::Damaged("index page is truncated"))?,
+            ) as usize;
             if 9 + n > plain.len() {
                 return Err(ContainerError::Damaged("index page length is out of range"));
             }
@@ -392,9 +404,21 @@ impl Inspector {
         if plain.len() < 29 || plain[0] != kind {
             return Err(ContainerError::Damaged("data page has the wrong kind"));
         }
-        let id: EntryId = plain[1..17].try_into().unwrap();
-        let offset = u64::from_le_bytes(plain[17..25].try_into().unwrap());
-        let n = u32::from_le_bytes(plain[25..29].try_into().unwrap()) as usize;
+        // The length check above pins these fields; map_err keeps any
+        // (unreachable) conversion failure an error, not a panic.
+        let id: EntryId = plain[1..17]
+            .try_into()
+            .map_err(|_| ContainerError::Damaged("data page is truncated"))?;
+        let offset = u64::from_le_bytes(
+            plain[17..25]
+                .try_into()
+                .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
+        );
+        let n = u32::from_le_bytes(
+            plain[25..29]
+                .try_into()
+                .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
+        ) as usize;
         if 29 + n > plain.len() {
             return Err(ContainerError::Damaged("data page length is out of range"));
         }
@@ -786,7 +810,11 @@ impl Inspector {
             if should_stop() {
                 return Err(ContainerError::Cancelled);
             }
-            let entry = index.entries.iter().find(|e| e.id == *id).unwrap();
+            let entry = index
+                .entries
+                .iter()
+                .find(|e| e.id == *id)
+                .ok_or(ContainerError::Damaged("entry is missing from the index"))?;
             let new_id = dest.mkdir(dest_lock, &entry.name)?;
             id_map.insert(*id, new_id);
             done += 1;
@@ -796,7 +824,11 @@ impl Inspector {
             if should_stop() {
                 return Err(ContainerError::Cancelled);
             }
-            let entry = index.entries.iter().find(|e| e.id == *id).unwrap();
+            let entry = index
+                .entries
+                .iter()
+                .find(|e| e.id == *id)
+                .ok_or(ContainerError::Damaged("entry is missing from the index"))?;
             let new_id = self.copy_file(params, entry, entry.size, dest, dest_lock)?;
             if let Some(h) = report.healthy.iter().find(|h| h.id == *id)
                 && h.thumbnail_ok
@@ -813,7 +845,11 @@ impl Inspector {
                 if should_stop() {
                     return Err(ContainerError::Cancelled);
                 }
-                let entry = index.entries.iter().find(|e| e.id == part.id).unwrap();
+                let entry = index
+                    .entries
+                    .iter()
+                    .find(|e| e.id == part.id)
+                    .ok_or(ContainerError::Damaged("entry is missing from the index"))?;
                 let new_id =
                     self.copy_file(params, entry, part.authentic_bytes, dest, dest_lock)?;
                 id_map.insert(part.id, new_id);

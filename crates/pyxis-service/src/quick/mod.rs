@@ -90,7 +90,7 @@ fn check_password(dir: &Path, password: &[u8]) -> Result<VaultKey, AppError> {
     let header = store::load_header(dir).map_err(AppError::of)?;
     if Platform::CURRENT.checks_unlock_memory() {
         platform::check_unlock_memory(
-            header.kdf().mem_kib,
+            header.kdf().map_err(AppError::of)?.mem_kib,
             pyxis_core::kdf::available_memory_kib(),
         )?;
     }

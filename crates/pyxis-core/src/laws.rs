@@ -659,9 +659,9 @@ proptest! {
             // XChaCha, a per-file HKDF key for AES-GCM.
             let sealing_key = match alg {
                 Algorithm::XChaCha20Poly1305 => master,
-                Algorithm::Aes256Gcm => *derive_aes_entry_key(&master, &random, &id),
+                Algorithm::Aes256Gcm => *derive_aes_entry_key(&master, &random, &id).unwrap(),
             };
-            let cipher = FileCipher::new(&key, &id, &random);
+            let cipher = FileCipher::new(&key, &id, &random).unwrap();
             for index in 0..chunk_ranges(file.len(), cs).len() as u64 {
                 prop_assert!(
                     used.insert((sealing_key, cipher.nonce(index))),

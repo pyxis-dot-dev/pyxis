@@ -562,7 +562,11 @@ fn seal_page(
     }
     // Same fields for context and AAD, so the key is bound to one location and one write.
     let aad = page_aad(&params.vault_id, kind, loc, instance);
-    let sub = derive_record_key(key.master(), PAGE_INFO_LABEL, key.algorithm(), &r, &aad);
+    // The record-key derivation cannot fail for a 32-byte output (see
+    // `derive_record_key`); the map_err keeps the (unreachable) failure an
+    // error, not a panic.
+    let sub = derive_record_key(key.master(), PAGE_INFO_LABEL, key.algorithm(), &r, &aad)
+        .map_err(|_| ContainerError::InvalidInput("internal: record key derivation failed"))?;
     let nonce = &ZERO_NONCE[..key.algorithm().nonce_len()];
     let sealed = seal_once(key.algorithm(), &sub, nonce, &aad, plaintext)
         .map_err(|_| ContainerError::Damaged("could not encrypt a page"))?;
@@ -586,10 +590,16 @@ fn open_page(
     if envelope.len() != params.page_size as usize {
         return Err(ContainerError::Damaged("page has the wrong size"));
     }
-    let r: [u8; FILE_RANDOM_LEN] = envelope[..FILE_RANDOM_LEN].try_into().unwrap();
+    let r: [u8; FILE_RANDOM_LEN] = envelope[..FILE_RANDOM_LEN]
+        .try_into()
+        .map_err(|_| ContainerError::Damaged("page is truncated"))?;
     let sealed = &envelope[FILE_RANDOM_LEN..];
     let aad = page_aad(&params.vault_id, kind, loc, instance);
-    let sub = derive_record_key(key.master(), PAGE_INFO_LABEL, key.algorithm(), &r, &aad);
+    // The record-key derivation cannot fail for a 32-byte output (see
+    // `derive_record_key`); the map_err keeps the (unreachable) failure an
+    // error, not a panic.
+    let sub = derive_record_key(key.master(), PAGE_INFO_LABEL, key.algorithm(), &r, &aad)
+        .map_err(|_| ContainerError::InvalidInput("internal: record key derivation failed"))?;
     let nonce = &ZERO_NONCE[..key.algorithm().nonce_len()];
     open_once(key.algorithm(), &sub, nonce, &aad, sealed)
         .map_err(|_| ContainerError::Damaged("a page failed its integrity check"))
@@ -710,16 +720,21 @@ pub(crate) fn decode_superblock(
         v if v > SUPER_VERSION => return Err(ContainerError::UnsupportedFormat("superblock")),
         _ => return Err(ContainerError::Damaged("unsupported superblock version")),
     }
-    let vault_id: [u8; 16] = take(&mut i, 16)?.try_into().unwrap();
+    let vault_id: [u8; 16] = take(&mut i, 16)?
+        .try_into()
+        .map_err(|_| ContainerError::Damaged("superblock is truncated"))?;
     if vault_id != params.vault_id {
         return Err(ContainerError::Damaged(
             "superblock belongs to another vault",
         ));
     }
-    let generation = u64::from_le_bytes(take(&mut i, 8)?.try_into().unwrap());
-    let other_gen = u64::from_le_bytes(take(&mut i, 8)?.try_into().unwrap());
-    let page_size = u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap());
-    let page_count = u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap());
+    // `take` already guarantees the length, so these conversions cannot
+    // fail; the map_err keeps any (unreachable) failure an error, not a panic.
+    let conv_err = || ContainerError::Damaged("superblock is truncated");
+    let generation = u64::from_le_bytes(take(&mut i, 8)?.try_into().map_err(|_| conv_err())?);
+    let other_gen = u64::from_le_bytes(take(&mut i, 8)?.try_into().map_err(|_| conv_err())?);
+    let page_size = u32::from_le_bytes(take(&mut i, 4)?.try_into().map_err(|_| conv_err())?);
+    let page_count = u32::from_le_bytes(take(&mut i, 4)?.try_into().map_err(|_| conv_err())?);
     // Live capacity is the superblock's page_count. The header keeps the
     // create-time count (its wrap AAD includes it, and we may not have the
     // password during a grow or compaction). After a grow, page_count may
@@ -730,7 +745,7 @@ pub(crate) fn decode_superblock(
         ));
     }
     validate_params(page_size, page_count)?;
-    let n_index = u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap());
+    let n_index = u32::from_le_bytes(take(&mut i, 4)?.try_into().map_err(|_| conv_err())?);
     if n_index > page_count {
         return Err(ContainerError::Damaged(
             "superblock lists too many index pages",
@@ -738,8 +753,8 @@ pub(crate) fn decode_superblock(
     }
     let mut index_pages = Vec::with_capacity(n_index as usize);
     for _ in 0..n_index {
-        let index = u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap());
-        let instance: [u8; 16] = take(&mut i, 16)?.try_into().unwrap();
+        let index = u32::from_le_bytes(take(&mut i, 4)?.try_into().map_err(|_| conv_err())?);
+        let instance: [u8; 16] = take(&mut i, 16)?.try_into().map_err(|_| conv_err())?;
         if index >= page_count {
             return Err(ContainerError::Damaged("index page number is out of range"));
         }
@@ -884,11 +899,18 @@ impl<'a> IndexReader<'a> {
         self.pos = end;
         Ok(s)
     }
+    /// `take` already guarantees the length, so this cannot fail; the
+    /// map_err keeps the (unreachable) failure an error, not a panic.
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], ContainerError> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| ContainerError::Damaged("index is truncated"))
+    }
     fn u16(&mut self) -> Result<u16, ContainerError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        Ok(u16::from_le_bytes(self.take_array()?))
     }
     fn u32(&mut self) -> Result<u32, ContainerError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.take_array()?))
     }
     fn done(&self) -> bool {
         self.pos >= self.data.len()
@@ -920,11 +942,11 @@ pub(crate) fn decode_index(
         v if v > INDEX_VERSION => return Err(ContainerError::UnsupportedFormat("index")),
         _ => return Err(ContainerError::Damaged("unsupported index version")),
     }
-    let vault_id: [u8; 16] = r.take(16)?.try_into().unwrap();
+    let vault_id: [u8; 16] = r.take_array()?;
     if vault_id != params.vault_id {
         return Err(ContainerError::Damaged("index belongs to another vault"));
     }
-    let stored_gen = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
+    let stored_gen = u64::from_le_bytes(r.take_array()?);
     if stored_gen != generation {
         return Err(ContainerError::Damaged(
             "index generation does not match the superblock",
@@ -1028,11 +1050,11 @@ fn decode_index_page_indices(
         v if v > INDEX_VERSION => return Err(ContainerError::UnsupportedFormat("index")),
         _ => return Err(ContainerError::Damaged("unsupported index version")),
     }
-    let vault_id: [u8; 16] = r.take(16)?.try_into().unwrap();
+    let vault_id: [u8; 16] = r.take_array()?;
     if vault_id != params.vault_id {
         return Err(ContainerError::Damaged("index belongs to another vault"));
     }
-    let stored_gen = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
+    let stored_gen = u64::from_le_bytes(r.take_array()?);
     if stored_gen != generation {
         return Err(ContainerError::Damaged(
             "index generation does not match the superblock",
@@ -1110,10 +1132,10 @@ fn decode_entry_fixed(
     r: &mut IndexReader<'_>,
 ) -> Result<IndexEntry, ContainerError> {
     let room = data_room(params.page_size) as u32;
-    let id: EntryId = r.take(16)?.try_into().unwrap();
+    let id: EntryId = r.take_array()?;
     let kind = EntryKind::from_u8(r.take(1)?[0])
         .ok_or(ContainerError::Damaged("index has an unknown file type"))?;
-    let size = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
+    let size = u64::from_le_bytes(r.take_array()?);
     let name_len = r.u16()? as usize;
     if name_len > vault::MAX_NAME_LEN {
         return Err(ContainerError::Damaged("index has an overlong name"));
@@ -1130,7 +1152,7 @@ fn decode_entry_fixed(
     let mut pages = Vec::with_capacity(n_pages as usize);
     for _ in 0..n_pages {
         let index = r.u32()?;
-        let instance: [u8; 16] = r.take(16)?.try_into().unwrap();
+        let instance: [u8; 16] = r.take_array()?;
         if index >= params.page_count {
             return Err(ContainerError::Damaged("entry page number is out of range"));
         }
@@ -1144,7 +1166,7 @@ fn decode_entry_fixed(
     let mut thumb_pages = Vec::with_capacity(n_thumbs as usize);
     for _ in 0..n_thumbs {
         let index = r.u32()?;
-        let instance: [u8; 16] = r.take(16)?.try_into().unwrap();
+        let instance: [u8; 16] = r.take_array()?;
         if index >= params.page_count {
             return Err(ContainerError::Damaged(
                 "thumbnail page number is out of range",
@@ -1360,9 +1382,21 @@ impl Container {
         if plain.len() < 29 || plain[0] != kind {
             return Err(ContainerError::Damaged("data page has the wrong kind"));
         }
-        let id: EntryId = plain[1..17].try_into().unwrap();
-        let offset = u64::from_le_bytes(plain[17..25].try_into().unwrap());
-        let n = u32::from_le_bytes(plain[25..29].try_into().unwrap()) as usize;
+        // The length check above pins these fields; map_err keeps any
+        // (unreachable) conversion failure an error, not a panic.
+        let id: EntryId = plain[1..17]
+            .try_into()
+            .map_err(|_| ContainerError::Damaged("data page is truncated"))?;
+        let offset = u64::from_le_bytes(
+            plain[17..25]
+                .try_into()
+                .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
+        );
+        let n = u32::from_le_bytes(
+            plain[25..29]
+                .try_into()
+                .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
+        ) as usize;
         if 29 + n > plain.len() {
             return Err(ContainerError::Damaged("data page length is out of range"));
         }
@@ -1429,11 +1463,21 @@ impl Container {
             if plain.len() < 9 || plain[0] != KIND_INDEX {
                 return Err(ContainerError::Damaged("index page has the wrong kind"));
             }
-            let seq = u32::from_le_bytes(plain[1..5].try_into().unwrap()) as usize;
+            // The length check above pins these fields; map_err keeps any
+            // (unreachable) conversion failure an error, not a panic.
+            let seq = u32::from_le_bytes(
+                plain[1..5]
+                    .try_into()
+                    .map_err(|_| ContainerError::Damaged("index page is truncated"))?,
+            ) as usize;
             if seq != want_seq {
                 return Err(ContainerError::Damaged("index pages are out of order"));
             }
-            let n = u32::from_le_bytes(plain[5..9].try_into().unwrap()) as usize;
+            let n = u32::from_le_bytes(
+                plain[5..9]
+                    .try_into()
+                    .map_err(|_| ContainerError::Damaged("index page is truncated"))?,
+            ) as usize;
             if 9 + n > plain.len() {
                 return Err(ContainerError::Damaged("index page length is out of range"));
             }
@@ -2704,7 +2748,9 @@ impl Container {
         let mut prefix_pages: Vec<u32> = Vec::with_capacity(chosen.len() + 1);
         prefix_pages.push(0);
         for (_, _, _, n) in &chosen {
-            let prev = *prefix_pages.last().unwrap();
+            // `prefix_pages` always holds the seed 0 pushed above, so
+            // `last` cannot be `None`; `unwrap_or` keeps it panic-free.
+            let prev = *prefix_pages.last().unwrap_or(&0);
             prefix_pages.push(prev.saturating_add(*n));
         }
 

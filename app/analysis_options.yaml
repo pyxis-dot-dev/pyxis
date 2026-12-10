@@ -10,12 +10,19 @@
 include: package:flutter_lints/flutter.yaml
 
 analyzer:
+  language:
+    strict-casts: true
+    strict-inference: true
+    strict-raw-types: true
   exclude:
+    # Generated code: the flutter_rust_bridge output (regenerated, never
+    # hand-edited) and the build/platform scaffolding.
     - build/**
     - android/**
     - windows/**
     - macos/**
     - linux/**
+    - lib/bridge/**
 
 linter:
   # The lint rules applied to this project can be customized in the

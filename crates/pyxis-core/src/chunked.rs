@@ -197,11 +197,18 @@ fn read_header<R: Read>(
             file: file_alg,
         });
     }
-    let chunk_size = u32::from_le_bytes(header[5..9].try_into().unwrap());
+    // The length check above pins these fields, so the conversions cannot
+    // fail; map_err keeps any (unreachable) failure an error, not a panic.
+    let chunk_size =
+        u32::from_le_bytes(header[5..9].try_into().map_err(|_| ChunkError::BadFormat)?);
     check_chunk_size(chunk_size)?;
-    let file_random: [u8; FILE_RANDOM_LEN] = header[9..25].try_into().unwrap();
+    let file_random: [u8; FILE_RANDOM_LEN] = header[9..25]
+        .try_into()
+        .map_err(|_| ChunkError::BadFormat)?;
     Ok(ChunkKeys {
-        cipher: FileCipher::new(key, id, &file_random),
+        // The AES subkey derivation cannot fail for a 32-byte output; map
+        // the (unreachable) error to the file-format error for totality.
+        cipher: FileCipher::new(key, id, &file_random).map_err(|_| ChunkError::BadFormat)?,
         id: *id,
         chunk_size,
     })
@@ -239,7 +246,9 @@ pub(crate) fn encrypt_stream_with_random<R: Read, W: Write>(
     let size = chunk_size as usize;
 
     let keys = ChunkKeys {
-        cipher: FileCipher::new(key, id, &file_random),
+        // The AES subkey derivation cannot fail for a 32-byte output; map
+        // the (unreachable) error to the file-format error for totality.
+        cipher: FileCipher::new(key, id, &file_random).map_err(|_| ChunkError::BadFormat)?,
         id: *id,
         chunk_size,
     };

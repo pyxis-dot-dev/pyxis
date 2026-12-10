@@ -34,3 +34,8 @@ tempfile = "3"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+# This crate needs `unsafe` (flutter_rust_bridge / libmpv / JNI), so it does
+# not inherit the workspace table; the same strictness lints apply.
+unused_must_use = "deny"
+unused_imports = "deny"
+dead_code = "deny"

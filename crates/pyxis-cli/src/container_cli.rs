@@ -157,7 +157,7 @@ is visible without a password, so a grow reveals that capacity went up by a step
     println!(
         "Strength:   {} ({}); unlocking takes about {:.1} s on this computer",
         strength.label(),
-        describe_kdf(&header.kdf()),
+        describe_kdf(&header.kdf()?),
         took.as_secs_f64()
     );
     Ok(())
@@ -197,13 +197,12 @@ pub(crate) fn show_info(
         header.algorithm,
         header.algorithm.id()
     );
+    let kdf = header.kdf()?;
     println!(
         "Argon2id:   {} KiB memory, {} iteration(s), {} lane(s)",
-        header.kdf().mem_kib,
-        header.kdf().iterations,
-        header.kdf().parallelism
+        kdf.mem_kib, kdf.iterations, kdf.parallelism
     );
-    match Strength::of(&header.kdf()) {
+    match Strength::of(&kdf) {
         Some(s) => println!("Strength:   {}", s.label()),
         None => println!("Strength:   custom"),
     }

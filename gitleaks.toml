@@ -1,0 +1,15 @@
+# Local Gitleaks configuration (extends the built-in default rules).
+#
+# Exclusions are limited to regenerated build output: `target/` contains
+# compiled copies of the committed known-answer test vectors from
+# crates/pyxis-core/src/cipher.rs (e.g. the McGrew & Viega GCM test keys),
+# which are not secrets. Hand-written source under crates/ and app/ is
+# always scanned.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Rust build artifacts (regenerated; contain compiled copies of committed test vectors)"
+paths = [
+    '''(^|/)target/''',
+]

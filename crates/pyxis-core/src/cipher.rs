@@ -284,7 +284,7 @@ pub(crate) fn derive_aes_entry_key(
     master: &[u8; 32],
     salt: &[u8; FILE_RANDOM_LEN],
     id: &[u8; ID_LEN],
-) -> Zeroizing<[u8; 32]> {
+) -> Result<Zeroizing<[u8; 32]>, ()> {
     // info = label || algorithm id || entry id. Every part has a fixed length,
     // so two different (algorithm, id) pairs can never produce the same info.
     let mut info = Vec::with_capacity(AES_ENTRY_INFO_LABEL.len() + 1 + ID_LEN);
@@ -294,10 +294,11 @@ pub(crate) fn derive_aes_entry_key(
 
     let hk = Hkdf::<Sha256>::new(Some(salt), master);
     let mut okm = Zeroizing::new([0u8; 32]);
-    // `expand` can only fail if we ask for more than 255 * 32 bytes.
-    hk.expand(&info, &mut *okm)
-        .expect("32 bytes is always a valid HKDF-SHA256 output length");
-    okm
+    // `expand` only fails when the output is longer than 255 * 32 bytes, so
+    // 32 is always valid; the Result keeps the (unreachable) failure an
+    // error instead of a panic.
+    hk.expand(&info, &mut *okm).map_err(|_| ())?;
+    Ok(okm)
 }
 
 /// Derives a ONE-TIME key for a small record sealed as a single AEAD
@@ -332,7 +333,7 @@ pub(crate) fn derive_record_key(
     algorithm: Algorithm,
     salt: &[u8; FILE_RANDOM_LEN],
     context: &[u8],
-) -> Zeroizing<[u8; 32]> {
+) -> Result<Zeroizing<[u8; 32]>, ()> {
     // label and algorithm id have a fixed length per record type, so the
     // concatenation is unambiguous.
     let mut info = Vec::with_capacity(label.len() + 1 + context.len());
@@ -341,9 +342,10 @@ pub(crate) fn derive_record_key(
     info.extend_from_slice(context);
     let hk = Hkdf::<Sha256>::new(Some(salt), master);
     let mut okm = Zeroizing::new([0u8; 32]);
-    hk.expand(&info, &mut *okm)
-        .expect("32 bytes is always a valid HKDF-SHA256 output length");
-    okm
+    // Same as `derive_aes_entry_key`: a 32-byte output can never be too long,
+    // so this cannot fail; the Result keeps it panic-free.
+    hk.expand(&info, &mut *okm).map_err(|_| ())?;
+    Ok(okm)
 }
 
 /// Everything needed to seal/open the chunks of ONE encrypted file.
@@ -364,24 +366,26 @@ pub(crate) enum FileCipher {
 
 impl FileCipher {
     /// Sets up the cipher for one file. `file_random` is the 16 random bytes
-    /// from (or for) the file header.
+    /// from (or for) the file header. `Err(())` is unreachable in practice:
+    /// the AES subkey derivation cannot fail for a 32-byte output (see
+    /// `derive_aes_entry_key`); the Result keeps the path panic-free.
     pub(crate) fn new(
         key: &VaultKey,
         id: &[u8; ID_LEN],
         file_random: &[u8; FILE_RANDOM_LEN],
-    ) -> FileCipher {
+    ) -> Result<FileCipher, ()> {
         match key.algorithm() {
-            Algorithm::XChaCha20Poly1305 => FileCipher::XChaCha {
+            Algorithm::XChaCha20Poly1305 => Ok(FileCipher::XChaCha {
                 cipher: Box::new(XChaCha20Poly1305::new(key.master().into())),
                 prefix: *file_random,
-            },
+            }),
             Algorithm::Aes256Gcm => {
                 // The subkey is wiped when `subkey` goes out of scope at the
                 // end of this block; the cipher keeps only its expanded form.
-                let subkey = derive_aes_entry_key(key.master(), file_random, id);
-                FileCipher::Aes {
+                let subkey = derive_aes_entry_key(key.master(), file_random, id)?;
+                Ok(FileCipher::Aes {
                     cipher: Box::new(Aes256Gcm::new((&*subkey).into())),
-                }
+                })
             }
         }
     }
@@ -548,11 +552,23 @@ mod tests {
 
     #[test]
     fn aes_file_keys_depend_on_master_salt_and_id() {
-        let base = derive_aes_entry_key(&[1; 32], &[2; 16], &[3; 16]);
-        assert_eq!(*base, *derive_aes_entry_key(&[1; 32], &[2; 16], &[3; 16]));
-        assert_ne!(*base, *derive_aes_entry_key(&[9; 32], &[2; 16], &[3; 16]));
-        assert_ne!(*base, *derive_aes_entry_key(&[1; 32], &[9; 16], &[3; 16]));
-        assert_ne!(*base, *derive_aes_entry_key(&[1; 32], &[2; 16], &[9; 16]));
+        let base = derive_aes_entry_key(&[1; 32], &[2; 16], &[3; 16]).unwrap();
+        assert_eq!(
+            *base,
+            *derive_aes_entry_key(&[1; 32], &[2; 16], &[3; 16]).unwrap()
+        );
+        assert_ne!(
+            *base,
+            *derive_aes_entry_key(&[9; 32], &[2; 16], &[3; 16]).unwrap()
+        );
+        assert_ne!(
+            *base,
+            *derive_aes_entry_key(&[1; 32], &[9; 16], &[3; 16]).unwrap()
+        );
+        assert_ne!(
+            *base,
+            *derive_aes_entry_key(&[1; 32], &[2; 16], &[9; 16]).unwrap()
+        );
         // ...and the per-file key is never the master key itself.
         assert_ne!(*base, [1; 32]);
     }
@@ -560,7 +576,7 @@ mod tests {
     #[test]
     fn aes_nonce_is_four_zero_bytes_then_big_endian_index() {
         let key = VaultKey::new(Algorithm::Aes256Gcm, Zeroizing::new([1; 32]));
-        let fc = FileCipher::new(&key, &[0; 16], &[0; 16]);
+        let fc = FileCipher::new(&key, &[0; 16], &[0; 16]).unwrap();
         assert_eq!(fc.nonce(0), [0u8; 12]);
         assert_eq!(
             fc.nonce(0x0102_0304_0506_0708),
@@ -572,7 +588,7 @@ mod tests {
     fn nonces_never_repeat_within_a_file() {
         for alg in Algorithm::ALL {
             let key = VaultKey::new(alg, Zeroizing::new([1; 32]));
-            let fc = FileCipher::new(&key, &[5; 16], &[6; 16]);
+            let fc = FileCipher::new(&key, &[5; 16], &[6; 16]).unwrap();
             let mut seen = HashSet::new();
             for index in (0..10_000u64).chain([u64::MAX - 1, u64::MAX]) {
                 assert!(seen.insert(fc.nonce(index)), "{alg}: repeat at {index}");
@@ -595,8 +611,8 @@ mod tests {
             let (mut salt, mut id) = ([0u8; 16], [0u8; 16]);
             OsRng.fill_bytes(&mut salt);
             OsRng.fill_bytes(&mut id);
-            let subkey = derive_aes_entry_key(&master, &salt, &id);
-            let fc = FileCipher::new(&xkey, &id, &salt);
+            let subkey = derive_aes_entry_key(&master, &salt, &id).unwrap();
+            let fc = FileCipher::new(&xkey, &id, &salt).unwrap();
             for index in 0..16u64 {
                 assert!(pairs.insert((*subkey, index)));
                 // XChaCha: one key for the whole vault, so the nonce alone

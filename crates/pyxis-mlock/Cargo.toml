@@ -16,3 +16,10 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
+
+# This crate is the one place `unsafe` is allowed (mlock/VirtualLock), so
+# it does not inherit the workspace table; the same strictness lints apply.
+[lints.rust]
+unused_must_use = "deny"
+unused_imports = "deny"
+dead_code = "deny"

@@ -354,7 +354,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
               ? Video(
                   key: _videoWidgetKey,
                   controller: vc,
-                  controls: NoVideoControls,
+                  // `NoVideoControls` is an untyped `null` constant in
+                  // media_kit_video; the cast gives it the analyzer-visible
+                  // type the parameter expects.
+                  controls: NoVideoControls as VideoControlsBuilder?,
                 )
               : Stack(
                   fit: StackFit.expand,

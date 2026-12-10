@@ -166,7 +166,9 @@ impl Prefix {
             return None;
         }
         let algorithm = Algorithm::from_id(p[5])?;
-        let u32_at = |i: usize| u32::from_le_bytes(p[i..i + 4].try_into().unwrap());
+        // Fixed offsets in a fixed-size prefix: read the bytes explicitly so
+        // no conversion can fail.
+        let u32_at = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
         let kdf = KdfParams {
             mem_kib: u32_at(6),
             iterations: u32_at(10),
@@ -178,7 +180,7 @@ impl Prefix {
         Some(Prefix {
             algorithm,
             kdf,
-            salt: p[18..34].try_into().unwrap(),
+            salt: p[18..34].try_into().ok()?,
         })
     }
 
@@ -188,7 +190,10 @@ impl Prefix {
             .chain_update(AAD_LABEL)
             .chain_update(self.to_bytes())
             .finalize();
-        digest[..16].try_into().unwrap()
+        // SHA-256 output is always 32 bytes, so copying the first 16 is total.
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&digest[..16]);
+        id
     }
 
     /// Runs Argon2id and wraps the result as a key for the chunked stream.
@@ -266,7 +271,9 @@ fn looks_like_foreign_versioned_prefix(raw: &[u8; PREFIX_LEN]) -> bool {
     if Algorithm::from_id(raw[5]).is_none() {
         return false;
     }
-    let u32_at = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
+    // Fixed offsets in a fixed-size prefix: read the bytes explicitly so
+    // no conversion can fail.
+    let u32_at = |i: usize| u32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
     let kdf = KdfParams {
         mem_kib: u32_at(6),
         iterations: u32_at(10),

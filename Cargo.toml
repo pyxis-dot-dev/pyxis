@@ -17,6 +17,11 @@ opt-level = 3
 [workspace.lints.rust]
 # This project never needs `unsafe`; the compiler will refuse it.
 unsafe_code = "forbid"
+# Strict correctness: an ignored #[must_use] result, a leftover import, or
+# dead code is a build error, not a warning to triage.
+unused_must_use = "deny"
+unused_imports = "deny"
+dead_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -741,7 +741,7 @@ fn change_password(pw: &mut Passwords, dir: &Path, strength: Option<Strength>) -
         println!(
             "Strength:   {} ({})",
             s.label(),
-            describe_kdf(&new_header.kdf())
+            describe_kdf(&new_header.kdf()?)
         );
     }
     // Honest hint, in plain words: the password is only the lock on the
@@ -964,13 +964,15 @@ impl Passwords {
 /// is piped), so scripts and tests aren't affected.
 fn progress_bar(total: u64, label: &'static str) -> ProgressBar {
     let bar = ProgressBar::new(total);
-    bar.set_style(
-        ProgressStyle::with_template(
-            "{prefix} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
-        )
-        .expect("the progress template is valid")
-        .progress_chars("=> "),
-    );
+    // A rejected template is a programming bug caught on the first run;
+    // never crash a long encryption over cosmetics: fall back to the
+    // default style instead of panicking.
+    let style = ProgressStyle::with_template(
+        "{prefix} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+    )
+    .unwrap_or_else(|_| ProgressStyle::default_bar())
+    .progress_chars("=> ");
+    bar.set_style(style);
     bar.set_prefix(label);
     bar
 }
