@@ -642,28 +642,26 @@ impl AppService {
     /// Changes the open vault's password.
     pub fn change_password(
         &self,
-        current_password: String,
-        new_password: String,
+        current_password: Zeroizing<String>,
+        new_password: Zeroizing<String>,
         strength: Option<String>,
     ) -> Result<(), AppError> {
         let strength = match strength {
             Some(name) => Some(crate::strength::parse_strength(Some(&name))?),
             None => None,
         };
-        let current = Zeroizing::new(current_password);
-        let new = Zeroizing::new(new_password);
         self.ensure_not_rekeying()?;
-        if !pyxis_core::new_password_ok(new.as_bytes()) {
+        if !pyxis_core::new_password_ok(new_password.as_bytes()) {
             return Err(AppError::of(VaultError::PasswordTooShort));
         }
-        if *current == *new {
+        if *current_password == *new_password {
             return Err("The new password is the same as the current one.".into());
         }
         self.with_checked_session(|session| {
             let new_header = session
                 .container_change_password(
-                    current.as_bytes(),
-                    new.as_bytes(),
+                    current_password.as_bytes(),
+                    new_password.as_bytes(),
                     strength.map(|s| s.params()),
                 )
                 .map_err(|e| {
@@ -683,8 +681,7 @@ impl AppService {
     }
 
     /// Gives the vault a new master key and re-encrypts everything.
-    pub fn rekey_vault(&self, password: String) -> Result<RekeyResult, AppError> {
-        let password = Zeroizing::new(password);
+    pub fn rekey_vault(&self, password: Zeroizing<String>) -> Result<RekeyResult, AppError> {
         let session = self.current_session().ok_or_else(AppError::locked)?;
         session.require_mutable()?;
         if self.rekeying.swap(true, Ordering::SeqCst) {
@@ -886,15 +883,27 @@ mod tests {
     fn change_password_enforces_length_distinctness_and_current_password() {
         let (_dir, svc) = unlocked_panel_service();
         let short = svc
-            .change_password("current-pass-123".into(), "short".into(), None)
+            .change_password(
+                Zeroizing::new("current-pass-123".into()),
+                Zeroizing::new("short".into()),
+                None,
+            )
             .unwrap_err();
         assert_eq!(short.code, "invalid-input");
         let same = svc
-            .change_password("current-pass-123".into(), "current-pass-123".into(), None)
+            .change_password(
+                Zeroizing::new("current-pass-123".into()),
+                Zeroizing::new("current-pass-123".into()),
+                None,
+            )
             .unwrap_err();
         assert!(same.message.contains("same"), "{}", same.message);
         let wrong = svc
-            .change_password("wrong-pass-123".into(), "new-valid-pass-123".into(), None)
+            .change_password(
+                Zeroizing::new("wrong-pass-123".into()),
+                Zeroizing::new("new-valid-pass-123".into()),
+                None,
+            )
             .unwrap_err();
         assert_eq!(wrong.code, "wrong-password");
     }

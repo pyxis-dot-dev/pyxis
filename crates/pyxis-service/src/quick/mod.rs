@@ -236,12 +236,11 @@ impl AppService {
     /// Switches quick unlock on for the open vault.
     pub fn quick_enable(
         &self,
-        password: String,
+        password: Zeroizing<String>,
         preset: Option<String>,
         policy: Option<Policy>,
         auto_prompt: bool,
     ) -> Result<(), AppError> {
-        let password = Zeroizing::new(password);
         self.ensure_not_rekeying()?;
         let policy = resolve_policy(preset.as_deref(), policy)?;
         let session = self.current_session().ok_or_else(AppError::locked)?;
@@ -268,9 +267,8 @@ impl AppService {
         preset: Option<String>,
         policy: Option<Policy>,
         auto_prompt: bool,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
     ) -> Result<PolicyChange, AppError> {
-        let password = password.map(Zeroizing::new);
         self.ensure_not_rekeying()?;
         let policy = resolve_policy(preset.as_deref(), policy)?;
         let session = self.current_session().ok_or_else(AppError::locked)?;

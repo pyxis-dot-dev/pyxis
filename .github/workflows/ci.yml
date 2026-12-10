@@ -168,3 +168,24 @@ jobs:
 
       - name: cargo clippy pyxis-ffi library (Android, warnings are errors)
         run: cargo clippy --target aarch64-linux-android -p pyxis-ffi --lib -- -D warnings
+
+  semgrep:
+    name: Crypto static checks (Semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Semgrep (pinned)
+        run: |
+          pipx install semgrep==1.189.0
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run crypto tripwire rules
+        run: semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off

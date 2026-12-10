@@ -54,7 +54,8 @@ fn open(blob: &[u8], pw: &[u8]) -> Result<Vec<u8>, SingleFileError> {
 fn legacy(pw: &[u8], salt: [u8; SALT_LEN], data: &[u8]) -> Vec<u8> {
     let key = derive_key(pw, &salt).unwrap();
     let mut blob = salt.to_vec();
-    blob.extend_from_slice(&legacy_seal(&key, data));
+    let sealed = legacy_seal(&key, data);
+    blob.extend_from_slice(&sealed.expect("legacy seal"));
     blob
 }
 

@@ -21,6 +21,12 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 step "tests" cargo test --workspace
 
+if command -v semgrep >/dev/null 2>&1; then
+  step "semgrep" semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off
+else
+  echo -e "\n==> semgrep: skipped (semgrep not on PATH)"
+fi
+
 if command -v flutter >/dev/null 2>&1; then
   step "pyxis-ffi build" cargo build -p pyxis-ffi
   target_dir="${CARGO_TARGET_DIR:-$(pwd)/target}"

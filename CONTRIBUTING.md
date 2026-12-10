@@ -24,9 +24,13 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace            # includes all 15 laws in LAWS.md
 cargo build -p pyxis-ffi
+semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off  # crypto tripwires
 cd app && flutter analyze
 cd app && flutter test            # auto-detects ../target/debug/libpyxis_ffi.so (or set PYXIS_FFI_LIB)
 ```
+
+`./test.sh` runs the semgrep gate too when `semgrep` is on your `PATH` (install once with
+`pipx install semgrep`); CI always runs it, pinned to `semgrep==1.189.0`.
 
 `cargo test --workspace` runs the **15 property-test laws** across `crates/pyxis-core/src/laws.rs`
 (Laws 1–13 & 15) and `crates/pyxis-service/src/laws.rs` (Laws 11 & 14). For a longer soak before a
@@ -50,6 +54,11 @@ The workflows live in `.github/workflows/`:
     --debug`.
   - **Android Rust FFI check:** verifies `pyxis-core` and `pyxis-ffi` compile and pass Clippy
     (`-D warnings`) for `aarch64-linux-android` (blocking; see [docs/ANDROID.md](docs/ANDROID.md)).
+  - **Semgrep crypto tripwires (Linux):** runs the custom rules in `.semgrep/crypto.yml`
+    (pinned `semgrep==1.189.0`) with `--severity ERROR --error`, blocking on banned-primitive
+    use, literal/reused nonces, non-`OsRng` randomness, secret bytes returned unzeroized, raw
+    `String` passwords outside the FFI boundary, derived-`Debug` secret fields, non-constant-time
+    secret comparisons, and unwrapped AEAD results.
 - **`audit.yml`** runs `cargo audit --deny warnings` every week and whenever dependencies change.
   Accepted advisories live in `.cargo/audit.toml` (currently `ignore = []`). Never ignore an advisory
   for a crate Pyxis relies on directly without a documented, time-bounded justification.
@@ -101,6 +110,11 @@ For Android APK builds (sideload and Play Store flavors), see [docs/ANDROID.md](
 - **No real data:** never commit personal media, real passwords, or real vaults. Test passwords such
   as `correct horse battery` and `testpass1` are deliberately fake. New passwords require at least 8
   characters (`MIN_PASSWORD_CHARS`).
+- **Secret handling:** `pyxis-service` and `pyxis-core` never accept raw `String` passwords or
+  recovery keys — wrap them into `Zeroizing` at the `pyxis-ffi` boundary (`api.rs`/`dto.rs`, the
+  only place raw `String` may appear). Secret-bearing DTOs must never derive `Debug`; either write
+  a manual redacting `fmt::Debug` (`finish_non_exhaustive()`) or drop the impl entirely. Ephemeral
+  tokens are compared with `subtle::ConstantTimeEq`.
 - **Dependencies:** keep dependencies minimal, permissively licensed, and justified in a comment.
 - **Line endings:** `.gitattributes` stores and checks out text files with LF on every system; don't
   commit CRLF files.

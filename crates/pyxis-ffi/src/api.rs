@@ -7,6 +7,9 @@
 //!   with zero plaintext temporary files written to disk.
 //! - Every potentially slow operation runs off the Dart UI isolate via
 //!   `flutter_rust_bridge`'s worker pool.
+//! - `flutter_rust_bridge` delivers user-entered secrets (`password`,
+//!   `recovery_key`) as plain `String`/`Option<String>`; every entry point
+//!   here wraps them in `Zeroizing` immediately before calling `AppService`.
 
 use crate::dto::{
     FfiAddResult, FfiAppInfo, FfiArchiveInspection, FfiCapacityStatus, FfiCheckResult,
@@ -31,6 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use std::time::Instant;
+use zeroize::Zeroizing;
 
 /// Opaque Rust handle owning the [`AppService`] and all secret session state.
 #[frb(opaque)]
@@ -269,12 +273,14 @@ impl PyxisHandle {
         page_size: Option<u32>,
         page_count: Option<u32>,
     ) -> Result<(), FfiError> {
+        let password = Zeroizing::new(password);
         self.service
             .create_vault(password, algorithm, strength, page_size, page_count)
             .map_err(Into::into)
     }
 
     pub fn unlock(&self, password: String) -> Result<(), FfiError> {
+        let password = Zeroizing::new(password);
         self.service.unlock(password).map_err(Into::into)
     }
 
@@ -638,6 +644,7 @@ impl PyxisHandle {
         password: String,
         include_partial: bool,
     ) -> Result<FfiSalvageView, FfiError> {
+        let password = Zeroizing::new(password);
         self.service
             .recover_container(dest, password, include_partial)
             .map(Into::into)
@@ -650,12 +657,15 @@ impl PyxisHandle {
         new_password: String,
         strength: Option<String>,
     ) -> Result<(), FfiError> {
+        let current_password = Zeroizing::new(current_password);
+        let new_password = Zeroizing::new(new_password);
         self.service
             .change_password(current_password, new_password, strength)
             .map_err(Into::into)
     }
 
     pub fn rekey_vault(&self, password: String) -> Result<FfiRekeyResult, FfiError> {
+        let password = Zeroizing::new(password);
         self.service
             .rekey_vault(password)
             .map(Into::into)
@@ -689,6 +699,7 @@ impl PyxisHandle {
         policy: Option<FfiQuickPolicy>,
         auto_prompt: bool,
     ) -> Result<(), FfiError> {
+        let password = Zeroizing::new(password);
         self.service
             .quick_enable(password, preset, policy.map(Into::into), auto_prompt)
             .map_err(Into::into)
@@ -701,6 +712,7 @@ impl PyxisHandle {
         auto_prompt: bool,
         password: Option<String>,
     ) -> Result<FfiQuickPolicyChange, FfiError> {
+        let password = password.map(Zeroizing::new);
         self.service
             .quick_set_policy(preset, policy.map(Into::into), auto_prompt, password)
             .map(Into::into)
@@ -837,12 +849,15 @@ impl PyxisHandle {
     }
 
     pub fn generate_recovery_key(&self, current_password: String) -> Result<String, FfiError> {
+        let current_password = Zeroizing::new(current_password);
         self.service
             .generate_recovery_key(current_password)
+            .map(|s| (*s).clone())
             .map_err(Into::into)
     }
 
     pub fn remove_recovery_key(&self, current_password: String) -> Result<(), FfiError> {
+        let current_password = Zeroizing::new(current_password);
         self.service
             .remove_recovery_key(current_password)
             .map_err(Into::into)
@@ -855,6 +870,8 @@ impl PyxisHandle {
         keep_recovery: bool,
         use_pending_keyfile: bool,
     ) -> Result<(), FfiError> {
+        let recovery_key = Zeroizing::new(recovery_key);
+        let new_password = Zeroizing::new(new_password);
         self.service
             .unlock_with_recovery_key(
                 recovery_key,
@@ -870,6 +887,7 @@ impl PyxisHandle {
         current_password: String,
         attach_pending: bool,
     ) -> Result<(), FfiError> {
+        let current_password = Zeroizing::new(current_password);
         self.service
             .update_vault_keyfile(current_password, attach_pending)
             .map_err(Into::into)

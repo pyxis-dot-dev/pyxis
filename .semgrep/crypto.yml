@@ -1,0 +1,436 @@
+# Custom Semgrep rules for Pyxis' cryptography (crates/, Rust).
+#
+# These rules encode the invariants documented in the crypto modules:
+#   - crates/pyxis-core/src/cipher.rs   (AEADs, nonces, HKDF subkeys)
+#   - crates/pyxis-core/src/kdf.rs      (Argon2id presets and floors)
+#   - crates/pyxis-core/src/recovery.rs (recovery/keyfile secrets)
+#
+# Pyxis never implements crypto itself: every primitive comes from
+# RustCrypto (`chacha20poly1305`'s XChaCha20-Poly1305, `aes-gcm`'s
+# AES-256-GCM, `hkdf`, `sha2`, `argon2`), every key/nonce/salt comes from
+# `OsRng` or `getrandom`, secret buffers are `Zeroizing`, secret
+# comparisons use `subtle::ConstantTimeEq`, and key material must never
+# be printed via `Debug`.
+#
+# How to run:
+#   Full review scan:
+#     semgrep scan --config .semgrep/crypto.yml --metrics off
+#   CI tripwire gate (fails the build on any ERROR finding):
+#     semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off
+#
+# Rules come in two flavors:
+#
+#   Tripwires (severity ERROR, expect ZERO findings; any hit is a
+#   regression and fails CI):
+#     pyxis-banned-crypto-primitives      (no md5/sha1/des/rc4/ecb)
+#     pyxis-constant-nonce-in-aead-call   (no literal nonces in calls)
+#     pyxis-generate-nonce-without-osrng  (nonces only from OsRng)
+#     pyxis-insecure-rng-for-secrets      (no thread_rng/SmallRng/...)
+#     pyxis-key-function-returns-raw-bytes (secrets returned Zeroizing)
+#     pyxis-key-struct-derives-debug      (secret fields never printed
+#                                          via derived Debug; Zeroizing
+#                                          and LockedKey32 redact)
+#     pyxis-master-key-compared-with-eq   (master keys via ct_eq)
+#     pyxis-mac-tag-compared-with-eq      (tags via ct_eq)
+#     pyxis-aead-result-unwraped          (AEAD errors mapped, no panic)
+#     pyxis-password-held-in-plain-string (raw String secrets only at
+#                                          pyxis-ffi/src/{api,dto}.rs,
+#                                          wrapped into Zeroizing at once;
+#                                          enforced by the compiler since
+#                                          AppService only accepts
+#                                          Zeroizing<String>)
+#
+#   Review (WARNING/INFO, known-benign findings that need a human glance):
+#     pyxis-hardcoded-key-material        (known-answer tests, 13 hits)
+#     pyxis-weak-argon2-params            (cheap test settings, 9 hits)
+#     pyxis-nonce-from-slice-unchecked     (lib.rs + scratch.rs, 3 hits)
+#     pyxis-direct-aead-outside-core      (scratch.rs spill cache, 2 hits)
+#
+# Semgrep Rust pattern quirks learned while writing this (as of 1.189.0):
+#   - `...` works in argument lists, struct bodies and derive lists;
+#     `$$$` sequences do NOT parse in Rust params/array/struct literals.
+#   - fn-definition patterns need a body: `fn $F(...) { ... }`.
+#   - `use $CRATE::{...};` grouped imports do not parse.
+#   - derive lists containing a path item after Debug (e.g.
+#     #[derive(Debug, Clone, serde::Serialize)]) do not match; the only
+#     such struct in crates/ (import.rs FileProblem) has no secret fields.
+
+rules:
+  # ---------------------------------------------------------------- banned --
+  - id: pyxis-banned-crypto-primitives
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Banned cryptographic primitive. Pyxis only uses RustCrypto AEADs
+      (XChaCha20-Poly1305, AES-256-GCM), SHA-256, HKDF-SHA256 and Argon2id.
+      MD5, SHA-1, DES, RC4 and ECB mode are not allowed anywhere in crates/.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+    patterns:
+      - pattern-either:
+          - pattern: use $CRATE::$X;
+          - pattern: use $CRATE::*;
+          - pattern: use $CRATE;
+          - pattern: $CRATE::digest($DATA)
+          - pattern: $CRATE::new(...)
+          - pattern: $CRATE::$TYPE::digest($DATA)
+          - pattern: $CRATE::$TYPE::new(...)
+          - pattern: $CRATE::$TYPE::default()
+      - metavariable-regex:
+          metavariable: $CRATE
+          regex: (?i)^(md5|sha1|sha_1|sha-1|des|des3|tdes|rc4|ecb)$
+
+  # -------------------------------------------------------------- nonces --
+  # The big pitfall of AEAD (see cipher.rs module docs): reusing a
+  # (key, nonce) pair leaks plaintexts and, for AES-GCM, the auth key.
+  # XChaCha nonces are random per message; AES uses per-file HKDF subkeys
+  # with counter nonces built in cipher.rs. A zero nonce passed straight
+  # into a cipher call means someone skipped that machinery.
+  - id: pyxis-constant-nonce-in-aead-call
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Constant nonce passed directly to an AEAD encrypt/decrypt call.
+      Nonces must come from OsRng (XChaCha20) or from the per-file /
+      per-record key derivation in cipher.rs. A literal all-zero nonce in
+      a call is the nonce-reuse pitfall.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-324: Use of a Key Past its Expiration Date" # nearest CWE: nonce reuse
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+    pattern-either:
+      - pattern: $CIPHER.encrypt(&[0; $N], ...)
+      - pattern: $CIPHER.encrypt(&[0u8; $N], ...)
+      - pattern: $CIPHER.encrypt(&[0; $N].into(), ...)
+      - pattern: $CIPHER.encrypt(&[0u8; $N].into(), ...)
+      - pattern: $CIPHER.decrypt(&[0; $N], ...)
+      - pattern: $CIPHER.decrypt(&[0u8; $N], ...)
+      - pattern: $CIPHER.decrypt(&[0; $N].into(), ...)
+      - pattern: $CIPHER.decrypt(&[0u8; $N].into(), ...)
+
+  - id: pyxis-generate-nonce-without-osrng
+    languages: [rust]
+    severity: ERROR
+    message: >
+      generate_nonce called with something other than OsRng. Nonces must
+      come from the operating system's random source; a seeded or
+      deterministic RNG can produce repeated nonces.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+    patterns:
+      - pattern: XChaCha20Poly1305::generate_nonce($RNG)
+      - pattern-not: XChaCha20Poly1305::generate_nonce(&mut OsRng)
+      - pattern-not: XChaCha20Poly1305::generate_nonce(&OsRng)
+
+  # --------------------------------------------------------------- randomness --
+  - id: pyxis-insecure-rng-for-secrets
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Non-cryptographic RNG. Keys, nonces, salts, entry ids and recovery
+      material must come from OsRng (chacha20poly1305::aead::OsRng) or
+      getrandom::fill, the sources the rest of Pyxis uses.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-338: Use of Cryptographically Weak Pseudo-Random Number Generator (PRNG)"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+    pattern-either:
+      - pattern: rand::thread_rng()
+      - pattern: $X::thread_rng()
+      - pattern: rand::random(...)
+      - pattern: SmallRng::from_seed(...)
+      - pattern: SmallRng::seed_from_u64(...)
+      - pattern: StdRng::from_seed(...)
+      - pattern: StdRng::seed_from_u64(...)
+      - pattern: fastrand::$X(...)
+
+  # ---------------------------------------------------------------- keys --
+  - id: pyxis-hardcoded-key-material
+    languages: [rust]
+    severity: WARNING
+    message: >
+      Hardcoded byte array bound to a $K variable. Keys must be derived
+      (Argon2id from a password, HKDF from the master key) or generated
+      from OsRng. Known-answer tests inside #[cfg(test)] modules are the
+      only legitimate use.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-321: Use of Hard-coded Cryptographic Key"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+    patterns:
+      - pattern-either:
+          - pattern: let $K = [...];
+          - pattern: let mut $K = [...];
+          - pattern: let $K = [$V; $N];
+          - pattern: let mut $K = [$V; $N];
+      - metavariable-regex:
+          metavariable: $K
+          regex: (?i)^.*(key|kek|quk|secret|master|token).*$
+
+  - id: pyxis-key-function-returns-raw-bytes
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Function $NAME hands out secret bytes as a plain array/Vec. Derived
+      keys and secrets must be returned inside Zeroizing (see
+      derive_key_with_params / derive_aes_entry_key) so they are wiped
+      when dropped.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-244: Improper Clearing of Sensitive Information from Memory"
+      confidence: MEDIUM
+    paths:
+      include:
+        - "crates/**/*.rs"
+    patterns:
+      - pattern-either:
+          - pattern: fn $NAME(...) -> [u8; $LEN] { ... }
+          - pattern: fn $NAME(...) -> Result<[u8; $LEN], $E> { ... }
+          - pattern: fn $NAME(...) -> Vec<u8> { ... }
+          - pattern: fn $NAME(...) -> Result<Vec<u8>, $E> { ... }
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: (?i)^.*(key|kek|quk|secret|master).*$
+
+  # NOTE: semgrep's Rust parser does not match derive lists that contain a
+  # path item after Debug (e.g. #[derive(Debug, Clone, serde::Serialize)]);
+  # the one such struct in this codebase (import.rs FileProblem) has no
+  # secret-named fields, so the gap is accepted.
+  - id: pyxis-key-struct-derives-debug
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Field $FIELD of $NAME is secret-named and holds an unredacted type
+      ($TYPE) inside a #[derive(Debug)] struct. Plain String/[u8; N]/Vec<u8>
+      fields print raw secrets through format!("{:?}") or panic logs.
+      Either remove Debug completely (preferred for password DTOs like
+      FfiExtractRequest) or write a manual fmt::Debug impl using
+      finish_non_exhaustive() (like VaultKey, QuickBlob, RecoveryKey, and
+      PdfOpenResult).
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-532: Insertion of Sensitive Information into Log File"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+    patterns:
+      - pattern: |
+          #[derive(..., Debug, ...)]
+          struct $NAME { ..., $FIELD: $TYPE, ... }
+      - metavariable-regex:
+          metavariable: $FIELD
+          regex: (?i)^(master|key|keys|subkey|subkeys|kek|quk|secret|password|passphrase|token)$|^([a-z0-9]+_)+(key|keys|secret|password|passphrase|token|master|kek|quk)$
+      # Only unredacted types that carry secret bytes/chars. Zeroizing<T>
+      # (zeroize 1.9.1) and LockedKey32 redact in Debug; bool flags are safe.
+      - metavariable-regex:
+          metavariable: $TYPE
+          regex: '^(String|&str|Vec<u8>|Box<\[u8\]>|\[u8; [A-Za-z0-9_]+\]|Option<String>|Option<Vec<u8>>)$'
+
+  # ------------------------------------------------------- secret compares --
+  - id: pyxis-master-key-compared-with-eq
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Master-key bytes compared with ==. Use subtle::ConstantTimeEq
+      (ct_eq) the way quick.rs does (bool::from(a.master().ct_eq(...)))
+      so the comparison time does not depend on the secret.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-208: Observable Timing Discrepancy"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+    pattern-either:
+      - pattern: $A.master() == $B
+      - pattern: $A == $B.master()
+
+  - id: pyxis-mac-tag-compared-with-eq
+    languages: [rust]
+    severity: ERROR
+    message: >
+      MAC/auth tag compared with == instead of subtle::ConstantTimeEq
+      (ct_eq). recovery.rs and the quick-unlock state compare tags with
+      ct_eq; a plain == leaks how many leading bytes match through timing.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-208: Observable Timing Discrepancy"
+      confidence: MEDIUM
+    paths:
+      include:
+        - "crates/**/*.rs"
+    patterns:
+      - pattern: $A == $B
+      - metavariable-regex:
+          metavariable: $A
+          regex: (?i)^(.*_)?(tag|mac|kek|quk|secret|master)$
+      - metavariable-regex:
+          metavariable: $B
+          regex: (?i)^(.*_)?(tag|mac|kek|quk|secret|master)$
+
+  # ------------------------------------------------------------------- kdf --
+  - id: pyxis-weak-argon2-params
+    languages: [rust]
+    severity: WARNING
+    message: >
+      Argon2id memory $MEM KiB is below the 19456 KiB (19 MiB) OWASP
+      minimum that KdfParams floors enforce for new vaults
+      (MIN_NEW_MEM_KIB). Cheap literals are expected inside #[cfg(test)]
+      code (laws.rs and unit tests use 64 KiB on purpose); anywhere else
+      this weakens every password guess.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-916: Use of Password Hash With Insufficient Computational Effort"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+    patterns:
+      - pattern: "KdfParams { mem_kib: $MEM, iterations: $I, parallelism: $P }"
+      - metavariable-regex:
+          metavariable: $MEM
+          regex: ^[0-9]+$
+      - metavariable-comparison:
+          comparison: int($MEM) < 19456
+
+  # ------------------------------------------------------- panic paths --
+  # Decrypt paths face hostile files: a panic on bad input is a crash
+  # (and a stack trace with possible context). Encrypt paths should not
+  # panic either; cipher.rs deliberately maps errors to Result.
+  - id: pyxis-aead-result-unwraped
+    languages: [rust]
+    severity: ERROR
+    message: >
+      AEAD encrypt/decrypt result unwrapped in place. Tampered input must
+      produce an error (map_err), not a panic. Seal/open helpers in
+      cipher.rs and lib.rs's decrypt already do this; check the context
+      of this call.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-248: Uncaught Exception"
+      confidence: MEDIUM
+    paths:
+      include:
+        - "crates/**/*.rs"
+    pattern-either:
+      - pattern: $CIPHER.encrypt($N, $M).unwrap()
+      - pattern: $CIPHER.encrypt($N, $M).expect($MSG)
+      - pattern: $CIPHER.decrypt($N, $M).unwrap()
+      - pattern: $CIPHER.decrypt($N, $M).expect($MSG)
+
+  - id: pyxis-nonce-from-slice-unchecked
+    languages: [rust]
+    severity: INFO
+    message: >
+      from_slice panics when the slice has the wrong length. Verify a
+      length check runs before this (the way lib.rs checks
+      data.len() < NONCE_LEN + TAG_LEN first).
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      confidence: MEDIUM
+    paths:
+      include:
+        - "crates/**/*.rs"
+    pattern-either:
+      - pattern: XNonce::from_slice($X)
+      - pattern: Nonce::from_slice($X)
+      - pattern: Key::from_slice($X)
+      - pattern: Tag::from_slice($X)
+
+  # ------------------------------------------------------------- passwords --
+  # A String cannot be zeroized on drop, so password bytes may linger in
+  # the heap. The FFI boundary takes String by necessity (Dart/JNI);
+  # core code passes &[u8] / Zeroizing. Keep new String passwords out of
+  # non-FFI code, and move them into Zeroizing as early as possible.
+  - id: pyxis-password-held-in-plain-string
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Secret ($P) held as a plain String/Option<String> outside the FFI
+      boundary. Strings are not zeroized on drop. Accept Zeroizing<String>,
+      Option<Zeroizing<String>>, or &[u8] in pyxis-service and pyxis-core;
+      only pyxis-ffi/src/api.rs and dto.rs may receive raw String from FRB
+      and must wrap it in Zeroizing immediately.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-244: Improper Clearing of Sensitive Information from Memory"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+      exclude:
+        - "crates/pyxis-ffi/src/api.rs"
+        - "crates/pyxis-ffi/src/dto.rs"
+        - "**/frb_generated.rs"
+    patterns:
+      - pattern-either:
+          - pattern: "fn $F(..., $P: String, ...) { ... }"
+          - pattern: "fn $F(..., $P: Option<String>, ...) { ... }"
+          - pattern: "struct $S { ..., $P: String, ... }"
+          - pattern: "struct $S { ..., pub $P: String, ... }"
+          - pattern: "struct $S { ..., $P: Option<String>, ... }"
+          - pattern: "struct $S { ..., pub $P: Option<String>, ... }"
+      - metavariable-regex:
+          metavariable: $P
+          regex: (?i)^.*(password|passphrase|recovery_key).*$
+
+  # ---------------------------------------------------------- architecture --
+  # All vault entry crypto goes through pyxis-core's cipher wrappers so
+  # the nonce/key-derivation rules stay in one reviewed place. Code
+  # outside pyxis-core that builds an AEAD directly (e.g. the archive
+  # spill cache in scratch.rs) needs its own careful review: fresh key
+  # from getrandom, random or derived nonces, AAD binding, zeroize.
+  - id: pyxis-direct-aead-outside-core
+    languages: [rust]
+    severity: INFO
+    message: >
+      Direct AEAD construction outside pyxis-core. Prefer the wrappers
+      (seal_once/open_once/FileCipher, lib.rs encrypt/decrypt). If this
+      is a deliberate second AEAD user, re-check: fresh OsRng/getrandom
+      key, never-repeating nonces, AAD that binds location/context, and
+      Zeroizing key material (compare scratch.rs).
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      confidence: LOW
+    paths:
+      include:
+        - "crates/**/*.rs"
+      exclude:
+        - "crates/pyxis-core/**"
+    pattern-either:
+      - pattern: XChaCha20Poly1305::new(...)
+      - pattern: Aes256Gcm::new(...)
+      - pattern: XChaCha20Poly1305::generate_nonce(...)

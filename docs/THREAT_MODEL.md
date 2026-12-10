@@ -205,6 +205,15 @@ it can, but cannot guarantee it:
   protect against OS hibernation images, crash dumps, root/debugger memory inspection, or unlocked
   file/media buffers in Rust/Dart/GPU RAM. Use full-disk encryption (including swap) for real
   protection.
+* **Passwords & recovery keys across FFI:** `flutter_rust_bridge` delivers user-entered passwords
+  and recovery keys from Dart as plain `String`/`Option<String>`;
+  `crates/pyxis-ffi/src/api.rs` and `dto.rs` wrap them immediately into `Zeroizing<String>` before
+  passing them into `pyxis-service`, which never accepts raw `String` secrets on input or output.
+  Raw FFI password request DTOs do not implement `Debug` or `Clone`; ephemeral
+  session/confirmation tokens redact `Debug` via `finish_non_exhaustive()`, are stored in
+  `Zeroizing<String>`, and are compared in constant time (`subtle::ConstantTimeEq`). **Honest
+  limit:** Dart strings live on the Dart VM heap until garbage-collected and cannot be
+  deterministically wiped from Dart.
 * **Auto-clearing clipboard (30 s):** copying a Recovery Key or using the Text/Markdown editor's
   **Copy (auto-clears in 30s)** action schedules a 30-second countdown (`SecureClipboardController`)
   and immediately clears the clipboard on vault Lock (only if the clipboard still holds the exact

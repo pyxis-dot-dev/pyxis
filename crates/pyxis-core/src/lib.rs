@@ -135,18 +135,19 @@ pub fn derive_key(
 }
 
 /// Encrypts `plaintext` and returns nonce + ciphertext as one blob.
-pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+/// Returns `None` if the AEAD rejects the input (e.g. plaintext exceeding
+/// the ChaCha20 32-bit block-counter limit); like `decrypt` below, this
+/// never panics.
+pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Option<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(key.into());
     // A fresh random nonce every single time. Never reuse one with the same key.
     let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let ciphertext = cipher
-        .encrypt(&nonce, plaintext)
-        .expect("encryption failed");
+    let ciphertext = cipher.encrypt(&nonce, plaintext).ok()?;
 
     let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ciphertext);
-    out
+    Some(out)
 }
 
 /// Returns None if the data is too short, the key is wrong, or it was tampered with.
@@ -194,14 +195,14 @@ mod tests {
     #[test]
     fn round_trip() {
         let key = [7u8; 32];
-        let blob = encrypt(&key, b"hello vault");
+        let blob = encrypt(&key, b"hello vault").unwrap();
         assert_eq!(decrypt(&key, &blob).unwrap(), b"hello vault");
     }
 
     #[test]
     fn empty_plaintext_round_trips() {
         let key = [7u8; 32];
-        let blob = encrypt(&key, b"");
+        let blob = encrypt(&key, b"").unwrap();
         assert_eq!(blob.len(), NONCE_LEN + TAG_LEN);
         assert_eq!(decrypt(&key, &blob).unwrap(), b"");
     }
@@ -209,7 +210,7 @@ mod tests {
     #[test]
     fn tampering_is_detected() {
         let key = [7u8; 32];
-        let mut blob = encrypt(&key, b"hello vault");
+        let mut blob = encrypt(&key, b"hello vault").unwrap();
         let last = blob.len() - 1;
         blob[last] ^= 1; // flip one bit
         assert!(decrypt(&key, &blob).is_none());
@@ -217,7 +218,7 @@ mod tests {
 
     #[test]
     fn wrong_key_fails() {
-        let blob = encrypt(&[7u8; 32], b"hello vault");
+        let blob = encrypt(&[7u8; 32], b"hello vault").unwrap();
         assert!(decrypt(&[8u8; 32], &blob).is_none());
     }
 
@@ -229,8 +230,8 @@ mod tests {
     #[test]
     fn nonces_are_never_reused() {
         let key = [7u8; 32];
-        let a = encrypt(&key, b"same message");
-        let b = encrypt(&key, b"same message");
+        let a = encrypt(&key, b"same message").unwrap();
+        let b = encrypt(&key, b"same message").unwrap();
         assert_ne!(a[..NONCE_LEN], b[..NONCE_LEN]);
         assert_ne!(a, b);
     }
@@ -260,7 +261,7 @@ mod tests {
     fn password_round_trip_and_wrong_password() {
         let salt = generate_salt();
         let key = derive_key_with_params(b"correct horse", &salt, &CHEAP_KDF).unwrap();
-        let blob = encrypt(&key, b"secret photo bytes");
+        let blob = encrypt(&key, b"secret photo bytes").unwrap();
 
         // Right password: we get the data back.
         let key_again = derive_key_with_params(b"correct horse", &salt, &CHEAP_KDF).unwrap();
@@ -277,7 +278,7 @@ mod tests {
         let salt = [9u8; SALT_LEN];
         let key = derive_key(b"legacy pw", &salt).unwrap();
         let mut blob = salt.to_vec();
-        blob.extend_from_slice(&encrypt(&key, b"file contents"));
+        blob.extend_from_slice(&encrypt(&key, b"file contents").unwrap());
         assert_eq!(
             &**decrypt_with_password(b"legacy pw", &blob).unwrap(),
             b"file contents"

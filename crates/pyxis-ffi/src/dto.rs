@@ -34,6 +34,7 @@ use pyxis_service::{
     AddResult, EntryInfo, EntryList, FolderInfo, GrowPendingView, MoveResult, PendingView,
     TagCount, VaultEntry, VaultInfo,
 };
+use std::fmt;
 
 #[derive(Debug, Clone)]
 pub struct FfiError {
@@ -352,12 +353,22 @@ impl From<DeleteReport> for FfiDeleteReport {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FfiPendingView {
     pub token: String,
     pub files: u64,
     pub bytes: u64,
     pub mode: Option<String>,
+}
+
+impl fmt::Debug for FfiPendingView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiPendingView")
+            .field("files", &self.files)
+            .field("bytes", &self.bytes)
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl From<PendingView> for FfiPendingView {
@@ -371,7 +382,7 @@ impl From<PendingView> for FfiPendingView {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FfiGrowPendingView {
     pub token: String,
     pub current_pages: u32,
@@ -380,6 +391,19 @@ pub struct FfiGrowPendingView {
     pub proposed_bytes: u64,
     pub extra_bytes: u64,
     pub available_bytes: Option<u64>,
+}
+
+impl fmt::Debug for FfiGrowPendingView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiGrowPendingView")
+            .field("current_pages", &self.current_pages)
+            .field("proposed_pages", &self.proposed_pages)
+            .field("current_bytes", &self.current_bytes)
+            .field("proposed_bytes", &self.proposed_bytes)
+            .field("extra_bytes", &self.extra_bytes)
+            .field("available_bytes", &self.available_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl From<GrowPendingView> for FfiGrowPendingView {
@@ -1360,7 +1384,9 @@ impl From<ArchiveInspection> for FfiArchiveInspection {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Request to extract an in-vault archive. Intentionally does not implement
+/// `Debug` or `Clone` so the raw FFI `password` string cannot be formatted
+/// into logs or duplicated on the heap before `From` wraps it in `Zeroizing`.
 pub struct FfiExtractRequest {
     pub entry_id: String,
     pub dest_folder: String,
@@ -1410,7 +1436,9 @@ impl From<ExtractResult> for FfiExtractResult {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Request to create an in-vault archive. Intentionally does not implement
+/// `Debug` or `Clone` so the raw FFI `password` string cannot be formatted
+/// into logs or duplicated on the heap before `From` wraps it in `Zeroizing`.
 pub struct FfiCreateArchiveRequest {
     pub items: Vec<FfiItemRef>,
     pub dest_folder: String,
@@ -1481,13 +1509,24 @@ impl From<PdfPageSize> for FfiPdfPageSize {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FfiPdfOpenResult {
     pub doc_token: Option<String>,
     pub page_count: u32,
     pub pages: Vec<FfiPdfPageSize>,
     pub encrypted: bool,
     pub password_required: bool,
+}
+
+impl fmt::Debug for FfiPdfOpenResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiPdfOpenResult")
+            .field("page_count", &self.page_count)
+            .field("pages", &self.pages)
+            .field("encrypted", &self.encrypted)
+            .field("password_required", &self.password_required)
+            .finish_non_exhaustive()
+    }
 }
 
 impl From<PdfOpenResult> for FfiPdfOpenResult {
@@ -1516,5 +1555,98 @@ impl From<PdfSearchHit> for FfiPdfSearchHit {
             match_count: v.match_count,
             snippet: v.snippet,
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn pending_view_debug_never_prints_token() {
+        let secret = "pending-token-must-not-print";
+        let view = FfiPendingView {
+            token: secret.into(),
+            files: 3,
+            bytes: 4096,
+            mode: Some("delete".into()),
+        };
+        let shown = format!("{view:?}");
+        assert!(!shown.contains(secret), "token leaked: {shown}");
+        assert!(shown.contains("files: 3"));
+        assert!(shown.contains("4096"));
+        assert!(shown.contains(".."));
+    }
+
+    #[test]
+    fn grow_pending_view_debug_never_prints_token() {
+        let secret = "grow-token-must-not-print";
+        let view = FfiGrowPendingView {
+            token: secret.into(),
+            current_pages: 16,
+            proposed_pages: 32,
+            current_bytes: 1024,
+            proposed_bytes: 2048,
+            extra_bytes: 1024,
+            available_bytes: Some(9999),
+        };
+        let shown = format!("{view:?}");
+        assert!(!shown.contains(secret), "token leaked: {shown}");
+        assert!(shown.contains("proposed_pages: 32"));
+        assert!(shown.contains(".."));
+    }
+
+    #[test]
+    fn add_result_debug_never_prints_nested_tokens() {
+        let s1 = "nested-pending-tok-aaa";
+        let s2 = "nested-grow-tok-bbb";
+        let res = FfiAddResult {
+            added: 1,
+            errors: vec![],
+            cancelled: false,
+            wipe: None,
+            pending: Some(FfiPendingView {
+                token: s1.into(),
+                files: 1,
+                bytes: 10,
+                mode: None,
+            }),
+            pending_grow: Some(FfiGrowPendingView {
+                token: s2.into(),
+                current_pages: 4,
+                proposed_pages: 8,
+                current_bytes: 40,
+                proposed_bytes: 80,
+                extra_bytes: 40,
+                available_bytes: None,
+            }),
+            deleted: None,
+            problems: vec![],
+            needs_growth: true,
+        };
+        let shown = format!("{res:?}");
+        assert!(!shown.contains(s1), "pending token leaked: {shown}");
+        assert!(!shown.contains(s2), "grow token leaked: {shown}");
+        assert!(shown.contains("needs_growth: true"));
+    }
+
+    #[test]
+    fn pdf_open_result_debug_never_prints_doc_token() {
+        let secret = "pdf-doc-token-secret-xyz";
+        let res = FfiPdfOpenResult {
+            doc_token: Some(secret.into()),
+            page_count: 12,
+            pages: vec![FfiPdfPageSize {
+                width_pt: 612.0,
+                height_pt: 792.0,
+            }],
+            encrypted: true,
+            password_required: false,
+        };
+        let shown = format!("{res:?}");
+        assert!(!shown.contains(secret), "doc_token leaked: {shown}");
+        assert!(shown.contains("page_count: 12"));
+        assert!(shown.contains("encrypted: true"));
+        assert!(shown.contains(".."));
     }
 }

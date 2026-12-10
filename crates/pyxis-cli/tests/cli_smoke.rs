@@ -336,7 +336,7 @@ fn single_files_from_older_versions_still_decrypt() {
     let salt = [3u8; pyxis_core::SALT_LEN];
     let key = pyxis_core::derive_key(b"pw", &salt).unwrap();
     let mut blob = salt.to_vec();
-    blob.extend_from_slice(&pyxis_core::encrypt(&key, b"old secret"));
+    blob.extend_from_slice(&pyxis_core::encrypt(&key, b"old secret").unwrap());
     let enc = tmp.join("old.bin");
     fs::write(&enc, &blob).unwrap();
 

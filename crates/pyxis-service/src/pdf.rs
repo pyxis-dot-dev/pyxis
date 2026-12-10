@@ -33,10 +33,12 @@ use pyxis_core::problem::Problem;
 use pyxis_core::store;
 use pyxis_core::vault::EntryId;
 use serde::Serialize;
+use std::fmt;
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 /// Maximum decrypted PDF size kept in RAM when opened in the viewer on desktop (512 MiB).
@@ -130,7 +132,7 @@ pub struct PdfPageSize {
 }
 
 /// Result of opening a PDF entry inside the vault.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfOpenResult {
     /// Ephemeral random token identifying the open in-RAM PDF session.
@@ -140,6 +142,17 @@ pub struct PdfOpenResult {
     pub pages: Vec<PdfPageSize>,
     pub encrypted: bool,
     pub password_required: bool,
+}
+
+impl fmt::Debug for PdfOpenResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PdfOpenResult")
+            .field("page_count", &self.page_count)
+            .field("pages", &self.pages)
+            .field("encrypted", &self.encrypted)
+            .field("password_required", &self.password_required)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One rendered PDF page encoded as PNG bytes ready for display.
@@ -166,7 +179,7 @@ pub struct PdfSearchHit {
 /// Active decrypted PDF held inside [`Session`]. Dropped and zeroized on
 /// `close_pdf`, opening a different PDF, or vault Lock.
 pub struct ActivePdfSession {
-    pub doc_token: String,
+    pub doc_token: Zeroizing<String>,
     pub entry_id: EntryId,
     pdf: Pdf,
     pages: Vec<PdfPageSize>,
@@ -550,7 +563,7 @@ impl AppService {
         let encrypted = has_user_pw;
 
         let active = Arc::new(ActivePdfSession {
-            doc_token: doc_token.clone(),
+            doc_token: Zeroizing::new(doc_token.clone()),
             entry_id: id,
             pdf,
             pages: pages.clone(),
@@ -735,7 +748,9 @@ impl AppService {
         };
         let mut slot = crate::guard(&session.active_pdf);
         let should_clear = match (slot.as_ref(), doc_token) {
-            (Some(active), Some(tok)) => active.doc_token == tok,
+            (Some(active), Some(tok)) => {
+                bool::from(active.doc_token.as_bytes().ct_eq(tok.as_bytes()))
+            }
             (Some(_), None) => true,
             (None, _) => false,
         };
@@ -751,7 +766,9 @@ fn get_active_pdf(session: &Session, doc_token: &str) -> Result<Arc<ActivePdfSes
     }
     let slot = crate::guard(&session.active_pdf);
     match slot.as_ref() {
-        Some(active) if active.doc_token == doc_token => Ok(Arc::clone(active)),
+        Some(active) if bool::from(active.doc_token.as_bytes().ct_eq(doc_token.as_bytes())) => {
+            Ok(Arc::clone(active))
+        }
         _ => Err(AppError::with(
             Problem::NotFound,
             "The PDF document is no longer open.",
@@ -1187,5 +1204,25 @@ mod tests {
         assert!(check_pdf_memory_budget(400 * 1024 * 1024, Some(928 * 1024)).is_ok());
         let err = check_pdf_memory_budget(400 * 1024 * 1024, Some(512 * 1024)).unwrap_err();
         assert_eq!(err.code, "not-enough-memory");
+    }
+
+    #[test]
+    fn pdf_open_result_debug_never_prints_doc_token() {
+        let secret = "svc-pdf-token-secret-777";
+        let res = PdfOpenResult {
+            doc_token: Some(secret.into()),
+            page_count: 5,
+            pages: vec![PdfPageSize {
+                width_pt: 595.0,
+                height_pt: 842.0,
+            }],
+            encrypted: true,
+            password_required: false,
+        };
+        let shown = format!("{res:?}");
+        assert!(!shown.contains(secret), "doc_token leaked: {shown}");
+        assert!(shown.contains("page_count: 5"));
+        assert!(shown.contains("encrypted: true"));
+        assert!(shown.contains(".."));
     }
 }

@@ -150,46 +150,45 @@ impl AppService {
     /// keyfile digest if the vault has Keyfile 2FA enabled). Returns the
     /// formatted `PYXIS-XXXX-...` string ONCE; Pyxis never persists it in
     /// plaintext.
-    pub fn generate_recovery_key(&self, current_password: String) -> Result<String, AppError> {
-        let current = Zeroizing::new(current_password);
+    pub fn generate_recovery_key(
+        &self,
+        current_password: Zeroizing<String>,
+    ) -> Result<Zeroizing<String>, AppError> {
         self.ensure_not_rekeying()?;
         self.with_checked_session(|session| {
             session.require_mutable()?;
             let header = store::read_header(&session.dir).map_err(AppError::of)?;
             let active_kf = session.current_keyfile_digest();
-            vault::unlock_with_keyfile(&header, current.as_bytes(), active_kf.as_deref()).map_err(
-                |e| match e {
+            vault::unlock_with_keyfile(&header, current_password.as_bytes(), active_kf.as_deref())
+                .map_err(|e| match e {
                     VaultError::WrongPasswordOrCorrupted => {
                         AppError::with(Problem::WrongPassword, "The current password is wrong.")
                     }
                     other => AppError::of(other),
-                },
-            )?;
+                })?;
             let (new_header, rec_key) =
                 vault::add_recovery_slot(&header, &session.key).map_err(AppError::of)?;
             session.container_write_updated_header(&new_header)?;
             session.header_rewritten(new_header.to_bytes());
             self.quick_on_password_changed(&session.dir);
-            Ok(rec_key.to_formatted().to_string())
+            Ok(rec_key.to_formatted())
         })
     }
 
     /// Removes the Recovery Key slot (Key Slot Type 2) from the unlocked vault.
-    pub fn remove_recovery_key(&self, current_password: String) -> Result<(), AppError> {
-        let current = Zeroizing::new(current_password);
+    pub fn remove_recovery_key(&self, current_password: Zeroizing<String>) -> Result<(), AppError> {
         self.ensure_not_rekeying()?;
         self.with_checked_session(|session| {
             session.require_mutable()?;
             let header = store::read_header(&session.dir).map_err(AppError::of)?;
             let active_kf = session.current_keyfile_digest();
-            vault::unlock_with_keyfile(&header, current.as_bytes(), active_kf.as_deref()).map_err(
-                |e| match e {
+            vault::unlock_with_keyfile(&header, current_password.as_bytes(), active_kf.as_deref())
+                .map_err(|e| match e {
                     VaultError::WrongPasswordOrCorrupted => {
                         AppError::with(Problem::WrongPassword, "The current password is wrong.")
                     }
                     other => AppError::of(other),
-                },
-            )?;
+                })?;
             let new_header =
                 vault::remove_recovery_slot(&header, &session.key).map_err(AppError::of)?;
             session.container_write_updated_header(&new_header)?;
@@ -205,16 +204,14 @@ impl AppService {
     /// (`!keep_recovery`), and opens the unlocked session.
     pub fn unlock_with_recovery_key(
         &self,
-        recovery_key: String,
-        new_password: String,
+        recovery_key: Zeroizing<String>,
+        new_password: Zeroizing<String>,
         keep_recovery: bool,
         use_pending_keyfile: bool,
     ) -> Result<(), AppError> {
-        let rec_str = Zeroizing::new(recovery_key);
-        let new_pw = Zeroizing::new(new_password);
         self.ensure_not_rekeying()?;
-        let rec = RecoveryKey::parse(&rec_str).map_err(map_recovery_parse_err)?;
-        if !pyxis_core::new_password_ok(new_pw.as_bytes()) {
+        let rec = RecoveryKey::parse(&recovery_key).map_err(map_recovery_parse_err)?;
+        if !pyxis_core::new_password_ok(new_password.as_bytes()) {
             return Err(AppError::of(VaultError::PasswordTooShort));
         }
 
@@ -238,7 +235,7 @@ impl AppService {
         let (new_header, key) = vault::reset_password_with_recovery_key(
             &header,
             &rec,
-            new_pw.as_bytes(),
+            new_password.as_bytes(),
             new_kf.as_deref(),
             None,
             keep_recovery,
@@ -257,10 +254,9 @@ impl AppService {
     /// writable vault. Keeps the current password and master key.
     pub fn update_vault_keyfile(
         &self,
-        current_password: String,
+        current_password: Zeroizing<String>,
         attach_pending: bool,
     ) -> Result<(), AppError> {
-        let current = Zeroizing::new(current_password);
         self.ensure_not_rekeying()?;
         let next_kf = if attach_pending {
             let staged = guard(&self.pending_keyfile).clone().map(|(_, d)| d);
@@ -280,9 +276,9 @@ impl AppService {
             let old_kf = session.current_keyfile_digest();
             let new_header = session
                 .container_change_password_with_keyfile(
-                    current.as_bytes(),
+                    current_password.as_bytes(),
                     old_kf.as_deref(),
-                    current.as_bytes(),
+                    current_password.as_bytes(),
                     next_kf.as_deref(),
                     None,
                 )
@@ -332,7 +328,7 @@ mod tests {
         let kf_name = svc.set_pending_keyfile_path(kf_path.clone()).unwrap();
         assert_eq!(kf_name, "usb.key");
         svc.create_vault(
-            "correct horse battery".into(),
+            Zeroizing::new("correct horse battery".into()),
             None,
             Some("low".into()),
             Some(64 * 1024),
@@ -346,7 +342,7 @@ mod tests {
 
         // Generate Recovery Key while unlocked.
         let rec_formatted = svc
-            .generate_recovery_key("correct horse battery".into())
+            .generate_recovery_key(Zeroizing::new("correct horse battery".into()))
             .unwrap();
         assert!(rec_formatted.starts_with("PYXIS-"));
         assert!(svc.vault_details().unwrap().has_recovery_key);
@@ -358,28 +354,36 @@ mod tests {
         assert!(reopened_info.has_recovery_key);
 
         // Unlock without keyfile fails with keyfile-required.
-        let err = svc.unlock("correct horse battery".into()).unwrap_err();
+        let err = svc
+            .unlock(Zeroizing::new("correct horse battery".into()))
+            .unwrap_err();
         assert_eq!(err.code, "keyfile-required");
 
         // Unlock with wrong keyfile fails closed.
         svc.set_pending_keyfile_path(wrong_kf).unwrap();
-        assert!(svc.unlock("correct horse battery".into()).is_err());
+        assert!(
+            svc.unlock(Zeroizing::new("correct horse battery".into()))
+                .is_err()
+        );
 
         // Unlock with right keyfile succeeds.
         svc.set_pending_keyfile_path(kf_path).unwrap();
-        svc.unlock("correct horse battery".into()).unwrap();
+        svc.unlock(Zeroizing::new("correct horse battery".into()))
+            .unwrap();
 
         // Change password while unlocked works seamlessly (uses session's keyfile digest).
         svc.change_password(
-            "correct horse battery".into(),
-            "new strong passphrase".into(),
+            Zeroizing::new("correct horse battery".into()),
+            Zeroizing::new("new strong passphrase".into()),
             None,
         )
         .unwrap();
         assert!(svc.vault_details().unwrap().requires_keyfile);
 
         // Rekey preserves keyfile 2FA and revokes the recovery key slot.
-        let rk = svc.rekey_vault("new strong passphrase".into()).unwrap();
+        let rk = svc
+            .rekey_vault(Zeroizing::new("new strong passphrase".into()))
+            .unwrap();
         assert!(!rk.cancelled);
         let after_rk = svc.vault_details().unwrap();
         assert!(after_rk.requires_keyfile);
@@ -387,20 +391,30 @@ mod tests {
 
         // Re-create recovery key, lock, and perform emergency recovery (bypassing password + keyfile).
         let rec2 = svc
-            .generate_recovery_key("new strong passphrase".into())
+            .generate_recovery_key(Zeroizing::new("new strong passphrase".into()))
             .unwrap();
         svc.lock();
         svc.set_pending_folder(vault_dir).unwrap();
 
         // Old revoked recovery key must fail.
         assert!(
-            svc.unlock_with_recovery_key(rec_formatted, "emergency reset pw".into(), false, false,)
-                .is_err()
+            svc.unlock_with_recovery_key(
+                rec_formatted,
+                Zeroizing::new("emergency reset pw".into()),
+                false,
+                false,
+            )
+            .is_err()
         );
 
         // Active recovery key unlocks, sets new password, clears keyfile & recovery slot.
-        svc.unlock_with_recovery_key(rec2, "emergency reset pw".into(), false, false)
-            .unwrap();
+        svc.unlock_with_recovery_key(
+            rec2,
+            Zeroizing::new("emergency reset pw".into()),
+            false,
+            false,
+        )
+        .unwrap();
         let after_reset = svc.vault_details().unwrap();
         assert!(!after_reset.requires_keyfile);
         assert!(!after_reset.has_recovery_key);

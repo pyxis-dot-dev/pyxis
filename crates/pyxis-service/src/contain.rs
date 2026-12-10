@@ -839,11 +839,10 @@ impl AppService {
     pub fn recover_container(
         &self,
         dest: String,
-        password: String,
+        password: Zeroizing<String>,
         include_partial: bool,
     ) -> Result<SalvageView, AppError> {
         self.ensure_not_rekeying()?;
-        let password = Zeroizing::new(password);
         if !pyxis_core::new_password_ok(password.as_bytes()) {
             return Err(AppError::of(
                 pyxis_core::vault::VaultError::PasswordTooShort,

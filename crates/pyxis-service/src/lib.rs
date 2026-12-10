@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub mod archive;
@@ -498,7 +499,7 @@ pub struct PendingView {
 /// An import waiting for the user to confirm growing the container and/or
 /// "delete originals".
 pub(crate) struct PendingImport {
-    pub(crate) token: String,
+    pub(crate) token: Zeroizing<String>,
     pub(crate) at: std::time::Instant,
     pub(crate) plan: import::ImportPlan,
     pub(crate) delete: bool,
@@ -1360,13 +1361,12 @@ impl AppService {
     /// Turns the picked empty folder into a new vault and unlocks it.
     pub fn create_vault(
         &self,
-        password: String,
+        password: Zeroizing<String>,
         algorithm: Option<String>,
         strength: Option<String>,
         page_size: Option<u32>,
         page_count: Option<u32>,
     ) -> Result<(), AppError> {
-        let password = Zeroizing::new(password);
         let algorithm = parse_algorithm(algorithm.as_deref())?;
         let strength = strength::parse_strength(strength.as_deref())?;
         Platform::CURRENT.check_new_vault_strength(strength)?;
@@ -1428,8 +1428,7 @@ impl AppService {
     }
 
     /// Unlocks the picked vault folder with the password (and staged keyfile if required).
-    pub fn unlock(&self, password: String) -> Result<(), AppError> {
-        let password = Zeroizing::new(password);
+    pub fn unlock(&self, password: Zeroizing<String>) -> Result<(), AppError> {
         self.ensure_not_rekeying()?;
         let dir = guard(&self.pending).clone().ok_or("Pick a folder first.")?;
         self.check_vault_location(&dir)?;
@@ -1893,7 +1892,7 @@ impl AppService {
                 available_bytes: g.available_bytes,
             };
             *guard(&self.pending_import) = Some(PendingImport {
-                token,
+                token: Zeroizing::new(token),
                 at: std::time::Instant::now(),
                 plan,
                 delete,
@@ -1912,7 +1911,12 @@ impl AppService {
         let waiting = {
             let mut slot = guard(&self.pending_import);
             match slot.take() {
-                Some(p) if p.token == token && p.at.elapsed() < PENDING_IMPORT_VALID_FOR => p,
+                Some(p)
+                    if bool::from(p.token.as_bytes().ct_eq(token.as_bytes()))
+                        && p.at.elapsed() < PENDING_IMPORT_VALID_FOR =>
+                {
+                    p
+                }
                 other => {
                     *slot = other;
                     return Err(
@@ -1934,7 +1938,7 @@ impl AppService {
                 mode: waiting.delete.then_some("delete"),
             };
             *guard(&self.pending_import) = Some(PendingImport {
-                token,
+                token: Zeroizing::new(token),
                 at: std::time::Instant::now(),
                 plan: waiting.plan,
                 delete: waiting.delete,
@@ -1976,7 +1980,7 @@ impl AppService {
                 mode: delete.then_some("delete"),
             };
             *guard(&self.pending_import) = Some(PendingImport {
-                token,
+                token: Zeroizing::new(token),
                 at: std::time::Instant::now(),
                 plan,
                 delete,
@@ -2006,7 +2010,7 @@ impl AppService {
             let mut slot = guard(&self.pending_import);
             match slot.take() {
                 Some(p)
-                    if p.token == token
+                    if bool::from(p.token.as_bytes().ct_eq(token.as_bytes()))
                         && p.at.elapsed() < PENDING_IMPORT_VALID_FOR
                         && p.grow_to.is_none() =>
                 {
@@ -2035,7 +2039,10 @@ impl AppService {
 
     pub fn discard_import(&self, token: &str) {
         let mut waiting = guard(&self.pending_import);
-        if waiting.as_ref().is_some_and(|p| p.token == token) {
+        if waiting
+            .as_ref()
+            .is_some_and(|p| bool::from(p.token.as_bytes().ct_eq(token.as_bytes())))
+        {
             *waiting = None;
         }
     }
