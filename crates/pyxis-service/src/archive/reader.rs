@@ -76,7 +76,7 @@ impl VaultEntryReader {
             return Ok(0);
         }
         let want = (self.size - self.pos).min(READ_AHEAD_BYTES as u64);
-        let chunk = self
+        let mut chunk = self
             .session
             .container_read_range(&self.id, self.pos, want)
             .map_err(|e| io::Error::other(e.message))?;
@@ -84,7 +84,9 @@ impl VaultEntryReader {
         let got = chunk.len();
         self.buf_start = self.pos;
         self.buf_len = got;
-        *self.buf = chunk;
+        // Move the decrypted Vec out of its wrapper (which then wipes
+        // only its now-empty replacement): no plaintext copy.
+        *self.buf = std::mem::take(&mut *chunk);
         self.bytes_read.fetch_add(got as u64, Ordering::Relaxed);
         Ok(got)
     }

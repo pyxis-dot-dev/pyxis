@@ -776,7 +776,13 @@ impl PyxisHandle {
     // ---- In-vault text & Markdown editor -----------------------------------
 
     pub fn read_text_file(&self, entry_id: String) -> Result<String, FfiError> {
-        self.service.read_text_file(&entry_id).map_err(Into::into)
+        // The service holds the text in a Zeroizing; at this FFI boundary
+        // ownership must move into the plain String the bridge serializes
+        // (mem::take, not clone: no second unwiped copy).
+        self.service
+            .read_text_file(&entry_id)
+            .map(|mut s| std::mem::take(&mut *s))
+            .map_err(Into::into)
     }
 
     pub fn save_text_file(
@@ -784,8 +790,9 @@ impl PyxisHandle {
         entry_id: String,
         content: String,
     ) -> Result<FfiEntryInfo, FfiError> {
+        // Secret content enters Rust here: wrap it immediately.
         self.service
-            .save_text_file(&entry_id, content)
+            .save_text_file(&entry_id, Zeroizing::new(content))
             .map(Into::into)
             .map_err(Into::into)
     }
@@ -797,7 +804,7 @@ impl PyxisHandle {
         content: String,
     ) -> Result<FfiEntryInfo, FfiError> {
         self.service
-            .create_text_file(folder, file_name, content)
+            .create_text_file(folder, file_name, Zeroizing::new(content))
             .map(Into::into)
             .map_err(Into::into)
     }
@@ -850,9 +857,12 @@ impl PyxisHandle {
 
     pub fn generate_recovery_key(&self, current_password: String) -> Result<String, FfiError> {
         let current_password = Zeroizing::new(current_password);
+        // The 256-bit recovery key moves out of its Zeroizing here (the one
+        // place ownership must cross the bridge) instead of being cloned
+        // into a second, unwiped Rust-heap copy.
         self.service
             .generate_recovery_key(current_password)
-            .map(|s| (*s).clone())
+            .map(|mut s| std::mem::take(&mut *s))
             .map_err(Into::into)
     }
 
@@ -894,10 +904,12 @@ impl PyxisHandle {
     }
 }
 
-fn media_reply_to_bytes(reply: pyxis_service::media::Reply) -> Result<MediaBytes, FfiError> {
+fn media_reply_to_bytes(mut reply: pyxis_service::media::Reply) -> Result<MediaBytes, FfiError> {
     if reply.status == 200 {
+        // Ownership of the decrypted bytes crosses the bridge here; every
+        // Rust-side carrier up to this point was `Zeroizing`.
         return Ok(MediaBytes {
-            bytes: reply.body,
+            bytes: std::mem::take(&mut *reply.body),
             mime: reply.content_type.to_owned(),
         });
     }
@@ -912,7 +924,12 @@ fn media_reply_to_bytes(reply: pyxis_service::media::Reply) -> Result<MediaBytes
         503 => "busy",
         _ => "other",
     };
-    let message = String::from_utf8(reply.body).unwrap_or_else(|_| "Media request failed.".into());
+    // Error bodies are short static strings; read them without moving the
+    // buffer out of its wipe-on-drop wrapper.
+    let message = std::str::from_utf8(&reply.body)
+        .ok()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Media request failed.".into());
     Err(FfiError {
         code: code.into(),
         message,
@@ -1145,10 +1162,11 @@ mod tests {
     #[test]
     fn media_reply_to_bytes_maps_all_status_codes() {
         use pyxis_service::media::Reply;
+        use zeroize::Zeroizing;
         let ok = media_reply_to_bytes(Reply {
             status: 200,
             content_type: "image/png",
-            body: vec![1, 2, 3],
+            body: Zeroizing::new(vec![1, 2, 3]),
             headers: Vec::new(),
         })
         .unwrap();
@@ -1170,11 +1188,27 @@ mod tests {
             let err = media_reply_to_bytes(Reply {
                 status,
                 content_type: "text/plain",
-                body: b"err".to_vec(),
+                body: Zeroizing::new(b"err".to_vec()),
                 headers: Vec::new(),
             })
             .unwrap_err();
             assert_eq!(err.code, expected_code, "status {status}");
         }
+    }
+
+    /// `MediaBytes`'s `Debug` shows only the length and MIME type: never
+    /// the plaintext bytes.
+    #[test]
+    fn media_bytes_debug_never_prints_bytes() {
+        let m = MediaBytes {
+            bytes: vec![0xAB, 0xCD],
+            mime: "image/png".into(),
+        };
+        let dbg = format!("{m:?}");
+        assert!(dbg.contains("MediaBytes"));
+        assert!(dbg.contains("bytes_len"));
+        assert!(dbg.contains("image/png"));
+        assert!(!dbg.contains("171"), "must not print raw bytes");
+        assert!(!dbg.contains("ab"), "must not print raw bytes");
     }
 }

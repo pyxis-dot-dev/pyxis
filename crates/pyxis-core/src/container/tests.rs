@@ -103,6 +103,22 @@ fn write_abs(path: &Path, offset: u64, bytes: &[u8]) {
     file.write_all(bytes).unwrap();
 }
 
+/// Unix: a vault created by Pyxis (folder, `vault.pxc`, `vault.pxh`) is
+/// owner-only from the moment each inode appears, even in a permissively
+/// ACL'd parent (USB stick, network share, cloud-synced folder).
+#[cfg(unix)]
+#[test]
+fn created_vault_artifacts_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (_header, _key, _lock, _c) = create_at(&dir, Algorithm::XChaCha20Poly1305, PAGES);
+    let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_of(&dir), 0o700, "newly created vault folder");
+    assert_eq!(mode_of(&pxc(&dir)), 0o600, "vault.pxc");
+    assert_eq!(mode_of(&dir.join(store::HEADER_FILE)), 0o600, "vault.pxh");
+}
+
 #[cfg(unix)]
 fn assert_not_sparse(path: &Path, expected_len: u64) {
     use std::os::unix::fs::MetadataExt;
@@ -145,7 +161,7 @@ fn add_read_export_range_exact_length_both_algorithms() {
         let (header, _key, lock, mut c) = create_at(&dir, alg, PAGES);
         let small = b"hello container";
         let small_id = c.add(&lock, "notes/hello.txt", small).unwrap();
-        assert_eq!(c.read(&small_id).unwrap(), small);
+        assert_eq!(*c.read(&small_id).unwrap(), small);
 
         // 2000 bytes spans three 963-byte data rooms on a 1 KiB page.
         let mut big = vec![0u8; 2000];
@@ -155,11 +171,11 @@ fn add_read_export_range_exact_length_both_algorithms() {
         let big_id = c.add(&lock, "clips/span.bin", &big).unwrap();
         let got = c.read(&big_id).unwrap();
         assert_eq!(got.len(), 2000, "padding must not be returned");
-        assert_eq!(got, big);
+        assert_eq!(*got, big);
 
         let range = c.read_range(&big_id, 900, 200).unwrap();
-        assert_eq!(range, &big[900..1100]);
-        assert_eq!(c.read_range(&big_id, 2000, 10).unwrap(), b"");
+        assert_eq!(&*range, &big[900..1100]);
+        assert_eq!(*c.read_range(&big_id, 2000, 10).unwrap(), b"");
 
         let mut exported = Vec::new();
         let n = c.export(&big_id, &mut exported).unwrap();
@@ -176,7 +192,7 @@ fn add_read_export_range_exact_length_both_algorithms() {
 
         c.set_thumbnail(&lock, &big_id, b"thumb-bytes").unwrap();
         assert_eq!(
-            c.thumbnail(&big_id).unwrap().as_deref(),
+            c.thumbnail(&big_id).unwrap().as_ref().map(|v| v.as_slice()),
             Some(&b"thumb-bytes"[..])
         );
         let listed = c.list();
@@ -186,11 +202,11 @@ fn add_read_export_range_exact_length_both_algorithms() {
         drop(c);
         let key = unlock(&header, PW).unwrap();
         let mut c = Container::open(&dir, key, &lock).unwrap();
-        assert_eq!(c.read(&small_id).unwrap(), small);
-        assert_eq!(c.read(&big_id).unwrap(), big);
-        assert_eq!(c.read_range(&big_id, 900, 200).unwrap(), &big[900..1100]);
+        assert_eq!(*c.read(&small_id).unwrap(), small);
+        assert_eq!(*c.read(&big_id).unwrap(), big);
+        assert_eq!(*c.read_range(&big_id, 900, 200).unwrap(), &big[900..1100]);
         assert_eq!(
-            c.thumbnail(&big_id).unwrap().as_deref(),
+            c.thumbnail(&big_id).unwrap().as_ref().map(|v| v.as_slice()),
             Some(&b"thumb-bytes"[..])
         );
 
@@ -250,7 +266,7 @@ fn encrypted_index_hides_names_and_has_no_sidecars() {
         let key = unlock(&header, PW).unwrap();
         let c = Container::open(&dir, key, &lock).unwrap();
         assert_eq!(c.list().len(), 2);
-        assert_eq!(c.read(&id).unwrap(), b"payload-bytes");
+        assert_eq!(*c.read(&id).unwrap(), b"payload-bytes");
     }
 }
 
@@ -400,7 +416,7 @@ fn tamper_truncation_swap_and_replay_are_detected() {
             let key = unlock(&header, PW).unwrap();
             let opened = Container::open(&dir, key, &lock).unwrap();
             // The live file still reads (its own page was not changed)...
-            assert_eq!(opened.read(&id).unwrap(), b"kept-payload");
+            assert_eq!(*opened.read(&id).unwrap(), b"kept-payload");
         }
         // ...but using the replayed page as the live one fails: copy it over
         // page 0 after a reuse cycle below.
@@ -435,7 +451,7 @@ fn tamper_truncation_swap_and_replay_are_detected() {
         let old_page = read_abs(&path, data_offset(PAGE, 0), PAGE);
         c.delete(&lock, &id).unwrap();
         let id2 = c.add(&lock, "next.txt", b"next-payload").unwrap();
-        assert_eq!(c.read(&id2).unwrap(), b"next-payload");
+        assert_eq!(*c.read(&id2).unwrap(), b"next-payload");
         let new_pages = c.test_data_page_indexes(&id2);
         assert!(
             !new_pages.contains(&0),
@@ -447,7 +463,7 @@ fn tamper_truncation_swap_and_replay_are_detected() {
             let key = unlock(&header, PW).unwrap();
             let opened = Container::open(&dir, key, &lock).unwrap();
             assert_eq!(
-                opened.read(&id2).unwrap(),
+                *opened.read(&id2).unwrap(),
                 b"next-payload",
                 "a deleted file's page must not be reused while the older root still names it"
             );
@@ -491,7 +507,7 @@ fn one_unreadable_superblock_is_degraded_not_claimed_clean() {
             let key = unlock(&header, PW).unwrap();
             let opened = Container::open(&dir, key, &lock).unwrap();
             assert_eq!(opened.health(), SuperblockHealth::Degraded);
-            assert_eq!(opened.read(&id).unwrap(), b"data");
+            assert_eq!(*opened.read(&id).unwrap(), b"data");
         }
         // Both damaged: fail closed.
         patch(&path, slot_offset(PAGE, 1) + 50, |b| b[0] ^= 0xff);
@@ -522,20 +538,20 @@ fn interrupted_write_keeps_old_state_and_does_not_reuse_nonces() {
         ));
         assert!(matches!(err, ContainerError::SimulatedCrash));
         assert_eq!(c.list().len(), 1);
-        assert_eq!(c.read(&kept).unwrap(), b"keep-me");
+        assert_eq!(*c.read(&kept).unwrap(), b"keep-me");
         assert!(c.written_randoms().len() > before);
         assert_unique_randoms(c.written_randoms());
 
         // Retry on the same object: every new page write must pick a fresh R.
         let new_id = c.add(&lock, "new.txt", b"fresh-x").unwrap();
         assert_unique_randoms(c.written_randoms());
-        assert_eq!(c.read(&new_id).unwrap(), b"fresh-x");
-        assert_eq!(c.read(&kept).unwrap(), b"keep-me");
+        assert_eq!(*c.read(&new_id).unwrap(), b"fresh-x");
+        assert_eq!(*c.read(&kept).unwrap(), b"keep-me");
 
         let err = expect_err(c.delete_crashing(&lock, &new_id, CrashAt::BeforeSuperblock));
         assert!(matches!(err, ContainerError::SimulatedCrash));
         assert_eq!(c.list().len(), 2);
-        assert_eq!(c.read(&new_id).unwrap(), b"fresh-x");
+        assert_eq!(*c.read(&new_id).unwrap(), b"fresh-x");
 
         let err = expect_err(c.set_thumbnail_crashing(
             &lock,
@@ -550,8 +566,8 @@ fn interrupted_write_keeps_old_state_and_does_not_reuse_nonces() {
         let key = unlock(&header, PW).unwrap();
         let mut c = Container::open(&dir, key, &lock).unwrap();
         assert_eq!(c.list().len(), 2);
-        assert_eq!(c.read(&kept).unwrap(), b"keep-me");
-        assert_eq!(c.read(&new_id).unwrap(), b"fresh-x");
+        assert_eq!(*c.read(&kept).unwrap(), b"keep-me");
+        assert_eq!(*c.read(&new_id).unwrap(), b"fresh-x");
 
         // A crash then a fresh open (no retry on the crashed object) also
         // keeps the committed entries.
@@ -672,7 +688,7 @@ fn degraded_container_refuses_all_mutations() {
     let key = unlock(&header, PW).unwrap();
     let mut opened = Container::open(&dir, key, &lock).unwrap();
     assert_eq!(opened.health(), SuperblockHealth::Degraded);
-    assert_eq!(opened.read(&id).unwrap(), b"data");
+    assert_eq!(*opened.read(&id).unwrap(), b"data");
 
     assert!(matches!(
         opened.add(&lock, "nope.bin", b"x"),
@@ -717,7 +733,7 @@ fn degraded_container_refuses_all_mutations() {
     assert_eq!(opened.page_count(), 32);
     assert_eq!(opened.meta(&id).unwrap().0, "only.txt");
     assert_eq!(opened.thumbnail(&id).unwrap(), None);
-    assert_eq!(opened.read(&id).unwrap(), b"data");
+    assert_eq!(*opened.read(&id).unwrap(), b"data");
 }
 
 #[test]
@@ -794,7 +810,7 @@ fn torn_newer_root_after_later_commits_keeps_previous_generation() {
         assert_ne!(opened.health(), SuperblockHealth::Clean);
         let names: Vec<_> = opened.list().iter().map(|e| e.name.clone()).collect();
         assert_eq!(names, vec!["first.txt".to_string()]);
-        assert_eq!(opened.read(&first).unwrap(), b"one");
+        assert_eq!(*opened.read(&first).unwrap(), b"one");
         assert!(matches!(
             opened.read(&second),
             Err(ContainerError::NotFound)
@@ -830,8 +846,11 @@ fn repeated_add_delete_thumb_and_crashes_preserve_last_commit() {
         assert_eq!(c.health(), SuperblockHealth::Clean);
         let names: Vec<_> = c.list().iter().map(|e| e.name.clone()).collect();
         assert_eq!(names, vec!["a.txt".to_string()]);
-        assert_eq!(c.read(&a).unwrap(), b"aaa");
-        assert_eq!(c.thumbnail(&a).unwrap().as_deref(), Some(&b"thumb-a"[..]));
+        assert_eq!(*c.read(&a).unwrap(), b"aaa");
+        assert_eq!(
+            c.thumbnail(&a).unwrap().as_ref().map(|v| v.as_slice()),
+            Some(&b"thumb-a"[..])
+        );
         let c_id = c.add(&lock, "c.txt", b"ccc").unwrap();
         let err = expect_err(c.delete_crashing(&lock, &a, CrashAt::BeforeSuperblock));
         assert!(matches!(err, ContainerError::SimulatedCrash));
@@ -842,8 +861,8 @@ fn repeated_add_delete_thumb_and_crashes_preserve_last_commit() {
         let mut names: Vec<_> = opened.list().iter().map(|e| e.name.clone()).collect();
         names.sort();
         assert_eq!(names, vec!["a.txt".to_string(), "c.txt".to_string()]);
-        assert_eq!(opened.read(&a).unwrap(), b"aaa");
-        assert_eq!(opened.read(&c_id).unwrap(), b"ccc");
+        assert_eq!(*opened.read(&a).unwrap(), b"aaa");
+        assert_eq!(*opened.read(&c_id).unwrap(), b"ccc");
     }
 }
 
@@ -872,12 +891,12 @@ fn declared_length_mismatch_does_not_commit() {
             "{err}"
         );
         assert_eq!(c.list().len(), 1);
-        assert_eq!(c.read(&kept).unwrap(), b"keep-me");
+        assert_eq!(*c.read(&kept).unwrap(), b"keep-me");
         drop(c);
         let key = unlock(&header, PW).unwrap();
         let opened = Container::open(&dir, key, &lock).unwrap();
         assert_eq!(opened.list().len(), 1);
-        assert_eq!(opened.read(&kept).unwrap(), b"keep-me");
+        assert_eq!(*opened.read(&kept).unwrap(), b"keep-me");
         assert!(opened.list().iter().all(|e| e.name == "kept.txt"));
     }
 }
@@ -972,7 +991,7 @@ fn rename_is_index_only_and_refuses_duplicates_both_algorithms() {
         let pages_before = c.test_data_page_indexes(&a);
         c.rename(&lock, &a, "album/a.txt").unwrap();
         assert_eq!(c.meta(&a).unwrap().0, "album/a.txt");
-        assert_eq!(c.read(&a).unwrap(), b"aaa");
+        assert_eq!(*c.read(&a).unwrap(), b"aaa");
         assert_eq!(c.test_data_page_indexes(&a), pages_before);
         assert_eq!(c.meta(&b).unwrap().0, "b.txt");
         // Same name is a no-op (no generation bump needed).
@@ -1013,7 +1032,7 @@ fn rename_crash_before_superblock_rolls_back() {
     let key = unlock(&header, PW).unwrap();
     let c = Container::open(&dir, key, &lock).unwrap();
     assert_eq!(c.meta(&a).unwrap().0, "old.txt");
-    assert_eq!(c.read(&a).unwrap(), b"data");
+    assert_eq!(*c.read(&a).unwrap(), b"data");
     assert!(c.list().iter().all(|e| e.name != "new.txt"));
 }
 
@@ -1035,9 +1054,9 @@ fn copy_reencrypts_into_new_pages_and_survives_source_delete() {
             c.meta(&copy).unwrap(),
             ("copy.bin".into(), body.len() as u64)
         );
-        assert_eq!(c.read(&copy).unwrap(), body);
+        assert_eq!(*c.read(&copy).unwrap(), body);
         assert_eq!(
-            c.thumbnail(&copy).unwrap().as_deref(),
+            c.thumbnail(&copy).unwrap().as_ref().map(|v| v.as_slice()),
             Some(thumb.as_slice())
         );
         let copy_pages = c.test_data_page_indexes(&copy);
@@ -1059,16 +1078,16 @@ fn copy_reencrypts_into_new_pages_and_survives_source_delete() {
         // Deleting the source must not free the copy's pages.
         c.delete(&lock, &src).unwrap();
         assert!(c.meta(&src).is_err());
-        assert_eq!(c.read(&copy).unwrap(), body);
+        assert_eq!(*c.read(&copy).unwrap(), body);
         assert_eq!(
-            c.thumbnail(&copy).unwrap().as_deref(),
+            c.thumbnail(&copy).unwrap().as_ref().map(|v| v.as_slice()),
             Some(thumb.as_slice())
         );
         drop(c);
         let header = store::read_header(&dir).unwrap();
         let key = unlock(&header, PW).unwrap();
         let c = Container::open(&dir, key, &lock).unwrap();
-        assert_eq!(c.read(&copy).unwrap(), body);
+        assert_eq!(*c.read(&copy).unwrap(), body);
         assert_eq!(c.list().len(), 1);
     }
 }
@@ -1087,7 +1106,7 @@ fn copy_crash_before_superblock_leaves_source_and_does_not_reuse_nonces() {
     let c = Container::open(&dir, key, &lock).unwrap();
     assert_eq!(c.list().len(), 1);
     assert_eq!(c.meta(&src).unwrap().0, "src.txt");
-    assert_eq!(c.read(&src).unwrap(), b"hello");
+    assert_eq!(*c.read(&src).unwrap(), b"hello");
     assert!(c.list().iter().all(|e| e.name != "copy.txt"));
 }
 
@@ -1125,12 +1144,12 @@ fn replace_conflict_is_one_commit() {
     assert_eq!(c.meta(&src).unwrap().0, "src.txt");
     let copy_id = c.id_by_name("dest.txt").unwrap();
     assert_ne!(copy_id, dest);
-    assert_eq!(c.read(&copy_id).unwrap(), b"new");
+    assert_eq!(*c.read(&copy_id).unwrap(), b"new");
     drop(c);
     let key = unlock(&header, PW).unwrap();
     let c = Container::open(&dir, key, &lock).unwrap();
-    assert_eq!(c.read(&c.id_by_name("dest.txt").unwrap()).unwrap(), b"new");
-    assert_eq!(c.read(&src).unwrap(), b"new");
+    assert_eq!(*c.read(&c.id_by_name("dest.txt").unwrap()).unwrap(), b"new");
+    assert_eq!(*c.read(&src).unwrap(), b"new");
 }
 
 #[test]
@@ -1153,8 +1172,8 @@ fn replace_crash_before_superblock_rolls_back() {
     drop(c);
     let key = unlock(&header, PW).unwrap();
     let c = Container::open(&dir, key, &lock).unwrap();
-    assert_eq!(c.read(&src).unwrap(), b"new");
-    assert_eq!(c.read(&dest).unwrap(), b"old");
+    assert_eq!(*c.read(&src).unwrap(), b"new");
+    assert_eq!(*c.read(&dest).unwrap(), b"old");
     assert_eq!(c.list().len(), 2);
 }
 
@@ -1181,12 +1200,12 @@ fn change_password_requires_old_password_and_lock() {
     assert!(matches!(err, ContainerError::WrongLock), "{err}");
     let new_header = c.change_password(&lock, PW, b"newpass1", None).unwrap();
     assert_eq!(new_header.format_version(), vault::HEADER_VERSION);
-    assert_eq!(c.read(&id).unwrap(), b"xyz");
+    assert_eq!(*c.read(&id).unwrap(), b"xyz");
     drop(c);
     assert!(unlock(&new_header, PW).is_err());
     let key = unlock(&new_header, b"newpass1").unwrap();
     let c = Container::open(&dir, key, &lock).unwrap();
-    assert_eq!(c.read(&id).unwrap(), b"xyz");
+    assert_eq!(*c.read(&id).unwrap(), b"xyz");
 }
 
 fn names_of(c: &Container) -> Vec<(String, EntryKind, u64)> {
@@ -1353,14 +1372,14 @@ fn copy_folder_reencrypts_children_and_carries_tags() {
     assert_ne!(copied, folder);
     assert_eq!(c.meta(&copied).unwrap(), ("Holiday".into(), 0));
     assert_eq!(c.meta(&folder).unwrap(), ("Trip".into(), 0));
-    assert_eq!(c.read(&photo).unwrap(), b"img");
+    assert_eq!(*c.read(&photo).unwrap(), b"img");
     let holiday_photo = c
         .list()
         .into_iter()
         .find(|e| e.name == "Holiday/a.jpg")
         .expect("copied child");
     assert_ne!(holiday_photo.id, photo);
-    assert_eq!(c.read(&holiday_photo.id).unwrap(), b"img");
+    assert_eq!(*c.read(&holiday_photo.id).unwrap(), b"img");
     assert_eq!(c.tags().get(&photo), &["beach".to_string()]);
     assert_eq!(c.tags().get(&holiday_photo.id), &["beach".to_string()]);
     // Deleting the source must leave the copy readable.
@@ -1372,7 +1391,7 @@ fn copy_folder_reencrypts_children_and_carries_tags() {
         .into_iter()
         .find(|e| e.name == "Holiday/a.jpg")
         .unwrap();
-    assert_eq!(c.read(&holiday_photo.id).unwrap(), b"img");
+    assert_eq!(*c.read(&holiday_photo.id).unwrap(), b"img");
     assert_eq!(c.tags().get(&holiday_photo.id), &["beach".to_string()]);
 }
 
@@ -1467,7 +1486,7 @@ fn old_index_version_opens_and_upgrades_on_next_commit() {
     // Opening a v1 index must not write; the vault stays v1 until a real commit.
     let c = reopen(&dir, &header, &lock);
     assert_eq!(c.index.version, INDEX_VERSION_V1);
-    assert_eq!(c.read(&id).unwrap(), b"img");
+    assert_eq!(*c.read(&id).unwrap(), b"img");
     assert!(c.tags().all().is_empty());
     drop(c);
     let mut c = reopen(&dir, &header, &lock);
@@ -1512,7 +1531,7 @@ fn version_2_index_with_tags_opens_and_upgrades_on_next_commit() {
     let c = reopen(&dir, &header, &lock);
     assert_eq!(c.index.version, INDEX_VERSION);
     assert_eq!(c.tags().get(&id), &["beach".to_string()]);
-    assert_eq!(c.read(&id).unwrap(), b"img");
+    assert_eq!(*c.read(&id).unwrap(), b"img");
 }
 
 /// A version-3 index blob like `encode_index` makes, plus extra TLV fields
@@ -1701,7 +1720,7 @@ fn grow_and_reopen_preserves_entries_and_snaps_to_a_bucket() {
             fs::metadata(pxc(&dir)).unwrap().len(),
             expected_file_len(PAGE, 10)
         );
-        assert_eq!(c.read(&id).unwrap(), b"payload-ok");
+        assert_eq!(*c.read(&id).unwrap(), b"payload-ok");
         // The header keeps the create-time count (wrap AAD).
         assert_eq!(header.container().page_count, 9);
         drop(c);
@@ -1712,7 +1731,7 @@ fn grow_and_reopen_preserves_entries_and_snaps_to_a_bucket() {
         // Locked reporting (file length) also sees the grown size.
         let len = fs::metadata(pxc(&dir)).unwrap().len();
         assert_eq!(super::reserved_pages_for_len(PAGE, len), 10);
-        assert_eq!(opened.read(&id).unwrap(), b"payload-ok");
+        assert_eq!(*opened.read(&id).unwrap(), b"payload-ok");
         assert_eq!(opened.health(), SuperblockHealth::Clean);
         // Growing to the current size is a no-op.
         opened.grow_to(&lock, 10).unwrap();
@@ -1737,7 +1756,7 @@ fn crash_between_extend_and_commit_leaves_old_container_valid() {
         // In-memory state stayed at the committed capacity; the file may
         // already be longer (dummy pages were written first).
         assert_eq!(c.page_count(), 8);
-        assert_eq!(c.read(&id).unwrap(), b"keep-me");
+        assert_eq!(*c.read(&id).unwrap(), b"keep-me");
         let len = fs::metadata(pxc(&dir)).unwrap().len();
         assert!(
             len >= expected_file_len(PAGE, 16),
@@ -1747,7 +1766,7 @@ fn crash_between_extend_and_commit_leaves_old_container_valid() {
         let key = unlock(&header, PW).unwrap();
         let mut opened = Container::open(&dir, key, &lock).unwrap();
         assert_eq!(opened.page_count(), 8);
-        assert_eq!(opened.read(&id).unwrap(), b"keep-me");
+        assert_eq!(*opened.read(&id).unwrap(), b"keep-me");
         assert_eq!(opened.list().len(), 1);
         // A later grow reuses the trailing bytes (overwritten with fresh
         // dummy ciphertext) and publishes 16 pages.
@@ -1757,12 +1776,12 @@ fn crash_between_extend_and_commit_leaves_old_container_valid() {
             fs::metadata(pxc(&dir)).unwrap().len(),
             expected_file_len(PAGE, 16)
         );
-        assert_eq!(opened.read(&id).unwrap(), b"keep-me");
+        assert_eq!(*opened.read(&id).unwrap(), b"keep-me");
         drop(opened);
         let key = unlock(&header, PW).unwrap();
         let opened = Container::open(&dir, key, &lock).unwrap();
         assert_eq!(opened.page_count(), 16);
-        assert_eq!(opened.read(&id).unwrap(), b"keep-me");
+        assert_eq!(*opened.read(&id).unwrap(), b"keep-me");
     }
 }
 
@@ -1811,7 +1830,7 @@ fn tamper_truncated_or_extended_file_is_detected_or_harmless() {
         let key = unlock(&header, PW).unwrap();
         let opened = Container::open(&dir, key, &lock).unwrap();
         assert_eq!(opened.page_count(), 16);
-        assert_eq!(opened.read(&id).unwrap(), b"keep-me");
+        assert_eq!(*opened.read(&id).unwrap(), b"keep-me");
     }
 }
 
@@ -1837,8 +1856,8 @@ fn auto_grow_on_add_snaps_to_the_smallest_fitting_bucket() {
             fs::metadata(pxc(&dir)).unwrap().len(),
             expected_file_len(PAGE, 10)
         );
-        assert_eq!(c.read(&id).unwrap(), first);
-        assert_eq!(c.read(&id2).unwrap(), second);
+        assert_eq!(*c.read(&id).unwrap(), first);
+        assert_eq!(*c.read(&id2).unwrap(), second);
         drop(c);
         let key = unlock(&header, PW).unwrap();
         let opened = Container::open(&dir, key, &lock).unwrap();
@@ -1935,12 +1954,12 @@ fn write_without_auto_grow_returns_a_growth_plan() {
     assert_eq!(fs::metadata(pxc(&dir)).unwrap().len(), expected);
     assert_eq!(c.page_count(), 8);
     assert_eq!(c.list().len(), 1);
-    assert_eq!(c.read(&id).unwrap(), first);
+    assert_eq!(*c.read(&id).unwrap(), first);
     // After a manual grow to the proposed size, the add fits.
     c.grow_to(&lock, plan.proposed_pages).unwrap();
     assert_eq!(c.page_count(), 10);
     let id2 = c.add(&lock, "two.bin", &vec![1u8; room]).unwrap();
-    assert_eq!(c.read(&id2).unwrap(), vec![1u8; room]);
+    assert_eq!(*c.read(&id2).unwrap(), vec![1u8; room]);
 }
 
 #[test]
@@ -1974,12 +1993,15 @@ fn try_set_thumbnails_batches_in_one_commit_and_skips_existing() {
     assert_eq!(written, 2, "only the two files without a thumbnail");
     assert_eq!(c.generation(), before + 1, "one copy-on-write commit");
     assert_eq!(
-        c.thumbnail(&a).unwrap().as_deref(),
+        c.thumbnail(&a).unwrap().as_ref().map(|v| v.as_slice()),
         Some(&b"already-there"[..])
     );
-    assert_eq!(c.thumbnail(&b).unwrap().as_deref(), Some(&b"thumb-b"[..]));
     assert_eq!(
-        c.thumbnail(&d).unwrap().as_deref(),
+        c.thumbnail(&b).unwrap().as_ref().map(|v| v.as_slice()),
+        Some(&b"thumb-b"[..])
+    );
+    assert_eq!(
+        c.thumbnail(&d).unwrap().as_ref().map(|v| v.as_slice()),
         Some(&b"thumb-c-last"[..])
     );
     assert_eq!(c.thumbnail(&folder).unwrap(), None);
@@ -1988,12 +2010,15 @@ fn try_set_thumbnails_batches_in_one_commit_and_skips_existing() {
     let key = unlock(&header, PW).unwrap();
     let c = Container::open(&dir, key, &lock).unwrap();
     assert_eq!(
-        c.thumbnail(&a).unwrap().as_deref(),
+        c.thumbnail(&a).unwrap().as_ref().map(|v| v.as_slice()),
         Some(&b"already-there"[..])
     );
-    assert_eq!(c.thumbnail(&b).unwrap().as_deref(), Some(&b"thumb-b"[..]));
     assert_eq!(
-        c.thumbnail(&d).unwrap().as_deref(),
+        c.thumbnail(&b).unwrap().as_ref().map(|v| v.as_slice()),
+        Some(&b"thumb-b"[..])
+    );
+    assert_eq!(
+        c.thumbnail(&d).unwrap().as_ref().map(|v| v.as_slice()),
         Some(&b"thumb-c-last"[..])
     );
 }
@@ -2122,12 +2147,12 @@ fn compact_shrinks_to_bucket_and_reopen_keeps_entries_and_tags() {
         );
 
         // Verify data in memory
-        assert_eq!(c.read(&id_a).unwrap(), b"content-a");
-        assert_eq!(c.read(&id_b).unwrap(), b"content-b");
-        assert_eq!(c.read(&id_c).unwrap(), b"content-c");
+        assert_eq!(*c.read(&id_a).unwrap(), b"content-a");
+        assert_eq!(*c.read(&id_b).unwrap(), b"content-b");
+        assert_eq!(*c.read(&id_c).unwrap(), b"content-c");
         assert_eq!(
             c.thumbnail(&id_a).unwrap(),
-            Some(b"thumbnail-bytes".to_vec())
+            Some(Zeroizing::new(b"thumbnail-bytes".to_vec()))
         );
         assert_eq!(c.tags().get(&id_a), &["photo".to_string()]);
 
@@ -2137,12 +2162,12 @@ fn compact_shrinks_to_bucket_and_reopen_keeps_entries_and_tags() {
         let mut opened = Container::open(&dir, key, &lock).unwrap();
         assert_eq!(opened.page_count(), plan.proposed_pages);
         assert_eq!(opened.health(), SuperblockHealth::Clean);
-        assert_eq!(opened.read(&id_a).unwrap(), b"content-a");
-        assert_eq!(opened.read(&id_b).unwrap(), b"content-b");
-        assert_eq!(opened.read(&id_c).unwrap(), b"content-c");
+        assert_eq!(*opened.read(&id_a).unwrap(), b"content-a");
+        assert_eq!(*opened.read(&id_b).unwrap(), b"content-b");
+        assert_eq!(*opened.read(&id_c).unwrap(), b"content-c");
         assert_eq!(
             opened.thumbnail(&id_a).unwrap(),
-            Some(b"thumbnail-bytes".to_vec())
+            Some(Zeroizing::new(b"thumbnail-bytes".to_vec()))
         );
         assert_eq!(opened.tags().get(&id_a), &["photo".to_string()]);
 
@@ -2210,12 +2235,15 @@ fn compact_relocates_live_high_pages_and_thumbs_with_fresh_nonces() {
         let key = unlock(&header, PW).unwrap();
         let mut reopened = Container::open(&dir, key, &lock).unwrap();
         assert_eq!(reopened.health(), SuperblockHealth::Clean);
-        assert_eq!(reopened.read(&high_id).unwrap(), high_data);
-        assert_eq!(reopened.thumbnail(&high_id).unwrap(), Some(high_thumb));
+        assert_eq!(*reopened.read(&high_id).unwrap(), high_data);
+        assert_eq!(
+            reopened.thumbnail(&high_id).unwrap(),
+            Some(Zeroizing::new(high_thumb.to_vec()))
+        );
         assert_eq!(reopened.tags().get(&high_id), &["relocated".to_string()]);
         reopened.set_auto_grow(true);
         let after_id = reopened.add(&lock, "post_compact.txt", b"ok").unwrap();
-        assert_eq!(reopened.read(&after_id).unwrap(), b"ok");
+        assert_eq!(*reopened.read(&after_id).unwrap(), b"ok");
     }
 }
 
@@ -2276,7 +2304,7 @@ fn compact_crash_before_superblock_leaves_old_container_valid() {
         let key = unlock(&header, PW).unwrap();
         let opened = Container::open(&dir, key, &lock).unwrap();
         assert_eq!(opened.page_count(), 64);
-        assert_eq!(opened.read(&id).unwrap(), b"stay-safe");
+        assert_eq!(*opened.read(&id).unwrap(), b"stay-safe");
         assert_eq!(
             fs::metadata(pxc(&dir)).unwrap().len(),
             expected_file_len(PAGE, 64)
@@ -2306,7 +2334,7 @@ fn compact_crash_after_superblock_before_truncate_leaves_new_generation_valid() 
         let key = unlock(&header, PW).unwrap();
         let opened = Container::open(&dir, key, &lock).unwrap();
         assert_eq!(opened.page_count(), 16);
-        assert_eq!(opened.read(&id).unwrap(), b"stay-safe");
+        assert_eq!(*opened.read(&id).unwrap(), b"stay-safe");
         assert_eq!(opened.health(), SuperblockHealth::Clean);
     }
 }
@@ -2461,7 +2489,7 @@ fn batch_plan_conflicts_and_apply_keep_lookup_in_sync() {
     for (id, new_name) in &renames {
         assert_eq!(reopened.meta(id).unwrap().0, *new_name);
     }
-    assert_eq!(reopened.read(&added[0].0).unwrap(), added[0].2);
+    assert_eq!(*reopened.read(&added[0].0).unwrap(), added[0].2);
 }
 
 #[test]
@@ -2523,7 +2551,10 @@ fn try_set_thumbnails_partial_batch_binary_search_fits_max_prefix() {
     for (i, (id, expected)) in thumbs.iter().enumerate() {
         let got = reopened.thumbnail(id).unwrap();
         if i < stored {
-            assert_eq!(got.as_deref(), Some(expected.as_slice()));
+            assert_eq!(
+                got.as_ref().map(|v| v.as_slice()),
+                Some(expected.as_slice())
+            );
         } else {
             assert!(got.is_none(), "index {i} should not have fit");
         }
@@ -2605,8 +2636,8 @@ fn add_batch_commits_multiple_recovers_errors_handles_growth_and_cancel() {
         BatchAddStatus::Added(id) => *id,
         _ => panic!("expected Added for dir/b.txt"),
     };
-    assert_eq!(c.read(&id_a).unwrap(), b"alpha");
-    assert_eq!(c.read(&id_b).unwrap(), vec![42u8; 2500]);
+    assert_eq!(*c.read(&id_a).unwrap(), b"alpha");
+    assert_eq!(*c.read(&id_b).unwrap(), vec![42u8; 2500]);
 
     // 2) Cancel mid-batch preserves completed prior item and leaves cancelled/later items unadded.
     let mut src2 = VecBatchSource::new(vec![
@@ -2623,7 +2654,7 @@ fn add_batch_commits_multiple_recovers_errors_handles_growth_and_cancel() {
     };
     assert!(matches!(out2.statuses[1], BatchAddStatus::OpenFailed(_)));
     assert!(matches!(out2.statuses[2], BatchAddStatus::NotRun));
-    assert_eq!(c.read(&id_c).unwrap(), b"charlie");
+    assert_eq!(*c.read(&id_c).unwrap(), b"charlie");
 
     // 3) NeedsGrowth inside a batch commits prior staged item, fails on oversized item, stops rest.
     let mut src3 = VecBatchSource::new(vec![
@@ -2645,7 +2676,7 @@ fn add_batch_commits_multiple_recovers_errors_handles_growth_and_cancel() {
     drop(c);
 
     let reopened = Container::open(&dir, key, &lock).unwrap();
-    assert_eq!(reopened.read(&id_f).unwrap(), b"foxtrot");
+    assert_eq!(*reopened.read(&id_f).unwrap(), b"foxtrot");
     assert_eq!(reopened.list().len(), 4);
 }
 
@@ -2674,7 +2705,7 @@ fn add_batch_reports_committed_items_when_a_later_commit_fails() {
     drop(c);
 
     let reopened = Container::open(&dir, key, &lock).unwrap();
-    assert_eq!(reopened.read(&id_f).unwrap(), b"foxtrot");
+    assert_eq!(*reopened.read(&id_f).unwrap(), b"foxtrot");
     let names: Vec<_> = reopened.list().into_iter().map(|e| e.name).collect();
     assert_eq!(names, vec!["f.txt".to_owned()]);
 }
@@ -2723,14 +2754,14 @@ fn replace_content_updates_atomically_preserves_id_and_tags_and_survives_crash()
     // Grow across multiple pages, then shrink to empty, then write final text.
     let big = vec![b'A'; 3_500];
     c.replace_content(&lock, &id, &big).unwrap();
-    assert_eq!(c.read(&id).unwrap(), big);
+    assert_eq!(*c.read(&id).unwrap(), big);
     assert_eq!(c.tags().get(&id), &["work".to_string()]);
 
     c.replace_content(&lock, &id, b"").unwrap();
-    assert_eq!(c.read(&id).unwrap(), b"");
+    assert_eq!(*c.read(&id).unwrap(), b"");
 
     c.replace_content(&lock, &id, b"# Updated\nhello").unwrap();
-    assert_eq!(c.read(&id).unwrap(), b"# Updated\nhello");
+    assert_eq!(*c.read(&id).unwrap(), b"# Updated\nhello");
     assert_eq!(c.meta(&id).unwrap(), ("Notes/todo.md".into(), 15));
     assert_eq!(c.tags().get(&id), &["work".to_string()]);
 
@@ -2742,6 +2773,6 @@ fn replace_content_updates_atomically_preserves_id_and_tags_and_survives_crash()
     drop(c);
 
     let c = reopen(&dir, &header, &lock);
-    assert_eq!(c.read(&id).unwrap(), b"# Updated\nhello");
+    assert_eq!(*c.read(&id).unwrap(), b"# Updated\nhello");
     assert_eq!(c.tags().get(&id), &["work".to_string()]);
 }

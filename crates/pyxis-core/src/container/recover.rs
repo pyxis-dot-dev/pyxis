@@ -1329,9 +1329,13 @@ mod tests {
             .into_iter()
             .find(|e| e.name == "Album/good.txt")
             .unwrap();
-        assert_eq!(dest_c.read(&dest_good.id).unwrap(), b"keep me");
+        assert_eq!(*dest_c.read(&dest_good.id).unwrap(), b"keep me");
         assert_eq!(
-            dest_c.thumbnail(&dest_good.id).unwrap().as_deref(),
+            dest_c
+                .thumbnail(&dest_good.id)
+                .unwrap()
+                .as_ref()
+                .map(|v| v.as_slice()),
             Some(&b"\xff\xd8thumb"[..])
         );
         assert!(dest_c.tags().has(&dest_good.id, "holiday"));
@@ -1539,7 +1543,7 @@ mod tests {
             got.len() as u64,
             included.partial_recovered[0].authentic_bytes
         );
-        assert_eq!(got, body[..got.len()]);
+        assert_eq!(*got, body[..got.len()]);
         drop(dest_c);
         drop(dlock);
     }
@@ -1676,7 +1680,7 @@ mod tests {
             .into_iter()
             .find(|e| e.name == "keep.txt")
             .unwrap();
-        assert_eq!(dest_c.read(&entry.id).unwrap(), b"payload");
+        assert_eq!(*dest_c.read(&entry.id).unwrap(), b"payload");
         drop(dest_c);
         drop(dlock);
     }
@@ -1761,14 +1765,14 @@ mod tests {
             .into_iter()
             .find(|e| e.name == "with_thumb.jpg")
             .unwrap();
-        assert_eq!(dest_c.read(&ok_entry.id).unwrap(), b"photo-bytes");
+        assert_eq!(*dest_c.read(&ok_entry.id).unwrap(), b"photo-bytes");
         assert_eq!(dest_c.thumbnail(&ok_entry.id).unwrap(), None);
         let part_entry = dest_c
             .list()
             .into_iter()
             .find(|e| e.name == "three_pages.bin")
             .unwrap();
-        assert_eq!(dest_c.read(&part_entry.id).unwrap(), &multi[..unit]);
+        assert_eq!(*dest_c.read(&part_entry.id).unwrap(), &multi[..unit]);
         drop(dest_c);
         assert!(Container::open(&dest, old_key, &dlock).is_err());
         drop(dlock);

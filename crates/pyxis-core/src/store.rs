@@ -102,12 +102,16 @@ fn locks_unsupported(e: &io::Error) -> bool {
 
 impl VaultLock {
     fn open(dir: &Path) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(LOCK_FILE))
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        // The lock file holds no secrets, but create it owner-only like
+        // every other Pyxis file, atomically at creation time.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(dir.join(LOCK_FILE))
     }
 
     /// Tries to take the exclusive lock without waiting.
@@ -302,8 +306,91 @@ pub(crate) fn sync_dir(dir: &Path) {
 /// Creates a new file for writing, but refuses to replace one that already exists.
 /// `create_new` makes "check, then create" a single step, so there's no gap
 /// where something else could sneak in, and a typo can't wipe out your data.
+///
+/// On Unix the file is born owner-only (`0o600`) in the same `open(2)`
+/// call: there is never a window in which it exists with the umask's
+/// (typically world-readable) default permissions. Every file Pyxis
+/// creates goes through here or [`create_new_rw_file`] — keyfiles,
+/// `vault.pxh`, `vault.pxc`, rekey/quick-unlock/config state, and
+/// exported plaintext — so they are all fail-closed by default. A user
+/// who wants to share an export can relax its permissions afterwards.
 pub fn create_new_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// [`create_new_file`], but the handle also allows reading: for files
+/// written and then read back in place (`vault.pxc`, rekey temporaries).
+/// Same atomic owner-only (`0o600`) creation on Unix.
+pub fn create_new_rw_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Creates `path` as a new directory, owner-only (`0o700`) on Unix. Used
+/// for folders Pyxis creates itself (a new vault folder), so their
+/// contents are never group/world-accessible by accident. Existing
+/// user-created folders are never altered.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// RAII guard that unlinks a file when dropped, unless the write
+/// committed and [`UnlinkOnDrop::disarm`] was called. Used around every
+/// plaintext output Pyxis writes: an error, a cancel, a vault lock, or a
+/// panic unwind un-links the partial file instead of leaving plaintext
+/// behind under a name the user never chose.
+///
+/// Ordering rule: the guarded file handle must be closed before the guard
+/// drops (dropping the writer first; on Windows unlinking an open file
+/// fails), and [`UnlinkOnDrop::disarm`] is called only after the content
+/// is flushed AND `sync_all`'d. Best-effort unlink on drop.
+pub struct UnlinkOnDrop {
+    path: Option<PathBuf>,
+}
+
+impl UnlinkOnDrop {
+    /// From now on, `path` is deleted when this value drops (unless
+    /// disarmed).
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        UnlinkOnDrop {
+            path: Some(path.into()),
+        }
+    }
+
+    /// The write committed: keep the file. Call only after its handle is
+    /// closed and its content flushed and synced.
+    pub fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            // Best-effort: during unwinding there is nothing useful to do
+            // with a failure, and the file is 0o600 anyway.
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// A fresh temp path for writing `final_name` inside `folder`:
@@ -452,5 +539,142 @@ mod local_lock_tests {
         assert!(!locks_unsupported(&io::Error::from(
             io::ErrorKind::WouldBlock
         )));
+    }
+}
+
+#[cfg(test)]
+mod unlink_on_drop_tests {
+    use super::*;
+
+    fn scratch_file(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pyxis-unlink-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("out.bin")
+    }
+
+    #[test]
+    fn removes_on_plain_drop() {
+        let path = scratch_file("drop");
+        fs::write(&path, b"partial").unwrap();
+        {
+            let _guard = UnlinkOnDrop::new(&path);
+        }
+        assert!(!path.exists(), "must be unlinked on drop");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn removes_on_panic_unwind() {
+        let path = scratch_file("panic");
+        fs::write(&path, b"partial").unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = UnlinkOnDrop::new(&path);
+            panic!("simulated mid-write panic");
+        }));
+        assert!(result.is_err());
+        assert!(!path.exists(), "must be unlinked during unwind");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn keeps_after_disarm() {
+        let path = scratch_file("disarm");
+        fs::write(&path, b"complete").unwrap();
+        {
+            let mut guard = UnlinkOnDrop::new(&path);
+            guard.disarm();
+        }
+        assert!(path.exists(), "a committed write must be kept");
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+/// Every file and folder Pyxis creates must be owner-only from the exact
+/// moment its inode appears — keyfiles, vault headers and containers, and
+/// exported plaintext alike — with no `open` → `chmod` race window.
+#[cfg(all(test, unix))]
+mod owner_only_permissions {
+    use super::*;
+    use crate::vault::ContainerParams;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pyxis-store-mode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn every_created_file_is_owner_only() {
+        let dir = scratch();
+
+        let plain = dir.join("plain.bin");
+        create_new_file(&plain).unwrap();
+        assert_eq!(mode_of(&plain), 0o600, "create_new_file");
+
+        let rw = dir.join("rw.bin");
+        create_new_rw_file(&rw).unwrap();
+        assert_eq!(mode_of(&rw), 0o600, "create_new_rw_file");
+
+        // write_file_atomic: temp file (create_new_file) + rename, so the
+        // final file carries the same 0o600.
+        write_file_atomic(&dir, "atomic.bin", b"settings").unwrap();
+        assert_eq!(mode_of(&dir.join("atomic.bin")), 0o600, "write_file_atomic");
+
+        // write_header_atomic: a real header through the same path.
+        let header = vault::wrap_container_header(
+            crate::cipher::Algorithm::XChaCha20Poly1305,
+            &[1u8; 32],
+            b"password",
+            crate::KdfParams {
+                mem_kib: 64,
+                iterations: 1,
+                parallelism: 1,
+            },
+            ContainerParams {
+                vault_id: [7u8; 16],
+                page_size: 1024,
+                page_count: 16,
+            },
+        )
+        .unwrap();
+        write_header_atomic(&dir, &header).unwrap();
+        assert_eq!(mode_of(&dir.join(HEADER_FILE)), 0o600, "vault.pxh");
+
+        // The lock file, created via VaultLock::open.
+        let _lock = VaultLock::try_exclusive(&dir).unwrap().unwrap();
+        assert_eq!(mode_of(&dir.join(LOCK_FILE)), 0o600, ".pyxis.lock");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn created_dirs_are_owner_only() {
+        let dir = scratch();
+        let sub = dir.join("new-vault");
+        create_private_dir(&sub).unwrap();
+        assert_eq!(mode_of(&sub), 0o700, "create_private_dir");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

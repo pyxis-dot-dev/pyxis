@@ -348,7 +348,7 @@ impl AppService {
             ));
         }
 
-        let raw = Zeroizing::new(session.container_read(&id)?);
+        let raw = session.container_read(&id)?;
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -578,7 +578,7 @@ mod tests {
         assert_eq!(info.id, id_hex);
         assert_eq!(info.name, "Trips/photo.jpg");
         assert_eq!(info.tags, vec!["holiday".to_string()]);
-        assert_eq!(session.container_read(&id).unwrap(), base);
+        assert_eq!(*session.container_read(&id).unwrap(), base);
 
         // Second strip is a no-op.
         let res2 = svc.strip_image_metadata(&id_hex).unwrap();
@@ -586,7 +586,11 @@ mod tests {
 
         // Refuses non-image files cleanly.
         let note = svc
-            .create_text_file(String::new(), "note.md".into(), "hello".into())
+            .create_text_file(
+                String::new(),
+                "note.md".into(),
+                Zeroizing::new("hello".into()),
+            )
             .unwrap();
         let err = svc.strip_image_metadata(&note.id).unwrap_err();
         assert_eq!(err.code, "invalid-input");

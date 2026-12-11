@@ -124,6 +124,15 @@ fn round_trip(algorithm: Option<&str>, display_name: &str) {
     ok(&["export", s(&vault), "photo.bin", s(&dest)], PW);
     assert_eq!(fs::read(dest.join("photo.bin")).unwrap(), data);
 
+    // Decrypted/extracted plaintext is owner-only, like every Pyxis file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_of(&extracted), 0o600, "extracted output");
+        assert_eq!(mode_of(&dest.join("photo.bin")), 0o600, "exported output");
+    }
+
     let bad = run(
         &["extract", s(&vault), &entry_id, s(&tmp.join("bad.bin"))],
         "nope\n",

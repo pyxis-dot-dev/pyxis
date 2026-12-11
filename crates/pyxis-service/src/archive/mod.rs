@@ -1119,7 +1119,10 @@ mod tests {
             .into_iter()
             .find(|e| e.name == name)
             .unwrap_or_else(|| panic!("missing vault entry {name}"));
-        s.container_read(&entry.id).unwrap()
+        // Move the decrypted Vec out of its wipe-on-drop wrapper; the
+        // (then empty) wrapper is wiped on drop.
+        let mut wrapped = s.container_read(&entry.id).unwrap();
+        std::mem::take(&mut *wrapped)
     }
 
     #[test]

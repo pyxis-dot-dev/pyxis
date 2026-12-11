@@ -39,6 +39,13 @@
 #                                          enforced by the compiler since
 #                                          AppService only accepts
 #                                          Zeroizing<String>)
+#     pyxis-argon2-unwiped-workspace      (Argon2id KDF workspace must be
+#                                          caller-owned + guarded, never
+#                                          the crate-allocated plain Vec)
+#     pyxis-raw-create-new-file           (file creation only through
+#                                          store::create_new_file /
+#                                          store::create_new_rw_file, which
+#                                          are 0o600 atomically)
 #
 #   Review (WARNING/INFO, known-benign findings that need a human glance):
 #     pyxis-hardcoded-key-material        (known-answer tests, 13 hits)
@@ -321,6 +328,75 @@ rules:
           regex: ^[0-9]+$
       - metavariable-comparison:
           comparison: int($MEM) < 19456
+
+  # The Argon2id workspace is KEK-equivalent key material (with
+  # parallelism = 1, its final 1 KiB block regenerates the derived key via
+  # blake2b_long, no password guessing). hash_password_into allocates it
+  # as a plain vec![Block] that is dropped unwiped; every derivation must
+  # instead own the workspace and guard it (pyxis_mlock::GuardedSlice /
+  # Zeroizing) via hash_password_into_with_memory. The vendored argon2
+  # crate's own internals live outside crates/ and are not scanned.
+  - id: pyxis-argon2-unwiped-workspace
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Direct $A.hash_password_into(...) call: argon2 0.5 allocates the
+      KDF workspace as a plain Vec<Block> (19 MiB-1 GiB of KEK-equivalent
+      state, since with parallelism = 1 the final block regenerates the
+      derived key) and drops it without zeroization. Use
+      hash_password_into_with_memory with a pyxis_mlock::GuardedSlice (or
+      Zeroizing) workspace, the way derive_key_with_params does.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-244: Improper Clearing of Sensitive Information from Memory"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+    patterns:
+      - pattern: $A.hash_password_into($PWD, $SALT, $OUT)
+
+  # ---------------------------------------------------- file creation --
+  # Every file Pyxis creates must be born owner-only (0o600 on Unix) in
+  # the same open(2) call that creates it - no umask window, no
+  # open-then-chmod race. The only places allowed to spell out
+  # OpenOptions with create_new are the store.rs choke points
+  # (create_new_file / create_new_rw_file, mode(0o600)) and the archive
+  # spill cache (scratch.rs, mode(0o600) and its own sweep). Everything
+  # else - keyfiles, vault.pxc/vault.pxh, rekey temporaries, quick-unlock
+  # and config state, exported plaintext - must go through
+  # store::create_new_file / store::create_new_rw_file /
+  # store::write_file_atomic. New vault folders use
+  # store::create_private_dir (0o700).
+  - id: pyxis-raw-create-new-file
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Raw OpenOptions ... create_new(true) outside store.rs: the file is
+      born with the process umask (typically 0644, world/group-readable)
+      and a chmod afterwards still leaves an open-then-chmod race. Use
+      pyxis_core::store::create_new_file (write-only) or
+      store::create_new_rw_file (read+write) - both are 0o600 atomically
+      at open(2) time.
+    metadata:
+      category: security
+      technology: [rust, pyxis]
+      cwe: "CWE-276: Incorrect Default Permissions"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**/*.rs"
+      exclude:
+        # The choke points themselves.
+        - "crates/pyxis-core/src/store.rs"
+        # The archive spill cache: 0o600 at creation with its own startup sweep.
+        - "crates/pyxis-service/src/archive/scratch.rs"
+        # Test fixtures never hold real secrets and may build files by hand.
+        - "crates/**/tests/**"
+        - "**/tests.rs"
+    patterns:
+      - pattern: $OPTS.create_new(true)
 
   # ------------------------------------------------------- panic paths --
   # Decrypt paths face hostile files: a panic on bad input is a crash

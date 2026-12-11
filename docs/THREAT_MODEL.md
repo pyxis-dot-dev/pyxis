@@ -189,22 +189,48 @@ headerless files ([FORMAT.md](FORMAT.md) §7); that fallback can't be abused to 
 file, because both layouts are authenticated under a password-derived key; a wrong password just
 costs one more Argon2 run.
 
+**KDF floor on creation, ceiling on read.** A new single file must pass the same minimum strength as
+a new vault (`kdf::acceptable_for_new`: at least 19 MiB / 2 passes, the OWASP minimum for Argon2id),
+enforced in the core library so no front end can mint a file whose password is commodity-GPU-cheap
+to guess — there is deliberately no bypass, because the settings are locked into the format forever
+with no upgrade path. Reading keeps only the hostile-reader *ceiling* checks (memory ≥ 8 KiB per lane
+and ≤ 1 GiB, iterations ≤ 20, lanes ≤ 16), so older or weaker files you already have still open.
+
 ## 3. While the vault is unlocked (runtime)
 
 When you unlock, the master key and decrypted data exist on your machine. Pyxis reduces this where
 it can, but cannot guarantee it:
 
-* **Keys in RAM (`mlock` / `VirtualLock`):** the 32-byte master key (`VaultKey`) is heap-pinned in
-  `crates/pyxis-mlock` and best-effort locked into physical RAM with `mlock` on Unix and
-  `VirtualLock` on Windows so the OS avoids paging it to swap. On Drop (Lock or exit), the bytes are
-  zeroized **before** calling `munlock`/`VirtualUnlock`. Derived page/chunk keys and AES/GHASH key
-  schedules live in `Zeroizing` buffers and are wiped on drop too. **Settings & Security → About
-  Pyxis** shows whether OS memory locking succeeded for the current session. **Honest limits:** OS
-  per-process limits (`RLIMIT_MEMLOCK` on Linux/macOS, working-set quota on Windows) may cause
-  locking to fall back gracefully to unlocked `Zeroizing` RAM; `mlock`/`VirtualLock` does **not**
-  protect against OS hibernation images, crash dumps, root/debugger memory inspection, or unlocked
-  file/media buffers in Rust/Dart/GPU RAM. Use full-disk encryption (including swap) for real
-  protection.
+* **Keys in RAM (`mlock` / `VirtualLock`, dedicated pages):** the 32-byte master key (`VaultKey`)
+  lives on a **dedicated, exclusively owned OS page** (`mmap` on Unix, `VirtualAlloc` on Windows —
+  `crates/pyxis-mlock`), best-effort locked into physical RAM with `mlock`/`VirtualLock` so the OS
+  avoids paging it to swap. A dedicated page (not a heap box) means `munlock`, which always applies
+  to whole pages, can never interfere with a neighbouring allocation: dropping one duplicated key
+  cannot unlock a still-live sibling. On Drop (Lock or exit), the bytes are zeroized **before**
+  unlocking and the zeroed page is handed straight back to the OS, never to an allocator free-list.
+  Derived page/chunk keys and AES/GHASH key schedules live in `Zeroizing` buffers and are wiped on
+  drop too. **Settings & Security → About Pyxis** shows whether OS memory locking succeeded for the
+  current session. **Honest limits:** OS per-process limits (`RLIMIT_MEMLOCK` on Linux/macOS,
+  working-set quota on Windows) may cause locking to fall back gracefully to unlocked `Zeroizing`
+  RAM; `mlock`/`VirtualLock` does **not** protect against OS hibernation images, crash dumps,
+  root/debugger memory inspection, or unlocked file/media buffers in Rust/Dart/GPU RAM. Use
+  full-disk encryption (including swap) for real protection.
+* **The Argon2id workspace (`GuardedSlice`):** the KDF's working memory (19 MiB–1 GiB of blocks,
+  which is *key-equivalent* material: with parallelism 1 its final 1 KiB block regenerates the
+  derived key outright, no password guessing) is **not** left to the `argon2` crate's plain
+  heap `Vec`. Every derivation allocates it on exclusively owned, page-aligned OS pages
+  (`pyxis_mlock::GuardedSlice`), zeroed, unlocked and returned to the OS on every exit path
+  (`Ok`, `Err`, panic unwind). On Linux/Android the pages are additionally best-effort
+  `madvise`d with `MADV_DONTDUMP` (kept out of core dumps/crash reports — no `RLIMIT_MEMLOCK`
+  cost) and `MADV_WIPEONFORK` (zeroed in forked children, so `ffmpeg`/thumbnail helper
+  processes never inherit KDF state), and locked with `mlock`/`VirtualLock` only when the
+  workspace is ≤ 64 MiB so a 256 MiB–1 GiB "High"/"Paranoid" derivation can never exhaust
+  `RLIMIT_MEMLOCK` or OOM a small machine. The `argon2` dependency's `"zeroize"` feature is
+  enabled, so the crate's internal H0 digest (64 bytes of Blake2b state over the raw password)
+  and finalize intermediates are wiped too. **Honest limits:** swap capture of an *unlocked*
+  workspace page while the derivation runs, hibernation images, and root/debugger reads remain
+  possible exactly as for the master key above; the wipe is guaranteed on drop, the lock is
+  best-effort.
 * **Passwords & recovery keys across FFI:** `flutter_rust_bridge` delivers user-entered passwords
   and recovery keys from Dart as plain `String`/`Option<String>`;
   `crates/pyxis-ffi/src/api.rs` and `dto.rs` wrap them immediately into `Zeroizing<String>` before
@@ -214,6 +240,18 @@ it can, but cannot guarantee it:
   `Zeroizing<String>`, and are compared in constant time (`subtle::ConstantTimeEq`). **Honest
   limit:** Dart strings live on the Dart VM heap until garbage-collected and cannot be
   deterministically wiped from Dart.
+* **Decrypted content in Rust is `Zeroizing` end to end**: container reads (`Container::read` /
+  `read_range` / `thumbnail`), full-resolution images served to the UI (up to 100 MiB per file),
+  the text editor's loaded note (up to 16 MiB — converted from bytes to `String` in place, with no
+  second unwiped copy), the mpv page cache, PDF buffers, and the generated Recovery Key all live in
+  `Zeroizing`/wiped-on-drop allocations from the moment they are decrypted until ownership crosses
+  the FFI boundary, where they are moved (never cloned) into the bridge's return values.
+  **Honest limits:** `flutter_rust_bridge` v2 serializes returned `String`/`Vec<u8>` into its own
+  SSE wire buffer without zeroization, and from there the bytes live on the Dart VM heap until
+  garbage-collected — those two copies are outside Rust's control (the bridge's generated code
+  drops its buffer immediately after the copy; Dart memory is the same limit as the bullet above).
+  `MediaBytes` (media replies) prints only its length and MIME type through a hand-written
+  `Debug`.
 * **Auto-clearing clipboard (30 s):** copying a Recovery Key or using the Text/Markdown editor's
   **Copy (auto-clears in 30s)** action schedules a 30-second countdown (`SecureClipboardController`)
   and immediately clears the clipboard on vault Lock (only if the clipboard still holds the exact
@@ -230,10 +268,15 @@ it can, but cannot guarantee it:
   stream directly in memory from `pyxis-core` into `libmpv` (`media_kit`) via `mpv_stream_cb_add_ro`
   (`pyxis://`, ≤ 256 KiB authenticated chunk reads into `Zeroizing` scratch buffers), cutting off
   immediately when `session.closed` is raised on Lock. The only plaintext Pyxis writes is an
-  **export you ask for** (the app writes a temporary `<destination>.gvtmp` and renames it into
-  place; the CLI's `extract`/`decrypt` write the output file directly and delete it on error;
-  permissions follow your system default). Adding files never changes your originals, unless you
-  turn on "Delete originals after import" (see below).
+  **export you ask for** — written directly under the name you chose (created with O_EXCL, so an
+  existing file or symlink is never followed or clobbered), deleted again on any failure, cancel or
+  lock, and cleaned up by an RAII guard even on a panic unwind. A `.gvtmp` staging file is used only
+  for a **confirmed overwrite** in "Save as" (the OS dialog had you agree to replace a file): the
+  replacement is staged with owner-only permissions, fsynced, and atomically renamed over the
+  target, so a mid-stream failure never destroys the file you already had. **Honest limit:** a hard
+  crash (`SIGKILL`, power loss) mid-export can still leave a partial plaintext file behind — no
+  userspace program can prevent that; files finished before the crash are complete. Adding files
+  never changes your originals, unless you turn on "Delete originals after import" (see below).
 * **Exporting folders and selections** (app "Export" or CLI `export`): the
   decrypted files go into a folder chosen in the system's folder dialog (never a path from the UI).
   Names come from the vault and are treated as hostile (`crates/pyxis-service/src/lib.rs` `safe_file_name_for`
@@ -245,10 +288,20 @@ it can, but cannot guarantee it:
   path. Every folder written into is created fresh by the export (an existing folder of the same name
   becomes "Docs (2)", never reused), and every file is created with create-new (O_EXCL): nothing is
   overwritten and no symlink is followed. A file that fails half-way (Cancel, Lock/auto-lock, a damaged
-  entry, a full disk) is deleted at once; files finished before stay. At most 100,000 items per export.
+  entry, a full disk) is deleted at once — including on a panic unwind (`store::UnlinkOnDrop`); files
+  finished before stay. At most 100,000 items per export.
   Limits: another program running as you could swap a just-created folder for a symlink before Pyxis
-  writes into it (no `openat`-style defence); `Ctrl+C` on the CLI leaves the file being written; the
-  exported copies are ordinary files with your default permissions.
+  writes into it (no `openat`-style defence); `Ctrl+C` on the CLI leaves the file being written.
+* **File permissions (owner-only by default)**: every file Pyxis creates — generated keyfiles,
+  `vault.pxh` and `vault.pxc`, rekey/quick-unlock/config state, and exported or decrypted plaintext
+  — is born owner-only (`0o600` on Unix) in the same `open(2)` call that creates it (the
+  `store::create_new_file` choke point: no umask window, no open-then-chmod race). Vault folders
+  the app creates itself are `0o700`. If you want to share an exported file with another local
+  account, relax its permissions yourself. **Honest limits:** Unix modes do nothing on FAT32/exFAT
+  USB sticks, SMB/network shares, or cloud-sync folders mounted without POSIX modes — there the
+  location's own ACLs decide; Windows applies NTFS ACL inheritance from the parent folder instead
+  of a POSIX mode; and an attacker who is *already you* (malware in your session) reads everything
+  anyway.
 * **Flutter & `libmpv` memory**: Flutter's image/GPU texture cache and `libmpv` decoder buffers
   hold decoded pixels and video frames in RAM/VRAM while open. Pyxis evicts and clears Flutter's
   `ImageCache`, zero-fills its Dart byte LRU caches, and disposes `media_kit` players on close and

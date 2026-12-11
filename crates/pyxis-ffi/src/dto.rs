@@ -65,10 +65,22 @@ impl std::error::Error for FfiError {}
 
 /// Raw decrypted media bytes (image or thumbnail) returned straight to Flutter
 /// RAM (`Uint8List`) without ever touching disk.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is written by hand so a logged value shows the length and MIME
+/// type only — never the (plaintext) bytes.
+#[derive(Clone)]
 pub struct MediaBytes {
     pub bytes: Vec<u8>,
     pub mime: String,
+}
+
+impl std::fmt::Debug for MediaBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaBytes")
+            .field("bytes_len", &self.bytes.len())
+            .field("mime", &self.mime)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Outbound events pushed from Rust to Flutter via `StreamSink<PyxisEvent>`.

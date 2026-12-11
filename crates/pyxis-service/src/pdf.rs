@@ -484,7 +484,7 @@ impl AppService {
         }
         check_pdf_memory_budget(size, pyxis_core::kdf::available_memory_kib())?;
 
-        let raw = Zeroizing::new(session.container_read(&id)?);
+        let raw = session.container_read(&id)?;
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }

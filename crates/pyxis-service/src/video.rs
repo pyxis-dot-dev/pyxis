@@ -135,7 +135,7 @@ pub fn validate_video_container(
     }
     let peek_len = total.min(avi::AVI_HEADER_PEEK_BYTES);
     let head = match session.container_read_range(id, 0, peek_len) {
-        Ok(bytes) => Zeroizing::new(bytes),
+        Ok(bytes) => bytes,
         Err(_) => return Err("damaged"),
     };
     avi::validate_avi_header(&head, total)
@@ -368,13 +368,14 @@ fn finish_plan(
 }
 
 /// Decrypts file bytes `start..start + len` (at most `MAX_RESPONSE_BYTES`),
-/// every page authenticated. Errors come back as ready-made replies.
+/// every page authenticated. Errors come back as ready-made replies. The
+/// decrypted bytes are wiped when the caller is done (`Zeroizing`).
 pub fn read_source(
     session: &Session,
     id: &EntryId,
     start: u64,
     len: u64,
-) -> Result<Vec<u8>, Reply> {
+) -> Result<Zeroizing<Vec<u8>>, Reply> {
     let len = len.min(MAX_RESPONSE_BYTES);
     let body = match session.container_read_range(id, start, len) {
         Ok(body) => body,
@@ -558,7 +559,7 @@ mod tests {
             ] {
                 let reply = plan_and_read(Some(&s), &id, Some(&format!("bytes={start}-{end}")));
                 assert_eq!(reply.status, 206, "{start}-{end}");
-                assert_eq!(reply.body, &data[start..=end], "{start}-{end}");
+                assert_eq!(*reply.body, &data[start..=end], "{start}-{end}");
                 assert_eq!(
                     header(&reply, "Content-Range"),
                     Some(format!("bytes {start}-{end}/300").as_str())
@@ -568,9 +569,9 @@ mod tests {
             }
             // Suffix and open-ended forms.
             let tail = plan_and_read(Some(&s), &id, Some("bytes=-7"));
-            assert_eq!(tail.body, &data[293..]);
+            assert_eq!(*tail.body, &data[293..]);
             let from = plan_and_read(Some(&s), &id, Some("bytes=250-"));
-            assert_eq!(from.body, &data[250..]);
+            assert_eq!(*from.body, &data[250..]);
         }
     }
 
@@ -583,7 +584,7 @@ mod tests {
             let id = add(&s, "small.webm", &data, CS);
             let reply = plan_and_read(Some(&s), &id, None);
             assert_eq!(reply.status, 200);
-            assert_eq!(reply.body, data);
+            assert_eq!(*reply.body, data);
             assert_eq!(reply.content_type, "video/webm");
             assert_eq!(header(&reply, "Content-Range"), None);
         }
@@ -650,7 +651,7 @@ mod tests {
         let avi_reply = plan_and_read(Some(&s), &avi_id, None);
         assert_eq!(avi_reply.status, 200);
         assert_eq!(avi_reply.content_type, "video/x-msvideo");
-        assert_eq!(avi_reply.body, valid_avi);
+        assert_eq!(*avi_reply.body, valid_avi);
 
         // Spoofed/non-RIFF .avi and non-video extensions are refused with 415.
         for name in [

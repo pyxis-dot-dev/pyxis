@@ -309,6 +309,36 @@ mod tests {
         AppService::new(crate::HostProviders::default())
     }
 
+    /// Desktop "Generate keyfile": the saved keyfile must be owner-only
+    /// (0o600) from the moment its inode appears — it is a 2FA secret.
+    #[cfg(unix)]
+    #[test]
+    fn generated_keyfile_is_owner_only() {
+        use crate::providers::{FilePickerProvider, HostProviders};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        struct SaveTo(PathBuf);
+        impl FilePickerProvider for SaveTo {
+            fn save_file(&self, _suggested_name: &str) -> Result<Option<PathBuf>, AppError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path().join("pyxis.keyfile");
+        let providers = HostProviders {
+            picker: std::sync::Arc::new(SaveTo(dest.clone())),
+            ..HostProviders::default()
+        };
+        let svc = AppService::new(providers);
+        let name = svc.generate_keyfile().unwrap().expect("keyfile saved");
+        assert_eq!(name, "pyxis.keyfile");
+        assert_eq!(fs::metadata(&dest).unwrap().len(), 64);
+        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "generated keyfile must be owner-only");
+    }
+
     #[test]
     fn keyfile_2fa_and_recovery_key_end_to_end() {
         let tmp = TempDir::new().unwrap();

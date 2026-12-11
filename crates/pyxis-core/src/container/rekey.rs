@@ -54,7 +54,7 @@ use super::{
 use crate::rekey::{RekeyError, RekeyObserver, RekeyOptions, RekeyReport};
 use crate::store::{self, VaultLock};
 use crate::vault::{self, VaultKey};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -225,11 +225,8 @@ fn prepare_and_commit(
     let pending_pxh = dir.join(PENDING_HEADER);
     // A leftover from a previous attempt should already have been
     // removed by `recover`. create_new still refuses to overwrite.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&pending_pxc)?;
+    // Owner-only (0o600) at creation, like every Pyxis file.
+    let file = store::create_new_rw_file(&pending_pxc)?;
     #[cfg(test)]
     if crash_at == Some(Stage::TempCreated) {
         return Err(RekeyError::SimulatedCrash);

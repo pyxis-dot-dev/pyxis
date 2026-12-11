@@ -27,7 +27,12 @@
 //! ```
 //!
 //! This 34-byte prefix has the same shape as the first 34 bytes of a vault
-//! header, on purpose: same fields, same limits (`KdfParams::is_acceptable`).
+//! header, on purpose: same fields, same reader limits
+//! (`KdfParams::is_acceptable`). On WRITE, `encrypt` additionally enforces
+//! the new-vault floor (`kdf::acceptable_for_new`: at least 19 MiB / 2
+//! passes), with no bypass: settings that weak are locked into the file
+//! forever. On READ, only the ceiling applies, so old/weak files still
+//! open.
 //!
 //! Keys and binding, step by step:
 //! 1. `KEK = Argon2id(password, salt, settings from the prefix)`. Every file
@@ -68,7 +73,7 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
@@ -89,7 +94,9 @@ pub enum SingleFileError {
     Io(io::Error),
     /// A NEW password shorter than `MIN_PASSWORD_CHARS`.
     PasswordTooShort,
-    /// Argon2 settings outside the allowed limits (when encrypting).
+    /// Argon2 settings for a new file that are below the minimum strength
+    /// (19 MiB / 2 passes, the same floor as a new vault) or above the
+    /// reader ceilings (1 GiB / 20 passes).
     BadSettings,
     /// One message for "wrong password" and "damaged file", on purpose.
     WrongPasswordOrCorrupted,
@@ -107,9 +114,11 @@ impl fmt::Display for SingleFileError {
                 f,
                 "use at least {MIN_PASSWORD_CHARS} characters; a long phrase is better than a short complicated word"
             ),
-            SingleFileError::BadSettings => {
-                write!(f, "Argon2 settings are outside the allowed limits")
-            }
+            SingleFileError::BadSettings => write!(
+                f,
+                "Argon2 settings are too weak for a new file (at least 19 MiB and \
+                 2 passes) or outside the allowed limits"
+            ),
             SingleFileError::WrongPasswordOrCorrupted => {
                 write!(f, "wrong password, or the file was damaged or modified")
             }
@@ -206,6 +215,13 @@ impl Prefix {
 
 /// Encrypts everything from `input` into `output` in the versioned format,
 /// one chunk at a time (so files of any size work with little memory).
+///
+/// The Argon2 settings must pass [`crate::kdf::acceptable_for_new`] — the
+/// same floor as a new vault or a password change (OWASP's 19 MiB / 2
+/// passes minimum). There is deliberately no way around this: a PXSF file
+/// is made to be moved around (e-mailed, cloud-stored), so a weak KDF gets
+/// locked into the format forever with no upgrade path. Settings above the
+/// reader ceilings (1 GiB / 20 passes) are refused too.
 pub fn encrypt<R: Read, W: Write>(
     password: &[u8],
     algorithm: Algorithm,
@@ -213,10 +229,35 @@ pub fn encrypt<R: Read, W: Write>(
     input: &mut R,
     output: &mut W,
 ) -> Result<(), SingleFileError> {
+    encrypt_inner(password, algorithm, kdf, input, output, true)
+}
+
+/// Same as [`encrypt`], but skips the new-file KDF floor. Exists only so
+/// tests (and only tests) can build weak fixtures quickly; never compiled
+/// into non-test builds.
+#[cfg(test)]
+pub(crate) fn encrypt_for_tests<R: Read, W: Write>(
+    password: &[u8],
+    algorithm: Algorithm,
+    kdf: KdfParams,
+    input: &mut R,
+    output: &mut W,
+) -> Result<(), SingleFileError> {
+    encrypt_inner(password, algorithm, kdf, input, output, false)
+}
+
+fn encrypt_inner<R: Read, W: Write>(
+    password: &[u8],
+    algorithm: Algorithm,
+    kdf: KdfParams,
+    input: &mut R,
+    output: &mut W,
+    check_kdf: bool,
+) -> Result<(), SingleFileError> {
     if !new_password_ok(password) {
         return Err(SingleFileError::PasswordTooShort);
     }
-    if !kdf.is_acceptable() {
+    if check_kdf && !crate::kdf::acceptable_for_new(&kdf) {
         return Err(SingleFileError::BadSettings);
     }
     let prefix = Prefix {
@@ -361,17 +402,21 @@ fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 
 /// Creates `path` (refusing to replace an existing file), lets `fill` write
 /// to it, and deletes it again if anything fails, so no partial plaintext
-/// is ever left behind.
+/// is ever left behind — including on a panic unwind (`UnlinkOnDrop`).
 fn write_new_output(
     path: &Path,
     fill: impl FnOnce(&mut BufWriter<File>) -> Result<(), SingleFileError>,
 ) -> Result<(), SingleFileError> {
     let file = crate::store::create_new_file(path)?;
+    let mut guard = crate::store::UnlinkOnDrop::new(path);
     let mut out = BufWriter::new(file);
     let result = fill(&mut out).and_then(|()| Ok(out.flush()?));
     drop(out);
-    if result.is_err() {
-        let _ = fs::remove_file(path);
+    // The handle is closed: commit keeps the file, anything else unlinks
+    // the partial plaintext (guard drops armed on the Err path).
+    match result {
+        Ok(()) => guard.disarm(),
+        Err(_) => drop(guard),
     }
     result
 }

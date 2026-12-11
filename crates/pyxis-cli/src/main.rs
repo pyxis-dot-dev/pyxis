@@ -599,6 +599,9 @@ fn encrypt_file(
     // doesn't leave an empty file behind.
     check_new_password(password.as_bytes())?;
 
+    // The guard unlinks the partial output on any failure or panic
+    // unwind; disarmed once the full write is flushed.
+    let mut guard = pyxis_core::store::UnlinkOnDrop::new(output);
     let mut out = BufWriter::new(create_new_file(output)?);
     let bar = progress_bar(total, "Encrypting");
     let mut source = bar.wrap_read(source);
@@ -611,10 +614,13 @@ fn encrypt_file(
     )
     .and_then(|()| out.flush().map_err(Into::into));
     bar.finish_and_clear();
-    if let Err(e) = result {
-        drop(out);
-        let _ = fs::remove_file(output);
-        return Err(e.into());
+    drop(out);
+    match result {
+        Ok(()) => guard.disarm(),
+        Err(e) => {
+            drop(guard);
+            return Err(e.into());
+        }
     }
     println!(
         "Encrypted {} -> {} ({algorithm})",
@@ -813,12 +819,10 @@ struct Unlocked {
 
 fn generate_keyfile_cmd(output: &Path) -> CliResult {
     let bytes = pyxis_core::recovery::generate_keyfile_bytes();
+    // create_new_file creates the keyfile 0o600 atomically in the open(2)
+    // call on Unix — no open→chmod window in which another account could
+    // read it.
     let mut out = create_new_file(output)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = out.set_permissions(fs::Permissions::from_mode(0o600));
-    }
     out.write_all(&*bytes)?;
     out.sync_all()?;
     println!(

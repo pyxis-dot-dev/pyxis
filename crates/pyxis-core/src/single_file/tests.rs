@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{derive_key, encrypt as legacy_seal};
+use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,7 +42,10 @@ impl Drop for Scratch {
 
 fn seal(alg: Algorithm, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    encrypt(PW, alg, CHEAP, &mut Cursor::new(data), &mut out).unwrap();
+    // CHEAP settings are below the new-file floor, so fixtures go through
+    // the test-only bypass; the public `encrypt` is separately proven to
+    // reject them.
+    encrypt_for_tests(PW, alg, CHEAP, &mut Cursor::new(data), &mut out).unwrap();
     out
 }
 
@@ -57,6 +61,74 @@ fn legacy(pw: &[u8], salt: [u8; SALT_LEN], data: &[u8]) -> Vec<u8> {
     let sealed = legacy_seal(&key, data);
     blob.extend_from_slice(&sealed.expect("legacy seal"));
     blob
+}
+
+#[test]
+fn public_encrypt_enforces_the_kdf_floor() {
+    // Everything below kdf::acceptable_for_new is refused for NEW files,
+    // with no public bypass. (The reader keeps the ceiling-only check, so
+    // files like these, once made, still decrypt.)
+    let below_floor = [
+        // The old cheap fixture as a whole.
+        CHEAP,
+        // One KiB under the 19 MiB floor, passes and lanes fine.
+        KdfParams {
+            mem_kib: crate::kdf::MIN_NEW_MEM_KIB - 1,
+            iterations: crate::kdf::MIN_NEW_ITERATIONS,
+            parallelism: 1,
+        },
+        // Enough memory, but a single pass.
+        KdfParams {
+            mem_kib: crate::kdf::MIN_NEW_MEM_KIB,
+            iterations: 1,
+            parallelism: 1,
+        },
+    ];
+    for kdf in below_floor {
+        let mut out = Vec::new();
+        assert!(
+            matches!(
+                encrypt(
+                    PW,
+                    Algorithm::DEFAULT,
+                    kdf,
+                    &mut Cursor::new(b"x"),
+                    &mut out
+                ),
+                Err(SingleFileError::BadSettings)
+            ),
+            "{kdf:?} must be refused for a new file"
+        );
+        assert!(out.is_empty(), "nothing may be written before the check");
+    }
+}
+
+#[test]
+fn public_encrypt_accepts_low_and_still_writes_nothing_weaker() {
+    // Strength::Low is the documented minimum and must pass.
+    let low = crate::kdf::Strength::Low.params();
+    let mut out = Vec::new();
+    encrypt(
+        PW,
+        Algorithm::DEFAULT,
+        low,
+        &mut Cursor::new(b"x"),
+        &mut out,
+    )
+    .expect("Strength::Low must be accepted");
+    // The written prefix carries exactly the Low settings.
+    let mut raw = [0u8; PREFIX_LEN];
+    raw.copy_from_slice(&out[..PREFIX_LEN]);
+    let prefix = Prefix::parse(&raw).unwrap();
+    assert_eq!(prefix.kdf, low);
+}
+
+#[test]
+fn decrypt_still_opens_legacy_weak_pxsf_files() {
+    // Files minted before the floor (or by a hostile writer) still open:
+    // the read path keeps the ceiling-only check.
+    let blob = seal(Algorithm::DEFAULT, b"weak but old");
+    assert_eq!(open(&blob, PW).unwrap(), b"weak but old");
 }
 
 #[test]
@@ -158,6 +230,13 @@ fn decrypt_file_reads_the_new_format_and_cleans_up_on_failure() {
     let out = s.file("a.txt");
     assert_eq!(decrypt_file(PW, &enc, &out).unwrap(), Format::Versioned);
     assert_eq!(fs::read(&out).unwrap(), b"hello");
+    // The plaintext output is created owner-only, like every Pyxis file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "decrypted output must be owner-only");
+    }
     // Never overwrites.
     assert!(matches!(
         decrypt_file(PW, &enc, &out),
@@ -247,7 +326,7 @@ fn short_files_version_zero_and_inner_algorithm_mismatch_are_refused() {
 
     // Prefix algorithm disagrees with inner PXCK algorithm byte -> refused.
     let mut sealed = Vec::new();
-    encrypt(
+    encrypt_for_tests(
         b"test password",
         Algorithm::XChaCha20Poly1305,
         CHEAP,

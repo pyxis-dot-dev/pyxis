@@ -103,7 +103,6 @@ fn domain_separation_labels_are_byte_identical() {
 
 #[test]
 fn single_file_layout_matches_the_document() {
-    use pyxis_core::KdfParams;
     use pyxis_core::single_file::{self, PREFIX_LEN};
     assert_eq!(PREFIX_LEN, 34);
     assert!(DOC.contains("Prefix length: **34 bytes**"));
@@ -112,12 +111,10 @@ fn single_file_layout_matches_the_document() {
     assert_eq!(single_file::LEGACY_FALLBACK_MAX, 256 * 1024 * 1024);
     assert!(DOC.contains("at most 256 MiB"));
 
-    // Cheap settings: this checks the layout, not Argon2.
-    let kdf = KdfParams {
-        mem_kib: 64,
-        iterations: 2,
-        parallelism: 1,
-    };
+    // Strength::Low (19 MiB, 2 passes): the minimum the public encrypt
+    // accepts. Costs ~15 ms once; this still checks the layout, not
+    // Argon2 strength.
+    let kdf = pyxis_core::kdf::Strength::Low.params();
     let data = vec![7u8; 70_000]; // two chunks
     let mut out = Vec::new();
     let pw = b"format doc password";
@@ -125,7 +122,11 @@ fn single_file_layout_matches_the_document() {
     let u32_at = |i: usize| u32::from_le_bytes(out[i..i + 4].try_into().unwrap());
     assert_eq!(&out[0..4], b"PXSF");
     assert_eq!((out[4], out[5]), (1, 2), "version 1, algorithm 2");
-    assert_eq!((u32_at(6), u32_at(10), u32_at(14)), (64, 2, 1));
+    assert_eq!(
+        (u32_at(6), u32_at(10), u32_at(14)),
+        (19 * 1024, 2, 1),
+        "prefix pins the exact Low settings"
+    );
     // offset 34: the chunked stream
     assert_eq!(&out[34..38], b"PXCK");
     assert_eq!(out[38], 2);

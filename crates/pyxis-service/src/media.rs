@@ -267,13 +267,17 @@ impl ThumbCache {
         }
     }
 
-    /// Returns a copy of the cached thumbnail and marks it as recently used.
-    pub fn get(&mut self, id: &EntryId) -> Option<(Vec<u8>, &'static str)> {
+    /// Returns a (wiped-on-drop) copy of the cached thumbnail and marks it
+    /// as recently used.
+    pub fn get(&mut self, id: &EntryId) -> Option<(Zeroizing<Vec<u8>>, &'static str)> {
         let slot = self.items.get_mut(id)?;
         self.clock = self.clock.wrapping_add(1);
         slot.stamp = self.clock;
         let stamp = slot.stamp;
-        let out = (slot.thumb.bytes.as_slice().to_vec(), slot.thumb.mime);
+        let out = (
+            Zeroizing::new(slot.thumb.bytes.as_slice().to_vec()),
+            slot.thumb.mime,
+        );
         self.order.push_back((*id, stamp));
         self.maybe_compact_order();
         Some(out)
@@ -392,7 +396,9 @@ impl Drop for Permit<'_> {
 pub struct Reply {
     pub status: u16,
     pub content_type: &'static str,
-    pub body: Vec<u8>,
+    /// The served bytes, wiped when the reply is dropped (`Zeroizing`):
+    /// a full-resolution image can be up to 100 MiB of plaintext.
+    pub body: Zeroizing<Vec<u8>>,
     /// Extra headers. Images don't need any; videos add `Content-Range` and
     /// `Accept-Ranges` (see `video.rs`). `Content-Type`, `Cache-Control` and
     /// `X-Content-Type-Options` are always added by `lib.rs`.
@@ -400,7 +406,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    pub fn ok(content_type: &'static str, body: Vec<u8>) -> Self {
+    pub fn ok(content_type: &'static str, body: Zeroizing<Vec<u8>>) -> Self {
         Reply {
             status: 200,
             content_type,
@@ -414,7 +420,7 @@ impl Reply {
         Reply {
             status,
             content_type: "text/plain; charset=utf-8",
-            body: message.as_bytes().to_vec(),
+            body: Zeroizing::new(message.as_bytes().to_vec()),
             headers: Vec::new(),
         }
     }
@@ -522,6 +528,8 @@ fn serve_container(session: &Session, variant: Variant, id: &EntryId) -> Reply {
         return Reply::error(401, "the vault is locked");
     }
     match variant {
+        // The 100 MiB full image passes straight through: zero extra
+        // copies, wiped when the reply is dropped.
         Variant::Full => Reply::ok(mime, data),
         Variant::Thumb => match make_thumbnail(&data) {
             Ok(thumb) => {
@@ -529,9 +537,11 @@ fn serve_container(session: &Session, variant: Variant, id: &EntryId) -> Reply {
                 if session.closed.load(Ordering::SeqCst) {
                     return Reply::error(401, "the vault is locked");
                 }
-                let reply = Reply::ok(thumb.mime, thumb.bytes.as_slice().to_vec());
+                let reply = Reply::ok(thumb.mime, Zeroizing::new(thumb.bytes.as_slice().to_vec()));
                 session.queue_container_image_thumb(*id, thumb.bytes.clone());
                 thumbs.insert(*id, thumb);
+                // `data` (the full-resolution source, up to 100 MiB) drops
+                // here: wiped.
                 reply
             }
             Err(_) => Reply::error(415, "can't make a preview of this image"),
@@ -545,12 +555,12 @@ fn serve_stored_container_thumb(session: &Session, id: &EntryId) -> Option<Reply
     match session.container_thumbnail(id) {
         Ok(Some(bytes)) => {
             let mime = stored_thumb_mime(&bytes);
-            let thumb = Thumb::new(bytes, mime);
+            let thumb = Thumb::from_zeroizing(bytes, mime);
             let mut thumbs = crate::guard(&session.thumbs);
             if session.closed.load(Ordering::SeqCst) {
                 return Some(Reply::error(401, "the vault is locked"));
             }
-            let reply = Reply::ok(thumb.mime, thumb.bytes.as_slice().to_vec());
+            let reply = Reply::ok(thumb.mime, Zeroizing::new(thumb.bytes.as_slice().to_vec()));
             thumbs.insert(*id, thumb);
             Some(reply)
         }
@@ -583,12 +593,12 @@ fn serve_container_video_thumb(session: &Session, id: &EntryId) -> Reply {
     match session.container_thumbnail(id) {
         Ok(Some(bytes)) => {
             let mime = stored_thumb_mime(&bytes);
-            let thumb = Thumb::new(bytes, mime);
+            let thumb = Thumb::from_zeroizing(bytes, mime);
             let mut thumbs = crate::guard(&session.thumbs);
             if session.closed.load(Ordering::SeqCst) {
                 return Reply::error(401, "the vault is locked");
             }
-            let reply = Reply::ok(thumb.mime, thumb.bytes.as_slice().to_vec());
+            let reply = Reply::ok(thumb.mime, Zeroizing::new(thumb.bytes.as_slice().to_vec()));
             thumbs.insert(*id, thumb);
             reply
         }
@@ -606,7 +616,7 @@ fn serve_container_pdf_thumb(session: &Session, id: &EntryId, size: u64) -> Repl
         return Reply::error(413, "PDF is too large for a thumbnail");
     }
     let data = match session.container_read(id) {
-        Ok(data) => Zeroizing::new(data),
+        Ok(data) => data,
         Err(_) if session.closed.load(Ordering::SeqCst) => {
             return Reply::error(401, "the vault is locked");
         }
@@ -621,7 +631,7 @@ fn serve_container_pdf_thumb(session: &Session, id: &EntryId, size: u64) -> Repl
             if session.closed.load(Ordering::SeqCst) {
                 return Reply::error(401, "the vault is locked");
             }
-            let reply = Reply::ok(thumb.mime, thumb.bytes.as_slice().to_vec());
+            let reply = Reply::ok(thumb.mime, Zeroizing::new(thumb.bytes.as_slice().to_vec()));
             session.queue_container_image_thumb(*id, thumb.bytes.clone());
             thumbs.insert(*id, thumb);
             reply
@@ -724,7 +734,7 @@ mod tests {
             let full = serve(Some(&session), &format!("/full/{id}"));
             assert_eq!(full.status, 200);
             assert_eq!(full.content_type, "image/png");
-            assert_eq!(full.body, original);
+            assert_eq!(*full.body, original);
 
             // Thumbnail: fits in 256x256 with the aspect ratio kept (2:1).
             let thumb = serve(Some(&session), &format!("/thumb/{id}"));

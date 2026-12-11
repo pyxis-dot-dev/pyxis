@@ -267,7 +267,10 @@ proptest! {
         data in proptest::collection::vec(any::<u8>(), 0..3000),
     ) {
         let mut sealed = Vec::new();
-        single_file::encrypt(PW, alg, CHEAP_KDF, &mut Cursor::new(&data), &mut sealed).unwrap();
+        // CHEAP_KDF is below the new-file floor; fixtures use the test-only
+        // bypass (the public encrypt is proven to reject it in law09).
+        single_file::encrypt_for_tests(PW, alg, CHEAP_KDF, &mut Cursor::new(&data), &mut sealed)
+            .unwrap();
         let mut out = Vec::new();
         single_file::decrypt(PW, &mut Cursor::new(&sealed), &mut out).unwrap();
         prop_assert_eq!(out, data);
@@ -295,22 +298,22 @@ proptest! {
             ids.push(c.add(&lock, &format!("f{i}.bin"), data).unwrap());
         }
         for (id, data) in ids.iter().zip(&files) {
-            prop_assert_eq!(&c.read(id).unwrap(), data);
+            prop_assert_eq!(&*c.read(id).unwrap(), data);
             let start = if data.is_empty() { 0 } else { from.index(data.len()) };
             let end = (start + take).min(data.len());
             prop_assert_eq!(
-                &c.read_range(id, start as u64, take as u64).unwrap(),
+                &*c.read_range(id, start as u64, take as u64).unwrap(),
                 &data[start..end]
             );
         }
         drop(c);
         let c = reopen(&dir, PW, &lock).unwrap();
         for (id, data) in ids.iter().zip(&files) {
-            prop_assert_eq!(&c.read(id).unwrap(), data);
+            prop_assert_eq!(&*c.read(id).unwrap(), data);
             let start = if data.is_empty() { 0 } else { from.index(data.len()) };
             let end = (start + take).min(data.len());
             prop_assert_eq!(
-                &c.read_range(id, start as u64, take as u64).unwrap(),
+                &*c.read_range(id, start as u64, take as u64).unwrap(),
                 &data[start..end]
             );
         }
@@ -389,7 +392,10 @@ proptest! {
         extra in proptest::collection::vec(any::<u8>(), 1..24),
     ) {
         let mut sealed = Vec::new();
-        single_file::encrypt(PW, alg, CHEAP_KDF, &mut Cursor::new(&data), &mut sealed).unwrap();
+        // CHEAP_KDF is below the new-file floor; fixtures use the test-only
+        // bypass (the public encrypt is proven to reject it in law09).
+        single_file::encrypt_for_tests(PW, alg, CHEAP_KDF, &mut Cursor::new(&data), &mut sealed)
+            .unwrap();
         let changed = match mode {
             0 => {
                 let mut f = sealed.clone();
@@ -471,7 +477,7 @@ proptest! {
         if hit_own {
             prop_assert!(result.is_err(), "tamper (kind={}) in own page or truncation was not caught", kind);
         } else if let Ok(got) = result {
-            prop_assert_eq!(&got, data, "wrong plaintext after tamper kind={}", kind);
+            prop_assert_eq!(&*got, data, "wrong plaintext after tamper kind={}", kind);
         }
     }
 }
@@ -756,7 +762,8 @@ proptest! {
         );
         // The single-file format too.
         let mut sealed = Vec::new();
-        single_file::encrypt(PW, alg, CHEAP_KDF, &mut Cursor::new(b"secret"), &mut sealed).unwrap();
+        single_file::encrypt_for_tests(PW, alg, CHEAP_KDF, &mut Cursor::new(b"secret"), &mut sealed)
+            .unwrap();
         let mut out = Vec::new();
         prop_assert!(single_file::decrypt(&wrong, &mut Cursor::new(&sealed), &mut out).is_err());
     }
@@ -825,7 +832,7 @@ proptest! {
         prop_assert!(reopen(&dir, PW, &lock).is_err(), "old password still opens");
         let c = reopen(&dir, &new_pw, &lock).unwrap();
         for (id, data) in ids.iter().zip(&files) {
-            prop_assert_eq!(&c.read(id).unwrap(), data);
+            prop_assert_eq!(&*c.read(id).unwrap(), data);
         }
         drop(c);
 
@@ -844,10 +851,10 @@ proptest! {
         rekey_with_held_options(&lock, &dir, &new_pw, &opts, &mut Quiet).unwrap();
         let c = reopen(&dir, &new_pw, &lock).unwrap();
         for (id, data) in ids.iter().zip(&files) {
-            prop_assert_eq!(&c.read(id).unwrap(), data);
+            prop_assert_eq!(&*c.read(id).unwrap(), data);
         }
         let thumb = c.thumbnail(&ids[0]).unwrap();
-        prop_assert_eq!(thumb.as_deref(), Some(&b"\xFF\xD8\xFFthumb"[..]));
+        prop_assert_eq!(thumb.as_ref().map(|v| v.as_slice()), Some(&b"\xFF\xD8\xFFthumb"[..]));
         prop_assert_eq!(c.tags().get(&ids[0]), &["kept".to_string()]);
         drop(c);
         prop_assert!(Container::open(&dir, old_key, &lock).is_err(), "old master key still opens");
@@ -1136,6 +1143,20 @@ proptest! {
             prop_assert!(kdf.mem_kib >= crate::kdf::Strength::Low.params().mem_kib);
             prop_assert!(kdf.iterations >= crate::kdf::Strength::Low.params().iterations);
         }
+        // A NEW single file can never be minted below the floor, whatever a
+        // front end passes: the public encrypt fails with BadSettings and
+        // writes nothing. (Readers keep the ceiling-only check so old weak
+        // files still open.)
+        if !crate::kdf::acceptable_for_new(&kdf) {
+            let mut out = Vec::new();
+            let err =
+                single_file::encrypt(PW, alg, kdf, &mut Cursor::new(b"x"), &mut out).unwrap_err();
+            prop_assert!(
+                matches!(err, single_file::SingleFileError::BadSettings),
+                "below-floor settings minted a new file: {err:?} (kdf {kdf:?})"
+            );
+            prop_assert!(out.is_empty(), "no bytes before the settings check");
+        }
         if kdf.is_acceptable() {
             prop_assert!(kdf.mem_kib <= KdfParams::MAX_MEM_KIB);
             prop_assert!((1..=KdfParams::MAX_ITERATIONS).contains(&kdf.iterations));
@@ -1415,9 +1436,9 @@ proptest! {
                 let reopened = reopen(&dir, PW, &lock).unwrap();
                 prop_assert_eq!(reopened.page_count(), plan.proposed_pages);
                 prop_assert_eq!(reopened.health(), SuperblockHealth::Clean);
-                prop_assert_eq!(reopened.read(&id).unwrap(), payload);
+                prop_assert_eq!(&*reopened.read(&id).unwrap(), &payload);
                 let thumb = reopened.thumbnail(&id).unwrap();
-                prop_assert_eq!(thumb.as_deref(), Some(&b"\xFF\xD8\xFFthumb"[..]));
+                prop_assert_eq!(thumb.as_ref().map(|v| v.as_slice()), Some(&b"\xFF\xD8\xFFthumb"[..]));
                 prop_assert_eq!(reopened.tags().get(&id), &["keep".to_string()]);
             }
             // 1: crash before superblock commit -> previous generation intact
@@ -1429,9 +1450,9 @@ proptest! {
                 drop(c);
                 let reopened = reopen(&dir, PW, &lock).unwrap();
                 prop_assert_eq!(reopened.page_count(), 64);
-                prop_assert_eq!(reopened.read(&id).unwrap(), payload);
+                prop_assert_eq!(&*reopened.read(&id).unwrap(), &payload);
                 let thumb = reopened.thumbnail(&id).unwrap();
-                prop_assert_eq!(thumb.as_deref(), Some(&b"\xFF\xD8\xFFthumb"[..]));
+                prop_assert_eq!(thumb.as_ref().map(|v| v.as_slice()), Some(&b"\xFF\xD8\xFFthumb"[..]));
             }
             // 2: crash after superblock commit before truncate -> new generation clean
             _ => {
@@ -1447,9 +1468,9 @@ proptest! {
                 let reopened = reopen(&dir, PW, &lock).unwrap();
                 prop_assert_eq!(reopened.page_count(), plan.proposed_pages);
                 prop_assert_eq!(reopened.health(), SuperblockHealth::Clean);
-                prop_assert_eq!(reopened.read(&id).unwrap(), payload);
+                prop_assert_eq!(&*reopened.read(&id).unwrap(), &payload);
                 let thumb = reopened.thumbnail(&id).unwrap();
-                prop_assert_eq!(thumb.as_deref(), Some(&b"\xFF\xD8\xFFthumb"[..]));
+                prop_assert_eq!(thumb.as_ref().map(|v| v.as_slice()), Some(&b"\xFF\xD8\xFFthumb"[..]));
             }
         }
     }

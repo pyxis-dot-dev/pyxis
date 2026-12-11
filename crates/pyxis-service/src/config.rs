@@ -665,21 +665,12 @@ pub fn save(dir: &Path, settings: &Settings) -> io::Result<()> {
     let mut to_write = settings.clone();
     to_write.version = CONFIG_VERSION;
     let json = serde_json::to_string_pretty(&to_write).map_err(io::Error::other)?;
+    // write_file_atomic creates the file owner-only (0o600) atomically on
+    // Unix — its temp file goes through `store::create_new_file` — so no
+    // follow-up chmod is needed.
     pyxis_core::store::write_file_atomic(dir, CONFIG_FILE, json.as_bytes())?;
-    restrict_to_owner(&dir.join(CONFIG_FILE));
     Ok(())
 }
-
-/// Unix: `chmod 600`, so other user accounts can't read the remembered path.
-/// (Your config folder is usually private already; this is belt and braces.)
-#[cfg(unix)]
-fn restrict_to_owner(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn restrict_to_owner(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {

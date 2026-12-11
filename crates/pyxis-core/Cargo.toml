@@ -17,7 +17,11 @@ aes-gcm = { version = "0.10", features = ["zeroize"] }
 # are wiped from memory when a cipher object is dropped. No new code.
 aes = { version = "0.8", features = ["zeroize"] }
 polyval = { version = "0.6", features = ["zeroize"] }
-argon2 = { version = "0.5", features = ["std"] }
+# Argon2id KDF. "zeroize" wipes the crate's internal H0 digest (a 64-byte
+# Blake2b digest of the raw password) and its finalize intermediates. The
+# KEK-equivalent workspace itself is caller-owned: `derive_key_with_params`
+# guards it with `pyxis_mlock::GuardedSlice` (see lib.rs).
+argon2 = { version = "0.5", features = ["std", "zeroize"] }
 chacha20poly1305 = "0.10"
 # HKDF-SHA256 derives a separate AES key for every file (RFC 5869).
 hkdf = "0.12"

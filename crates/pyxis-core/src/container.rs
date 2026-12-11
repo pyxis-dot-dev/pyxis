@@ -2258,20 +2258,23 @@ impl Container {
     }
 
     /// Reads the whole file. The vector length is the stored logical size:
-    /// padding inside pages is discarded.
-    pub fn read(&self, id: &EntryId) -> Result<Vec<u8>, ContainerError> {
+    /// padding inside pages is discarded. The plaintext is wrapped in
+    /// `Zeroizing`: it is wiped when the caller is done with it.
+    pub fn read(&self, id: &EntryId) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
         let size = self.lookup(id)?.size;
         self.read_range(id, 0, size)
     }
 
     /// Reads `[start, start+len)` of the file, clipped to the logical size.
-    /// Only the overlapping pages are decrypted.
+    /// Only the overlapping pages are decrypted. The plaintext is wrapped
+    /// in `Zeroizing`: partially assembled bytes are wiped automatically
+    /// if a later page fails authentication.
     pub fn read_range(
         &self,
         id: &EntryId,
         start: u64,
         len: u64,
-    ) -> Result<Vec<u8>, ContainerError> {
+    ) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
         let (size, pages) = {
             let e = self.lookup(id)?;
             if e.kind != EntryKind::File {
@@ -2280,7 +2283,7 @@ impl Container {
             (e.size, e.pages.clone())
         };
         if start >= size || len == 0 {
-            return Ok(Vec::new());
+            return Ok(Zeroizing::new(Vec::new()));
         }
         let end = start.saturating_add(len).min(size);
         let room = data_room(self.params.page_size) as u64;
@@ -2294,7 +2297,7 @@ impl Container {
                 "index page list is shorter than the file size",
             ));
         }
-        let mut out = Vec::with_capacity((end - start) as usize);
+        let mut out = Zeroizing::new(Vec::with_capacity((end - start) as usize));
         for (i, pref) in pages.iter().enumerate().take(last + 1).skip(first) {
             let (got_id, offset, chunk) = self.read_data_page(pref, KIND_DATA)?;
             if got_id != *id {
@@ -2644,8 +2647,9 @@ impl Container {
         )
     }
 
-    /// Returns the stored thumbnail bytes (no padding), or `None`.
-    pub fn thumbnail(&self, id: &EntryId) -> Result<Option<Vec<u8>>, ContainerError> {
+    /// Returns the stored thumbnail bytes (no padding), or `None`. The
+    /// bytes are wiped when the caller is done with them (`Zeroizing`).
+    pub fn thumbnail(&self, id: &EntryId) -> Result<Option<Zeroizing<Vec<u8>>>, ContainerError> {
         let (size, pages) = {
             let e = self.lookup(id)?;
             (e.thumb_size as u64, e.thumb_pages.clone())
@@ -2654,7 +2658,7 @@ impl Container {
             return Ok(None);
         }
         let room = data_room(self.params.page_size) as u64;
-        let mut out = Vec::with_capacity(size as usize);
+        let mut out = Zeroizing::new(Vec::with_capacity(size as usize));
         for (i, pref) in pages.iter().enumerate() {
             let (got_id, offset, chunk) = self.read_data_page(pref, KIND_THUMB)?;
             if got_id != *id {
@@ -3248,7 +3252,10 @@ fn create_inner(
         ));
     }
     let created_dir = if !dir.exists() {
-        fs::create_dir(dir)?;
+        // Owner-only on Unix: the folder will hold the key-wrapped header
+        // and the encrypted container, and may be created in a
+        // permissively-ACL'd location (USB stick, network share).
+        store::create_private_dir(dir)?;
         true
     } else {
         false
@@ -3311,12 +3318,7 @@ fn create_inner(
     let key = VaultKey::new(algorithm, master);
 
     let path = dir.join(CONTAINER_FILE);
-    let file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
+    let file = match store::create_new_rw_file(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             drop(lock);

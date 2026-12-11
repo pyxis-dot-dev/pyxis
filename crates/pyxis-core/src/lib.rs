@@ -121,8 +121,21 @@ pub fn derive_key_with_params(
     // Zeroizing wraps the key so its memory is overwritten with zeros
     // automatically when it goes out of scope. No leftover key bytes in RAM.
     let mut key = Zeroizing::new([0u8; 32]);
+    // The Argon2 workspace is KEK-equivalent key material, not scratch
+    // space: with parallelism = 1 (all Pyxis presets) its final 1 KiB block
+    // alone regenerates the derived key via blake2b_long with zero
+    // password guessing. It therefore lives on exclusively owned,
+    // page-aligned OS pages that (on Linux/Android) crash dumps exclude
+    // and forked children never inherit, that are best-effort `mlock`ed
+    // up to 64 MiB, and that are volatile-zeroized and returned to the OS
+    // on every exit path — `Drop` runs on the `Ok` and `Err` branches
+    // alike. `hash_password_into_with_memory` takes that workspace from
+    // us; `hash_password_into` would allocate a plain `Vec<Block>` and
+    // drop it unwiped.
+    let mut workspace =
+        pyxis_mlock::GuardedSlice::<argon2::Block>::new(argon2.params().block_count());
     // `&mut *key` reaches through the Zeroizing wrapper to the array inside.
-    argon2.hash_password_into(password, salt, &mut *key)?;
+    argon2.hash_password_into_with_memory(password, salt, &mut *key, workspace.as_mut_slice())?;
     Ok(key)
 }
 
@@ -191,6 +204,61 @@ mod laws;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derive_key_known_answer() {
+        // Pins the exact keys the historical `hash_password_into`-based
+        // implementation produced (captured before the guarded-workspace
+        // change). The guarded workspace must derive bit-identical keys,
+        // or every existing vault and single file would stop opening.
+        let a = derive_key_with_params(
+            b"correct horse battery staple",
+            &[7u8; SALT_LEN],
+            &KdfParams {
+                mem_kib: 64,
+                iterations: 1,
+                parallelism: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *a,
+            [
+                0x96, 0xa8, 0x8b, 0xe1, 0x5c, 0x96, 0x89, 0xb1, 0x9b, 0x14, 0x53, 0xa1, 0xb6, 0xa9,
+                0x3f, 0x5c, 0x63, 0x0c, 0x5a, 0xdf, 0x3f, 0xde, 0x1b, 0xd9, 0xad, 0x08, 0xce, 0xb8,
+                0xe8, 0x1a, 0xda, 0x54,
+            ]
+        );
+        // A second lane exercises the multi-lane workspace layout.
+        let b = derive_key_with_params(
+            b"correct horse battery staple",
+            &[7u8; SALT_LEN],
+            &KdfParams {
+                mem_kib: 64,
+                iterations: 1,
+                parallelism: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *b,
+            [
+                0x2f, 0xfa, 0xb4, 0xa4, 0xba, 0x01, 0x9b, 0x26, 0x1d, 0x73, 0x32, 0x76, 0x75, 0xa7,
+                0x96, 0xd4, 0xed, 0x16, 0x36, 0x14, 0xda, 0x9b, 0xf9, 0x84, 0xa1, 0x91, 0xa3, 0xcc,
+                0x4f, 0x5a, 0x40, 0x35,
+            ]
+        );
+    }
+
+    #[test]
+    fn argon2_block_is_zeroize() {
+        // Compile-time proof that the `zeroize` feature on our argon2
+        // dependency is enabled: without it the crate never wipes its
+        // internal H0 digest (64 bytes of Blake2b state over the raw
+        // password) nor its finalize intermediates.
+        fn assert_zeroize<T: zeroize::Zeroize>() {}
+        assert_zeroize::<argon2::Block>();
+    }
 
     #[test]
     fn round_trip() {

@@ -366,7 +366,8 @@ impl Session {
         self.with_container_res(|c| c.meta(id))
     }
 
-    pub fn container_read(&self, id: &EntryId) -> Result<Vec<u8>, AppError> {
+    /// The decrypted bytes, wiped when the caller is done (`Zeroizing`).
+    pub fn container_read(&self, id: &EntryId) -> Result<Zeroizing<Vec<u8>>, AppError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -377,12 +378,13 @@ impl Session {
         Ok(bytes)
     }
 
+    /// The decrypted byte range, wiped when the caller is done (`Zeroizing`).
     pub fn container_read_range(
         &self,
         id: &EntryId,
         start: u64,
         len: u64,
-    ) -> Result<Vec<u8>, AppError> {
+    ) -> Result<Zeroizing<Vec<u8>>, AppError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -476,7 +478,12 @@ impl Session {
         Ok(())
     }
 
-    pub fn container_thumbnail(&self, id: &EntryId) -> Result<Option<Vec<u8>>, AppError> {
+    /// The decrypted thumbnail bytes, wiped when the caller is done
+    /// (`Zeroizing`).
+    pub fn container_thumbnail(
+        &self,
+        id: &EntryId,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, AppError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -1074,9 +1081,9 @@ mod tests {
             assert_eq!(listed[0].size, photo.len() as u64);
             let (name, size) = session.container_meta(&id).unwrap();
             assert_eq!((name.as_str(), size), ("pics/a.jpg", photo.len() as u64));
-            assert_eq!(session.container_read(&id).unwrap(), photo);
+            assert_eq!(*session.container_read(&id).unwrap(), photo);
             assert_eq!(
-                session.container_read_range(&id, 2, 4).unwrap(),
+                *session.container_read_range(&id, 2, 4).unwrap(),
                 &photo[2..6]
             );
             let mut exported = Vec::new();
@@ -1088,7 +1095,11 @@ mod tests {
             let thumb = b"\xFF\xD8fake-jpeg-thumb-bytes-for-test............";
             session.container_set_thumbnail(&id, thumb).unwrap();
             assert_eq!(
-                session.container_thumbnail(&id).unwrap().as_deref(),
+                session
+                    .container_thumbnail(&id)
+                    .unwrap()
+                    .as_ref()
+                    .map(|v| v.as_slice()),
                 Some(thumb.as_slice())
             );
 
@@ -1115,7 +1126,7 @@ mod tests {
         assert!(err.growth.is_some(), "{err:?}");
         assert_eq!(session.capacity_status().unwrap().page_count, 8);
         assert_eq!(session.container_list().unwrap().len(), 1);
-        assert_eq!(session.container_read(&first_id).unwrap(), first);
+        assert_eq!(*session.container_read(&first_id).unwrap(), first);
     }
 
     #[test]
@@ -1151,7 +1162,7 @@ mod tests {
         let compacted = session.container_compact().unwrap().unwrap();
         assert_eq!(compacted.proposed_pages, 8);
         assert_eq!(session.capacity_status().unwrap().page_count, 8);
-        assert_eq!(session.container_read(&id).unwrap(), b"data");
+        assert_eq!(*session.container_read(&id).unwrap(), b"data");
 
         assert!(session.container_compaction_plan().unwrap().is_none());
         assert!(session.container_compact().unwrap().is_none());
@@ -1275,11 +1286,11 @@ mod tests {
             .unwrap();
         let copy_id = outcome.copied[0].1;
         session.container_delete(&id).unwrap();
-        assert_eq!(session.container_read(&copy_id).unwrap(), data);
+        assert_eq!(*session.container_read(&copy_id).unwrap(), data);
         session
             .container_change_password(b"testpass1", b"newpass1", None)
             .unwrap();
-        assert_eq!(session.container_read(&copy_id).unwrap(), data);
+        assert_eq!(*session.container_read(&copy_id).unwrap(), data);
         assert!(session.features().rename);
         assert!(session.features().move_copy);
     }
@@ -1308,13 +1319,16 @@ mod tests {
                 let s = session.clone();
                 scope.spawn(move || {
                     for _ in 0..10 {
-                        assert_eq!(&s.container_read(id).unwrap(), want_data);
+                        assert_eq!(&*s.container_read(id).unwrap(), want_data);
                         assert_eq!(
-                            s.container_read_range(id, 100, 500).unwrap(),
+                            *s.container_read_range(id, 100, 500).unwrap(),
                             &want_data[100..600]
                         );
                         assert_eq!(
-                            s.container_thumbnail(id).unwrap().as_deref(),
+                            s.container_thumbnail(id)
+                                .unwrap()
+                                .as_ref()
+                                .map(|v| v.as_slice()),
                             Some(want_thumb.as_slice())
                         );
                     }

@@ -67,10 +67,11 @@ fn build_snippet(line: &str, needle_lower: &str) -> String {
 }
 
 impl AppService {
-    /// Decrypts a vault entry directly into RAM and returns its UTF-8 text.
-    /// Rejects oversized files, binary payloads containing NUL bytes, and
-    /// non-UTF-8 byte sequences cleanly.
-    pub fn read_text_file(&self, entry_id_hex: &str) -> Result<String, AppError> {
+    /// Decrypts a vault entry directly into RAM and returns its UTF-8 text,
+    /// wiped when the caller is done (`Zeroizing`). Rejects oversized
+    /// files, binary payloads containing NUL bytes, and non-UTF-8 byte
+    /// sequences cleanly.
+    pub fn read_text_file(&self, entry_id_hex: &str) -> Result<Zeroizing<String>, AppError> {
         let session = self.current_session().ok_or_else(AppError::locked)?;
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -88,7 +89,7 @@ impl AppService {
             ));
         }
 
-        let raw = Zeroizing::new(session.container_read(&id)?);
+        let mut raw = session.container_read(&id)?;
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -98,12 +99,27 @@ impl AppService {
                 "This file appears to be binary and cannot be opened in the text editor.",
             ));
         }
-        String::from_utf8(raw.as_slice().to_vec()).map_err(|_| {
-            AppError::with(
+        // Convert the decrypted bytes to a String IN PLACE: no second,
+        // unwiped copy of the plaintext (the old `to_vec()` made one).
+        // `String::from_utf8` validates before moving, and on the error
+        // path the taken bytes are re-wrapped and dropped.
+        if std::str::from_utf8(&raw).is_err() {
+            return Err(AppError::with(
                 Problem::InvalidInput,
                 "This file is not valid UTF-8 text and cannot be opened in the text editor.",
-            )
-        })
+            ));
+        }
+        let bytes = std::mem::take(&mut *raw);
+        match String::from_utf8(bytes) {
+            Ok(text) => Ok(Zeroizing::new(text)),
+            Err(e) => {
+                let _wipe = Zeroizing::new(e.into_bytes());
+                Err(AppError::with(
+                    Problem::InvalidInput,
+                    "This file is not valid UTF-8 text and cannot be opened in the text editor.",
+                ))
+            }
+        }
     }
 
     /// Atomically replaces the contents of an existing text entry inside the
@@ -111,9 +127,8 @@ impl AppService {
     pub fn save_text_file(
         &self,
         entry_id_hex: &str,
-        content: String,
+        content: Zeroizing<String>,
     ) -> Result<EntryInfo, AppError> {
-        let content = Zeroizing::new(content);
         let session = self.current_session().ok_or_else(AppError::locked)?;
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -140,9 +155,8 @@ impl AppService {
         &self,
         folder: String,
         file_name: String,
-        content: String,
+        content: Zeroizing<String>,
     ) -> Result<EntryInfo, AppError> {
-        let content = Zeroizing::new(content);
         let session = self.current_session().ok_or_else(AppError::locked)?;
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -309,7 +323,7 @@ mod tests {
             .create_text_file(
                 "Notes".into(),
                 "journal.md".into(),
-                "# Day 1\nHello 🌍".into(),
+                Zeroizing::new("# Day 1\nHello 🌍".into()),
             )
             .unwrap();
         assert_eq!(created.name, "Notes/journal.md");
@@ -326,24 +340,26 @@ mod tests {
         .unwrap();
 
         let text = svc.read_text_file(&created.id).unwrap();
-        assert_eq!(text, "# Day 1\nHello 🌍");
+        assert_eq!(*text, "# Day 1\nHello 🌍");
 
         let updated = svc
-            .save_text_file(&created.id, "# Day 1\nUpdated note!".into())
+            .save_text_file(&created.id, Zeroizing::new("# Day 1\nUpdated note!".into()))
             .unwrap();
         assert_eq!(updated.id, created.id);
         assert_eq!(updated.name, "Notes/journal.md");
         assert_eq!(updated.size, "# Day 1\nUpdated note!".len() as u64);
         assert_eq!(updated.tags, vec!["personal".to_string()]);
         assert_eq!(
-            svc.read_text_file(&created.id).unwrap(),
+            *svc.read_text_file(&created.id).unwrap(),
             "# Day 1\nUpdated note!"
         );
 
         // Empty save works cleanly.
-        let cleared = svc.save_text_file(&created.id, String::new()).unwrap();
+        let cleared = svc
+            .save_text_file(&created.id, Zeroizing::new(String::new()))
+            .unwrap();
         assert_eq!(cleared.size, 0);
-        assert_eq!(svc.read_text_file(&created.id).unwrap(), "");
+        assert_eq!(*svc.read_text_file(&created.id).unwrap(), "");
     }
 
     #[test]
@@ -370,7 +386,7 @@ mod tests {
         // Traversal and bad file names refused.
         for bad in ["", "   ", ".", "..", "../escape.txt", "a/b.txt", "a\\b.txt"] {
             let err = svc
-                .create_text_file(String::new(), bad.into(), "x".into())
+                .create_text_file(String::new(), bad.into(), Zeroizing::new("x".into()))
                 .unwrap_err();
             assert_eq!(
                 err.code, "invalid-input",
@@ -379,10 +395,18 @@ mod tests {
         }
 
         // Duplicate name refused cleanly.
-        svc.create_text_file(String::new(), "dup.md".into(), "first".into())
-            .unwrap();
+        svc.create_text_file(
+            String::new(),
+            "dup.md".into(),
+            Zeroizing::new("first".into()),
+        )
+        .unwrap();
         let dup_err = svc
-            .create_text_file(String::new(), "dup.md".into(), "second".into())
+            .create_text_file(
+                String::new(),
+                "dup.md".into(),
+                Zeroizing::new("second".into()),
+            )
             .unwrap_err();
         assert_eq!(dup_err.code, "already-exists");
 
@@ -396,13 +420,13 @@ mod tests {
             "vault-locked"
         );
         assert_eq!(
-            svc.save_text_file(&store::to_hex(&bin_id), "x".into())
+            svc.save_text_file(&store::to_hex(&bin_id), Zeroizing::new("x".into()))
                 .unwrap_err()
                 .code,
             "vault-locked"
         );
         assert_eq!(
-            svc.create_text_file(String::new(), "n.txt".into(), "x".into())
+            svc.create_text_file(String::new(), "n.txt".into(), Zeroizing::new("x".into()))
                 .unwrap_err()
                 .code,
             "vault-locked"
@@ -416,17 +440,23 @@ mod tests {
             .create_text_file(
                 "Notes".into(),
                 "alpha.md".into(),
-                "Line one\nSecret Recovery Phrase here\nAnother recovery mention".into(),
+                Zeroizing::new(
+                    "Line one\nSecret Recovery Phrase here\nAnother recovery mention".into(),
+                ),
             )
             .unwrap();
         let _n2 = svc
-            .create_text_file("Notes".into(), "beta.txt".into(), "Nothing matching".into())
+            .create_text_file(
+                "Notes".into(),
+                "beta.txt".into(),
+                Zeroizing::new("Nothing matching".into()),
+            )
             .unwrap();
         let n3 = svc
             .create_text_file(
                 String::new(),
                 "checklist.md".into(),
-                "Buy milk\nCheck RECOVERY key\nDone".into(),
+                Zeroizing::new("Buy milk\nCheck RECOVERY key\nDone".into()),
             )
             .unwrap();
         // Add a binary file with .txt extension and an image: both must be skipped.

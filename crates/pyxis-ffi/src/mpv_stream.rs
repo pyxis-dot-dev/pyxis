@@ -332,7 +332,7 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
                 .session
                 .container_read_range(&state.id, page_start, page_len)
             {
-                Ok(bytes) => Zeroizing::new(bytes),
+                Ok(bytes) => bytes,
                 Err(_) => {
                     if !state.session.closed.load(Ordering::SeqCst) {
                         note_video_problem(&state.session, &state.id, "damaged");

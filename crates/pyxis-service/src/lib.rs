@@ -647,6 +647,12 @@ impl<T> Tracked<T> {
             Ok(())
         }
     }
+
+    /// The wrapped reader/writer, for calls the `Read`/`Write` traits
+    /// can't express (like `File::sync_all` after a final flush).
+    pub fn get_ref(&self) -> &T {
+        &self.inner
+    }
 }
 
 impl<R: Read> Read for Tracked<R> {
@@ -2127,13 +2133,29 @@ impl AppService {
         let shown = dest.display().to_string();
         let cancel = self.reset_cancel();
         let session = self.same_open_session(&expected)?;
-        let tmp = export_temp_path(&dest);
+
+        // New file (the common case): write directly under the user-chosen
+        // name — O_EXCL, 0o600, no `.gvtmp` file ever exists. Confirmed
+        // overwrite: stage into a 0o600 `.gvtmp` and rename over `dest`
+        // only after the full write + fsync, so a failure mid-stream
+        // leaves the user's pre-existing file untouched.
+        let (out_file, staged) = match store::create_new_file(&dest) {
+            Ok(f) => (f, None),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let tmp = export_temp_path(&dest);
+                let f = store::create_new_file(&tmp).map_err(AppError::of)?;
+                (f, Some(tmp))
+            }
+            Err(e) => return Err(AppError::of(e)),
+        };
+        // Whatever happens now — an error, a cancel, a lock, a panic
+        // unwind — the partial output (direct or staged) is unlinked.
+        let mut guard = store::UnlinkOnDrop::new(staged.as_deref().unwrap_or(&dest).to_path_buf());
 
         let result = {
             let (_, size) = session.container_meta(&id)?;
-            let out = store::create_new_file(&tmp).map_err(AppError::of)?;
             let mut out = Tracked::new(
-                BufWriter::new(out),
+                BufWriter::new(out_file),
                 self.providers.events.clone(),
                 "Decrypting…",
                 0,
@@ -2143,16 +2165,27 @@ impl AppService {
             );
             let written = session.container_export(&id, &mut out);
             let flushed = written.and_then(|_| out.flush().map_err(AppError::of));
+            let synced =
+                flushed.and_then(|_| out.get_ref().get_ref().sync_all().map_err(AppError::of));
             drop(out);
-            flushed.map(|_| ())
+            synced.map(|_| ())
         };
 
-        match result.and_then(|()| fs::rename(&tmp, &dest).map_err(AppError::of)) {
-            Ok(()) => Ok(Some(shown)),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(e)
+        // Rename only after the write fully succeeded; a failure leaves the
+        // staged temp for the guard to unlink and `dest` untouched.
+        let outcome = match result {
+            Err(e) => Err(e),
+            Ok(()) => match staged {
+                Some(tmp) => fs::rename(&tmp, &dest).map_err(AppError::of),
+                None => Ok(()),
+            },
+        };
+        match outcome {
+            Ok(()) => {
+                guard.disarm();
+                Ok(Some(shown))
             }
+            Err(e) => Err(e),
         }
     }
 }
@@ -2364,6 +2397,133 @@ mod tests {
         assert!(
             a.starts_with("/x/photo.jpg.") && a.ends_with(".gvtmp"),
             "{a}"
+        );
+    }
+
+    /// An AppService whose save dialog always returns `dest`, with the
+    /// given session installed as current.
+    fn save_service(
+        session: std::sync::Arc<Session>,
+        dest: std::path::PathBuf,
+    ) -> std::sync::Arc<AppService> {
+        use crate::providers::{FilePickerProvider, HostProviders};
+        struct SaveTo(std::path::PathBuf);
+        impl FilePickerProvider for SaveTo {
+            fn save_file(
+                &self,
+                _suggested_name: &str,
+            ) -> Result<Option<std::path::PathBuf>, AppError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        let providers = HostProviders {
+            picker: std::sync::Arc::new(SaveTo(dest)),
+            ..HostProviders::default()
+        };
+        let svc = AppService::new(providers);
+        *guard(&svc.session) = Some(session);
+        svc
+    }
+
+    fn unlocked_session_with(
+        dir: &std::path::Path,
+    ) -> (std::sync::Arc<Session>, pyxis_core::vault::EntryId) {
+        let (_h, key, lock, container) = pyxis_core::container::Container::create_for_tests(
+            dir,
+            b"testpass1",
+            Algorithm::DEFAULT,
+            1024,
+            64,
+        )
+        .unwrap();
+        let session = std::sync::Arc::new(Session::new(dir.to_path_buf(), key, lock, container));
+        let id = session
+            .container_add_from_reader("photo.bin", 3, &mut std::io::Cursor::new(b"AAA"))
+            .unwrap();
+        (session, id)
+    }
+
+    fn id_text(id: pyxis_core::vault::EntryId) -> String {
+        store::to_hex(&id)
+    }
+
+    fn dir_entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// "Save as" to a NEW name: written directly under the user-chosen
+    /// name (0o600, no `.gvtmp` file ever exists).
+    #[test]
+    fn export_entry_writes_new_targets_directly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, id) = unlocked_session_with(tmp.path());
+        let dest = tmp.path().join("save.bin");
+        let svc = save_service(session, dest.clone());
+        let shown = svc.export_entry(&id_text(id)).unwrap().unwrap();
+        assert_eq!(shown, dest.display().to_string());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"AAA");
+        // The temp dir holds only the vault files plus the one output.
+        assert!(
+            !dir_entries(tmp.path())
+                .into_iter()
+                .any(|n| n.contains(".gvtmp")),
+            "no .gvtmp may be staged for a new target"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "exported plaintext must be owner-only");
+        }
+    }
+
+    /// "Save as" onto an EXISTING file (the OS dialog confirmed replace):
+    /// staged in a 0o600 `.gvtmp` and renamed over only after the full
+    /// write + fsync; the old file is never written through.
+    #[test]
+    fn export_entry_replaces_confirmed_targets_via_staged_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, id) = unlocked_session_with(tmp.path());
+        let dest = tmp.path().join("save.bin");
+        std::fs::write(&dest, b"OLD").unwrap();
+        let svc = save_service(session, dest.clone());
+        svc.export_entry(&id_text(id)).unwrap().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"AAA");
+        assert!(
+            !dir_entries(tmp.path())
+                .into_iter()
+                .any(|n| n.contains(".gvtmp")),
+            "the staged temp must be renamed away, not left behind"
+        );
+    }
+
+    /// A mid-stream failure on a confirmed overwrite leaves the user's
+    /// pre-existing file intact and no `.gvtmp` behind. (Exporting a
+    /// folder id fails deterministically inside `container_export`.)
+    #[test]
+    fn export_entry_failure_keeps_the_existing_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, _file_id) = unlocked_session_with(tmp.path());
+        let folder_id = session.container_mkdir("Album").unwrap();
+        let dest = tmp.path().join("save.bin");
+        std::fs::write(&dest, b"OLD").unwrap();
+        let svc = save_service(session, dest.clone());
+        assert!(svc.export_entry(&id_text(folder_id)).is_err());
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"OLD",
+            "a failed overwrite must not touch the existing file"
+        );
+        assert!(
+            !dir_entries(tmp.path())
+                .into_iter()
+                .any(|n| n.contains(".gvtmp")),
+            "the staged temp must be unlinked on failure"
         );
     }
 

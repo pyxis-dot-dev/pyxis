@@ -131,9 +131,9 @@ fn assert_unique_and_fresh(old: &[[u8; 16]], new: &[[u8; 16]]) {
 }
 
 fn assert_contents(c: &mut Container, id: &vault::EntryId) {
-    assert_eq!(c.read(id).unwrap(), b"hello-rekey");
+    assert_eq!(*c.read(id).unwrap(), b"hello-rekey");
     assert_eq!(
-        c.thumbnail(id).unwrap().as_deref(),
+        c.thumbnail(id).unwrap().as_ref().map(|v| v.as_slice()),
         Some(&b"thumb-bytes"[..])
     );
     assert_eq!(c.tags().get(id), &["beach".to_string()]);
@@ -206,6 +206,23 @@ fn public_rekey_entry_point_rekeys_a_container() {
     let lock = store::VaultLock::try_exclusive(&dir).unwrap().unwrap();
     let mut opened = open_with(&dir, &header, &lock);
     assert_contents(&mut opened, &id);
+}
+
+/// Unix: the installed (renamed) `vault.pxc` and `vault.pxh` keep the
+/// owner-only mode they were created with; a rekey never widens it.
+#[cfg(unix)]
+#[test]
+fn rekeyed_vault_artifacts_stay_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (_header, _key, lock, c, _id) = seeded(&dir, Algorithm::DEFAULT);
+    drop(c);
+    run(&dir, &lock, &RekeyOptions::default(), None).unwrap();
+    assert!(!leftover_temps(&dir));
+    let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_of(&dir.join(CONTAINER_FILE)), 0o600, "vault.pxc");
+    assert_eq!(mode_of(&dir.join(HEADER_FILE)), 0o600, "vault.pxh");
 }
 
 #[test]
@@ -302,7 +319,7 @@ fn degraded_container_is_refused() {
     // the damage we introduced.
     let key = unlock(&header, PW).unwrap();
     let opened = Container::open(&dir, key, &lock).unwrap();
-    assert_eq!(opened.read(&id).unwrap(), b"hello-rekey");
+    assert_eq!(*opened.read(&id).unwrap(), b"hello-rekey");
 }
 
 #[test]
@@ -320,7 +337,7 @@ fn grown_container_keeps_live_capacity() {
     assert_eq!(header.container().page_count, PAGES);
     let opened = open_with(&dir, &header, &lock);
     assert_eq!(opened.page_count(), 20);
-    assert_eq!(opened.read(&id).unwrap(), b"hello-rekey");
+    assert_eq!(*opened.read(&id).unwrap(), b"hello-rekey");
 }
 
 fn pre_commit_stages() -> [Stage; 4] {

@@ -381,7 +381,6 @@ fn export_container_entries(
     expected: std::sync::Arc<Session>,
     srcs: Vec<Source>,
 ) -> Result<Option<ExportResult>, AppError> {
-    use std::fs;
     use std::io::Write;
     let jobs: Vec<_> = export_jobs(&expected, &srcs)?
         .into_iter()
@@ -411,31 +410,49 @@ fn export_container_entries(
             break;
         }
         let dest_file = dest.join(crate::safe_file_name(&name));
-        // symlink_metadata: a dangling symlink counts as taken too.
-        if fs::symlink_metadata(&dest_file).is_ok() {
-            skipped.push(ItemProblem {
-                from: name,
-                reason: "a file with that name already exists".into(),
-            });
-            continue;
-        }
-        let tmp = crate::export_temp_path(&dest_file);
+        // O_EXCL directly under the user-chosen name: the file comes into
+        // existence atomically or not at all — no `.gvtmp` staging, no
+        // rename race. An existing file counts as taken, and O_EXCL never
+        // follows symlinks, so a dangling symlink counts as taken too.
+        let file = match store::create_new_file(&dest_file) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                skipped.push(ItemProblem {
+                    from: name,
+                    reason: "a file with that name already exists".into(),
+                });
+                continue;
+            }
+            Err(e) => {
+                skipped.push(ItemProblem {
+                    from: name,
+                    reason: AppError::of(e).message,
+                });
+                continue;
+            }
+        };
+        // From here the file is plaintext on disk: if anything fails (an
+        // error, a cancel, a lock, a panic unwind) the guard unlinks the
+        // partial output.
+        let mut guard = store::UnlinkOnDrop::new(&dest_file);
         let result = (|| {
-            let out = store::create_new_file(&tmp).map_err(AppError::of)?;
-            let mut out = std::io::BufWriter::new(out);
+            let mut out = std::io::BufWriter::new(file);
             session.container_export(&id, &mut out)?;
             out.flush().map_err(AppError::of)?;
+            out.get_ref().sync_all().map_err(AppError::of)?;
             drop(out);
-            fs::rename(&tmp, &dest_file).map_err(AppError::of)?;
             Ok::<(), AppError>(())
         })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(&tmp);
-            skipped.push(ItemProblem {
-                from: name,
-                reason: e.message,
-            });
-            continue;
+        match result {
+            Err(e) => {
+                drop(guard);
+                skipped.push(ItemProblem {
+                    from: name,
+                    reason: e.message,
+                });
+                continue;
+            }
+            Ok(()) => guard.disarm(),
         }
         files += 1;
         bytes = bytes.saturating_add(size);
@@ -837,5 +854,161 @@ mod tests {
             "a deleted file's queued preview is dropped"
         );
         assert!(pending.contains_key(&keep_id));
+    }
+
+    /// An AppService whose folder picker always returns `dest`, with the
+    /// given session installed as current.
+    fn export_service(
+        session: std::sync::Arc<Session>,
+        dest: std::path::PathBuf,
+    ) -> std::sync::Arc<AppService> {
+        use crate::providers::{FilePickerProvider, HostProviders};
+        struct PickFolder(std::path::PathBuf);
+        impl FilePickerProvider for PickFolder {
+            fn pick_folder(
+                &self,
+                _title: Option<&str>,
+            ) -> Result<Option<std::path::PathBuf>, AppError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        let providers = HostProviders {
+            picker: std::sync::Arc::new(PickFolder(dest)),
+            ..HostProviders::default()
+        };
+        let svc = AppService::new(providers);
+        *crate::guard(&svc.session) = Some(session);
+        svc
+    }
+
+    fn id_text(id: EntryId) -> String {
+        store::to_hex(&id)
+    }
+
+    /// Folder export: files are written DIRECTLY under the user-chosen
+    /// names (never a `.gvtmp`), owner-only, taken names are skipped
+    /// atomically (including dangling symlinks), and a job that fails
+    /// mid-stream leaves nothing behind.
+    #[test]
+    fn folder_export_writes_directly_and_cleans_up_failures() {
+        use pyxis_core::container::Container;
+        use pyxis_core::vault::Algorithm;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (_h, _key, _lock, _container) =
+            Container::create_for_tests(tmp.path(), b"testpass1", Algorithm::DEFAULT, 1024, 64)
+                .unwrap();
+        let session = std::sync::Arc::new(Session::new(
+            tmp.path().to_path_buf(),
+            _key,
+            _lock,
+            _container,
+        ));
+        let good = session
+            .container_add_from_reader("good.txt", 3, &mut std::io::Cursor::new(b"AAA"))
+            .unwrap();
+        let taken = session
+            .container_add_from_reader("taken.txt", 3, &mut std::io::Cursor::new(b"new"))
+            .unwrap();
+        let gone = session
+            .container_add_from_reader("gone.txt", 3, &mut std::io::Cursor::new(b"new"))
+            .unwrap();
+        let _sub = session.container_mkdir("sub").unwrap();
+        let _inner = session
+            .container_add_from_reader("sub/inner.txt", 3, &mut std::io::Cursor::new(b"BBB"))
+            .unwrap();
+
+        let dest = tmp.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        // A real file and a dangling symlink both count as taken.
+        std::fs::write(dest.join("taken.txt"), b"keep me").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dest.join("nowhere"), dest.join("gone.txt")).unwrap();
+
+        let svc = export_service(session, dest.clone());
+        let items = vec![
+            ItemRef::Entry { id: id_text(good) },
+            ItemRef::Entry { id: id_text(taken) },
+            ItemRef::Entry { id: id_text(gone) },
+            ItemRef::Folder { path: "sub".into() },
+        ];
+        let result = svc.fm_export(items).unwrap().unwrap();
+
+        // good.txt and inner.txt were written; taken.txt (existing file),
+        // gone.txt (dangling symlink, Unix) and the folder entry "sub"
+        // (not a file: fails mid-stream) were not.
+        #[cfg(unix)]
+        let expected_skips = 3;
+        #[cfg(not(unix))]
+        let expected_skips = 2;
+        assert_eq!(result.files, 2);
+        assert_eq!(result.skipped.len(), expected_skips);
+        assert!(!result.cancelled);
+
+        assert_eq!(std::fs::read(dest.join("good.txt")).unwrap(), b"AAA");
+        assert_eq!(std::fs::read(dest.join("inner.txt")).unwrap(), b"BBB");
+        // The taken file was never touched.
+        assert_eq!(std::fs::read(dest.join("taken.txt")).unwrap(), b"keep me");
+        // The failed folder job left no partial file.
+        assert!(!dest.join("sub").exists(), "failed job must be unlinked");
+        // And nothing else: no .gvtmp, no leftovers.
+        let mut names: Vec<String> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        #[cfg(unix)]
+        let mut expected = vec!["gone.txt", "good.txt", "inner.txt", "taken.txt"];
+        #[cfg(not(unix))]
+        let mut expected = vec!["good.txt", "inner.txt", "taken.txt"];
+        expected.sort_unstable();
+        assert_eq!(
+            names,
+            expected.into_iter().map(String::from).collect::<Vec<_>>(),
+            "no .gvtmp or partial files may exist"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode_of =
+                |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode_of(&dest.join("good.txt")), 0o600);
+            assert_eq!(mode_of(&dest.join("inner.txt")), 0o600);
+        }
+    }
+
+    /// Locking the vault before the export runs writes nothing at all.
+    #[test]
+    fn folder_export_after_lock_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_h, key, lock, container) = pyxis_core::container::Container::create_for_tests(
+            tmp.path(),
+            b"testpass1",
+            pyxis_core::vault::Algorithm::DEFAULT,
+            1024,
+            64,
+        )
+        .unwrap();
+        let session =
+            std::sync::Arc::new(Session::new(tmp.path().to_path_buf(), key, lock, container));
+        let a = session
+            .container_add_from_reader("a.txt", 1, &mut std::io::Cursor::new(b"a"))
+            .unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let svc = export_service(session.clone(), dest.clone());
+        session
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = match svc.fm_export(vec![ItemRef::Entry { id: id_text(a) }]) {
+            Err(e) => e,
+            Ok(_) => panic!("a locked vault must not export"),
+        };
+        assert_eq!(err.code, "vault-locked");
+        assert!(
+            std::fs::read_dir(&dest).unwrap().next().is_none(),
+            "nothing may be written to the destination"
+        );
     }
 }

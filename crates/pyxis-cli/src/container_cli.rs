@@ -518,13 +518,18 @@ pub(crate) fn export(dir: &Path, name: &str, dest: &Path, unlocked: Unlocked) ->
         }
         let renamed = out_path.file_name() != Path::new(&relative).file_name();
         let file = create_new_file(&out_path)?;
+        // Unlink the partial plaintext on error or panic unwind; disarmed
+        // once the write is fully flushed.
+        let mut guard = store::UnlinkOnDrop::new(&out_path);
         let mut out = BufWriter::new(file);
         let result = c.export(&entry.id, &mut out);
-        if let Err(e) = result.and_then(|_| out.flush().map_err(Into::into)) {
-            drop(out);
-            let _ = fs::remove_file(&out_path);
+        let result = result.and_then(|_| out.flush().map_err(Into::into));
+        drop(out);
+        if let Err(e) = result {
+            drop(guard);
             return Err(e.into());
         }
+        guard.disarm();
         if renamed {
             println!(
                 "  {} -> saved as {}",
@@ -557,13 +562,18 @@ pub(crate) fn extract(dir: &Path, id: &EntryId, output: &Path, unlocked: Unlocke
         return Err("that entry is not a file".into());
     }
     let file = create_new_file(output)?;
+    // Unlink the partial plaintext on error or panic unwind; disarmed once
+    // the write is fully flushed.
+    let mut guard = store::UnlinkOnDrop::new(output);
     let mut out = BufWriter::new(file);
     let result = c.export(id, &mut out);
-    if let Err(e) = result.and_then(|_| out.flush().map_err(Into::into)) {
-        drop(out);
-        let _ = fs::remove_file(output);
+    let result = result.and_then(|_| out.flush().map_err(Into::into));
+    drop(out);
+    if let Err(e) = result {
+        drop(guard);
         return Err(e.into());
     }
+    guard.disarm();
     println!("Extracted {} -> {}", entry.name, output.display());
     Ok(())
 }
