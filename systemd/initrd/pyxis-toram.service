@@ -1,0 +1,36 @@
+# pyxisOS toram (LAW-04.4, C3), initrd only: copy the verified root into RAM
+# before systemd-veritysetup@root.service opens it (see pyxis-toram).
+#
+# Pulled in by the systemd-veritysetup@root.service drop-in that
+# mkosi.initrd.conf/mkosi.postinst installs next to it. If the copy fails the
+# PC halts: dm-verity is never set up on the stick instead (no fallback).
+
+[Unit]
+Description=Copy pyxisOS into memory
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+Wants=systemd-udev-trigger.service
+After=systemd-udev-trigger.service systemd-udevd.service
+Before=systemd-veritysetup@root.service initrd-root-device.target
+RequiresMountsFor=/run/pyxis-toram
+FailureAction=halt-force
+# Not stopped by the switch-root isolate: the copy stays in use.
+IgnoreOnIsolate=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/pyxis/pyxis-toram
+StandardOutput=journal+console
+StandardError=journal+console
+# A slow USB 2 stick copies ~1 GB in a few minutes.
+TimeoutStartSec=20min
+
+# LAW-06 floor. /dev, /proc and /sys stay writable for losetup and halt;
+# only the copy's tmpfs is writable on the file system.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/run/pyxis-toram

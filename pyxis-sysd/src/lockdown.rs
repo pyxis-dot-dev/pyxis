@@ -17,6 +17,7 @@ use crate::{
     devices::MOUNT_UNIT_PATTERNS,
     ipc::PanicFailure,
     systemd::{SIGKILL, Systemd, UnitState},
+    usb,
 };
 
 const UI_UNIT: &str = "pyxis-ui.service";
@@ -98,6 +99,16 @@ async fn unmount_all(systemd: &Systemd, failures: &mut Vec<PanicFailure>) {
     }
 }
 
+/// Step 3, continued: every USB storage device the user allowed is blocked
+/// again (LAW-03.7), so using it after the lock needs a new explicit grant.
+async fn block_usb_storage(failures: &mut Vec<PanicFailure>) {
+    match usb::block_all_storage().await {
+        Ok(0) => {}
+        Ok(_) => failures.push(failure("usb", "a USB storage device stayed allowed")),
+        Err(_) => failures.push(failure("usb", "cannot reach usbguard")),
+    }
+}
+
 /// Step 4: PID1 unmounts the scratch tmpfs and mounts a fresh, empty one.
 /// `pyxis-ui.service` requires the mount, so the restart propagates to it only
 /// as a try-restart, which leaves the stopped UI stopped.
@@ -143,6 +154,9 @@ pub(crate) async fn system_lockdown() -> Vec<PanicFailure> {
     if let Some(systemd) = &systemd {
         kill_ui(systemd, &mut failures).await;
         unmount_all(systemd, &mut failures).await;
+    }
+    block_usb_storage(&mut failures).await;
+    if let Some(systemd) = &systemd {
         recreate_scratch(systemd, &mut failures).await;
     }
     // Caches are dropped after the unmounts so their freed pages are included.

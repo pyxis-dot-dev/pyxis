@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     boot::SecureBootState,
     error::{Error, ErrorCode},
+    usb::UsbStorageDevice,
 };
 
 /// Requests accepted on `/run/pyxis/sysd.sock`.
@@ -17,6 +18,12 @@ use crate::{
 pub enum Request {
     SessionUnlock,
     SessionLock,
+    /// USB storage devices as usbguard sees them (all blocked by default).
+    UsbStorageList,
+    /// Authorize this one storage-only USB device (LAW-03.7).
+    UsbStorageAllow {
+        id: u32,
+    },
     DevicesList,
     DeviceMount {
         device: String,
@@ -30,6 +37,11 @@ impl fmt::Debug for Request {
         match self {
             Self::SessionUnlock => formatter.write_str("SessionUnlock"),
             Self::SessionLock => formatter.write_str("SessionLock"),
+            Self::UsbStorageList => formatter.write_str("UsbStorageList"),
+            Self::UsbStorageAllow { id } => formatter
+                .debug_struct("UsbStorageAllow")
+                .field("id", id)
+                .finish(),
             Self::DevicesList => formatter.write_str("DevicesList"),
             Self::DeviceMount { device } => formatter
                 .debug_struct("DeviceMount")
@@ -47,6 +59,9 @@ pub enum Response {
     Ok,
     Session {
         unlocked: bool,
+    },
+    UsbStorage {
+        devices: Vec<UsbStorageDevice>,
     },
     Devices {
         devices: Vec<RemovableDevice>,
