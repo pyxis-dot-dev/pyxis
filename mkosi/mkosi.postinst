@@ -38,6 +38,21 @@ systemctl --root="${BUILDROOT}" enable \
 # LAW-04 (fail closed): no emergency/rescue shells on an immutable appliance.
 systemctl --root="${BUILDROOT}" mask emergency.service rescue.service
 
+# C2: no debug shell (systemd.debug_shell on a command line from an unsigned
+# boot, or an addon) and no system/configuration extensions (systemd-stub
+# passes *.sysext.raw / *.confext.raw found on the ESP through unverified).
+# The initrd gets the same masks from mkosi.initrd.conf/mkosi.postinst.
+systemctl --root="${BUILDROOT}" mask \
+    debug-shell.service \
+    systemd-sysext.service \
+    systemd-sysext-initrd.service \
+    systemd-sysext-sysroot.service \
+    systemd-sysext.socket \
+    systemd-sysext@.service \
+    systemd-confext.service \
+    systemd-confext-initrd.service \
+    systemd-confext-sysroot.service
+
 # LAW-02.4: no core dump handler at all. systemd >= 262 ships
 # systemd-coredump-register.service, which rewrites kernel.core_pattern at
 # runtime to its own socket (@@/run/systemd/coredumpd/kernel) and overrides the

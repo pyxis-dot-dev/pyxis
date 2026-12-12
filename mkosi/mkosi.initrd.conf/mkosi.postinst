@@ -1,0 +1,18 @@
+#!/bin/bash
+# mkosi post-install hook for the default initrd (C2, LAW-04.1).
+#
+# Same masks as the main image's mkosi.postinst: systemd.debug_shell must not
+# give a shell, and the system/configuration extensions that systemd-stub
+# copies from the ESP into the initrd (unverified) must never be merged.
+set -euo pipefail
+
+systemctl --root="${BUILDROOT}" mask \
+    debug-shell.service \
+    systemd-sysext.service \
+    systemd-sysext-initrd.service \
+    systemd-sysext-sysroot.service \
+    systemd-sysext.socket \
+    systemd-sysext@.service \
+    systemd-confext.service \
+    systemd-confext-initrd.service \
+    systemd-confext-sysroot.service
