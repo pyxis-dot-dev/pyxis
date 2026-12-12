@@ -222,23 +222,19 @@ impl Systemd {
     }
 
     /// Ask PID1 to mount `what` on `where_` as a transient `.mount` unit bound
-    /// to `device_unit`, and wait for the result.
+    /// to `mount.binds_to`, and wait for the result.
     pub(crate) async fn start_transient_mount(
         &self,
         mount: &TransientMount<'_>,
         limit: Duration,
     ) -> Result<UnitState> {
         let unit = unit_name_from_path(mount.where_, ".mount")?;
-        let deps = vec![mount.device_unit];
+        let deps = vec![mount.binds_to];
         let timeout_usec = u64::try_from(limit.as_micros()).unwrap_or(u64::MAX);
-        let properties: Vec<(&str, Variant<'_>)> = vec![
-            (
-                "Description",
-                Variant::from("pyxisOS removable media (read-only)"),
-            ),
+        let mut properties: Vec<(&str, Variant<'_>)> = vec![
+            ("Description", Variant::from(mount.description)),
             ("What", Variant::from(mount.what)),
             ("Where", Variant::from(mount.where_)),
-            ("Type", Variant::from(mount.fstype)),
             ("Options", Variant::from(mount.options)),
             ("TimeoutUSec", Variant::from(timeout_usec)),
             ("LazyUnmount", Variant::from(true)),
@@ -246,6 +242,9 @@ impl Systemd {
             ("BindsTo", Variant::from(deps.clone())),
             ("After", Variant::from(deps)),
         ];
+        if let Some(fstype) = mount.fstype {
+            properties.push(("Type", Variant::from(fstype)));
+        }
         let aux: Vec<(&str, Vec<(&str, Variant<'_>)>)> = Vec::new();
         let manager = self.manager().await?;
         let job: OwnedObjectPath = manager
@@ -260,13 +259,17 @@ impl Systemd {
     }
 }
 
-/// Parameters of a read-only removable-media mount done by PID1.
+/// Parameters of a removable-media mount done by PID1.
 pub(crate) struct TransientMount<'a> {
+    pub(crate) description: &'a str,
     pub(crate) what: &'a str,
     pub(crate) where_: &'a str,
-    pub(crate) fstype: &'a str,
+    /// The filesystem type; `None` for a bind mount.
+    pub(crate) fstype: Option<&'a str>,
     pub(crate) options: &'a str,
-    pub(crate) device_unit: &'a str,
+    /// The unit the mount lives and dies with: the device unit, or for a
+    /// bind mount, the mount unit it binds from.
+    pub(crate) binds_to: &'a str,
 }
 
 #[cfg(test)]

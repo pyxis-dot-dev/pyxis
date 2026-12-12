@@ -91,6 +91,16 @@ and the QEMU gate stops masking them.
   unit inactive and the gate's `ui_state` check fails. The `env` wrapper stays:
   `pam_systemd`'s `XDG_RUNTIME_DIR=/run/user/<uid>` overrides `Environment=`,
   and `/run/user` is masked by `ProtectHome=yes`.
+- [x] **N8. The UI could not write its own scratch until the first panic
+  lock.** The scratch tmpfs mounts below `/run/pyxis` before sysd starts, so
+  PID1 creates `/run/pyxis` as root:root; sysd's `RuntimeDirectory=pyxis`
+  (owner root:pyxis) then made systemd chown the whole tree, the scratch
+  root included, to root:pyxis. The probe only checked the mount options,
+  and test 7 checked the owner only after panic lock had remounted scratch.
+  Found by the F6 UI write probes. Fixed 2026-12-12:
+  `mkosi.extra/etc/tmpfiles.d/pyxis.conf` sets `/run/pyxis` to root:pyxis
+  0750 before sysd starts, so systemd does not recurse. Gate: scratch is
+  `pyxis:pyxis 700` at boot, before any panic lock.
 - [x] **N7. `DeviceMount`/`DevicesList` rejected every real device.** The
   path check in `devices.rs` expected `/dev/sda` to be `RootDir, "sda"`, so
   every device failed as "path traversal" and the list was always empty;
@@ -143,7 +153,7 @@ and the QEMU gate stops masking them.
   under live mounts. **Gate test 7:** a USB stick mounted through sysd is
   `ro,nosuid,nodev,noexec` in the host and the UI namespace, readable but not
   writable by `pyxis`.
-- [~] **F4. Panic lock per LAW-05.3** (needs C1): the UI zeroizes, then sysd
+- [x] **F4. Panic lock per LAW-05.3** (needs C1): the UI zeroizes, then sysd
   SIGKILLs `pyxis-ui.service` over D-Bus, removes vault exposures and mounts,
   recreates scratch, drops caches, blocks radios, and the UI restarts at the
   unlock screen. Add a device-removal watcher (udev netlink) that triggers it.
@@ -162,9 +172,17 @@ and the QEMU gate stops masking them.
   (pyxis-ui)`. **Gate test 7:** 0 of 8 pyxis-owned processes survive, mount
   and units gone, scratch fresh and empty in the host and the restarted UI's
   namespace, UI active again, sysd not restarted, no step failures.
-  *Still open:* the device-removal trigger. Removal of a plain read-only
-  stick is handled by `BindsTo=` (systemd unmounts it) and is not a panic
-  trigger by law; the trigger belongs to vault exposures, so it lands with F1.
+  Removal of a plain read-only stick is handled by `BindsTo=` (systemd
+  unmounts it) and is not a panic trigger by law; the trigger belongs to
+  vault exposures. **Removal trigger done 2026-12-12 with F1:** sysd watches
+  each exposure's vault mount unit (every 500 ms) and panic-locks when it
+  goes inactive without sysd having ended the exposure (release and session
+  lock take the exposure out of the watched set first). **Gate (`vault`):**
+  a FAT32 stick pulled mid-add and an exFAT stick pulled mid-compaction each
+  panic-lock once: no `pyxis` process from before survives, the UI restarts,
+  no exposure or removable mount unit is left, the other vault stick is
+  blocked again, scratch is empty, sysd is not restarted, the session is
+  locked.
 - [x] **C2. Verified boot is not anchored.** The UKI is unsigned (the gate
   itself logs this), the cmdline can be edited, and `debug-shell.service` is not
   masked (`mkosi.postinst:38`).
@@ -339,7 +357,7 @@ and the QEMU gate stops masking them.
   `DevicePolicy=closed` with `DeviceAllow=char-drm rw, char-input r,
   /dev/tty1 rw`; drop `bash`/`systemd-ukify`/`erofs-utils` from the runtime image
   (S1.4); later, Landlock self-restriction in the app.
-- [ ] **F1. Vault directory write exposure (LAW-03.4)** (needs C1, C3, H1): new
+- [x] **F1. Vault directory write exposure (LAW-03.4)** (needs C1, C3, H1): new
   IPC request, root-only staging mount, bind-mount of exactly one directory
   `rw,nosuid,nodev,noexec` at `/run/pyxis/vaults/<uuid>`. Today `devices.rs:277`
   is always `MS_RDONLY`. Do it as PID1 transient units like C1, and bring
@@ -347,13 +365,81 @@ and the QEMU gate stops masking them.
   going inactive without sysd having stopped it).
   Also: import a vault from another removable medium (ciphertext copy into
   the exposed vault directory), decided 2026-12-12 with the shared stick.
-- [ ] **F2. UI `ReadWritePaths=/run/pyxis/vaults`** (`pyxis-ui.service:67`),
-  needs F1.
-- [ ] **F6. LAW-07.4 combined gate checks:** Vault Law 13 crash tests on a real
+  **Decided 2026-12-12 (owner):** F1 ships for FAT32 and exFAT first; ext4
+  stays read-only until a follow-up (F1b). ext4 keeps each file's owner from
+  the PC that wrote it and the vault app writes 0600/0700, so neither the UI
+  nor sysd could open a vault from another PC, and LAW-06.2 does not let
+  sysd override permissions or change owners. F1b: ID-mapped mounts
+  (`X-mount.idmap=`) so the kernel shows the vault's owner as `pyxis` to the
+  UI and as root to sysd, with no new capabilities; ext4 joins the `rw`
+  allowlist only with its LAW-07.4 crash tests.
+  **Done 2026-12-12 (FAT32, exFAT; import moved to F7).** IPC
+  `vault_expose {device, directory, create}` and `vault_release {uuid}`
+  (`exposure.rs`), refused while the session is locked (checked again under
+  the session lock after mounting). PID1 transient units: the volume
+  `rw,nosuid,nodev,noexec` at `/run/pyxis/staging/<uuid>` (root:root 0700),
+  a `bind,ro,nosuid,nodev,noexec` of it at `/run/pyxis/mounts/<uuid>`
+  (replacing the read-only mount), and a `bind,rw,nosuid,nodev,noexec` of
+  only the vault directory at `/run/pyxis/vaults/<uuid>`; FAT/exFAT
+  `uid=0,gid=pyxis,fmask=0117,dmask=0007` (FAT also `flush`). `create`
+  makes the new, empty directory itself; otherwise it must be a real
+  directory holding regular `vault.pxh` (magic `PYXH`) and `vault.pxc`.
+  Session lock and panic lock end every exposure. Semgrep rule
+  `pyxisos-sysd-exposure-mount-options` pins the three option sets. Two bugs
+  found by the gate and fixed: mount points were prepared (chowned) before
+  the read-only mount was stopped, so exposing a mounted stick failed; and
+  stopping a unit systemd did not have ("not loaded") counted as a failure.
+  **Gate (`vault`):** refused while locked (nothing mounted); FAT32 and exFAT
+  exposures with the right options in the host and the UI namespace; nine
+  bad names refused before anything is mounted; a second directory, a
+  missing one, an empty one, one with a wrong magic, and `create` on an
+  existing one are refused and leave nothing mounted; ext4 refused (F1b);
+  release and session lock unmount everything (no panic lock).
+  *Found by the crash tests (Vault design, not an OS bug):* a power cut
+  while one of the two 1 MiB superblock copies is being written leaves it
+  torn; pyxis-core then opens the other copy (the previous generation) as
+  `Degraded`, read-only, because it cannot tell a crash from someone hiding
+  a newer copy, until the vault is recovered into a new container (F8).
+  Seen on exFAT in 2 of 4 gate power cuts; not specific to exFAT.
+- [x] **F2. UI `ReadWritePaths=/run/pyxis/vaults`** (`pyxis-ui.service:67`),
+  needs F1. **Done 2026-12-12:** `ReadWritePaths=/run/pyxis/scratch
+  /run/pyxis/vaults`; sysd's `RuntimeDirectory=pyxis pyxis/vaults` creates
+  the directory before the UI starts. Semgrep rule
+  `pyxisos-systemd-ui-writable-paths`. **Gate:** as `pyxis` in the UI's
+  mount namespace, writes succeed in the vault directory and scratch and
+  fail everywhere else tried (the read-only rest of the volume with
+  `EROFS`, staging, `/run/pyxis`, `/run/pyxis/vaults`, `/run`, `/var/lib`,
+  `/etc`); the one file written lands in the vault directory on the stick.
+- [~] **F6. LAW-07.4 combined gate checks:** Vault Law 13 crash tests on a real
   vault exposure for every allowlisted filesystem (power cut and device removal
   mid-write); panic-lock postconditions checked from the host namespace; UI-uid
   negative tests (no `AF_INET`, no writes outside scratch and vaults, no
   `/dev/rfkill`).
+  **Done 2026-12-12 except the `AF_INET` and `/dev/rfkill` UI tests** (they
+  need a probe inside the UI unit's own sandbox; `nsenter` does not carry
+  its seccomp and address-family filters). Gate test `vault` (in `probe`,
+  `commit`, `all`): two writable hot-plugged sticks, whole-disk FAT32 and
+  exFAT, writes throttled in QEMU to 2 MiB/s so a pull or power cut happens
+  while QEMU's write counter shows the vault command writing. The host-built
+  `pyxis` CLI and the helpers ride in the harness initrd; a workload as
+  `pyxis` in the UI namespace adds, removes and compacts, announcing each
+  step on the serial console (drained) *before* it starts. FAT32 pulled
+  mid-add, exFAT pulled mid-compaction, then a power cut (QMP
+  `system_reset`) with both mid-add; the probe goes on in the second boot
+  (test 9 runs there). After each: the vault is exposed again, `pyxis check`
+  passes or shows exactly one torn superblock copy (then `pyxis recover`
+  must give a clean vault with the same files, which replaces it), every
+  committed file is present and byte-identical, every finished removal
+  stuck, nothing appears that was never added. Panic-lock postconditions
+  from the host namespace: see F4. Commit gate 136 passed, 0 failed.
+- [ ] **F7. Import a vault from another removable medium** (from F1, decided
+  2026-12-12 with the shared stick): ciphertext copy into the exposed vault
+  directory. Not from the PC's internal disks (owner, 2026-12-12).
+- [ ] **F8. Recover a degraded vault on pyxisOS.** After a crash mid-commit
+  (see F1) the vault opens read-only until recovered into a new container;
+  the UI has no recover flow yet. The gate does it the way the app could:
+  `recover` into scratch (ciphertext only), then copy `vault.pxh`/`vault.pxc`
+  back through the exposure. Owner to decide the UI flow.
 
 ---
 

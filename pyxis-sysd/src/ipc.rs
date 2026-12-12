@@ -37,6 +37,20 @@ pub enum Request {
         uuid: String,
         directory: String,
     },
+    /// LAW-03.4: expose `directory` of the volume on `device` read-write at
+    /// `/run/pyxis/vaults/<uuid>`. Only while the session is unlocked. With
+    /// `create`, sysd makes the new, empty directory itself; without it, the
+    /// directory must already hold a vault.
+    VaultExpose {
+        device: String,
+        directory: String,
+        #[serde(default)]
+        create: bool,
+    },
+    /// End the exposure of the volume `uuid` (the volume is left unmounted).
+    VaultRelease {
+        uuid: String,
+    },
 }
 
 impl fmt::Debug for Request {
@@ -61,6 +75,20 @@ impl fmt::Debug for Request {
                 .field("uuid", uuid)
                 .field("directory", directory)
                 .finish(),
+            Self::VaultExpose {
+                device,
+                directory,
+                create,
+            } => formatter
+                .debug_struct("VaultExpose")
+                .field("device", device)
+                .field("directory", directory)
+                .field("create", create)
+                .finish(),
+            Self::VaultRelease { uuid } => formatter
+                .debug_struct("VaultRelease")
+                .field("uuid", uuid)
+                .finish(),
         }
     }
 }
@@ -79,6 +107,7 @@ pub enum Response {
         devices: Vec<RemovableDevice>,
     },
     Mounted(MountInfo),
+    VaultExposed(VaultExposure),
     PanicLocked {
         failures: Vec<PanicFailure>,
     },
@@ -121,6 +150,16 @@ pub struct MountInfo {
     pub uuid: String,
     pub mount_point: String,
     pub filesystem: Option<String>,
+}
+
+/// A `LAW-03.4` vault directory exposure.
+#[derive(Serialize)]
+pub struct VaultExposure {
+    pub device: String,
+    pub uuid: String,
+    pub directory: String,
+    /// `/run/pyxis/vaults/<uuid>`, the only writable path on the volume.
+    pub mount_point: String,
 }
 
 #[derive(Serialize)]
