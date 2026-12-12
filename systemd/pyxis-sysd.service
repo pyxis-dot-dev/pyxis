@@ -17,7 +17,9 @@ Restart=on-failure
 RestartSec=1s
 UMask=0007
 
-RuntimeDirectory=pyxis
+# /run/pyxis/vaults exists before the UI starts, so the UI's ReadWritePaths=
+# can name it (LAW-03.4 exposures are mounted below it).
+RuntimeDirectory=pyxis pyxis/vaults
 RuntimeDirectoryMode=0750
 # /run/pyxis holds the scratch and removable-media mount points. Never let a
 # daemon restart try to delete the tree under live mounts (M6).

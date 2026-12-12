@@ -86,8 +86,10 @@ SystemCallErrorNumber=EPERM
 # Wayland, logind and PipeWire talk over AF_UNIX; netlink for the seat/udev.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 
-# The only writable path the UI is allowed (LAW-02.2 / LAW-02.3).
-ReadWritePaths=/run/pyxis/scratch
+# The only writable paths the UI is allowed (LAW-06.1): scratch (LAW-02.2 /
+# LAW-02.3) and the vault directory exposures sysd makes (LAW-03.4). sysd
+# creates /run/pyxis/vaults before this unit starts (its RuntimeDirectory=).
+ReadWritePaths=/run/pyxis/scratch /run/pyxis/vaults
 
 # Deliberately not set:
 #   PrivateDevices=yes      - cage needs the DRM/input device nodes.

@@ -19,6 +19,7 @@
 mod boot;
 mod devices;
 mod error;
+mod exposure;
 mod ipc;
 mod lockdown;
 mod phrase;

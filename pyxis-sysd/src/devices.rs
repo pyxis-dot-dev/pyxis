@@ -20,10 +20,10 @@ use crate::{
 const DEV_ROOT: &str = "/dev";
 const SYSFS_BLOCK_ROOT: &str = "/sys/class/block";
 const UDEV_DATA_ROOT: &str = "/run/udev/data";
-const MOUNT_ROOT: &str = "/run/pyxis/mounts";
+pub(crate) const MOUNT_ROOT: &str = "/run/pyxis/mounts";
 const DISKSEQ_ROOT: &str = "/dev/disk/by-diskseq";
 /// A hostile or failing stick must not hang the broker (M8).
-const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Every removable mount is read-only and inert (LAW-03.3). Filesystem-specific
 /// options are appended to this, never substituted for it.
 const BASE_MOUNT_OPTIONS: &str = "ro,nosuid,nodev,noexec";
@@ -272,7 +272,7 @@ pub(crate) async fn list() -> Result<Vec<RemovableDevice>> {
         .map_err(|_| Error::io("block-device listing task failed"))?
 }
 
-fn prepare_mount_root(group: Gid) -> Result<()> {
+pub(crate) fn prepare_mount_root(group: Gid) -> Result<()> {
     fs::create_dir_all(MOUNT_ROOT).map_err(|_| Error::io("cannot create removable mount root"))?;
     let metadata = fs::symlink_metadata(MOUNT_ROOT)
         .map_err(|_| Error::io("cannot inspect removable mount root"))?;
@@ -303,6 +303,26 @@ fn filesystem_policy(udev_type: &str, group: Gid) -> Option<(&'static str, Strin
         // `ro` alone still replays a dirty ext4 journal, which writes to the
         // device; `norecovery` makes the mount truly read-only (M8).
         "ext4" => Some(("ext4", "norecovery".to_owned())),
+        _ => None,
+    }
+}
+
+/// Kernel filesystem type and extra options for the read-write staging mount
+/// of a vault exposure (`LAW-03.4` `rw` allowlist). Only filesystems without
+/// file ownership for now: ext4 keeps each file's owner from the PC that
+/// wrote it, and sysd may not override permissions (`LAW-06.2`), so it waits
+/// for ID-mapped mounts (F1b). Root and the `pyxis` group may write; only the
+/// vault directory reaches the UI writable, the rest through a read-only bind.
+pub(crate) fn rw_filesystem_policy(udev_type: &str, group: Gid) -> Option<(&'static str, String)> {
+    let gid = group.as_raw();
+    match udev_type {
+        // `flush` writes back early, which shortens the window a pulled stick
+        // can lose (the vault format itself is crash-safe, Vault Law 13).
+        "vfat" => Some((
+            "vfat",
+            format!("uid=0,gid={gid},fmask=0117,dmask=0007,flush"),
+        )),
+        "exfat" => Some(("exfat", format!("uid=0,gid={gid},fmask=0117,dmask=0007"))),
         _ => None,
     }
 }
@@ -354,6 +374,67 @@ fn diskseq_path(device: &ValidatedDevice) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A removable volume that passed every check for mounting (`LAW-03.2`,
+/// `LAW-03.6`), with the stable name PID1 mounts it by.
+pub(crate) struct Volume {
+    pub(crate) public: RemovableDevice,
+    pub(crate) uuid: String,
+    pub(crate) filesystem: String,
+    /// `/dev/disk/by-diskseq/...` (L9).
+    pub(crate) what: String,
+    pub(crate) device_unit: String,
+    pub(crate) group: Gid,
+}
+
+/// Validate `requested` as a mountable removable volume. Blocking.
+pub(crate) fn validate_volume(requested: &str) -> Result<Volume> {
+    let device = inspect_device(requested)?;
+    if !is_removable(&device) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "block device is not removable",
+        ));
+    }
+    if is_os_image_partition(&device.properties) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "operating system partitions are never mounted",
+        ));
+    }
+    if is_partitioned_whole_disk(&device) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "a partitioned disk is mounted only through its partitions",
+        ));
+    }
+    let public = public_device(&device)?;
+    let uuid = public.uuid.clone().ok_or(Error::new(
+        ErrorCode::Unsupported,
+        "removable filesystem has no validated UUID",
+    ))?;
+    let filesystem = public.filesystem.clone().ok_or(Error::new(
+        ErrorCode::Unsupported,
+        "removable volume has no recognized filesystem",
+    ))?;
+    let group = Group::from_name("pyxis")
+        .map_err(|_| Error::io("cannot look up pyxis group"))?
+        .ok_or(Error::io("pyxis group does not exist"))?;
+    let what_path = diskseq_path(&device)?;
+    let what = what_path
+        .to_str()
+        .ok_or(Error::invalid("by-diskseq path is not UTF-8"))?
+        .to_owned();
+    let device_unit = unit_name_from_path(&what, ".device")?;
+    Ok(Volume {
+        public,
+        uuid,
+        filesystem,
+        what,
+        device_unit,
+        group: group.gid,
+    })
+}
+
 /// Everything the PID1 mount needs, checked without holding any mount.
 struct PreparedMount {
     public: RemovableDevice,
@@ -365,7 +446,7 @@ struct PreparedMount {
     device_unit: String,
 }
 
-fn prepare_target(target: &Path, group: Gid) -> Result<()> {
+pub(crate) fn prepare_target(target: &Path, group: Gid) -> Result<()> {
     match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             return Err(Error::new(
@@ -391,64 +472,27 @@ fn prepare_target(target: &Path, group: Gid) -> Result<()> {
 }
 
 fn prepare_mount_blocking(requested: &str) -> Result<PreparedMount> {
-    let device = inspect_device(requested)?;
-    if !is_removable(&device) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "block device is not removable",
-        ));
-    }
-    if is_os_image_partition(&device.properties) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "operating system partitions are never mounted",
-        ));
-    }
-    if is_partitioned_whole_disk(&device) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "a partitioned disk is mounted only through its partitions",
-        ));
-    }
-    let public = public_device(&device)?;
-    let uuid = public.uuid.clone().ok_or(Error::new(
+    let volume = validate_volume(requested)?;
+    let (fstype, extra) = filesystem_policy(&volume.filesystem, volume.group).ok_or(Error::new(
         ErrorCode::Unsupported,
-        "removable filesystem has no validated UUID",
+        "filesystem is not on the read-only allowlist",
     ))?;
-    let group = Group::from_name("pyxis")
-        .map_err(|_| Error::io("cannot look up pyxis group"))?
-        .ok_or(Error::io("pyxis group does not exist"))?;
-    let (fstype, extra) = public
-        .filesystem
-        .as_deref()
-        .and_then(|filesystem| filesystem_policy(filesystem, group.gid))
-        .ok_or(Error::new(
-            ErrorCode::Unsupported,
-            "filesystem is not on the read-only allowlist",
-        ))?;
-    let what_path = diskseq_path(&device)?;
-    let what = what_path
-        .to_str()
-        .ok_or(Error::invalid("by-diskseq path is not UTF-8"))?
-        .to_owned();
-    let device_unit = unit_name_from_path(&what, ".device")?;
-
-    prepare_mount_root(group.gid)?;
-    let target_path = Path::new(MOUNT_ROOT).join(&uuid);
-    prepare_target(&target_path, group.gid)?;
+    prepare_mount_root(volume.group)?;
+    let target_path = Path::new(MOUNT_ROOT).join(&volume.uuid);
+    prepare_target(&target_path, volume.group)?;
     let target = target_path
         .to_str()
         .ok_or(Error::invalid("mount point is not UTF-8"))?
         .to_owned();
 
     Ok(PreparedMount {
-        public,
-        uuid,
-        what,
+        public: volume.public,
+        uuid: volume.uuid,
+        what: volume.what,
         target,
         fstype,
         options: mount_options(&extra),
-        device_unit,
+        device_unit: volume.device_unit,
     })
 }
 
@@ -471,11 +515,12 @@ pub(crate) async fn mount_device(requested: String) -> Result<MountInfo> {
     let state = systemd
         .start_transient_mount(
             &TransientMount {
+                description: "pyxisOS removable media (read-only)",
                 what: &prepared.what,
                 where_: &prepared.target,
-                fstype: prepared.fstype,
+                fstype: Some(prepared.fstype),
                 options: &prepared.options,
-                device_unit: &prepared.device_unit,
+                binds_to: &prepared.device_unit,
             },
             MOUNT_TIMEOUT,
         )
@@ -495,8 +540,11 @@ pub(crate) async fn mount_device(requested: String) -> Result<MountInfo> {
 }
 
 /// Unit-name globs for every removable mount and vault exposure sysd makes.
-pub(crate) const MOUNT_UNIT_PATTERNS: &[&str] =
-    &["run-pyxis-mounts-*.mount", "run-pyxis-vaults-*.mount"];
+pub(crate) const MOUNT_UNIT_PATTERNS: &[&str] = &[
+    "run-pyxis-vaults-*.mount",
+    "run-pyxis-mounts-*.mount",
+    "run-pyxis-staging-*.mount",
+];
 
 #[cfg(test)]
 mod tests {
@@ -570,6 +618,25 @@ mod tests {
             "",
         ] {
             assert!(filesystem_policy(fs, Gid::from_raw(1000)).is_none(), "{fs}");
+        }
+    }
+
+    #[test]
+    fn only_ownerless_filesystems_are_writable() {
+        // F1: FAT32 and exFAT only; ext4 waits for ID-mapped mounts (F1b).
+        for fs in ["vfat", "exfat"] {
+            let policy = super::rw_filesystem_policy(fs, Gid::from_raw(1000));
+            let (_, extra) = policy.unwrap_or(("", String::new()));
+            assert!(
+                extra.contains("gid=1000") && extra.contains("fmask=0117"),
+                "{fs}"
+            );
+        }
+        for fs in ["ext4", "ext2", "ntfs", "btrfs", "iso9660", ""] {
+            assert!(
+                super::rw_filesystem_policy(fs, Gid::from_raw(1000)).is_none(),
+                "{fs}"
+            );
         }
     }
 

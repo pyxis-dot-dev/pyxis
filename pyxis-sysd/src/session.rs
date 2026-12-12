@@ -2,8 +2,9 @@
 ///
 /// No secret is held here: since Wi-Fi was removed, no request carries a
 /// credential into pyxis-sysd (LAW-01.2: vault keys never cross either).
-/// Nothing reads the state yet: gating mounts on it is H1, and the vault
-/// write exposure (F1, LAW-03.4) will require an unlocked session.
+/// The vault write exposure (F1, LAW-03.4) requires an unlocked session, and
+/// locking ends every exposure. The UI asserts the state; binding it to the
+/// real UI process is H2.
 pub(crate) struct Session {
     unlocked: bool,
 }
@@ -13,7 +14,6 @@ impl Session {
         Self { unlocked: false }
     }
 
-    #[cfg(test)]
     pub(crate) fn unlocked(&self) -> bool {
         self.unlocked
     }

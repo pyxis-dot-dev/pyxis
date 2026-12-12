@@ -92,6 +92,31 @@ rules:
       - pattern: 'const BASE_MOUNT_OPTIONS: &str = $OPTS;'
       - pattern-not: 'const BASE_MOUNT_OPTIONS: &str = "ro,nosuid,nodev,noexec";'
 
+  - id: pyxisos-sysd-exposure-mount-options
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/src/exposure.rs"
+    message: >
+      LAW-03.4 Violation: the vault exposure mounts are fixed. The staging
+      mount is "rw,nosuid,nodev,noexec" (root-only), the rest of the volume is
+      a "bind,ro,nosuid,nodev,noexec" bind, and only the vault directory is a
+      "bind,rw,nosuid,nodev,noexec" bind.
+    pattern-either:
+      - patterns:
+          - pattern: 'const STAGING_MOUNT_OPTIONS: &str = $OPTS;'
+          - pattern-not: 'const STAGING_MOUNT_OPTIONS: &str = "rw,nosuid,nodev,noexec";'
+      - patterns:
+          - pattern: 'const READ_ONLY_BIND_MOUNT_OPTIONS: &str = $OPTS;'
+          - pattern-not: 'const READ_ONLY_BIND_MOUNT_OPTIONS: &str = "bind,ro,nosuid,nodev,noexec";'
+      - patterns:
+          - pattern: 'const VAULT_BIND_MOUNT_OPTIONS: &str = $OPTS;'
+          - pattern-not: 'const VAULT_BIND_MOUNT_OPTIONS: &str = "bind,rw,nosuid,nodev,noexec";'
+      - patterns:
+          - pattern: 'const STAGING_ROOT: &str = $ROOT;'
+          - pattern-not: 'const STAGING_ROOT: &str = "/run/pyxis/staging";'
+
   - id: pyxisos-sysd-unvalidated-dev-path
     languages: [rust]
     severity: ERROR
@@ -228,6 +253,17 @@ rules:
       - patterns:
           - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
           - pattern-regex: (?m)^AmbientCapabilities\s*=\s*\S+
+
+  - id: pyxisos-systemd-ui-writable-paths
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*pyxis-ui*.service"
+    message: >
+      LAW-06.1 Violation: the UI's ReadWritePaths= may name only
+      /run/pyxis/scratch and /run/pyxis/vaults.
+    pattern-regex: (?m)^ReadWritePaths\s*=(?!(?:\s+|-?/run/pyxis/(?:scratch|vaults)\b)*\s*$).*$
 
   - id: pyxisos-systemd-unsafe-mount-unit
     languages: [generic]
