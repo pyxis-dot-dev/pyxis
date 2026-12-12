@@ -116,6 +116,9 @@ SQUASHFS_MAGIC_BE = b"sqsh"
 # EROFS superblock (inside verity data block 0, away from the magic/checksum).
 TAMPER_OFFSET = EROFS_MAGIC_OFFSET + 64
 TAMPER_XOR = 0x5A  # XOR with any nonzero mask always changes the byte
+# Seconds the tampered boot is still watched after dm-verity reports the
+# corruption (it includes the final 30 s active shell probe).
+TAMPER_GRACE = 60
 
 ANSI_RE = re.compile(
     rb"\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -702,6 +705,8 @@ class VMSpec:
     # QMP socket for screendumps (test 8, probe reference picture).
     qmp: bool = False
     smbios: tuple = ()
+    # "qcow2" for the tamper test's overlay on top of the shipped image.
+    image_format: str = "raw"
 
 
 def qemu_cmd(spec: VMSpec, serial_sock: str, qmp_sock: str = "") -> list[str]:
@@ -730,7 +735,7 @@ def qemu_cmd(spec: VMSpec, serial_sock: str, qmp_sock: str = "") -> list[str]:
             cmd += ["-append", spec.append]
     snap = ",snapshot=on" if spec.snapshot else ""
     cmd += [
-        "-drive", f"file={spec.image},format=raw,if=none,id=hd0{snap}",
+        "-drive", f"file={spec.image},format={spec.image_format},if=none,id=hd0{snap}",
         "-device", "virtio-blk-pci,drive=hd0",
         # DRM device for cage (test 6); -display none keeps it headless.
         "-device", "virtio-gpu-pci",
@@ -1872,6 +1877,20 @@ def check_initrd_masks(report: Report, initrd_path: str) -> None:
     report.add(group, "initrd masks debug shell and extensions", "LAW-04.1",
                not bad, "not masked: " + ", ".join(bad) if bad else
                f"{len(C2_MASKED_UNITS)} units -> /dev/null in the UKI initrd")
+    try:
+        mods = initrd_members(
+            initrd_path, lambda n: n.startswith("usr/lib/modules/") and ".ko" in n)
+    except (OSError, ValueError) as e:
+        report.add(group, "initrd carries no zram module", "LAW-02.1", False,
+                   f"cannot read the UKI initrd: {e}")
+        return
+    zram = sorted(n for n in mods if n.rsplit("/", 1)[-1].startswith("zram."))
+    report.add(group, "initrd carries no zram module", "LAW-02.1", not zram,
+               f"found: {zram}" if zram else
+               f"{len(mods)} modules, none of them zram")
+    report.info(group, "UKI initrd size", "C3",
+                f"{os.path.getsize(initrd_path) / 2**20:.0f} MiB, "
+                f"{len(mods)} kernel modules")
 
 
 def check_esp_layout(report: Report, image: str, esp: Partition,
@@ -1919,6 +1938,28 @@ def check_esp_layout(report: Report, image: str, esp: Partition,
                "LAW-04.1", proc.returncode == 0,
                " ".join(proc.stdout.split()) or proc.stderr.strip())
     return proc.returncode == 0
+
+
+def esp_only_copy(image: str, dest: str, esp: Partition) -> None:
+    """A sparse disk the size of image with only the GPT (both copies) and
+    the ESP filled in. Enough for firmware -> shim -> UKI verification; if
+    shim wrongly accepted the UKI, the boot would still fail to find a root,
+    and the refusal check (shim's own error message) would not match."""
+    size = os.path.getsize(image)
+    gpt = 34 * SECTOR
+    with open(image, "rb") as src, open(dest, "wb") as out:
+        out.truncate(size)
+        for start, length in ((0, gpt), (esp.offset, esp.size),
+                              (size - 33 * SECTOR, 33 * SECTOR)):
+            src.seek(start)
+            out.seek(start)
+            left = length
+            while left:
+                chunk = src.read(min(left, 8 << 20))
+                if not chunk:
+                    break
+                out.write(chunk)
+                left -= len(chunk)
 
 
 def make_sb_vars(virt_fw_vars: str, template: str, dest: str, cert: str,
@@ -1994,6 +2035,7 @@ def run_sb_boot(report: Report, spec: VMSpec, qemu_bin: str, logdir: str,
                 serial_check) -> None:
     group = "secureboot"
     vm = None
+    t0 = time.monotonic()
     try:
         try:
             vm = VM(spec, tag, logdir, qemu_bin, tag)
@@ -2017,6 +2059,7 @@ def run_sb_boot(report: Report, spec: VMSpec, qemu_bin: str, logdir: str,
             report.add(group, f"no not-verified notice ({tag})", "LAW-04.5",
                        not later.shows_notice(), str(later))
     finally:
+        log(f"    ({tag}: {time.monotonic() - t0:.0f}s)")
         if vm is not None:
             try:
                 with open(os.path.join(logdir, f"{tag}-serial.log"), "wb") as f:
@@ -2093,7 +2136,7 @@ def run_secureboot_tests(report: Report, base_spec: VMSpec, qemu_bin: str,
         f.write(strip_and_resign(uki, other_key, other_crt, sbsign, artifacts))
     del uki
     forged_img = os.path.join(artifacts, "other-key.raw")
-    subprocess.run(["cp", "--reflink=auto", "--", image, forged_img], check=True)
+    esp_only_copy(image, forged_img, esp)
     subprocess.run(["mcopy", "-o", "-i", f"{forged_img}@@{esp.offset}",
                     forged, "::/EFI/BOOT/grubx64.efi"], check=True,
                    env={**os.environ, "MTOOLS_SKIP_CHECK": "1"})
@@ -2168,22 +2211,29 @@ VERITY_EVIDENCE = re.compile(
 KERNEL_STARTED = re.compile(rb"Linux version |\[\s*[0-9]+\.[0-9]{6}\]")
 
 
-def tamper_copy(image: str, dest: str, root_part: Partition) -> tuple[int, int, int]:
-    """Copy image to dest and flip one byte inside the root partition.
-
-    Returns (byte_offset, old, new)."""
-    # Prefer a reflinking copy so CI doesn't pay the full disk cost.
-    try:
-        subprocess.run(["cp", "--reflink=auto", "--", image, dest], check=True)
-    except (OSError, subprocess.CalledProcessError):
-        shutil.copyfile(image, dest)
+def tamper_overlay(image: str, dest: str, root_part: Partition) -> tuple[int, int, int]:
+    """A qcow2 overlay at dest on top of the raw image, with one byte inside
+    the root partition flipped (the image itself is never written; nothing
+    is copied). Returns (byte_offset, old, new)."""
     offset = root_part.offset + TAMPER_OFFSET
-    with open(dest, "r+b") as f:
+    with open(image, "rb") as f:
         f.seek(offset)
         old = f.read(1)[0]
-        new = old ^ TAMPER_XOR
-        f.seek(offset)
-        f.write(bytes([new]))
+    new = old ^ TAMPER_XOR
+    if os.path.exists(dest):
+        os.unlink(dest)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b",
+                    os.path.abspath(image), "-F", "raw", dest],
+                   check=True, capture_output=True)
+    subprocess.run(["qemu-io", "-f", "qcow2", "-c",
+                    f"write -P 0x{new:02x} {offset} 1", dest],
+                   check=True, capture_output=True)
+    # Read it back through the overlay: the flip must be what the VM sees.
+    check = subprocess.run(["qemu-io", "-f", "qcow2", "-c",
+                            f"read -P 0x{new:02x} {offset} 1", dest],
+                           capture_output=True, text=True)
+    if check.returncode != 0 or "Pattern verification failed" in check.stdout:
+        raise OSError(f"tamper overlay readback failed: {check.stdout.strip()}")
     return offset, old, new
 
 
@@ -2201,6 +2251,11 @@ def run_tamper_boot(report: Report, spec: VMSpec, qemu_bin: str, logdir: str,
             return
         con = vm.console
         deadline = time.monotonic() + timeout
+        # Once dm-verity has reported the corruption, a halted boot only
+        # needs a grace period to prove it stays halted (no userspace, no
+        # shell): waiting out the rest of the hard timeout proves nothing.
+        verity_hit = re.compile(rb"device-mapper: verity: .*corrupted")
+        early_exit = False
         pong_pos = 0
         kernel_pos, kernel_m = 0, None
         userspace = False
@@ -2231,6 +2286,11 @@ def run_tamper_boot(report: Report, spec: VMSpec, qemu_bin: str, logdir: str,
                     log("  (kernel started in tampered image)")
             for m in VERITY_EVIDENCE.finditer(clean):
                 evidence_hits.add(m.group(1))
+            if not early_exit and verity_hit.search(clean):
+                early_exit = True
+                deadline = min(deadline, now + TAMPER_GRACE)
+                log(f"  (verity reported the corruption; watching "
+                    f"{TAMPER_GRACE}s more for userspace or a shell)")
             if now > deadline - 30:
                 try:
                     con.send("\necho PXV_PONG_READY\n")
@@ -2262,7 +2322,9 @@ def run_tamper_boot(report: Report, spec: VMSpec, qemu_bin: str, logdir: str,
                    "userspace/debug shell reached -- verity did not fail closed"
                    if not halted else
                    f"boot never reached userspace (QEMU exited: "
-                   f"{not vm.alive()} within {timeout:.0f}s timeout)")
+                   f"{not vm.alive()}; watched "
+                   + (f"{TAMPER_GRACE}s past the verity error)" if early_exit
+                      else f"the full {timeout:.0f}s timeout)"))
         if shell_m:
             ctx = clean[max(0, shell_m.start() - 160):shell_m.end() + 160]
             report.add(group, "no debug shell on verification failure",
@@ -2571,23 +2633,29 @@ def run_self_test() -> int:
     check("FAT16: nested read",
           fat16fs.read_file("EFI/BOOT/BOOTX64.EFI").startswith(b"MZ"))
 
-    # tamper_copy byte flipping on a tiny in-memory stand-in
+    # tamper_overlay byte flipping on a tiny stand-in image
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "src.raw")
-        dst = os.path.join(td, "dst.raw")
+        dst = os.path.join(td, "dst.qcow2")
+        flat = os.path.join(td, "flat.raw")
         with open(src, "wb") as fh:
             fh.write(b"\x00" * 8192)
         part = Partition(0, "", "", first_lba=2, last_lba=15, attrs=0, name="r")
-        off, old, new = tamper_copy(src, dst, part)
-        with open(dst, "rb") as fh:
+        off, old, new = tamper_overlay(src, dst, part)
+        subprocess.run(["qemu-img", "convert", "-q", "-O", "raw", dst, flat],
+                       check=True)
+        with open(src, "rb") as fh:
+            untouched = fh.read() == b"\x00" * 8192
+        with open(flat, "rb") as fh:
             got = fh.read()
         changed = sum(1 for b in got if b)
         check("tamper: exactly one byte flipped at the expected offset",
               off == 2 * 512 + TAMPER_OFFSET
               and len(got) == 8192
               and got[off] == (old ^ TAMPER_XOR) and old != new
-              and changed == 1,
-              f"off={off} old={old:02x} new={new:02x} changed={changed}")
+              and changed == 1 and untouched,
+              f"off={off} old={old:02x} new={new:02x} changed={changed} "
+              f"base image untouched={untouched}")
 
     if failures:
         log(f"self-test FAILED: {failures}")
@@ -2603,6 +2671,35 @@ def run_self_test() -> int:
 
 ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack", "panic",
              "secureboot")
+# Named groups for --tests. While iterating, run the group the change
+# touches; before a commit, run "all" (AGENTS.md).
+TEST_GROUPS = {
+    "all": ALL_TESTS,
+    # one boot: tests 1-4, 6, 7 (~4 min)
+    "probe": ("swap", "scratch", "nft", "coredump", "stack", "panic"),
+    # one boot, no USB stick or network: tests 1, 2, 4, 6
+    "quick": ("swap", "scratch", "coredump", "stack"),
+    # the boots that check the boot chain: tests 5 and 8
+    "boot": ("tamper", "secureboot"),
+}
+
+
+def select_tests(spec: str) -> set[str]:
+    """Comma-separated test names and/or group names."""
+    tests: set[str] = set()
+    for item in (t.strip() for t in spec.split(",")):
+        if not item:
+            continue
+        if item in TEST_GROUPS:
+            tests.update(TEST_GROUPS[item])
+        elif item in ALL_TESTS:
+            tests.add(item)
+        else:
+            die_env(f"unknown test or group {item!r}; tests: {ALL_TESTS}, "
+                    f"groups: {tuple(TEST_GROUPS)}")
+    if not tests:
+        die_env("--tests selects nothing")
+    return tests
 
 
 def discover_image(explicit: str, repo: str) -> str:
@@ -2649,9 +2746,10 @@ def main() -> int:
                              "PATH, then build/cache/virt-firmware/bin)")
     parser.add_argument("--workdir", default=os.path.join(repo, ".verify-work"))
     parser.add_argument("--accel", choices=("auto", "kvm", "tcg"), default="auto")
-    parser.add_argument("--memory", type=int, default=4096, help="guest MiB "
-                        "(default 4096: the firmware-heavy initrd unpacks to "
-                        ">1G and the initramfs rootfs tmpfs is RAM/2)")
+    parser.add_argument("--memory", type=int, default=2048, help="guest MiB "
+                        "(default 2048. init_on_alloc/init_on_free zero all "
+                        "guest RAM at boot, which is slow under nested KVM: "
+                        "4096 took ~35 s before the first initcalls, 2048 ~7 s)")
     parser.add_argument("--smp", type=int, default=2)
     parser.add_argument("--boot-timeout", type=int, default=0,
                         help="seconds to reach the debug shell (0 = auto)")
@@ -2661,7 +2759,8 @@ def main() -> int:
                         help="guest-side seconds before a blocked connect is "
                              "declared dropped")
     parser.add_argument("--tests", default="all",
-                        help=f"comma-separated subset of {ALL_TESTS} or 'all'")
+                        help=f"comma-separated tests {ALL_TESTS} and/or "
+                             f"groups {tuple(TEST_GROUPS)} (default: all)")
     parser.add_argument("--extra-cmdline", default="",
                         help="additional kernel cmdline appended to the probe "
                              "and tamper boots (debugging aid)")
@@ -2687,11 +2786,15 @@ def main() -> int:
         log("running parser self-test (synthetic fixtures)")
         return run_self_test()
 
-    tests = set(ALL_TESTS) if opts.tests == "all" else \
-        {t.strip() for t in opts.tests.split(",")}
-    unknown = tests - set(ALL_TESTS)
-    if unknown or not tests:
-        die_env(f"unknown tests {unknown or '(empty)'}; valid: {ALL_TESTS}")
+    tests = select_tests(opts.tests)
+    started = time.monotonic()
+    phase_times: list[tuple[str, float]] = []
+
+    def phase_done(name: str, since: float) -> float:
+        now = time.monotonic()
+        phase_times.append((name, now - since))
+        log(f"  ({name} took {now - since:.0f}s)")
+        return now
 
     qemu_bin = shutil.which(opts.qemu) or die_env(f"{opts.qemu} not found in PATH")
 
@@ -2877,6 +2980,7 @@ def main() -> int:
     probe_reached = True
 
     # ---- runtime probe boot (tests 1-4) -----------------------------------
+    t_phase = time.monotonic()
     if runtime_tests:
         log("")
         log("probe boot (OVMF + shipped kernel/initrd/cmdline + debug shell):")
@@ -2981,13 +3085,16 @@ def main() -> int:
     else:
         log("runtime probe boot skipped (--tests selection excludes it)")
 
+    if runtime_tests:
+        t_phase = phase_done("probe boot", t_phase)
+
     # ---- tamper boot (test 5) ---------------------------------------------
     if "tamper" in tests:
         log("")
         log(f"tamper test: flipping 1 byte at root-{root_kind} offset "
             f"{TAMPER_OFFSET} in a copy of the image")
-        tampered = os.path.join(artifacts, "tampered.raw")
-        off, old, new = tamper_copy(image, tampered, root_part)
+        tampered = os.path.join(artifacts, "tampered.qcow2")
+        off, old, new = tamper_overlay(image, tampered, root_part)
         log(f"  byte at 0x{off:x}: {old:02x} -> {new:02x} "
             f"(verity data block 0, read at first mount)")
         if "roothash=" not in cmdline:
@@ -2998,10 +3105,13 @@ def main() -> int:
             report.add("tamper", "UKI cmdline carries roothash=", "LAW-04.2",
                        True, "dm-verity root hash embedded in the UKI")
             spec = VMSpec(**{**base_spec.__dict__, "image": tampered,
-                             "no_reboot": True})
+                             "image_format": "qcow2", "no_reboot": True})
             run_tamper_boot(report, spec, qemu_bin, logdir, tamper_timeout)
     else:
         log("tamper test skipped (--tests selection excludes it)")
+
+    if "tamper" in tests:
+        t_phase = phase_done("tamper boot", t_phase)
 
     # ---- Secure Boot chain (test 8) --------------------------------------
     if "secureboot" in tests:
@@ -3018,11 +3128,16 @@ def main() -> int:
     else:
         log("Secure Boot tests skipped (--tests selection excludes them)")
 
+    if "secureboot" in tests:
+        t_phase = phase_done("Secure Boot boots", t_phase)
+
     # ---- cleanup ----------------------------------------------------------
     if not opts.keep:
         shutil.rmtree(artifacts, ignore_errors=True)
     log("")
     log(f"serial transcripts kept in: {logdir}")
+    log("timing: " + ", ".join(f"{n} {t:.0f}s" for n, t in phase_times) +
+        f"; total {time.monotonic() - started:.0f}s")
     return report.summary()
 
 

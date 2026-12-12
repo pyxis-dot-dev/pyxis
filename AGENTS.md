@@ -37,6 +37,11 @@
 
    A passing unit test is not proof: a fix counts only when the gate passes on the booted image.
 
+   While iterating, run only the gate group your change touches: `--tests quick` (one boot, no USB/network),
+   `--tests probe` (tests 1-4, 6, 7), `--tests boot` (dm-verity tamper + Secure Boot), or single tests such as
+   `--tests secureboot`. Before every commit, run the full gate (`--tests all`, the default). The gate prints
+   per-phase timings at the end.
+
    Gate test 8 (Secure Boot) needs `virt-fw-vars` from `virt-firmware` (`pacman -S virt-firmware`,
    or `python3 -m venv build/cache/virt-firmware && build/cache/virt-firmware/bin/pip install virt-firmware`).
 6. The Secure Boot signing key never enters the repository, the image, a log or a chat (`LAW-04.1`).

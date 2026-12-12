@@ -404,6 +404,10 @@ and the QEMU gate stops masking them.
   `gtk3` + `mpv` + `mesa` make it multiple GB. Options: a slimmer libmpv build,
   dropping unused firmware, or software rendering only. This decides the
   minimum RAM for LiveUSB laptops.
+  *Data (2026-12-12):* the kernel-modules initrd is now limited to boot
+  storage drivers (`KernelInitrdModules=` in `mkosi.conf`): UKI 445 MB -> 93 MB,
+  initrd 429 MiB / 6574 modules -> 76 MiB / 374 modules (no zram, LAW-02.1).
+  The root image is still ~2.1 GB used.
 
 ## Architecture direction (from the audit)
 
