@@ -33,10 +33,6 @@ impl Error {
         Self::new(ErrorCode::InvalidRequest, message)
     }
 
-    pub(crate) const fn locked() -> Self {
-        Self::new(ErrorCode::Locked, "session is locked")
-    }
-
     pub(crate) const fn io(message: &'static str) -> Self {
         Self::new(ErrorCode::Io, message)
     }

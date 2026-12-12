@@ -24,7 +24,6 @@ mod lockdown;
 mod server;
 mod session;
 mod systemd;
-mod wifi;
 
 pub use error::{Error, ErrorCode};
 pub use ipc::{Request, Response};

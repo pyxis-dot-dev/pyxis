@@ -43,9 +43,9 @@ fn block_radios() -> std::result::Result<(), &'static str> {
     event[6] = 1;
     let mut rfkill = match OpenOptions::new().write(true).open(RFKILL_PATH) {
         Ok(rfkill) => rfkill,
-        // No /dev/rfkill means the rfkill core is not loaded. Every Wi-Fi
-        // (cfg80211) and Bluetooth driver depends on it, so no radio exists
-        // that could be left transmitting.
+        // No /dev/rfkill means the rfkill core is not loaded. Every radio
+        // driver (Bluetooth; Wi-Fi is not in the image, LAW-05.1) depends on
+        // it, so no radio exists that could be left transmitting.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err("cannot open rfkill control device"),
     };

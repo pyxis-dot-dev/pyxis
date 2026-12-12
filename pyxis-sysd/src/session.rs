@@ -1,26 +1,19 @@
-use std::sync::Arc;
-
-use tokio::sync::Mutex;
-use zeroize::Zeroizing;
-
-use crate::error::{Error, Result};
-
-pub(crate) type SharedSecret = Arc<Mutex<Option<Zeroizing<String>>>>;
-
-/// Session state and every credential buffer currently lent to an operation.
+/// Session state as asserted by the UI (`SessionUnlock`/`SessionLock`).
+///
+/// No secret is held here: since Wi-Fi was removed, no request carries a
+/// credential into pyxis-sysd (LAW-01.2: vault keys never cross either).
+/// Nothing reads the state yet: gating mounts on it is H1, and the vault
+/// write exposure (F1, LAW-03.4) will require an unlocked session.
 pub(crate) struct Session {
     unlocked: bool,
-    active_buffers: Vec<SharedSecret>,
 }
 
 impl Session {
     pub(crate) fn new() -> Self {
-        Self {
-            unlocked: false,
-            active_buffers: Vec::new(),
-        }
+        Self { unlocked: false }
     }
 
+    #[cfg(test)]
     pub(crate) fn unlocked(&self) -> bool {
         self.unlocked
     }
@@ -29,58 +22,7 @@ impl Session {
         self.unlocked = true;
     }
 
-    pub(crate) fn require_unlocked(&self) -> Result<()> {
-        if self.unlocked() {
-            Ok(())
-        } else {
-            Err(Error::locked())
-        }
-    }
-
-    pub(crate) fn register_active_buffer(&mut self, buffer: SharedSecret) -> Result<()> {
-        self.require_unlocked()?;
-        self.active_buffers.push(buffer);
-        Ok(())
-    }
-
-    pub(crate) fn unregister_active_buffer(&mut self, buffer: &SharedSecret) {
-        self.active_buffers
-            .retain(|candidate| !Arc::ptr_eq(candidate, buffer));
-    }
-
-    /// Lock first, then synchronously take and zeroize every registered secret.
-    pub(crate) async fn lock(&mut self) {
+    pub(crate) fn lock(&mut self) {
         self.unlocked = false;
-        let active_buffers = std::mem::take(&mut self.active_buffers);
-        for buffer in active_buffers {
-            let mut slot = buffer.lock().await;
-            if let Some(mut secret) = slot.take() {
-                zeroize::Zeroize::zeroize(&mut secret);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
-    use zeroize::Zeroizing;
-
-    use super::Session;
-
-    #[tokio::test]
-    async fn lock_clears_active_credentials() -> Result<(), crate::Error> {
-        let mut session = Session::new();
-        session.unlock();
-        let secret = Arc::new(Mutex::new(Some(Zeroizing::new("secret".to_owned()))));
-        session.register_active_buffer(secret.clone())?;
-
-        session.lock().await;
-
-        assert!(!session.unlocked());
-        assert!(secret.lock().await.is_none());
-        Ok(())
     }
 }

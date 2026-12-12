@@ -16,7 +16,7 @@ Every commit to `pyxisOS` (system daemon, initramfs hooks, `mkosi` image definit
 
 ## LAW-01: Strict Privilege Separation & Typed IPC Boundary
 1. **Unprivileged UI:** The Pyxis Flutter binary and `cage` Wayland compositor MUST execute under the dedicated unprivileged `pyxis` user and group (`uid >= 1000`). The `pyxis` user MUST NOT belong to `wheel`, `sudo`, `disk`, `storage`, or `adm`, and MUST NOT have `sudo` or Polkit elevation rules.
-2. **Single Privileged Broker (`pyxis-sysd`):** All privileged operations (Wi-Fi via `iwd`, external block device inspection/mounting via `udisks2` or `mount(2)`, vault-directory write exposure (`LAW-03.4`), PipeWire audio routing, `systemd-logind` power/brightness, and the system half of panic lock (`LAW-05.3`)) MUST flow exclusively through `pyxis-sysd`. Key material never crosses into `pyxis-sysd`: vault keys live only in `pyxis-core` inside the UI process.
+2. **Single Privileged Broker (`pyxis-sysd`):** All privileged operations (external block device inspection/mounting via `udisks2` or `mount(2)`, vault-directory write exposure (`LAW-03.4`), PipeWire audio routing, `systemd-logind` power/brightness, and the system half of panic lock (`LAW-05.3`)) MUST flow exclusively through `pyxis-sysd`. Key material never crosses into `pyxis-sysd`: vault keys live only in `pyxis-core` inside the UI process.
 3. **Restricted Socket:** `pyxis-sysd` MUST expose only `/run/pyxis/sysd.sock` owned by `root:pyxis` with mode `0660`.
 4. **Zero Shell Execution:** `pyxis-sysd` MUST NOT spawn interactive or non-interactive shells (`sh`, `bash`, `dash`, `zsh`) or pass user/IPC strings to `std::process::Command`. Control of other units (e.g. killing `pyxis-ui.service` in `LAW-05.3`) MUST use the systemd D-Bus API, not `systemctl` or `kill` subprocesses.
 
@@ -57,7 +57,7 @@ Every commit to `pyxisOS` (system daemon, initramfs hooks, `mkosi` image definit
 ---
 
 ## LAW-05: Air-Gapped Network Default & Kiosk Isolation
-1. **Radio & Egress Kill Default:** Boot MUST initialize with `rfkill block all` and a default-drop `nftables` policy (`policy drop` on `input`, `forward`, and `output`). Network interfaces and TLS 1.3 egress rules may open only when explicitly toggled inside an unlocked Pyxis session.
+1. **No Wi-Fi, Radio & Egress Kill Default:** pyxisOS has no Wi-Fi. The image MUST NOT contain the 802.11 stack (`cfg80211`, `mac80211`) or any kernel module that needs it, Wi-Fi firmware, or a Wi-Fi daemon (`iwd`, `wpa_supplicant`); `pyxis-sysd` has no Wi-Fi requests. Boot MUST initialize with `rfkill block all` (for any radio that remains, e.g. Bluetooth) and a default-drop `nftables` policy (`policy drop` on `input`, `forward`, and `output`). pyxisOS has no network feature, so the drop policy holds for the whole session; adding one (wired or wireless) requires amending this law first.
 2. **Minimal Kiosk Surface:** `cage` MUST run without XWayland, clipboard persistence managers, or `xdg-desktop-portal` screen-capture/screencast backends.
 3. **Panic Lock:** Panic lock is triggered by the hotkey (detected by the UI) or by removal of any device that holds an active `LAW-03.4` vault exposure (detected by `pyxis-sysd`). It MUST run these steps in order, attempting every step even if an earlier one fails:
    1. **In-process lock:** when the UI initiates, `pyxis-core` drops the session and zeroizes all keys and caches (the Vault laws' Lock path) *before* sending `PanicLock` to `pyxis-sysd`.

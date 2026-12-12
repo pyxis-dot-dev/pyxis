@@ -3,7 +3,6 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
     sync::Arc,
-    time::Duration,
 };
 
 use nix::unistd::{Group, Uid, chown};
@@ -11,7 +10,6 @@ use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     sync::Mutex,
-    time::timeout,
 };
 use zeroize::Zeroizing;
 
@@ -20,15 +18,13 @@ use crate::{
     error::{Error, Result},
     ipc::{Request, Response},
     lockdown,
-    session::{Session, SharedSecret},
-    wifi,
+    session::Session,
 };
 
 const SOCKET_PATH: &str = "/run/pyxis/sysd.sock";
 const RUNTIME_DIRECTORY: &str = "/run/pyxis";
 const SOCKET_MODE: u32 = 0o660;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
-const WIFI_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Daemon {
     session: Mutex<Session>,
@@ -42,10 +38,6 @@ impl Daemon {
             session: Mutex::new(Session::new()),
             panic: Arc::new(Mutex::new(())),
         }
-    }
-
-    async fn require_unlocked(&self) -> Result<()> {
-        self.session.lock().await.require_unlocked()
     }
 
     async fn dispatch(&self, request: Request) -> Response {
@@ -62,52 +54,8 @@ impl Daemon {
                 Ok(Response::Session { unlocked: true })
             }
             Request::SessionLock => {
-                self.session.lock().await.lock().await;
+                self.session.lock().await.lock();
                 Ok(Response::Session { unlocked: false })
-            }
-            Request::WifiScan => {
-                self.require_unlocked().await?;
-                let networks = timeout(WIFI_TIMEOUT, wifi::scan())
-                    .await
-                    .map_err(|_| Error::new(crate::ErrorCode::Timeout, "iwd scan timed out"))??;
-                Ok(Response::WifiNetworks { networks })
-            }
-            Request::WifiDisconnect { interface } => {
-                self.require_unlocked().await?;
-                timeout(WIFI_TIMEOUT, wifi::disconnect(&interface))
-                    .await
-                    .map_err(|_| {
-                        Error::new(crate::ErrorCode::Timeout, "iwd disconnect timed out")
-                    })??;
-                Ok(Response::Ok)
-            }
-            Request::WifiConnect {
-                interface,
-                ssid,
-                passphrase,
-            } => {
-                let secret: SharedSecret = Arc::new(Mutex::new(passphrase));
-                self.session
-                    .lock()
-                    .await
-                    .register_active_buffer(secret.clone())?;
-                let result = timeout(
-                    WIFI_TIMEOUT,
-                    wifi::connect(&interface, &ssid, secret.clone()),
-                )
-                .await;
-                secret.lock().await.take();
-                self.session.lock().await.unregister_active_buffer(&secret);
-                match result {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        return Err(Error::new(
-                            crate::ErrorCode::Timeout,
-                            "iwd connection timed out",
-                        ));
-                    }
-                }
-                Ok(Response::Ok)
             }
             Request::BootStatus => {
                 let secure_boot = boot::secure_boot_state();
@@ -124,7 +72,7 @@ impl Daemon {
             }
             Request::PanicLock => {
                 // Lock and wipe daemon-owned buffers before any system step.
-                self.session.lock().await.lock().await;
+                self.session.lock().await.lock();
                 // Step 2 kills the UI, which usually is the caller: run the
                 // lockdown in its own task so the dropped connection cannot
                 // cancel it halfway.
@@ -285,23 +233,22 @@ async fn handle_connection(stream: UnixStream, daemon: Arc<Daemon>) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        error::ErrorCode,
-        ipc::{Request, Response},
-    };
+    use crate::ipc::{Request, Response};
 
     use super::Daemon;
 
     #[tokio::test]
-    async fn wifi_is_rejected_while_locked() {
+    async fn session_starts_locked_and_relocks() {
         let daemon = Daemon::new();
-        let response = daemon.dispatch(Request::WifiScan).await;
+        assert!(!daemon.session.lock().await.unlocked());
         assert!(matches!(
-            response,
-            Response::Error {
-                code: ErrorCode::Locked,
-                ..
-            }
+            daemon.dispatch(Request::SessionUnlock).await,
+            Response::Session { unlocked: true }
         ));
+        assert!(matches!(
+            daemon.dispatch(Request::SessionLock).await,
+            Response::Session { unlocked: false }
+        ));
+        assert!(!daemon.session.lock().await.unlocked());
     }
 }
