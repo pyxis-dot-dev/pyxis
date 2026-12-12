@@ -144,6 +144,32 @@ impl Daemon {
         Ok(Response::VaultExposed(exposed))
     }
 
+    /// The session is unlocked and `uuid` has a live exposure.
+    async fn unlocked_exposure(&self, uuid: &str) -> Result<()> {
+        if !self.shared.session.lock().await.unlocked() {
+            return Err(Error::new(ErrorCode::Locked, "the session is locked"));
+        }
+        if !self.shared.exposures.lock().await.contains(uuid) {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "no vault exposure for this volume",
+            ));
+        }
+        Ok(())
+    }
+
+    /// LAW-00.5: seal first (slow, TPM), holding no lock, so a panic lock is
+    /// never kept waiting; then write only if the session is still unlocked
+    /// and the exposure still live. A lock in the few milliseconds of the
+    /// write can still race it; its unmount then ends the write.
+    async fn phrase_save(&self, uuid: String, phrase: phrase::Phrase) -> Result<Response> {
+        self.unlocked_exposure(&uuid).await?;
+        let sealed = phrase::seal(uuid.clone(), phrase).await?;
+        self.unlocked_exposure(&uuid).await?;
+        let replaced = phrase::write(sealed).await?;
+        Ok(Response::PhraseSaved { replaced })
+    }
+
     async fn dispatch(&self, request: Request) -> Response {
         match self.dispatch_inner(request).await {
             Ok(response) => response,
@@ -172,6 +198,7 @@ impl Daemon {
                 let (state, phrase) = phrase::show(uuid, directory).await?;
                 Ok(Response::Phrase { state, phrase })
             }
+            Request::PhraseSave { uuid, phrase } => self.phrase_save(uuid, phrase).await,
             Request::UsbStorageList => Ok(Response::UsbStorage {
                 devices: usb::list_storage().await?,
             }),
@@ -389,6 +416,32 @@ mod tests {
                     uuid: "1234-ABCD".to_owned()
                 })
                 .await,
+            Response::Error {
+                code: crate::ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn phrase_save_needs_an_unlocked_session_and_an_exposure() {
+        let daemon = Daemon::new();
+        let request = || {
+            serde_json::from_str::<Request>(
+                r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":"blue heron"}"#,
+            )
+            .unwrap_or(Request::SessionLock)
+        };
+        assert!(matches!(
+            daemon.dispatch(request()).await,
+            Response::Error {
+                code: crate::ErrorCode::Locked,
+                ..
+            }
+        ));
+        daemon.dispatch(Request::SessionUnlock).await;
+        assert!(matches!(
+            daemon.dispatch(request()).await,
             Response::Error {
                 code: crate::ErrorCode::NotFound,
                 ..
