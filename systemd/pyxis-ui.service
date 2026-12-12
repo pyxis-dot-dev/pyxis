@@ -9,6 +9,9 @@ Description=pyxisOS kiosk UI (cage + Pyxis) on tty1
 Conflicts=getty@tty1.service
 After=systemd-user-sessions.service pyxis-sysd.service
 RequiresMountsFor=/run/pyxis/scratch
+# A missing UI binary must show up as an inactive unit, not as an `env`
+# wrapper that keeps restarting cage (REMEDIATION N5).
+ConditionPathIsExecutable=/opt/pyxis/pyxis
 # A failed UI must keep restarting; the kiosk is the whole point of the device.
 StartLimitIntervalSec=0
 
@@ -18,9 +21,26 @@ User=pyxis
 Group=pyxis
 
 # A logind session is required to get a seat (DRM + input devices) on tty1.
-# pam_systemd exports XDG_RUNTIME_DIR=/run/user/<uid>, but LAW-06's
-# ProtectHome=yes masks /run/user, so the environment is re-asserted on the
-# command line to point at the RuntimeDirectory below instead.
+# pam_systemd exports XDG_RUNTIME_DIR=/run/user/<uid> and overrides
+# Environment=, but LAW-06's ProtectHome=yes masks /run/user, so the
+# environment is re-asserted on the command line to point at the
+# RuntimeDirectory below instead.
+#
+# GLYCIN_DISABLE_SANDBOX: gdk-pixbuf decodes every image (GTK's theme icons
+# included) through glycin, which by default runs its decoder under bwrap in
+# fresh user namespaces. RestrictNamespaces=yes below forbids that, as it
+# should: unprivileged user namespaces are kernel attack surface the kiosk UI
+# never needs. Glycin's own "does bwrap work?" probe errors out inside this
+# sandbox (EACCES) and then *assumes* bwrap works, so GTK aborts (SIGABRT) on
+# the first icon it loads. The variable makes glycin skip bwrap and run its
+# decoder as a plain child process, which still inherits every restriction of
+# this unit (seccomp, no network, read-only root, no namespaces). The decoder
+# only ever sees icon-theme files from the dm-verity root: vault media is
+# decoded by Flutter/libmpv in-process and never goes through gdk-pixbuf.
+# bwrap itself is removed from the image (mkosi.conf RemoveFiles=).
+# Mesa's shader cache is disabled so nothing derived is written anywhere
+# ($HOME stays unwritable; LAW-02.3).
+
 PAMName=login
 TTYPath=/dev/tty1
 StandardInput=tty
@@ -32,6 +52,7 @@ TTYVTDisallocate=yes
 
 RuntimeDirectory=pyxis-ui
 RuntimeDirectoryMode=0700
+Environment=GLYCIN_DISABLE_SANDBOX=i-know-the-risks MESA_SHADER_CACHE_DISABLE=true
 ExecStart=/usr/bin/env XDG_RUNTIME_DIR=/run/pyxis-ui /usr/bin/cage -- /opt/pyxis/pyxis
 
 Restart=on-failure

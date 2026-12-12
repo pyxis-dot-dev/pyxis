@@ -19,28 +19,86 @@ Status key: `[ ]` open · `[~]` in progress · `[x]` done.
 Nothing below can be verified until the shipped image contains both binaries
 and the QEMU gate stops masking them.
 
-- [~] **S1.1 Package `pyxis-sysd` into the image.** `scripts/build-image.sh`
+- [x] **S1.1 Package `pyxis-sysd` into the image.** `scripts/build-image.sh`
   builds it (`--release --locked`) and stages it at `build/pyxisos-root/usr/bin/`;
   `mkosi.conf` `ExtraTrees=` copies that tree in, and fails if it was not staged.
   *Done when:* `/usr/bin/pyxis-sysd` exists in the booted guest and
-  `pyxis-sysd.service` is `active`.
-- [~] **S1.2 Package the Flutter UI at `/opt/pyxis/`.** Built by
+  `pyxis-sysd.service` is `active`. **Verified 2026-12-11:** active, 0 restarts,
+  `sysd.sock` root:pyxis 0660, `/run/pyxis` root:pyxis 0750.
+- [x] **S1.2 Package the Flutter UI at `/opt/pyxis/`.** Built by
   `flutter build linux --release`, or taken from `PYXIS_UI_BUNDLE=<bundle dir>`.
   Runtime libraries (`gtk3`, `mpv` for `libmpv`, fonts) are in `Packages=`.
   *Done when:* `/opt/pyxis/pyxis` exists and `pyxis-ui.service` is `active` with
-  zero restarts after boot.
-- [~] **S1.3 QEMU gate stops masking the kiosk services** and asserts they run,
+  zero restarts after boot. **Verified 2026-12-11:** active, `NRestarts=0`,
+  main process owned by `pyxis` (after N6).
+- [x] **S1.3 QEMU gate stops masking the kiosk services** and asserts they run,
   with a virtio GPU so `cage` has a DRM device. `--mask-services` is opt-in;
   `--allow-missing-ui` downgrades only the UI checks to warnings for sysd-only
-  development images.
-  *Done when:* `scripts/verify-qemu.py` passes with no masking.
-- [ ] **S1.5 Build-host space.** With the UI runtime the image pulls in 331
+  development images; `--ui-debug` dumps the `pyxis` user's journal (with
+  `PAMName=` the UI runs in a logind session scope, so `journalctl -u` misses
+  its output). *Done when:* `scripts/verify-qemu.py` passes with no masking.
+  **Verified 2026-12-11:** 42 passed, 0 failed. Boot state is still
+  `degraded` (iwd, homed, usbguard: N2, N3); the gate reports it as info.
+- [x] **S1.5 Build-host space.** With the UI runtime the image pulls in 331
   packages (`mpv` → `ffmpeg`; `mesa` → `llvm-libs`; `systemd-ukify` → Python).
   `systemd-repart` copies the whole root tree into the mkosi workspace's
   `/var/tmp` to build the EROFS root, so the build needs roughly 12 GB free.
   The workspace must be a local filesystem outside the repo: virtiofs fails
   with unprivileged user-namespace ownership, and mkosi refuses a workspace
   inside `BuildSources=..`. Set `PYXIS_MKOSI_WORKSPACE` to such a directory.
+  The host also needs `dosfstools` and `mtools` (ESP formatting), unless a
+  mkosi tools tree is used (`ToolsTree=`, which must also live on a local disk).
+### Found by the first real-image gate runs (2026-12-11)
+
+- [x] **N1. systemd 262 overrode the core pattern.** The new
+  `systemd-coredump-register.service` rewrote `kernel.core_pattern` to
+  `@@/run/systemd/coredumpd/kernel`, so a crashing process's core went to
+  `systemd-coredumpd` despite our `/dev/null` sysctl (LAW-02.4). Fixed: the
+  whole coredump stack is masked in `mkosi.postinst`. Gate: core-dump checks
+  pass. The preset step logs `systemd-coredumpd.service is masked`; harmless.
+- [~] **N2. Read-only `/var/lib` broke every `StateDirectory=` unit:**
+  `systemd-logind` (so cage could never get a seat), `iwd`, `timesyncd`,
+  `homed`, `networkd-persistent-storage`. Fixed by `systemd/var-lib.mount`
+  (tmpfs, `nosuid,nodev,noexec`, 64M). **Verified:** logind, timesyncd and
+  networkd now start; the gate asserts the mount's flags. Still failing:
+  `iwd` (`ConfigurationDirectory=` in read-only `/etc`; settle with the Wi-Fi
+  decision) and `systemd-homed` (`CacheDirectory=` in read-only `/var/cache`;
+  mask it, the kiosk does not use it). Follow-up: panic lock must wipe
+  `/var/lib` state that can hold secrets (`/var/lib/iwd` PSKs).
+- [ ] **N3. `usbguard.service` never starts, so USB policy is not enforced
+  at all** (M2's fail-open, confirmed on the real image). Current cause:
+  `Permissions for /etc/usbguard/usbguard-daemon.conf should be 0600`; the
+  first boot also showed a `/dev` mount-namespace error (226/NAMESPACE). The
+  permission fix is one `chmod 0600` in `mkosi.postinst` (git cannot store
+  0600). **Do not ship that fix alone:** a working usbguard with today's
+  rules de-authorizes the LiveUSB boot stick (C3). Fix together with C3
+  (`toram`), then add a gate check that usbguard is active with the policy
+  loaded.
+- [ ] **N4. `polkit` is in the image**, pulled in as a dependency of the UI
+  runtime packages. LAW-01.1 forbids polkit elevation for `pyxis`: add a gate
+  check that no polkit rule or `allow_active` action grants `pyxis` anything,
+  or remove polkit if nothing needs it.
+- [x] **N5. `pyxis-ui.service` reports `active` even when `/opt/pyxis/pyxis`
+  is missing:** `ExecStart=/usr/bin/env … cage -- /opt/pyxis/pyxis` hides the
+  missing client from systemd. Fixed with
+  `ConditionPathIsExecutable=/opt/pyxis/pyxis`, so a missing binary leaves the
+  unit inactive and the gate's `ui_state` check fails. The `env` wrapper stays:
+  `pam_systemd`'s `XDG_RUNTIME_DIR=/run/user/<uid>` overrides `Environment=`,
+  and `/run/user` is masked by `ProtectHome=yes`.
+- [x] **N6. The UI crash-looped with SIGABRT inside its sandbox.** gdk-pixbuf
+  decodes GTK's theme icons through glycin, which runs its decoder under
+  `bwrap` in new user namespaces. Glycin's "does bwrap work?" probe failed with
+  `EACCES` inside the unit and glycin then *assumed* bwrap works; bwrap failed
+  under `RestrictNamespaces=yes` and GTK aborted on the first icon. Fixed
+  without loosening the unit: `GLYCIN_DISABLE_SANDBOX=i-know-the-risks` (the
+  decoder runs as a plain child under the unit's own seccomp/namespace/
+  read-only sandbox and only ever sees icon files from the verity root; no
+  Linux plugin uses gdk-pixbuf, vault media is decoded by Flutter/libmpv),
+  `MESA_SHADER_CACHE_DISABLE=true`, and `bwrap` removed from the image
+  (`RemoveFiles=`). Gate: asserts `/usr/bin/bwrap` is absent and the UI has 0
+  restarts. Note for S1.4: the image has no `grep`; probe scripts must use
+  shell builtins.
+
 - [ ] **S1.4 Separate test profile.** The debug shell, `bash` and every probe
   tool live in a mkosi test profile, not the shipped image (prerequisite for C2
   and H6). *Done when:* the production image has no shell and the gate still

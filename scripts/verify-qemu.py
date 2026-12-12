@@ -773,7 +773,22 @@ def wait_for_debug_shell(con: SerialConsole, timeout: float) -> bool:
 # --------------------------------------------------------------------------
 
 
-def probe_script(egress_timeout: int) -> str:
+# Diagnostics for a crashing UI (--ui-debug). A runtime drop-in under /run
+# only (the shipped unit is not changed) turns on GLib and glycin debug output
+# and stops restarts, then dumps everything the `pyxis` user logged: with
+# PAMName= the UI runs in a logind session scope, so `journalctl -u` misses it.
+UI_DEBUG_SCRIPT = """D=/run/systemd/system/pyxis-ui.service.d; mkdir -p $D
+printf '[Service]\\nEnvironment=G_MESSAGES_DEBUG=all RUST_LOG=glycin_core=debug\\nRestart=no\\n' > $D/50-debug.conf
+systemctl daemon-reload; systemctl stop pyxis-ui.service; systemctl reset-failed pyxis-ui.service; systemctl start pyxis-ui.service; sleep 30
+echo PXV_UIDBG1_BEGIN
+systemctl is-active pyxis-ui.service; systemctl show -p Result,ExecMainStatus pyxis-ui.service
+journalctl -b _UID=$(id -u pyxis) --no-pager -o short-monotonic -n 150
+find /run/pyxis-ui -maxdepth 4 2>&1 | head -40
+echo PXV_UIDBG1_END
+"""
+
+
+def probe_script(egress_timeout: int, ui_debug: bool = False) -> str:
     # NOTE: the image deliberately ships no grep/pagers; everything below is
     # bash builtins, coreutils or util-linux only.
     return f"""c=0; for b in /sys/block/zram*; do [ -e "$b" ] && c=$((c+1)); done
@@ -787,6 +802,7 @@ echo PXV_KV scratch_fstype=$(findmnt -rn -o FSTYPE /run/pyxis/scratch 2>/dev/nul
 echo PXV_KV scratch_opts=$(findmnt -rn -o OPTIONS /run/pyxis/scratch 2>/dev/null)
 echo PXV_KV tmp_opts=$(findmnt -rn -o OPTIONS /tmp 2>/dev/null)
 echo PXV_KV vartmp_opts=$(findmnt -rn -o OPTIONS /var/tmp 2>/dev/null)
+echo PXV_KV varlib_opts=$(findmnt -rn -o OPTIONS /var/lib 2>/dev/null)
 echo PXV_KV core_pattern=$(cat /proc/sys/kernel/core_pattern)
 echo PXV_KV suid_dumpable=$(cat /proc/sys/fs/suid_dumpable)
 echo PXV_KV ulimit_c=$(ulimit -c)
@@ -825,18 +841,28 @@ echo PXV_KV cmdline=$(cat /proc/cmdline | tr ' ' '|')
 timeout 600 systemctl is-system-running --wait >/dev/null 2>&1
 sleep 10
 echo PXV_KV boot_state=$(systemctl is-system-running 2>/dev/null)
+echo PXV_KV failed_units=$(systemctl list-units --failed --plain --no-legend 2>/dev/null | cut -d' ' -f1 | tr '\n' ',')
+echo PXV_FAILED_BEGIN
+for u in $(systemctl list-units --failed --plain --no-legend 2>/dev/null | cut -d' ' -f1); do echo "== $u"; journalctl -b -u "$u" -n 12 --no-pager -o cat 2>&1; done
+echo PXV_FAILED_END
+echo PXV_UI_LOG_BEGIN
+# pam_systemd moves the UI into a session scope, so -u misses its output.
+journalctl -b -u pyxis-ui.service -n 20 --no-pager -o cat 2>&1
+journalctl -b _UID=$(id -u pyxis 2>/dev/null || echo 65534) -n 120 --no-pager -o short-monotonic 2>&1
+echo PXV_UI_LOG_END
 echo PXV_KV sysd_bin=$([ -x /usr/bin/pyxis-sysd ] && echo yes || echo no)
 echo PXV_KV sysd_state=$(systemctl is-active pyxis-sysd.service 2>/dev/null)
 echo PXV_KV sysd_restarts=$(systemctl show -p NRestarts --value pyxis-sysd.service 2>/dev/null)
 echo PXV_KV sock_stat=$(stat -c '%U:%G:%a:%F' /run/pyxis/sysd.sock 2>/dev/null || echo missing)
 echo PXV_KV rundir_stat=$(stat -c '%U:%G:%a' /run/pyxis 2>/dev/null || echo missing)
 echo PXV_KV drm_nodes=$(ls /dev/dri 2>/dev/null | wc -l)
+echo PXV_KV bwrap_bin=$([ -e /usr/bin/bwrap ] && echo yes || echo no)
 echo PXV_KV ui_bin=$([ -x /opt/pyxis/pyxis ] && echo yes || echo no)
 echo PXV_KV ui_state=$(systemctl is-active pyxis-ui.service 2>/dev/null)
 echo PXV_KV ui_restarts=$(systemctl show -p NRestarts --value pyxis-ui.service 2>/dev/null)
 UIPID=$(systemctl show -p MainPID --value pyxis-ui.service 2>/dev/null)
 echo PXV_KV ui_user=$([ -n "$UIPID" ] && [ "$UIPID" != 0 ] && stat -c %U /proc/$UIPID 2>/dev/null || echo none)
-echo PXV_ALLDONE
+{UI_DEBUG_SCRIPT if ui_debug else ''}echo PXV_ALLDONE
 """
 
 
@@ -846,11 +872,11 @@ KV_RE = re.compile(rb"PXV_KV ([A-Za-z0-9_:]+)=(.*)")
 # serial paste can still lose a line; missing keys trigger one re-run).
 STACK_KV = (
     "boot_state", "sysd_bin", "sysd_state", "sysd_restarts", "sock_stat",
-    "rundir_stat", "drm_nodes", "ui_bin", "ui_state", "ui_restarts", "ui_user",
+    "rundir_stat", "drm_nodes", "bwrap_bin", "ui_bin", "ui_state", "ui_restarts", "ui_user",
 )
 EXPECTED_KV = STACK_KV + (
     "swaps_lines", "swapon_show", "zram_blocks", "zram_devs", "zram_control",
-    "zram_module", "scratch_fstype", "scratch_opts", "tmp_opts", "vartmp_opts",
+    "zram_module", "scratch_fstype", "scratch_opts", "tmp_opts", "vartmp_opts", "varlib_opts",
     "core_pattern", "suid_dumpable", "ulimit_c", "coredumpctl_present",
     "crash_rc", "coredump_dir", "route_rows", "route_rows_after",
     "egress_rc", "cmdline",
@@ -944,7 +970,8 @@ def eval_runtime_tests(report: Report, kv: dict[str, str],
     report.add(group, "scratch is mode=0700", "LAW-02.2",
                "mode=0700" in optset or "mode=700" in optset,
                f"options: {scratch_opts}")
-    for path, key in (("/tmp", "tmp_opts"), ("/var/tmp", "vartmp_opts")):
+    for path, key in (("/tmp", "tmp_opts"), ("/var/tmp", "vartmp_opts"),
+                      ("/var/lib", "varlib_opts")):
         opts = kv.get(key, "")
         oset = {o for o in opts.split(",") if o}
         miss = [f for f in ("nosuid", "nodev", "noexec") if f not in oset]
@@ -1059,6 +1086,8 @@ def eval_stack_tests(report: Report, kv: dict[str, str],
     group = "stack"
     report.info(group, "system state after boot", "LAW-07.3",
                 kv.get("boot_state", "?"))
+    report.info(group, "failed units after boot", "LAW-07.3",
+                kv.get("failed_units", "").strip(",") or "none")
 
     # ---- pyxis-sysd ----------------------------------------------------
     report.add(group, "pyxis-sysd is packaged at /usr/bin/pyxis-sysd", "LAW-01.2",
@@ -1079,6 +1108,10 @@ def eval_stack_tests(report: Report, kv: dict[str, str],
                rundir == "root:pyxis:750", rundir)
 
     # ---- pyxis-ui ------------------------------------------------------
+    report.add(group, "no bwrap (user-namespace helper) in the image", "LAW-06.1",
+               kv.get("bwrap_bin") == "no",
+               "/usr/bin/bwrap " + ("absent" if kv.get("bwrap_bin") == "no"
+                                    else "present"))
     report.add(group, "a DRM device exists for cage (harness check)", "LAW-07.3",
                _to_int(kv.get("drm_nodes")) > 0,
                f"/dev/dri entries={kv.get('drm_nodes', '?')}")
@@ -1637,6 +1670,11 @@ def main() -> int:
     parser.add_argument("--mask-services", action="store_true",
                         help="debugging only: runtime-mask pyxis-ui/pyxis-sysd "
                              "during the probe boot and skip test 6 (stack)")
+    parser.add_argument("--ui-debug", action="store_true",
+                        help="diagnostics only: after the probe, restart "
+                             "pyxis-ui with cage -d and G_MESSAGES_DEBUG, once "
+                             "sandboxed and once without SystemCallFilter, and "
+                             "dump both journals (runtime drop-ins in /run)")
     parser.add_argument("--allow-missing-ui", action="store_true",
                         help="sysd-only development image: report a missing "
                              "/opt/pyxis UI as a warning instead of a failure")
@@ -1855,10 +1893,11 @@ def main() -> int:
                 alldone = re.compile(rb"[\r\n]PXV_ALLDONE")
                 attempt = 0
                 while True:
-                    vm.console.send_paced(probe_script(opts.egress_timeout))
+                    vm.console.send_paced(probe_script(opts.egress_timeout,
+                                                       opts.ui_debug))
                     try:
                         vm.console.expect(
-                            alldone, timeout=max(120, opts.egress_timeout + 90))
+                            alldone, timeout=opts.egress_timeout + 720)  # script may wait 600s for boot
                     except TimeoutError:
                         report.add("boot", "probe script completed",
                                    "LAW-07.3", False,

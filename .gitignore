@@ -3,6 +3,7 @@
 
 # OS image build output (mkosi writes image.raw + split artifacts into mkosi/)
 /mkosi/*.raw
+/mkosi/image
 /mkosi/*.efi
 /mkosi/*.vmlinuz
 /mkosi/*.initrd
@@ -74,3 +75,6 @@ node_modules/
 
 # Staged kiosk stack for the image (scripts/build-image.sh)
 /build/
+
+# Python bytecode (scripts/verify-qemu.py)
+__pycache__/
