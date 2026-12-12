@@ -3452,10 +3452,13 @@ def run_self_test() -> int:
 
 ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack", "panic",
              "secureboot", "toram", "lowmem", "phrase")
-# Named groups for --tests. While iterating, run the group the change
-# touches; before a commit, run "all" (AGENTS.md).
+# Named groups for --tests (AGENTS.md rule 5). While iterating, run the
+# group the change touches; before a commit, "commit" (plus "secureboot" when
+# the boot chain changed); before a push or merge, "all".
 TEST_GROUPS = {
     "all": ALL_TESTS,
+    # everything except the Secure Boot boots (~6 min instead of ~12)
+    "commit": tuple(t for t in ALL_TESTS if t != "secureboot"),
     # one boot: tests 1-4, 6, 7, 9 (~4 min)
     "probe": ("swap", "scratch", "nft", "coredump", "stack", "panic", "toram",
               "phrase"),
