@@ -1,0 +1,15 @@
+# pyxisOS toram (LAW-04.4, C3): stable names for the RAM copy of the root
+# that pyxis-toram attaches in the initrd. The signed kernel command line
+# points dm-verity at /dev/pyxis/root and /dev/pyxis/root-verity.
+#
+# Installed in the initrd and in the root image: after switch-root udev
+# re-reads every device, and without the rule the links (and with them the
+# device units the verity root BindsTo=) would disappear. Only root can attach
+# a loop device, and /run/pyxis-toram is a root-only (0700) tmpfs.
+#
+# Matched on ID_LOOP_BACKING_FILENAME (the loop's lo_file_name, the path
+# losetup gave the kernel at attach time), not on loop/backing_file: after
+# switch-root the kernel resolves backing_file relative to the new root and
+# reports "/root.img", so a rule on it stops matching and the links vanish.
+ACTION!="remove", SUBSYSTEM=="block", KERNEL=="loop[0-9]*", ENV{DEVTYPE}=="disk", ENV{ID_LOOP_BACKING_FILENAME}=="/run/pyxis-toram/root.img", SYMLINK+="pyxis/root"
+ACTION!="remove", SUBSYSTEM=="block", KERNEL=="loop[0-9]*", ENV{DEVTYPE}=="disk", ENV{ID_LOOP_BACKING_FILENAME}=="/run/pyxis-toram/root-verity.img", SYMLINK+="pyxis/root-verity"

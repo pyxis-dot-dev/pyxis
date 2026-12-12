@@ -1,0 +1,18 @@
+# pyxisOS toram (LAW-04.4, C3), initrd only: the RAM that holds the copy of
+# the root. Installed as run-pyxis\x2dtoram.mount. A mount unit rather than a
+# mount in pyxis-toram.service, whose LAW-06 sandbox (ProtectSystem=strict)
+# keeps its own mounts private. RAM only (LAW-02.2 flags) and root-only;
+# pyxis-toram shrinks the cap to exactly the copy before it writes.
+# Mount units ignore isolate, so switch-root keeps it.
+
+[Unit]
+Description=Memory for the pyxisOS copy
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+Before=pyxis-toram.service
+
+[Mount]
+What=pyxis-toram
+Where=/run/pyxis-toram
+Type=tmpfs
+Options=mode=0700,nosuid,nodev,noexec,size=1m

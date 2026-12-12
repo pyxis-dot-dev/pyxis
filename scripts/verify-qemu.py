@@ -24,6 +24,14 @@ the runtime security invariants that cannot be checked statically:
        appended cmdline (console, debug shell) ignores
        it; the ESP holds only the pinned shim,
        MokManager, the UKI and the .cer to enroll
+    9. toram (C3): the probe boot boots from an       (LAW-04.4)
+       emulated USB stick; dm-verity runs on the RAM
+       copy in /run/pyxis-toram, the stick is unused;
+       the stick is then pulled out (QMP device_del)
+       and every file of the root still reads, the
+       kiosk keeps running
+   10. below 4 GB of RAM pyxisOS refuses to start      (LAW-04.4)
+       with a "needs 4 GB" notice and halts
 
 How the guest is driven
 -----------------------
@@ -697,6 +705,8 @@ class VMSpec:
     netdev_user: bool
     no_reboot: bool
     usb_stick: str = ""
+    # Attach the image as a USB stick (test 9) instead of a virtio disk.
+    boot_usb: bool = False
     # Test 8: SMM + secure pflash, so the guest cannot write the varstore
     # behind the firmware's back (the Secure Boot keys are real).
     secure_boot: bool = False
@@ -734,9 +744,23 @@ def qemu_cmd(spec: VMSpec, serial_sock: str, qmp_sock: str = "") -> list[str]:
         if spec.append:
             cmd += ["-append", spec.append]
     snap = ",snapshot=on" if spec.snapshot else ""
+    if spec.boot_usb or spec.usb_stick:
+        cmd += ["-device", "qemu-xhci,id=xhci"]
+    if spec.boot_usb:
+        # The pyxisOS stick itself (test 9). readonly=on: pyxisOS must never
+        # write its own boot medium. id=pxboot is what QMP device_del pulls.
+        cmd += [
+            "-drive", f"file={spec.image},format={spec.image_format},if=none,"
+                      f"id=hd0,readonly=on{snap}",
+            "-device", "usb-storage,bus=xhci.0,drive=hd0,id=pxboot,removable=on,"
+                       "serial=pxvboot",
+        ]
+    else:
+        cmd += [
+            "-drive", f"file={spec.image},format={spec.image_format},if=none,id=hd0{snap}",
+            "-device", "virtio-blk-pci,drive=hd0",
+        ]
     cmd += [
-        "-drive", f"file={spec.image},format={spec.image_format},if=none,id=hd0{snap}",
-        "-device", "virtio-blk-pci,drive=hd0",
         # DRM device for cage (test 6); -display none keeps it headless.
         "-device", "virtio-gpu-pci",
         "-chardev", f"socket,id=ser0,path={serial_sock},server=on,wait=off",
@@ -748,9 +772,8 @@ def qemu_cmd(spec: VMSpec, serial_sock: str, qmp_sock: str = "") -> list[str]:
         # Removable FAT stick for test 7. readonly=on: the guest must never
         # be able to write it, whatever the mount says.
         cmd += [
-            "-device", "qemu-xhci,id=xhci",
             "-drive", f"if=none,id=pxstick,format=raw,readonly=on,file={spec.usb_stick}",
-            "-device", "usb-storage,bus=xhci.0,drive=pxstick,removable=on",
+            "-device", "usb-storage,bus=xhci.0,drive=pxstick,removable=on,serial=pxvstick",
         ]
     for value in spec.smbios:
         cmd += ["-smbios", value]
@@ -1113,7 +1136,24 @@ def call(req):
     return json.loads(buf) if buf.strip() else {}
 def word(value):
     return str(value).replace(" ", "_")
-if sys.argv[1] == "mount":
+def stick(serial):
+    devs = call({"op": "usb_storage_list"}).get("devices", [])
+    hit = [d for d in devs if d.get("serial") == serial]
+    return hit[0] if hit else None
+def state(dev):
+    return "missing" if dev is None else ("allowed" if dev["allowed"] else "blocked")
+if sys.argv[1] == "usb":
+    print("PXV_DIAG usb_list=" + json.dumps(call({"op": "usb_storage_list"})))
+    dev = stick("pxvstick")
+    print("PXV_KV usb_stick_before=" + state(dev))
+    print("PXV_KV usb_boot_state=" + state(stick("pxvboot")))
+    open("/run/pxv-stick-id", "w").write(str(dev["id"]) if dev else "0")
+elif sys.argv[1] == "allow":
+    r = call({"op": "usb_storage_allow", "id": int(sys.argv[2])})
+    print("PXV_KV usb_allow_result=" + word(r.get("result")) + ":" + word(r.get("message", "")))
+elif sys.argv[1] == "state":
+    print("PXV_KV usb_stick_" + sys.argv[2] + "=" + state(stick("pxvstick")))
+elif sys.argv[1] == "mount":
     listing = call({"op": "devices_list"})
     print("PXV_DIAG devices_list=" + json.dumps(listing))
     devs = listing.get("devices", [])
@@ -1128,6 +1168,13 @@ else:
     fails = [f["step"] + ":" + word(f["message"]) for f in r.get("failures", [])]
     print("PXV_KV panic_failures=" + ",".join(fails))
 PXVPY
+echo PXV_KV usbguard_state=$(systemctl is-active usbguard.service usbguard-dbus.service | tr '\n' ',')
+python3 /run/pxv-sysd.py usb
+SID=$(cat /run/pxv-stick-id)
+echo PXV_KV usb_pyxis_allow=$(runuser -u pyxis -- busctl call org.usbguard1 /org/usbguard1/Devices org.usbguard.Devices1 applyDevicePolicy uub $SID 0 false >/dev/null 2>&1 && echo yes || echo no)
+python3 /run/pxv-sysd.py state after_pyxis
+python3 /run/pxv-sysd.py allow $SID
+echo PXV_KV usb_dev_after_allow=$(udevadm wait --timeout=30 /dev/disk/by-uuid/__UUID__ >/dev/null 2>&1 && echo present || echo missing)
 python3 /run/pxv-sysd.py mount
 MP=/run/pyxis/mounts/__UUID__
 echo PXV_KV mnt_host_opts=$(findmnt -rn -o OPTIONS --mountpoint $MP 2>/dev/null || echo none)
@@ -1162,6 +1209,7 @@ echo PXV_KV panic_ui_ns_mount=$(nsenter -t $NEWPID -m findmnt -rn --mountpoint $
 echo PXV_KV panic_ui_ns_scratch=$(nsenter -t $NEWPID -m ls -A /run/pyxis/scratch 2>/dev/null | wc -l)
 echo PXV_KV panic_sysd_state=$(systemctl is-active pyxis-sysd.service 2>/dev/null)
 echo PXV_KV panic_sysd_restarts=$(systemctl show -p NRestarts --value pyxis-sysd.service 2>/dev/null)
+python3 /run/pxv-sysd.py state after_panic
 """.replace("__UUID__", STICK_UUID)
 
 
@@ -1190,6 +1238,7 @@ CPID=$!
 kill -SEGV $CPID
 wait $CPID 2>/dev/null
 echo PXV_KV crash_rc=$?
+echo PXV_KV devnull_after_crash=$(stat -c %F /dev/null)
 sleep 1
 echo PXV_CDB_BEGIN
 coredumpctl list --no-pager 2>&1
@@ -1226,10 +1275,23 @@ echo PXV_KV debug_shell_unit=$(systemctl is-enabled debug-shell.service 2>/dev/n
 echo PXV_KV ext_units=$(for u in systemd-sysext.service systemd-sysext.socket systemd-confext.service; do printf '%s,' "$(systemctl is-enabled $u 2>/dev/null)"; done)
 echo PXV_KV boot_status=$(python3 -c 'import socket,json; s=socket.socket(socket.AF_UNIX); s.connect("/run/pyxis/sysd.sock"); s.sendall(json.dumps(dict(op="boot_status")).encode()+bytes([10])); r=json.loads(s.makefile().readline()); print(r.get("secure_boot"), r.get("verified"), sep="/")' 2>/dev/null || echo error)
 echo PXV_KV sb_var=$(od -An -tu1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -s ' ' '.' || echo none)
+RH=$(for a in $(cat /proc/cmdline); do case $a in roothash=*) echo ${{a#roothash=}};; esac; done)
+DATA_UUID=${{RH:0:8}}-${{RH:8:4}}-${{RH:12:4}}-${{RH:16:4}}-${{RH:20:12}}
+echo PXV_KV toram_mnt=$(findmnt -rn -o FSTYPE,OPTIONS /run/pyxis-toram 2>/dev/null | tr ' ' '|')
+echo PXV_KV toram_files=$(ls /run/pyxis-toram 2>/dev/null | tr '\n' ',')
+DM=$(basename "$(readlink -f /dev/mapper/root)")
+echo PXV_KV toram_dm_slaves=$(for d in /sys/block/$DM/slaves/*; do printf '%s,' "${{d##*/}}"; done)
+echo PXV_KV toram_links=$(readlink -e /dev/pyxis/root),$(readlink -e /dev/pyxis/root-verity)
+STICK=$(readlink -e /dev/disk/by-partuuid/$DATA_UUID 2>/dev/null)
+echo PXV_KV toram_stick=${{STICK:-none}}
+echo PXV_KV toram_stick_holders=$([ -n "$STICK" ] && ls /sys/class/block/${{STICK##*/}}/holders | wc -l || echo none)
+echo PXV_KV toram_stick_mounts=$([ -n "$STICK" ] && findmnt -rn -S "$STICK" | wc -l || echo 0)
+echo PXV_KV memtotal_kib=$(while read -r k v _; do [ "$k" = MemTotal: ] && echo $v; done < /proc/meminfo)
 echo PXV_KV cred_imported=$([ -e /run/credentials/@system/pxv.gate.leak ] && echo yes || echo no)
 timeout 600 systemctl is-system-running --wait >/dev/null 2>&1
 sleep 10
 echo PXV_KV boot_state=$(systemctl is-system-running 2>/dev/null)
+for u in pyxis-sysd pyxis-ui; do P=$(systemctl show -p MainPID --value $u.service 2>/dev/null); L=none; [ -r /proc/$P/limits ] && while read -r a b c d e f _; do [ "$a $b $c $d" = "Max core file size" ] && L=$e/$f; done < /proc/$P/limits; echo PXV_KV core_limit_${{u#pyxis-}}=$L; done
 echo PXV_KV failed_units=$(systemctl list-units --failed --plain --no-legend 2>/dev/null | cut -d' ' -f1 | tr '\n' ',')
 echo PXV_FAILED_BEGIN
 for u in $(systemctl list-units --failed --plain --no-legend 2>/dev/null | cut -d' ' -f1); do echo "== $u"; journalctl -b -u "$u" -n 12 --no-pager -o cat 2>&1; done
@@ -1276,11 +1338,153 @@ EXPECTED_KV = STACK_KV + (
     "swaps_lines", "swapon_show", "zram_blocks", "zram_devs", "zram_control",
     "zram_module", "scratch_fstype", "scratch_opts", "tmp_opts", "vartmp_opts", "varlib_opts",
     "core_pattern", "suid_dumpable", "ulimit_c", "coredumpctl_present",
-    "crash_rc", "coredump_dir", "route_rows", "route_rows_after",
+    "crash_rc", "devnull_after_crash", "core_limit_sysd", "core_limit_ui", "coredump_dir", "route_rows", "route_rows_after",
     "egress_rc", "cmdline", "debug_shell_unit", "ext_units", "cred_imported",
-    "boot_status", "sb_var", "wifi_kmod", "kmod_control", "wifi_kdirs", "wifi_iwd", "fw_top",
+    "boot_status", "sb_var", "toram_mnt", "toram_files", "toram_dm_slaves", "toram_links",
+    "toram_stick", "toram_stick_holders", "toram_stick_mounts", "memtotal_kib",
+    "wifi_kmod", "kmod_control", "wifi_kdirs", "wifi_iwd", "fw_top",
     "fw_intel",
 )
+
+
+# Test 9, sent after QMP device_del has pulled the boot stick out. Runs in
+# the probe boot's shell, so $DATA_UUID from probe_script is still set.
+DETACH_SCRIPT = """sleep 5
+echo PXV_KV detach_stick=$([ -e /dev/disk/by-partuuid/$DATA_UUID ] && echo present || echo gone)
+find / -xdev -type f -print0 2>/dev/null | xargs -0 sha256sum >/dev/null 2>/run/pxv-readall.err
+echo PXV_KV detach_readall_rc=$?
+echo PXV_KV detach_readall_errs=$(wc -l < /run/pxv-readall.err)
+echo PXV_KV detach_readall_first=$(head -3 /run/pxv-readall.err | tr '\n' '|')
+echo PXV_KV detach_readall_files=$(find / -xdev -type f 2>/dev/null | wc -l)
+echo PXV_KV detach_kmsg_errs=$(dmesg | while read -r l; do case $l in *device-mapper:*verity*|*erofs*rror*|*"I/O error, dev dm-"*|*"I/O error, dev loop"*) echo x;; esac; done | wc -l)
+echo PXV_KV detach_ui=$(systemctl is-active pyxis-ui.service 2>/dev/null)
+echo PXV_KV detach_sysd=$(systemctl is-active pyxis-sysd.service 2>/dev/null)
+echo PXV_KV detach_ui_restarts=$(systemctl show -p NRestarts --value pyxis-ui.service 2>/dev/null)
+echo PXV_KV detach_state=$(systemctl is-system-running 2>/dev/null)
+echo PXV_DETACH_DONE
+"""
+DETACH_DONE = re.compile(rb"[\r\n]PXV_DETACH_DONE")
+DETACH_KV = ("detach_stick", "detach_readall_rc", "detach_readall_errs",
+             "detach_readall_files", "detach_kmsg_errs", "detach_ui",
+             "detach_sysd", "detach_ui_restarts", "detach_state")
+
+# Test 10: the initrd's refusal below 4 GB (systemd/initrd/pyxis-toram).
+LOWMEM_NOTICE = re.compile(rb"pyxisOS cannot start on this PC: it needs 4 GB of memory")
+LOWMEM_HALTED = re.compile(rb"reboot: System halted")
+LOWMEM_MIB = 2048
+
+
+def eval_toram_tests(report: Report, kv: dict[str, str], detached: bool) -> None:
+    group = "toram"
+    fstype, _, opts = kv.get("toram_mnt", "").partition("|")
+    oset = {o for o in opts.split(",") if o}
+    miss = [f for f in ("nosuid", "nodev", "noexec") if f not in oset]
+    report.add(group, "/run/pyxis-toram is a tmpfs, nosuid,nodev,noexec, 0700",
+               "LAW-04.4", fstype == "tmpfs" and not miss
+               and ("mode=700" in oset or "mode=0700" in oset),
+               f"{fstype or 'not mounted'} {opts}")
+    report.add(group, "it holds the root and verity copies", "LAW-04.4",
+               set(f for f in kv.get("toram_files", "").split(",") if f)
+               == {"root.img", "root-verity.img"},
+               f"files: {kv.get('toram_files', '?')}")
+    slaves = sorted(x for x in kv.get("toram_dm_slaves", "").split(",") if x)
+    links = sorted(os.path.basename(x) for x in kv.get("toram_links", "").split(",")
+                   if x)
+    report.add(group, "dm-verity root reads only the RAM copies", "LAW-04.4",
+               len(slaves) == 2 and slaves == links
+               and all(x.startswith("loop") for x in slaves),
+               f"dm slaves: {slaves}; /dev/pyxis/root{{,-verity}} -> {links}")
+    stick = kv.get("toram_stick", "none")
+    report.add(group, "the boot stick is not held or mounted", "LAW-04.4",
+               stick == "none" or (kv.get("toram_stick_holders") == "0"
+                                   and kv.get("toram_stick_mounts") == "0"),
+               f"stick {stick}: holders={kv.get('toram_stick_holders', '?')}, "
+               f"mounts={kv.get('toram_stick_mounts', '?')}")
+    report.info(group, "guest memory", "LAW-04.4",
+                f"MemTotal {_to_int(kv.get('memtotal_kib')) // 1024} MiB")
+    if not detached:
+        return
+    report.add(group, "boot stick is gone after device_del", "LAW-04.4",
+               kv.get("detach_stick") == "gone",
+               f"by-partuuid link: {kv.get('detach_stick', '?')}")
+    report.add(group, "every root file still reads without the stick", "LAW-04.4",
+               kv.get("detach_readall_rc") == "0"
+               and kv.get("detach_readall_errs") == "0"
+               and _to_int(kv.get("detach_readall_files")) > 1000,
+               f"{kv.get('detach_readall_files', '?')} files, "
+               f"rc={kv.get('detach_readall_rc', '?')}, "
+               f"errors={kv.get('detach_readall_errs', '?')} "
+               f"{kv.get('detach_readall_first', '')}")
+    report.add(group, "no verity, EROFS or root I/O errors in the kernel log",
+               "LAW-04.3", kv.get("detach_kmsg_errs") == "0",
+               f"matching lines: {kv.get('detach_kmsg_errs', '?')}")
+    report.add(group, "the kiosk keeps running without the stick", "LAW-04.4",
+               kv.get("detach_ui") == "active" and kv.get("detach_sysd") == "active"
+               and kv.get("detach_ui_restarts") == kv.get("ui_restarts"),
+               f"ui={kv.get('detach_ui', '?')} sysd={kv.get('detach_sysd', '?')} "
+               f"ui restarts {kv.get('ui_restarts', '?')} -> "
+               f"{kv.get('detach_ui_restarts', '?')}, "
+               f"system {kv.get('detach_state', '?')}")
+
+
+def run_detach(vm: "VM", kv: dict[str, str]) -> bool:
+    """Test 9: pull the boot stick out, then re-measure. Adds detach_* keys."""
+    if vm.qmp is None:
+        return False
+    try:
+        vm.qmp.command("device_del", id="pxboot")
+    except QmpError as e:
+        log(f"  device_del pxboot failed: {e}")
+        return False
+    log("  boot stick pulled out (device_del); re-reading the root")
+    start = len(vm.console.raw())
+    vm.console.send_paced(DETACH_SCRIPT)
+    try:
+        vm.console.expect(DETACH_DONE, timeout=900, from_pos=start)
+    except TimeoutError:
+        log("  PXV_DETACH_DONE never appeared")
+        return False
+    after = parse_probe_output(ANSI_RE.sub(b"", vm.console.raw()[start:]))
+    kv.update({k: v for k, v in after.items() if k in DETACH_KV})
+    return all(k in kv for k in DETACH_KV)
+
+
+def run_lowmem_boot(report: Report, spec: VMSpec, qemu_bin: str, logdir: str,
+                    timeout: float) -> None:
+    group = "lowmem"
+    vm = None
+    try:
+        try:
+            vm = VM(spec, "lowmem", logdir, qemu_bin, "lowmem")
+        except (TimeoutError, OSError) as e:
+            report.add(group, "low-memory boot ran (harness check)", "LAW-04.4",
+                       False, f"QEMU did not start: {e}")
+            return
+        deadline = time.monotonic() + timeout
+        notice = halted = userspace = False
+        while time.monotonic() < deadline and vm.alive():
+            clean = vm.console.clean()
+            notice = bool(LOWMEM_NOTICE.search(clean))
+            halted = bool(LOWMEM_HALTED.search(clean))
+            userspace = bool(USERSPACE_MARKERS.search(clean))
+            if (notice and halted) or userspace:
+                break
+            time.sleep(2)
+        report.add(group, f"with {spec.memory_mb} MiB the notice says pyxisOS "
+                          f"needs 4 GB", "LAW-04.4", notice,
+                   "notice on the console" if notice else
+                   "no notice; see logs/lowmem-serial.log")
+        report.add(group, "and the PC halts without reaching the system",
+                   "LAW-04.4", halted and not userspace,
+                   f"halted={halted}, userspace reached={userspace}")
+    finally:
+        if vm is not None:
+            try:
+                with open(os.path.join(logdir, "lowmem-serial.log"), "wb") as f:
+                    f.write(vm.console.raw())
+            except Exception:
+                pass
+            vm.stop()
 
 
 def parse_probe_output(clean_transcript: bytes) -> dict[str, str]:
@@ -1473,6 +1677,19 @@ def eval_runtime_tests(report: Report, kv: dict[str, str],
     report.add(group, "fs.suid_dumpable is 0", "LAW-02.4",
                kv.get("suid_dumpable") == "0",
                f"fs.suid_dumpable={kv.get('suid_dumpable', '?')!r}")
+    report.add(group, "core size limit is 0 (ulimit -c)", "LAW-02.4",
+               kv.get("ulimit_c") == "0",
+               f"ulimit -c = {kv.get('ulimit_c', '?')}")
+    report.add(group, "sysd and UI core limits are 0, soft and hard", "LAW-02.4",
+               kv.get("core_limit_sysd") == "0/0"
+               and kv.get("core_limit_ui") == "0/0",
+               f"sysd={kv.get('core_limit_sysd', '?')} "
+               f"ui={kv.get('core_limit_ui', '?')}")
+    # With a core limit above 0 the kernel unlinks the core_pattern path
+    # (/dev/null) and writes the core there instead.
+    report.add(group, "/dev/null is still a device after the crash", "LAW-02.4",
+               kv.get("devnull_after_crash") == "character special file",
+               f"/dev/null: {kv.get('devnull_after_crash', '?')}")
     report.add(group, "no core files in /var/lib/systemd/coredump", "LAW-02.4",
                kv.get("coredump_dir") == "0",
                f"entries: {kv.get('coredump_dir', '?')}")
@@ -1615,7 +1832,9 @@ PANIC_KV = (
     "panic_mount_after", "panic_mount_units", "panic_scratch_entries",
     "panic_scratch_opts", "panic_scratch_stat", "panic_ui_state",
     "panic_ui_ns_mount", "panic_ui_ns_scratch", "panic_sysd_state",
-    "panic_sysd_restarts",
+    "panic_sysd_restarts", "usbguard_state", "usb_stick_before", "usb_boot_state",
+    "usb_pyxis_allow", "usb_stick_after_pyxis", "usb_allow_result",
+    "usb_dev_after_allow", "usb_stick_after_panic",
 )
 
 
@@ -1623,6 +1842,33 @@ def _inert_ro(options: str) -> list[str]:
     """Flags of a read-only removable mount that are missing from `options`."""
     have = set(options.split(","))
     return [f for f in ("ro", "nosuid", "nodev", "noexec") if f not in have]
+
+
+def eval_usb_tests(report: Report, kv: dict[str, str]) -> None:
+    """C3 / LAW-03.7: usbguard blocks USB storage; only sysd allows one."""
+    group = "usbguard"
+    report.add(group, "usbguard and usbguard-dbus are active", "LAW-03.7",
+               kv.get("usbguard_state") == "active,active,",
+               f"states: {kv.get('usbguard_state', '?')}")
+    report.add(group, "the boot stick is blocked after toram", "LAW-03.7",
+               kv.get("usb_boot_state") in ("blocked", "missing"),
+               f"boot stick: {kv.get('usb_boot_state', '?')}")
+    report.add(group, "a newly plugged stick starts blocked", "LAW-03.7",
+               kv.get("usb_stick_before") == "blocked",
+               f"test stick: {kv.get('usb_stick_before', '?')}")
+    report.add(group, "the pyxis user cannot allow it over D-Bus", "LAW-01.1",
+               kv.get("usb_pyxis_allow") == "no"
+               and kv.get("usb_stick_after_pyxis") == "blocked",
+               f"busctl as pyxis succeeded: {kv.get('usb_pyxis_allow', '?')}, "
+               f"stick then {kv.get('usb_stick_after_pyxis', '?')}")
+    report.add(group, "sysd allows it on request and it appears", "LAW-03.7",
+               kv.get("usb_allow_result", "").startswith("ok")
+               and kv.get("usb_dev_after_allow") == "present",
+               f"result={kv.get('usb_allow_result', '?')}, "
+               f"block device {kv.get('usb_dev_after_allow', '?')}")
+    report.add(group, "panic lock blocks it again", "LAW-05.3",
+               kv.get("usb_stick_after_panic") == "blocked",
+               f"after panic: {kv.get('usb_stick_after_panic', '?')}")
 
 
 def eval_panic_tests(report: Report, kv: dict[str, str]) -> None:
@@ -2710,17 +2956,17 @@ def run_self_test() -> int:
 
 
 ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack", "panic",
-             "secureboot")
+             "secureboot", "toram", "lowmem")
 # Named groups for --tests. While iterating, run the group the change
 # touches; before a commit, run "all" (AGENTS.md).
 TEST_GROUPS = {
     "all": ALL_TESTS,
-    # one boot: tests 1-4, 6, 7 (~4 min)
-    "probe": ("swap", "scratch", "nft", "coredump", "stack", "panic"),
+    # one boot: tests 1-4, 6, 7, 9 (~4 min)
+    "probe": ("swap", "scratch", "nft", "coredump", "stack", "panic", "toram"),
     # one boot, no USB stick or network: tests 1, 2, 4, 6
     "quick": ("swap", "scratch", "coredump", "stack"),
-    # the boots that check the boot chain: tests 5 and 8
-    "boot": ("tamper", "secureboot"),
+    # the boots that check the boot chain: tests 5, 8 and 10
+    "boot": ("tamper", "secureboot", "lowmem"),
 }
 
 
@@ -2786,10 +3032,11 @@ def main() -> int:
                              "PATH, then build/cache/virt-firmware/bin)")
     parser.add_argument("--workdir", default=os.path.join(repo, ".verify-work"))
     parser.add_argument("--accel", choices=("auto", "kvm", "tcg"), default="auto")
-    parser.add_argument("--memory", type=int, default=2048, help="guest MiB "
-                        "(default 2048. init_on_alloc/init_on_free zero all "
-                        "guest RAM at boot, which is slow under nested KVM: "
-                        "4096 took ~35 s before the first initcalls, 2048 ~7 s)")
+    parser.add_argument("--memory", type=int, default=4096, help="guest MiB "
+                        "(default 4096, the minimum pyxisOS starts with since "
+                        "toram (C3); test 10 boots once with 2048. "
+                        "init_on_alloc/init_on_free zero all guest RAM at "
+                        "boot, which is slow under nested KVM)")
     parser.add_argument("--smp", type=int, default=2)
     parser.add_argument("--boot-timeout", type=int, default=0,
                         help="seconds to reach the debug shell (0 = auto)")
@@ -3005,7 +3252,7 @@ def main() -> int:
     )
 
     runtime_tests = [t for t in ("swap", "scratch", "nft", "coredump", "stack",
-                                 "panic")
+                                 "panic", "toram")
                      if t in tests]
     panic_test = "panic" in tests and not opts.mask_services
     expected_kv = EXPECTED_KV + (PANIC_KV if panic_test else ())
@@ -3018,6 +3265,7 @@ def main() -> int:
     ruleset = ""
     cdb = ""
     probe_reached = True
+    detached = False
 
     # ---- runtime probe boot (tests 1-4) -----------------------------------
     t_phase = time.monotonic()
@@ -3028,6 +3276,7 @@ def main() -> int:
         spec = VMSpec(**{**base_spec.__dict__,
                          "netdev_user": "nft" in tests,
                          "usb_stick": usb_stick, "qmp": True,
+                         "boot_usb": True, "snapshot": False,
                          "smbios": ("type=11,value=io.systemd.credential:"
                                     "pxv.gate.leak=1",)})
         vm = None
@@ -3081,6 +3330,8 @@ def main() -> int:
                                     f"{scr} (looks like the UI: "
                                     f"{scr.looks_like_ui()})" if scr else
                                     "no screendump")
+                        if "toram" in tests:
+                            detached = run_detach(vm, kv)
                         break
                     attempt += 1
                     if attempt > 1:
@@ -3115,7 +3366,10 @@ def main() -> int:
                 else:
                     eval_stack_tests(report, kv, opts.allow_missing_ui)
             if panic_test:
+                eval_usb_tests(report, kv)
                 eval_panic_tests(report, kv)
+            if "toram" in tests:
+                eval_toram_tests(report, kv, detached)
             elif "panic" in tests:
                 report.info("panic", "panic-lock checks skipped",
                             "LAW-05.3", "--mask-services masks both units")
@@ -3152,6 +3406,15 @@ def main() -> int:
 
     if "tamper" in tests:
         t_phase = phase_done("tamper boot", t_phase)
+
+    # ---- below 4 GB (test 10) ----------------------------------------------
+    if "lowmem" in tests:
+        log("")
+        log(f"low-memory boot ({LOWMEM_MIB} MiB): pyxisOS must refuse to start")
+        spec = VMSpec(**{**base_spec.__dict__, "memory_mb": LOWMEM_MIB,
+                         "snapshot": True})
+        run_lowmem_boot(report, spec, qemu_bin, logdir, boot_timeout)
+        t_phase = phase_done("low-memory boot", t_phase)
 
     # ---- Secure Boot chain (test 8) --------------------------------------
     if "secureboot" in tests:

@@ -64,6 +64,11 @@ if [ -d "${fw}" ]; then
     find "${fw}" -xtype l -delete
 fi
 
+# LAW-04.4 / C3 toram: the RAM copy of the root keeps its /dev/pyxis/root*
+# names after switch-root (the initrd attaches it, see systemd/initrd/).
+install -Dm0644 -t "${BUILDROOT}/usr/lib/udev/rules.d" \
+    "${units_dir}/initrd/60-pyxis-toram.rules"
+
 # Enable the kiosk stack. `enable` follows each unit's [Install] section.
 systemctl --root="${BUILDROOT}" enable \
     pyxis-sysd.service \
@@ -73,7 +78,13 @@ systemctl --root="${BUILDROOT}" enable \
     var-tmp.mount \
     var-lib.mount \
     nftables.service \
-    usbguard.service
+    usbguard.service \
+    usbguard-dbus.service
+
+# C3 / LAW-03.7: usbguard-daemon refuses to start unless its configuration
+# and policy are 0600 (git cannot store that mode). usbguard-dbus is the API
+# pyxis-sysd uses to allow one storage device on request.
+chmod 0600 "${BUILDROOT}/etc/usbguard/usbguard-daemon.conf" "${BUILDROOT}/etc/usbguard/rules.conf"
 
 # LAW-04 (fail closed): no emergency/rescue shells on an immutable appliance.
 systemctl --root="${BUILDROOT}" mask emergency.service rescue.service

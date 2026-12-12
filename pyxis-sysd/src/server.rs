@@ -19,6 +19,7 @@ use crate::{
     ipc::{Request, Response},
     lockdown,
     session::Session,
+    usb,
 };
 
 const SOCKET_PATH: &str = "/run/pyxis/sysd.sock";
@@ -63,6 +64,13 @@ impl Daemon {
                     secure_boot,
                     verified: secure_boot.verified(),
                 })
+            }
+            Request::UsbStorageList => Ok(Response::UsbStorage {
+                devices: usb::list_storage().await?,
+            }),
+            Request::UsbStorageAllow { id } => {
+                usb::allow_storage(id).await?;
+                Ok(Response::Ok)
             }
             Request::DevicesList => Ok(Response::Devices {
                 devices: devices::list().await?,

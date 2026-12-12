@@ -21,7 +21,8 @@
 
    ```sh
    semgrep scan --config semgrep/pyxis-os.yaml --error --strict --metrics=off \
-     pyxis-sysd/src/*.rs systemd/*.service systemd/*.mount mkosi/mkosi.conf mkosi/mkosi.postinst
+     pyxis-sysd/src/*.rs systemd/*.service systemd/*.mount \
+     systemd/initrd/*.service systemd/initrd/*.mount mkosi/mkosi.conf mkosi/mkosi.postinst
    cargo test -p pyxis-core --lib laws::      # after changes under crates/ or app/
    cargo test -p pyxis-service --lib laws::
    ```

@@ -64,7 +64,7 @@ and the QEMU gate stops masking them.
   `systemd-homed` (`CacheDirectory=` in read-only `/var/cache`;
   mask it, the kiosk does not use it). `iwd` is gone with Wi-Fi (2026-12-12),
   so `/var/lib` no longer holds Wi-Fi PSKs.
-- [ ] **N3. `usbguard.service` never starts, so USB policy is not enforced
+- [x] **N3. `usbguard.service` never starts, so USB policy is not enforced
   at all** (M2's fail-open, confirmed on the real image). Current cause:
   `Permissions for /etc/usbguard/usbguard-daemon.conf should be 0600`; the
   first boot also showed a `/dev` mount-namespace error (226/NAMESPACE). The
@@ -72,11 +72,18 @@ and the QEMU gate stops masking them.
   0600). **Do not ship that fix alone:** a working usbguard with today's
   rules de-authorizes the LiveUSB boot stick (C3). Fix together with C3
   (`toram`), then add a gate check that usbguard is active with the policy
-  loaded.
+  loaded. **Done 2026-12-12 with C3:** `mkosi.postinst` sets both files to
+  0600 and enables `usbguard-dbus`; the 226/NAMESPACE error did not recur.
+  Gate (`panic`, group `usbguard`): both services active, boot stick and a
+  newly plugged stick blocked.
 - [ ] **N4. `polkit` is in the image**, pulled in as a dependency of the UI
   runtime packages. LAW-01.1 forbids polkit elevation for `pyxis`: add a gate
   check that no polkit rule or `allow_active` action grants `pyxis` anything,
   or remove polkit if nothing needs it.
+  *Note 2026-12-12:* `usbguard-dbus` (LAW-03.7) now needs polkit. Its
+  actions give the active seat user (`pyxis`) only `listDevices`,
+  `listRules` and `getParameter`; every change is `auth_admin`, and no agent
+  runs. The gate checks `pyxis` cannot `applyDevicePolicy`.
 - [x] **N5. `pyxis-ui.service` reports `active` even when `/opt/pyxis/pyxis`
   is missing:** `ExecStart=/usr/bin/env … cage -- /opt/pyxis/pyxis` hides the
   missing client from systemd. Fixed with
@@ -199,7 +206,7 @@ and the QEMU gate stops masking them.
   policy, so signed updates keep working) and show it before the unlock
   screen. Needs a home for the sealed blob that respects LAW-03.6. Also
   works on PCs with Secure Boot off.
-- [ ] **C3. LiveUSB boot de-authorizes its own root device.**
+- [x] **C3. LiveUSB boot de-authorizes its own root device.**
   `rules.conf:6` blocks class 08 and `PresentDevicePolicy=apply-policy`
   (`usbguard-daemon.conf:12`) applies it to the boot stick; `toram` (LAW-04.4) is
   not implemented.
@@ -210,6 +217,34 @@ and the QEMU gate stops masking them.
   *Done when:* the gate boots from an emulated USB stick (`-device qemu-xhci
   -device usb-storage`), the stick can be detached after boot, and the system
   keeps running.
+  **Done 2026-12-12.** *toram* (`systemd/initrd/`): in the initrd,
+  `pyxis-toram.service` (wanted by and ordered before
+  `systemd-veritysetup@root`; `IgnoreOnIsolate=` so switch-root does not
+  stop the open volume with it) waits for
+  the root and verity partitions (UUIDs = halves of `roothash=`), copies
+  them into the `tmpfs` that `run-pyxis\x2dtoram.mount` puts at
+  `/run/pyxis-toram` (0700, `nosuid,nodev,noexec`, capped at the copy; the
+  service itself has the LAW-06 floor and writes only there) and attaches read-only loop devices; `60-pyxis-toram.rules`
+  names them `/dev/pyxis/root{,-verity}` (matched on the loop's
+  `lo_file_name`: `loop/backing_file` reads `/root.img` after switch-root)
+  and `systemd.verity_root_data=`/`_hash=` on the signed cmdline point
+  dm-verity there. Below 3 GiB MemTotal (a 4 GB PC shows 3.3-3.9 GiB) it
+  prints "pyxisOS cannot start on this PC: it needs 4 GB of memory" and
+  halts; a failed copy halts too (`FailureAction=halt-force`). LAW-04.4
+  updated. *Slimming:* Wi-Fi/firmware (above), EROFS zstd level 9 with
+  64 KiB clusters, shim and systemd-boot left out of the root: root
+  partition 1.95 GiB -> 0.81 GiB, verity 16 MB -> 6 MB. The 17 MB
+  `vmlinuz` stays (mkosi builds the UKI from it after the root is made;
+  repart `ExcludeFiles=` has no globs). Graphics drivers stay in the initrd:
+  not needed to fit. *usbguard:* storage stays blocked, boot stick
+  included; sysd's `usb_storage_list`/`usb_storage_allow` (`usb.rs`) allow
+  one storage-only device through `org.usbguard1` `applyDevicePolicy`;
+  panic lock blocks them again (LAW-03.7, LAW-05.3 step 3). Gate test 9
+  (`toram`): the probe boot boots from a USB stick at 4 GiB, dm-verity's
+  only slaves are the two RAM loops, the stick is unused, then QMP
+  `device_del` pulls it, every root file is read back with no error and the
+  kiosk keeps running. Test 10 (`lowmem`): 2 GiB shows the notice and
+  halts. Gate guests now default to 4096 MiB.
 
 ---
 
@@ -335,8 +370,16 @@ and the QEMU gate stops masking them.
 
 - [ ] **L1.** Replace the `noswap` placebo with `systemd.swap=0`; mask
   `swap.target`; drop the "cmdline has noswap" check.
-- [ ] **L2.** `DefaultLimitCORE=0` (`system.conf.d`) and `LimitCORE=0` on both
-  services.
+- [x] **L2.** `DefaultLimitCORE=0` (`system.conf.d`) and `LimitCORE=0` on both
+  services. **Done 2026-12-12**, and worse than Low: with an unlimited core
+  limit (systemd's default) the kernel unlinks the `core_pattern` path before
+  writing the core, so any crashing root process replaced `/dev/null` with a
+  root-only file holding its memory, and every `PrivateDevices=` unit after
+  that failed with 226/NAMESPACE (polkit, so usbguard refused sysd). Now
+  `DefaultLimitCORE=0` in `system.conf.d` and `user.conf.d`, `LimitCORE=0` on
+  sysd and the UI (neither has `CAP_SYS_RESOURCE` to raise it). Gate: shell,
+  sysd and UI limits are 0, and `/dev/null` is still a device after the
+  SIGSEGV test.
 - [ ] **L3.** UI `StandardOutput=null` in release builds, or rotate and vacuum
   the journal on panic lock.
 - [x] **L4.** iwd agent checks the D-Bus sender is iwd. **Closed 2026-12-12:**

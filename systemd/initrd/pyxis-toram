@@ -1,0 +1,133 @@
+#!/bin/bash
+# pyxisOS toram (LAW-04.4, C3). Runs in the initrd, before dm-verity is set up.
+#
+# Copies the root filesystem (the dm-verity data partition) and its hash
+# partition from the boot medium into a RAM-only tmpfs, then attaches the two
+# copies as read-only loop devices. The signed kernel command line in the UKI
+# points systemd-veritysetup at those loop devices (/dev/pyxis/root and
+# /dev/pyxis/root-verity, named by 60-pyxis-toram.rules), so dm-verity checks
+# every block of the RAM copy against the signed roothash=, and nothing reads
+# the boot medium again: the stick can be pulled out once pyxisOS is up.
+#
+# The boot medium is found the same way systemd finds it without toram: the
+# partition UUIDs are the two halves of roothash=. The copy needs no trust in
+# the medium: a changed byte fails dm-verity when it is read (LAW-04.3).
+#
+# Minimum memory (owner decision 2026-12-12): 4 GB. Below that pyxisOS does
+# not start; there is no "keep the stick in" fallback.
+#
+# Only bash builtins, coreutils, util-linux and udevadm, all in the initrd.
+set -euo pipefail
+
+readonly DIR=/run/pyxis-toram
+# A PC sold with 4 GB reports less as MemTotal: firmware, the kernel and
+# integrated graphics take their share (typically 3.3 to 3.9 GiB remain).
+# A 3 GB PC stays below 3 GiB, so 3 GiB separates the two.
+readonly MIN_MEMTOTAL_MIB=3072
+# What the running system needs next to the copy (kernel, kiosk, caches).
+readonly RESERVE_MIB=1024
+readonly MEDIUM_TIMEOUT=90
+
+log() { printf 'pyxis-toram: %s\n' "$*" >&2; }
+
+fail() {
+    log "$*"
+    exit 1
+}
+
+# Shown on the screen, then the PC halts. systemd's own status lines and
+# kernel messages are silenced first so they do not scroll the notice away.
+refuse_to_start() {
+    local mib="$1"
+    kill -s SIGRTMIN+21 1 2>/dev/null || true # PID 1: stop printing status
+    dmesg --console-off 2>/dev/null || true
+    printf '%s\n' \
+        "" "" \
+        "  =============================================================" \
+        "   pyxisOS cannot start on this PC: it needs 4 GB of memory." \
+        "" \
+        "   This PC makes ${mib} MiB available. pyxisOS runs entirely" \
+        "   from memory, so that the USB stick can be removed after it" \
+        "   has started, and that needs at least 4 GB (RAM)." \
+        "" \
+        "   Nothing on this PC was read or changed. Hold the power" \
+        "   button to turn it off, and remove the stick." \
+        "  =============================================================" \
+        "" >/dev/console 2>/dev/null || true
+    log "refusing to start: MemTotal ${mib} MiB < ${MIN_MEMTOTAL_MIB} MiB"
+    # Halt right away; nothing writable is mounted in the initrd.
+    systemctl --force --force halt
+    exit 1
+}
+
+memtotal_kib=0
+while read -r key value _; do
+    if [ "${key}" = "MemTotal:" ]; then
+        memtotal_kib="${value}"
+    fi
+done </proc/meminfo
+memtotal_mib=$((memtotal_kib / 1024))
+if [ "${memtotal_mib}" -lt "${MIN_MEMTOTAL_MIB}" ]; then
+    refuse_to_start "${memtotal_mib}"
+fi
+
+# roothash= comes from the signed UKI command line.
+roothash=""
+read -r -a args </proc/cmdline
+for arg in "${args[@]}"; do
+    case "${arg}" in
+        roothash=*) roothash="${arg#roothash=}" ;;
+    esac
+done
+if ! [[ "${roothash}" =~ ^[0-9a-f]{64}$ ]]; then
+    fail "no 256-bit roothash= on the kernel command line"
+fi
+
+partuuid() { # <32 hex digits>
+    local h="$1"
+    printf '%s-%s-%s-%s-%s' "${h:0:8}" "${h:8:4}" "${h:12:4}" "${h:16:4}" "${h:20:12}"
+}
+data="/dev/disk/by-partuuid/$(partuuid "${roothash:0:32}")"
+hash="/dev/disk/by-partuuid/$(partuuid "${roothash:32:32}")"
+
+log "waiting for the boot medium"
+udevadm wait --timeout="${MEDIUM_TIMEOUT}" "${data}" "${hash}" ||
+    fail "the pyxisOS root and verity partitions did not appear"
+
+data_bytes="$(blockdev --getsize64 "${data}")"
+hash_bytes="$(blockdev --getsize64 "${hash}")"
+need_mib=$(((data_bytes + hash_bytes) / 1048576 + 1))
+
+available_kib=0
+while read -r key value _; do
+    if [ "${key}" = "MemAvailable:" ]; then
+        available_kib="${value}"
+    fi
+done </proc/meminfo
+if [ $((need_mib + RESERVE_MIB)) -gt $((available_kib / 1024)) ]; then
+    fail "the root image (${need_mib} MiB) does not fit in memory"
+fi
+
+# run-pyxis\x2dtoram.mount provides the RAM (0700, nosuid,nodev,noexec);
+# never write the copy anywhere else. Cap it at exactly what is copied.
+[ "$(findmnt -rn -o FSTYPE --mountpoint "${DIR}")" = tmpfs ] ||
+    fail "${DIR} is not the toram tmpfs"
+mount -o "remount,size=${need_mib}m" "${DIR}"
+
+log "copying ${need_mib} MiB of pyxisOS into memory"
+dd if="${data}" of="${DIR}/root.img" bs=4M iflag=fullblock status=none
+dd if="${hash}" of="${DIR}/root-verity.img" bs=4M iflag=fullblock status=none
+for pair in "${data}:${DIR}/root.img" "${hash}:${DIR}/root-verity.img"; do
+    src="${pair%%:*}"
+    dst="${pair#*:}"
+    if [ "$(blockdev --getsize64 "${src}")" != "$(stat -c %s "${dst}")" ]; then
+        fail "incomplete copy of ${src}"
+    fi
+    chmod 0400 "${dst}"
+done
+
+losetup --find --read-only "${DIR}/root.img"
+losetup --find --read-only "${DIR}/root-verity.img"
+udevadm wait --timeout=30 /dev/pyxis/root /dev/pyxis/root-verity ||
+    fail "the RAM copies did not appear as /dev/pyxis/root{,-verity}"
+log "pyxisOS runs from memory; the boot medium is no longer used"

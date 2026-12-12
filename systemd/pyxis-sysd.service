@@ -28,6 +28,8 @@ RuntimeDirectoryPreserve=yes
 # callers that hold it; CAP_NET_ADMIN for rfkill. sysd itself never mounts:
 # PID1 does every mount (C1), so the @mount syscalls are not allowed below.
 NoNewPrivileges=yes
+# LAW-02.4: no core, and no raising the limit (no CAP_SYS_RESOURCE).
+LimitCORE=0
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN
 MemoryDenyWriteExecute=yes
 ProtectSystem=strict

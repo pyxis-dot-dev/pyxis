@@ -1,0 +1,409 @@
+//! USB storage authorization through usbguard's D-Bus API (C3, LAW-03.7).
+//!
+//! usbguard blocks every USB mass-storage device (`rules.conf`), the pyxisOS
+//! boot stick included: after `toram` nothing reads it again (LAW-04.4). A
+//! storage device becomes usable only when the user asks for that one device.
+//! `pyxis-sysd` then authorizes it with `applyDevicePolicy` on
+//! `org.usbguard1` (never the `usbguard` CLI, LAW-01.4), and only when every
+//! interface of the device is mass storage, so a "stick" that is also a
+//! keyboard or a network adapter is never let in. Panic lock blocks every
+//! authorized storage device again (LAW-05.3).
+//!
+//! The device rules usbguard reports contain strings chosen by the device
+//! (name, serial). They are parsed with quoting and escapes honoured, so text
+//! inside a name can never pose as a rule keyword, and they reach the UI only
+//! as short printable display strings.
+
+use serde::Serialize;
+use zbus::{Connection, Proxy};
+
+use crate::error::{Error, ErrorCode, Result};
+
+const USBGUARD_SERVICE: &str = "org.usbguard1";
+const DEVICES_PATH: &str = "/org/usbguard1/Devices";
+const DEVICES_INTERFACE: &str = "org.usbguard.Devices1";
+/// `listDevices` query matching every device.
+const MATCH_ALL: &str = "match";
+/// `applyDevicePolicy` targets.
+const TARGET_ALLOW: u32 = 0;
+const TARGET_BLOCK: u32 = 1;
+/// USB interface class of mass storage.
+const MASS_STORAGE_CLASS: &str = "08";
+/// Longest display string handed to the UI.
+const MAX_DISPLAY_CHARS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    Allow,
+    Block,
+    Reject,
+}
+
+/// A USB device as usbguard reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UsbDevice {
+    id: u32,
+    target: Target,
+    usb_id: String,
+    name: String,
+    serial: String,
+    port: String,
+    /// Interface types as `CC:SS:PP` (class, subclass, protocol).
+    interfaces: Vec<String>,
+}
+
+impl UsbDevice {
+    fn has_storage(&self) -> bool {
+        self.interfaces
+            .iter()
+            .any(|interface| interface.starts_with(MASS_STORAGE_CLASS))
+    }
+
+    /// Every interface is mass storage (and there is at least one).
+    fn is_storage_only(&self) -> bool {
+        !self.interfaces.is_empty()
+            && self
+                .interfaces
+                .iter()
+                .all(|interface| interface.starts_with(MASS_STORAGE_CLASS))
+    }
+}
+
+/// What the UI sees of a USB storage device.
+#[derive(Serialize)]
+pub struct UsbStorageDevice {
+    /// usbguard's device id: new for every plug-in, so a swapped device never
+    /// inherits an earlier grant.
+    pub id: u32,
+    pub allowed: bool,
+    /// Devices that are not storage-only are listed but cannot be allowed.
+    pub storage_only: bool,
+    pub usb_id: String,
+    pub name: String,
+    pub serial: String,
+    pub port: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    Quoted(String),
+    Open,
+    Close,
+}
+
+/// Split a usbguard rule into words, quoted strings (`\"`, `\\` and `\xNN`
+/// escapes decoded) and set braces.
+fn tokenize(rule: &str) -> Option<Vec<Token>> {
+    let mut tokens = Vec::new();
+    let mut chars = rule.chars().peekable();
+    while let Some(&next) = chars.peek() {
+        if next.is_whitespace() {
+            chars.next();
+        } else if next == '{' {
+            chars.next();
+            tokens.push(Token::Open);
+        } else if next == '}' {
+            chars.next();
+            tokens.push(Token::Close);
+        } else if next == '"' {
+            chars.next();
+            let mut text = String::new();
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => match chars.next()? {
+                        'x' => {
+                            let high = chars.next()?.to_digit(16)?;
+                            let low = chars.next()?.to_digit(16)?;
+                            text.push(char::from_u32(high * 16 + low)?);
+                        }
+                        other => text.push(other),
+                    },
+                    other => text.push(other),
+                }
+            }
+            tokens.push(Token::Quoted(text));
+        } else {
+            let mut word = String::new();
+            while let Some(&character) = chars.peek() {
+                if character.is_whitespace() || matches!(character, '{' | '}' | '"') {
+                    break;
+                }
+                word.push(character);
+                chars.next();
+            }
+            tokens.push(Token::Word(word));
+        }
+    }
+    Some(tokens)
+}
+
+/// One attribute value: a single word or string, or a `{ ... }` set,
+/// optionally after a set operator such as `one-of`.
+fn attribute_values(tokens: &[Token], index: &mut usize) -> Option<Vec<String>> {
+    let single = |token: &Token| match token {
+        Token::Word(text) | Token::Quoted(text) => Some(text.clone()),
+        Token::Open | Token::Close => None,
+    };
+    if let Some(Token::Word(operator)) = tokens.get(*index)
+        && matches!(
+            operator.as_str(),
+            "all-of" | "one-of" | "none-of" | "equals" | "equals-ordered" | "match-all"
+        )
+        && tokens.get(*index + 1) == Some(&Token::Open)
+    {
+        *index += 1;
+    }
+    if tokens.get(*index) == Some(&Token::Open) {
+        *index += 1;
+        let mut values = Vec::new();
+        loop {
+            match tokens.get(*index)? {
+                Token::Close => {
+                    *index += 1;
+                    return Some(values);
+                }
+                token => {
+                    values.push(single(token)?);
+                    *index += 1;
+                }
+            }
+        }
+    }
+    let value = single(tokens.get(*index)?)?;
+    *index += 1;
+    Some(vec![value])
+}
+
+fn parse_device(id: u32, rule: &str) -> Option<UsbDevice> {
+    let tokens = tokenize(rule)?;
+    let target = match tokens.first()? {
+        Token::Word(word) if word == "allow" => Target::Allow,
+        Token::Word(word) if word == "block" => Target::Block,
+        Token::Word(word) if word == "reject" => Target::Reject,
+        _ => return None,
+    };
+    let mut device = UsbDevice {
+        id,
+        target,
+        usb_id: String::new(),
+        name: String::new(),
+        serial: String::new(),
+        port: String::new(),
+        interfaces: Vec::new(),
+    };
+    let mut index = 1;
+    while index < tokens.len() {
+        let Token::Word(key) = &tokens[index] else {
+            return None;
+        };
+        let key = key.clone();
+        index += 1;
+        let values = attribute_values(&tokens, &mut index)?;
+        let first = values.first().cloned().unwrap_or_default();
+        match key.as_str() {
+            "id" => device.usb_id = first,
+            "name" => device.name = first,
+            "serial" => device.serial = first,
+            "via-port" => device.port = first,
+            "with-interface" => device.interfaces = values,
+            _ => {}
+        }
+    }
+    Some(device)
+}
+
+/// Printable characters only, at most `MAX_DISPLAY_CHARS` of them.
+fn display(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_DISPLAY_CHARS)
+        .collect()
+}
+
+/// Writes the D-Bus error to the journal and returns the generic IPC error.
+/// usbguard and polkit errors name a device id at most, never a secret.
+fn logged(error: &zbus::Error, message: &'static str) -> Error {
+    eprintln!("pyxis-sysd: {message}: {error}");
+    Error::dbus(message)
+}
+
+struct Usbguard {
+    connection: Connection,
+}
+
+impl Usbguard {
+    async fn connect() -> Result<Self> {
+        let connection = Connection::system()
+            .await
+            .map_err(|_| Error::dbus("cannot connect to the system bus"))?;
+        Ok(Self { connection })
+    }
+
+    async fn devices_proxy(&self) -> Result<Proxy<'_>> {
+        Proxy::new(
+            &self.connection,
+            USBGUARD_SERVICE,
+            DEVICES_PATH,
+            DEVICES_INTERFACE,
+        )
+        .await
+        .map_err(|_| Error::dbus("cannot create usbguard devices proxy"))
+    }
+
+    async fn devices(&self) -> Result<Vec<UsbDevice>> {
+        let devices: Vec<(u32, String)> = self
+            .devices_proxy()
+            .await?
+            .call("listDevices", &(MATCH_ALL,))
+            .await
+            .map_err(|error| logged(&error, "usbguard listDevices failed"))?;
+        // A rule that does not parse is left out rather than guessed at.
+        Ok(devices
+            .iter()
+            .filter_map(|(id, rule)| parse_device(*id, rule))
+            .collect())
+    }
+
+    async fn apply(&self, id: u32, target: u32) -> Result<()> {
+        let _rule: u32 = self
+            .devices_proxy()
+            .await?
+            .call("applyDevicePolicy", &(id, target, false))
+            .await
+            .map_err(|error| logged(&error, "usbguard applyDevicePolicy failed"))?;
+        Ok(())
+    }
+}
+
+/// Every USB device with a mass-storage interface.
+pub(crate) async fn list_storage() -> Result<Vec<UsbStorageDevice>> {
+    let devices = Usbguard::connect().await?.devices().await?;
+    Ok(devices
+        .iter()
+        .filter(|device| device.has_storage())
+        .map(|device| UsbStorageDevice {
+            id: device.id,
+            allowed: device.target == Target::Allow,
+            storage_only: device.is_storage_only(),
+            usb_id: display(&device.usb_id),
+            name: display(&device.name),
+            serial: display(&device.serial),
+            port: display(&device.port),
+        })
+        .collect())
+}
+
+/// Authorize exactly one storage-only device, on an explicit user request.
+pub(crate) async fn allow_storage(id: u32) -> Result<()> {
+    let usbguard = Usbguard::connect().await?;
+    let devices = usbguard.devices().await?;
+    let device = devices
+        .iter()
+        .find(|device| device.id == id)
+        .ok_or(Error::new(ErrorCode::NotFound, "no such USB device"))?;
+    if !device.is_storage_only() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "only plain USB storage devices can be allowed",
+        ));
+    }
+    if device.target == Target::Allow {
+        return Ok(());
+    }
+    usbguard.apply(id, TARGET_ALLOW).await
+}
+
+/// Panic lock: block every storage device that is allowed. Returns how many
+/// could not be blocked.
+pub(crate) async fn block_all_storage() -> Result<usize> {
+    let usbguard = Usbguard::connect().await?;
+    let mut failed = 0;
+    for device in usbguard.devices().await? {
+        if device.has_storage()
+            && device.target == Target::Allow
+            && usbguard.apply(device.id, TARGET_BLOCK).await.is_err()
+        {
+            failed += 1;
+        }
+    }
+    Ok(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Target, display, parse_device};
+
+    type TestResult = Result<(), &'static str>;
+    const UNPARSED: &str = "rule does not parse";
+
+    const STICK: &str = r#"block id 46f4:0001 serial "pxvstick" name "QEMU USB HARDDRIVE" hash "abc=" parent-hash "def=" via-port "1-1" with-interface 08:06:50 with-connect-type "hotplug""#;
+
+    #[test]
+    fn parses_a_blocked_stick() -> TestResult {
+        let device = parse_device(7, STICK).ok_or(UNPARSED)?;
+        assert_eq!(device.id, 7);
+        assert_eq!(device.target, Target::Block);
+        assert_eq!(device.usb_id, "46f4:0001");
+        assert_eq!(device.name, "QEMU USB HARDDRIVE");
+        assert_eq!(device.serial, "pxvstick");
+        assert_eq!(device.port, "1-1");
+        assert!(device.has_storage());
+        assert!(device.is_storage_only());
+        Ok(())
+    }
+
+    #[test]
+    fn a_storage_and_keyboard_device_is_not_storage_only() -> TestResult {
+        let rule = r#"block id 1234:5678 name "stick" with-interface { 08:06:50 03:01:01 }"#;
+        let device = parse_device(1, rule).ok_or(UNPARSED)?;
+        assert_eq!(device.interfaces, ["08:06:50", "03:01:01"]);
+        assert!(device.has_storage());
+        assert!(!device.is_storage_only());
+        Ok(())
+    }
+
+    #[test]
+    fn text_inside_a_name_is_not_a_keyword() -> TestResult {
+        // A hostile name that spells out a storage-only rule.
+        let rule = r#"block id 1234:5678 name "x\" with-interface 08:06:50 \"" with-interface 03:01:01"#;
+        let device = parse_device(2, rule).ok_or(UNPARSED)?;
+        assert_eq!(device.name, r#"x" with-interface 08:06:50 ""#);
+        assert_eq!(device.interfaces, ["03:01:01"]);
+        assert!(!device.has_storage());
+        Ok(())
+    }
+
+    #[test]
+    fn hex_escapes_and_control_characters() -> TestResult {
+        let rule = r#"allow id 1:2 name "a\x0ab\x1b[31m" with-interface 08:06:50"#;
+        let device = parse_device(3, rule).ok_or(UNPARSED)?;
+        assert_eq!(device.target, Target::Allow);
+        assert_eq!(display(&device.name), "ab[31m");
+        assert_eq!(display(&"n".repeat(200)).len(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_rules_are_refused() -> TestResult {
+        for rule in [
+            "",
+            "permit id 1:2",
+            r#"block name "unterminated"#,
+            "block with-interface { 08:06:50",
+            r#"block name "\x4""#,
+        ] {
+            assert!(parse_device(1, rule).is_none(), "{rule}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_without_interfaces_is_not_storage_only() -> TestResult {
+        let device = parse_device(4, "block id 1:2").ok_or(UNPARSED)?;
+        assert!(!device.is_storage_only());
+        Ok(())
+    }
+}

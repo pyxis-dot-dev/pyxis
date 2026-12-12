@@ -61,6 +61,8 @@ UMask=0077
 
 # ---- LAW-06.1 systemd sandboxing floor ------------------------------------
 NoNewPrivileges=yes
+# LAW-02.4: no core, and no raising the limit (no CAP_SYS_RESOURCE).
+LimitCORE=0
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

@@ -16,3 +16,33 @@ systemctl --root="${BUILDROOT}" mask \
     systemd-confext.service \
     systemd-confext-initrd.service \
     systemd-confext-sysroot.service
+
+# LAW-04.4 / C3 toram: copy the root and verity partitions into RAM before
+# dm-verity opens them (systemd/initrd/pyxis-toram). The repository is bound
+# at $SRCDIR (BuildSources= reaches the default initrd too).
+src="${SRCDIR:?SRCDIR is not set: the repository is not bound into the build}/systemd/initrd"
+install -Dm0755 "${src}/pyxis-toram" "${BUILDROOT}/usr/lib/pyxis/pyxis-toram"
+install -Dm0644 -t "${BUILDROOT}/usr/lib/systemd/system" "${src}/pyxis-toram.service"
+install -Dm0644 "${src}/pyxis-toram.mount" \
+    "${BUILDROOT}/usr/lib/systemd/system/"'run-pyxis\x2dtoram.mount'
+install -Dm0644 -t "${BUILDROOT}/usr/lib/udev/rules.d" "${src}/60-pyxis-toram.rules"
+
+# The verity root needs the RAM copy: without it, it is never set up (no
+# fallback to the stick).
+install -d "${BUILDROOT}/usr/lib/systemd/system/systemd-veritysetup@root.service.d"
+cat >"${BUILDROOT}/usr/lib/systemd/system/systemd-veritysetup@root.service.d/10-pyxis-toram.conf" <<'UNIT'
+[Unit]
+# Wants=, not Requires=: switch-root stops pyxis-toram.service and Requires=
+# would stop the open dm-verity volume with it. A failed copy still halts
+# (FailureAction=), and /dev/pyxis/root exists only for the RAM copy.
+Wants=pyxis-toram.service
+After=pyxis-toram.service
+UNIT
+
+# systemd gives up on a device after 90 s; copying from a slow stick can take
+# longer. pyxis-toram halts the PC itself when it fails, so waiting is safe.
+for device in 'dev-pyxis-root.device' 'dev-pyxis-root\x2dverity.device' 'dev-mapper-root.device'; do
+    install -d "${BUILDROOT}/usr/lib/systemd/system/${device}.d"
+    printf '[Unit]\nJobRunningTimeoutSec=25min\n' \
+        >"${BUILDROOT}/usr/lib/systemd/system/${device}.d/10-pyxis-toram.conf"
+done
