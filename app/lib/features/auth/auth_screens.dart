@@ -7,6 +7,7 @@ import 'package:pyxis/core/kdf_text.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/settings/recovery_dialogs.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Start screen: Desktop vault/folder picker + Remembered last vault, or
 /// Android vault list + New/Open/Move vault controls.
@@ -161,6 +162,8 @@ class _StartScreenState extends State<StartScreen> {
                   style: TextStyle(color: p.muted),
                   textAlign: TextAlign.center,
                 ),
+                const SizedBox(height: 16),
+                const BootTrustNotice(bottomGap: 0),
                 if (c.statusBanner != null) ...[
                   const SizedBox(height: 16),
                   Container(
@@ -415,6 +418,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
               children: [
                 const Center(child: PyxisLogo(size: 52)),
                 const SizedBox(height: 16),
+                const BootTrustNotice(),
                 if (folder != null) ...[
                   Text(
                     folder.path,
@@ -760,6 +764,7 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                const BootTrustNotice(),
                 if (folder != null) ...[
                   Text(
                     folder.path,

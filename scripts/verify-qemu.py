@@ -816,6 +816,7 @@ class Screen:
     height: int
     colors: int        # distinct colours in a sample of the pixels
     lit: float         # share of sampled pixels that are not near-black
+    notice: float = 0.0  # share in the boot-trust notice colour
 
     @staticmethod
     def from_ppm(data: bytes) -> "Screen":
@@ -839,7 +840,8 @@ class Screen:
         if len(pixels) != width * height * 3:
             raise ValueError("short PPM")
         seen: set[bytes] = set()
-        lit = total = 0
+        lit = total = amber = 0
+        nr, ng, nb = BOOT_NOTICE_RGB
         # Every 7th pixel: an odd stride so text columns do not alias.
         for i in range(0, len(pixels) - 2, 3 * 7):
             px = pixels[i:i + 3]
@@ -847,7 +849,11 @@ class Screen:
             total += 1
             if max(px) > 24:
                 lit += 1
-        return Screen(width, height, len(seen), lit / max(total, 1))
+            if (abs(px[0] - nr) <= 8 and abs(px[1] - ng) <= 8
+                    and abs(px[2] - nb) <= 8):
+                amber += 1
+        return Screen(width, height, len(seen), lit / max(total, 1),
+                      amber / max(total, 1))
 
     def looks_like_ui(self) -> bool:
         """A rendered Flutter UI, not firmware, shim or kernel text.
@@ -857,15 +863,24 @@ class Screen:
         """
         return self.colors >= UI_MIN_COLORS and self.lit >= UI_MIN_LIT
 
+    def shows_notice(self) -> bool:
+        """The LAW-04.5 "this PC did not verify pyxisOS" notice is on screen
+        (app/lib/platform/pyxis_os.dart, kBootNoticeColor)."""
+        return self.notice >= NOTICE_MIN_SHARE
+
     def __str__(self) -> str:
         return (f"{self.width}x{self.height}, {self.colors} colours, "
-                f"{self.lit:.0%} lit")
+                f"{self.lit:.0%} lit, {self.notice:.1%} notice colour")
 
 
 # Thresholds for Screen.looks_like_ui (calibrated on the probe boot, whose
 # reference screendump is logged as "UI reference").
 UI_MIN_COLORS = 64
 UI_MIN_LIT = 0.30
+# kBootNoticeColor in app/lib/platform/pyxis_os.dart; keep both in step. The
+# notice is about 400x90 px of 1280x800, so ~3.5% of the screen.
+BOOT_NOTICE_RGB = (0xF5, 0xA5, 0x24)
+NOTICE_MIN_SHARE = 0.01
 
 
 # --------------------------------------------------------------------------
@@ -1198,6 +1213,8 @@ echo PXV_KV egress_rc=$?
 echo PXV_KV cmdline=$(cat /proc/cmdline | tr ' ' '|')
 echo PXV_KV debug_shell_unit=$(systemctl is-enabled debug-shell.service 2>/dev/null)/$(systemctl is-active debug-shell.service 2>/dev/null)
 echo PXV_KV ext_units=$(for u in systemd-sysext.service systemd-sysext.socket systemd-confext.service; do printf '%s,' "$(systemctl is-enabled $u 2>/dev/null)"; done)
+echo PXV_KV boot_status=$(python3 -c 'import socket,json; s=socket.socket(socket.AF_UNIX); s.connect("/run/pyxis/sysd.sock"); s.sendall(json.dumps(dict(op="boot_status")).encode()+bytes([10])); r=json.loads(s.makefile().readline()); print(r.get("secure_boot"), r.get("verified"), sep="/")' 2>/dev/null || echo error)
+echo PXV_KV sb_var=$(od -An -tu1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -s ' ' '.' || echo none)
 echo PXV_KV cred_imported=$([ -e /run/credentials/@system/pxv.gate.leak ] && echo yes || echo no)
 timeout 600 systemctl is-system-running --wait >/dev/null 2>&1
 sleep 10
@@ -1241,6 +1258,7 @@ EXPECTED_KV = STACK_KV + (
     "core_pattern", "suid_dumpable", "ulimit_c", "coredumpctl_present",
     "crash_rc", "coredump_dir", "route_rows", "route_rows_after",
     "egress_rc", "cmdline", "debug_shell_unit", "ext_units", "cred_imported",
+    "boot_status", "sb_var",
 )
 
 
@@ -1441,7 +1459,8 @@ def eval_runtime_tests(report: Report, kv: dict[str, str],
                    arg in running, "present" if arg in running else "MISSING")
 
 
-def eval_c2_probe(report: Report, kv: dict[str, str]) -> None:
+def eval_c2_probe(report: Report, kv: dict[str, str],
+                  screen: "Screen | None") -> None:
     """C2 checks measured in the probe boot (whose cmdline carries
     systemd.debug_shell=ttyS0 and whose SMBIOS carries a credential)."""
     group = "secureboot"
@@ -1463,6 +1482,23 @@ def eval_c2_probe(report: Report, kv: dict[str, str]) -> None:
                "io.systemd.credential:pxv.gate.leak absent from "
                "/run/credentials/@system" if kv.get("cred_imported") == "no"
                else "the SMBIOS credential reached /run/credentials/@system")
+    # Cross-check sysd against the firmware variable read independently
+    # (EFI_GLOBAL_VARIABLE GUID from the UEFI spec, not from sysd's source).
+    sb_var = kv.get("sb_var", "")
+    fw_on = sb_var.rstrip(".").endswith(".1")
+    report.add(group, "sysd agrees with the SecureBoot variable", "LAW-04.5",
+               # Firmware without Secure Boot has no SecureBoot variable.
+               kv.get("boot_status", "").startswith(
+                   "enabled/" if fw_on else "disabled/"),
+               f"SecureBoot efivar bytes {sb_var or 'missing'!r}, "
+               f"sysd {kv.get('boot_status')!r}")
+    # The probe firmware has no Secure Boot, so the UI must warn (LAW-04.5).
+    report.add(group, "sysd reports the boot as not verified (SB off)",
+               "LAW-04.5", kv.get("boot_status") == "disabled/False",
+               f"boot_status: {kv.get('boot_status')!r}")
+    report.add(group, "UI shows the not-verified notice (SB off)", "LAW-04.5",
+               screen is not None and screen.shows_notice(),
+               f"start screen: {screen}" if screen else "no screendump")
 
 
 def eval_stack_tests(report: Report, kv: dict[str, str],
@@ -1777,7 +1813,9 @@ def initrd_members(path: str, want) -> dict:
         while f.tell() < size:
             here = f.tell()
             magic = f.read(4)
-            if magic == b"\0\0\0\0":
+            if magic[:1] == b"\0":
+                # Zero padding between archives (any length).
+                f.seek(here + len(magic) - len(magic.lstrip(b"\0")))
                 continue
             f.seek(here)
             if magic == b"0707":
@@ -1927,16 +1965,17 @@ def strip_and_resign(src: bytes, key: str, cert: str, sbsign: str,
 
 
 def watch_for_ui(vm: "VM", timeout: float, shots: str,
-                 stop_on: "re.Pattern | None" = None) -> tuple[bool, str]:
-    """Poll screendumps until two in a row look like the UI.
-    Returns (reached, last screen description)."""
+                 stop_on: "re.Pattern | None" = None
+                 ) -> tuple[bool, "Screen | None"]:
+    """Poll screendumps until two in a row look like the UI (the second
+    after the UI has had time to ask sysd). Returns (reached, last screen)."""
     deadline = time.monotonic() + timeout
-    streak, last, n = 0, "no screendump", 0
+    streak, last, n = 0, None, 0
     while time.monotonic() < deadline and vm.alive():
         n += 1
         scr = vm.screendump(f"{shots}-{n % 2}.ppm")
         if scr is not None:
-            last = str(scr)
+            last = scr
             streak = streak + 1 if scr.looks_like_ui() else 0
             if streak >= 2:
                 shutil.copyfile(f"{shots}-{n % 2}.ppm", f"{shots}-ui.ppm")
@@ -1968,8 +2007,15 @@ def run_sb_boot(report: Report, spec: VMSpec, qemu_bin: str, logdir: str,
         serial = vm.console.clean()
         ok_serial, serial_detail = serial_check(serial)
         ok = (reached == expect_ui) and ok_serial
-        what = "reached the UI" if reached else f"no UI ({last})"
+        what = "reached the UI" if reached else f"no UI ({last or 'no screendump'})"
         report.add(group, name, "LAW-04.1", ok, f"{what}; {serial_detail}")
+        if reached and last is not None:
+            # A few more seconds so a late notice would be on screen too.
+            time.sleep(6)
+            later = vm.screendump(
+                os.path.join(logdir, f"screen-{tag}-notice.ppm")) or last
+            report.add(group, f"no not-verified notice ({tag})", "LAW-04.5",
+                       not later.shows_notice(), str(later))
     finally:
         if vm is not None:
             try:
@@ -2825,6 +2871,7 @@ def main() -> int:
         usb_stick = os.path.join(artifacts, "usb-stick.img")
         make_usb_stick(usb_stick)
     kv: dict[str, str] = {}
+    probe_screen = None
     ruleset = ""
     cdb = ""
     probe_reached = True
@@ -2884,7 +2931,8 @@ def main() -> int:
                     missing = [k for k in expected_kv if k not in kv]
                     if not missing:
                         log(f"  probe done: {len(kv)} measurements collected")
-                        scr = vm.screendump(os.path.join(logdir, "screen-probe.ppm"))
+                        probe_screen = scr = vm.screendump(
+                            os.path.join(logdir, "screen-probe.ppm"))
                         report.info("boot", "UI reference screendump", "C2",
                                     f"{scr} (looks like the UI: "
                                     f"{scr.looks_like_ui()})" if scr else
@@ -2915,7 +2963,7 @@ def main() -> int:
             eval_runtime_tests(report, kv, ruleset, cdb,
                                kv.get("cmdline", "").replace("|", " "))
             if "secureboot" in tests:
-                eval_c2_probe(report, kv)
+                eval_c2_probe(report, kv, probe_screen)
             if "stack" in tests:
                 if opts.mask_services:
                     report.info("stack", "kiosk stack checks skipped",
