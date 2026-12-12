@@ -27,6 +27,13 @@ systemctl --root="${BUILDROOT}" mask \
     systemd-tpm2-setup.service \
     systemd-tpm2-clear.service
 
+# H1: btrfs is built into the kernel, so it cannot be left out like the other
+# filesystem modules. systemd's 64-btrfs.rules hands every new block device
+# that claims to be btrfs to the kernel ("btrfs ready" ioctl), which parses
+# its superblock without anyone mounting it. pyxisOS never uses btrfs.
+rm -f -- "${BUILDROOT}/usr/lib/udev/rules.d/64-btrfs.rules" \
+    "${BUILDROOT}/usr/lib/udev/rules.d/64-btrfs-dm.rules"
+
 # LAW-04.4 / C3 toram: copy the root and verity partitions into RAM before
 # dm-verity opens them (systemd/initrd/pyxis-toram). The repository is bound
 # at $SRCDIR (BuildSources= reaches the default initrd too).

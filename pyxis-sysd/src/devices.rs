@@ -289,7 +289,10 @@ fn prepare_mount_root(group: Gid) -> Result<()> {
 }
 
 /// Kernel filesystem type and extra mount options for each filesystem we are
-/// willing to mount read-only. Anything else is refused.
+/// willing to mount read-only. Anything else is refused (H1): every kernel
+/// filesystem driver is attack surface for a hostile stick, so only the
+/// filesystems a vault may live on are mounted (`LAW-03.4` `rw` allowlist:
+/// exFAT, FAT32, ext4), and the image ships no other filesystem module.
 fn filesystem_policy(udev_type: &str, group: Gid) -> Option<(&'static str, String)> {
     let gid = group.as_raw();
     match udev_type {
@@ -300,8 +303,6 @@ fn filesystem_policy(udev_type: &str, group: Gid) -> Option<(&'static str, Strin
         // `ro` alone still replays a dirty ext4 journal, which writes to the
         // device; `norecovery` makes the mount truly read-only (M8).
         "ext4" => Some(("ext4", "norecovery".to_owned())),
-        "iso9660" => Some(("iso9660", String::new())),
-        "udf" => Some(("udf", String::new())),
         _ => None,
     }
 }
@@ -539,7 +540,7 @@ mod tests {
 
     #[test]
     fn every_allowed_filesystem_mounts_inert_and_read_only() {
-        for fs in ["vfat", "exfat", "ext4", "iso9660", "udf"] {
+        for fs in ["vfat", "exfat", "ext4"] {
             let policy = filesystem_policy(fs, Gid::from_raw(1000));
             assert!(policy.is_some(), "{fs} should be allowed");
             let (_, extra) = policy.unwrap_or(("", String::new()));
@@ -550,9 +551,26 @@ mod tests {
             }
             assert!(!set.contains(&"rw"), "{fs}: {options}");
         }
-        assert!(filesystem_policy("ntfs", Gid::from_raw(1000)).is_none());
-        assert!(filesystem_policy("btrfs", Gid::from_raw(1000)).is_none());
-        assert!(filesystem_policy("crypto_LUKS", Gid::from_raw(1000)).is_none());
+        // H1: only the vault filesystems; ext2/ext3 would reach the built-in
+        // ext4 driver under another name, iso9660/udf have no module.
+        for fs in [
+            "ntfs",
+            "ntfs3",
+            "btrfs",
+            "crypto_LUKS",
+            "iso9660",
+            "udf",
+            "ext2",
+            "ext3",
+            "msdos",
+            "hfsplus",
+            "squashfs",
+            "xfs",
+            "f2fs",
+            "",
+        ] {
+            assert!(filesystem_policy(fs, Gid::from_raw(1000)).is_none(), "{fs}");
+        }
     }
 
     #[test]
