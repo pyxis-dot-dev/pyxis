@@ -1,0 +1,5 @@
+# H3 / LAW-05.1: /dev/rfkill is not handed to the seat's user. systemd's
+# 70-uaccess.rules tags it "uaccess", and logind would then give the logged-in
+# user (pyxis, the UI's PAM session) an ACL to unblock radios. Only pyxis-sysd
+# (root) uses it, to re-block radios in the panic lock (LAW-05.3).
+SUBSYSTEM=="misc", KERNEL=="rfkill", TAG-="uaccess", TAG-="seat"
