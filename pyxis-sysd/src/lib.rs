@@ -21,6 +21,7 @@ mod devices;
 mod error;
 mod ipc;
 mod lockdown;
+mod phrase;
 mod server;
 mod session;
 mod systemd;

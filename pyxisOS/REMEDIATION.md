@@ -206,6 +206,29 @@ and the QEMU gate stops masking them.
   policy, so signed updates keep working) and show it before the unlock
   screen. Needs a home for the sealed blob that respects LAW-03.6. Also
   works on PCs with Secure Boot off.
+  **Groundwork done 2026-12-12** (owner: PCR 11 signed + PCR 7, groundwork
+  before F1). Separate PCR-policy key outside the repo
+  (`/home/code/host-share/pyxisos-pcr-signing/`, `PYXIS_PCR_KEY` /
+  `PYXIS_PCR_CERT`; `build-image.sh` refuses the SB key or a key in the
+  repo); the UKI carries `.pcrsig` (signed PCR 11 per boot phase) and
+  `.pcrpkey`. `tpm2-tss` in the image; `systemd-tpm2-setup{,-early}` and
+  `systemd-tpm2-clear` masked (no TPM NV or persistent handles, never clear).
+  A `systemd-creds@.service` drop-in adds `--tpm2-pcrs=7`, so varlink
+  `Encrypt` with `tpm2_with_public_key` binds PCR 7 too (without it, PCR 7
+  was not bound: the gate caught it). sysd `phrase_show {uuid, directory}`
+  (`phrase.rs`) reads `<vault dir>/pyxisos-phrase/<16 hex>.cred` from the
+  read-only mount (no symlinks, size and count caps) and unseals through
+  varlink `io.systemd.Credentials.Decrypt` (no process spawned); states
+  `shown`, `none_saved`, `not_unsealed`, `no_tpm`; the phrase is zeroized
+  and never logged. LAW-00.5 and LAW-04.6 added. Gate group `phrase`
+  (swtpm): static `.pcrsig`/`.pcrpkey` checks (separate key); the probe
+  replays systemd-stub's PCR 11 measurements (cross-checked with
+  `systemd-measure`) because it boots the bare kernel, seals through
+  varlink, hot-plugs a stick with the sealed file, and sysd shows the
+  phrase; no-file and bad-name cases; `pyxis` cannot unseal; changing PCR 7
+  hides it; changing PCR 11 stops unsealing. Full gate 119 passed, 0 failed.
+  *Still open:* saving the phrase while unlocked (needs F1's LAW-03.4 write
+  exposure) and the UI screen that shows it before unlock (LAW-04.6).
 - [x] **C3. LiveUSB boot de-authorizes its own root device.**
   `rules.conf:6` blocks class 08 and `PresentDevicePolicy=apply-policy`
   (`usbguard-daemon.conf:12`) applies it to the boot stick; `toram` (LAW-04.4) is
@@ -421,6 +444,15 @@ and the QEMU gate stops masking them.
 - [ ] **B8.** QEMU gate: boot through firmware → UKI (C2); USB disk (C3); run
   probes as the `pyxis` uid too (F6).
 
+## Later
+
+- [ ] **R1. Memory on 4 GB PCs** (deferred by the owner 2026-12-12). With
+  `toram` the root copy holds ~0.8 GiB of RAM, and the RAM-backed areas may
+  grow to `run-pyxis-scratch` 2G + `/tmp` 1G + `/var/tmp` 1G + `/var/lib`
+  64M on top: more than a 4 GB PC has left once the kiosk runs, so a large
+  archive or media operation can run the machine out of memory (no swap,
+  LAW-02.1). Size the caps from total RAM, or lower them.
+
 ---
 
 ## Decisions still needed
@@ -477,7 +509,7 @@ and the QEMU gate stops masking them.
   the vault directory). Reword LAW-03.6 to say this. Importing from the PC's
   internal disks is **not** decided: ask the owner first (the laws forbid
   mounting internal storage read-write; read-only import needs its own
-  decision).
+  decision). **Decided 2026-12-12: no import from the PC's internal disks.**
   **Done 2026-12-12 (except import).** `scripts/make-stick.sh`, run on the
   owner's own OS, writes the image, checks it reads back, moves the GPT
   backup header to the end, appends a "Microsoft basic data" partition
@@ -498,6 +530,8 @@ and the QEMU gate stops masking them.
   vault into the vault directory) needs the LAW-03.4 write exposure, so it
   moves to F1. Import from internal disks: still the owner's decision.
 - **Read-write filesystem allowlist** for vault volumes (F1, LAW-03.4).
+  **Decided 2026-12-12: exFAT, FAT32 and ext4**, each only after it passes
+  the LAW-07.4 crash gate (power cut, stick pulled mid-write).
 - **Audio:** PipeWire through sysd (LAW-01.2) or no audio (M1).
 - **Image size vs. `toram`:** `toram` (C3) needs RAM for the whole root image.
   `gtk3` + `mpv` + `mesa` make it multiple GB. Options: a slimmer libmpv build,

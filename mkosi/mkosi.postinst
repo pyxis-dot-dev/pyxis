@@ -116,6 +116,29 @@ systemctl --root="${BUILDROOT}" mask \
     systemd-coredumpd.service \
     systemd-coredump-register.service
 
+# LAW-00.5 (C4): pyxisOS never writes the PC's TPM storage and never clears
+# the TPM. systemd-tpm2-setup makes a storage root key persistent (and
+# allocates NV indexes); systemd-tpm2-clear can wipe the TPM, and with it
+# another OS's BitLocker keys. systemd-creds works without them (it creates
+# a transient primary key when no persistent one exists).
+systemctl --root="${BUILDROOT}" mask \
+    systemd-tpm2-setup-early.service \
+    systemd-tpm2-setup.service \
+    systemd-tpm2-clear.service
+
+# LAW-00.5 (C4): the phrase is sealed through systemd's varlink Credentials
+# API, which takes no PCR list: the service's command line sets it. With the
+# signed PCR 11 policy (withKey tpm2_with_public_key) systemd binds no literal
+# PCR by default; --tpm2-pcrs=7 adds the Secure Boot state, so a look-alike
+# boot that replays PCR 11 still cannot unseal. Decryption reads the PCRs
+# from each sealed file, so this changes sealing only.
+install -d "${BUILDROOT}/usr/lib/systemd/system/systemd-creds@.service.d"
+cat >"${BUILDROOT}/usr/lib/systemd/system/systemd-creds@.service.d/10-pyxisos-pcr7.conf" <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=-systemd-creds --tpm2-pcrs=7
+UNIT
+
 # systemd-gpt-auto-generator is a generator binary, not a unit, so it cannot be
 # masked with systemctl. A /dev/null symlink in the generator search path
 # shadows it (belt and braces with systemd.gpt_auto=0 on the kernel command

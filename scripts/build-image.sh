@@ -27,6 +27,9 @@
 #   a workspace inside its BuildSources=..>,
 #   PYXIS_SB_KEY=<PEM private key>, PYXIS_SB_CERT=<PEM certificate>: the
 #   pyxisOS signing key pair. Both must live outside the repository.
+#   PYXIS_PCR_KEY=<PEM private key>, PYXIS_PCR_CERT=<PEM certificate>: the
+#   separate PCR-policy signing key pair (C4): signs the expected TPM PCR 11
+#   values into the UKI. Outside the repository, and not the Secure Boot key.
 
 set -euo pipefail
 
@@ -127,6 +130,30 @@ if [ "${signed}" -eq 1 ]; then
     fi
     log "signing with $(openssl x509 -in "${cert}" -noout -subject)"
 
+    # C4: the signed PCR 11 policy that seals the anti-evil-maid phrase.
+    pcr_key="${PYXIS_PCR_KEY:-}"
+    pcr_cert="${PYXIS_PCR_CERT:-}"
+    if [ -z "${pcr_key}" ] || [ -z "${pcr_cert}" ] || [ ! -r "${pcr_key}" ] || [ ! -r "${pcr_cert}" ]; then
+        log "PYXIS_PCR_KEY and PYXIS_PCR_CERT must name the readable PCR-policy signing"
+        log "key and certificate (PEM), or pass --unsigned for a development image."
+        exit 1
+    fi
+    pcr_key="$(realpath -- "${pcr_key}")"
+    pcr_cert="$(realpath -- "${pcr_cert}")"
+    case "${pcr_key}/" in
+        "${repo}"/*) log "refusing a PCR signing key inside the repository: ${pcr_key}"; exit 1 ;;
+    esac
+    pcr_pub="$(openssl pkey -in "${pcr_key}" -pubout | sha256sum)"
+    if [ "$(openssl x509 -in "${pcr_cert}" -noout -pubkey | sha256sum)" != "${pcr_pub}" ]; then
+        log "PYXIS_PCR_CERT does not belong to PYXIS_PCR_KEY"
+        exit 1
+    fi
+    if [ "${pcr_pub}" = "$(openssl pkey -in "${key}" -pubout | sha256sum)" ]; then
+        log "PYXIS_PCR_KEY is the Secure Boot key; C4 needs a separate key"
+        exit 1
+    fi
+    log "PCR policy signed with $(openssl x509 -in "${pcr_cert}" -noout -subject)"
+
     # Signed shim + MokManager, downloaded once into build/cache and verified
     # on every build.
     cache="${repo}/build/cache"
@@ -155,10 +182,12 @@ if [ "${signed}" -eq 1 ]; then
     install -d -m 0755 "${stage}/efi"
     openssl x509 -in "${cert}" -outform DER -out "${stage}/efi/ENROLL-pyxisOS-key.cer"
 
-    mkosi_args=(--secure-boot-key="${key}" --secure-boot-certificate="${cert}" "${mkosi_args[@]}")
+    mkosi_args=(--secure-boot-key="${key}" --secure-boot-certificate="${cert}"
+        --sign-expected-pcr=yes --sign-expected-pcr-key="${pcr_key}"
+        --sign-expected-pcr-certificate="${pcr_cert}" "${mkosi_args[@]}")
 else
     log "WARNING: --unsigned: no Secure Boot signing and no shim (never ship it)"
-    mkosi_args=(--secure-boot=no --shim-bootloader=none "${mkosi_args[@]}")
+    mkosi_args=(--secure-boot=no --shim-bootloader=none --sign-expected-pcr=no "${mkosi_args[@]}")
 fi
 
 # ---- 4. image --------------------------------------------------------------

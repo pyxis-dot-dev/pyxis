@@ -17,7 +17,7 @@ use crate::{
     boot, devices,
     error::{Error, Result},
     ipc::{Request, Response},
-    lockdown,
+    lockdown, phrase,
     session::Session,
     usb,
 };
@@ -64,6 +64,10 @@ impl Daemon {
                     secure_boot,
                     verified: secure_boot.verified(),
                 })
+            }
+            Request::PhraseShow { uuid, directory } => {
+                let (state, phrase) = phrase::show(uuid, directory).await?;
+                Ok(Response::Phrase { state, phrase })
             }
             Request::UsbStorageList => Ok(Response::UsbStorage {
                 devices: usb::list_storage().await?,

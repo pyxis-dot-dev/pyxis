@@ -17,6 +17,16 @@ systemctl --root="${BUILDROOT}" mask \
     systemd-confext-initrd.service \
     systemd-confext-sysroot.service
 
+# LAW-00.5 (C4): pyxisOS never writes the PC's TPM storage and never clears
+# the TPM. systemd-tpm2-setup makes a storage root key persistent (and
+# allocates NV indexes); systemd-tpm2-clear can wipe the TPM, and with it
+# another OS's BitLocker keys. systemd-creds works without them (it creates
+# a transient primary key when no persistent one exists).
+systemctl --root="${BUILDROOT}" mask \
+    systemd-tpm2-setup-early.service \
+    systemd-tpm2-setup.service \
+    systemd-tpm2-clear.service
+
 # LAW-04.4 / C3 toram: copy the root and verity partitions into RAM before
 # dm-verity opens them (systemd/initrd/pyxis-toram). The repository is bound
 # at $SRCDIR (BuildSources= reaches the default initrd too).
