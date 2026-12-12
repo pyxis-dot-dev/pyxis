@@ -57,6 +57,11 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@mount
 SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
+# B7: the only device node sysd opens is /dev/rfkill (LAW-05.3 step 6). It
+# only inspects /dev/sd* (stat), which this filter does not restrict; PID1
+# mounts, and systemd's Credentials service opens the TPM.
+DevicePolicy=closed
+DeviceAllow=/dev/rfkill w
 
 [Install]
 WantedBy=multi-user.target

@@ -10,20 +10,88 @@ rules:
       include:
         - "pyxis-sysd/**"
     message: >
-      LAW-01 Violation: Spawning shells or passing `-c` to Command in pyxis-sysd
-      is forbidden. Invoke exact binary paths with static argument arrays.
+      LAW-01.4 Violation: Spawning shells, exec()ing, or passing `-c` to
+      Command in pyxis-sysd is forbidden. Invoke exact binary paths with
+      static argument arrays, never a shell, and never a program path chosen at
+      runtime from a variable.
     pattern-either:
       - pattern: std::process::Command::new("sh")
       - pattern: std::process::Command::new("/bin/sh")
+      - pattern: std::process::Command::new("/usr/bin/sh")
       - pattern: std::process::Command::new("bash")
       - pattern: std::process::Command::new("/bin/bash")
+      - pattern: std::process::Command::new("/usr/bin/bash")
       - pattern: std::process::Command::new("dash")
+      - pattern: std::process::Command::new("/bin/dash")
+      - pattern: std::process::Command::new("/usr/bin/dash")
       - pattern: std::process::Command::new("zsh")
+      - pattern: std::process::Command::new("/bin/zsh")
+      - pattern: std::process::Command::new("/usr/bin/zsh")
       - pattern: tokio::process::Command::new("sh")
       - pattern: tokio::process::Command::new("/bin/sh")
+      - pattern: tokio::process::Command::new("/usr/bin/sh")
       - pattern: tokio::process::Command::new("bash")
       - pattern: tokio::process::Command::new("/bin/bash")
+      - pattern: tokio::process::Command::new("/usr/bin/bash")
+      - pattern: tokio::process::Command::new("dash")
+      - pattern: tokio::process::Command::new("/bin/dash")
+      - pattern: tokio::process::Command::new("/usr/bin/dash")
+      - pattern: tokio::process::Command::new("zsh")
+      - pattern: tokio::process::Command::new("/bin/zsh")
+      - pattern: tokio::process::Command::new("/usr/bin/zsh")
       - pattern: $CMD.arg("-c")
+      - pattern: $CMD.args(["-c", $...REST])
+      # A program that is not a string literal: the binary is chosen at
+      # runtime, which LAW-01.4 forbids (no user/IPC strings to Command).
+      - patterns:
+          - pattern: std::process::Command::new($PROG)
+          - metavariable-pattern:
+              metavariable: $PROG
+              patterns:
+                - pattern-not-regex: (?s)^\s*".*"\s*$
+      - patterns:
+          - pattern: tokio::process::Command::new($PROG)
+          - metavariable-pattern:
+              metavariable: $PROG
+              patterns:
+                - pattern-not-regex: (?s)^\s*".*"\s*$
+      # CommandExt::exec replaces the process image with a spawned binary.
+      - pattern: std::os::unix::process::CommandExt::exec($CMD)
+      - pattern: $CMD.exec()
+      # nix::unistd exec-family replaces the process image with a shell-able
+      # command, bypassing the "exact binary + static args" rule.
+      - pattern: nix::unistd::execv($...ARGS)
+      - pattern: nix::unistd::execve($...ARGS)
+      - pattern: nix::unistd::execvp($...ARGS)
+      - pattern: nix::unistd::execvpe($...ARGS)
+      - pattern: nix::unistd::fexecve($...ARGS)
+      - pattern: libc::execv($...ARGS)
+      - pattern: libc::execve($...ARGS)
+      - pattern: libc::execvp($...ARGS)
+      - pattern: libc::execvpe($...ARGS)
+
+  - id: pyxisos-sysd-ipc-taint-to-command
+    mode: taint
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/**"
+    message: >
+      LAW-01.4 Violation: IPC request data (deserialized from sysd.sock) must
+      never reach a process spawn. Pass request fields only to validated,
+      typed APIs; never to Command::new / .arg / .args.
+    pattern-sources:
+      - pattern: serde_json::from_slice::<Request>(...)
+      - pattern: serde_json::from_str::<Request>(...)
+      - pattern: $REQUEST.device
+      - pattern: $REQUEST.directory
+      - pattern: $REQUEST.uuid
+    pattern-sinks:
+      - pattern: std::process::Command::new($X)
+      - pattern: tokio::process::Command::new($X)
+      - pattern: $CMD.arg($X)
+      - pattern: $CMD.args($X)
 
   - id: pyxisos-sysd-broad-socket-permissions
     languages: [rust]
@@ -32,13 +100,40 @@ rules:
       include:
         - "pyxis-sysd/**"
     message: >
-      LAW-01 Violation: Unix socket permissions must be restricted to 0o660
-      (root:pyxis). World-readable or world-writable socket modes are forbidden.
-    patterns:
-      - pattern: Permissions::from_mode($MODE)
-      - metavariable-regex:
-          metavariable: $MODE
-          regex: "^0o?[0-7]{2}[1-7]$"
+      LAW-01.3 Violation: Unix socket permissions must be restricted to 0o660
+      (root:pyxis). World-readable or world-writable modes are forbidden,
+      including when the mode is spelled through a const (resolved by constant
+      propagation), with a leading zero (0o0666), via fs::Permissions /
+      std::fs::Permissions, set_mode() or an OpenOptions/DirBuilder .mode().
+      A socket-mode const (SOCKET_MODE, ...) must be exactly 0o660.
+    pattern-either:
+      # The original literal check, kept as is.
+      - patterns:
+          - pattern: Permissions::from_mode($MODE)
+          - metavariable-regex:
+              metavariable: $MODE
+              regex: "^0o?[0-7]{2}[1-7]$"
+      # Any spelling of a mode setter whose value (literal or resolved const)
+      # grants any "other" permission bit.
+      - patterns:
+          - pattern-either:
+              - pattern: Permissions::from_mode($MODE)
+              - pattern: $Q::Permissions::from_mode($MODE)
+              - pattern: $Q::$R::Permissions::from_mode($MODE)
+              - pattern: $PERMS.set_mode($MODE)
+              - pattern: $BUILDER.mode($MODE)
+          - metavariable-comparison:
+              metavariable: $MODE
+              comparison: $MODE & 0o7 != 0
+      # The socket-mode const itself must be 0o660 (B2: server.rs SOCKET_MODE).
+      - patterns:
+          - pattern: 'const $NAME: $TYPE = $MODE;'
+          - metavariable-regex:
+              metavariable: $NAME
+              regex: (?i)^.*SOCKET.*MODE.*$
+          - metavariable-comparison:
+              metavariable: $MODE
+              comparison: $MODE != 0o660
 
   # ============================================================================
   # UNSAFE MOUNTS & DEVICE PATH TRAVERSAL (pyxis-sysd Rust)
@@ -51,16 +146,19 @@ rules:
       include:
         - "pyxis-sysd/**"
     message: >
-      LAW-03 Violation: Every mount() call in pyxis-sysd must explicitly include
-      MS_NOEXEC, MS_NOSUID, and MS_NODEV flags.
+      LAW-03.3 Violation: Every mount() call in pyxis-sysd must explicitly
+      include MS_RDONLY, MS_NOEXEC, MS_NOSUID, and MS_NODEV flags. The only
+      read-write case is the LAW-03.4 vault staging path, and PID1 makes that
+      via a transient .mount unit (C1), never a local mount(2).
     patterns:
       - pattern-either:
           - pattern: nix::mount::mount($SRC, $TGT, $FS, $FLAGS, $DATA)
           - pattern: mount($SRC, $TGT, $FS, $FLAGS, $DATA)
-      - metavariable-pattern:
+          - pattern: libc::mount($SRC, $TGT, $FS, $FLAGS, $DATA)
+          - pattern: $Q::mount::mount($SRC, $TGT, $FS, $FLAGS, $DATA)
+      - metavariable-regex:
           metavariable: $FLAGS
-          patterns:
-            - pattern-not-regex: (?s).*MS_NOEXEC.*MS_NOSUID.*MS_NODEV.*|.*MS_NOEXEC.*MS_NODEV.*MS_NOSUID.*|.*MS_NOSUID.*MS_NOEXEC.*MS_NODEV.*|.*MS_NOSUID.*MS_NODEV.*MS_NOEXEC.*|.*MS_NODEV.*MS_NOEXEC.*MS_NOSUID.*|.*MS_NODEV.*MS_NOSUID.*MS_NOEXEC.*
+          regex: ^(?!(?=[\s\S]*\bMS_RDONLY\b)(?=[\s\S]*\bMS_NOEXEC\b)(?=[\s\S]*\bMS_NOSUID\b)(?=[\s\S]*\bMS_NODEV\b))[\s\S]*$
 
   - id: pyxisos-sysd-no-local-mount
     languages: [rust]
@@ -77,7 +175,66 @@ rules:
       - pattern: mount(...)
       - pattern: umount(...)
       - pattern: umount2(...)
+      - pattern: fsmount(...)
+      - pattern: move_mount(...)
+      - pattern: mount_setattr(...)
+      - pattern: open_tree(...)
+      - pattern: fsopen(...)
+      - pattern: fsconfig(...)
+      # Qualified spellings (libc::mount, rustix::mount::fsmount, ...).
+      - pattern: $Q::mount(...)
+      - pattern: $Q::umount(...)
+      - pattern: $Q::umount2(...)
+      - pattern: $Q::fsmount(...)
+      - pattern: $Q::move_mount(...)
+      - pattern: $Q::mount_setattr(...)
+      - pattern: $Q::open_tree(...)
+      - pattern: $Q::fsopen(...)
+      - pattern: $Q::fsconfig(...)
+      - pattern: libc::syscall(libc::SYS_mount, ...)
+      - pattern: libc::syscall(libc::SYS_umount2, ...)
+      - pattern: libc::syscall(libc::SYS_fsmount, ...)
+      - pattern: libc::syscall(libc::SYS_move_mount, ...)
+      - pattern: libc::syscall(libc::SYS_mount_setattr, ...)
+      - pattern-regex: (?m)^\s*use\s+(?:rustix|libc)::(?:mount\b|\{[^}]*\b(?:mount|umount2?|fsmount|move_mount|mount_setattr)\b)
       - pattern-regex: (?m)^\s*use\s+nix::(mount\b|\{[^}]*\bmount\b)
+
+  - id: pyxisos-sysd-no-mount-subprocess
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/**"
+    message: >
+      C1 / LAW-01.4 Violation: pyxis-sysd must not spawn the mount/umount
+      binaries. PID1 performs every mount over D-Bus (transient .mount units);
+      a mount(8)/umount(8) subprocess would act on sysd's private namespace,
+      invisible to the host and the UI.
+    pattern-either:
+      - pattern: std::process::Command::new("mount")
+      - pattern: std::process::Command::new("/usr/bin/mount")
+      - pattern: std::process::Command::new("/bin/mount")
+      - pattern: std::process::Command::new("umount")
+      - pattern: std::process::Command::new("/usr/bin/umount")
+      - pattern: std::process::Command::new("/bin/umount")
+      - pattern: std::process::Command::new("/usr/sbin/mount")
+      - pattern: std::process::Command::new("/usr/sbin/umount")
+      - pattern: std::process::Command::new("/sbin/mount")
+      - pattern: std::process::Command::new("/sbin/umount")
+      - pattern: std::process::Command::new("systemd-mount")
+      - pattern: std::process::Command::new("/usr/bin/systemd-mount")
+      - pattern: tokio::process::Command::new("mount")
+      - pattern: tokio::process::Command::new("/usr/bin/mount")
+      - pattern: tokio::process::Command::new("/bin/mount")
+      - pattern: tokio::process::Command::new("umount")
+      - pattern: tokio::process::Command::new("/usr/bin/umount")
+      - pattern: tokio::process::Command::new("/bin/umount")
+      - pattern: tokio::process::Command::new("/usr/sbin/mount")
+      - pattern: tokio::process::Command::new("/usr/sbin/umount")
+      - pattern: tokio::process::Command::new("/sbin/mount")
+      - pattern: tokio::process::Command::new("/sbin/umount")
+      - pattern: tokio::process::Command::new("systemd-mount")
+      - pattern: tokio::process::Command::new("/usr/bin/systemd-mount")
 
   - id: pyxisos-sysd-transient-mount-options
     languages: [rust]
@@ -123,17 +280,35 @@ rules:
     paths:
       include:
         - "pyxis-sysd/**"
+    # B4: constant propagation stays on (the default), so `const DEV_ROOT =
+    # "/dev"` is resolved too. devices.rs lists /dev itself instead of joining
+    # names onto it.
     message: >
-      LAW-03 Violation: Formatting dynamic /dev/ paths without canonicalizing
-      and checking S_IFBLK / prefix bounds risks symlink or `..` traversal.
-    patterns:
+      LAW-03.2 Violation: Building dynamic /dev/ paths (format!, Path::new,
+      PathBuf::from) risks symlink or `..` traversal. Canonicalize and check
+      S_IFBLK / prefix bounds before use.
+    # The old pattern-not-inside canonicalize guard was removed: in this
+    # semgrep version a block/function pattern-not-inside does not establish
+    # the "inside" relationship (only direct nesting like `bar(foo(x))`
+    # does), so the guard was a silent no-op. The rule now flags every
+    # literal /dev/ construction.
+    pattern-either:
       - pattern: format!("/dev/{}", $INPUT)
-      - pattern-not-inside: |
-          {
-            ...
-            std::fs::canonicalize(...)
-            ...
-          }
+      - pattern: Path::new("/dev").join($INPUT)
+      - pattern: Path::new("/dev/").join($INPUT)
+      - pattern: PathBuf::from("/dev").join($INPUT)
+      - pattern: PathBuf::from("/dev/").join($INPUT)
+      - pattern: $Q::Path::new("/dev").join($INPUT)
+      - pattern: $Q::PathBuf::from("/dev").join($INPUT)
+      - pattern: std::path::Path::new("/dev").join($INPUT)
+      - pattern: std::path::PathBuf::from("/dev").join($INPUT)
+      - patterns:
+          - pattern: $P.push($INPUT)
+          - pattern-inside: |
+              let mut $P = PathBuf::from("/dev");
+              ...
+      # format!("/dev/{x}"), format!("/dev/{}/{}", a, b), format!("/dev/disk/{x}"), ...
+      - pattern-regex: 'format!\s*\(\s*"/dev/[^"]*\{'
 
   # ============================================================================
   # SECRET & MEMORY LEAKS (pyxis-sysd Rust)
@@ -146,12 +321,27 @@ rules:
       include:
         - "pyxis-sysd/**"
     message: >
-      LAW-07 Violation: Do not #[derive(Debug)] on structs containing secrets,
-      passphrases, keys, or tokens. Implement fmt::Debug manually with redaction.
+      LAW-07.1 Violation: Do not #[derive(Debug)] on structs (named or tuple)
+      or enums holding secrets: a field of type Zeroizing/SecretString/
+      SecretBox, or a field/variant named passphrase/password/key/token/
+      secret/phrase. Implement fmt::Debug manually with redaction.
     # semgrep's Rust parser rejects `$...FIELDS` in struct field position
     # (PatternParseError), so the derive + secret-field check is a regex over
-    # the struct body instead of an AST pattern.
-    pattern-regex: '#\[derive\([^)]*\bDebug\b[^)]*\)\][^{;]*\{[^}]*(?i:\b(passphrase|password|secret|master_key|private_key|api_key|token)\b)[^}]*\}'
+    # the item body instead of an AST pattern. Three shapes are covered: the
+    # braced body (named struct or enum), the parenthesised body (tuple
+    # struct), and the field name. The item name itself is deliberately not
+    # scanned, and the `key`/`phrase` name keywords are anchored to a field or
+    # variant position (followed by `:`, `(`, `,` or `}`) so a doc comment
+    # such as "A phrase unsealed" does not trip the rule.
+    pattern-either:
+      # A secret field/variant name (the existing name-based check, unchanged).
+      - pattern-regex: '#\[derive\([^)]*\bDebug\b[^)]*\)\][^{;]*\{[^}]*(?i:\b(passphrase|password|secret|master_key|private_key|api_key|token)\b)[^}]*\}'
+      # A secret field type in a braced body (named struct or enum).
+      - pattern-regex: '#\[derive\([^)]*\bDebug\b[^)]*\)\][^{;]*\{[^}]*(?i:\b(zeroizing|secretstring|secretbox)\b)[^}]*\}'
+      # A secret field type in a parenthesised body (tuple struct).
+      - pattern-regex: '#\[derive\([^)]*\bDebug\b[^)]*\)\][^{;]*\([^)]*(?i:\b(zeroizing|secretstring|secretbox)\b)[^)]*\)'
+      # `key` / `phrase` field or variant names, anchored to avoid doc comments.
+      - pattern-regex: '#\[derive\([^)]*\bDebug\b[^)]*\)\][^{;]*\{[^}]*(?i:\b(key|phrase)\b)(?=\s*[:(,}])[^}]*\}'
 
   - id: pyxisos-sysd-secret-in-logs
     languages: [rust]
@@ -160,8 +350,9 @@ rules:
       include:
         - "pyxis-sysd/**"
     message: >
-      LAW-07 Violation: Potential secret or credential variable passed to a
-      logging or tracing macro.
+      LAW-07.2 Violation: Potential secret or credential variable passed to a
+      logging, tracing, printing (eprintln!/println!/print!/eprint!), dbg! or
+      format! macro. Secrets must never be formatted or emitted.
     patterns:
       - pattern-either:
           - pattern: tracing::trace!($...ARGS)
@@ -174,9 +365,23 @@ rules:
           - pattern: log::info!($...ARGS)
           - pattern: log::warn!($...ARGS)
           - pattern: log::error!($...ARGS)
+          - pattern: eprintln!($...ARGS)
+          - pattern: println!($...ARGS)
+          - pattern: print!($...ARGS)
+          - pattern: eprint!($...ARGS)
+          - pattern: dbg!($...ARGS)
+          - pattern: format!($...ARGS)
+          - pattern: panic!($...ARGS)
+          - pattern: trace!($...ARGS)
+          - pattern: debug!($...ARGS)
+          - pattern: info!($...ARGS)
+          - pattern: warn!($...ARGS)
+          - pattern: error!($...ARGS)
+      # metavariable-regex is anchored at the start, so the keyword is wrapped in .*
+      # to catch `info!("{}", secret)` as well as `info!(secret)`.
       - metavariable-regex:
           metavariable: $...ARGS
-          regex: (?i)\b(passphrase|password|secret|master_key|private_key|vault_key|token)\b
+          regex: (?is).*\b(passphrase|password|secret|master_key|private_key|vault_key|token)\b.*
 
   # ============================================================================
   # SYSTEMD UNIT HARDENING & UNSAFE MOUNTS (*.service, *.mount)
@@ -215,11 +420,18 @@ rules:
     paths:
       include:
         - "*.service"
+        - "*.socket"
+        - "**/*.service.d/*.conf"
+        - "**/*.socket.d/*.conf"
+        - "**/*.mount.d/*.conf"
+        - "**/mkosi.extra/etc/systemd/system/**"
     message: >
       LAW-06 Violation: Explicit weakening of systemd sandboxing directives
       (NoNewPrivileges=no, ProtectSystem=false/off, MemoryDenyWriteExecute=no, or
       unbounded CAP_ALL) is forbidden.
-    pattern-regex: (?m)^(NoNewPrivileges\s*=\s*(no|false|0)|ProtectSystem\s*=\s*(no|false|off)|ProtectHome\s*=\s*(no|false|0)|PrivateTmp\s*=\s*(no|false|0)|MemoryDenyWriteExecute\s*=\s*(no|false|0)|CapabilityBoundingSet\s*=\s*~?\s*)\s*$
+    # `CapabilityBoundingSet=` (empty) is the empty set, the strictest value;
+    # `CapabilityBoundingSet=~` (deny nothing) is the unbounded one.
+    pattern-regex: (?m)^(NoNewPrivileges\s*=\s*(no|false|0)|ProtectSystem\s*=\s*(no|false|off)|ProtectHome\s*=\s*(no|false|0)|PrivateTmp\s*=\s*(no|false|0)|MemoryDenyWriteExecute\s*=\s*(no|false|0)|CapabilityBoundingSet\s*=\s*~\s*)\s*$
 
   - id: pyxisos-systemd-sysd-mount-syscalls
     languages: [generic]
@@ -271,6 +483,10 @@ rules:
     paths:
       include:
         - "*.mount"
+        - "**/*.service.d/*.conf"
+        - "**/*.socket.d/*.conf"
+        - "**/*.mount.d/*.conf"
+        - "**/mkosi.extra/etc/systemd/system/**"
     message: >
       LAW-02 / LAW-03 Violation: Systemd .mount units must enforce noexec,
       nosuid, and nodev in Options=.
@@ -284,3 +500,84 @@ rules:
       - patterns:
           - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Mount\]\s*$))[\s\S]*\z'
           - pattern-not-regex: (?m)^Options\s*=.*\bnodev\b
+
+  - id: pyxisos-systemd-capability-deny-list
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.service"
+        - "*.socket"
+        - "**/*.service.d/*.conf"
+        - "**/*.socket.d/*.conf"
+        - "**/*.mount.d/*.conf"
+        - "**/mkosi.extra/etc/systemd/system/**"
+    message: >
+      LAW-06 Violation: CapabilityBoundingSet must be an allow-list of exactly
+      the capabilities the unit needs. A deny-list
+      (CapabilityBoundingSet=~CAP_...) is forbidden: it lets every capability
+      not named through, including any a future kernel adds.
+    # Any "~" form, including a bare "CapabilityBoundingSet=~" (deny nothing).
+    pattern-regex: (?m)^CapabilityBoundingSet[ \t]*=[ \t]*~
+
+  - id: pyxisos-systemd-execstart-shell
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.service"
+        - "*.socket"
+        - "**/*.service.d/*.conf"
+        - "**/*.socket.d/*.conf"
+        - "**/*.mount.d/*.conf"
+        - "**/mkosi.extra/etc/systemd/system/**"
+    message: >
+      LAW-01.4 Violation: Exec*= lines must run a fixed binary, never a shell
+      (/bin/sh -c, bash -c, ...). A shell turns the unit into an injection and
+      privilege surface; invoke the exact binary with static arguments instead.
+    # Every Exec*= line (ExecStart, ExecStartPre/Post, ExecStop, ExecReload,
+    # ExecCondition), any shell spelled bare or by path, any -c spelling.
+    # The shell may follow "=", the systemd prefixes (@-:+!), a "/" or a space.
+    pattern-regex: (?m)^Exec[A-Za-z]*[ \t]*=(?:[^\n]*[ \t/])?[-@:+!]*(?:sh|bash|dash|zsh|ksh|mksh|ash|busybox[ \t]+sh)[ \t]+-[A-Za-z]*c\b
+
+  - id: pyxisos-systemd-mount-options-undo
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.mount"
+        - "**/*.service.d/*.conf"
+        - "**/*.socket.d/*.conf"
+        - "**/*.mount.d/*.conf"
+        - "**/mkosi.extra/etc/systemd/system/**"
+    message: >
+      LAW-02 / LAW-03 Violation: Options= must keep noexec, nosuid and nodev.
+      A bare exec/suid/dev token (e.g. Options=noexec,exec) re-enables the
+      behavior the trailing noexec/nosuid/nodev turned off, because the last
+      occurrence of an option wins.
+    # A comma-separated token that is exactly exec/suid/dev (or rw-style
+    # "defaults", which implies all three).
+    pattern-regex: (?m)^Options\s*=(?:[^\n]*,)?\s*(?:exec|suid|dev|defaults)\s*(?:,|$)
+
+  - id: pyxisos-systemd-required-confinement
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*pyxis-ui*.service"
+        - "*pyxis-sysd*.service"
+    message: >
+      LAW-06 Violation (B7): pyxis-ui.service and pyxis-sysd.service must each
+      set CapabilityBoundingSet= (an allow-list; empty for the UI),
+      SystemCallFilter= (an allow-list, not only ~deny entries) and
+      DevicePolicy= closed or strict.
+    pattern-either:
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^CapabilityBoundingSet\s*=
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^SystemCallFilter\s*=\s*[^~\s]
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^DevicePolicy\s*=\s*(closed|strict)\s*$

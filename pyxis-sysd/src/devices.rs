@@ -1,6 +1,6 @@
 use std::{
     fs::{self, Metadata},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -232,23 +232,26 @@ fn public_device(device: &ValidatedDevice) -> Result<RemovableDevice> {
 }
 
 fn list_blocking() -> Result<Vec<RemovableDevice>> {
-    let entries =
-        fs::read_dir(SYSFS_BLOCK_ROOT).map_err(|_| Error::io("cannot list sysfs block devices"))?;
+    // B4: list /dev itself, so each path comes from the directory entry and
+    // no /dev path is built from a name; inspect_device re-checks it anyway.
+    let entries = fs::read_dir(DEV_ROOT).map_err(|_| Error::io("cannot list block devices"))?;
     let mut devices = Vec::new();
     for entry in entries {
         let Ok(entry) = entry else {
             continue;
         };
+        if !entry.file_type().is_ok_and(|kind| kind.is_block_device()) {
+            continue;
+        }
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
         if !valid_component(&name, 255) {
             continue;
         }
-        let requested = Path::new(DEV_ROOT)
-            .join(name)
-            .to_string_lossy()
-            .into_owned();
+        let Ok(requested) = entry.path().into_os_string().into_string() else {
+            continue;
+        };
         let Ok(device) = inspect_device(&requested) else {
             continue;
         };
