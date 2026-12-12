@@ -8,10 +8,17 @@
     clippy::dbg_macro
 )]
 
-//! Privileged broker for pyxisOS (LAW-01).
-//!
-//! All privileged operations must flow through this daemon. The crate-level
-//! attributes above are part of the security floor: no `unsafe`, and no
-//! panicking/placeholder helpers in a process that runs as root.
+//! Process entry point for the privileged pyxisOS broker.
 
-fn main() {}
+use std::process::ExitCode;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match pyxis_sysd::run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pyxis-sysd: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,17 @@
+# pyxisOS systemd unit enablement policy.
+#
+# mkosi runs `systemctl --root … preset-all` AFTER mkosi.postinst. With no
+# preset policy the systemd default is "disable", which silently removes
+# every Wants symlink the postinst just created — so the scratch/tmp mounts
+# (LAW-02.2), nftables default-drop (LAW-05.1), the privileged broker and the
+# kiosk UI (LAW-01) never actually start in the shipped image. This preset
+# pins them to enabled so the preset pass reinforces the postinst instead of
+# undoing it.
+enable pyxis-sysd.service
+enable pyxis-ui.service
+enable run-pyxis-scratch.mount
+enable tmp.mount
+enable var-tmp.mount
+enable nftables.service
+enable usbguard.service
+enable iwd.service

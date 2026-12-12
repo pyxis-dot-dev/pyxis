@@ -1,0 +1,1947 @@
+#!/usr/bin/env python3
+"""pyxisOS QEMU/OVMF runtime verification gate (pyxisOS/laws.md LAW-07.3).
+
+Boots the built pyxisOS disk image under QEMU with OVMF (UEFI) and asserts
+the runtime security invariants that cannot be checked statically:
+
+    1. zero swap and no zram device                    (LAW-02.1)
+    2. /run/pyxis/scratch tmpfs nosuid,nodev,noexec   (LAW-02.2)
+    3. nftables default-drop + air-gapped egress       (LAW-05.1)
+    4. SIGSEGV crash leaves zero coredumps            (LAW-02.4)
+    5. 1-byte dm-verity tamper halts boot, no shell   (LAW-04.3)
+    6. the kiosk stack actually runs: pyxis-sysd and   (LAW-01, S1.1-S1.3)
+       pyxis-ui active without restarts, sysd.sock root:pyxis 0660, the UI
+       running as the pyxis user
+
+How the guest is driven
+-----------------------
+The shipped image is a sealed appliance: no serial console in the UKI command
+line, no getty on ttyS0, root account locked, emergency/rescue masked.  So the
+verifier extracts the kernel, initrd and command line straight out of the
+image's own UKI (the .linux/.initrd/.cmdline PE sections, which include the
+dm-verity roothash), then boots that exact boot chain in QEMU via OVMF using
+QEMU's UEFI direct-kernel boot (fw_cfg).  Only observability arguments are
+appended to the command line:
+
+    console=ttyS0,115200 systemd.debug_shell=ttyS0 systemd.mask=serial-getty@ttyS0.service
+
+which gives the harness a root shell on the serial console to run the probe
+commands.  The debug shell is detected passively (its prompt and systemd's
+OSC 3008 telemetry) because sending serial input while OVMF hands control to
+the fw_cfg kernel empirically freezes the boot; input is only sent once the
+shell is provably up.  Nothing else changes: the root filesystem is still the
+dm-verity protected EROFS partition from the disk image under test, so every
+runtime assertion measures the shipped system.  The debug shell exists only
+in the harness boot; it is not part of the shipped cmdline.
+
+pyxis-ui.service and pyxis-sysd.service run normally during the probe boot:
+scripts/build-image.sh packages both binaries, and test 6 fails if either is
+missing, inactive or restarting.  A virtio GPU is attached so cage has a DRM
+device.  --allow-missing-ui turns the UI checks into warnings for a sysd-only
+development image (scripts/build-image.sh --without-ui); --mask-services
+restores the old masking and skips test 6 (debugging only).
+
+The tamper test boots a copy of the image with one byte flipped inside the
+root EROFS partition (offset 1024+64, inside the first 4 KiB block = the first
+dm-verity Merkle leaf, which is always read at mount time; the offset avoids
+the EROFS magic so the failure is attributable to verity, not to a garbage
+superblock).  Pass criteria: kernel starts, but no userspace and no shell is
+ever reached (fail-closed, LAW-04.3), with dm-verity failure evidence logged.
+
+Air-gapped egress proof: the probe boot attaches a QEMU slirp NIC and the
+harness deliberately configures a static address/route via systemd-networkd
+inside the guest -- with the LAW-05.1 default-drop OUTPUT policy a TCP
+connect to the virtual gateway must time out (packets silently dropped); a
+successful or refused connection means packets left the host and the law is
+violated.
+
+Exit codes: 0 = all assertions passed (warnings allowed), 1 = at least one
+assertion failed, 2 = environment/harness error (missing tools, unusable
+image, parser self-test failure).
+
+Examples:
+    scripts/verify-qemu.py                     # find mkosi/image.raw, run all
+    scripts/verify-qemu.py --self-test         # parser unit tests, no image
+    scripts/verify-qemu.py --tests tamper      # only the dm-verity tamper test
+    scripts/verify-qemu.py --uki path/to/uki.efi --image path/to/image.raw
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+
+SECTOR = 512
+
+# GPT type GUID for the EFI System Partition.
+ESP_TYPE_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+
+# Filesystem superblock magics used to find the dm-verity *data* partition.
+EROFS_MAGIC_OFFSET = 1024
+EROFS_MAGIC = 0xE0F5E1E2  # little-endian on disk
+SQUASHFS_MAGIC_LE = b"hsqs"
+SQUASHFS_MAGIC_BE = b"sqsh"
+
+# Byte flipped in the root partition for the tamper test: 64 bytes into the
+# EROFS superblock (inside verity data block 0, away from the magic/checksum).
+TAMPER_OFFSET = EROFS_MAGIC_OFFSET + 64
+TAMPER_XOR = 0x5A  # XOR with any nonzero mask always changes the byte
+
+ANSI_RE = re.compile(
+    rb"\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+# Observability-only additions to the shipped UKI command line.
+# The serial getty that getty-generator would start on ttyS0 is masked so the
+# debug shell is the sole reader of the serial console.
+APPEND_ARGS = ("console=ttyS0,115200 systemd.debug_shell=ttyS0 "
+               "systemd.mask=serial-getty@ttyS0.service")
+# The kiosk stack units. Masked only with --mask-services (debugging aid);
+# test 6 asserts they run.
+STACK_UNITS = ("pyxis-ui.service", "pyxis-sysd.service")
+
+# OVMF firmware autodetection.  The pyxisOS UKI is currently unsigned, so the
+# non-Secure-Boot code firmware is preferred.
+OVMF_CODE_CANDIDATES = [
+    "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+    "/usr/share/edk2/x64/OVMF_CODE_4M.fd",
+    "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "/usr/share/edk2/x64/OVMF_CODE.fd",
+    "/usr/share/OVMF/OVMF_CODE.fd",
+    "/usr/share/ovmf/OVMF_CODE.fd",
+    "/usr/share/qemu/OVMF_CODE.fd",
+    "/usr/share/qemu/edk2-x86_64-code.fd",
+]
+OVMF_VARS_CANDIDATES = [
+    "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+    "/usr/share/edk2/x64/OVMF_VARS_4M.fd",
+    "/usr/share/OVMF/OVMF_VARS_4M.fd",
+    "/usr/share/edk2/x64/OVMF_VARS.fd",
+    "/usr/share/OVMF/OVMF_VARS.fd",
+    "/usr/share/ovmf/OVMF_VARS.fd",
+    "/usr/share/qemu/OVMF_VARS.fd",
+    "/usr/share/qemu/edk2-x86_64-vars.fd",
+]
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def die_env(msg: str) -> "NoReturn":  # type: ignore[valid-type]
+    log(f"error: {msg}")
+    log("This is an environment/harness problem, not an image test failure.")
+    sys.exit(2)
+
+
+# --------------------------------------------------------------------------
+# Result collection
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Check:
+    group: str
+    name: str
+    law: str
+    ok: bool
+    detail: str
+    warn: bool = False
+
+
+@dataclass
+class Report:
+    checks: list[Check] = field(default_factory=list)
+
+    def add(self, group: str, name: str, law: str, ok: bool, detail: str,
+            warn: bool = False) -> bool:
+        self.checks.append(Check(group, name, law, ok, detail, warn))
+        tag = "WARN" if (warn and ok) else ("PASS" if ok else "FAIL")
+        log(f"  [{tag}] {name}: {detail}  ({law})")
+        return ok
+
+    def info(self, group: str, name: str, law: str, detail: str) -> None:
+        log(f"  [info] {name}: {detail}  ({law})")
+
+    def summary(self) -> int:
+        failed = [c for c in self.checks if not c.ok]
+        warns = [c for c in self.checks if c.ok and c.warn]
+        for c in failed:
+            log(f"FAILED: {c.group}/{c.name}: {c.detail} ({c.law})")
+        log("")
+        log(f"pyxisOS QEMU/OVMF verification: "
+            f"{len(self.checks) - len(failed)} passed, {len(failed)} failed, "
+            f"{len(warns)} warning(s)")
+        return 1 if failed else 0
+
+
+# --------------------------------------------------------------------------
+# GPT parsing
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Partition:
+    index: int
+    type_guid: str
+    unique_guid: str
+    first_lba: int
+    last_lba: int
+    attrs: int
+    name: str
+
+    @property
+    def offset(self) -> int:
+        return self.first_lba * SECTOR
+
+    @property
+    def size(self) -> int:
+        return (self.last_lba - self.first_lba + 1) * SECTOR
+
+
+def _canonical_guid(raw: bytes) -> str:
+    time_low, time_mid, ver = struct.unpack_from("<IHH", raw, 0)
+    return (f"{time_low:08x}-{time_mid:04x}-{ver:04x}-"
+            f"{raw[8:10].hex()}-{raw[10:16].hex()}")
+
+
+def parse_gpt(f) -> list[Partition]:
+    """Parse the GPT partition table of a raw disk image (512-byte sectors)."""
+    f.seek(SECTOR)
+    header = f.read(SECTOR)
+    if len(header) < 92 or header[:8] != b"EFI PART":
+        raise ValueError("no GPT partition table found (is this a raw disk image?)")
+    entry_lba = struct.unpack_from("<Q", header, 72)[0]
+    num_entries = struct.unpack_from("<I", header, 80)[0]
+    entry_size = struct.unpack_from("<I", header, 84)[0]
+    if entry_size < 128 or entry_size > 1024:
+        raise ValueError(f"implausible GPT entry size {entry_size}")
+    f.seek(entry_lba * SECTOR)
+    blob = f.read(num_entries * entry_size)
+    parts = []
+    for i in range(num_entries):
+        e = blob[i * entry_size:(i + 1) * entry_size]
+        if len(e) < 128 or e[0:16] == b"\x00" * 16:
+            continue
+        name = e[56:128].decode("utf-16le", errors="replace").rstrip("\x00")
+        parts.append(Partition(
+            index=i,
+            type_guid=_canonical_guid(e[0:16]),
+            unique_guid=_canonical_guid(e[16:32]),
+            first_lba=struct.unpack_from("<Q", e, 32)[0],
+            last_lba=struct.unpack_from("<Q", e, 40)[0],
+            attrs=struct.unpack_from("<Q", e, 48)[0],
+            name=name,
+        ))
+    if not parts:
+        raise ValueError("GPT contains no partitions")
+    return parts
+
+
+def detect_root_image(f, part: Partition) -> str:
+    """Return 'erofs'/'squashfs' if the partition holds such a root image."""
+    f.seek(part.offset + EROFS_MAGIC_OFFSET)
+    word = f.read(4)
+    if len(word) == 4 and struct.unpack("<I", word)[0] == EROFS_MAGIC:
+        return "erofs"
+    f.seek(part.offset)
+    magic = f.read(4)
+    if magic in (SQUASHFS_MAGIC_LE, SQUASHFS_MAGIC_BE):
+        return "squashfs"
+    return ""
+
+
+# --------------------------------------------------------------------------
+# Read-only FAT12/16/32 parser (used to pull UKIs out of the ESP)
+# --------------------------------------------------------------------------
+
+
+class FatError(Exception):
+    pass
+
+
+class FatFs:
+    """Minimal read-only FAT filesystem over a byte offset in a file."""
+
+    def __init__(self, f, offset: int):
+        self.f = f
+        self.off = offset
+        f.seek(offset)
+        bpb = f.read(512)
+        if len(bpb) < 512:
+            raise FatError("short BPB")
+        self.bps = struct.unpack_from("<H", bpb, 11)[0]
+        self.spc = bpb[13]
+        self.reserved = struct.unpack_from("<H", bpb, 14)[0]
+        self.nfats = bpb[16]
+        self.root_entries = struct.unpack_from("<H", bpb, 17)[0]
+        tot16 = struct.unpack_from("<H", bpb, 19)[0]
+        self.fatsz16 = struct.unpack_from("<H", bpb, 22)[0]
+        self.tot32 = struct.unpack_from("<I", bpb, 32)[0]
+        self.fatsz32 = struct.unpack_from("<I", bpb, 36)[0]
+        self.root_cluster = struct.unpack_from("<I", bpb, 44)[0]
+        if self.bps not in (512, 1024, 2048, 4096) or self.spc < 1:
+            raise FatError("implausible BPB (not a FAT filesystem?)")
+        self.total = tot16 or self.tot32
+        self.fatsz = self.fatsz16 or self.fatsz32
+        if self.total == 0 or self.fatsz == 0:
+            raise FatError("degenerate FAT geometry")
+        root_dir_sectors = ((self.root_entries * 32) + self.bps - 1) // self.bps
+        first_data = self.reserved + self.nfats * self.fatsz + root_dir_sectors
+        data_sectors = self.total - first_data
+        if data_sectors <= 0:
+            raise FatError("degenerate FAT geometry")
+        self.clusters = data_sectors // self.spc
+        if self.clusters >= 65525:
+            self.fat_type = 32
+        elif self.clusters >= 4085:
+            self.fat_type = 16
+        else:
+            self.fat_type = 12
+        self.fat_off = offset + self.reserved * self.bps
+        self.root_off = offset + (self.reserved + self.nfats * self.fatsz) * self.bps
+        self.data_off = offset + first_data * self.bps
+
+    # -- FAT chain ---------------------------------------------------------
+
+    def _next(self, c: int) -> int:
+        f = self.f
+        if self.fat_type == 32:
+            f.seek(self.fat_off + c * 4)
+            e = f.read(4)
+            if len(e) < 4:
+                raise FatError("short FAT read")
+            return struct.unpack("<I", e)[0] & 0x0FFFFFFF
+        if self.fat_type == 16:
+            f.seek(self.fat_off + c * 2)
+            e = f.read(2)
+            if len(e) < 2:
+                raise FatError("short FAT read")
+            return struct.unpack("<H", e)[0]
+        # FAT12: entries straddle byte boundaries.
+        f.seek(self.fat_off + (c * 3) // 2)
+        e = f.read(2)
+        if len(e) < 2:
+            raise FatError("short FAT read")
+        v = struct.unpack("<H", e)[0]
+        return (v >> 4) if (c & 1) else (v & 0x0FFF)
+
+    def _is_eoc(self, c: int) -> bool:
+        if self.fat_type == 32:
+            return c >= 0x0FFFFFF8
+        if self.fat_type == 16:
+            return c >= 0xFFF8
+        return c >= 0xFF8
+
+    def _chain(self, c: int, cap: int = 1_000_000) -> list[int]:
+        # The FAT entry of a listed cluster points to the *next* cluster; the
+        # start cluster itself is always part of the chain even if its entry
+        # is already end-of-chain (e.g. a one-cluster file or the FAT32 root).
+        out, seen = [], set()
+        cur = c
+        while cur >= 2 and cur not in seen and len(out) < cap:
+            seen.add(cur)
+            out.append(cur)
+            nxt = self._next(cur)
+            if self._is_eoc(nxt):
+                break
+            cur = nxt
+        if len(out) >= cap:
+            raise FatError("FAT cluster chain too long")
+        return out
+
+    def _cluster(self, c: int) -> bytes:
+        self.f.seek(self.data_off + (c - 2) * self.spc * self.bps)
+        data = self.f.read(self.spc * self.bps)
+        if len(data) < self.spc * self.bps:
+            raise FatError("short cluster read")
+        return data
+
+    # -- directories -------------------------------------------------------
+
+    def _read_dir_blob(self, handle) -> bytes:
+        """handle: ('root',) for the root dir, ('cl', n) for a dir cluster."""
+        kind = handle[0]
+        if kind == "root":
+            if self.fat_type == 32:
+                chunks = [self._cluster(c) for c in self._chain(self.root_cluster)]
+                return b"".join(chunks)
+            n = self.root_entries * 32
+            self.f.seek(self.root_off)
+            blob = self.f.read(n)
+            if len(blob) < n:
+                raise FatError("short root directory read")
+            return blob
+        return b"".join(self._cluster(c) for c in self._chain(handle[1]))
+
+    def _entries(self, handle) -> list[dict]:
+        blob = self._read_dir_blob(handle)
+        out, lfn = [], {}
+        for i in range(0, len(blob), 32):
+            e = blob[i:i + 32]
+            if len(e) < 32:
+                break
+            if e[0] == 0x00:
+                break
+            if e[0] == 0xE5:
+                lfn.clear()
+                continue
+            attr = e[11]
+            if attr == 0x0F:  # long-file-name fragment
+                seq = e[0] & 0x1F
+                raw = e[1:11] + e[14:26] + e[28:32]
+                try:
+                    txt = raw.decode("utf-16le").rstrip("\uffff\x00")
+                except UnicodeDecodeError:
+                    txt = ""
+                lfn[seq] = txt
+                continue
+            if attr & 0x08:  # volume label
+                lfn.clear()
+                continue
+            if lfn:
+                name = "".join(lfn[k] for k in sorted(lfn) if k in lfn)
+                lfn.clear()
+            else:
+                base = e[0:8].decode("latin-1").rstrip()
+                ext = e[8:11].decode("latin-1").rstrip()
+                name = f"{base}.{ext}" if ext else base
+            cluster = struct.unpack_from("<H", e, 26)[0]
+            if self.fat_type == 32:
+                cluster |= struct.unpack_from("<H", e, 20)[0] << 16
+            out.append({
+                "name": name,
+                "dir": bool(attr & 0x10),
+                "cluster": cluster,
+                "size": struct.unpack_from("<I", e, 28)[0],
+            })
+        return out
+
+    def _handle_for(self, entry: dict):
+        if self.fat_type == 32:
+            return ("cl", entry["cluster"])
+        return ("cl", entry["cluster"])
+
+    def listdir(self, path: str) -> list[dict]:
+        handle = ("root",)
+        comps = [c for c in path.replace("\\", "/").split("/") if c]
+        for comp in comps:
+            match = next((e for e in self._entries(handle)
+                          if e["name"].lower() == comp.lower() and e["dir"]), None)
+            if match is None:
+                raise FatError(f"no such directory: {path}")
+            handle = self._handle_for(match)
+        return self._entries(handle)
+
+    def read_file(self, path: str) -> bytes:
+        comps = [c for c in path.replace("\\", "/").split("/") if c]
+        if not comps:
+            raise FatError("path is a directory")
+        handle = ("root",)
+        for comp in comps[:-1]:
+            match = next((e for e in self._entries(handle)
+                          if e["name"].lower() == comp.lower() and e["dir"]), None)
+            if match is None:
+                raise FatError(f"no such directory component: {comp}")
+            handle = self._handle_for(match)
+        leaf = next((e for e in self._entries(handle)
+                     if e["name"].lower() == comps[-1].lower() and not e["dir"]), None)
+        if leaf is None:
+            raise FatError(f"no such file: {path}")
+        if leaf["size"] == 0:
+            return b""
+        chunks = [self._cluster(c) for c in self._chain(leaf["cluster"])]
+        return b"".join(chunks)[:leaf["size"]]
+
+
+def scan_esp_ukis(f, esp: Partition) -> list[str]:
+    """Recursively list *.efi files on the ESP that look like UKIs."""
+    fat = FatFs(f, esp.offset)
+    found = []
+
+    def walk(handle_path: str, handle) -> None:
+        for e in fat._entries(handle):
+            child = f"{handle_path}/{e['name']}"
+            if e["dir"]:
+                walk(child, fat._handle_for(e))
+            elif e["name"].lower().endswith(".efi"):
+                found.append(child)
+
+    walk("", ("root",))
+    ukis = []
+    for p in found:
+        try:
+            data = fat.read_file(p)
+        except FatError:
+            continue
+        try:
+            if ".linux" in pe_section_table(data):
+                ukis.append(p)
+        except ValueError:
+            continue
+    # Deterministic preference: the removable-media path, then EFI/Linux/*.
+    def rank(p: str) -> tuple[int, str]:
+        low = p.lower()
+        if low.endswith("/efi/boot/bootx64.efi"):
+            return (0, low)
+        if "/efi/linux/" in low:
+            return (1, low)
+        return (2, low)
+    return sorted(ukis, key=rank)
+
+
+# --------------------------------------------------------------------------
+# PE section extraction (UKIs are PE files: .linux/.initrd/.cmdline/...)
+# --------------------------------------------------------------------------
+
+
+def pe_section_table(data: bytes) -> list[str]:
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError("not a PE file (no MZ header)")
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 > len(data) or data[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+        raise ValueError("not a PE file (bad PE signature)")
+    nsections = struct.unpack_from("<H", data, e_lfanew + 6)[0]
+    opt_size = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+    table = e_lfanew + 24 + opt_size
+    if table + nsections * 40 > len(data):
+        raise ValueError("truncated PE section table")
+    names = []
+    for i in range(nsections):
+        e = data[table + i * 40:table + i * 40 + 40]
+        names.append(e[0:8].rstrip(b"\x00").decode("latin-1"))
+    return names
+
+
+def pe_sections(data: bytes) -> dict[str, bytes]:
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError("not a PE file (no MZ header)")
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 > len(data) or data[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+        raise ValueError("not a PE file (bad PE signature)")
+    nsections = struct.unpack_from("<H", data, e_lfanew + 6)[0]
+    opt_size = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+    table = e_lfanew + 24 + opt_size
+    if table + nsections * 40 > len(data):
+        raise ValueError("truncated PE section table")
+    out = {}
+    for i in range(nsections):
+        e = data[table + i * 40:table + i * 40 + 40]
+        name = e[0:8].rstrip(b"\x00").decode("latin-1")
+        vsize = struct.unpack_from("<I", e, 8)[0]
+        rawsz = struct.unpack_from("<I", e, 16)[0]
+        rawptr = struct.unpack_from("<I", e, 20)[0]
+        n = min(vsize, rawsz) if 0 < vsize <= rawsz else rawsz
+        if rawptr + n > len(data):
+            n = max(0, len(data) - rawptr)
+        out[name] = data[rawptr:rawptr + n]
+    return out
+
+
+def ukify_sections(data: bytes) -> dict[str, bytes]:
+    """Extract UKI sections, trimming NUL padding from text sections."""
+    secs = pe_sections(data)
+    for key in (".cmdline", ".uname", ".osrel"):
+        if key in secs:
+            secs[key] = secs[key].rstrip(b"\x00")
+    return secs
+
+
+# --------------------------------------------------------------------------
+# Serial console driver (QEMU chardev unix socket)
+# --------------------------------------------------------------------------
+
+
+class SerialConsole:
+    def __init__(self, sock_path: str, connect_timeout: float = 30.0):
+        deadline = time.monotonic() + connect_timeout
+        last_err = None
+        while True:
+            try:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.connect(sock_path)
+                break
+            except OSError as e:
+                last_err = e
+                self.sock.close()
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"cannot connect to serial socket: {last_err}")
+                time.sleep(0.25)
+        self.sock.setblocking(False)
+        self.buf = bytearray()
+        self.lock = threading.Lock()
+        self.data_evt = threading.Event()
+        self.closed = False
+        self.reader = threading.Thread(target=self._read_loop, daemon=True)
+        self.reader.start()
+
+    def _read_loop(self) -> None:
+        while not self.closed:
+            try:
+                chunk = self.sock.recv(65536)
+            except BlockingIOError:
+                time.sleep(0.02)
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            with self.lock:
+                self.buf += chunk
+            self.data_evt.set()
+
+    def send(self, text: str) -> None:
+        self.sock.sendall(text.encode("utf-8", "replace"))
+
+    def send_paced(self, text: str, line_delay: float = 0.12) -> None:
+        """Send a script line by line: a bulk write into the emulated UART
+        corrupts tty input (doubled/dropped characters) while the shell is
+        still executing earlier lines of the paste."""
+        for line in text.splitlines():
+            self.sock.sendall(line.encode("utf-8", "replace") + b"\n")
+            time.sleep(line_delay)
+
+    def expect(self, pattern: re.Pattern, timeout: float,
+               from_pos: int = 0) -> tuple[int, "re.Match"]:
+        """Wait until `pattern` matches the transcript at/after from_pos.
+
+        Returns (end_position_of_match, match). Raises TimeoutError.
+        """
+        deadline = time.monotonic() + timeout
+        pos = from_pos
+        while True:
+            with self.lock:
+                m = pattern.search(self.buf, pos)
+                if m:
+                    return m.end(), m
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"timed out waiting for {pattern.pattern!r}")
+            self.data_evt.wait(0.5)
+            self.data_evt.clear()
+
+    def clean(self) -> bytes:
+        with self.lock:
+            return ANSI_RE.sub(b"", bytes(self.buf))
+
+    def raw(self) -> bytes:
+        with self.lock:
+            return bytes(self.buf)
+
+    def close(self) -> None:
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# QEMU / OVMF plumbing
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class VMSpec:
+    image: str
+    kernel: str
+    initrd: str
+    append: str
+    ovmf_code: str
+    ovmf_vars: str
+    workdir: str
+    accel: str
+    cpu: str
+    memory_mb: int
+    smp: int
+    netdev_user: bool
+    no_reboot: bool
+
+
+def qemu_cmd(spec: VMSpec, serial_sock: str) -> list[str]:
+    """QEMU arguments (without the binary name) for one verification boot."""
+    cmd = [
+        "-machine", "q35",
+        "-accel", spec.accel,
+        "-cpu", spec.cpu,
+        "-nodefaults",
+        "-display", "none",
+        "-monitor", "none",
+        "-m", str(spec.memory_mb),
+        "-smp", str(spec.smp),
+        "-drive", f"if=pflash,format=raw,readonly=on,file={spec.ovmf_code}",
+        "-drive", f"if=pflash,format=raw,file={spec.ovmf_vars}",
+        "-kernel", spec.kernel,
+        "-initrd", spec.initrd,
+        "-append", spec.append,
+        "-drive", f"file={spec.image},format=raw,if=none,id=hd0",
+        "-device", "virtio-blk-pci,drive=hd0",
+        # DRM device for cage (test 6); -display none keeps it headless.
+        "-device", "virtio-gpu-pci",
+        "-chardev", f"socket,id=ser0,path={serial_sock},server=on,wait=off",
+        "-serial", "chardev:ser0",
+    ]
+    if spec.netdev_user:
+        cmd += ["-netdev", "user,id=n0", "-device", "e1000,netdev=n0"]
+    if spec.no_reboot:
+        cmd += ["-no-reboot"]
+    return cmd
+
+
+class VM:
+    def __init__(self, spec: VMSpec, tag: str, logdir: str,
+                 qemu_bin: str, qemu_log_prefix: str):
+        self.spec = spec
+        self.serial_sock = os.path.join(spec.workdir, f"serial-{tag}.sock")
+        self.qemu_log = os.path.join(logdir, f"qemu-{qemu_log_prefix}.log")
+        # Fresh NVRAM per boot: a reused vars file could carry boot entries
+        # from a previous VM run.
+        vars_copy = os.path.join(spec.workdir, f"ovmf-vars-{tag}.fd")
+        shutil.copyfile(spec.ovmf_vars, vars_copy)
+        run_spec = VMSpec(**{**spec.__dict__, "ovmf_vars": vars_copy})
+        cmd = [qemu_bin] + qemu_cmd(run_spec, self.serial_sock)
+        log(f"  starting QEMU ({tag}): {os.path.basename(qemu_bin)} "
+            f"machine=q35 accel={spec.accel} disk={os.path.basename(spec.image)}")
+        self.log_fh = open(self.qemu_log, "wb")
+        self.proc = subprocess.Popen(
+            cmd, stdout=self.log_fh, stderr=subprocess.STDOUT,
+            env={**os.environ, "LANG": "C"},
+        )
+        self.console = SerialConsole(self.serial_sock)
+        self.tag = tag
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def stop(self) -> None:
+        try:
+            self.console.close()
+        except Exception:
+            pass
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(10)
+        self.log_fh.close()
+
+
+DEBUG_SHELL_MARKER = re.compile(
+    rb"servicename=debug-shell\.service|sh-[0-9][0-9.]*# ")
+PONG = re.compile(rb"[\r\n]PXV_PONG_READY")
+
+
+def wait_for_debug_shell(con: SerialConsole, timeout: float) -> bool:
+    """Wait for the debug shell without ever touching the serial input.
+
+    Sending bytes while OVMF is handing control to the fw_cfg kernel (or
+    while the kernel is in early init) empirically freezes the boot, so the
+    shell is first detected passively: systemd 262 emits OSC 3008 telemetry
+    naming debug-shell.service, and the shell itself prints its prompt.
+    Only then is a round trip attempted to prove the shell reads input.
+    """
+    try:
+        pos, _ = con.expect(DEBUG_SHELL_MARKER, timeout=timeout)
+    except TimeoutError:
+        return False
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            con.send("\necho PXV_PONG_READY\n")
+        except OSError:
+            return False
+        try:
+            _, _ = con.expect(PONG, timeout=12, from_pos=pos)
+            return True
+        except TimeoutError:
+            continue
+    return False
+
+
+# --------------------------------------------------------------------------
+# Guest-side probe script (runs in the debug shell on ttyS0)
+# --------------------------------------------------------------------------
+
+
+def probe_script(egress_timeout: int) -> str:
+    # NOTE: the image deliberately ships no grep/pagers; everything below is
+    # bash builtins, coreutils or util-linux only.
+    return f"""c=0; for b in /sys/block/zram*; do [ -e "$b" ] && c=$((c+1)); done
+echo PXV_KV zram_blocks=$c
+echo PXV_KV zram_devs=$(ls /dev/zram* 2>/dev/null | wc -l)
+echo PXV_KV zram_control=$(ls /sys/class/zram-control 2>/dev/null | wc -l)
+echo PXV_KV zram_module=$(ls /sys/module/zram 2>/dev/null | wc -l)
+echo PXV_KV swaps_lines=$(wc -l < /proc/swaps)
+echo PXV_KV swapon_show=$(swapon --show --noheadings | wc -l)
+echo PXV_KV scratch_fstype=$(findmnt -rn -o FSTYPE /run/pyxis/scratch 2>/dev/null)
+echo PXV_KV scratch_opts=$(findmnt -rn -o OPTIONS /run/pyxis/scratch 2>/dev/null)
+echo PXV_KV tmp_opts=$(findmnt -rn -o OPTIONS /tmp 2>/dev/null)
+echo PXV_KV vartmp_opts=$(findmnt -rn -o OPTIONS /var/tmp 2>/dev/null)
+echo PXV_KV core_pattern=$(cat /proc/sys/kernel/core_pattern)
+echo PXV_KV suid_dumpable=$(cat /proc/sys/fs/suid_dumpable)
+echo PXV_KV ulimit_c=$(ulimit -c)
+echo PXV_KV coredumpctl_present=$(command -v coredumpctl >/dev/null 2>&1 && echo yes || echo no)
+sleep 300 &
+CPID=$!
+kill -SEGV $CPID
+wait $CPID 2>/dev/null
+echo PXV_KV crash_rc=$?
+sleep 1
+echo PXV_CDB_BEGIN
+coredumpctl list --no-pager 2>&1
+echo PXV_CDB_END
+echo PXV_KV coredump_dir=$(ls /var/lib/systemd/coredump 2>/dev/null | wc -l)
+for n in /sys/class/net/*; do echo PXV_KV net_before:${{n##*/}}=$(cat $n/operstate 2>/dev/null); done
+echo PXV_KV route_rows=$(wc -l < /proc/net/route)
+mkdir -p /run/systemd/network
+rm -f /run/systemd/network/10-pxv.network
+printf '[Match]\\nDriver=e1000\\n\\n' > /run/systemd/network/10-pxv.network
+printf '[Network]\\nAddress=10.0.2.15/24\\n' >> /run/systemd/network/10-pxv.network
+printf 'Gateway=10.0.2.2\\n' >> /run/systemd/network/10-pxv.network
+systemctl restart systemd-networkd.service
+sleep 4
+for n in /sys/class/net/*; do echo PXV_KV net_after:${{n##*/}}=$(cat $n/operstate 2>/dev/null); done
+echo PXV_NETCFG_BEGIN
+cat /run/systemd/network/10-pxv.network
+networkctl list --no-pager
+echo PXV_NETCFG_END
+echo PXV_KV route_rows_after=$(wc -l < /proc/net/route)
+echo PXV_NFT_BEGIN
+nft list ruleset 2>&1
+echo PXV_NFT_END
+timeout {egress_timeout} bash -c 'exec 3<>/dev/tcp/10.0.2.2/80' 2>/dev/null
+echo PXV_KV egress_rc=$?
+echo PXV_KV cmdline=$(cat /proc/cmdline | tr ' ' '|')
+timeout 600 systemctl is-system-running --wait >/dev/null 2>&1
+sleep 10
+echo PXV_KV boot_state=$(systemctl is-system-running 2>/dev/null)
+echo PXV_KV sysd_bin=$([ -x /usr/bin/pyxis-sysd ] && echo yes || echo no)
+echo PXV_KV sysd_state=$(systemctl is-active pyxis-sysd.service 2>/dev/null)
+echo PXV_KV sysd_restarts=$(systemctl show -p NRestarts --value pyxis-sysd.service 2>/dev/null)
+echo PXV_KV sock_stat=$(stat -c '%U:%G:%a:%F' /run/pyxis/sysd.sock 2>/dev/null || echo missing)
+echo PXV_KV rundir_stat=$(stat -c '%U:%G:%a' /run/pyxis 2>/dev/null || echo missing)
+echo PXV_KV drm_nodes=$(ls /dev/dri 2>/dev/null | wc -l)
+echo PXV_KV ui_bin=$([ -x /opt/pyxis/pyxis ] && echo yes || echo no)
+echo PXV_KV ui_state=$(systemctl is-active pyxis-ui.service 2>/dev/null)
+echo PXV_KV ui_restarts=$(systemctl show -p NRestarts --value pyxis-ui.service 2>/dev/null)
+UIPID=$(systemctl show -p MainPID --value pyxis-ui.service 2>/dev/null)
+echo PXV_KV ui_user=$([ -n "$UIPID" ] && [ "$UIPID" != 0 ] && stat -c %U /proc/$UIPID 2>/dev/null || echo none)
+echo PXV_ALLDONE
+"""
+
+
+KV_RE = re.compile(rb"PXV_KV ([A-Za-z0-9_:]+)=(.*)")
+
+# Every measurement the probe must return for the run to count (a paced
+# serial paste can still lose a line; missing keys trigger one re-run).
+STACK_KV = (
+    "boot_state", "sysd_bin", "sysd_state", "sysd_restarts", "sock_stat",
+    "rundir_stat", "drm_nodes", "ui_bin", "ui_state", "ui_restarts", "ui_user",
+)
+EXPECTED_KV = STACK_KV + (
+    "swaps_lines", "swapon_show", "zram_blocks", "zram_devs", "zram_control",
+    "zram_module", "scratch_fstype", "scratch_opts", "tmp_opts", "vartmp_opts",
+    "core_pattern", "suid_dumpable", "ulimit_c", "coredumpctl_present",
+    "crash_rc", "coredump_dir", "route_rows", "route_rows_after",
+    "egress_rc", "cmdline",
+)
+
+
+def parse_probe_output(clean_transcript: bytes) -> dict[str, str]:
+    """Collect the last real value for each PXV_KV key (skip tty echo-back of
+    the unexpanded command, which still contains '$(')."""
+    kv: dict[str, str] = {}
+    for m in KV_RE.finditer(clean_transcript):
+        key = m.group(1).decode()
+        val = m.group(2).decode(errors="replace").rstrip("\r")
+        if val.startswith("$("):
+            continue  # the echoed command line, not the result
+        kv[key] = val
+    return kv
+
+
+def marker_slice(clean_transcript: bytes, begin: bytes, end: bytes) -> str:
+    """Text between the last `begin` marker and the matching `end` marker."""
+    b = clean_transcript.rfind(begin)
+    if b < 0:
+        return ""
+    e = clean_transcript.find(end, b)
+    if e < 0:
+        e = len(clean_transcript)
+    return clean_transcript[b + len(begin):e].decode(errors="replace")
+
+
+def nft_ruleset_slice(clean_transcript: bytes) -> str:
+    return marker_slice(clean_transcript, b"PXV_NFT_BEGIN", b"PXV_NFT_END")
+
+
+# --------------------------------------------------------------------------
+# Runtime assertions (tests 1-4), evaluated from the probe key/values
+# --------------------------------------------------------------------------
+
+
+def _to_int(s, default: int = 0) -> int:
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return default
+
+
+def eval_runtime_tests(report: Report, kv: dict[str, str],
+                       ruleset: str, cdb: str, cmdline_running: str) -> None:
+    # ---- test 1: swap / zram (LAW-02.1) --------------------------------
+    group = "swap"
+    report.add(group, "/proc/swaps has zero entries", "LAW-02.1",
+               kv.get("swaps_lines") == "1",
+               f"found {kv.get('swaps_lines', '?')} lines (1 = header only)")
+    report.add(group, "swapon reports no active swap", "LAW-02.1",
+               kv.get("swapon_show") == "0",
+               f"swapon --show lists {kv.get('swapon_show', '?')} entries")
+    report.add(group, "no /dev/zram* device nodes", "LAW-02.1",
+               kv.get("zram_devs") == "0",
+               f"found {kv.get('zram_devs', '?')} /dev/zram* nodes")
+    report.add(group, "no zram block devices", "LAW-02.1",
+               kv.get("zram_blocks") == "0",
+               f"/sys/block has {kv.get('zram_blocks', '?')} zram* entries")
+    report.add(group, "no zram-control class", "LAW-02.1",
+               kv.get("zram_control") == "0",
+               f"/sys/class/zram-control exists: {kv.get('zram_control', '?')}")
+    report.add(group, "zram kernel module not loaded", "LAW-02.1",
+               kv.get("zram_module") == "0",
+               f"/proc/modules zram lines: {kv.get('zram_module', '?')}")
+    report.add(group, "running cmdline has noswap", "LAW-02.1",
+               "noswap" in cmdline_running.split(),
+               f"cmdline: {cmdline_running.replace('|', ' ')}")
+
+    # ---- test 2: RAM-only scratch tmpfs (LAW-02.2) ----------------------
+    group = "scratch"
+    scratch_fstype = kv.get("scratch_fstype", "")
+    scratch_opts = kv.get("scratch_opts", "")
+    optset = {o for o in scratch_opts.split(",") if o}
+    report.add(group, "/run/pyxis/scratch is mounted", "LAW-02.2",
+               bool(scratch_opts),
+               "findmnt found no mount at /run/pyxis/scratch"
+               if not scratch_opts else "mounted")
+    report.add(group, "/run/pyxis/scratch is tmpfs", "LAW-02.2",
+               scratch_fstype == "tmpfs",
+               f"fstype is {scratch_fstype!r}")
+    missing_flags = [f for f in ("nosuid", "nodev", "noexec") if f not in optset]
+    report.add(group, "scratch has nosuid,nodev,noexec", "LAW-02.2",
+               not missing_flags,
+               "missing: " + ",".join(missing_flags) if missing_flags
+               else f"options: {scratch_opts}")
+    # The kernel normalizes the tmpfs mode option (mode=0700 -> mode=700).
+    report.add(group, "scratch is mode=0700", "LAW-02.2",
+               "mode=0700" in optset or "mode=700" in optset,
+               f"options: {scratch_opts}")
+    for path, key in (("/tmp", "tmp_opts"), ("/var/tmp", "vartmp_opts")):
+        opts = kv.get(key, "")
+        oset = {o for o in opts.split(",") if o}
+        miss = [f for f in ("nosuid", "nodev", "noexec") if f not in oset]
+        report.add(group, f"{path} tmpfs nosuid,nodev,noexec", "LAW-02.2",
+                   bool(opts) and not miss,
+                   f"options: {opts or 'not mounted'}"
+                   + (f" (missing {','.join(miss)})" if miss else ""))
+
+    # ---- test 3: nftables default drop + air-gapped egress (LAW-05.1) ---
+    group = "nft"
+    policies = dict(re.findall(
+        r"hook (input|forward|output)\b[^\n;]*;\s*policy\s+(\w+)\s*;",
+        ruleset))
+    for chain in ("input", "forward", "output"):
+        report.add(group, f"{chain} chain policy is drop", "LAW-05.1",
+                   policies.get(chain) == "drop",
+                   f"policy={policies.get(chain, 'chain not found')!r}")
+    bad_accepts = [
+        l.strip() for l in ruleset.splitlines()
+        if re.search(r"\baccept\b", l) and '"lo"' not in l
+        and not re.match(r"^(table|chain|type|\}|\{)", l.strip())
+    ]
+    report.add(group, "no accept rules beyond loopback", "LAW-05.1",
+               not bad_accepts,
+               "; ".join(bad_accepts[:3]) if bad_accepts else "ruleset only accepts lo")
+
+    # air-gap default: nothing but lo was configured before the harness
+    # deliberately opened an interface for the egress probe.
+    pre_up = [k for k, v in kv.items()
+              if k.startswith("net_before:") and k != "net_before:lo" and v != "down"]
+    if pre_up:
+        report.add(group, "no interface auto-configured at boot", "LAW-05.1",
+                   False, "interfaces up before explicit opt-in: "
+                   + ", ".join(f"{k}={kv[k]}" for k in pre_up))
+    else:
+        report.info(group, "interfaces at boot", "LAW-05.1",
+                    "all non-lo interfaces down until harness opt-in")
+
+    route_rows = _to_int(kv.get("route_rows_after", kv.get("route_rows")))
+    route_ready = route_rows >= 3
+    egress_rc = kv.get("egress_rc", "?")
+    if egress_rc == "?":
+        report.add(group, "outbound packets fail while air-gapped", "LAW-05.1",
+                   False, "egress_rc measurement missing (probe did not run)")
+    elif egress_rc == "0":
+        report.add(group, "outbound packets fail while air-gapped", "LAW-05.1",
+                   False, f"TCP connect to virtual gateway SUCCEEDED (rc=0) "
+                          f"-- egress left the host")
+    elif egress_rc == "124":
+        report.add(group, "outbound packets fail while air-gapped", "LAW-05.1",
+                   True, f"TCP connect to virtual gateway timed out after "
+                         f"policy drop (rc=124, route rows={route_rows})")
+    elif route_ready:
+        report.add(group, "outbound packets fail while air-gapped", "LAW-05.1",
+                   False, f"connect rc={egress_rc} with route configured "
+                          f"(route rows={route_rows}): packets left the host")
+    else:
+        report.add(group, "outbound packets fail while air-gapped", "LAW-05.1",
+                   True, f"connect failed (rc={egress_rc}); route never came up "
+                         f"(route rows={route_rows}) -- unreachable either way",
+                   warn=True)
+
+    # ---- test 4: coredump suppression (LAW-02.4) ------------------------
+    group = "coredump"
+    crash_rc = kv.get("crash_rc", "?")
+    try:
+        rc_ok = int(crash_rc) == 128 + 11  # SIGSEGV(11)
+    except ValueError:
+        rc_ok = False
+    report.add(group, "dummy process received SIGSEGV", "LAW-02.4",
+               rc_ok, f"wait() after kill -SEGV returned {crash_rc} (want 139)")
+    report.add(group, "kernel core_pattern is /dev/null", "LAW-02.4",
+               kv.get("core_pattern") == "/dev/null",
+               f"core_pattern={kv.get('core_pattern', '?')!r}")
+    report.add(group, "fs.suid_dumpable is 0", "LAW-02.4",
+               kv.get("suid_dumpable") == "0",
+               f"fs.suid_dumpable={kv.get('suid_dumpable', '?')!r}")
+    report.add(group, "no core files in /var/lib/systemd/coredump", "LAW-02.4",
+               kv.get("coredump_dir") == "0",
+               f"entries: {kv.get('coredump_dir', '?')}")
+    if kv.get("coredumpctl_present") == "yes":
+        # coredumpctl list rows carry a HH:MM:SS timestamp; headers and
+        # "No coredumps." messages do not.
+        cdb_entries = [l.strip() for l in cdb.splitlines()
+                       if re.search(r"\d{2}:\d{2}:\d{2}", l)]
+        excerpt = " | ".join(cdb_entries[:2])[:300]
+        report.add(group, "coredumpctl lists zero coredumps", "LAW-02.4",
+                   not cdb_entries,
+                   excerpt if cdb_entries else "coredumpctl list is clean")
+        report.add(group, "no coredump collection after SIGSEGV", "LAW-02.4",
+                   kv.get("coredump_dir") == "0" and not cdb_entries,
+                   "crash produced no stored or collected core")
+    else:
+        report.info(group, "systemd-coredump not installed", "LAW-02.4",
+                    "nothing collects coredumps; kernel core_pattern=/dev/null "
+                    f"is the enforcement point (ulimit -c = {kv.get('ulimit_c', '?')})")
+        report.add(group, "no coredump collection after SIGSEGV", "LAW-02.4",
+                   kv.get("coredump_dir") == "0",
+                   "no collector present; no core files stored")
+
+    # ---- LAW-02.5 boot hardening, visible in the running cmdline ----------
+    group = "cmdline"
+    running = cmdline_running.replace("|", " ").split()
+    for arg in ("init_on_alloc=1", "init_on_free=1"):
+        report.add(group, f"running cmdline has {arg}", "LAW-02.5",
+                   arg in running, "present" if arg in running else "MISSING")
+
+
+def eval_stack_tests(report: Report, kv: dict[str, str],
+                     allow_missing_ui: bool) -> None:
+    """Test 6: the shipped kiosk stack runs (LAW-01, S1.1-S1.3)."""
+    group = "stack"
+    report.info(group, "system state after boot", "LAW-07.3",
+                kv.get("boot_state", "?"))
+
+    # ---- pyxis-sysd ----------------------------------------------------
+    report.add(group, "pyxis-sysd is packaged at /usr/bin/pyxis-sysd", "LAW-01.2",
+               kv.get("sysd_bin") == "yes",
+               "present" if kv.get("sysd_bin") == "yes"
+               else "MISSING: build the image with scripts/build-image.sh")
+    report.add(group, "pyxis-sysd.service is active", "LAW-01.2",
+               kv.get("sysd_state") == "active",
+               f"state={kv.get('sysd_state', '?')}")
+    report.add(group, "pyxis-sysd.service has not restarted", "LAW-01.2",
+               kv.get("sysd_restarts") == "0",
+               f"NRestarts={kv.get('sysd_restarts', '?')}")
+    sock = kv.get("sock_stat", "missing")
+    report.add(group, "sysd.sock is root:pyxis 0660 socket", "LAW-01.3",
+               sock == "root:pyxis:660:socket", sock)
+    rundir = kv.get("rundir_stat", "missing")
+    report.add(group, "/run/pyxis is root:pyxis 0750", "LAW-01.3",
+               rundir == "root:pyxis:750", rundir)
+
+    # ---- pyxis-ui ------------------------------------------------------
+    report.add(group, "a DRM device exists for cage (harness check)", "LAW-07.3",
+               _to_int(kv.get("drm_nodes")) > 0,
+               f"/dev/dri entries={kv.get('drm_nodes', '?')}")
+    if kv.get("ui_bin") != "yes":
+        if allow_missing_ui:
+            report.add(group, "pyxis UI is packaged at /opt/pyxis/pyxis",
+                       "LAW-01.1", True,
+                       "not packaged (--allow-missing-ui development image)",
+                       warn=True)
+            report.info(group, "pyxis-ui runtime checks skipped", "LAW-01.1",
+                        f"state={kv.get('ui_state', '?')}")
+            return
+        report.add(group, "pyxis UI is packaged at /opt/pyxis/pyxis", "LAW-01.1",
+                   False, "MISSING: set PYXIS_UI_BUNDLE or install flutter for "
+                          "scripts/build-image.sh")
+    else:
+        report.add(group, "pyxis UI is packaged at /opt/pyxis/pyxis", "LAW-01.1",
+                   True, "present")
+    report.add(group, "pyxis-ui.service is active", "LAW-01.1",
+               kv.get("ui_state") == "active",
+               f"state={kv.get('ui_state', '?')}")
+    report.add(group, "pyxis-ui.service has not restarted", "LAW-01.1",
+               kv.get("ui_restarts") == "0",
+               f"NRestarts={kv.get('ui_restarts', '?')}")
+    report.add(group, "the UI runs as the pyxis user", "LAW-01.1",
+               kv.get("ui_user") == "pyxis",
+               f"main process owner={kv.get('ui_user', '?')}")
+
+
+# --------------------------------------------------------------------------
+# Tamper test (test 5, LAW-04.3)
+# --------------------------------------------------------------------------
+
+SHELL_MARKERS = re.compile(
+    rb"[\r\n](?:"
+    rb"dracut:\/?# |\(initramfs\)[\$#] |\(ramfs\)[\$#] |"
+    rb"sh-[0-9][0-9.]*# |bash-[0-9][0-9.]*# |"
+    rb"Give root password|Enter root password|"
+    rb"Press Enter for maintenance|"
+    rb"Starting Emergency Shell|Welcome to emergency mode|"
+    rb"emergency shell|recovery shell|"
+    rb"sh: can't access tty"
+    rb")"
+)
+# Userspace reached: the debug shell (or any getty/graphical target) only
+# exists after switch_root succeeded, i.e. after verity let the boot through.
+USERSPACE_MARKERS = re.compile(
+    rb"servicename=debug-shell\.service|"
+    rb"Reached target Multi-User System|"
+    rb"Welcome to |"
+    rb"Starting pyxisOS kiosk UI"
+)
+VERITY_EVIDENCE = re.compile(
+    rb"(?i)(dm[- ]verity|veritysetup|roothash|Failed to mount|"
+    rb"Input/output error|I/O error|Timed out|dependency failed|"
+    rb"Kernel panic|Attempted to kill init|Restarting system|reboot"
+    rb")"
+)
+# The kernel banner ("Linux version ...") is not replayed to the console on
+# current Arch kernels, but every printk line carries the boot timestamp
+# prefix, so match either shape to prove the kernel actually started.
+KERNEL_STARTED = re.compile(rb"Linux version |\[\s*[0-9]+\.[0-9]{6}\]")
+
+
+def tamper_copy(image: str, dest: str, root_part: Partition) -> tuple[int, int, int]:
+    """Copy image to dest and flip one byte inside the root partition.
+
+    Returns (byte_offset, old, new)."""
+    # Prefer a reflinking copy so CI doesn't pay the full disk cost.
+    try:
+        subprocess.run(["cp", "--reflink=auto", "--", image, dest], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        shutil.copyfile(image, dest)
+    offset = root_part.offset + TAMPER_OFFSET
+    with open(dest, "r+b") as f:
+        f.seek(offset)
+        old = f.read(1)[0]
+        new = old ^ TAMPER_XOR
+        f.seek(offset)
+        f.write(bytes([new]))
+    return offset, old, new
+
+
+def run_tamper_boot(report: Report, spec: VMSpec, qemu_bin: str, logdir: str,
+                    timeout: float) -> None:
+    group = "tamper"
+    vm = None
+    try:
+        try:
+            vm = VM(spec, "tamper", logdir, qemu_bin, "tamper")
+        except (TimeoutError, OSError) as e:
+            report.add(group, "tampered boot ran at all (harness check)",
+                       "LAW-04.3", False,
+                       f"QEMU did not start or serial socket missing: {e}")
+            return
+        con = vm.console
+        deadline = time.monotonic() + timeout
+        pong_pos = 0
+        kernel_pos, kernel_m = 0, None
+        userspace = False
+        shell_m = None
+        evidence_hits: set[bytes] = set()
+        # Serial input is never sent during early boot (it freezes the
+        # fw_cfg handoff); userspace is detected passively from the debug
+        # shell telemetry/prompt, plus one active probe in the final stretch.
+        while True:
+            now = time.monotonic()
+            if now > deadline:
+                break
+            if not vm.alive():
+                # -no-reboot: a crash-reboot request terminates QEMU.
+                time.sleep(1.0)  # let the tail of the serial drain
+                break
+            clean = con.clean()
+            if not userspace and USERSPACE_MARKERS.search(clean):
+                userspace = True
+                break
+            shell_m = SHELL_MARKERS.search(clean, 0)
+            if shell_m:
+                break
+            if kernel_m is None:
+                m = KERNEL_STARTED.search(clean, kernel_pos)
+                if m:
+                    kernel_pos, kernel_m = m.end(), m
+                    log("  (kernel started in tampered image)")
+            for m in VERITY_EVIDENCE.finditer(clean):
+                evidence_hits.add(m.group(1))
+            if now > deadline - 30:
+                try:
+                    con.send("\necho PXV_PONG_READY\n")
+                except OSError:
+                    pass
+                try:
+                    pong_pos, m = con.expect(
+                        PONG, timeout=10, from_pos=pong_pos)
+                    userspace = True
+                    break
+                except TimeoutError:
+                    pass
+            time.sleep(2)
+
+        clean = con.clean()
+        for m in VERITY_EVIDENCE.finditer(clean):
+            evidence_hits.add(m.group(1))
+        kernel_started = kernel_m is not None or KERNEL_STARTED.search(clean)
+
+        if not kernel_started:
+            report.add(group, "tampered kernel actually boots (harness check)",
+                       "LAW-04.3", False,
+                       "no kernel output on serial -- harness/QEMU problem; "
+                       "see logs/tamper-serial.log")
+            return
+
+        halted = not userspace and not shell_m
+        report.add(group, "dm-verity tamper halts boot", "LAW-04.3", halted,
+                   "userspace/debug shell reached -- verity did not fail closed"
+                   if not halted else
+                   f"boot never reached userspace (QEMU exited: "
+                   f"{not vm.alive()} within {timeout:.0f}s timeout)")
+        if shell_m:
+            ctx = clean[max(0, shell_m.start() - 160):shell_m.end() + 160]
+            report.add(group, "no debug shell on verification failure",
+                       "LAW-04.3", False,
+                       f"shell marker on serial console: "
+                       f"{ctx.decode(errors='replace')!r}")
+        elif not userspace:
+            report.add(group, "no debug shell on verification failure",
+                       "LAW-04.3", True, "no shell prompt ever appeared")
+        if halted and not evidence_hits:
+            report.add(group, "dm-verity failure evidence in log", "LAW-04.3",
+                       True, "halt observed, but no verity/mount-failure "
+                             "message matched; inspect logs/tamper-serial.log",
+                       warn=True)
+        elif evidence_hits:
+            report.info(group, "failure evidence", "LAW-04.3",
+                        "matched: " + ", ".join(sorted(
+                            h.decode(errors="replace")
+                            for h in evidence_hits))[:400])
+    finally:
+        if vm is not None:
+            try:
+                with open(os.path.join(logdir, "tamper-serial.log"), "wb") as f:
+                    f.write(vm.console.raw())
+            except Exception:
+                pass
+            vm.stop()
+
+
+# --------------------------------------------------------------------------
+# Self-test: synthetic GPT + FAT + PE fixtures (no image required)
+# --------------------------------------------------------------------------
+
+
+def _fixture_fat(fat_type: int, tree: list[tuple[str, str, bool, bytes]],
+                 total_sectors: int) -> bytes:
+    """Build a small FAT16/32 filesystem image for parser testing.
+
+    tree entries: (path, 8.3 alias, is_dir, data); every non-leaf component
+    must appear as a directory entry before its children.
+    """
+    bps, spc, reserved, nfats = 512, 1, 4, 1
+    if fat_type == 32:
+        fatsz, root_entries, root_cluster = 8, 0, 2
+    else:
+        fatsz, root_entries, root_cluster = 80, 32, 0
+    first_data = reserved + nfats * fatsz + \
+        ((root_entries * 32) + bps - 1) // bps
+    clusters = (total_sectors - first_data) // spc
+    assert clusters >= (65525 if fat_type == 32 else 4085), \
+        "fixture too small for requested FAT type"
+
+    img = bytearray(total_sectors * bps)
+    struct.pack_into("<H", img, 11, bps)
+    img[13] = spc
+    struct.pack_into("<H", img, 14, reserved)
+    img[16] = nfats
+    struct.pack_into("<H", img, 17, root_entries)
+    struct.pack_into("<H", img, 19, 0 if fat_type == 32 else total_sectors)
+    struct.pack_into("<H", img, 22, 0 if fat_type == 32 else fatsz)
+    struct.pack_into("<I", img, 32, total_sectors if fat_type == 32 else 0)
+    struct.pack_into("<I", img, 36, fatsz if fat_type == 32 else 0)
+    struct.pack_into("<I", img, 44, root_cluster)
+    img[510:512] = b"\x55\xaa"
+
+    fat_off = reserved * bps
+    data_off = first_data * bps
+
+    def set_fat(c: int, v: int) -> None:
+        if fat_type == 32:
+            struct.pack_into("<I", img, fat_off + c * 4, v)
+        else:
+            struct.pack_into("<H", img, fat_off + c * 2, v)
+
+    set_fat(0, 0x0FFFFFF8 if fat_type == 32 else 0xFFF8)
+    set_fat(1, 0x0FFFFFFF if fat_type == 32 else 0xFFFF)
+
+    next_cluster = 3 if fat_type == 32 else 2  # cluster 2 is the FAT32 root
+
+    def alloc_chain(data: bytes) -> tuple[int, int]:
+        nonlocal next_cluster
+        step = spc * bps
+        n = max(1, (len(data) + step - 1) // step)
+        start = next_cluster
+        for i in range(n):
+            set_fat(start + i, start + i + 1 if i < n - 1
+                    else (0x0FFFFFFF if fat_type == 32 else 0xFFFF))
+            src = data[i * step:(i + 1) * step].ljust(step, b"\x00")
+            pos = data_off + (start + i - 2) * step
+            img[pos:pos + step] = src
+        next_cluster += n
+        return start, len(data)
+
+    def alloc_dir() -> int:
+        return alloc_chain(b"\x00" * bps)[0]
+
+    def dir_entry(name83: str, is_dir: bool, cluster: int, size: int) -> bytes:
+        base, _, ext = name83.partition(".")
+        e = bytearray(32)
+        # 8.3 entries are always space-padded (never NUL-padded), matching
+        # what mkfs.vfat writes, so readers' rstrip() sees clean fields.
+        e[0:11] = (base.upper().ljust(8) + ext.upper().ljust(3)).encode("latin-1")
+        e[11] = 0x10 if is_dir else 0x20
+        if fat_type == 32:
+            struct.pack_into("<H", e, 20, cluster >> 16)
+        struct.pack_into("<H", e, 26, cluster & 0xFFFF)
+        struct.pack_into("<I", e, 28, size)
+        return bytes(e)
+
+    def lfn_entries(lfn: str) -> list[bytes]:
+        # 13 UTF-16 chars per entry (26 bytes); last chunk NUL-padded, the
+        # rest U+FFFF-padded, per the VFAT long-name spec.
+        nchunks = max(1, (len(lfn) + 12) // 13)
+        out = []
+        for i in range(nchunks):
+            chars = lfn[i * 13:(i + 1) * 13]
+            chunk = chars.encode("utf-16-le")
+            chunk = chunk.ljust(26, b"\x00" if i == nchunks - 1 else b"\xff")
+            e = bytearray(32)
+            e[0] = (i + 1) | (0x40 if i == nchunks - 1 else 0)
+            e[11] = 0x0F
+            e[1:11] = chunk[0:10]
+            e[14:26] = chunk[10:22]
+            e[28:32] = chunk[22:26]
+            out.append(bytes(e))
+        return out
+
+    dir_handles: dict[str, int] = {}
+    if fat_type == 32:
+        set_fat(root_cluster, 0x0FFFFFFF)
+        dir_handles[""] = root_cluster
+    else:
+        dir_handles[""] = 0  # 0 = the FAT16 fixed root region
+
+    dir_cursor: dict[int, int] = {}  # handle -> next free entry offset
+
+    def add_entry(handle: int, data: bytes) -> None:
+        # Directory entries pack at the front of the region; every write is
+        # an exact-length slice assignment (bytearray slice assignment
+        # *resizes* on length mismatch, which would corrupt the fixture).
+        if handle == 0:
+            base = (reserved + nfats * fatsz) * bps
+            n = root_entries * 32
+        else:
+            base = data_off + (handle - 2) * spc * bps
+            n = bps
+        off = dir_cursor.get(handle, 0)
+        assert off + len(data) <= n, "fixture directory overflow"
+        img[base + off:base + off + len(data)] = data
+        dir_cursor[handle] = off + len(data)
+
+    for path, alias, is_dir, data in tree:
+        parent, _, leaf = path.rpartition("/")
+        if is_dir:
+            handle = alloc_dir()
+            dir_handles[path] = handle
+            entries = lfn_entries(leaf) if len(leaf) > 12 or "." in leaf else []
+            add_entry(dir_handles[parent],
+                      b"".join(entries) + dir_entry(alias, True, handle, 0))
+        else:
+            start, size = alloc_chain(data)
+            entries = lfn_entries(leaf) if len(leaf) > 12 or "." not in leaf else []
+            add_entry(dir_handles[parent],
+                      b"".join(entries) + dir_entry(alias, False, start, size))
+
+    return bytes(img)
+
+
+def _fixture_pe(sections: list[tuple[str, bytes]]) -> bytes:
+    n = len(sections)
+    e_lfanew = 0x80
+    table_off = e_lfanew + 4 + 20
+    data_off = 0x200
+    out = bytearray(data_off)
+    out[0:2] = b"MZ"
+    struct.pack_into("<I", out, 0x3C, e_lfanew)
+    out[e_lfanew:e_lfanew + 4] = b"PE\x00\x00"
+    struct.pack_into("<H", out, e_lfanew + 4, 0x8664)   # machine
+    struct.pack_into("<H", out, e_lfanew + 6, n)        # sections
+    struct.pack_into("<H", out, e_lfanew + 16, 0)       # no optional header
+    cursor = data_off
+    for i, (name, data) in enumerate(sections):
+        e = table_off + i * 40
+        out[e:e + 8] = name.encode().ljust(8, b"\x00")
+        struct.pack_into("<I", out, e + 8, len(data))
+        struct.pack_into("<I", out, e + 12, cursor)
+        struct.pack_into("<I", out, e + 16, len(data))
+        struct.pack_into("<I", out, e + 20, cursor)
+        out += data
+        cursor = len(out)
+    return bytes(out)
+
+
+def _fixture_image() -> bytes:
+    """GPT disk image: an ESP with two files + a fake EROFS root partition."""
+    payload1 = b"PYXIS-TEST-UKI-CONTENT-" + b"x" * 700     # >1 cluster
+    pe = _fixture_pe([
+        (".cmdline", b"roothash=aa noswap init_on_alloc=1\x00"),
+        (".linux", b"\xfdKERNEL-BYTES"),
+        (".initrd", b"INITRD-BYTES"),
+    ])
+    fat32 = _fixture_fat(32, [
+        ("EFI", "EFI", True, b""),
+        ("EFI/BOOT", "BOOT", True, b""),
+        ("EFI/BOOT/pyxis test file.efi", "PYXISV~1.EFI", False, payload1),
+        ("EFI/BOOT/BOOTX64.EFI", "BOOTX64.EFI", False, pe),
+    ], total_sectors=65540)
+
+    entry_lba = 2
+    first_data = 34
+    esp_secs = (len(fat32) + 511) // 512
+    root_secs = 8192
+
+    img = bytearray((first_data + esp_secs + root_secs) * 512)
+    # GPT header
+    hdr = img[512:512 + 92]
+    hdr[0:8] = b"EFI PART"
+    struct.pack_into("<I", hdr, 12, 92)
+    struct.pack_into("<Q", hdr, 72, entry_lba)
+    struct.pack_into("<I", hdr, 80, 2)
+    struct.pack_into("<I", hdr, 84, 128)
+    img[512:512 + 92] = hdr[:92]
+    # partition entries
+    def gpt_entry(off, type_guid_hex_packed: bytes, first: int, last: int,
+                  name: str) -> None:
+        e = bytearray(128)
+        e[0:16] = type_guid_hex_packed
+        struct.pack_into("<Q", e, 32, first)
+        struct.pack_into("<Q", e, 40, last)
+        e[56:56 + len(name) * 2] = name.encode("utf-16-le")
+        img[off:off + 128] = e
+
+    esp_guid = struct.pack("<IHH", 0xC12A7328, 0xF81F, 0x11D2) + \
+        bytes.fromhex("BA4B00A0C93EC93B")
+    root_guid = struct.pack("<IHH", 0x0FC63DAF, 0x8483, 0x4772) + \
+        bytes.fromhex("8E793D69D8477DE4")
+    gpt_entry(entry_lba * 512 + 0, esp_guid, first_data,
+              first_data + esp_secs - 1, "ESP")
+    gpt_entry(entry_lba * 512 + 128, root_guid,
+              first_data + esp_secs, first_data + esp_secs + root_secs - 1, "root")
+    # partition contents
+    img[first_data * 512:first_data * 512 + len(fat32)] = fat32
+    root_off = (first_data + esp_secs) * 512
+    struct.pack_into("<I", img, root_off + EROFS_MAGIC_OFFSET, EROFS_MAGIC)
+    return bytes(img)
+
+
+def run_self_test() -> int:
+    import io
+    import tempfile
+
+    failures = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        log(f"  [{'PASS' if ok else 'FAIL'}] {name}{(' -- ' + detail) if detail else ''}")
+        if not ok:
+            failures.append(name)
+
+    pe = _fixture_pe([
+        (".cmdline", b"roothash=aa noswap init_on_alloc=1\x00"),
+        (".linux", b"\xfdKERNEL-BYTES"),
+        (".initrd", b"INITRD-BYTES"),
+    ])
+
+    img = _fixture_image()
+    f = io.BytesIO(img)
+
+    parts = parse_gpt(f)
+    check("GPT: two partitions parsed", len(parts) == 2,
+          f"got {len(parts)}")
+    esp = next((p for p in parts if p.type_guid == ESP_TYPE_GUID), None)
+    check("GPT: ESP found by type GUID", esp is not None)
+    roots = [p for p in parts if p.type_guid != ESP_TYPE_GUID]
+    check("GPT: root partition detected as EROFS",
+          len(roots) == 1 and detect_root_image(f, roots[0]) == "erofs")
+
+    fat = FatFs(f, esp.offset)
+    check("FAT32: classified", fat.fat_type == 32, f"type={fat.fat_type}")
+    names = sorted(e["name"] for e in fat.listdir("EFI/BOOT"))
+    check("FAT32: dir listing with 8.3 + LFN",
+          names == ["BOOTX64.EFI", "pyxis test file.efi"], f"{names}")
+    check("FAT32: multi-cluster 8.3 read",
+          fat.read_file("EFI/BOOT/BOOTX64.EFI").startswith(b"MZ"))
+    payload = b"PYXIS-TEST-UKI-CONTENT-" + b"x" * 700
+    check("FAT32: LFN multi-cluster read",
+          fat.read_file("EFI/BOOT/pyxis test file.efi") == payload)
+    ukis = scan_esp_ukis(f, esp)
+    check("FAT32: UKI scan finds EFI/BOOT/BOOTX64.EFI",
+          ukis == ["/EFI/BOOT/BOOTX64.EFI"], f"{ukis}")
+
+    secs = ukify_sections(fat.read_file("EFI/BOOT/BOOTX64.EFI"))
+    check("PE: .cmdline extracted + NUL-trimmed",
+          secs.get(".cmdline") == b"roothash=aa noswap init_on_alloc=1")
+    check("PE: .linux extracted", secs.get(".linux") == b"\xfdKERNEL-BYTES")
+    check("PE: .initrd extracted", secs.get(".initrd") == b"INITRD-BYTES")
+
+    # FAT16 path (fixed root region + 16-bit FAT entries).
+    fat16_bytes = _fixture_fat(16, [
+        ("EFI", "EFI", True, b""),
+        ("EFI/BOOT", "BOOT", True, b""),
+        ("EFI/BOOT/BOOTX64.EFI", "BOOTX64.EFI", False, pe),
+    ], total_sectors=8400)
+    f16 = io.BytesIO(fat16_bytes)
+    fat16fs = FatFs(f16, 0)  # standalone FAT16 image, offset 0
+    check("FAT16: classified", fat16fs.fat_type == 16, f"type={fat16fs.fat_type}")
+    check("FAT16: nested read",
+          fat16fs.read_file("EFI/BOOT/BOOTX64.EFI").startswith(b"MZ"))
+
+    # tamper_copy byte flipping on a tiny in-memory stand-in
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "src.raw")
+        dst = os.path.join(td, "dst.raw")
+        with open(src, "wb") as fh:
+            fh.write(b"\x00" * 8192)
+        part = Partition(0, "", "", first_lba=2, last_lba=15, attrs=0, name="r")
+        off, old, new = tamper_copy(src, dst, part)
+        with open(dst, "rb") as fh:
+            got = fh.read()
+        changed = sum(1 for b in got if b)
+        check("tamper: exactly one byte flipped at the expected offset",
+              off == 2 * 512 + TAMPER_OFFSET
+              and len(got) == 8192
+              and got[off] == (old ^ TAMPER_XOR) and old != new
+              and changed == 1,
+              f"off={off} old={old:02x} new={new:02x} changed={changed}")
+
+    if failures:
+        log(f"self-test FAILED: {failures}")
+        return 2
+    log("self-test passed: GPT/FAT/PE parsers OK")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+
+ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack")
+
+
+def discover_image(explicit: str, repo: str) -> str:
+    if explicit:
+        if not os.path.exists(explicit):
+            die_env(f"--image {explicit} does not exist")
+        return os.path.abspath(explicit)
+    import glob
+    patterns = [
+        os.path.join(repo, "mkosi", "*.raw"),
+        os.path.join(repo, "mkosi", "mkosi.output", "*.raw"),
+        os.path.join(repo, "mkosi.output", "*.raw"),
+    ]
+    for pat in patterns:
+        for path in sorted(glob.glob(pat)):
+            return os.path.abspath(path)
+    die_env("no built image found (expected mkosi/image.raw); "
+            "build it first with `mkosi build`")
+
+
+def first_existing(paths: list[str], what: str) -> str:
+    for p in paths:
+        if os.path.exists(p):
+            return p
+    die_env(f"cannot find {what}; looked at: " + ", ".join(paths))
+
+
+def main() -> int:
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    parser = argparse.ArgumentParser(
+        description="Boot the built pyxisOS image in QEMU/OVMF and verify the "
+                    "runtime security invariants (LAW-07.3).")
+    parser.add_argument("--image", help="raw GPT disk image (default: auto-detect "
+                        "mkosi/image.raw)")
+    parser.add_argument("--uki", help="path to the UKI .efi (default: <image>.efi "
+                        "next to the image, or scan the ESP)")
+    parser.add_argument("--qemu", default="qemu-system-x86_64")
+    parser.add_argument("--ovmf-code", help="OVMF code flash image")
+    parser.add_argument("--ovmf-vars", help="OVMF vars flash image (template)")
+    parser.add_argument("--workdir", default=os.path.join(repo, ".verify-work"))
+    parser.add_argument("--accel", choices=("auto", "kvm", "tcg"), default="auto")
+    parser.add_argument("--memory", type=int, default=4096, help="guest MiB "
+                        "(default 4096: the firmware-heavy initrd unpacks to "
+                        ">1G and the initramfs rootfs tmpfs is RAM/2)")
+    parser.add_argument("--smp", type=int, default=2)
+    parser.add_argument("--boot-timeout", type=int, default=0,
+                        help="seconds to reach the debug shell (0 = auto)")
+    parser.add_argument("--tamper-timeout", type=int, default=0,
+                        help="seconds to observe the tampered boot (0 = auto)")
+    parser.add_argument("--egress-timeout", type=int, default=8,
+                        help="guest-side seconds before a blocked connect is "
+                             "declared dropped")
+    parser.add_argument("--tests", default="all",
+                        help=f"comma-separated subset of {ALL_TESTS} or 'all'")
+    parser.add_argument("--extra-cmdline", default="",
+                        help="additional kernel cmdline appended to the probe "
+                             "and tamper boots (debugging aid)")
+    parser.add_argument("--mask-services", action="store_true",
+                        help="debugging only: runtime-mask pyxis-ui/pyxis-sysd "
+                             "during the probe boot and skip test 6 (stack)")
+    parser.add_argument("--allow-missing-ui", action="store_true",
+                        help="sysd-only development image: report a missing "
+                             "/opt/pyxis UI as a warning instead of a failure")
+    parser.add_argument("--keep", action="store_true",
+                        help="keep the workdir (tampered image copy etc.)")
+    parser.add_argument("--self-test", action="store_true",
+                        help="run the GPT/FAT/PE parser self-test and exit")
+    parser.add_argument("--verbose", action="store_true")
+    opts = parser.parse_args()
+
+    if opts.self_test:
+        log("running parser self-test (synthetic fixtures)")
+        return run_self_test()
+
+    tests = set(ALL_TESTS) if opts.tests == "all" else \
+        {t.strip() for t in opts.tests.split(",")}
+    unknown = tests - set(ALL_TESTS)
+    if unknown or not tests:
+        die_env(f"unknown tests {unknown or '(empty)'}; valid: {ALL_TESTS}")
+
+    qemu_bin = shutil.which(opts.qemu) or die_env(f"{opts.qemu} not found in PATH")
+
+    # ---- pre-flight: image, partitions, UKI ------------------------------
+    image = discover_image(opts.image, repo)
+    with open(image, "rb") as f:
+        head = f.read(4)
+        if head == b"QFI\xfb":
+            die_env(f"{image} is qcow2; this verifier needs a raw image "
+                    "(rebuild or convert with qemu-img convert -O raw)")
+        try:
+            parts = parse_gpt(f)
+        except ValueError as e:
+            die_env(f"{image}: {e}")
+
+        esps = [p for p in parts if p.type_guid == ESP_TYPE_GUID]
+        if len(esps) != 1:
+            die_env(f"expected exactly one ESP, found {len(esps)}")
+        esp = esps[0]
+        roots = []
+        for p in parts:
+            if p is esp:
+                continue
+            kind = detect_root_image(f, p)
+            if kind:
+                roots.append((p, kind))
+        if len(roots) != 1:
+            die_env("expected exactly one EROFS/SquashFS root partition, found "
+                    f"{len(roots)}; cannot locate the dm-verity data partition")
+        root_part, root_kind = roots[0]
+
+    log(f"image:  {image}")
+    log(f"  ESP:   LBA {esp.first_lba}..{esp.last_lba} "
+        f"({esp.size // (1024 * 1024)} MiB)")
+    log(f"  root:  {root_kind} partition LBA {root_part.first_lba}.."
+        f"{root_part.last_lba} ({root_part.size // (1024 * 1024)} MiB), "
+        f"dm-verity data partition")
+
+    # ---- UKI: prefer the split artifact, else read it out of the ESP ------
+    # mkosi 27 writes split artifacts next to the image either as
+    # <image>.efi or as <image-without-.raw>.efi depending on ImageId.
+    stem = image[:-len(".raw")] if image.endswith(".raw") else image
+    split_uki = next((p for p in (image + ".efi", stem + ".efi")
+                      if os.path.exists(p)), "")
+    uki_path = opts.uki or ""
+    uki_source = ""
+    if uki_path:
+        if not os.path.exists(uki_path):
+            die_env(f"--uki {uki_path} does not exist")
+        uki_source = "explicit"
+    elif split_uki:
+        uki_path = split_uki
+        uki_source = f"mkosi split artifact ({os.path.basename(split_uki)})"
+    else:
+        with open(image, "rb") as f:
+            try:
+                ukis = scan_esp_ukis(f, esp)
+            except FatError as e:
+                die_env(f"cannot read ESP of {image}: {e}")
+        if not ukis:
+            die_env("no UKI found on the ESP and no split artifact "
+                    f"({stem}.efi) exists next to the image")
+        uki_path = None  # read via ESP
+        uki_source = f"ESP scan ({ukis[0]})"
+
+    if uki_path:
+        with open(uki_path, "rb") as f:
+            uki = f.read()
+    else:
+        with open(image, "rb") as f:
+            uki = FatFs(f, esp.offset).read_file(ukis[0])
+    log(f"UKI:    {uki_source} ({len(uki)} bytes)")
+
+    try:
+        secs = ukify_sections(uki)
+    except ValueError as e:
+        die_env(f"cannot parse UKI PE: {e}")
+    if ".linux" not in secs or ".initrd" not in secs:
+        die_env("UKI is missing .linux/.initrd sections -- not a UKI?")
+    cmdline = secs.get(".cmdline", b"").decode(errors="replace").strip()
+    if not cmdline:
+        die_env("UKI has no .cmdline section")
+    uname = secs.get(".uname", b"").decode(errors="replace").strip()
+    osrel = secs.get(".osrel", b"").decode(errors="replace")
+    pretty = next((l.split("=", 1)[1].strip('"')
+                   for l in osrel.splitlines() if l.startswith("PRETTY_NAME=")), "?")
+    log(f"kernel: {uname or '?'} ({len(secs['.linux'])} bytes), "
+        f"initrd {len(secs['.initrd'])} bytes, {pretty}")
+    log(f"shipped cmdline: {cmdline}")
+
+    report = Report()
+
+    # ---- workdir / artifacts ---------------------------------------------
+    workdir = os.path.abspath(opts.workdir)
+    if os.path.isdir(workdir):
+        shutil.rmtree(workdir)
+    artifacts = os.path.join(workdir, "artifacts")
+    logdir = os.path.join(workdir, "logs")
+    os.makedirs(artifacts)
+    os.makedirs(logdir)
+    kernel_path = os.path.join(artifacts, "uki.kernel")
+    initrd_path = os.path.join(artifacts, "uki.initrd")
+    with open(kernel_path, "wb") as f:
+        f.write(secs[".linux"])
+    with open(initrd_path, "wb") as f:
+        f.write(secs[".initrd"])
+
+    # The UKI and its sections (~0.5-1 GiB together) are no longer needed;
+    # drop them before QEMU maps gigabytes of guest RAM, or the host OOM
+    # killer may SIGKILL QEMU mid-boot on small/nested-VM hosts.
+    del uki, secs
+    gc.collect()
+
+    # Cross-check extracted kernel/initrd against mkosi split artifacts.
+    for suffix, extracted, label in ((".vmlinuz", kernel_path, "kernel"),
+                                    (".initrd", initrd_path, "initrd")):
+        split = next((p for p in (image + suffix, stem + suffix)
+                      if os.path.exists(p)), "")
+        if split:
+            same = open(split, "rb").read() == open(extracted, "rb").read()
+            if not same:
+                report.info("preflight", f"split {label} differs from UKI",
+                            "LAW-04.1",
+                            f"{split} is stale relative to the UKI; the UKI "
+                            f"copy was booted")
+
+    # ---- firmware ---------------------------------------------------------
+    ovmf_code = opts.ovmf_code or first_existing(OVMF_CODE_CANDIDATES, "OVMF_CODE")
+    ovmf_vars = opts.ovmf_vars or first_existing(OVMF_VARS_CANDIDATES, "OVMF_VARS")
+    if not os.path.exists(ovmf_code):
+        die_env(f"OVMF code flash image not found: {ovmf_code}")
+    if not os.path.exists(ovmf_vars):
+        die_env(f"OVMF vars flash image not found: {ovmf_vars}")
+    if "secboot" in os.path.basename(ovmf_code).lower():
+        log("note: using a Secure-Boot OVMF build; the pyxisOS UKI is unsigned "
+            "so it must boot with SB in setup mode")
+    log(f"firmware: {ovmf_code}")
+
+    accel = opts.accel
+    if accel == "auto":
+        accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg"
+    cpu = "host" if accel == "kvm" else "max"
+    boot_timeout = opts.boot_timeout or (240 if accel == "kvm" else 900)
+    tamper_timeout = opts.tamper_timeout or (240 if accel == "kvm" else 900)
+
+    append_args = APPEND_ARGS
+    if opts.mask_services:
+        for unit in STACK_UNITS:
+            append_args += f" systemd.mask={unit}"
+    if opts.extra_cmdline:
+        append_args += f" {opts.extra_cmdline.strip()}"
+    append = f"{cmdline} {append_args}"
+    log(f"probe cmdline: {append}")
+
+    base_spec = VMSpec(
+        image=image, kernel=kernel_path, initrd=initrd_path, append=append,
+        ovmf_code=ovmf_code, ovmf_vars=ovmf_vars, workdir=workdir,
+        accel=accel, cpu=cpu, memory_mb=opts.memory, smp=opts.smp,
+        netdev_user=False, no_reboot=False,
+    )
+
+    runtime_tests = [t for t in ("swap", "scratch", "nft", "coredump", "stack")
+                     if t in tests]
+    kv: dict[str, str] = {}
+    ruleset = ""
+    cdb = ""
+    probe_reached = True
+
+    # ---- runtime probe boot (tests 1-4) -----------------------------------
+    if runtime_tests:
+        log("")
+        log("probe boot (OVMF + shipped kernel/initrd/cmdline + debug shell):")
+        spec = VMSpec(**{**base_spec.__dict__,
+                         "netdev_user": "nft" in tests})
+        vm = None
+        try:
+            try:
+                vm = VM(spec, "probe", logdir, qemu_bin, "probe")
+            except (TimeoutError, OSError) as e:
+                die_env(f"QEMU did not start or serial socket missing: {e}; "
+                        f"see logs/qemu-probe.log")
+            if not wait_for_debug_shell(vm.console, boot_timeout):
+                hint = ""
+                if len(vm.console.raw()) < 200:
+                    hint = (" -- serial log is nearly empty, so the kernel "
+                            "console never came up on ttyS0; check that OVMF "
+                            "booted the fw_cfg kernel instead of the on-disk "
+                            "ESP, and see logs/qemu-probe.log")
+                report.add("boot", "image reaches userspace (control boot)",
+                           "LAW-07.3", False,
+                           f"no debug shell within {boot_timeout}s; "
+                           f"see logs/probe-serial.log (increase --boot-timeout "
+                           f"for TCG){hint}")
+                probe_reached = False
+            else:
+                log("  debug shell is up; running probe script")
+                alldone = re.compile(rb"[\r\n]PXV_ALLDONE")
+                attempt = 0
+                while True:
+                    vm.console.send_paced(probe_script(opts.egress_timeout))
+                    try:
+                        vm.console.expect(
+                            alldone, timeout=max(120, opts.egress_timeout + 90))
+                    except TimeoutError:
+                        report.add("boot", "probe script completed",
+                                   "LAW-07.3", False,
+                                   "PXV_ALLDONE never appeared; "
+                                   "see logs/probe-serial.log")
+                        probe_reached = False
+                        break
+                    clean = vm.console.clean()
+                    kv = parse_probe_output(clean)
+                    ruleset = nft_ruleset_slice(clean)
+                    cdb = marker_slice(clean, b"PXV_CDB_BEGIN", b"PXV_CDB_END")
+                    missing = [k for k in EXPECTED_KV if k not in kv]
+                    if not missing:
+                        log(f"  probe done: {len(kv)} measurements collected")
+                        break
+                    attempt += 1
+                    if attempt > 1:
+                        report.add("boot", "probe measurements complete",
+                                   "LAW-07.3", False,
+                                   f"missing after retry: {missing}; "
+                                   f"see logs/probe-serial.log")
+                        probe_reached = False
+                        break
+                    log(f"  probe incomplete (missing {missing}); re-running once")
+        finally:
+            if vm is not None:
+                try:
+                    with open(os.path.join(logdir, "probe-serial.log"), "wb") as f:
+                        f.write(vm.console.raw())
+                except Exception:
+                    pass
+                vm.stop()
+
+        if probe_reached and kv:
+            log("runtime assertions:")
+            report.add("boot", "image reaches userspace (control boot)",
+                       "LAW-07.3", True, "debug shell answered on ttyS0")
+            eval_runtime_tests(report, kv, ruleset, cdb,
+                               kv.get("cmdline", "").replace("|", " "))
+            if "stack" in tests:
+                if opts.mask_services:
+                    report.info("stack", "kiosk stack checks skipped",
+                                "LAW-01", "--mask-services masks both units")
+                else:
+                    eval_stack_tests(report, kv, opts.allow_missing_ui)
+        elif probe_reached:
+            report.add("boot", "probe script completed", "LAW-07.3", False,
+                       "no measurements returned")
+    else:
+        log("runtime probe boot skipped (--tests selection excludes it)")
+
+    # ---- tamper boot (test 5) ---------------------------------------------
+    if "tamper" in tests:
+        log("")
+        log(f"tamper test: flipping 1 byte at root-{root_kind} offset "
+            f"{TAMPER_OFFSET} in a copy of the image")
+        tampered = os.path.join(artifacts, "tampered.raw")
+        off, old, new = tamper_copy(image, tampered, root_part)
+        log(f"  byte at 0x{off:x}: {old:02x} -> {new:02x} "
+            f"(verity data block 0, read at first mount)")
+        if "roothash=" not in cmdline:
+            report.add("tamper", "UKI cmdline carries roothash=", "LAW-04.2",
+                       False, f"cmdline has no roothash=; verity cannot be "
+                              f"enforced: {cmdline}")
+        else:
+            report.add("tamper", "UKI cmdline carries roothash=", "LAW-04.2",
+                       True, "dm-verity root hash embedded in the UKI")
+            spec = VMSpec(**{**base_spec.__dict__, "image": tampered,
+                             "no_reboot": True})
+            run_tamper_boot(report, spec, qemu_bin, logdir, tamper_timeout)
+    else:
+        log("tamper test skipped (--tests selection excludes it)")
+
+    # ---- cleanup ----------------------------------------------------------
+    if not opts.keep:
+        shutil.rmtree(artifacts, ignore_errors=True)
+    log("")
+    log(f"serial transcripts kept in: {logdir}")
+    return report.summary()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

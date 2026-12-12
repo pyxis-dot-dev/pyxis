@@ -7,8 +7,15 @@
 
 set -euo pipefail
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-units_dir="${script_dir}/../systemd"
+# mkosi runs this script sandboxed at /work/postinst, where paths relative to
+# the real script location do not exist. mkosi binds the repository root
+# (BuildSources=..) at /work/src and exports $SRCDIR; prefer it and fall back
+# to the source-tree path for unsandboxed/older invocations.
+units_dir="${SRCDIR:-}/systemd"
+if [ ! -d "${units_dir}" ]; then
+    script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    units_dir="${script_dir}/../systemd"
+fi
 
 # Install every unit from the repo. These land in /usr/lib/systemd/system, which
 # also replaces the distribution's tmp.mount with the pyxisOS one.
@@ -18,6 +25,7 @@ install -Dm0644 -t "${BUILDROOT}/usr/lib/systemd/system" \
 
 # Enable the kiosk stack. `enable` follows each unit's [Install] section.
 systemctl --root="${BUILDROOT}" enable \
+    pyxis-sysd.service \
     pyxis-ui.service \
     run-pyxis-scratch.mount \
     tmp.mount \

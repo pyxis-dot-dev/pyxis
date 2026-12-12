@@ -1,0 +1,49 @@
+# pyxisOS privileged broker. The UI runs without capabilities and reaches this
+# daemon only through /run/pyxis/sysd.sock (root:pyxis, mode 0660).
+
+[Unit]
+Description=pyxisOS privileged system broker
+After=dbus.service run-pyxis-scratch.mount
+RequiresMountsFor=/run/pyxis/scratch
+
+[Service]
+Type=exec
+User=root
+Group=pyxis
+ExecStart=/usr/bin/pyxis-sysd
+Restart=on-failure
+RestartSec=1s
+UMask=0007
+
+RuntimeDirectory=pyxis
+RuntimeDirectoryMode=0750
+
+# LAW-06.2: only mount/umount and radio administration are retained.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN
+MemoryDenyWriteExecute=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+
+# Writable exceptions are limited to the broker socket/mounts and panic-lock
+# cache flush. ProtectKernelTunables is intentionally not enabled because
+# /proc/sys/vm/drop_caches must remain writable for LAW-05.3.
+ReadWritePaths=/run/pyxis /proc/sys/vm/drop_caches
+
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

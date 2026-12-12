@@ -1,6 +1,17 @@
 # Build output
 /target/
 
+# OS image build output (mkosi writes image.raw + split artifacts into mkosi/)
+/mkosi/*.raw
+/mkosi/*.efi
+/mkosi/*.vmlinuz
+/mkosi/*.initrd
+/mkosi/initrd
+/mkosi/initrd.cpio.zst
+
+# QEMU/OVMF verification harness workdir (scripts/verify-qemu.py)
+/.verify-work/
+
 # Encrypted vault files: real vaults never belong in git.
 #   *.pxh headers, *.pxc container files
 *.pxh
@@ -60,3 +71,6 @@ node_modules/
 
 # Agent skills and configurations
 .agents/
+
+# Staged kiosk stack for the image (scripts/build-image.sh)
+/build/

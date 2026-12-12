@@ -10,6 +10,22 @@ breaks the rule, `proptest` shrinks it to a small example and prints it.
 
 A failing law is a bug in Pyxis. Fix the code; never weaken the law.
 
+## These laws and pyxisOS
+
+When Pyxis runs as the pyxisOS kiosk, a second set of laws applies too:
+[`pyxisOS/laws.md`](pyxisOS/laws.md), the **OS laws**, cited as `LAW-NN.M`.
+To keep the two sets apart, cite the laws in this file as **Vault Law N**
+(e.g. "Vault Law 11", never bare "Law 11" or "LAW-11").
+
+* Both sets always apply. Where both speak to the same behavior, the stricter
+  one wins. An OS law may *remove* an app feature on pyxisOS, but never
+  relaxes a Vault law, and a Vault law is never permission to relax an OS law
+  (`LAW-00`).
+* If the two cannot both be met, that is a bug in the laws: fix the wording of
+  both files in the same commit.
+* What pyxisOS changes for the app is listed in
+  [On pyxisOS](#on-pyxisos) under the review rule below.
+
 Run them (they take a couple of seconds):
 
 ```sh
@@ -286,7 +302,16 @@ unintended backdoor open.
 This rule is app-wide (Rust `pyxis-core`/`pyxis-service`/`pyxis-ffi` and
 Flutter `app/`), enforced by code review plus targeted tests. Pyxis never
 writes decrypted file contents, thumbnails, PDFs, archive scratch, or names to
-disk, except an export / "Save to device" the user explicitly asks for.
+disk, except an export / "Save to device" the user explicitly asks for (an
+exception that does not exist on pyxisOS; see [On pyxisOS](#on-pyxisos)).
+
+**Scope: ciphertext is not plaintext.** The rule is about *decrypted* bytes.
+Writing the vault itself (`vault.pxh`, `vault.pxc`), encrypted single files
+(`PXSF` / `PXCK`), and AEAD-encrypted scratch spill is not a plaintext write
+and is not limited by this rule. Vault Laws 2–4, 7, 10, 13 and 14 are what
+make those writes safe. What the rule does forbid is any *side* file next to
+those writes: a plaintext staging copy, an unencrypted journal or index, or a
+decrypted temporary made "just for a moment" before encrypting.
 
 When reviewing a change, check that it:
 
@@ -312,4 +337,23 @@ itself"), `encrypted_index_hides_names_and_has_no_sidecars`
 (`crates/pyxis-service/src/lib.rs`), `encrypted_spill_hides_plaintext_on_disk_and_cleans_up_on_drop`
 (`crates/pyxis-service/src/archive/scratch.rs`), Dart production file-write and
 `libmpv`/Android hardening invariants (`app/test/security_and_invariants_test.dart`),
-and Laws 10 & 14 above.
+and Vault Laws 10 & 14 above.
+
+### On pyxisOS
+
+The OS laws in [`pyxisOS/laws.md`](pyxisOS/laws.md) tighten this rule for the
+kiosk build. Every Vault law above still holds unchanged. These are the only
+differences:
+
+| App behavior (elsewhere) | On pyxisOS | OS law |
+|---|---|---|
+| Export / "Save to device" writes plaintext on request | **Removed.** No plaintext export of any kind. Ciphertext (new vault, `PXSF`/`PXCK`) may be written only inside an exposed vault directory. | `LAW-03.5` |
+| Vault folder anywhere the user picks | Only on removable media, in the single directory `pyxis-sysd` exposes read-write at `/run/pyxis/vaults/<uuid>`. The rest of the volume is read-only. | `LAW-03.4`, `LAW-03.6` |
+| `ArchiveScratch` spills under `app_data_dir()/scratch` (or the OS temp dir) | Spills **only** to `/run/pyxis/scratch` (tmpfs, still AEAD-encrypted); no fallback, fails closed. No plaintext file of any kind, even on tmpfs. | `LAW-02.3` |
+| Video: `pyxis://` via libmpv, `127.0.0.1` loopback fallback; desktop `ffmpeg` thumbnails over loopback | `pyxis://` via `mpv_stream_cb_add_ro` **only**. The UI has no IP sockets, so the loopback server and `ffmpeg` thumbnailing are off; playback fails closed instead of falling back. | `LAW-05.4` |
+| Lock zeroizes keys and caches in-process | Same, then panic lock also `SIGKILL`s the UI process so `init_on_free=1` zeroes every page it held. An interrupted vault write is a crash covered by Vault Law 13. | `LAW-05.3` |
+| Vault Law 12 (`PXQU` quick unlock) | Not applicable (Android only). Must not be enabled on pyxisOS. | n/a |
+
+Vault Law 13 (crash-safe compaction) is also checked on the real pyxisOS image
+for every filesystem the OS will mount read-write (`LAW-07.4`), because USB
+removal and power loss mid-write are expected events on a kiosk.

@@ -4,27 +4,46 @@ Every commit to `pyxisOS` (system daemon, initramfs hooks, `mkosi` image definit
 
 ---
 
+## LAW-00: Scope, Naming & Precedence
+1. **Two Law Sets:** pyxisOS is governed by two documents that both apply at all times:
+   - this file, the **OS laws**, cited as `LAW-NN.M` (e.g. `LAW-03.4`);
+   - the root [`LAWS.md`](../LAWS.md), the **Vault laws**, cited as `Vault Law N` (e.g. `Vault Law 13`). They govern the vault format, cryptography, parsers, and the app-wide "plaintext never touches disk" review rule.
+2. **Stricter Rule Wins:** Where both sets speak to the same behavior, the stricter one applies. An OS law MAY remove an app feature on pyxisOS (e.g. `LAW-03.5`), but MUST NEVER relax a Vault law. A Vault law MUST NEVER be read as permission to relax an OS law.
+3. **Conflicts Are Bugs in the Laws:** If two laws cannot both be satisfied, the build is failed until the wording of *both* documents is fixed in the same commit. Never resolve a conflict by weakening code to satisfy one side silently.
+4. **Ciphertext Is Not Plaintext:** Writing vault ciphertext (`vault.pxh`, `vault.pxc`, `PXSF`/`PXCK` files, AEAD-encrypted scratch spill) is not a plaintext write. Its safety is guaranteed by Vault Laws 2–4, 7, 10, 13 and 14, not by the OS. OS laws restrict *where* ciphertext may be written (`LAW-03.4`), never *whether* a vault may be updated.
+
+---
+
 ## LAW-01: Strict Privilege Separation & Typed IPC Boundary
 1. **Unprivileged UI:** The Pyxis Flutter binary and `cage` Wayland compositor MUST execute under the dedicated unprivileged `pyxis` user and group (`uid >= 1000`). The `pyxis` user MUST NOT belong to `wheel`, `sudo`, `disk`, `storage`, or `adm`, and MUST NOT have `sudo` or Polkit elevation rules.
-2. **Single Privileged Broker (`pyxis-sysd`):** All privileged operations (Wi-Fi via `iwd`, external block device inspection/mounting via `udisks2` or `mount(2)`, PipeWire audio routing, `systemd-logind` power/brightness, and panic lock) MUST flow exclusively through `pyxis-sysd`.
+2. **Single Privileged Broker (`pyxis-sysd`):** All privileged operations (Wi-Fi via `iwd`, external block device inspection/mounting via `udisks2` or `mount(2)`, vault-directory write exposure (`LAW-03.4`), PipeWire audio routing, `systemd-logind` power/brightness, and the system half of panic lock (`LAW-05.3`)) MUST flow exclusively through `pyxis-sysd`. Key material never crosses into `pyxis-sysd`: vault keys live only in `pyxis-core` inside the UI process.
 3. **Restricted Socket:** `pyxis-sysd` MUST expose only `/run/pyxis/sysd.sock` owned by `root:pyxis` with mode `0660`.
-4. **Zero Shell Execution:** `pyxis-sysd` MUST NOT spawn interactive or non-interactive shells (`sh`, `bash`, `dash`, `zsh`) or pass user/IPC strings to `std::process::Command`.
+4. **Zero Shell Execution:** `pyxis-sysd` MUST NOT spawn interactive or non-interactive shells (`sh`, `bash`, `dash`, `zsh`) or pass user/IPC strings to `std::process::Command`. Control of other units (e.g. killing `pyxis-ui.service` in `LAW-05.3`) MUST use the systemd D-Bus API, not `systemctl` or `kill` subprocesses.
 
 ---
 
 ## LAW-02: Zero Persistent Plaintext & Ephemeral Scratch
 1. **No Swap:** Swap MUST be disabled at kernel boot (`noswap`), and `zram` or swapfile units MUST NOT exist in the image.
 2. **RAM-Only Scratch:** `/tmp`, `/var/tmp`, and `/run/pyxis/scratch` MUST be mounted as `tmpfs` with `mode=0700,nosuid,nodev,noexec` and explicit size caps.
-3. **Scratch Containment:** Decrypted media previews, archive extractions, PDF render caches, and thumbnail buffers MUST reside exclusively under `/run/pyxis/scratch` and unlink immediately on close.
+3. **Scratch Containment:** Decrypted bytes (media previews, archive extractions, PDF renders, thumbnails, file and folder names) MUST stay in process memory (`Zeroizing` buffers in Rust, zero-filled caches in Dart) and MUST NOT be written to *any* file, including files on `tmpfs`. The only files permitted under `/run/pyxis/scratch` are AEAD-encrypted spill files that satisfy Vault Law 14 (`ArchiveScratch`), unlinked on finish, cancel, error, or Lock. On pyxisOS the app's scratch directory MUST resolve to `/run/pyxis/scratch` and MUST NOT fall back to `app_data_dir()`, `$HOME`, or `std::env::temp_dir()`; if `/run/pyxis/scratch` is unavailable the operation MUST fail closed.
 4. **Core Dump Suppression:** Kernel and userspace core dumps MUST be disabled (`fs.suid_dumpable=0`, `ulimit -c 0`, `Storage=none` in `coredump.conf`).
 5. **Memory Poisoning & Zeroization:** Kernel boot MUST enable `init_on_alloc=1` and `init_on_free=1`. Inside `pyxis-sysd` and `pyxis-core`, all passphrases, derived keys, and IPC credential buffers MUST be wrapped in `Zeroizing<T>` and zeroized on drop—including early-return error paths.
 
 ---
 
 ## LAW-03: Block Device & Mount Confinement
-1. **No Host Auto-Mount:** Internal storage controllers (NVMe, SATA, eMMC) MUST NOT auto-mount during LiveUSB or unauthenticated boot states.
+1. **No Host Auto-Mount:** Internal storage controllers (NVMe, SATA, eMMC) MUST NOT auto-mount during LiveUSB or unauthenticated boot states, and MUST NEVER be mounted read-write by pyxisOS.
 2. **Canonical Path Validation:** Before inspecting or mounting any removable block device, `pyxis-sysd` MUST canonicalize the device path, verify it resolves directly under `/dev/` as a block special file (`S_IFBLK`), and reject symlinks or path traversal (`..`).
-3. **Mandatory Mount Flags:** Every removable media mount created by `pyxis-sysd` or `.mount` units MUST enforce `ro,nosuid,nodev,noexec` (or `rw,nosuid,nodev,noexec` only when explicitly exporting an encrypted vault archive) under `/run/pyxis/mounts/<validated-uuid>`.
+3. **Read-Only by Default:** Every removable media mount visible to the UI under `/run/pyxis/mounts/<validated-uuid>` MUST be `ro,nosuid,nodev,noexec`. The *only* read-write exposure of removable media is the single vault directory described in `LAW-03.4`; there is no other `rw` case.
+4. **Vault Directory Write Exposure:** So that Vault Laws 6 and 13 (password change, rekey, compaction) and ordinary adds/renames/deletes can work, `pyxis-sysd` MAY expose exactly one directory of a removable volume read-write, and only when all of the following hold:
+   - the request arrives over `sysd.sock` while a Pyxis session is unlocked;
+   - the directory is named by a single relative path component under the volume root, validated with the same rules as Vault Law 11 (no `..`, `.`, slashes, backslashes, control/BiDi/zero-width characters, NUL), and is a real directory, not a symlink;
+   - it either already holds regular (non-symlink) `vault.pxh` and `vault.pxc` files whose header carries the Pyxis magic, or it is a new, empty directory created by `pyxis-sysd` itself for a new vault;
+   - the volume's filesystem is on an explicit `rw` allowlist, and every filesystem on that allowlist passes the `LAW-07.4` crash gate.
+
+   `pyxis-sysd` MUST mount the filesystem at a root-only (`0700`) staging point, bind-mount **only that directory** `rw,nosuid,nodev,noexec` at `/run/pyxis/vaults/<validated-uuid>`, and keep the rest of the volume `ro` under `/run/pyxis/mounts/<validated-uuid>`. The exposure ends on session lock, panic lock, or device removal.
+5. **No Plaintext Export on pyxisOS:** The export exception in the Vault laws' "plaintext never touches disk" rule (export / "Save to device") does not exist on pyxisOS. The pyxisOS build of the UI MUST NOT offer plaintext export, and `pyxis-sysd` MUST refuse any write exposure that is not a vault directory under `LAW-03.4`. Ciphertext-only outputs (a new vault, `PXSF`/`PXCK` encrypted files) MAY be written, but only inside a `LAW-03.4` vault directory.
+6. **No Persistent Writable Storage:** The pyxisOS image MUST NOT contain a writable persistent partition. Vaults live only on removable media exposed under `LAW-03.4`; app settings that must persist live inside the vault (encrypted) or nowhere.
 
 ---
 
@@ -32,24 +51,33 @@ Every commit to `pyxisOS` (system daemon, initramfs hooks, `mkosi` image definit
 1. **Signed UKI:** The kernel, initramfs, and hardened command line MUST be packaged into a Unified Kernel Image (`.efi`) signed with owner-controlled UEFI Secure Boot keys.
 2. **Read-Only Verified Root:** The root filesystem MUST be immutable (`EROFS` or `SquashFS`) protected by a `dm-verity` Merkle root hash embedded in the signed UKI.
 3. **Fail-Closed Verification:** Any `dm-verity` block mismatch MUST immediately panic or halt boot. Writable root overlays or emergency debug shells on verification failure are forbidden.
-4. **LiveUSB Detach (`toram`):** LiveUSB boots MUST copy and verify the root image into RAM before mounting userspace and unmount the physical USB boot partition so the stick can be removed post-boot.
+4. **LiveUSB Detach (`toram`):** LiveUSB boots MUST copy and verify the root image into RAM before mounting userspace and unmount the physical USB boot partition so the stick can be removed post-boot. Removing the boot medium after `toram` completes is normal operation and MUST NOT by itself trigger panic lock (see `LAW-05.3`).
 
 ---
 
 ## LAW-05: Air-Gapped Network Default & Kiosk Isolation
 1. **Radio & Egress Kill Default:** Boot MUST initialize with `rfkill block all` and a default-drop `nftables` policy (`policy drop` on `input`, `forward`, and `output`). Network interfaces and TLS 1.3 egress rules may open only when explicitly toggled inside an unlocked Pyxis session.
 2. **Minimal Kiosk Surface:** `cage` MUST run without XWayland, clipboard persistence managers, or `xdg-desktop-portal` screen-capture/screencast backends.
-3. **Panic Lock:** Triggering panic lock (hotkey or USB removal in LiveUSB mode) MUST zeroize active keys in `pyxis-core`, unmount and recreate `/run/pyxis/scratch`, flush kernel caches (`vm.drop_caches=3`), re-engage `rfkill block all`, and return to the Argon2id unlock screen.
+3. **Panic Lock:** Panic lock is triggered by the hotkey (detected by the UI) or by removal of any device that holds an active `LAW-03.4` vault exposure (detected by `pyxis-sysd`). It MUST run these steps in order, attempting every step even if an earlier one fails:
+   1. **In-process lock:** when the UI initiates, `pyxis-core` drops the session and zeroizes all keys and caches (the Vault laws' Lock path) *before* sending `PanicLock` to `pyxis-sysd`.
+   2. **Kill the UI:** `pyxis-sysd` MUST `SIGKILL` `pyxis-ui.service` through the systemd D-Bus API, whoever initiated. Process death, together with `init_on_free=1`, zeroes every page the UI held, including copies in-process zeroization cannot reach (e.g. the Dart heap). A torn vault write is then a crash covered by Vault Law 13.
+   3. **Unmount:** remove every `LAW-03.4` vault exposure and every removable mount.
+   4. **Scratch:** unmount and recreate `/run/pyxis/scratch`.
+   5. **Caches:** flush kernel caches (`vm.drop_caches=3`), after the unmounts so freed page cache is included.
+   6. **Radios:** re-engage `rfkill block all`.
+   7. **Restart:** `pyxis-ui.service` restarts to the Argon2id unlock screen.
+4. **No IP Sockets in the UI:** `pyxis-ui.service` MUST restrict address families to `AF_UNIX AF_NETLINK`. The Vault laws' `127.0.0.1` loopback media server (WebKitGTK fallback and desktop `ffmpeg` thumbnailing) is therefore disabled on pyxisOS. Video MUST play only through the in-memory `libmpv` `mpv_stream_cb_add_ro` (`pyxis://`) path. If that path is unavailable, playback fails closed; it never falls back to loopback HTTP.
 
 ---
 
 ## LAW-06: Systemd Sandboxing Floor
-1. **UI Service (`pyxis-ui.service`):** MUST declare `User=pyxis`, `Group=pyxis`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, and `RestrictSUIDSGID=yes`.
-2. **Daemon Service (`pyxis-sysd.service`):** MUST declare `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `RestrictSUIDSGID=yes`, `MemoryDenyWriteExecute=yes`, and a minimal `CapabilityBoundingSet=` restricted strictly to `CAP_SYS_ADMIN` (for `mount`/`umount`) and `CAP_NET_ADMIN` (for `rfkill`/`nftables`).
+1. **UI Service (`pyxis-ui.service`):** MUST declare `User=pyxis`, `Group=pyxis`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictSUIDSGID=yes`, and `RestrictAddressFamilies=AF_UNIX AF_NETLINK` (`LAW-05.4`). `ReadWritePaths=` MUST be limited to `/run/pyxis/scratch` and `/run/pyxis/vaults`.
+2. **Daemon Service (`pyxis-sysd.service`):** MUST declare `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `RestrictSUIDSGID=yes`, `MemoryDenyWriteExecute=yes`, and a minimal `CapabilityBoundingSet=` restricted strictly to `CAP_SYS_ADMIN` (for `mount`/`umount`, and the systemd D-Bus privilege check used in `LAW-05.3`) and `CAP_NET_ADMIN` (for `rfkill`/`nftables`).
 
 ---
 
 ## LAW-07: Secret Hygiene & Automated Verification Gates
 1. **No Derived `Debug` on Sensitive Types:** Structs or enums handling passphrases, keys, tokens, or raw IPC auth payloads MUST NOT use `#[derive(Debug)]`; any manual `fmt::Debug` implementation MUST redact secret fields as `"[REDACTED]"`.
 2. **Zero Secret Logging:** `tracing` and `log` macros MUST NEVER emit passphrases, key material, vault headers, or decrypted filenames.
-3. **Mandatory CI Gates:** Every PR or agent commit MUST pass `semgrep --config semgrep/pyxis-os.yaml --error` and automated QEMU/OVMF runtime assertions (zero swap, zero core dumps, `nftables` drop counters, and `dm-verity` tamper boot halt).
+3. **Mandatory CI Gates:** Every PR or agent commit MUST pass `semgrep --config semgrep/pyxis-os.yaml --error`, the Vault law suites (`cargo test -p pyxis-core --lib laws::` and `cargo test -p pyxis-service --lib laws::`), and automated QEMU/OVMF runtime assertions (zero swap, zero core dumps, `nftables` drop counters, and `dm-verity` tamper boot halt).
+4. **Combined OS × Vault Gate:** The QEMU suite MUST also assert, on the real image: (a) the Vault Law 13 crash-safety tests pass on a `LAW-03.4` vault exposure for every filesystem on the `rw` allowlist, including power-cut and device-removal mid-write; (b) panic lock leaves no `pyxis-ui` process, no vault exposure, and an empty `/run/pyxis/scratch`; (c) `pyxis-ui` cannot open an `AF_INET`/`AF_INET6` socket or write outside `/run/pyxis/scratch` and `/run/pyxis/vaults`.

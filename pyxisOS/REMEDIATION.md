@@ -1,0 +1,264 @@
+# pyxisOS remediation plan
+
+Source: the 2026-12-11 read-only audit of `pyxis-sysd/`, `systemd/`, `mkosi/`,
+`semgrep/`, `.githooks/`, `scripts/`, plus the fixes carried over from the
+laws reconciliation (`F1`–`F6`). Every finding has an ID, so commits and PRs can
+cite it (`fix(C1): …`). Tick an item only when its **Done when** check passes on
+the real image, not just in a unit test.
+
+The plan runs in phases. Each phase depends on the ones before it: there is no
+point fixing panic lock (Phase 2) before the stack can boot and be tested
+(Phase 1).
+
+Status key: `[ ]` open · `[~]` in progress · `[x]` done.
+
+---
+
+## Phase 1: Make the real stack boot and be tested
+
+Nothing below can be verified until the shipped image contains both binaries
+and the QEMU gate stops masking them.
+
+- [~] **S1.1 Package `pyxis-sysd` into the image.** `scripts/build-image.sh`
+  builds it (`--release --locked`) and stages it at `build/pyxisos-root/usr/bin/`;
+  `mkosi.conf` `ExtraTrees=` copies that tree in, and fails if it was not staged.
+  *Done when:* `/usr/bin/pyxis-sysd` exists in the booted guest and
+  `pyxis-sysd.service` is `active`.
+- [~] **S1.2 Package the Flutter UI at `/opt/pyxis/`.** Built by
+  `flutter build linux --release`, or taken from `PYXIS_UI_BUNDLE=<bundle dir>`.
+  Runtime libraries (`gtk3`, `mpv` for `libmpv`, fonts) are in `Packages=`.
+  *Done when:* `/opt/pyxis/pyxis` exists and `pyxis-ui.service` is `active` with
+  zero restarts after boot.
+- [~] **S1.3 QEMU gate stops masking the kiosk services** and asserts they run,
+  with a virtio GPU so `cage` has a DRM device. `--mask-services` is opt-in;
+  `--allow-missing-ui` downgrades only the UI checks to warnings for sysd-only
+  development images.
+  *Done when:* `scripts/verify-qemu.py` passes with no masking.
+- [ ] **S1.5 Build-host space.** With the UI runtime the image pulls in 331
+  packages (`mpv` → `ffmpeg`; `mesa` → `llvm-libs`; `systemd-ukify` → Python).
+  `systemd-repart` copies the whole root tree into the mkosi workspace's
+  `/var/tmp` to build the EROFS root, so the build needs roughly 12 GB free.
+  The workspace must be a local filesystem outside the repo: virtiofs fails
+  with unprivileged user-namespace ownership, and mkosi refuses a workspace
+  inside `BuildSources=..`. Set `PYXIS_MKOSI_WORKSPACE` to such a directory.
+- [ ] **S1.4 Separate test profile.** The debug shell, `bash` and every probe
+  tool live in a mkosi test profile, not the shipped image (prerequisite for C2
+  and H6). *Done when:* the production image has no shell and the gate still
+  runs against the test profile.
+
+---
+
+## Phase 2: Critical defects
+
+- [ ] **C1. sysd mounts are invisible to the host and UI.**
+  `ProtectSystem`/`ProtectHome`/`PrivateTmp` give `pyxis-sysd` a private mount
+  namespace, so `DeviceMount` (`devices.rs:273`) and panic lock's scratch
+  remount (`lockdown.rs:27-62`) only change sysd's own view.
+  *Fix:* have PID1 do every mount: transient `.mount` units via
+  `StartTransientUnit` (`What=/dev/disk/by-diskseq/N`,
+  `Options=ro,nosuid,nodev,noexec`, `BindsTo=` the device unit). Panic lock uses
+  `KillUnit`/`StopUnit`/`RestartUnit`. Drop `@mount` from sysd's syscall filter.
+  *Done when:* after `DeviceMount`, `findmnt` in the **host** namespace and in
+  the UI's namespace shows the mount; after panic lock, the host's
+  `/run/pyxis/scratch` is a fresh, empty tmpfs.
+- [ ] **F4. Panic lock per LAW-05.3** (needs C1): the UI zeroizes, then sysd
+  SIGKILLs `pyxis-ui.service` over D-Bus, removes vault exposures and mounts,
+  recreates scratch, drops caches, blocks radios, and the UI restarts at the
+  unlock screen. Add a device-removal watcher (udev netlink) that triggers it.
+  Files: `lockdown.rs:85-106`, `server.rs:115-120`.
+  *Done when:* gate check (b) of LAW-07.4 passes: no `pyxis-ui` process from
+  before the lock, no vault exposure, empty scratch.
+- [ ] **C2. Verified boot is not anchored.** The UKI is unsigned (the gate
+  itself logs this), the cmdline can be edited, and `debug-shell.service` is not
+  masked (`mkosi.postinst:38`).
+  *Fix:* `SecureBoot=yes` with owner keys; boot the UKI directly
+  (`Bootloader=uki`, or a loader with `editor no`); mask `debug-shell.service` in
+  both the image and the initrd; the debug shell lives only in the S1.4 test
+  profile.
+  *Decide first:* owner-controlled keys versus "LiveUSB that boots any laptop"
+  (shim+MOK, or key enrolment per machine).
+  *Done when:* the gate boots via firmware → UKI (no `-kernel`), Secure Boot is
+  enforced in OVMF, and an appended `systemd.debug_shell` is ignored.
+- [ ] **C3. LiveUSB boot de-authorizes its own root device.**
+  `rules.conf:6` blocks class 08 and `PresentDevicePolicy=apply-policy`
+  (`usbguard-daemon.conf:12`) applies it to the boot stick; `toram` (LAW-04.4) is
+  not implemented.
+  *Fix:* implement `toram` in the initrd (copy the root and verity data to RAM,
+  check `roothash` against the RAM copy, release the stick). Then authorize
+  storage per device only through sysd calling usbguard's IPC on an explicit
+  user request.
+  *Done when:* the gate boots from an emulated USB stick (`-device qemu-xhci
+  -device usb-storage`), the stick can be detached after boot, and the system
+  keeps running.
+
+---
+
+## Phase 3: High
+
+- [ ] **H7. Make the gates real** (do this early, so later fixes are checked).
+  - Semgrep scans untracked files: pass explicit file lists, or run it in CI on
+    the committed tree (AGENTS/pre-commit currently scan only tracked files).
+  - CI runs `semgrep/pyxis-os.yaml` (today `ci.yml:191` runs only
+    `.semgrep/crypto.yml`).
+  - CI builds the image and runs `scripts/verify-qemu.py` (needs KVM or TCG).
+  - The pre-commit hook scans the staged tree, not the working tree (L7).
+  *Done when:* a deliberately bad unit or `Command::new("sh")` fails CI.
+- [ ] **H1. Hostile filesystems reach the kernel.** The fstype comes from blkid
+  (`devices.rs:79-80, 276`) and mounts are allowed while locked
+  (`server.rs:109-114`).
+  *Fix:* fstype allowlist (vfat/exfat; ext4 only with `norecovery`);
+  `install <fs> /bin/false` in `modprobe.d` for every other filesystem; gate
+  list and mount on unlock; longer term, a sandboxed FUSE driver so the kernel
+  never parses the media.
+- [ ] **H2. No peer authentication on `sysd.sock`.** `server.rs:144` ignores
+  peer credentials and `SessionUnlock` is self-asserted (`server.rs:57-60`).
+  *Fix:* `SO_PEERCRED` uid check plus `SO_PEERPIDFD` and a cgroup check for
+  `pyxis-ui.service`; socket activation (`pyxis-sysd.socket`, root:pyxis 0660);
+  remove `SessionUnlock` or bind it to real proof.
+- [ ] **H3. Radios are on at boot, and the UI can unblock them.** Nothing does
+  `rfkill block all` at boot; `/dev/rfkill` is `uaccess`-tagged
+  (`70-uaccess.rules:97`).
+  *Fix:* `rfkill.default_state=0`; udev rule `KERNEL=="rfkill", TAG-="uaccess"`;
+  UI `DevicePolicy=closed`.
+- [ ] **H4. No DMA protection.** Add `intel_iommu=on amd_iommu=force_isolation
+  iommu=force iommu.strict=1 efi=disable_early_pci_dma` (`mkosi.conf:27`);
+  blacklist `thunderbolt` or add a bolt policy.
+- [ ] **H5. dm-verity does not fail closed at runtime.** Add
+  `systemd.verity_root_options=panic-on-corruption`; add a gate test that
+  corrupts a data block read **after** boot (today only the superblock is
+  flipped, `verify-qemu.py:92`).
+- [ ] **H6. The UI sandbox has writable+exec paths and the image ships a full
+  userland.** `/dev/shm` and `/run/pyxis-ui` are writable and executable;
+  `bash`, `util-linux`, Python (via `systemd-ukify`) and the `mpv` CLI are in the
+  image.
+  *Fix:* `NoExecPaths=/` + `ExecPaths=/usr/bin/cage /opt/pyxis /usr/lib`;
+  `DevicePolicy=closed` with `DeviceAllow=char-drm rw, char-input r,
+  /dev/tty1 rw`; drop `bash`/`systemd-ukify`/`erofs-utils` from the runtime image
+  (S1.4); later, Landlock self-restriction in the app.
+- [ ] **F1. Vault directory write exposure (LAW-03.4)** (needs C1, C3, H1): new
+  IPC request, root-only staging mount, bind-mount of exactly one directory
+  `rw,nosuid,nodev,noexec` at `/run/pyxis/vaults/<uuid>`. Today `devices.rs:277`
+  is always `MS_RDONLY`.
+- [ ] **F2. UI `ReadWritePaths=/run/pyxis/vaults`** (`pyxis-ui.service:67`),
+  needs F1.
+- [ ] **F6. LAW-07.4 combined gate checks:** Vault Law 13 crash tests on a real
+  vault exposure for every allowlisted filesystem (power cut and device removal
+  mid-write); panic-lock postconditions checked from the host namespace; UI-uid
+  negative tests (no `AF_INET`, no writes outside scratch and vaults, no
+  `/dev/rfkill`).
+
+---
+
+## Phase 4: Medium
+
+- [ ] **M1. `PAMName=login` starts an unsandboxed `user@1000` manager**
+  (`pyxis-ui.service:24`), whose children can reach `sysd.sock` and the Wayland
+  socket. *Fix:* `user-light` session class (systemd ≥ 256) or seatd; mask
+  `user@.service`. Also decide audio (PipeWire is unreachable today).
+- [ ] **M2. usbguard rules are too broad and fail open.** Use
+  `allow with-interface all-of { 03:*:* }` and
+  `allow with-interface equals { 09:00:* }`; add `usbcore.authorized_default=2`;
+  make the UI `Requires=usbguard.service`.
+- [ ] **M3. The firewall fails open.** Drop-ins making `iwd` and the UI
+  `Requires=`/`After=nftables.service`. The egress toggle described at
+  `nftables.conf:4` does not exist (see "Wi-Fi decision" below).
+- [ ] **M4. sysd without `ProtectKernelTunables`** (`pyxis-sysd.service:30-33`).
+  Enable it and keep `ReadWritePaths=/proc/sys/vm/drop_caches`; verify the
+  deeper path stays writable.
+- [ ] **M5. Credential copies escape `Zeroizing`.** Fixed 64 KiB `Zeroizing`
+  buffer with no reallocation (`server.rs:230,259`); wipe `chunk` (231); a
+  dedicated passphrase deserializer instead of an internally tagged enum
+  (`ipc.rs:14,22`); document the zbus agent copy (`wifi.rs:235-237`) as a
+  residual.
+- [ ] **M6. Lifecycle fragility.** Move scratch out of sysd's
+  `RuntimeDirectory=pyxis` (or `RuntimeDirectoryPreserve=yes`); UI
+  `BindsTo=pyxis-sysd.service` so the UI fails closed when sysd dies; socket
+  activation (with H2).
+- [ ] **M7. Gettys and VT switching.** `NAutoVTs=0`, `ReserveVT=0`, mask
+  `getty@`, `autovt@`, `serial-getty@` and `console-getty`; UI
+  `Restart=always`. Verify root is locked in the rootfs, not just the initrd.
+- [ ] **M8. Mount handling gaps.** Unmount/eject API; no stale UUID directories
+  (`devices.rs:257-262`); a timeout on hostile slow devices; `BLKROSET` before a
+  read-only mount; `norecovery` for ext4; identify devices by `diskseq`, not the
+  attacker-chosen UUID. Mostly solved by C1's transient units.
+- [ ] **F3. Scratch directory is `/run/pyxis/scratch` on pyxisOS** with no
+  fallback (LAW-02.3): `crates/pyxis-service/src/archive/mod.rs:677-683`.
+- [ ] **F5. pyxisOS UI build:** remove plaintext export (LAW-03.5:
+  `files.rs:236`, `lib.rs:2115`) and the loopback fallback (LAW-05.4:
+  `lib.rs:1490`, `app/lib/media/video_controller.dart:270`).
+
+---
+
+## Phase 5: Low
+
+- [ ] **L1.** Replace the `noswap` placebo with `systemd.swap=0`; mask
+  `swap.target`; drop the "cmdline has noswap" check.
+- [ ] **L2.** `DefaultLimitCORE=0` (`system.conf.d`) and `LimitCORE=0` on both
+  services.
+- [ ] **L3.** UI `StandardOutput=null` in release builds, or rotate and vacuum
+  the journal on panic lock.
+- [ ] **L4.** iwd agent checks the D-Bus sender is iwd (`wifi.rs:226-242`), if
+  Wi-Fi survives.
+- [ ] **L5.** Connection cap and read timeout on `sysd.sock`
+  (`server.rs:142-156`).
+- [ ] **L6.** UI-before-socket race: fixed by socket activation (H2).
+- [ ] **L7.** Pre-commit scans the staged tree (with H7).
+- [ ] **L8.** `BuildSources=..` binds the whole repo; bind only what the build
+  needs (`mkosi.conf:14`).
+- [ ] **L9.** Device check-then-mount race: fixed by `diskseq` (C1/M8).
+- [ ] **L10.** UI `AF_NETLINK` broader than `KOBJECT_UEVENT`; seccomp argument
+  filter if it matters.
+
+---
+
+## Phase 6: Static and runtime check blind spots
+
+- [ ] **B1.** Shell rule matches literals only: also catch `/usr/bin/bash`,
+  `/bin/dash`, a variable program, `.args(["-c", …])`, `CommandExt::exec`,
+  `nix::unistd::execv*`; add a taint rule for IPC strings reaching `Command`.
+- [ ] **B2.** Socket-mode rule sees identifiers, not values (`server.rs:193`
+  passes `SOCKET_MODE`).
+- [ ] **B3.** Mount rule: require `MS_RDONLY` (or the LAW-03.4 vault path);
+  cover `fsmount`/`mount_setattr`/`move_mount` and `Command::new("mount")`.
+- [ ] **B4.** `/dev` path rule misses `Path::new("/dev").join(x)`
+  (`devices.rs:198`) and `format!("/dev/{x}")`.
+- [ ] **B5.** `Debug` rule is name-based: match types holding `Zeroizing` or
+  `SecretString`, including tuple structs (`wifi.rs:204`).
+- [ ] **B6.** Logging rule ignores `eprintln!`/`println!`.
+- [ ] **B7.** systemd rules: scan drop-ins, `.socket` units and
+  `mkosi.extra/etc/systemd/system`; catch `CapabilityBoundingSet=~…`
+  (a deny-list), `ExecStart=/bin/sh -c`, and `Options=noexec,exec`; require
+  `CapabilityBoundingSet`, `SystemCallFilter` and `DevicePolicy`.
+- [ ] **B8.** QEMU gate: boot through firmware → UKI (C2); USB disk (C3); run
+  probes as the `pyxis` uid too (F6).
+
+---
+
+## Decisions still needed
+
+- **Secure Boot keys vs. boot-anywhere LiveUSB** (blocks C2).
+- **Wi-Fi decision:** nothing in the app needs the network today, and
+  `nftables` drops all egress anyway. Recommendation: delete `wifi.rs`, iwd,
+  cfg80211/mac80211 and the Wi-Fi firmware until a feature needs them. That
+  closes H3's 802.11 attack surface and L4, and removes M3's toggle question.
+- **Read-write filesystem allowlist** for vault volumes (F1, LAW-03.4).
+- **Audio:** PipeWire through sysd (LAW-01.2) or no audio (M1).
+- **Image size vs. `toram`:** `toram` (C3) needs RAM for the whole root image.
+  `gtk3` + `mpv` + `mesa` make it multiple GB. Options: a slimmer libmpv build,
+  dropping unused firmware, or software rendering only. This decides the
+  minimum RAM for LiveUSB laptops.
+
+## Architecture direction (from the audit)
+
+1. PID1 owns every mount (C1, M8, L9); a FUSE sandbox for hostile media later
+   (H1).
+2. Callers are authenticated by cgroup, not by claims (H2).
+3. Signed UKI, booted directly; test access only in the test profile (C2, S1.4).
+4. Kernel surface cut on the cmdline and with sysctls, including
+   `kernel.modules_disabled=1` after boot with a preloaded module set (H1, H3,
+   H4, H5, L1).
+5. Layered UI confinement: `ExecPaths`, `DevicePolicy`, then Landlock (H6).
+6. No other uid-`pyxis` processes, or a patched cage without screencopy and
+   data-control globals (M1).
+7. `toram`, then usbguard blocks storage except per-device grants (C3).
+8. No Wi-Fi until something needs it.
