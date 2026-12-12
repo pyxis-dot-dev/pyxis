@@ -40,10 +40,26 @@
 
    A passing unit test is not proof: a fix counts only when the gate passes on the booted image.
 
-   While iterating, run only the gate group your change touches: `--tests quick` (one boot, no USB/network),
-   `--tests probe` (tests 1-4, 6, 7), `--tests boot` (dm-verity tamper + Secure Boot), or single tests such as
-   `--tests secureboot`. Before every commit, run the full gate (`--tests all`, the default). The gate prints
-   per-phase timings at the end.
+   How much of the gate to run, and when:
+
+   - **While iterating:** run only the group your change touches: `--tests quick` (one boot, no USB/network),
+     `--tests probe` (tests 1-4, 6, 7, 9 and the phrase test), `--tests boot` (dm-verity tamper, Secure Boot,
+     low memory), or single tests such as `--tests phrase`.
+   - **Before every commit:** run `--tests commit` (everything except the Secure Boot boots, about 6 min) on the
+     image built from the tree you commit. Add `secureboot` (`--tests commit,secureboot`) when the change touches
+     the boot chain: the UKI, its signing or PCR signing, shim/MOK, the kernel command line, the ESP layout,
+     `scripts/build-image.sh`, or the Secure Boot test itself. The `commit` group must keep the swap,
+     core-dump, nftables and dm-verity tamper tests: `LAW-07.3` requires them on every agent commit.
+   - **Before every push or merge:** run the full gate (`--tests all`, the default) once, on an image built from
+     the commit you push. If it fails, fix it in a new commit and run the full gate again.
+   - **No rebuild needed** when only `scripts/verify-qemu.py`, docs, or `*.md` changed since the last image
+     build: re-run the gate on that image.
+   - **A flaky check is a bug.** Fix the check's timing or setup; never loosen what it asserts, and do not
+     re-run until it happens to pass.
+
+   A finding is ticked in `REMEDIATION.md` only when its **Done when** check passes on the real image, in
+   whichever gate run covers it (Secure Boot findings need the `secureboot` test). The gate prints per-phase
+   timings at the end.
 
    Gate test 8 (Secure Boot) needs `virt-fw-vars` from `virt-firmware` (`pacman -S virt-firmware`,
    or `python3 -m venv build/cache/virt-firmware && build/cache/virt-firmware/bin/pip install virt-firmware`).
