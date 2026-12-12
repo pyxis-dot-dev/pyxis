@@ -394,10 +394,31 @@ and the QEMU gate stops masking them.
   If pyxisOS is shared widely, consider a Microsoft-signed shim with the
   pyxisOS certificate built in (shim review + EV code-signing certificate),
   which removes the per-PC enrollment step.
-- **Wi-Fi decision:** nothing in the app needs the network today, and
-  `nftables` drops all egress anyway. Recommendation: delete `wifi.rs`, iwd,
-  cfg80211/mac80211 and the Wi-Fi firmware until a feature needs them. That
-  closes H3's 802.11 attack surface and L4, and removes M3's toggle question.
+- ~~Wi-Fi~~ **Decided 2026-12-12: drop Wi-Fi.** Delete `wifi.rs` and its
+  IPC requests, iwd, cfg80211/mac80211 and the Wi-Fi firmware; update
+  LAW-01.2 and LAW-05 in the same commit. Closes H3's 802.11 surface and L4,
+  removes M3's toggle question, shrinks the image for `toram`.
+- **Decided 2026-12-12: C4 stores the sealed phrase on the vault medium**
+  (option A): one small TPM-sealed file per PC next to the vault, read-only
+  before unlock, written only while unlocked (LAW-03.4). Nothing is written
+  into the PC's TPM NV storage. A separate PCR-policy signing key (not the
+  Secure Boot key), kept outside the repo like the SB key. Needs a law line
+  that allows this sealed file (LAW-00.4 lists only vault ciphertext) and
+  one that says a missing phrase on a PC that had one means "do not unlock".
+  Start with a fixed phrase; a TOTP-style code is a possible later upgrade.
+- **Decided 2026-12-12: pyxisOS and a vault may share one stick**, as long
+  as it stays as safe as two sticks. Plan: the image still ships no writable
+  partition (LAW-03.6); a host-side tool (e.g. `scripts/make-stick.sh`, run
+  on the owner's own OS) writes the image and adds a vault partition in the
+  free space. pyxisOS never repartitions a disk. After `toram` (C3) that
+  partition is handled like any other removable vault medium (sysd, usbguard
+  grant, read-only before unlock, one read-write vault directory). The
+  image's own partitions are never mounted read-write. Vaults on other
+  removable media keep working and can be imported (ciphertext copy into
+  the vault directory). Reword LAW-03.6 to say this. Importing from the PC's
+  internal disks is **not** decided: ask the owner first (the laws forbid
+  mounting internal storage read-write; read-only import needs its own
+  decision).
 - **Read-write filesystem allowlist** for vault volumes (F1, LAW-03.4).
 - **Audio:** PipeWire through sysd (LAW-01.2) or no audio (M1).
 - **Image size vs. `toram`:** `toram` (C3) needs RAM for the whole root image.
@@ -408,6 +429,11 @@ and the QEMU gate stops masking them.
   storage drivers (`KernelInitrdModules=` in `mkosi.conf`): UKI 445 MB -> 93 MB,
   initrd 429 MiB / 6574 modules -> 76 MiB / 374 modules (no zram, LAW-02.1).
   The root image is still ~2.1 GB used.
+  **Decided 2026-12-12: minimum 4 GB RAM.** Below it pyxisOS refuses to boot
+  with a clear "needs 4 GB" message; no "keep the stick in" fallback. Slim
+  in this order until `toram` fits: drop the UKI/boot files duplicated into
+  the root partition, EROFS compression, firmware limited to GPU/audio
+  (Wi-Fi is gone), graphics drivers out of the initrd.
 
 ## Architecture direction (from the audit)
 
