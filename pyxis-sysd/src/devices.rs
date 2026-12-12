@@ -4,8 +4,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use std::time::Duration;
+
 use nix::{
-    mount::{MsFlags, mount},
     sys::stat::SFlag,
     unistd::{Gid, Group, Uid, chown},
 };
@@ -13,12 +14,19 @@ use nix::{
 use crate::{
     error::{Error, ErrorCode, Result},
     ipc::{MountInfo, RemovableDevice},
+    systemd::{Systemd, TransientMount, UnitState, unit_name_from_path},
 };
 
 const DEV_ROOT: &str = "/dev";
 const SYSFS_BLOCK_ROOT: &str = "/sys/class/block";
 const UDEV_DATA_ROOT: &str = "/run/udev/data";
 const MOUNT_ROOT: &str = "/run/pyxis/mounts";
+const DISKSEQ_ROOT: &str = "/dev/disk/by-diskseq";
+/// A hostile or failing stick must not hang the broker (M8).
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Every removable mount is read-only and inert (LAW-03.3). Filesystem-specific
+/// options are appended to this, never substituted for it.
+const BASE_MOUNT_OPTIONS: &str = "ro,nosuid,nodev,noexec";
 
 #[derive(Default)]
 struct UdevProperties {
@@ -99,6 +107,15 @@ fn sysfs_reports_removable(sysfs_path: &Path) -> bool {
     })
 }
 
+/// `path` is exactly `/dev/<name>`: root, `dev`, `name`, nothing else.
+fn is_direct_dev_child(path: &Path, name: &str) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::RootDir))
+        && matches!(components.next(), Some(Component::Normal(dev)) if dev == "dev")
+        && matches!(components.next(), Some(Component::Normal(child)) if child == name)
+        && components.next().is_none()
+}
+
 fn inspect_device(requested: &str) -> Result<ValidatedDevice> {
     let name = requested
         .strip_prefix("/dev/")
@@ -108,11 +125,7 @@ fn inspect_device(requested: &str) -> Result<ValidatedDevice> {
     }
 
     let requested_path = Path::new(requested);
-    let mut components = requested_path.components();
-    if !matches!(components.next(), Some(Component::RootDir))
-        || !matches!(components.next(), Some(Component::Normal(component)) if component == name)
-        || components.next().is_some()
-    {
+    if !is_direct_dev_child(requested_path, name) {
         return Err(Error::invalid("block-device path traversal rejected"));
     }
 
@@ -235,7 +248,108 @@ fn prepare_mount_root(group: Gid) -> Result<()> {
         .map_err(|_| Error::io("cannot secure removable mount root"))
 }
 
-fn mount_blocking(requested: &str) -> Result<MountInfo> {
+/// Kernel filesystem type and extra mount options for each filesystem we are
+/// willing to mount read-only. Anything else is refused.
+fn filesystem_policy(udev_type: &str, group: Gid) -> Option<(&'static str, String)> {
+    let gid = group.as_raw();
+    match udev_type {
+        // FAT and exFAT have no ownership: make everything root:pyxis, files
+        // 0640 and directories 0750, so only the kiosk user can read.
+        "vfat" => Some(("vfat", format!("uid=0,gid={gid},fmask=0137,dmask=0027"))),
+        "exfat" => Some(("exfat", format!("uid=0,gid={gid},fmask=0137,dmask=0027"))),
+        // `ro` alone still replays a dirty ext4 journal, which writes to the
+        // device; `norecovery` makes the mount truly read-only (M8).
+        "ext4" => Some(("ext4", "norecovery".to_owned())),
+        "iso9660" => Some(("iso9660", String::new())),
+        "udf" => Some(("udf", String::new())),
+        _ => None,
+    }
+}
+
+fn mount_options(extra: &str) -> String {
+    if extra.is_empty() {
+        BASE_MOUNT_OPTIONS.to_owned()
+    } else {
+        format!("{BASE_MOUNT_OPTIONS},{extra}")
+    }
+}
+
+fn read_sysfs_number(path: &Path) -> Result<u64> {
+    fs::read_to_string(path)
+        .map_err(|_| Error::io("cannot read sysfs attribute"))?
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| Error::io("invalid sysfs number"))
+}
+
+/// `/dev/disk/by-diskseq/<seq>[-part<n>]` for the validated device.
+///
+/// The kernel gives every newly attached medium a fresh, never-reused disk
+/// sequence number, so a stick swapped in after validation cannot be mounted
+/// in its place (L9): the old by-diskseq name simply stops existing.
+fn diskseq_path(device: &ValidatedDevice) -> Result<PathBuf> {
+    let partition = device.sysfs_path.join("partition");
+    let name = if partition.exists() {
+        let number = read_sysfs_number(&partition)?;
+        let parent = device
+            .sysfs_path
+            .parent()
+            .ok_or(Error::io("partition has no parent disk"))?;
+        let seq = read_sysfs_number(&parent.join("diskseq"))?;
+        format!("{seq}-part{number}")
+    } else {
+        let seq = read_sysfs_number(&device.sysfs_path.join("diskseq"))?;
+        format!("{seq}")
+    };
+    let path = Path::new(DISKSEQ_ROOT).join(name);
+    let resolved =
+        fs::canonicalize(&path).map_err(|_| Error::io("no by-diskseq link for the device"))?;
+    if resolved != device.path {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "device changed during validation",
+        ));
+    }
+    Ok(path)
+}
+
+/// Everything the PID1 mount needs, checked without holding any mount.
+struct PreparedMount {
+    public: RemovableDevice,
+    uuid: String,
+    what: String,
+    target: String,
+    fstype: &'static str,
+    options: String,
+    device_unit: String,
+}
+
+fn prepare_target(target: &Path, group: Gid) -> Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "UUID mount point is not a directory",
+            ));
+        }
+        // Left over from an earlier, now stopped, mount of the same volume.
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o0750);
+            builder
+                .create(target)
+                .map_err(|_| Error::io("cannot create UUID mount point"))?;
+        }
+        Err(_) => return Err(Error::io("cannot inspect UUID mount point")),
+    }
+    chown(target, Some(Uid::from_raw(0)), Some(group))
+        .map_err(|_| Error::io("cannot own UUID mount point"))?;
+    fs::set_permissions(target, fs::Permissions::from_mode(0o0750))
+        .map_err(|_| Error::io("cannot secure UUID mount point"))
+}
+
+fn prepare_mount_blocking(requested: &str) -> Result<PreparedMount> {
     let device = inspect_device(requested)?;
     if !is_removable(&device) {
         return Err(Error::new(
@@ -244,64 +358,103 @@ fn mount_blocking(requested: &str) -> Result<MountInfo> {
         ));
     }
     let public = public_device(&device)?;
-    let uuid = public.uuid.ok_or(Error::new(
+    let uuid = public.uuid.clone().ok_or(Error::new(
         ErrorCode::Unsupported,
         "removable filesystem has no validated UUID",
     ))?;
     let group = Group::from_name("pyxis")
         .map_err(|_| Error::io("cannot look up pyxis group"))?
         .ok_or(Error::io("pyxis group does not exist"))?;
-    prepare_mount_root(group.gid)?;
+    let (fstype, extra) = public
+        .filesystem
+        .as_deref()
+        .and_then(|filesystem| filesystem_policy(filesystem, group.gid))
+        .ok_or(Error::new(
+            ErrorCode::Unsupported,
+            "filesystem is not on the read-only allowlist",
+        ))?;
+    let what_path = diskseq_path(&device)?;
+    let what = what_path
+        .to_str()
+        .ok_or(Error::invalid("by-diskseq path is not UTF-8"))?
+        .to_owned();
+    let device_unit = unit_name_from_path(&what, ".device")?;
 
-    let target = Path::new(MOUNT_ROOT).join(&uuid);
-    if fs::symlink_metadata(&target).is_ok() {
+    prepare_mount_root(group.gid)?;
+    let target_path = Path::new(MOUNT_ROOT).join(&uuid);
+    prepare_target(&target_path, group.gid)?;
+    let target = target_path
+        .to_str()
+        .ok_or(Error::invalid("mount point is not UTF-8"))?
+        .to_owned();
+
+    Ok(PreparedMount {
+        public,
+        uuid,
+        what,
+        target,
+        fstype,
+        options: mount_options(&extra),
+        device_unit,
+    })
+}
+
+/// Mount a validated removable device read-only at
+/// `/run/pyxis/mounts/<uuid>`. PID1 performs the mount (C1), so it exists in
+/// the host namespace and propagates into the UI's; `BindsTo=` the device
+/// unit makes systemd unmount it when the medium disappears.
+pub(crate) async fn mount_device(requested: String) -> Result<MountInfo> {
+    let prepared = tokio::task::spawn_blocking(move || prepare_mount_blocking(&requested))
+        .await
+        .map_err(|_| Error::io("removable mount task failed"))??;
+    let systemd = Systemd::connect().await?;
+    let unit = unit_name_from_path(&prepared.target, ".mount")?;
+    if systemd.unit_state(&unit).await? != UnitState::Inactive {
         return Err(Error::new(
             ErrorCode::Conflict,
-            "UUID mount point already exists",
+            "a volume with this UUID is already mounted",
         ));
     }
-    let mut builder = fs::DirBuilder::new();
-    builder.mode(0o0750);
-    builder
-        .create(&target)
-        .map_err(|_| Error::io("cannot create UUID mount point"))?;
-    if chown(&target, Some(Uid::from_raw(0)), Some(group.gid)).is_err() {
-        drop(fs::remove_dir(&target));
-        return Err(Error::io("cannot own UUID mount point"));
-    }
-
-    let mount_result = mount(
-        Some(device.path.as_path()),
-        &target,
-        public.filesystem.as_deref(),
-        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-        None::<&str>,
-    );
-    if mount_result.is_err() {
-        drop(fs::remove_dir(&target));
+    let state = systemd
+        .start_transient_mount(
+            &TransientMount {
+                what: &prepared.what,
+                where_: &prepared.target,
+                fstype: prepared.fstype,
+                options: &prepared.options,
+                device_unit: &prepared.device_unit,
+            },
+            MOUNT_TIMEOUT,
+        )
+        .await?;
+    if state != UnitState::Active {
         return Err(Error::new(
             ErrorCode::Mount,
             "read-only removable mount failed",
         ));
     }
-
     Ok(MountInfo {
-        device: public.device,
-        uuid,
-        mount_point: target.to_string_lossy().into_owned(),
-        filesystem: public.filesystem,
+        device: prepared.public.device,
+        uuid: prepared.uuid,
+        mount_point: prepared.target,
+        filesystem: prepared.public.filesystem,
     })
 }
 
-pub(crate) async fn mount_device(requested: String) -> Result<MountInfo> {
-    tokio::task::spawn_blocking(move || mount_blocking(&requested))
-        .await
-        .map_err(|_| Error::io("removable mount task failed"))?
-}
+/// Unit-name globs for every removable mount and vault exposure sysd makes.
+pub(crate) const MOUNT_UNIT_PATTERNS: &[&str] =
+    &["run-pyxis-mounts-*.mount", "run-pyxis-vaults-*.mount"];
 
 #[cfg(test)]
 mod tests {
-    use super::{inspect_device, is_block_device, valid_component};
+    use nix::unistd::Gid;
+
+    use std::path::Path;
+
+    use super::{
+        filesystem_policy, inspect_device, is_block_device, is_direct_dev_child, mount_options,
+        valid_component,
+    };
 
     #[test]
     fn uuid_and_device_components_are_restricted() {
@@ -314,10 +467,40 @@ mod tests {
     }
 
     #[test]
+    fn only_direct_dev_children_pass_the_path_check() {
+        assert!(is_direct_dev_child(Path::new("/dev/sda"), "sda"));
+        assert!(is_direct_dev_child(Path::new("/dev/sdb1"), "sdb1"));
+        assert!(!is_direct_dev_child(Path::new("/dev/sda"), "sdb"));
+        assert!(!is_direct_dev_child(Path::new("/sda"), "sda"));
+        assert!(!is_direct_dev_child(Path::new("/dev/disk/sda"), "sda"));
+        assert!(!is_direct_dev_child(Path::new("/dev/../dev/sda"), "sda"));
+        assert!(!is_direct_dev_child(Path::new("dev/sda"), "sda"));
+        assert!(!is_direct_dev_child(Path::new("/proc/sda"), "sda"));
+    }
+
+    #[test]
     fn traversal_and_non_block_devices_are_rejected() {
         assert!(inspect_device("/dev/../dev/null").is_err());
         assert!(inspect_device("null").is_err());
         assert!(inspect_device("/dev/null").is_err());
+    }
+
+    #[test]
+    fn every_allowed_filesystem_mounts_inert_and_read_only() {
+        for fs in ["vfat", "exfat", "ext4", "iso9660", "udf"] {
+            let policy = filesystem_policy(fs, Gid::from_raw(1000));
+            assert!(policy.is_some(), "{fs} should be allowed");
+            let (_, extra) = policy.unwrap_or(("", String::new()));
+            let options = mount_options(&extra);
+            let set: Vec<&str> = options.split(',').collect();
+            for required in ["ro", "nosuid", "nodev", "noexec"] {
+                assert!(set.contains(&required), "{fs}: {options}");
+            }
+            assert!(!set.contains(&"rw"), "{fs}: {options}");
+        }
+        assert!(filesystem_policy("ntfs", Gid::from_raw(1000)).is_none());
+        assert!(filesystem_policy("btrfs", Gid::from_raw(1000)).is_none());
+        assert!(filesystem_policy("crypto_LUKS", Gid::from_raw(1000)).is_none());
     }
 
     #[test]

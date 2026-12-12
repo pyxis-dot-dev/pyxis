@@ -62,6 +62,36 @@ rules:
           patterns:
             - pattern-not-regex: (?s).*MS_NOEXEC.*MS_NOSUID.*MS_NODEV.*|.*MS_NOEXEC.*MS_NODEV.*MS_NOSUID.*|.*MS_NOSUID.*MS_NOEXEC.*MS_NODEV.*|.*MS_NOSUID.*MS_NODEV.*MS_NOEXEC.*|.*MS_NODEV.*MS_NOEXEC.*MS_NOSUID.*|.*MS_NODEV.*MS_NOSUID.*MS_NOEXEC.*
 
+  - id: pyxisos-sysd-no-local-mount
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/**"
+    message: >
+      C1 / LAW-01.4 Violation: pyxis-sysd runs in a private mount namespace, so
+      a mount(2)/umount(2) it makes is invisible to the host and the UI. Ask PID1
+      over D-Bus (transient .mount units, StopUnit, RestartUnit) instead.
+    pattern-either:
+      - pattern: nix::mount::$FN(...)
+      - pattern: mount(...)
+      - pattern: umount(...)
+      - pattern: umount2(...)
+      - pattern-regex: (?m)^\s*use\s+nix::(mount\b|\{[^}]*\bmount\b)
+
+  - id: pyxisos-sysd-transient-mount-options
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/src/devices.rs"
+    message: >
+      LAW-03.3 Violation: the base options for every removable mount must be
+      exactly "ro,nosuid,nodev,noexec".
+    patterns:
+      - pattern: 'const BASE_MOUNT_OPTIONS: &str = $OPTS;'
+      - pattern-not: 'const BASE_MOUNT_OPTIONS: &str = "ro,nosuid,nodev,noexec";'
+
   - id: pyxisos-sysd-unvalidated-dev-path
     languages: [rust]
     severity: ERROR
@@ -165,6 +195,21 @@ rules:
       (NoNewPrivileges=no, ProtectSystem=false/off, MemoryDenyWriteExecute=no, or
       unbounded CAP_ALL) is forbidden.
     pattern-regex: (?m)^(NoNewPrivileges\s*=\s*(no|false|0)|ProtectSystem\s*=\s*(no|false|off)|ProtectHome\s*=\s*(no|false|0)|PrivateTmp\s*=\s*(no|false|0)|MemoryDenyWriteExecute\s*=\s*(no|false|0)|CapabilityBoundingSet\s*=\s*~?\s*)\s*$
+
+  - id: pyxisos-systemd-sysd-mount-syscalls
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*pyxis-sysd*.service"
+    message: >
+      C1 Violation: pyxis-sysd must not be allowed the @mount syscall group;
+      PID1 performs every mount. Keep `SystemCallFilter=~@mount`.
+    pattern-either:
+      - pattern-regex: (?m)^SystemCallFilter\s*=\s*[^~\n]*@mount\b
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^SystemCallFilter\s*=\s*~@mount\s*$
 
   - id: pyxisos-systemd-ui-privileged-user
     languages: [generic]

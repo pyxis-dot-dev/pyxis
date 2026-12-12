@@ -32,12 +32,15 @@ const WIFI_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Daemon {
     session: Mutex<Session>,
+    /// Serializes panic locks: a second request waits for the first to finish.
+    panic: Arc<Mutex<()>>,
 }
 
 impl Daemon {
     fn new() -> Self {
         Self {
             session: Mutex::new(Session::new()),
+            panic: Arc::new(Mutex::new(())),
         }
     }
 
@@ -113,9 +116,22 @@ impl Daemon {
                 Ok(Response::Mounted(devices::mount_device(device).await?))
             }
             Request::PanicLock => {
-                // Lock and wipe daemon-owned buffers before any blocking cleanup.
+                // Lock and wipe daemon-owned buffers before any system step.
                 self.session.lock().await.lock().await;
-                let failures = lockdown::system_lockdown().await;
+                // Step 2 kills the UI, which usually is the caller: run the
+                // lockdown in its own task so the dropped connection cannot
+                // cancel it halfway.
+                let panic = self.panic.clone();
+                let task = tokio::spawn(async move {
+                    let _serialized = panic.lock().await;
+                    lockdown::system_lockdown().await
+                });
+                let failures = task.await.unwrap_or_else(|_| {
+                    vec![crate::ipc::PanicFailure {
+                        step: "lockdown",
+                        message: "system lockdown task failed",
+                    }]
+                });
                 Ok(Response::PanicLocked { failures })
             }
         }
