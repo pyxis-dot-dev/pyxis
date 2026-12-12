@@ -262,9 +262,9 @@ and the QEMU gate stops masking them.
   - a second save leaves exactly one new file;
   - after locking, sysd shows the new phrase from the read-only mount;
   - after PCR 7 changes it is not shown.
-  *Still open:* the UI screens: show the phrase before unlock (LAW-04.6) and
-  a "save my phrase" screen while unlocked. They need the pyxisOS
-  stick-and-vault flow in the UI (F9).
+  *Still open:* the UI screens (show the phrase before unlock, LAW-04.6, and
+  "save my phrase" while unlocked) are built with F9 (2026-12-12) but not yet
+  checked on the image; see F9.
 - [x] **C3. LiveUSB boot de-authorizes its own root device.**
   `rules.conf:6` blocks class 08 and `PresentDevicePolicy=apply-policy`
   (`usbguard-daemon.conf:12`) applies it to the boot stick; `toram` (LAW-04.4) is
@@ -477,6 +477,35 @@ and the QEMU gate stops masking them.
   the key it already derived, after checking the header is byte-for-byte the
   one it verified. The panic hotkey is also missing on pyxisOS: add it with
   this flow.
+
+  **Built 2026-12-12; the hotkey is gate-checked, the screens are not yet.**
+  - Two-step unlock (`pyxis-service/src/readonly_unlock.rs`):
+    `verify_password_readonly` reads the header from the read-only copy and
+    derives the key; nothing is written and no lock file is taken.
+    `unlock_verified` then opens the writable copy with that key. It refuses
+    if the header is not byte-for-byte the verified one. The key is dropped on
+    lock, on leaving the folder and on any failure. Unit test
+    `readonly_check_then_writable_open`.
+  - App (`pyxis_os_sticks.dart`, `pyxis_os_screens.dart`):
+    - the start screen lists sticks, allows one, mounts it read-only and lists
+      its vault folders, with "New vault on this stick" for FAT/exFAT;
+    - the unlock screen shows the C4 phrase, or a warning for each state where
+      it cannot be shown, above the password field;
+    - a wrong password never reaches sysd. A right one runs `session_unlock`
+      then `vault_expose`, then the writable open. If any step fails, the
+      session is locked again;
+    - Settings shows "Phrase for this PC" (save the phrase) while a vault on a
+      stick is open.
+  - Panic hotkey: **Ctrl+Alt+Escape**, a global keyboard handler in the app.
+    The UI locks its vault, then asks sysd for the panic lock. LAW-05.3 says
+    "the hotkey" without naming it; the owner may want the key in the law.
+    **Gate `hotkey`:** keys pressed on QEMU's emulated keyboard while the UI
+    runs. Escape alone changes nothing. Ctrl+Alt+Escape gives a new
+    InvocationID to both `run-pyxis-scratch.mount` (only the panic lock
+    restarts it) and `pyxis-ui.service`.
+  *Still open:* the stick, phrase and unlock screens are covered by
+  `flutter test` only, not on the image. A gate check needs driving the UI by
+  mouse or keyboard through QMP. That is the **Done when** for ticking F9.
 
 ---
 

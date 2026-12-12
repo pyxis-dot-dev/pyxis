@@ -284,6 +284,28 @@ impl PyxisHandle {
         self.service.unlock(password).map_err(Into::into)
     }
 
+    /// pyxisOS (F9): check the password against the read-only vault folder
+    /// picked with `select_folder_path`; nothing is written there.
+    pub fn verify_password_readonly(&self, password: String) -> Result<(), FfiError> {
+        let password = Zeroizing::new(password);
+        self.service
+            .verify_password_readonly(password)
+            .map_err(Into::into)
+    }
+
+    /// pyxisOS (F9): open the writable exposure of the vault just verified.
+    pub fn unlock_verified(&self, writable_path: String) -> Result<(), FfiError> {
+        self.service
+            .unlock_verified(PathBuf::from(writable_path))
+            .map_err(Into::into)
+    }
+
+    /// pyxisOS (F9): drop a verified key that will not be used.
+    #[frb(sync)]
+    pub fn forget_verified(&self) {
+        self.service.forget_verified();
+    }
+
     pub fn lock(&self) {
         let ending = self.service.begin_end_session();
         self.service.forget_picked_folder();

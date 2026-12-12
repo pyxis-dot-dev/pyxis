@@ -369,6 +369,9 @@ class FfiConflictInfo {
 
 enum FfiConflictMode { keepBoth, skip, replace }
 
+/// Request to create an in-vault archive. Intentionally does not implement
+/// `Debug` or `Clone` so the raw FFI `password` string cannot be formatted
+/// into logs or duplicated on the heap before `From` wraps it in `Zeroizing`.
 class FfiCreateArchiveRequest {
   final List<FfiItemRef> items;
   final String destFolder;
@@ -689,6 +692,9 @@ class FfiExportResult {
           cancelled == other.cancelled;
 }
 
+/// Request to extract an in-vault archive. Intentionally does not implement
+/// `Debug` or `Clone` so the raw FFI `password` string cannot be formatted
+/// into logs or duplicated on the heap before `From` wraps it in `Zeroizing`.
 class FfiExtractRequest {
   final String entryId;
   final String destFolder;
@@ -802,8 +808,8 @@ class FfiFolderInfo {
   const FfiFolderInfo({
     required this.path,
     required this.kind,
-    this.requiresKeyfile = false,
-    this.hasRecoveryKey = false,
+    required this.requiresKeyfile,
+    required this.hasRecoveryKey,
   });
 
   @override
@@ -1693,14 +1699,14 @@ class FfiSettingsView {
     required this.wipeAfterImport,
     required this.containerGrow,
     required this.deleteAfterImport,
-    this.themeMode = 'dark',
-    this.darkSurface = 'midnight',
-    this.lightSurface = 'daylight',
-    this.accentPreset = 'blue',
+    required this.themeMode,
+    required this.darkSurface,
+    required this.lightSurface,
+    required this.accentPreset,
     this.customAccentHex,
-    this.uiDensity = 'comfortable',
-    this.textScale = 'normal',
-    this.reducedMotion = false,
+    required this.uiDensity,
+    required this.textScale,
+    required this.reducedMotion,
     required this.autoLockChoices,
     this.notice,
   });
@@ -1883,9 +1889,9 @@ class FfiVaultDetails {
     this.pageSize,
     this.nextPageCount,
     this.nextReservedBytes,
-    this.hasRecoveryKey = false,
-    this.requiresKeyfile = false,
-    this.memoryLocked = false,
+    required this.hasRecoveryKey,
+    required this.requiresKeyfile,
+    required this.memoryLocked,
   });
 
   @override
@@ -2115,6 +2121,9 @@ class FfiWipeReport {
 
 /// Raw decrypted media bytes (image or thumbnail) returned straight to Flutter
 /// RAM (`Uint8List`) without ever touching disk.
+///
+/// `Debug` is written by hand so a logged value shows the length and MIME
+/// type only — never the (plaintext) bytes.
 class MediaBytes {
   final Uint8List bytes;
   final String mime;

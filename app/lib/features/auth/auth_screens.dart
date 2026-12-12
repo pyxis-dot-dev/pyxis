@@ -7,6 +7,7 @@ import 'package:pyxis/core/kdf_text.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/settings/recovery_dialogs.dart';
+import 'package:pyxis/features/auth/pyxis_os_screens.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Start screen: Desktop vault/folder picker + Remembered last vault, or
@@ -186,7 +187,9 @@ class _StartScreenState extends State<StartScreen> {
                   PyxisErrorBanner(error: c.error!, onDismiss: c.clearError),
                 ],
                 const SizedBox(height: 24),
-                if (!isAndroid) ...[
+                if (kPyxisOs)
+                  PyxisOsSticksPanel(controller: c)
+                else if (!isAndroid) ...[
                   if (lastVault != null) ...[
                     SizedBox(
                       width: double.infinity,
@@ -419,6 +422,8 @@ class _UnlockScreenState extends State<UnlockScreen> {
                 const Center(child: PyxisLogo(size: 52)),
                 const SizedBox(height: 16),
                 const BootTrustNotice(),
+                if (kPyxisOs && c.osVault != null)
+                  PhraseNotice(result: c.osPhrase),
                 if (folder != null) ...[
                   Text(
                     folder.path,

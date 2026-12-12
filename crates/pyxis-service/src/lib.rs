@@ -41,6 +41,7 @@ pub mod picker;
 pub mod platform;
 pub mod providers;
 pub mod quick;
+pub mod readonly_unlock;
 pub mod relocate;
 pub mod security;
 pub mod share;
@@ -334,6 +335,9 @@ pub struct AppService {
     /// Staged keyfile display name + SHA-256 digest (memory only; cleared on
     /// unlock, create, lock, cancel, or folder switch).
     pub(crate) pending_keyfile: Mutex<Option<(String, Zeroizing<[u8; 32]>)>>,
+    /// pyxisOS: a key checked against a read-only vault, waiting for its
+    /// writable exposure (readonly_unlock.rs). Dropped on lock and new folder.
+    pub(crate) verified: Mutex<Option<readonly_unlock::VerifiedKey>>,
 }
 
 impl Default for AppService {
@@ -370,6 +374,7 @@ impl AppService {
             quick: Arc::new(quick::QuickRuntime::default()),
             watchdog: Arc::new(watchdog::Watchdog::default()),
             pending_keyfile: Mutex::new(None),
+            verified: Mutex::new(None),
         }
     }
 
@@ -1015,6 +1020,7 @@ impl AppService {
         *guard(&self.dropped) = None;
         *guard(&self.pending_import) = None;
         *guard(&self.pending_keyfile) = None;
+        *guard(&self.verified) = None;
         self.stop_video_server();
         SessionEnd { session }
     }
@@ -1026,6 +1032,7 @@ impl AppService {
     pub fn forget_picked_folder(&self) {
         *guard(&self.pending) = None;
         *guard(&self.pending_keyfile) = None;
+        *guard(&self.verified) = None;
     }
 
     /// Synchronous lock (fail-closed immediately, then drain writers and drop OS lock).
@@ -1102,6 +1109,7 @@ impl AppService {
         self.check_vault_location(&dir)?;
         let kind = classify(&dir)?;
         *guard(&self.pending) = Some(dir.clone());
+        *guard(&self.verified) = None;
         self.clear_pending_keyfile();
         Ok(FolderInfo::for_dir(&dir, dir.display().to_string(), kind))
     }

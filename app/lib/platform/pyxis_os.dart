@@ -36,29 +36,61 @@ Future<BootStatus> fetchBootStatus() =>
 Future<BootStatus>? _bootStatus;
 
 Future<BootStatus> _askSysd() async {
-  const limit = Duration(seconds: 5);
+  final reply = await sysdCall({'op': 'boot_status'});
+  if (reply['result'] == 'boot_status') {
+    final secureBoot = reply['secure_boot'];
+    return BootStatus(
+      verified: reply['verified'] == true && secureBoot == 'enabled',
+      secureBoot: secureBoot is String ? secureBoot : 'unknown',
+    );
+  }
+  return const BootStatus.unknown();
+}
+
+/// An error reply from pyxis-sysd (`code` is stable, `message` is fixed text
+/// without secrets).
+class SysdError implements Exception {
+  const SysdError(this.code, this.message);
+
+  final String code;
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// One request to pyxis-sysd, one reply. Throws [SysdError] on an error
+/// reply and on anything malformed; a socket error propagates as is.
+Future<Map<String, dynamic>> sysdCall(
+  Map<String, Object?> request, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
   final socket = await Socket.connect(
     InternetAddress(_sysdSocket, type: InternetAddressType.unix),
     0,
-    timeout: limit,
+    timeout: const Duration(seconds: 5),
   );
   try {
-    socket.write('{"op":"boot_status"}\n');
+    socket.write('${jsonEncode(request)}\n');
     await socket.flush();
     final line = await utf8.decoder
         .bind(socket)
         .transform(const LineSplitter())
         .first
-        .timeout(limit);
+        .timeout(timeout);
     final reply = jsonDecode(line);
-    if (reply is Map<String, dynamic> && reply['result'] == 'boot_status') {
-      final secureBoot = reply['secure_boot'];
-      return BootStatus(
-        verified: reply['verified'] == true && secureBoot == 'enabled',
-        secureBoot: secureBoot is String ? secureBoot : 'unknown',
+    if (reply is! Map<String, dynamic>) {
+      throw const SysdError('invalid_reply', 'pyxisOS gave an invalid answer.');
+    }
+    if (reply['result'] == 'error') {
+      final code = reply['code'];
+      final message = reply['message'];
+      throw SysdError(
+        code is String ? code : 'unknown',
+        message is String ? message : 'pyxisOS refused the request.',
       );
     }
-    return const BootStatus.unknown();
+    return reply;
   } finally {
     socket.destroy();
   }
