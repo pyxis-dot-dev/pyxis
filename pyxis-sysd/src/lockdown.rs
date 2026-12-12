@@ -1,66 +1,32 @@
+//! The system half of panic lock (LAW-05.3, F4).
+//!
+//! Every step is attempted even if an earlier one failed, and every unit or
+//! mount action goes to PID1 over D-Bus (LAW-01.4, C1): sysd's own mount
+//! namespace is private, so a local `umount(2)` would leave the host's and the
+//! UI's view untouched.
+
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::DirBuilderExt,
-    path::Path,
+    time::Duration,
 };
 
-use nix::{
-    mount::{MntFlags, MsFlags, mount, umount2},
-    unistd::{Group, User},
+use nix::unistd::User;
+
+use crate::{
+    devices::MOUNT_UNIT_PATTERNS,
+    ipc::PanicFailure,
+    systemd::{SIGKILL, Systemd, UnitState},
 };
 
-use crate::ipc::PanicFailure;
-
-const SCRATCH_PATH: &str = "/run/pyxis/scratch";
+const UI_UNIT: &str = "pyxis-ui.service";
+const SCRATCH_UNIT: &str = "run-pyxis-scratch.mount";
 const DROP_CACHES_PATH: &str = "/proc/sys/vm/drop_caches";
 const RFKILL_PATH: &str = "/dev/rfkill";
+const UNIT_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn recreate_scratch() -> std::result::Result<(), &'static str> {
-    let user = User::from_name("pyxis")
-        .map_err(|_| "cannot look up pyxis user")?
-        .ok_or("pyxis user does not exist")?;
-    let group = Group::from_name("pyxis")
-        .map_err(|_| "cannot look up pyxis group")?
-        .ok_or("pyxis group does not exist")?;
-
-    umount2(
-        SCRATCH_PATH,
-        MntFlags::MNT_DETACH | MntFlags::UMOUNT_NOFOLLOW,
-    )
-    .map_err(|_| "cannot unmount scratch")?;
-
-    let scratch = Path::new(SCRATCH_PATH);
-    match fs::symlink_metadata(scratch) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err("scratch mount point is not a direct directory");
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o0700);
-            builder
-                .create(scratch)
-                .map_err(|_| "cannot recreate scratch directory")?;
-        }
-        Err(_) => return Err("cannot inspect scratch mount point"),
-    }
-    // tmpfs creates its root inode with these ownership/mode options. Avoid a
-    // post-unmount chown(2): CAP_CHOWN is intentionally outside our bounding set.
-    let options = format!(
-        "mode=0700,uid={},gid={},nosuid,nodev,noexec,size=2G",
-        user.uid.as_raw(),
-        group.gid.as_raw()
-    );
-    mount(
-        Some("tmpfs"),
-        scratch,
-        Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-        Some(options.as_str()),
-    )
-    .map_err(|_| "cannot mount fresh scratch tmpfs")?;
-    Ok(())
+fn failure(step: &'static str, message: &'static str) -> PanicFailure {
+    PanicFailure { step, message }
 }
 
 fn flush_kernel_caches() -> std::result::Result<(), &'static str> {
@@ -68,50 +34,122 @@ fn flush_kernel_caches() -> std::result::Result<(), &'static str> {
 }
 
 fn block_radios() -> std::result::Result<(), &'static str> {
-    // struct rfkill_event: native-endian u32 index followed by four bytes.
-    // RFKILL_TYPE_ALL + RFKILL_OP_CHANGE_ALL + soft-block, hard-block unchanged.
-    let mut event = [0_u8; 9];
+    // struct rfkill_event (v1, 8 bytes): native-endian u32 index, then type,
+    // op, soft, hard. RFKILL_TYPE_ALL + RFKILL_OP_CHANGE_ALL + soft-block.
+    // The kernel consumes at most one event per write(2) and rejects a short
+    // trailing write, so send exactly one v1 event and check it was taken.
+    let mut event = [0_u8; 8];
     event[5] = 3;
     event[6] = 1;
-    let mut rfkill = OpenOptions::new()
-        .write(true)
-        .open(RFKILL_PATH)
-        .map_err(|_| "cannot open rfkill control device")?;
-    rfkill
-        .write_all(&event)
-        .map_err(|_| "cannot soft-block all radios")
+    let mut rfkill = match OpenOptions::new().write(true).open(RFKILL_PATH) {
+        Ok(rfkill) => rfkill,
+        // No /dev/rfkill means the rfkill core is not loaded. Every Wi-Fi
+        // (cfg80211) and Bluetooth driver depends on it, so no radio exists
+        // that could be left transmitting.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("cannot open rfkill control device"),
+    };
+    match rfkill.write(&event) {
+        Ok(written) if written == event.len() => Ok(()),
+        _ => Err("cannot soft-block all radios"),
+    }
 }
 
-fn system_lockdown_blocking() -> Vec<PanicFailure> {
+/// Step 2: SIGKILL every UI process, then stop the unit so its
+/// `Restart=on-failure` cannot bring it back before step 7.
+///
+/// The unit's cgroup alone is not enough: pam_systemd moves cage and the app
+/// into a logind session scope, and `PAMName=` also starts a `user@` manager
+/// (M1). Every process of the `pyxis` user is killed through logind.
+async fn kill_ui(systemd: &Systemd, failures: &mut Vec<PanicFailure>) {
+    if systemd.kill_unit(UI_UNIT, SIGKILL).await.is_err() {
+        failures.push(failure("kill_ui", "cannot SIGKILL pyxis-ui.service"));
+    }
+    match User::from_name("pyxis") {
+        Ok(Some(user)) => {
+            if systemd.kill_user(user.uid.as_raw(), SIGKILL).await.is_err() {
+                failures.push(failure("kill_ui", "cannot SIGKILL the pyxis user"));
+            }
+        }
+        _ => failures.push(failure("kill_ui", "cannot look up the pyxis user")),
+    }
+    match systemd.stop_unit(UI_UNIT, UNIT_TIMEOUT).await {
+        Ok(UnitState::Inactive | UnitState::Failed) => {}
+        Ok(_) => failures.push(failure("kill_ui", "pyxis-ui.service did not stop")),
+        Err(_) => failures.push(failure("kill_ui", "cannot stop pyxis-ui.service")),
+    }
+}
+
+/// Step 3: stop every removable mount and vault exposure unit.
+async fn unmount_all(systemd: &Systemd, failures: &mut Vec<PanicFailure>) {
+    let units = match systemd.units_matching(MOUNT_UNIT_PATTERNS).await {
+        Ok(units) => units,
+        Err(_) => {
+            failures.push(failure("unmount", "cannot list mount units"));
+            return;
+        }
+    };
+    for unit in units {
+        match systemd.stop_unit(&unit, UNIT_TIMEOUT).await {
+            Ok(UnitState::Inactive | UnitState::Failed) => {}
+            Ok(_) => failures.push(failure("unmount", "a removable mount did not stop")),
+            Err(_) => failures.push(failure("unmount", "cannot stop a removable mount")),
+        }
+    }
+}
+
+/// Step 4: PID1 unmounts the scratch tmpfs and mounts a fresh, empty one.
+/// `pyxis-ui.service` requires the mount, so the restart propagates to it only
+/// as a try-restart, which leaves the stopped UI stopped.
+async fn recreate_scratch(systemd: &Systemd, failures: &mut Vec<PanicFailure>) {
+    match systemd.restart_unit(SCRATCH_UNIT, UNIT_TIMEOUT).await {
+        Ok(UnitState::Active) => {}
+        Ok(_) => failures.push(failure("scratch", "fresh scratch tmpfs is not mounted")),
+        Err(_) => failures.push(failure("scratch", "cannot restart the scratch mount")),
+    }
+}
+
+/// Step 7: the UI comes back at the unlock screen.
+async fn restart_ui(systemd: &Systemd, failures: &mut Vec<PanicFailure>) {
+    match systemd.start_unit(UI_UNIT, UNIT_TIMEOUT).await {
+        Ok(UnitState::Active) => {}
+        Ok(_) => failures.push(failure("restart_ui", "pyxis-ui.service did not start")),
+        Err(_) => failures.push(failure("restart_ui", "cannot start pyxis-ui.service")),
+    }
+}
+
+async fn local_step(
+    step: &'static str,
+    action: fn() -> std::result::Result<(), &'static str>,
+    failures: &mut Vec<PanicFailure>,
+) {
+    match tokio::task::spawn_blocking(action).await {
+        Ok(Ok(())) => {}
+        Ok(Err(message)) => failures.push(failure(step, message)),
+        Err(_) => failures.push(failure(step, "lockdown step task failed")),
+    }
+}
+
+/// Steps 2-7 of LAW-05.3 (step 1, the in-process lock, ran before this).
+pub(crate) async fn system_lockdown() -> Vec<PanicFailure> {
     let mut failures = Vec::new();
-    if let Err(message) = recreate_scratch() {
-        failures.push(PanicFailure {
-            step: "scratch",
-            message,
-        });
+    let systemd = match Systemd::connect().await {
+        Ok(systemd) => Some(systemd),
+        Err(_) => {
+            failures.push(failure("dbus", "cannot reach systemd"));
+            None
+        }
+    };
+    if let Some(systemd) = &systemd {
+        kill_ui(systemd, &mut failures).await;
+        unmount_all(systemd, &mut failures).await;
+        recreate_scratch(systemd, &mut failures).await;
     }
-    if let Err(message) = flush_kernel_caches() {
-        failures.push(PanicFailure {
-            step: "drop_caches",
-            message,
-        });
-    }
-    if let Err(message) = block_radios() {
-        failures.push(PanicFailure {
-            step: "rfkill",
-            message,
-        });
+    // Caches are dropped after the unmounts so their freed pages are included.
+    local_step("drop_caches", flush_kernel_caches, &mut failures).await;
+    local_step("rfkill", block_radios, &mut failures).await;
+    if let Some(systemd) = &systemd {
+        restart_ui(systemd, &mut failures).await;
     }
     failures
-}
-
-/// Unmount/recreate scratch, flush caches, and block RF, attempting every step.
-pub(crate) async fn system_lockdown() -> Vec<PanicFailure> {
-    match tokio::task::spawn_blocking(system_lockdown_blocking).await {
-        Ok(failures) => failures,
-        Err(_) => vec![PanicFailure {
-            step: "lockdown",
-            message: "system lockdown task failed",
-        }],
-    }
 }

@@ -12,6 +12,10 @@ the runtime security invariants that cannot be checked statically:
     6. the kiosk stack actually runs: pyxis-sysd and   (LAW-01, S1.1-S1.3)
        pyxis-ui active without restarts, sysd.sock root:pyxis 0660, the UI
        running as the pyxis user
+    7. PID1 mounts and panic lock: a USB stick mounted   (C1, LAW-03.3,
+       via pyxis-sysd is ro,nosuid,nodev,noexec in the    LAW-05.3,
+       host and UI namespaces; PanicLock kills the UI,    LAW-07.4 b)
+       removes the mount and leaves an empty scratch
 
 How the guest is driven
 -----------------------
@@ -664,6 +668,7 @@ class VMSpec:
     smp: int
     netdev_user: bool
     no_reboot: bool
+    usb_stick: str = ""
 
 
 def qemu_cmd(spec: VMSpec, serial_sock: str) -> list[str]:
@@ -691,6 +696,14 @@ def qemu_cmd(spec: VMSpec, serial_sock: str) -> list[str]:
     ]
     if spec.netdev_user:
         cmd += ["-netdev", "user,id=n0", "-device", "e1000,netdev=n0"]
+    if spec.usb_stick:
+        # Removable FAT stick for test 7. readonly=on: the guest must never
+        # be able to write it, whatever the mount says.
+        cmd += [
+            "-device", "qemu-xhci,id=xhci",
+            "-drive", f"if=none,id=pxstick,format=raw,readonly=on,file={spec.usb_stick}",
+            "-device", "usb-storage,bus=xhci.0,drive=pxstick,removable=on",
+        ]
     if spec.no_reboot:
         cmd += ["-no-reboot"]
     return cmd
@@ -788,7 +801,84 @@ echo PXV_UIDBG1_END
 """
 
 
-def probe_script(egress_timeout: int, ui_debug: bool = False) -> str:
+# Test 7 (C1 + F4). Talks to sysd.sock with python3 from the image (bash has no
+# AF_UNIX client). The stick is made by make_usb_stick(): FAT volume id
+# 1234-ABCD, one file HELLO.TXT, no partition table (a "superfloppy", as many
+# real sticks are). Every process owned by pyxis before the lock must be gone
+# afterwards (LAW-07.4 b), including the PAM user manager (M1).
+STICK_UUID = "1234-ABCD"
+STICK_TEXT = "pxv-stick-ok"
+PANIC_SCRIPT = """cat > /run/pxv-sysd.py <<'PXVPY'
+import json, socket, sys
+def call(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(120)
+    s.connect("/run/pyxis/sysd.sock")
+    s.sendall((json.dumps(req) + "\\n").encode())
+    buf = b""
+    while not buf.endswith(b"\\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf) if buf.strip() else {}
+def word(value):
+    return str(value).replace(" ", "_")
+if sys.argv[1] == "mount":
+    listing = call({"op": "devices_list"})
+    print("PXV_DIAG devices_list=" + json.dumps(listing))
+    devs = listing.get("devices", [])
+    hit = [d for d in devs if d.get("filesystem") == "vfat"]
+    print("PXV_KV mnt_dev=" + (hit[0]["device"] if hit else "none"))
+    r = call({"op": "device_mount", "device": hit[0]["device"]}) if hit else {}
+    print("PXV_KV mnt_result=" + word(r.get("result")) + ":" + word(r.get("message", "")))
+    print("PXV_KV mnt_point=" + word(r.get("mount_point", "none")))
+else:
+    r = call({"op": "panic_lock"})
+    print("PXV_KV panic_result=" + word(r.get("result")))
+    fails = [f["step"] + ":" + word(f["message"]) for f in r.get("failures", [])]
+    print("PXV_KV panic_failures=" + ",".join(fails))
+PXVPY
+python3 /run/pxv-sysd.py mount
+MP=/run/pyxis/mounts/__UUID__
+echo PXV_KV mnt_host_opts=$(findmnt -rn -o OPTIONS --mountpoint $MP 2>/dev/null || echo none)
+echo PXV_KV mnt_host_src=$(findmnt -rn -o SOURCE --mountpoint $MP 2>/dev/null || echo none)
+echo PXV_KV mnt_content=$(cat $MP/HELLO.TXT 2>/dev/null || echo none)
+echo PXV_KV mnt_dir_stat=$(stat -c '%U:%G:%a' $MP 2>/dev/null || echo missing)
+UIPID=$(systemctl show -p MainPID --value pyxis-ui.service 2>/dev/null)
+echo PXV_KV mnt_ui_opts=$(nsenter -t $UIPID -m findmnt -rn -o OPTIONS --mountpoint $MP 2>/dev/null || echo none)
+echo PXV_KV mnt_ui_read=$(nsenter -t $UIPID -m runuser -u pyxis -- cat $MP/HELLO.TXT 2>/dev/null || echo none)
+echo PXV_KV mnt_ui_write=$(nsenter -t $UIPID -m runuser -u pyxis -- touch $MP/pxv-write 2>/dev/null && echo yes || echo no)
+touch /run/pyxis/scratch/pxv-marker
+echo PXV_KV panic_marker_before=$(ls -A /run/pyxis/scratch 2>/dev/null | wc -l)
+# cage and the app run in a logind session scope (pam_systemd), not in the
+# unit's cgroup, so "the UI's processes" are all processes owned by pyxis.
+PXUID=$(id -u pyxis)
+OLD=""
+for d in /proc/[0-9]*; do [ "$(stat -c %u $d 2>/dev/null)" = "$PXUID" ] && OLD="$OLD ${d##*/}"; done
+echo PXV_KV panic_old_count=$(echo $OLD | wc -w)
+python3 /run/pxv-sysd.py panic
+sleep 8
+ALIVE=0; SURV=""; for q in $OLD; do [ -d /proc/$q ] && ALIVE=$((ALIVE+1)) && SURV="$SURV,$(cat /proc/$q/comm 2>/dev/null)"; done
+echo PXV_KV panic_old_alive=$ALIVE
+echo PXV_KV panic_survivors=${SURV#,}
+echo PXV_KV panic_mount_after=$(findmnt -rn -o TARGET --mountpoint $MP >/dev/null 2>&1 && echo present || echo gone)
+echo PXV_KV panic_mount_units=$(systemctl list-units --all --plain --no-legend 'run-pyxis-mounts-*' 'run-pyxis-vaults-*' 2>/dev/null | wc -l)
+echo PXV_KV panic_scratch_entries=$(ls -A /run/pyxis/scratch 2>/dev/null | wc -l)
+echo PXV_KV panic_scratch_opts=$(findmnt -rn -o OPTIONS --mountpoint /run/pyxis/scratch 2>/dev/null || echo none)
+echo PXV_KV panic_scratch_stat=$(stat -c '%U:%G:%a' /run/pyxis/scratch 2>/dev/null || echo missing)
+echo PXV_KV panic_ui_state=$(systemctl is-active pyxis-ui.service 2>/dev/null)
+NEWPID=$(systemctl show -p MainPID --value pyxis-ui.service 2>/dev/null)
+echo PXV_KV panic_ui_ns_mount=$(nsenter -t $NEWPID -m findmnt -rn --mountpoint $MP >/dev/null 2>&1 && echo present || echo gone)
+echo PXV_KV panic_ui_ns_scratch=$(nsenter -t $NEWPID -m ls -A /run/pyxis/scratch 2>/dev/null | wc -l)
+echo PXV_KV panic_sysd_state=$(systemctl is-active pyxis-sysd.service 2>/dev/null)
+echo PXV_KV panic_sysd_restarts=$(systemctl show -p NRestarts --value pyxis-sysd.service 2>/dev/null)
+""".replace("__UUID__", STICK_UUID)
+
+
+def probe_script(egress_timeout: int, ui_debug: bool = False,
+                 panic: bool = False) -> str:
     # NOTE: the image deliberately ships no grep/pagers; everything below is
     # bash builtins, coreutils or util-linux only.
     return f"""c=0; for b in /sys/block/zram*; do [ -e "$b" ] && c=$((c+1)); done
@@ -862,7 +952,7 @@ echo PXV_KV ui_state=$(systemctl is-active pyxis-ui.service 2>/dev/null)
 echo PXV_KV ui_restarts=$(systemctl show -p NRestarts --value pyxis-ui.service 2>/dev/null)
 UIPID=$(systemctl show -p MainPID --value pyxis-ui.service 2>/dev/null)
 echo PXV_KV ui_user=$([ -n "$UIPID" ] && [ "$UIPID" != 0 ] && stat -c %U /proc/$UIPID 2>/dev/null || echo none)
-{UI_DEBUG_SCRIPT if ui_debug else ''}echo PXV_ALLDONE
+{PANIC_SCRIPT if panic else ''}{UI_DEBUG_SCRIPT if ui_debug else ''}echo PXV_ALLDONE
 """
 
 
@@ -1139,6 +1229,116 @@ def eval_stack_tests(report: Report, kv: dict[str, str],
     report.add(group, "the UI runs as the pyxis user", "LAW-01.1",
                kv.get("ui_user") == "pyxis",
                f"main process owner={kv.get('ui_user', '?')}")
+
+
+PANIC_KV = (
+    "mnt_dev", "mnt_result", "mnt_point", "mnt_host_opts", "mnt_host_src",
+    "mnt_content", "mnt_dir_stat", "mnt_ui_opts", "mnt_ui_read",
+    "mnt_ui_write", "panic_marker_before", "panic_old_count", "panic_result",
+    "panic_failures", "panic_old_alive", "panic_survivors",
+    "panic_mount_after", "panic_mount_units", "panic_scratch_entries",
+    "panic_scratch_opts", "panic_scratch_stat", "panic_ui_state",
+    "panic_ui_ns_mount", "panic_ui_ns_scratch", "panic_sysd_state",
+    "panic_sysd_restarts",
+)
+
+
+def _inert_ro(options: str) -> list[str]:
+    """Flags of a read-only removable mount that are missing from `options`."""
+    have = set(options.split(","))
+    return [f for f in ("ro", "nosuid", "nodev", "noexec") if f not in have]
+
+
+def eval_panic_tests(report: Report, kv: dict[str, str]) -> None:
+    """Test 7: PID1 does sysd's mounts (C1); panic lock (F4, LAW-07.4 b)."""
+    group = "panic"
+    mount_point = f"/run/pyxis/mounts/{STICK_UUID}"
+
+    # ---- C1: the mount exists for the host and the UI ------------------
+    report.add(group, "sysd sees the USB stick as removable vfat", "LAW-03.2",
+               kv.get("mnt_dev", "none") != "none",
+               f"device={kv.get('mnt_dev', '?')}")
+    report.add(group, "DeviceMount succeeds", "LAW-03.3",
+               kv.get("mnt_result", "").startswith("mounted")
+               and kv.get("mnt_point") == mount_point,
+               f"result={kv.get('mnt_result', '?')} at {kv.get('mnt_point', '?')}")
+    host_opts = kv.get("mnt_host_opts", "none")
+    miss = _inert_ro(host_opts) if host_opts != "none" else ["mount"]
+    report.add(group, "mount is visible in the host namespace, ro,nosuid,nodev,noexec",
+               "C1/LAW-03.3", not miss,
+               f"options={host_opts}" + (f" missing={miss}" if miss else ""))
+    report.add(group, "the host mount source is the stick's block device", "L9",
+               kv.get("mnt_host_src", "none").startswith("/dev/"),
+               f"source={kv.get('mnt_host_src', '?')}")
+    report.add(group, "mount point is root:pyxis 0750", "LAW-03.3",
+               kv.get("mnt_dir_stat") == "root:pyxis:750",
+               kv.get("mnt_dir_stat", "?"))
+    ui_opts = kv.get("mnt_ui_opts", "none")
+    miss = _inert_ro(ui_opts) if ui_opts != "none" else ["mount"]
+    report.add(group, "mount propagates into the UI namespace, ro,nosuid,nodev,noexec",
+               "C1/LAW-03.3", not miss,
+               f"options={ui_opts}" + (f" missing={miss}" if miss else ""))
+    report.add(group, "the pyxis user can read the stick", "LAW-03.3",
+               kv.get("mnt_ui_read") == STICK_TEXT and kv.get("mnt_content") == STICK_TEXT,
+               f"ui read={kv.get('mnt_ui_read', '?')}, host read={kv.get('mnt_content', '?')}")
+    report.add(group, "the pyxis user cannot write the stick", "LAW-03.3",
+               kv.get("mnt_ui_write") == "no",
+               f"write succeeded={kv.get('mnt_ui_write', '?')}")
+
+    # ---- F4: panic lock ------------------------------------------------
+    failures = kv.get("panic_failures", "")
+    report.add(group, "PanicLock completes every step", "LAW-05.3",
+               kv.get("panic_result") == "panic_locked" and not failures,
+               f"result={kv.get('panic_result', '?')} failures={failures or 'none'}")
+    report.add(group, "no pyxis-user process from before the lock survives", "LAW-07.4",
+               _to_int(kv.get("panic_old_count")) > 0
+               and kv.get("panic_old_alive") == "0",
+               f"{kv.get('panic_old_alive', '?')} of "
+               f"{kv.get('panic_old_count', '?')} still alive"
+               + (f" ({kv['panic_survivors']})" if kv.get("panic_survivors") else ""))
+    report.add(group, "removable mount is gone after the lock", "LAW-05.3",
+               kv.get("panic_mount_after") == "gone"
+               and kv.get("panic_mount_units") == "0",
+               f"mount={kv.get('panic_mount_after', '?')}, "
+               f"units={kv.get('panic_mount_units', '?')}")
+    report.add(group, "scratch is a fresh, empty tmpfs after the lock", "LAW-07.4",
+               _to_int(kv.get("panic_marker_before")) > 0
+               and kv.get("panic_scratch_entries") == "0"
+               and not [f for f in ("nosuid", "nodev", "noexec")
+                        if f not in kv.get("panic_scratch_opts", "").split(",")]
+               and kv.get("panic_scratch_stat") == "pyxis:pyxis:700",
+               f"entries={kv.get('panic_scratch_entries', '?')} "
+               f"(marker before: {kv.get('panic_marker_before', '?')}), "
+               f"{kv.get('panic_scratch_stat', '?')} {kv.get('panic_scratch_opts', '?')}")
+    report.add(group, "the UI restarts after the lock", "LAW-05.3",
+               kv.get("panic_ui_state") == "active",
+               f"state={kv.get('panic_ui_state', '?')}")
+    report.add(group, "the restarted UI sees no mount and an empty scratch", "LAW-07.4",
+               kv.get("panic_ui_ns_mount") == "gone"
+               and kv.get("panic_ui_ns_scratch") == "0",
+               f"mount={kv.get('panic_ui_ns_mount', '?')}, "
+               f"scratch entries={kv.get('panic_ui_ns_scratch', '?')}")
+    report.add(group, "pyxis-sysd survives the lock without a restart", "LAW-01.2",
+               kv.get("panic_sysd_state") == "active"
+               and kv.get("panic_sysd_restarts") == "0",
+               f"state={kv.get('panic_sysd_state', '?')}, "
+               f"NRestarts={kv.get('panic_sysd_restarts', '?')}")
+
+
+def make_usb_stick(path: str) -> None:
+    """A 32 MiB FAT image with volume id STICK_UUID and one known file."""
+    for tool in ("mkfs.vfat", "mcopy"):
+        if shutil.which(tool) is None:
+            die_env(f"test 7 needs {tool} on the host (dosfstools / mtools)")
+    with open(path, "wb") as f:
+        f.truncate(32 * 1024 * 1024)
+    volid = STICK_UUID.replace("-", "")
+    subprocess.run(["mkfs.vfat", "-i", volid, "-n", "PXVSTICK", path],
+                   check=True, stdout=subprocess.DEVNULL)
+    text = os.path.join(os.path.dirname(path), "HELLO.TXT")
+    with open(text, "w", encoding="ascii") as f:
+        f.write(STICK_TEXT)
+    subprocess.run(["mcopy", "-i", path, text, "::HELLO.TXT"], check=True)
 
 
 # --------------------------------------------------------------------------
@@ -1609,7 +1809,7 @@ def run_self_test() -> int:
 # --------------------------------------------------------------------------
 
 
-ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack")
+ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack", "panic")
 
 
 def discover_image(explicit: str, repo: str) -> str:
@@ -1855,8 +2055,15 @@ def main() -> int:
         netdev_user=False, no_reboot=False,
     )
 
-    runtime_tests = [t for t in ("swap", "scratch", "nft", "coredump", "stack")
+    runtime_tests = [t for t in ("swap", "scratch", "nft", "coredump", "stack",
+                                 "panic")
                      if t in tests]
+    panic_test = "panic" in tests and not opts.mask_services
+    expected_kv = EXPECTED_KV + (PANIC_KV if panic_test else ())
+    usb_stick = ""
+    if panic_test:
+        usb_stick = os.path.join(artifacts, "usb-stick.img")
+        make_usb_stick(usb_stick)
     kv: dict[str, str] = {}
     ruleset = ""
     cdb = ""
@@ -1867,7 +2074,8 @@ def main() -> int:
         log("")
         log("probe boot (OVMF + shipped kernel/initrd/cmdline + debug shell):")
         spec = VMSpec(**{**base_spec.__dict__,
-                         "netdev_user": "nft" in tests})
+                         "netdev_user": "nft" in tests,
+                         "usb_stick": usb_stick})
         vm = None
         try:
             try:
@@ -1894,7 +2102,8 @@ def main() -> int:
                 attempt = 0
                 while True:
                     vm.console.send_paced(probe_script(opts.egress_timeout,
-                                                       opts.ui_debug))
+                                                       opts.ui_debug,
+                                                       panic_test))
                     try:
                         vm.console.expect(
                             alldone, timeout=opts.egress_timeout + 720)  # script may wait 600s for boot
@@ -1909,7 +2118,7 @@ def main() -> int:
                     kv = parse_probe_output(clean)
                     ruleset = nft_ruleset_slice(clean)
                     cdb = marker_slice(clean, b"PXV_CDB_BEGIN", b"PXV_CDB_END")
-                    missing = [k for k in EXPECTED_KV if k not in kv]
+                    missing = [k for k in expected_kv if k not in kv]
                     if not missing:
                         log(f"  probe done: {len(kv)} measurements collected")
                         break
@@ -1943,6 +2152,11 @@ def main() -> int:
                                 "LAW-01", "--mask-services masks both units")
                 else:
                     eval_stack_tests(report, kv, opts.allow_missing_ui)
+            if panic_test:
+                eval_panic_tests(report, kv)
+            elif "panic" in tests:
+                report.info("panic", "panic-lock checks skipped",
+                            "LAW-05.3", "--mask-services masks both units")
         elif probe_reached:
             report.add("boot", "probe script completed", "LAW-07.3", False,
                        "no measurements returned")

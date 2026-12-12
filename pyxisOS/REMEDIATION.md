@@ -85,6 +85,11 @@ and the QEMU gate stops masking them.
   unit inactive and the gate's `ui_state` check fails. The `env` wrapper stays:
   `pam_systemd`'s `XDG_RUNTIME_DIR=/run/user/<uid>` overrides `Environment=`,
   and `/run/user` is masked by `ProtectHome=yes`.
+- [x] **N7. `DeviceMount`/`DevicesList` rejected every real device.** The
+  path check in `devices.rs` expected `/dev/sda` to be `RootDir, "sda"`, so
+  every device failed as "path traversal" and the list was always empty;
+  the unit tests only covered rejections. Fixed (`is_direct_dev_child`) with
+  a positive test; gate test 7 exercises the real path.
 - [x] **N6. The UI crash-looped with SIGABRT inside its sandbox.** gdk-pixbuf
   decodes GTK's theme icons through glycin, which runs its decoder under
   `bwrap` in new user namespaces. Glycin's "does bwrap work?" probe failed with
@@ -108,7 +113,7 @@ and the QEMU gate stops masking them.
 
 ## Phase 2: Critical defects
 
-- [ ] **C1. sysd mounts are invisible to the host and UI.**
+- [x] **C1. sysd mounts are invisible to the host and UI.**
   `ProtectSystem`/`ProtectHome`/`PrivateTmp` give `pyxis-sysd` a private mount
   namespace, so `DeviceMount` (`devices.rs:273`) and panic lock's scratch
   remount (`lockdown.rs:27-62`) only change sysd's own view.
@@ -119,13 +124,41 @@ and the QEMU gate stops masking them.
   *Done when:* after `DeviceMount`, `findmnt` in the **host** namespace and in
   the UI's namespace shows the mount; after panic lock, the host's
   `/run/pyxis/scratch` is a fresh, empty tmpfs.
-- [ ] **F4. Panic lock per LAW-05.3** (needs C1): the UI zeroizes, then sysd
+  **Done 2026-12-11** (`pyxis-sysd/src/systemd.rs`): every mount is a
+  transient `.mount` unit started by PID1 (`What=/dev/disk/by-diskseq/…`,
+  `BindsTo=`/`After=` the device unit, `LazyUnmount`, 30 s timeout,
+  `CollectMode=inactive-or-failed`); options are `ro,nosuid,nodev,noexec`
+  plus a per-filesystem allowlist (vfat/exfat get `gid=pyxis,fmask=0137,
+  dmask=0027`; ext4 gets `norecovery`; iso9660, udf; everything else is
+  refused). sysd has `SystemCallFilter=~@mount` and no `nix::mount`; semgrep
+  rules `pyxisos-sysd-no-local-mount`, `pyxisos-sysd-transient-mount-options`
+  and `pyxisos-systemd-sysd-mount-syscalls` keep it that way.
+  `RuntimeDirectoryPreserve=yes` so a sysd restart never deletes `/run/pyxis`
+  under live mounts. **Gate test 7:** a USB stick mounted through sysd is
+  `ro,nosuid,nodev,noexec` in the host and the UI namespace, readable but not
+  writable by `pyxis`.
+- [~] **F4. Panic lock per LAW-05.3** (needs C1): the UI zeroizes, then sysd
   SIGKILLs `pyxis-ui.service` over D-Bus, removes vault exposures and mounts,
   recreates scratch, drops caches, blocks radios, and the UI restarts at the
   unlock screen. Add a device-removal watcher (udev netlink) that triggers it.
   Files: `lockdown.rs:85-106`, `server.rs:115-120`.
   *Done when:* gate check (b) of LAW-07.4 passes: no `pyxis-ui` process from
   before the lock, no vault exposure, empty scratch.
+  **Done 2026-12-11 except the removal watcher** (`lockdown.rs`): sysd locks
+  its session, then in its own task (so the dying caller cannot cancel it),
+  serialized against concurrent locks: `KillUnit(pyxis-ui, SIGKILL)` *and*
+  logind `KillUser(pyxis, SIGKILL)` (the UI lives in a session scope, see
+  M1) → `StopUnit(pyxis-ui)` to cancel its auto-restart → `StopUnit` every
+  `run-pyxis-mounts-*`/`run-pyxis-vaults-*` unit → `RestartUnit
+  (run-pyxis-scratch.mount)` (sysd no longer `Requires=` it, or the restart
+  would restart sysd mid-lock) → `drop_caches` → rfkill soft-block (one
+  8-byte event; the old 9-byte `write_all` always failed) → `StartUnit
+  (pyxis-ui)`. **Gate test 7:** 0 of 8 pyxis-owned processes survive, mount
+  and units gone, scratch fresh and empty in the host and the restarted UI's
+  namespace, UI active again, sysd not restarted, no step failures.
+  *Still open:* the device-removal trigger. Removal of a plain read-only
+  stick is handled by `BindsTo=` (systemd unmounts it) and is not a panic
+  trigger by law; the trigger belongs to vault exposures, so it lands with F1.
 - [ ] **C2. Verified boot is not anchored.** The UKI is unsigned (the gate
   itself logs this), the cmdline can be edited, and `debug-shell.service` is not
   masked (`mkosi.postinst:38`).
@@ -173,6 +206,8 @@ and the QEMU gate stops masking them.
   *Fix:* `SO_PEERCRED` uid check plus `SO_PEERPIDFD` and a cgroup check for
   `pyxis-ui.service`; socket activation (`pyxis-sysd.socket`, root:pyxis 0660);
   remove `SessionUnlock` or bind it to real proof.
+  Note: the UI is not in `pyxis-ui.service`'s cgroup today (see M1), so a
+  cgroup check would reject the real UI until M1 is fixed. Do M1 first.
 - [ ] **H3. Radios are on at boot, and the UI can unblock them.** Nothing does
   `rfkill block all` at boot; `/dev/rfkill` is `uaccess`-tagged
   (`70-uaccess.rules:97`).
@@ -196,7 +231,9 @@ and the QEMU gate stops masking them.
 - [ ] **F1. Vault directory write exposure (LAW-03.4)** (needs C1, C3, H1): new
   IPC request, root-only staging mount, bind-mount of exactly one directory
   `rw,nosuid,nodev,noexec` at `/run/pyxis/vaults/<uuid>`. Today `devices.rs:277`
-  is always `MS_RDONLY`.
+  is always `MS_RDONLY`. Do it as PID1 transient units like C1, and bring
+  F4's device-removal panic trigger with it (watch the exposure's mount unit
+  going inactive without sysd having stopped it).
 - [ ] **F2. UI `ReadWritePaths=/run/pyxis/vaults`** (`pyxis-ui.service:67`),
   needs F1.
 - [ ] **F6. LAW-07.4 combined gate checks:** Vault Law 13 crash tests on a real
@@ -213,6 +250,14 @@ and the QEMU gate stops masking them.
   (`pyxis-ui.service:24`), whose children can reach `sysd.sock` and the Wayland
   socket. *Fix:* `user-light` session class (systemd ≥ 256) or seatd; mask
   `user@.service`. Also decide audio (PipeWire is unreachable today).
+  **Confirmed on the image (2026-12-11), and worse than first thought:**
+  pam_systemd moves cage and the app *out of* `pyxis-ui.service` into
+  `user.slice/user-1000.slice/session-N.scope`. The processes keep the unit's
+  namespaces and seccomp filter (inherited at exec), but every cgroup-level
+  control misses them: `KillUnit`, resource limits, `journalctl -u`, and the
+  cgroup check H2 plans. Panic lock works around it with logind `KillUser`
+  (C1/F4). The real fix is to keep the UI in its own cgroup: seatd (no PAM
+  session), or a session that logind attaches to the existing unit.
 - [ ] **M2. usbguard rules are too broad and fail open.** Use
   `allow with-interface all-of { 03:*:* }` and
   `allow with-interface equals { 09:00:* }`; add `usbcore.authorized_default=2`;
@@ -231,7 +276,7 @@ and the QEMU gate stops masking them.
 - [ ] **M6. Lifecycle fragility.** Move scratch out of sysd's
   `RuntimeDirectory=pyxis` (or `RuntimeDirectoryPreserve=yes`); UI
   `BindsTo=pyxis-sysd.service` so the UI fails closed when sysd dies; socket
-  activation (with H2).
+  activation (with H2). `RuntimeDirectoryPreserve=yes` is done (C1).
 - [ ] **M7. Gettys and VT switching.** `NAutoVTs=0`, `ReserveVT=0`, mask
   `getty@`, `autovt@`, `serial-getty@` and `console-getty`; UI
   `Restart=always`. Verify root is locked in the rootfs, not just the initrd.
@@ -239,6 +284,9 @@ and the QEMU gate stops masking them.
   (`devices.rs:257-262`); a timeout on hostile slow devices; `BLKROSET` before a
   read-only mount; `norecovery` for ext4; identify devices by `diskseq`, not the
   attacker-chosen UUID. Mostly solved by C1's transient units.
+  **Partly done with C1:** diskseq identity, 30 s timeout, ext4 `norecovery`,
+  filesystem allowlist, stale mount-point directories are reused. Still open:
+  unmount/eject IPC, `BLKROSET` before mounting.
 - [ ] **F3. Scratch directory is `/run/pyxis/scratch` on pyxisOS** with no
   fallback (LAW-02.3): `crates/pyxis-service/src/archive/mod.rs:677-683`.
 - [ ] **F5. pyxisOS UI build:** remove plaintext export (LAW-03.5:
@@ -263,7 +311,9 @@ and the QEMU gate stops masking them.
 - [ ] **L7.** Pre-commit scans the staged tree (with H7).
 - [ ] **L8.** `BuildSources=..` binds the whole repo; bind only what the build
   needs (`mkosi.conf:14`).
-- [ ] **L9.** Device check-then-mount race: fixed by `diskseq` (C1/M8).
+- [x] **L9.** Device check-then-mount race: fixed by `diskseq` (C1/M8). The
+  validated `/dev/<name>` must equal the canonical target of its
+  `by-diskseq` link, and PID1 mounts the by-diskseq path.
 - [ ] **L10.** UI `AF_NETLINK` broader than `KOBJECT_UEVENT`; seccomp argument
   filter if it matters.
 
