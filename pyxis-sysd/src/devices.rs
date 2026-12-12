@@ -61,7 +61,7 @@ struct ValidatedDevice {
     properties: UdevProperties,
 }
 
-fn valid_component(value: &str, max_len: usize) -> bool {
+pub(crate) fn valid_component(value: &str, max_len: usize) -> bool {
     !value.is_empty()
         && value.len() <= max_len
         && value != "."

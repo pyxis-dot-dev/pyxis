@@ -32,6 +32,8 @@
    ```sh
    PYXIS_SB_KEY=/path/outside/repo/pyxisos-secureboot.key \
    PYXIS_SB_CERT=/path/outside/repo/pyxisos-secureboot.crt \
+   PYXIS_PCR_KEY=/path/outside/repo/pyxisos-pcr-signing.key \
+   PYXIS_PCR_CERT=/path/outside/repo/pyxisos-pcr-signing.crt \
    FLUTTER=/path/to/flutter/bin/flutter scripts/build-image.sh --force
    scripts/verify-qemu.py
    ```
@@ -45,5 +47,6 @@
 
    Gate test 8 (Secure Boot) needs `virt-fw-vars` from `virt-firmware` (`pacman -S virt-firmware`,
    or `python3 -m venv build/cache/virt-firmware && build/cache/virt-firmware/bin/pip install virt-firmware`).
-6. The Secure Boot signing key never enters the repository, the image, a log or a chat (`LAW-04.1`).
+6. The Secure Boot signing key and the PCR-policy signing key (C4, `LAW-00.5`) never enter the
+   repository, the image, a log or a chat (`LAW-04.1`).
    Do not copy it, print it or pass `--unsigned` to make a build work; ask the owner for the key path.

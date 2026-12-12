@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     boot::SecureBootState,
     error::{Error, ErrorCode},
+    phrase::{Phrase, PhraseState},
     usb::UsbStorageDevice,
 };
 
@@ -30,6 +31,12 @@ pub enum Request {
     },
     PanicLock,
     BootStatus,
+    /// LAW-04.6: unseal the phrase stored with the vault directory
+    /// `directory` on the read-only mount `/run/pyxis/mounts/<uuid>`.
+    PhraseShow {
+        uuid: String,
+        directory: String,
+    },
 }
 
 impl fmt::Debug for Request {
@@ -49,6 +56,11 @@ impl fmt::Debug for Request {
                 .finish(),
             Self::PanicLock => formatter.write_str("PanicLock"),
             Self::BootStatus => formatter.write_str("BootStatus"),
+            Self::PhraseShow { uuid, directory } => formatter
+                .debug_struct("PhraseShow")
+                .field("uuid", uuid)
+                .field("directory", directory)
+                .finish(),
         }
     }
 }
@@ -74,6 +86,12 @@ pub enum Response {
     BootStatus {
         secure_boot: SecureBootState,
         verified: bool,
+    },
+    /// LAW-04.6: `phrase` is present only when `state` is `shown`.
+    Phrase {
+        state: PhraseState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        phrase: Option<Phrase>,
     },
     Error {
         code: ErrorCode,
