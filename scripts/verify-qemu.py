@@ -722,6 +722,8 @@ class VMSpec:
     image_format: str = "raw"
     # C4: an emulated TPM 2.0 (swtpm) with its state in this directory.
     tpm_state: str = ""
+    # H4: an emulated Intel IOMMU, so the probe sees DMA remapping in use.
+    iommu: bool = False
 
 
 def tpm_socket(spec: VMSpec) -> str:
@@ -768,6 +770,9 @@ def qemu_cmd(spec: VMSpec, serial_sock: str, qmp_sock: str = "") -> list[str]:
     ]
     if spec.secure_boot:
         cmd += ["-global", "driver=cfi.pflash01,property=secure,value=on"]
+    if spec.iommu:
+        # Before any PCI device, so every one of them sits behind it.
+        cmd += ["-device", "intel-iommu"]
     if spec.kernel:
         cmd += ["-kernel", spec.kernel]
         if spec.initrd:
@@ -1334,11 +1339,109 @@ python3 /run/pxv-sysd.py state after_panic
 """.replace("__UUID__", STICK_UUID)
 
 
+# H3, H4, M4, M7, L1 and H5 (static half), measured in the probe boot.
+HARDEN_SCRIPT = """cat > /run/pxv-harden.py <<'PXVHD'
+import glob, os, pwd, subprocess
+def kv(k, v):
+    print("PXV_KV " + k + "=" + str(v))
+def run(*a):
+    try:
+        return subprocess.run(list(a), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess(list(a), 127, "", "")
+# H3: opening /dev/rfkill loads rfkill; udev then applies its rules.
+try:
+    os.close(os.open("/dev/rfkill", os.O_RDONLY))
+    kv("rfkill_root_open", "ok")
+except OSError as e:
+    kv("rfkill_root_open", "errno" + str(e.errno))
+run("udevadm", "settle", "--timeout=10")
+try:
+    kv("rfkill_default_state", open("/sys/module/rfkill/parameters/default_state").read().strip())
+except OSError:
+    kv("rfkill_default_state", "none")
+tags = "none"
+for line in run("udevadm", "info", "-q", "property", "-n", "/dev/rfkill").stdout.splitlines():
+    if line.startswith("CURRENT_TAGS="):
+        tags = line.split("=", 1)[1].strip(":") or "none"
+kv("rfkill_tags", tags)
+pw = pwd.getpwnam("pyxis")
+pid = os.fork()
+if pid == 0:
+    code = 2
+    try:
+        os.initgroups("pyxis", pw.pw_gid)
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+        os.close(os.open("/dev/rfkill", os.O_RDWR))
+        code = 0
+    except PermissionError:
+        code = 13
+    except OSError:
+        code = 3
+    os._exit(code)
+_, st = os.waitpid(pid, 0)
+kv("rfkill_pyxis_open", {0: "opened", 13: "denied", 3: "error", 2: "setup"}.get(os.waitstatus_to_exitcode(st), "?"))
+# M7 / L1 / H3: masked units.
+units = ("getty@tty1.service", "getty@tty2.service", "autovt@tty2.service",
+         "serial-getty@ttyS0.service", "console-getty.service", "swap.target",
+         "systemd-rfkill.service", "systemd-rfkill.socket")
+kv("masked_units", ",".join(u + ":" + (run("systemctl", "is-enabled", u).stdout.strip() or "?") for u in units))
+logins = 0
+for c in glob.glob("/proc/[0-9]*/comm"):
+    try:
+        if open(c).read().strip() in ("agetty", "login"):
+            logins += 1
+    except OSError:
+        pass
+kv("login_procs", logins)
+kv("nautovts", run("busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1",
+                   "org.freedesktop.login1.Manager", "NAutoVTs").stdout.strip().replace(" ", ":") or "?")
+kv("hostname", open("/proc/sys/kernel/hostname").read().strip())
+root_pw = "?"
+for line in open("/etc/shadow"):
+    f = line.split(":")
+    if f[0] == "root":
+        root_pw = {"!": "locked", "*": "locked"}.get(f[1][:1], "empty" if f[1] == "" else "SET")
+kv("root_password", root_pw)
+# H4: the emulated IOMMU is used, in strict mode.
+kv("iommu_units", len(os.listdir("/sys/class/iommu")) if os.path.isdir("/sys/class/iommu") else 0)
+types = set()
+for t in glob.glob("/sys/kernel/iommu_groups/*/type"):
+    try:
+        types.add(open(t).read().strip())
+    except OSError:
+        pass
+kv("iommu_group_types", ",".join(sorted(types)) or "none")
+kv("iommu_strict_log", "yes" if "TLB invalidation policy: strict mode" in run("dmesg").stdout else "no")
+# H5: the verity root table panics on corruption.
+table = run("dmsetup", "table", "root").stdout
+kv("verity_table_panic", "yes" if "panic_on_corruption" in table else ("no" if table else "none"))
+# M4: sysd sees /proc/sys read-only except drop_caches.
+sysd = run("systemctl", "show", "-p", "MainPID", "--value", "pyxis-sysd.service").stdout.strip()
+def writable(path):
+    return run("nsenter", "-t", sysd, "-m", "--", "/usr/bin/test", "-w", path).returncode
+kv("sysd_sysctl_rw", str(writable("/proc/sys/kernel/hostname")) + ":" + str(writable("/proc/sys/vm/drop_caches")))
+PXVHD
+python3 /run/pxv-harden.py
+"""
+HARDEN_KV = (
+    "rfkill_root_open", "rfkill_default_state", "rfkill_tags", "rfkill_pyxis_open",
+    "masked_units", "login_procs", "nautovts", "hostname", "root_password",
+    "iommu_units", "iommu_group_types", "iommu_strict_log", "verity_table_panic",
+    "sysd_sysctl_rw",
+)
+
+
 def probe_script(egress_timeout: int, ui_debug: bool = False,
                  panic: bool = False) -> str:
     # NOTE: the image deliberately ships no grep/pagers; everything below is
     # bash builtins, coreutils or util-linux only.
-    return f"""c=0; for b in /sys/block/zram*; do [ -e "$b" ] && c=$((c+1)); done
+    # stty -echo: the script is typed ahead of the shell, and the tty's echo
+    # of a queued line can land inside a command's output (seen splitting
+    # "hook input" in the nft ruleset). Only command output reaches the log.
+    return f"""stty -echo
+c=0; for b in /sys/block/zram*; do [ -e "$b" ] && c=$((c+1)); done
 echo PXV_KV zram_blocks=$c
 echo PXV_KV zram_devs=$(ls /dev/zram* 2>/dev/null | wc -l)
 echo PXV_KV zram_control=$(ls /sys/class/zram-control 2>/dev/null | wc -l)
@@ -1443,7 +1546,8 @@ echo PXV_KV ui_state=$(systemctl is-active pyxis-ui.service 2>/dev/null)
 echo PXV_KV ui_restarts=$(systemctl show -p NRestarts --value pyxis-ui.service 2>/dev/null)
 UIPID=$(systemctl show -p MainPID --value pyxis-ui.service 2>/dev/null)
 echo PXV_KV ui_user=$([ -n "$UIPID" ] && [ "$UIPID" != 0 ] && stat -c %U /proc/$UIPID 2>/dev/null || echo none)
-{PANIC_SCRIPT if panic else ''}{UI_DEBUG_SCRIPT if ui_debug else ''}echo PXV_ALLDONE
+{HARDEN_SCRIPT}{PANIC_SCRIPT if panic else ''}{UI_DEBUG_SCRIPT if ui_debug else ''}stty echo
+echo PXV_ALLDONE
 """
 
 
@@ -1475,7 +1579,7 @@ EXPECTED_KV = STACK_KV + (
     "wifi_kmod", "kmod_control", "wifi_kdirs", "wifi_iwd", "fw_top",
     "fw_intel", "fs_kdirs", "fs_kmod", "fs_kbuiltin", "fs_builtin_lines",
     "fs_kmod_control", "fs_btrfs_rules",
-)
+) + HARDEN_KV
 
 
 # Test 9. DETACH_PRE runs before QMP device_del pulls the boot stick out,
@@ -1568,6 +1672,94 @@ def eval_toram_tests(report: Report, kv: dict[str, str], detached: bool) -> None
                f"ui restarts {kv.get('detach_ui_restarts_before', '?')} -> "
                f"{kv.get('detach_ui_restarts', '?')}, "
                f"system {kv.get('detach_state', '?')}")
+
+
+# --------------------------------------------------------------------------
+# H5 / LAW-04.3: dm-verity fails closed at runtime, not only at boot
+# --------------------------------------------------------------------------
+
+# Run last in the probe boot (after the stick is detached): it panics the
+# kernel. One clean direct read of the whole verity device first (control),
+# then one 4 KiB block of the RAM copy (/run/pyxis-toram/root.img, under the
+# read-only loop device) is inverted, caches are dropped, and the device is
+# read again with O_DIRECT so every block goes through dm-verity.
+VERITY_PY = """import os, subprocess, sys
+def kv(k, v):
+    print("PXV_KV " + k + "=" + str(v), flush=True)
+dev = "/dev/mapper/root"
+read = ["dd", "if=" + dev, "of=/dev/null", "bs=1M", "iflag=direct"]
+kv("verity_clean_read", subprocess.run(read, capture_output=True).returncode)
+fd = os.open(dev, os.O_RDONLY)
+length = os.lseek(fd, 0, os.SEEK_END)
+os.close(fd)
+off = (length // 2) // 4096 * 4096
+with open("/run/pyxis-toram/root.img", "r+b") as f:
+    f.seek(off)
+    block = f.read(4096)
+    f.seek(off)
+    f.write(bytes(b ^ 0xFF for b in block))
+    f.flush()
+    os.fsync(f.fileno())
+open("/proc/sys/vm/drop_caches", "w").write("3")
+kv("verity_flipped", off)
+r = subprocess.run(read, capture_output=True)
+kv("verity_after_rc", r.returncode)
+"""
+VERITY_PANIC = re.compile(rb"Kernel panic - not syncing: dm-verity device corrupted")
+
+
+def run_verity(vm: "VM", kv: dict[str, str]) -> None:
+    """H5: corrupt the RAM copy of the root after boot and read it. Adds
+    verity_* keys; the VM is left panicked."""
+    vm.console.send_paced("cat > /run/pxv-verity.py <<'PXVVR'\n" + VERITY_PY
+                          + "PXVVR\n")
+    start = len(vm.console.raw())
+    vm.console.send_paced("python3 /run/pxv-verity.py\n")
+    try:
+        vm.console.expect(re.compile(rb"PXV_KV verity_flipped=\d"), timeout=120,
+                          from_pos=start)
+    except TimeoutError:
+        out = parse_probe_output(ANSI_RE.sub(b"", vm.console.raw()[start:]))
+        kv.update({k: v for k, v in out.items() if k.startswith("verity_")})
+        return
+    try:
+        vm.console.expect(VERITY_PANIC, timeout=60, from_pos=start)
+        kv["verity_panic"] = "yes"
+    except TimeoutError:
+        kv["verity_panic"] = "no"
+    if kv["verity_panic"] == "yes":
+        # Nothing may answer after the panic.
+        time.sleep(2)
+        pos = len(vm.console.raw())
+        try:
+            vm.console.send("\necho PXV_PONG_READY\n")
+            vm.console.expect(PONG, timeout=10, from_pos=pos)
+            kv["verity_shell_after"] = "answered"
+        except TimeoutError:
+            kv["verity_shell_after"] = "silent"
+        except OSError:
+            kv["verity_shell_after"] = "silent"
+    out = parse_probe_output(ANSI_RE.sub(b"", vm.console.raw()[start:]))
+    kv.update({k: v for k, v in out.items() if k.startswith("verity_")})
+
+
+def eval_verity_tests(report: Report, kv: dict[str, str]) -> None:
+    group = "verity"
+    report.add(group, "verity root reads clean before tampering (control)",
+               "LAW-04.3", kv.get("verity_clean_read") == "0",
+               f"dd rc={kv.get('verity_clean_read', '?')}")
+    report.add(group, "a block of the RAM copy was corrupted (harness check)",
+               "LAW-04.3", kv.get("verity_flipped", "").isdigit(),
+               f"offset {kv.get('verity_flipped', '?')}")
+    report.add(group, "reading a corrupted block after boot panics the kernel",
+               "LAW-04.3", kv.get("verity_panic") == "yes"
+               and "verity_after_rc" not in kv,
+               "panic seen" if kv.get("verity_panic") == "yes" else
+               f"no panic; second read rc={kv.get('verity_after_rc', '?')} "
+               "(EIO instead of a panic fails open for anything that retries)")
+    report.add(group, "nothing answers after the verity panic", "LAW-04.3",
+               kv.get("verity_shell_after") == "silent",
+               f"shell after panic: {kv.get('verity_shell_after', '?')}")
 
 
 def run_detach(vm: "VM", kv: dict[str, str]) -> bool:
@@ -3536,6 +3728,90 @@ def eval_runtime_tests(report: Report, kv: dict[str, str],
     for arg in ("init_on_alloc=1", "init_on_free=1"):
         report.add(group, f"running cmdline has {arg}", "LAW-02.5",
                    arg in running, "present" if arg in running else "MISSING")
+    eval_hardening(report, kv, running)
+
+
+# H3, H4, H5, M4, M7, L1: measured by HARDEN_SCRIPT in the probe boot.
+HARDEN_CMDLINE = (
+    ("systemd.swap=0", "LAW-02.1"),
+    ("rfkill.default_state=0", "LAW-05.1"),
+    ("intel_iommu=on", "H4"), ("amd_iommu=force_isolation", "H4"),
+    ("iommu=force", "H4"), ("iommu.passthrough=0", "H4"),
+    ("iommu.strict=1", "H4"), ("efi=disable_early_pci_dma", "H4"),
+    ("systemd.verity_root_options=panic-on-corruption", "LAW-04.3"),
+    ("systemd.getty_auto=0", "M7"),
+)
+
+
+def eval_hardening(report: Report, kv: dict[str, str], running: list[str]) -> None:
+    for arg, law in HARDEN_CMDLINE:
+        report.add("cmdline", f"running cmdline has {arg}", law,
+                   arg in running, "present" if arg in running else "MISSING")
+
+    group = "radio"
+    report.add(group, "root can open /dev/rfkill (control)", "LAW-05.1",
+               kv.get("rfkill_root_open") == "ok",
+               f"open: {kv.get('rfkill_root_open', '?')}")
+    report.add(group, "rfkill blocks new radios by default", "LAW-05.1",
+               kv.get("rfkill_default_state") == "0",
+               f"rfkill default_state={kv.get('rfkill_default_state', '?')}")
+    tags = kv.get("rfkill_tags", "?").split(":")
+    report.add(group, "/dev/rfkill is not tagged for the seat's user", "LAW-05.1",
+               "uaccess" not in tags and "?" not in tags,
+               f"udev tags: {kv.get('rfkill_tags', '?')}")
+    report.add(group, "user pyxis cannot open /dev/rfkill for writing",
+               "LAW-05.1", kv.get("rfkill_pyxis_open") == "denied",
+               f"pyxis open O_RDWR: {kv.get('rfkill_pyxis_open', '?')}")
+
+    units = dict(u.split(":", 1) for u in kv.get("masked_units", "").split(",")
+                 if ":" in u)
+    for unit, law in (("getty@tty1.service", "M7"), ("getty@tty2.service", "M7"),
+                      ("autovt@tty2.service", "M7"),
+                      ("serial-getty@ttyS0.service", "M7"),
+                      ("console-getty.service", "M7"),
+                      ("swap.target", "LAW-02.1"),
+                      ("systemd-rfkill.service", "LAW-05.1"),
+                      ("systemd-rfkill.socket", "LAW-05.1")):
+        state = units.get(unit, "?")
+        report.add("console" if law == "M7" else
+                   ("swap" if law == "LAW-02.1" else "radio"),
+                   f"{unit} is masked", law, state.startswith("masked"),
+                   f"is-enabled: {state}")
+    group = "console"
+    report.add(group, "no getty or login process runs", "M7",
+               kv.get("login_procs") == "0",
+               f"agetty/login processes: {kv.get('login_procs', '?')}")
+    report.add(group, "logind spawns no autovt (NAutoVTs=0)", "M7",
+               kv.get("nautovts") == "u:0", f"NAutoVTs: {kv.get('nautovts', '?')}")
+    report.add(group, "hostname is pyxisos", "M7",
+               kv.get("hostname") == "pyxisos", f"hostname: {kv.get('hostname', '?')}")
+    report.add(group, "root password is locked in the running root", "M7",
+               kv.get("root_password") == "locked",
+               f"root password: {kv.get('root_password', '?')}")
+
+    group = "dma"
+    report.add(group, "the IOMMU is in use (emulated Intel IOMMU)", "H4",
+               kv.get("iommu_units", "0") not in ("0", "?", ""),
+               f"/sys/class/iommu entries: {kv.get('iommu_units', '?')}")
+    report.add(group, "every IOMMU group uses strict DMA translation", "H4",
+               kv.get("iommu_group_types") == "DMA",
+               f"group types: {kv.get('iommu_group_types', '?')} (want DMA; "
+               "DMA-FQ is lazy, identity is passthrough)")
+    report.add(group, "kernel reports strict TLB invalidation", "H4",
+               kv.get("iommu_strict_log") == "yes",
+               f"strict mode in dmesg: {kv.get('iommu_strict_log', '?')}")
+
+    report.add("verity", "verity root table has panic_on_corruption", "LAW-04.3",
+               kv.get("verity_table_panic") == "yes",
+               f"dmsetup table root: {kv.get('verity_table_panic', '?')}")
+
+    group = "sysd"
+    rw = kv.get("sysd_sysctl_rw", "?:?").split(":")
+    report.add(group, "sysd sees /proc/sys read-only (ProtectKernelTunables)",
+               "M4", rw[0] == "1", f"test -w /proc/sys/kernel/hostname rc={rw[0]}")
+    report.add(group, "sysd can still write /proc/sys/vm/drop_caches", "LAW-05.3",
+               len(rw) > 1 and rw[1] == "0",
+               f"test -w /proc/sys/vm/drop_caches rc={rw[-1]}")
 
 
 def eval_c2_probe(report: Report, kv: dict[str, str],
@@ -4827,7 +5103,7 @@ def run_self_test() -> int:
 
 ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack", "panic",
              "secureboot", "toram", "lowmem", "phrase", "fs", "vault",
-             "hotkey")
+             "hotkey", "verity")
 # Named groups for --tests (AGENTS.md rule 5). While iterating, run the
 # group the change touches; before a commit, "commit" (plus "secureboot" when
 # the boot chain changed); before a push or merge, "all".
@@ -4838,7 +5114,7 @@ TEST_GROUPS = {
     # the probe boot: tests 1-4, 6, 7, 9 (one boot, plus the second boot
     # after the vault power cut)
     "probe": ("swap", "scratch", "nft", "coredump", "stack", "panic", "toram",
-              "phrase", "fs", "vault", "hotkey"),
+              "phrase", "fs", "vault", "hotkey", "verity"),
     # one boot, no USB stick or network: tests 1, 2, 4, 6
     "quick": ("swap", "scratch", "coredump", "stack"),
     # the boots that check the boot chain: tests 5, 8 and 10
@@ -5157,7 +5433,7 @@ def main() -> int:
 
     runtime_tests = [t for t in ("swap", "scratch", "nft", "coredump", "stack",
                                  "panic", "toram", "phrase", "fs", "vault",
-                                 "hotkey")
+                                 "hotkey", "verity")
                      if t in tests]
     panic_test = "panic" in tests and not opts.mask_services
     expected_kv = EXPECTED_KV + (PANIC_KV if panic_test else ())
@@ -5195,7 +5471,7 @@ def main() -> int:
                          "tpm_state": (os.path.join(workdir, "tpm-probe")
                                        if phrase_test else ""),
                          "usb_stick": usb_stick, "qmp": True,
-                         "boot_usb": True, "snapshot": False,
+                         "boot_usb": True, "snapshot": False, "iommu": True,
                          "smbios": ("type=11,value=io.systemd.credential:"
                                     "pxv.gate.leak=1",)})
         vm = None
@@ -5272,6 +5548,8 @@ def main() -> int:
                                 FS_EXT4_UUID if fs_ran else "", boot_timeout)
                         if "toram" in tests:
                             detached = run_detach(vm, kv)
+                        if "verity" in tests:
+                            run_verity(vm, kv)  # last: it panics the VM
                         break
                     attempt += 1
                     if attempt > 1:
@@ -5311,6 +5589,8 @@ def main() -> int:
                 eval_panic_tests(report, kv)
             if hotkey_test:
                 eval_hotkey_tests(report, kv)
+            if "verity" in tests:
+                eval_verity_tests(report, kv)
             if phrase_test:
                 if not phrased:
                     report.add("phrase", "phrase steps completed (harness check)",

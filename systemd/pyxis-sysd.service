@@ -40,8 +40,10 @@ PrivateTmp=yes
 RestrictSUIDSGID=yes
 
 # Writable exceptions are limited to the broker socket/mounts and panic-lock
-# cache flush. ProtectKernelTunables is intentionally not enabled because
-# /proc/sys/vm/drop_caches must remain writable for LAW-05.3.
+# cache flush. M4: ProtectKernelTunables makes /proc/sys read-only; the
+# deeper ReadWritePaths= entry keeps /proc/sys/vm/drop_caches writable for
+# LAW-05.3 (gate: the panic lock's drop_caches step must not fail).
+ProtectKernelTunables=yes
 ReadWritePaths=/run/pyxis /proc/sys/vm/drop_caches
 
 ProtectControlGroups=yes

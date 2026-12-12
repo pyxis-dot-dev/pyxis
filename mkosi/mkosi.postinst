@@ -135,6 +135,29 @@ systemctl --root="${BUILDROOT}" mask \
     systemd-coredumpd.service \
     systemd-coredump-register.service
 
+# M7: no login prompt on any VT or serial port. The UI owns tty1 (cage);
+# logind spawns no autovt (NAutoVTs=0, ReserveVT=0 in logind.conf.d) and
+# systemd.getty_auto=0 stops the generator. Root is locked as well.
+# getty@'s [Install] makes autovt@.service an alias symlink to the real
+# getty@ unit file, which would bypass a mask on getty@; disabling removes it
+# (and getty.target.wants/getty@tty1) before everything is masked.
+systemctl --root="${BUILDROOT}" disable getty@.service
+systemctl --root="${BUILDROOT}" mask \
+    getty@.service \
+    autovt@.service \
+    serial-getty@.service \
+    console-getty.service \
+    container-getty@.service
+
+# L1 / LAW-02.1: nothing can pull in swap (systemd.swap=0 on the cmdline too).
+systemctl --root="${BUILDROOT}" mask swap.target
+
+# H3 / LAW-05.1: radios stay blocked (rfkill.default_state=0). systemd-rfkill
+# would restore a saved "unblocked" state; pyxisOS saves none and runs none.
+systemctl --root="${BUILDROOT}" mask \
+    systemd-rfkill.service \
+    systemd-rfkill.socket
+
 # LAW-00.5 (C4): pyxisOS never writes the PC's TPM storage and never clears
 # the TPM. systemd-tpm2-setup makes a storage root key persistent (and
 # allocates NV indexes); systemd-tpm2-clear can wipe the TPM, and with it

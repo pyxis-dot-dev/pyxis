@@ -352,7 +352,7 @@ and the QEMU gate stops masking them.
   remove `SessionUnlock` or bind it to real proof.
   Note: the UI is not in `pyxis-ui.service`'s cgroup today (see M1), so a
   cgroup check would reject the real UI until M1 is fixed. Do M1 first.
-- [ ] **H3. Radios are on at boot, and the UI can unblock them.**
+- [x] **H3. Radios are on at boot, and the UI can unblock them.**
   *Wi-Fi is gone (2026-12-12):* no 802.11 stack, no Wi-Fi firmware, no iwd
   in the image (gate checks under `nft`). What is left is Bluetooth and any
   other rfkill radio. Nothing does
@@ -360,13 +360,50 @@ and the QEMU gate stops masking them.
   (`70-uaccess.rules:97`).
   *Fix:* `rfkill.default_state=0`; udev rule `KERNEL=="rfkill", TAG-="uaccess"`;
   UI `DevicePolicy=closed`.
-- [ ] **H4. No DMA protection.** Add `intel_iommu=on amd_iommu=force_isolation
+  **Done 2026-12-12:**
+  - `rfkill.default_state=0` on the command line;
+  - `71-pyxisos-rfkill.rules` removes the `uaccess`/`seat` tags, so logind
+    gives the session user no ACL;
+  - `systemd-rfkill.service`/`.socket` masked, so no saved state is restored;
+  - the UI's `DevicePolicy=closed` was done in B7.
+
+  **Gate (probe):** after root opens `/dev/rfkill`, which loads rfkill:
+  - `default_state=0`;
+  - udev tags without `uaccess`;
+  - user `pyxis` gets EACCES opening it for writing;
+  - both systemd-rfkill units are masked.
+- [x] **H4. No DMA protection.** Add `intel_iommu=on amd_iommu=force_isolation
   iommu=force iommu.strict=1 efi=disable_early_pci_dma` (`mkosi.conf:27`);
   blacklist `thunderbolt` or add a bolt policy.
-- [ ] **H5. dm-verity does not fail closed at runtime.** Add
+  **Done 2026-12-12:** those arguments plus `iommu.passthrough=0`.
+  **Gate (probe):** the probe VM now has an emulated Intel IOMMU. The checks:
+  - it is in use (`/sys/class/iommu`);
+  - every IOMMU group is type `DMA` (strict, not `DMA-FQ` or `identity`);
+  - the kernel logs "TLB invalidation policy: strict mode".
+
+  *Thunderbolt: kept, and the "policy" is that nothing authorizes.*
+  - The `thunderbolt` driver stays: on USB4 ports with a software connection
+    manager it also carries USB 3 tunnels, which the boot stick may use (it
+    is in `KernelInitrdModules=`).
+  - The image has no `bolt` and nothing writes `authorized`, so the kernel
+    sets up no PCIe tunnel for a new device.
+  - Blacklisting the driver would not stop firmware connection managers
+    (Intel TB3 with BIOS security level "none"), which tunnel PCIe without
+    the OS. Against those, the strict IOMMU is the protection: the kernel
+    marks tunnelled devices untrusted and gives them their own DMA domain.
+- [x] **H5. dm-verity does not fail closed at runtime.** Add
   `systemd.verity_root_options=panic-on-corruption`; add a gate test that
   corrupts a data block read **after** boot (today only the superblock is
   flipped, `verify-qemu.py:92`).
+  **Done 2026-12-12.** **Gate `verity`:** runs last in the probe boot, after
+  the boot stick is pulled:
+  - the verity table has `panic_on_corruption`;
+  - a clean `O_DIRECT` read of `/dev/mapper/root` succeeds;
+  - one 4 KiB block of the RAM copy (`/run/pyxis-toram/root.img`) is
+    inverted and caches are dropped;
+  - the next read gives "data block N is corrupted" and then "Kernel panic -
+    not syncing: dm-verity device corrupted". There is no EIO return, and
+    nothing answers on the console after.
 - [ ] **H6. The UI sandbox has writable+exec paths and the image ships a full
   userland.** `/dev/shm` and `/run/pyxis-ui` are writable and executable;
   `bash`, `util-linux`, Python (via `systemd-ukify`) and the `mpv` CLI are in the
@@ -530,9 +567,12 @@ and the QEMU gate stops masking them.
 - [ ] **M3. The firewall fails open.** A drop-in making the UI
   `Requires=`/`After=nftables.service`. There is no egress toggle to build:
   pyxisOS has no network feature (LAW-05.1, Wi-Fi dropped 2026-12-12).
-- [ ] **M4. sysd without `ProtectKernelTunables`** (`pyxis-sysd.service:30-33`).
+- [x] **M4. sysd without `ProtectKernelTunables`** (`pyxis-sysd.service:30-33`).
   Enable it and keep `ReadWritePaths=/proc/sys/vm/drop_caches`; verify the
   deeper path stays writable.
+  **Done 2026-12-12.** **Gate (probe):** in sysd's mount namespace,
+  `/proc/sys/kernel/hostname` is not writable and `/proc/sys/vm/drop_caches`
+  is; the panic lock's `drop_caches` step reports no failure.
 - [ ] **M5. Credential copies escape `Zeroizing`.** Fixed 64 KiB `Zeroizing`
   buffer with no reallocation (`server.rs:230,259`); wipe `chunk` (231); a
   dedicated passphrase deserializer instead of an internally tagged enum
@@ -552,6 +592,21 @@ and the QEMU gate stops masking them.
   cmdline the kernel still ends up with a console on ttyS0 about 30 s into
   boot, and `serial-getty@ttyS0` shows `archlinux login:` there. Also set the
   hostname (it is `archlinux`) and decide `console=`/`quiet` on the cmdline.
+  **Done 2026-12-12 except `console=`/`quiet` (owner's choice; no law
+  covers it):**
+  - `getty@`, `autovt@`, `serial-getty@`, `console-getty` and
+    `container-getty@` are masked. `getty@` is disabled first: its `autovt@`
+    alias symlink pointed at the real unit and would have bypassed the mask;
+  - `systemd.getty_auto=0`;
+  - logind `NAutoVTs=0`, `ReserveVT=0`;
+  - hostname `pyxisos`;
+  - the UI has `Restart=always`. Its `ConditionPathIsExecutable=` (not a
+    systemd key, so it was ignored) is now `ConditionFileIsExecutable=`, so a
+    missing binary still leaves the unit inactive instead of looping (N5).
+
+  **Gate (probe):** all of those units report `masked`; no `agetty` or
+  `login` process runs; NAutoVTs is 0; the hostname is right; root's password
+  is locked in the running root.
 - [ ] **M8. Mount handling gaps.** Unmount/eject API; no stale UUID directories
   (`devices.rs:257-262`); a timeout on hostile slow devices; `BLKROSET` before a
   read-only mount; `norecovery` for ext4; identify devices by `diskseq`, not the
@@ -569,8 +624,11 @@ and the QEMU gate stops masking them.
 
 ## Phase 5: Low
 
-- [ ] **L1.** Replace the `noswap` placebo with `systemd.swap=0`; mask
+- [x] **L1.** Replace the `noswap` placebo with `systemd.swap=0`; mask
   `swap.target`; drop the "cmdline has noswap" check.
+  **Done 2026-12-12, but `noswap` is kept with its check.** LAW-02.1 names
+  `noswap`, so it stays; the stricter rule wins and nothing conflicts.
+  `systemd.swap=0` is added and `swap.target` is masked; the gate checks both.
 - [x] **L2.** `DefaultLimitCORE=0` (`system.conf.d`) and `LimitCORE=0` on both
   services. **Done 2026-12-12**, and worse than Low: with an unlimited core
   limit (systemd's default) the kernel unlinks the `core_pattern` path before

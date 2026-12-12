@@ -11,7 +11,7 @@ After=systemd-user-sessions.service pyxis-sysd.service
 RequiresMountsFor=/run/pyxis/scratch
 # A missing UI binary must show up as an inactive unit, not as an `env`
 # wrapper that keeps restarting cage (REMEDIATION N5).
-ConditionPathIsExecutable=/opt/pyxis/pyxis
+ConditionFileIsExecutable=/opt/pyxis/pyxis
 # A failed UI must keep restarting; the kiosk is the whole point of the device.
 StartLimitIntervalSec=0
 
@@ -55,7 +55,9 @@ RuntimeDirectoryMode=0700
 Environment=GLYCIN_DISABLE_SANDBOX=i-know-the-risks MESA_SHADER_CACHE_DISABLE=true
 ExecStart=/usr/bin/env XDG_RUNTIME_DIR=/run/pyxis-ui /usr/bin/cage -- /opt/pyxis/pyxis
 
-Restart=on-failure
+# M7: the kiosk comes back whatever ended it (the panic lock stops and starts
+# it explicitly, which Restart= does not affect).
+Restart=always
 RestartSec=2s
 UMask=0077
 
