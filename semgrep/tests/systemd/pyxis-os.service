@@ -1,0 +1,58 @@
+# Fixtures for the line-based systemd rules in semgrep/pyxis-os.yaml.
+# Directive lines only: no [Service]/[Mount] header, so the rules that require
+# directives to be present (missing-core-sandboxing, unsafe-mount-unit, ...)
+# do not fire on this file. --test ignores paths:, so the same lines also stand
+# in for .socket units and unit drop-ins (*.service.d/*.conf, ...).
+
+# ruleid: pyxisos-systemd-execstart-shell
+ExecStart=/bin/sh -c "echo hi"
+# ruleid: pyxisos-systemd-execstart-shell
+ExecStart=/usr/bin/bash -c 'mount /dev/sda1 /mnt'
+# ruleid: pyxisos-systemd-execstart-shell
+ExecStartPre=-/bin/dash -c true
+# ruleid: pyxisos-systemd-execstart-shell
+ExecStop=sh -c "kill 1"
+# ruleid: pyxisos-systemd-execstart-shell
+ExecStart=/usr/bin/env bash -c true
+# ruleid: pyxisos-systemd-execstart-shell
+ExecStart=/bin/bash -ec "true"
+# ok: pyxisos-systemd-execstart-shell
+ExecStart=/usr/bin/pyxis-sysd --flag
+# ok: pyxisos-systemd-execstart-shell
+ExecStart=/usr/bin/env XDG_RUNTIME_DIR=/run/pyxis-ui /usr/bin/cage -- /opt/pyxis/pyxis
+# ok: pyxisos-systemd-execstart-shell
+ExecStart=/usr/lib/pyxis/flash -c /etc/pyxis.conf
+# ok: pyxisos-systemd-execstart-shell
+ExecStart=/usr/bin/pyxis-sh -c /etc/pyxis.conf
+# ok: pyxisos-systemd-execstart-shell
+ExecStart=/usr/bin/flash -c
+
+# ruleid: pyxisos-systemd-capability-deny-list
+CapabilityBoundingSet=~CAP_SYS_ADMIN
+# ruleid: pyxisos-systemd-capability-deny-list
+CapabilityBoundingSet= ~CAP_SYS_MODULE CAP_SYS_RAWIO
+# ok: pyxisos-systemd-capability-deny-list
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN
+
+# ruleid: pyxisos-systemd-weakened-sandboxing
+NoNewPrivileges=no
+# ruleid: pyxisos-systemd-weakened-sandboxing, pyxisos-systemd-capability-deny-list
+CapabilityBoundingSet=~
+# The empty assignment is the empty set: no capabilities at all.
+# ok: pyxisos-systemd-weakened-sandboxing, pyxisos-systemd-capability-deny-list
+CapabilityBoundingSet=
+# ok: pyxisos-systemd-weakened-sandboxing
+NoNewPrivileges=yes
+
+# ruleid: pyxisos-systemd-mount-options-undo
+Options=noexec,exec
+# ruleid: pyxisos-systemd-mount-options-undo
+Options=mode=0700,nosuid,nodev,noexec,suid
+# ruleid: pyxisos-systemd-mount-options-undo
+Options=dev,nosuid,noexec,nodev
+# ruleid: pyxisos-systemd-mount-options-undo
+Options=defaults
+# ok: pyxisos-systemd-mount-options-undo
+Options=nosuid,nodev,noexec
+# ok: pyxisos-systemd-mount-options-undo
+Options=mode=0700,uid=pyxis,gid=pyxis,nosuid,nodev,noexec,size=2G

@@ -91,13 +91,26 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 # creates /run/pyxis/vaults before this unit starts (its RuntimeDirectory=).
 ReadWritePaths=/run/pyxis/scratch /run/pyxis/vaults
 
+# B7: no capabilities at all (an empty assignment is the empty set). `pyxis`
+# is non-root and starts without any, so this only closes the door for good.
+CapabilityBoundingSet=
+
+# B7: device nodes. The DRM card and input devices come from logind as open
+# file descriptors (TakeDevice), which this filter does not affect. What the
+# UI opens itself: the render node (Mesa, wlroots), tty1 and, while PipeWire
+# is unreachable (M1), the ALSA nodes for playback. Everything else, e.g.
+# /dev/rfkill and block devices, is closed. Caveat (M1): pam_systemd moves
+# cage and the app into a session scope, outside this unit's cgroup, so this
+# cgroup filter does not follow them until M1 is fixed.
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+DeviceAllow=char-alsa rw
+DeviceAllow=/dev/tty1 rw
+
 # Deliberately not set:
 #   PrivateDevices=yes      - cage needs the DRM/input device nodes.
 #   MemoryDenyWriteExecute  - the graphics stack may JIT; LAW-06.2 only
 #                             requires it for pyxis-sysd.
-#   CapabilityBoundingSet=  - `pyxis` is non-root, so it starts with an empty
-#                             capability set; an empty assignment here would
-#                             trip the unbounded-capability semgrep rule.
 
 [Install]
 WantedBy=multi-user.target

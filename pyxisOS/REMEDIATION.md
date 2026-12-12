@@ -572,22 +572,39 @@ and the QEMU gate stops masking them.
 
 ## Phase 6: Static and runtime check blind spots
 
-- [ ] **B1.** Shell rule matches literals only: also catch `/usr/bin/bash`,
+- [x] **B1.** Shell rule matches literals only: also catch `/usr/bin/bash`,
   `/bin/dash`, a variable program, `.args(["-c", …])`, `CommandExt::exec`,
   `nix::unistd::execv*`; add a taint rule for IPC strings reaching `Command`.
-- [ ] **B2.** Socket-mode rule sees identifiers, not values (`server.rs:193`
+- [x] **B2.** Socket-mode rule sees identifiers, not values (`server.rs:193`
   passes `SOCKET_MODE`).
-- [ ] **B3.** Mount rule: require `MS_RDONLY` (or the LAW-03.4 vault path);
+- [x] **B3.** Mount rule: require `MS_RDONLY` (or the LAW-03.4 vault path);
   cover `fsmount`/`mount_setattr`/`move_mount` and `Command::new("mount")`.
-- [ ] **B4.** `/dev` path rule misses `Path::new("/dev").join(x)`
+- [x] **B4.** `/dev` path rule misses `Path::new("/dev").join(x)`
   (`devices.rs:198`) and `format!("/dev/{x}")`.
-- [ ] **B5.** `Debug` rule is name-based: match types holding `Zeroizing` or
+- [x] **B5.** `Debug` rule is name-based: match types holding `Zeroizing` or
   `SecretString`, including tuple structs (`wifi.rs:204`).
-- [ ] **B6.** Logging rule ignores `eprintln!`/`println!`.
-- [ ] **B7.** systemd rules: scan drop-ins, `.socket` units and
+- [x] **B6.** Logging rule ignores `eprintln!`/`println!`.
+- [x] **B7.** systemd rules: scan drop-ins, `.socket` units and
   `mkosi.extra/etc/systemd/system`; catch `CapabilityBoundingSet=~…`
   (a deny-list), `ExecStart=/bin/sh -c`, and `Options=noexec,exec`; require
   `CapabilityBoundingSet`, `SystemCallFilter` and `DevicePolicy`.
+  **B1-B7 done 2026-12-12.** B1, B2, B3, B5 and B6 were written by a
+  delegate (OpenCode, DeepSeek V4 Pro) and reviewed here. Every rule only
+  gets stricter, and every pattern has must-flag and must-not-flag fixtures
+  in `semgrep/tests/` (`semgrep/tests/run.sh`: Rust 9/9, systemd 4/4, scope
+  check, required-settings check). B4: constant propagation is back on, and
+  `devices.rs` lists `/dev` itself instead of joining names onto it.
+  B7: drop-ins, `.socket` units and `mkosi.extra/etc/systemd/system` are
+  scanned. The new `pyxisos-systemd-required-confinement` rule is met:
+  - `pyxis-ui.service` has `CapabilityBoundingSet=` (empty, so no
+    capabilities) and `DevicePolicy=closed`, plus `char-drm`, `char-alsa`
+    and `/dev/tty1`;
+  - `pyxis-sysd.service` has `DevicePolicy=closed` plus `/dev/rfkill w`.
+
+  The old rule wrongly flagged the empty `CapabilityBoundingSet=`, the
+  strictest value; it now flags only the `~` forms. Caveat (M1): pam_systemd
+  moves the UI processes out of the unit's cgroup, so its device filter does
+  not follow them until M1 is fixed. Commit gate 142/0.
 - [ ] **B8.** QEMU gate: boot through firmware → UKI (C2); USB disk (C3); run
   probes as the `pyxis` uid too (F6).
 
