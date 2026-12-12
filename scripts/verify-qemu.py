@@ -1352,6 +1352,14 @@ timeout {egress_timeout} bash -c 'exec 3<>/dev/tcp/10.0.2.2/80' 2>/dev/null
 echo PXV_KV egress_rc=$?
 echo PXV_KV wifi_kmod=$(modprobe -n -q cfg80211 2>/dev/null && echo yes; modprobe -n -q mac80211 2>/dev/null && echo yes)
 echo PXV_KV kmod_control=$(modprobe -n -q erofs 2>/dev/null && echo yes || echo no)
+echo PXV_KV fs_kdirs=$(ls /usr/lib/modules/$(uname -r)/kernel/fs 2>/dev/null | sort | tr '\n' ',')
+# The image has no grep: match modules.builtin with a shell pattern.
+PXV_BUILTIN=$(cat /usr/lib/modules/$(uname -r)/modules.builtin 2>/dev/null)
+echo PXV_KV fs_kmod=$(for m in ntfs3 ntfs hfsplus hfs udf isofs squashfs f2fs xfs jfs nilfs2 overlay msdos gfs2 ocfs2 minix ufs romfs cramfs zonefs affs befs omfs jffs2 ubifs ecryptfs 9p nfs cifs ceph virtiofs cuse orangefs coda vboxsf; do case "$PXV_BUILTIN" in *"/$m.ko"*) ;; *) modprobe -n -q $m 2>/dev/null && printf '%s,' $m;; esac; done)
+echo PXV_KV fs_kbuiltin=$(for m in ntfs3 ntfs hfsplus hfs udf isofs squashfs f2fs xfs jfs nilfs2 overlay msdos gfs2 ocfs2 minix ufs romfs cramfs zonefs affs befs omfs jffs2 ubifs ecryptfs 9p nfs cifs ceph virtiofs cuse orangefs coda vboxsf; do case "$PXV_BUILTIN" in *"/$m.ko"*) printf '%s,' $m;; esac; done)
+echo PXV_KV fs_builtin_lines=$(printf '%s\n' "$PXV_BUILTIN" | wc -l)
+echo PXV_KV fs_kmod_control=$(modprobe -n -q vfat 2>/dev/null && modprobe -n -q exfat 2>/dev/null && echo yes || echo no)
+echo PXV_KV fs_btrfs_rules=$(ls /usr/lib/udev/rules.d/64-btrfs*.rules /etc/udev/rules.d/64-btrfs*.rules 2>/dev/null | wc -l)
 echo PXV_KV wifi_kdirs=$(ls -d /usr/lib/modules/*/kernel/net/wireless /usr/lib/modules/*/kernel/net/mac80211 /usr/lib/modules/*/kernel/drivers/net/wireless 2>/dev/null | wc -l)
 echo PXV_KV wifi_iwd=$(ls -d /usr/lib/iwd /usr/bin/iwctl /usr/lib/systemd/system/iwd.service 2>/dev/null | wc -l)
 echo PXV_KV fw_top=$(ls /usr/lib/firmware 2>/dev/null | while read -r f; do case $f in TAS2XXX*) echo TAS2XXX;; *) echo "${{f%%.*}}";; esac; done | sort -u | tr '\n' ',')
@@ -1429,7 +1437,8 @@ EXPECTED_KV = STACK_KV + (
     "boot_status", "sb_var", "toram_mnt", "toram_files", "toram_dm_slaves", "toram_links",
     "toram_stick", "toram_stick_holders", "toram_stick_mounts", "memtotal_kib",
     "wifi_kmod", "kmod_control", "wifi_kdirs", "wifi_iwd", "fw_top",
-    "fw_intel",
+    "fw_intel", "fs_kdirs", "fs_kmod", "fs_kbuiltin", "fs_builtin_lines",
+    "fs_kmod_control", "fs_btrfs_rules",
 )
 
 
@@ -1812,6 +1821,194 @@ def run_phrase(vm: "VM", kv: dict[str, str], events: list[bytes],
     out = parse_probe_output(ANSI_RE.sub(b"", vm.console.raw()[start:]))
     kv.update({k: v for k, v in out.items() if k in PHRASE_KV})
     return all(k in kv for k in PHRASE_KV)
+
+
+# H1: filesystem allowlist. One hot-plugged GPT stick: an ext4 partition
+# (allowed, mounted read-only with norecovery) and an ext2 partition (the
+# built-in ext4 driver would parse it too, so it must be refused by name).
+FS_EXT4_UUID = "c4f5e1a0-0000-4000-8000-0000000000e4"
+FS_EXT2_UUID = "c4f5e1a0-0000-4000-8000-0000000000e2"
+FS_TEXT = "pyxisOS H1 ext4 read-only mount\n"
+# kernel/fs entries mkosi.postinst keeps (H1 keep-list).
+FS_KEEP = ("erofs", "fat", "exfat", "nls", "pstore", "quota")
+# Of the filesystems the probe tries, the ones the Arch kernel builds in (no
+# module to remove). virtiofs needs a hypervisor's virtio-fs device, never a
+# USB stick. Anything else showing up here is a kernel change to review.
+FS_BUILTIN_KNOWN = ("virtiofs",)
+
+
+def make_fs_stick(path: str) -> None:
+    """80 MiB GPT: partition 1 ext4 (FS_EXT4_UUID, HELLO.TXT), partition 2
+    ext2 (FS_EXT2_UUID). Both 32 MiB, Linux filesystem type."""
+    for tool in ("mkfs.ext4", "sfdisk"):
+        if shutil.which(tool) is None:
+            die_env(f"the fs test needs {tool} on the host (e2fsprogs / util-linux)")
+    mib = 1024 * 1024
+    work = os.path.dirname(path)
+    with open(path, "wb") as f:
+        f.truncate(80 * mib)
+    linux = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+    layout = (f"label: gpt\nstart=2048, size=65536, type={linux}\n"
+              f"start=67584, size=65536, type={linux}\n")
+    subprocess.run(["sfdisk", "--quiet", path], input=layout.encode(),
+                   check=True, stdout=subprocess.DEVNULL)
+    src = os.path.join(work, "fs-ext4-root")
+    shutil.rmtree(src, ignore_errors=True)
+    os.mkdir(src)
+    with open(os.path.join(src, "HELLO.TXT"), "w", encoding="ascii") as f:
+        f.write(FS_TEXT)
+    parts = []
+    for name, extra, uuid in (("ext4", ["-d", src], FS_EXT4_UUID),
+                              ("ext2", ["-t", "ext2"], FS_EXT2_UUID)):
+        img = os.path.join(work, f"fs-{name}.img")
+        if os.path.exists(img):
+            os.unlink(img)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-U", uuid, "-L", f"PXV{name.upper()}",
+                        *extra, img, "32M"], check=True, stdout=subprocess.DEVNULL)
+        parts.append(img)
+    with open(path, "r+b") as out:
+        for img, sector in zip(parts, (2048, 67584)):
+            out.seek(sector * 512)
+            with open(img, "rb") as f:
+                shutil.copyfileobj(f, out)
+            os.unlink(img)
+    shutil.rmtree(src, ignore_errors=True)
+
+
+FS_PY = """import json, socket, sys
+TEXT = "__TEXT__"
+def call(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(120)
+    s.connect("/run/pyxis/sysd.sock")
+    s.sendall((json.dumps(req) + chr(10)).encode())
+    buf = b""
+    while not buf.endswith(chr(10).encode()):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf) if buf.strip() else {}
+def kv(key, value):
+    print("PXV_KV " + key + "=" + str(value).replace(" ", "_"))
+op = sys.argv[1]
+if op == "allow":
+    devs = call({"op": "usb_storage_list"}).get("devices", [])
+    hit = [d for d in devs if d.get("serial") == "pxvfs"]
+    r = call({"op": "usb_storage_allow", "id": hit[0]["id"]}) if hit else {}
+    kv("fs_allow", r.get("result", "missing"))
+elif op == "mount":
+    key, uuid = sys.argv[2], sys.argv[3]
+    devs = call({"op": "devices_list"}).get("devices", [])
+    hit = [d for d in devs if d.get("uuid") == uuid]
+    if not hit:
+        kv(key, "not_listed")
+        sys.exit(0)
+    r = call({"op": "device_mount", "device": hit[0]["device"]})
+    if r.get("result") != "mounted":
+        kv(key, str(r.get("result")) + ":" + str(r.get("code", "")) + ":"
+           + str(r.get("message", "")))
+        sys.exit(0)
+    point = r.get("mount_point", "")
+    kv(key, "mounted:" + str(r.get("filesystem")))
+    opts = [l.split()[3] for l in open("/proc/self/mounts") if l.split()[1] == point]
+    kv(key + "_opts", opts[-1] if opts else "missing")
+    try:
+        with open(point + "/HELLO.TXT", encoding="ascii") as f:
+            kv(key + "_read", "match" if f.read() == TEXT else "mismatch")
+    except OSError as e:
+        kv(key + "_read", "error:" + type(e).__name__)
+"""
+
+FS_SCRIPT = """cat > /run/pxv-fs.py <<'PXVFS'
+__FSPY__PXVFS
+sleep 3
+python3 /run/pxv-fs.py allow
+echo PXV_KV fs_dev=$(udevadm wait --timeout=30 /dev/disk/by-uuid/__EXT4__ /dev/disk/by-uuid/__EXT2__ >/dev/null 2>&1 && echo present || echo missing)
+udevadm settle --timeout=30
+python3 /run/pxv-fs.py mount fs_mount_ext4 __EXT4__
+python3 /run/pxv-fs.py mount fs_mount_ext2 __EXT2__
+echo PXV_FS_DONE
+"""
+FS_DONE = re.compile(rb"[\r\n]PXV_FS_DONE")
+FS_KV = ("fs_allow", "fs_dev", "fs_mount_ext4", "fs_mount_ext4_opts",
+         "fs_mount_ext4_read", "fs_mount_ext2")
+
+
+def run_fs(vm: "VM", kv: dict[str, str], artifacts: str) -> bool:
+    """H1: hot-plug the ext4/ext2 stick and ask sysd to mount both."""
+    if vm.qmp is None:
+        return False
+    stick = os.path.join(artifacts, "fs-stick.img")
+    make_fs_stick(stick)
+    try:
+        vm.qmp.command("blockdev-add", **{
+            "node-name": "pxfs", "driver": "raw", "read-only": True,
+            "file": {"driver": "file", "filename": stick, "read-only": True}})
+        vm.qmp.command("device_add", driver="usb-storage", bus="xhci.0",
+                       drive="pxfs", id="pxfsdev", serial="pxvfs",
+                       removable=True)
+    except QmpError as e:
+        log(f"  filesystem stick hot-plug failed: {e}")
+        return False
+    log("  ext4 + ext2 stick plugged in; sysd mounts one, refuses the other")
+    script = (FS_SCRIPT.replace("__FSPY__", FS_PY.replace("__TEXT__", FS_TEXT.rstrip("\n") + "\\n"))
+              .replace("__EXT4__", FS_EXT4_UUID).replace("__EXT2__", FS_EXT2_UUID))
+    start = len(vm.console.raw())
+    vm.console.send_paced(script)
+    try:
+        vm.console.expect(FS_DONE, timeout=240, from_pos=start)
+    except TimeoutError:
+        log("  PXV_FS_DONE never appeared")
+        return False
+    out = parse_probe_output(ANSI_RE.sub(b"", vm.console.raw()[start:]))
+    kv.update({k: v for k, v in out.items() if k in FS_KV})
+    return all(k in kv for k in ("fs_allow", "fs_mount_ext4", "fs_mount_ext2"))
+
+
+def eval_fs_tests(report: Report, kv: dict[str, str], ran: bool) -> None:
+    """H1: only vault filesystems reach the kernel."""
+    group = "fs"
+    kdirs = [d for d in kv.get("fs_kdirs", "").split(",") if d]
+    extra = [d for d in kdirs if d not in FS_KEEP]
+    report.add(group, "the image ships only vault filesystem modules", "H1",
+               "fat" in kdirs and "exfat" in kdirs and not extra,
+               f"kernel/fs: {','.join(kdirs) or 'none'}; unexpected: "
+               f"{','.join(extra) or 'none'}")
+    report.add(group, "no other filesystem module can load", "H1",
+               kv.get("fs_kmod") == "" and kv.get("fs_kmod_control") == "yes",
+               f"loadable modules found: {kv.get('fs_kmod') or 'none'} "
+               f"(control vfat+exfat: {kv.get('fs_kmod_control', '?')})")
+    builtin = [m for m in kv.get("fs_kbuiltin", "").split(",") if m]
+    # A modules.builtin that could not be read would hide every built-in
+    # driver: require a plausible line count.
+    lines = int(kv.get("fs_builtin_lines", "0") or 0)
+    report.add(group, "no unexpected filesystem is built into the kernel", "H1",
+               lines >= 50
+               and not [m for m in builtin if m not in FS_BUILTIN_KNOWN],
+               f"built in: {','.join(builtin) or 'none'} "
+               f"(known: {','.join(FS_BUILTIN_KNOWN)}; "
+               f"modules.builtin lines: {lines})")
+    report.add(group, "udev does not hand btrfs devices to the kernel", "H1",
+               kv.get("fs_btrfs_rules") == "0",
+               f"64-btrfs rules found: {kv.get('fs_btrfs_rules', '?')}")
+    if not ran:
+        report.add(group, "filesystem stick steps completed (harness check)", "H1",
+                   False, "see logs/probe-serial.log for PXV_FS")
+    opts = kv.get("fs_mount_ext4_opts", "").split(",")
+    report.add(group, "an ext4 partition mounts read-only and can be read", "LAW-03.3",
+               kv.get("fs_mount_ext4") == "mounted:ext4"
+               and kv.get("fs_mount_ext4_read") == "match"
+               and all(o in opts for o in ("ro", "nosuid", "nodev", "noexec")),
+               f"allow={kv.get('fs_allow', '?')}, dev={kv.get('fs_dev', '?')}, "
+               f"mount={kv.get('fs_mount_ext4', '?')}, "
+               f"opts={kv.get('fs_mount_ext4_opts', '?')}, "
+               f"read={kv.get('fs_mount_ext4_read', '?')}")
+    ext2 = kv.get("fs_mount_ext2", "")
+    report.add(group, "an ext2 partition is refused (not on the allowlist)", "H1",
+               ext2.startswith("error:unsupported:filesystem_is_not_on_the"),
+               f"mount={ext2 or '?'}")
 
 
 def eval_phrase_static(report: Report, raw: dict[str, bytes],
@@ -3451,7 +3648,7 @@ def run_self_test() -> int:
 
 
 ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack", "panic",
-             "secureboot", "toram", "lowmem", "phrase")
+             "secureboot", "toram", "lowmem", "phrase", "fs")
 # Named groups for --tests (AGENTS.md rule 5). While iterating, run the
 # group the change touches; before a commit, "commit" (plus "secureboot" when
 # the boot chain changed); before a push or merge, "all".
@@ -3461,7 +3658,7 @@ TEST_GROUPS = {
     "commit": tuple(t for t in ALL_TESTS if t != "secureboot"),
     # one boot: tests 1-4, 6, 7, 9 (~4 min)
     "probe": ("swap", "scratch", "nft", "coredump", "stack", "panic", "toram",
-              "phrase"),
+              "phrase", "fs"),
     # one boot, no USB stick or network: tests 1, 2, 4, 6
     "quick": ("swap", "scratch", "coredump", "stack"),
     # the boots that check the boot chain: tests 5, 8 and 10
@@ -3777,7 +3974,7 @@ def main() -> int:
     )
 
     runtime_tests = [t for t in ("swap", "scratch", "nft", "coredump", "stack",
-                                 "panic", "toram", "phrase")
+                                 "panic", "toram", "phrase", "fs")
                      if t in tests]
     panic_test = "panic" in tests and not opts.mask_services
     expected_kv = EXPECTED_KV + (PANIC_KV if panic_test else ())
@@ -3795,6 +3992,8 @@ def main() -> int:
     probe_reached = True
     detached = False
     phrased = False
+    fs_ran = False
+    fs_test = "fs" in tests and not opts.mask_services
     phrase_test = ("phrase" in tests and bool(phrase_events)
                    and not opts.mask_services)
 
@@ -3877,6 +4076,8 @@ def main() -> int:
                                     "no screendump")
                         if phrase_test:
                             phrased = run_phrase(vm, kv, phrase_events, artifacts)
+                        if fs_test:
+                            fs_ran = run_fs(vm, kv, artifacts)
                         if "toram" in tests:
                             detached = run_detach(vm, kv)
                         break
@@ -3925,6 +4126,8 @@ def main() -> int:
             elif "phrase" in tests and not phrase_events:
                 report.add("phrase", "phrase tests need a signed UKI", "LAW-00.5",
                            False, "no .pcrsig/.pcrpkey in the UKI")
+            if fs_test:
+                eval_fs_tests(report, kv, fs_ran)
             if "toram" in tests:
                 eval_toram_tests(report, kv, detached)
             elif "panic" in tests:

@@ -135,8 +135,8 @@ and the QEMU gate stops masking them.
   `BindsTo=`/`After=` the device unit, `LazyUnmount`, 30 s timeout,
   `CollectMode=inactive-or-failed`); options are `ro,nosuid,nodev,noexec`
   plus a per-filesystem allowlist (vfat/exfat get `gid=pyxis,fmask=0137,
-  dmask=0027`; ext4 gets `norecovery`; iso9660, udf; everything else is
-  refused). sysd has `SystemCallFilter=~@mount` and no `nix::mount`; semgrep
+  dmask=0027`; ext4 gets `norecovery`; iso9660, udf (dropped by H1);
+  everything else is refused). sysd has `SystemCallFilter=~@mount` and no `nix::mount`; semgrep
   rules `pyxisos-sysd-no-local-mount`, `pyxisos-sysd-transient-mount-options`
   and `pyxisos-systemd-sysd-mount-syscalls` keep it that way.
   `RuntimeDirectoryPreserve=yes` so a sysd restart never deletes `/run/pyxis`
@@ -281,13 +281,34 @@ and the QEMU gate stops masking them.
   - CI builds the image and runs `scripts/verify-qemu.py` (needs KVM or TCG).
   - The pre-commit hook scans the staged tree, not the working tree (L7).
   *Done when:* a deliberately bad unit or `Command::new("sh")` fails CI.
-- [ ] **H1. Hostile filesystems reach the kernel.** The fstype comes from blkid
+- [~] **H1. Hostile filesystems reach the kernel.** The fstype comes from blkid
   (`devices.rs:79-80, 276`) and mounts are allowed while locked
   (`server.rs:109-114`).
   *Fix:* fstype allowlist (vfat/exfat; ext4 only with `norecovery`);
   `install <fs> /bin/false` in `modprobe.d` for every other filesystem; gate
   list and mount on unlock; longer term, a sandboxed FUSE driver so the kernel
   never parses the media.
+  **Allowlist done 2026-12-12:** sysd mounts only vfat, exfat and ext4 (with
+  `norecovery`); iso9660 and udf are gone (ext2/ext3 are refused by name
+  although the built-in ext4 driver could read them). The image keeps only
+  `kernel/fs/{erofs,fat,exfat,nls,pstore,quota}` (a keep-list in
+  `mkosi.postinst`, `msdos.ko` removed too), which is stronger than
+  `install … /bin/false`: the other drivers are not in the image at all.
+  btrfs, ext4, fuse, virtiofs and autofs are built into the Arch kernel and
+  cannot be removed (virtiofs needs a hypervisor's virtio-fs device, never a
+  stick); sysd never mounts btrfs, and systemd's `64-btrfs.rules` is deleted
+  from the image and the initrd, because its `btrfs ready` call made the
+  kernel parse any stick claiming to be btrfs without a mount. Gate group
+  `fs`: module dirs, no loadable module for 35 other filesystems and no unexpected built-in
+  one, no btrfs rules;
+  a hot-plugged stick whose ext4 partition mounts `ro,nosuid,nodev,noexec`
+  and is read, and whose ext2 partition is refused.
+  *Not done, by design:* "list and mount on unlock". A vault is opened from
+  its stick, so the stick must be mounted (read-only) before unlock, and
+  LAW-00.5/LAW-04.6 read the phrase file before unlock from that read-only
+  mount. The session flag is also self-asserted by the UI until H2. The
+  remaining kernel exposure is the vfat/exfat/ext4 parsers on a stick the
+  user asked for; the FUSE idea above is what would close it.
 - [ ] **H2. No peer authentication on `sysd.sock`.** `server.rs:144` ignores
   peer credentials and `SessionUnlock` is self-asserted (`server.rs:57-60`).
   *Fix:* `SO_PEERCRED` uid check plus `SO_PEERPIDFD` and a cgroup check for

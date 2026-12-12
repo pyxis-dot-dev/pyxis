@@ -35,6 +35,18 @@ for kdir in "${BUILDROOT}"/usr/lib/modules/*/; do
         "${kdir}kernel/drivers/net/wireless" \
         "${kdir}kernel/drivers/staging/rtl8723bs" \
         "${kdir}kernel/net/batman-adv"
+    # H1: every filesystem driver parses whatever a stick hands it, so keep
+    # only the modules for the vault filesystems pyxis-sysd mounts (FAT32 and
+    # exFAT; ext4 is built into the kernel), their character sets, and erofs
+    # for the root. pstore and quota are not filesystems a medium can carry.
+    # A keep-list, so a filesystem added by a later kernel is dropped too.
+    for fsdir in "${kdir}kernel/fs"/*; do
+        case "$(basename -- "${fsdir}")" in
+            erofs | fat | exfat | nls | pstore | quota) ;;
+            *) rm -rf -- "${fsdir}" ;;
+        esac
+    done
+    rm -f -- "${kdir}kernel/fs/fat"/msdos.ko*
     depmod --basedir="${BUILDROOT}" "$(basename -- "${kdir}")"
 done
 
@@ -63,6 +75,13 @@ if [ -d "${fw}" ]; then
     # A link into a firmware directory that was not kept would dangle.
     find "${fw}" -xtype l -delete
 fi
+
+# H1: btrfs is built into the kernel, so it cannot be left out like the other
+# filesystem modules. systemd's 64-btrfs.rules hands every new block device
+# that claims to be btrfs to the kernel ("btrfs ready" ioctl), which parses
+# its superblock without anyone mounting it. pyxisOS never uses btrfs.
+rm -f -- "${BUILDROOT}/usr/lib/udev/rules.d/64-btrfs.rules" \
+    "${BUILDROOT}/usr/lib/udev/rules.d/64-btrfs-dm.rules"
 
 # LAW-04.4 / C3 toram: the RAM copy of the root keeps its /dev/pyxis/root*
 # names after switch-root (the initrd attaches it, see systemd/initrd/).
