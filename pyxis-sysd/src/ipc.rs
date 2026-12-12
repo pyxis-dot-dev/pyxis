@@ -1,7 +1,6 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use crate::{
     boot::SecureBootState,
@@ -10,23 +9,14 @@ use crate::{
 
 /// Requests accepted on `/run/pyxis/sysd.sock`.
 ///
-/// This type deliberately has no derived `Debug`: Wi-Fi credentials are wrapped
-/// in `Zeroizing` and the manual implementation below redacts them.
+/// No request carries a secret (Wi-Fi, the only one that did, was removed).
+/// The manual `Debug` below stays so a future secret field is redacted by
+/// default (LAW-07.1).
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     SessionUnlock,
     SessionLock,
-    WifiScan,
-    WifiConnect {
-        interface: String,
-        ssid: String,
-        #[serde(default)]
-        passphrase: Option<Zeroizing<String>>,
-    },
-    WifiDisconnect {
-        interface: String,
-    },
     DevicesList,
     DeviceMount {
         device: String,
@@ -40,21 +30,6 @@ impl fmt::Debug for Request {
         match self {
             Self::SessionUnlock => formatter.write_str("SessionUnlock"),
             Self::SessionLock => formatter.write_str("SessionLock"),
-            Self::WifiScan => formatter.write_str("WifiScan"),
-            Self::WifiConnect {
-                interface,
-                ssid: _,
-                passphrase,
-            } => formatter
-                .debug_struct("WifiConnect")
-                .field("interface", interface)
-                .field("ssid", &"[REDACTED]")
-                .field("passphrase", &passphrase.as_ref().map(|_| "[REDACTED]"))
-                .finish(),
-            Self::WifiDisconnect { interface } => formatter
-                .debug_struct("WifiDisconnect")
-                .field("interface", interface)
-                .finish(),
             Self::DevicesList => formatter.write_str("DevicesList"),
             Self::DeviceMount { device } => formatter
                 .debug_struct("DeviceMount")
@@ -72,9 +47,6 @@ pub enum Response {
     Ok,
     Session {
         unlocked: bool,
-    },
-    WifiNetworks {
-        networks: Vec<WifiNetwork>,
     },
     Devices {
         devices: Vec<RemovableDevice>,
@@ -104,15 +76,6 @@ impl From<Error> for Response {
 }
 
 #[derive(Serialize)]
-pub struct WifiNetwork {
-    pub interface: String,
-    pub ssid: String,
-    pub security: String,
-    pub connected: bool,
-    pub signal_strength: Option<i16>,
-}
-
-#[derive(Serialize)]
 pub struct RemovableDevice {
     pub device: String,
     pub uuid: Option<String>,
@@ -137,16 +100,12 @@ pub struct PanicFailure {
 mod tests {
     use super::Request;
 
+    /// Wi-Fi is not part of pyxisOS: its requests are unknown operations.
     #[test]
-    fn wifi_debug_redacts_credentials() -> Result<(), serde_json::Error> {
-        let request: Request = serde_json::from_str(
-            r#"{"op":"wifi_connect","interface":"wlan0","ssid":"private-network","passphrase":"correct horse battery staple"}"#,
-        )?;
-        let rendered = format!("{request:?}");
-
-        assert!(!rendered.contains("private-network"));
-        assert!(!rendered.contains("correct horse battery staple"));
-        assert!(rendered.contains("[REDACTED]"));
-        Ok(())
+    fn wifi_requests_are_refused() {
+        for op in ["wifi_scan", "wifi_connect", "wifi_disconnect"] {
+            let json = format!(r#"{{"op":"{op}"}}"#);
+            assert!(serde_json::from_str::<Request>(&json).is_err(), "{op}");
+        }
     }
 }

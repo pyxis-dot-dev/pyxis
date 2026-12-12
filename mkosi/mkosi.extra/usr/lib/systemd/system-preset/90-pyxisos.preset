@@ -15,4 +15,3 @@ enable var-tmp.mount
 enable var-lib.mount
 enable nftables.service
 enable usbguard.service
-enable iwd.service

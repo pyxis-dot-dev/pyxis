@@ -1,7 +1,7 @@
 # pyxisOS kiosk UI: cage (Wayland) + the Pyxis Flutter binary on tty1.
 #
-# Runs as the unprivileged `pyxis` user (LAW-01.1). Privileged work (Wi-Fi,
-# mounts, power) goes through pyxis-sysd over /run/pyxis/sysd.sock; this unit
+# Runs as the unprivileged `pyxis` user (LAW-01.1). Privileged work (mounts,
+# power) goes through pyxis-sysd over /run/pyxis/sysd.sock; this unit
 # gets no capabilities, no shell, and no write access outside the scratch mount.
 
 [Unit]

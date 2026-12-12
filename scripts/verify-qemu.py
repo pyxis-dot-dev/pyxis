@@ -1215,6 +1215,12 @@ nft list ruleset 2>&1
 echo PXV_NFT_END
 timeout {egress_timeout} bash -c 'exec 3<>/dev/tcp/10.0.2.2/80' 2>/dev/null
 echo PXV_KV egress_rc=$?
+echo PXV_KV wifi_kmod=$(modprobe -n -q cfg80211 2>/dev/null && echo yes; modprobe -n -q mac80211 2>/dev/null && echo yes)
+echo PXV_KV kmod_control=$(modprobe -n -q erofs 2>/dev/null && echo yes || echo no)
+echo PXV_KV wifi_kdirs=$(ls -d /usr/lib/modules/*/kernel/net/wireless /usr/lib/modules/*/kernel/net/mac80211 /usr/lib/modules/*/kernel/drivers/net/wireless 2>/dev/null | wc -l)
+echo PXV_KV wifi_iwd=$(ls -d /usr/lib/iwd /usr/bin/iwctl /usr/lib/systemd/system/iwd.service 2>/dev/null | wc -l)
+echo PXV_KV fw_top=$(ls /usr/lib/firmware 2>/dev/null | while read -r f; do case $f in TAS2XXX*) echo TAS2XXX;; *) echo "${{f%%.*}}";; esac; done | sort -u | tr '\n' ',')
+echo PXV_KV fw_intel=$(ls /usr/lib/firmware/intel 2>/dev/null | cut -d. -f1 | cut -d_ -f1-2 | sort -u | tr '\n' ',')
 echo PXV_KV cmdline=$(cat /proc/cmdline | tr ' ' '|')
 echo PXV_KV debug_shell_unit=$(systemctl is-enabled debug-shell.service 2>/dev/null)/$(systemctl is-active debug-shell.service 2>/dev/null)
 echo PXV_KV ext_units=$(for u in systemd-sysext.service systemd-sysext.socket systemd-confext.service; do printf '%s,' "$(systemctl is-enabled $u 2>/dev/null)"; done)
@@ -1251,6 +1257,15 @@ echo PXV_KV ui_user=$([ -n "$UIPID" ] && [ "$UIPID" != 0 ] && stat -c %U /proc/$
 
 KV_RE = re.compile(rb"PXV_KV ([A-Za-z0-9_:]+)=(.*)")
 
+# mkosi.postinst firmware allowlist: GPU (amdgpu, radeon, nvidia, i915, xe) and audio
+# (Intel/AMD DSPs, Cirrus/TI amplifiers, SDCA) only. No Wi-Fi or Bluetooth.
+FIRMWARE_TOP_ALLOWED = re.compile(
+    r"^(amdgpu|radeon|nvidia|i915|xe|intel|amd|cirrus|sdca|ti|"
+    r"TAS2XXX|INT8866RCA2|"
+    r"amd-ucode|intel-ucode)$")
+# Entries of intel/ reduced by the probe to their stem before "." and "_".
+FIRMWARE_INTEL_ALLOWED = re.compile(r"^(avs|catpt|dsp_fw|fw_sst|IntcSST2)$")
+
 # Every measurement the probe must return for the run to count (a paced
 # serial paste can still lose a line; missing keys trigger one re-run).
 STACK_KV = (
@@ -1263,7 +1278,8 @@ EXPECTED_KV = STACK_KV + (
     "core_pattern", "suid_dumpable", "ulimit_c", "coredumpctl_present",
     "crash_rc", "coredump_dir", "route_rows", "route_rows_after",
     "egress_rc", "cmdline", "debug_shell_unit", "ext_units", "cred_imported",
-    "boot_status", "sb_var",
+    "boot_status", "sb_var", "wifi_kmod", "kmod_control", "wifi_kdirs", "wifi_iwd", "fw_top",
+    "fw_intel",
 )
 
 
@@ -1417,6 +1433,30 @@ def eval_runtime_tests(report: Report, kv: dict[str, str],
                    True, f"connect failed (rc={egress_rc}); route never came up "
                          f"(route rows={route_rows}) -- unreachable either way",
                    warn=True)
+
+    # No Wi-Fi at all (LAW-05.1): no 802.11 stack, no iwd, and firmware
+    # limited to graphics and audio (C3 image slimming).
+    report.add(group, "no 802.11 stack (cfg80211/mac80211) can load",
+               "LAW-05.1", kv.get("wifi_kmod") == "" and kv.get("wifi_kdirs") == "0"
+               and kv.get("kmod_control") == "yes",
+               f"modprobe -n finds: {kv.get('wifi_kmod') or 'nothing'} "
+               f"(control erofs: {kv.get('kmod_control', '?')}); "
+               f"wireless module dirs: {kv.get('wifi_kdirs', '?')}")
+    report.add(group, "iwd is not in the image", "LAW-05.1",
+               kv.get("wifi_iwd") == "0",
+               f"iwd paths found: {kv.get('wifi_iwd', '?')}")
+    fw_top = [f for f in kv.get("fw_top", "").split(",") if f]
+    fw_bad = [f for f in fw_top if not FIRMWARE_TOP_ALLOWED.match(f)]
+    report.add(group, "firmware is graphics and audio only", "LAW-05.1",
+               bool(fw_top) and not fw_bad,
+               f"unexpected: {fw_bad[:8]}" if fw_bad else
+               f"top level: {', '.join(fw_top)}")
+    fw_intel = [f for f in kv.get("fw_intel", "").split(",") if f]
+    intel_bad = [f for f in fw_intel if not FIRMWARE_INTEL_ALLOWED.match(f)]
+    report.add(group, "intel/ firmware is audio DSP only (no iwlwifi, no BT)",
+               "LAW-05.1", not intel_bad,
+               f"unexpected: {intel_bad[:8]}" if intel_bad else
+               f"intel/: {', '.join(fw_intel) or 'empty'}")
 
     # ---- test 4: coredump suppression (LAW-02.4) ------------------------
     group = "coredump"

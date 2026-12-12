@@ -61,10 +61,9 @@ and the QEMU gate stops masking them.
   `homed`, `networkd-persistent-storage`. Fixed by `systemd/var-lib.mount`
   (tmpfs, `nosuid,nodev,noexec`, 64M). **Verified:** logind, timesyncd and
   networkd now start; the gate asserts the mount's flags. Still failing:
-  `iwd` (`ConfigurationDirectory=` in read-only `/etc`; settle with the Wi-Fi
-  decision) and `systemd-homed` (`CacheDirectory=` in read-only `/var/cache`;
-  mask it, the kiosk does not use it). Follow-up: panic lock must wipe
-  `/var/lib` state that can hold secrets (`/var/lib/iwd` PSKs).
+  `systemd-homed` (`CacheDirectory=` in read-only `/var/cache`;
+  mask it, the kiosk does not use it). `iwd` is gone with Wi-Fi (2026-12-12),
+  so `/var/lib` no longer holds Wi-Fi PSKs.
 - [ ] **N3. `usbguard.service` never starts, so USB policy is not enforced
   at all** (M2's fail-open, confirmed on the real image). Current cause:
   `Permissions for /etc/usbguard/usbguard-daemon.conf should be 0600`; the
@@ -238,7 +237,10 @@ and the QEMU gate stops masking them.
   remove `SessionUnlock` or bind it to real proof.
   Note: the UI is not in `pyxis-ui.service`'s cgroup today (see M1), so a
   cgroup check would reject the real UI until M1 is fixed. Do M1 first.
-- [ ] **H3. Radios are on at boot, and the UI can unblock them.** Nothing does
+- [ ] **H3. Radios are on at boot, and the UI can unblock them.**
+  *Wi-Fi is gone (2026-12-12):* no 802.11 stack, no Wi-Fi firmware, no iwd
+  in the image (gate checks under `nft`). What is left is Bluetooth and any
+  other rfkill radio. Nothing does
   `rfkill block all` at boot; `/dev/rfkill` is `uaccess`-tagged
   (`70-uaccess.rules:97`).
   *Fix:* `rfkill.default_state=0`; udev rule `KERNEL=="rfkill", TAG-="uaccess"`;
@@ -292,17 +294,17 @@ and the QEMU gate stops masking them.
   `allow with-interface all-of { 03:*:* }` and
   `allow with-interface equals { 09:00:* }`; add `usbcore.authorized_default=2`;
   make the UI `Requires=usbguard.service`.
-- [ ] **M3. The firewall fails open.** Drop-ins making `iwd` and the UI
-  `Requires=`/`After=nftables.service`. The egress toggle described at
-  `nftables.conf:4` does not exist (see "Wi-Fi decision" below).
+- [ ] **M3. The firewall fails open.** A drop-in making the UI
+  `Requires=`/`After=nftables.service`. There is no egress toggle to build:
+  pyxisOS has no network feature (LAW-05.1, Wi-Fi dropped 2026-12-12).
 - [ ] **M4. sysd without `ProtectKernelTunables`** (`pyxis-sysd.service:30-33`).
   Enable it and keep `ReadWritePaths=/proc/sys/vm/drop_caches`; verify the
   deeper path stays writable.
 - [ ] **M5. Credential copies escape `Zeroizing`.** Fixed 64 KiB `Zeroizing`
   buffer with no reallocation (`server.rs:230,259`); wipe `chunk` (231); a
   dedicated passphrase deserializer instead of an internally tagged enum
-  (`ipc.rs:14,22`); document the zbus agent copy (`wifi.rs:235-237`) as a
-  residual.
+  (`ipc.rs:14,22`). *Since Wi-Fi was dropped no request carries a credential
+  into sysd*, so only the generic request buffers are left.
 - [ ] **M6. Lifecycle fragility.** Move scratch out of sysd's
   `RuntimeDirectory=pyxis` (or `RuntimeDirectoryPreserve=yes`); UI
   `BindsTo=pyxis-sysd.service` so the UI fails closed when sysd dies; socket
@@ -337,8 +339,8 @@ and the QEMU gate stops masking them.
   services.
 - [ ] **L3.** UI `StandardOutput=null` in release builds, or rotate and vacuum
   the journal on panic lock.
-- [ ] **L4.** iwd agent checks the D-Bus sender is iwd (`wifi.rs:226-242`), if
-  Wi-Fi survives.
+- [x] **L4.** iwd agent checks the D-Bus sender is iwd. **Closed 2026-12-12:**
+  Wi-Fi was dropped, `wifi.rs` and the agent no longer exist.
 - [ ] **L5.** Connection cap and read timeout on `sysd.sock`
   (`server.rs:142-156`).
 - [ ] **L6.** UI-before-socket race: fixed by socket activation (H2).
@@ -398,6 +400,18 @@ and the QEMU gate stops masking them.
   IPC requests, iwd, cfg80211/mac80211 and the Wi-Fi firmware; update
   LAW-01.2 and LAW-05 in the same commit. Closes H3's 802.11 surface and L4,
   removes M3's toggle question, shrinks the image for `toram`.
+  **Done 2026-12-12:** `wifi.rs` and the `wifi_*` requests are gone (they are
+  now unknown operations), and with them the only credential sysd ever held.
+  `mkosi.postinst` deletes `net/wireless`, `net/mac80211`,
+  `drivers/net/wireless` and the two other modules that need them and
+  re-runs depmod; `iwd` is not installed. Firmware is an allowlist of
+  graphics and audio, also in `mkosi.postinst` (mkosi's `FirmwareFiles=`
+  would copy all GPU firmware into the initrd too): 442 MB -> 164 MB, root
+  partition 1.95 GiB -> 1.66 GiB, UKI unchanged at 96 MB. LAW-01.2 and
+  LAW-05.1 reworded: no network feature, so the drop policy holds all
+  session. Gate (`nft`): `cfg80211`/`mac80211` cannot load (with a
+  `modprobe` control), no iwd, firmware top level and `intel/` are on the
+  allowlist. Full gate: 82 passed.
 - **Decided 2026-12-12: C4 stores the sealed phrase on the vault medium**
   (option A): one small TPM-sealed file per PC next to the vault, read-only
   before unlock, written only while unlocked (LAW-03.4). Nothing is written

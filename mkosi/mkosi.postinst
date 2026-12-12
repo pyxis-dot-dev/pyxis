@@ -23,6 +23,47 @@ install -Dm0644 -t "${BUILDROOT}/usr/lib/systemd/system" \
     "${units_dir}"/*.service \
     "${units_dir}"/*.mount
 
+# LAW-05.1: pyxisOS has no Wi-Fi. Remove the 802.11 stack (cfg80211,
+# mac80211, lib80211) and every module that needs it, so no Wi-Fi device can
+# come up even if the PC has one. mkosi only re-runs depmod when a module is
+# newer than its index, which removing files never causes, so run it here.
+for kdir in "${BUILDROOT}"/usr/lib/modules/*/; do
+    [ -d "${kdir}kernel" ] || continue
+    rm -rf -- \
+        "${kdir}kernel/net/wireless" \
+        "${kdir}kernel/net/mac80211" \
+        "${kdir}kernel/drivers/net/wireless" \
+        "${kdir}kernel/drivers/staging/rtl8723bs" \
+        "${kdir}kernel/net/batman-adv"
+    depmod --basedir="${BUILDROOT}" "$(basename -- "${kdir}")"
+done
+
+# Firmware: graphics (amdgpu, radeon, nvidia, i915, xe) and audio (Intel/AMD
+# DSPs, Cirrus and TI amplifiers, SDCA) only; no Wi-Fi, Bluetooth, NIC or
+# other firmware (C3 image slimming, LAW-05.1). Tegra entries under nvidia/
+# are for Arm SoCs. CPU microcode stays (amd-ucode/, intel-ucode/).
+fw="${BUILDROOT}/usr/lib/firmware"
+if [ -d "${fw}" ]; then
+    keep="$(mktemp -d)"
+    (
+        cd -- "${fw}"
+        shopt -s nullglob
+        for entry in amdgpu radeon nvidia i915 xe amd-ucode intel-ucode \
+            intel/avs intel/catpt intel/dsp_fw_* intel/fw_sst_* intel/IntcSST2* \
+            amd/sof amd/sof-tplg cirrus sdca ti/audio TAS2XXX* INT8866RCA2*; do
+            [ -e "${entry}" ] || [ -L "${entry}" ] || continue
+            install -d -- "${keep}/$(dirname -- "${entry}")"
+            mv -- "${entry}" "${keep}/${entry}"
+        done
+    )
+    rm -rf -- "${fw}"
+    mv -- "${keep}" "${fw}"
+    chmod 0755 -- "${fw}"
+    rm -rf -- "${fw}"/nvidia/tegra*
+    # A link into a firmware directory that was not kept would dangle.
+    find "${fw}" -xtype l -delete
+fi
+
 # Enable the kiosk stack. `enable` follows each unit's [Install] section.
 systemctl --root="${BUILDROOT}" enable \
     pyxis-sysd.service \
@@ -32,8 +73,7 @@ systemctl --root="${BUILDROOT}" enable \
     var-tmp.mount \
     var-lib.mount \
     nftables.service \
-    usbguard.service \
-    iwd.service
+    usbguard.service
 
 # LAW-04 (fail closed): no emergency/rescue shells on an immutable appliance.
 systemctl --root="${BUILDROOT}" mask emergency.service rescue.service
