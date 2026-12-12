@@ -1,0 +1,78 @@
+# pyxisOS kiosk UI: cage (Wayland) + the Pyxis Flutter binary on tty1.
+#
+# Runs as the unprivileged `pyxis` user (LAW-01.1). Privileged work (Wi-Fi,
+# mounts, power) goes through pyxis-sysd over /run/pyxis/sysd.sock; this unit
+# gets no capabilities, no shell, and no write access outside the scratch mount.
+
+[Unit]
+Description=pyxisOS kiosk UI (cage + Pyxis) on tty1
+Conflicts=getty@tty1.service
+After=systemd-user-sessions.service pyxis-sysd.service
+RequiresMountsFor=/run/pyxis/scratch
+# A failed UI must keep restarting; the kiosk is the whole point of the device.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=pyxis
+Group=pyxis
+
+# A logind session is required to get a seat (DRM + input devices) on tty1.
+# pam_systemd exports XDG_RUNTIME_DIR=/run/user/<uid>, but LAW-06's
+# ProtectHome=yes masks /run/user, so the environment is re-asserted on the
+# command line to point at the RuntimeDirectory below instead.
+PAMName=login
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+
+RuntimeDirectory=pyxis-ui
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/env XDG_RUNTIME_DIR=/run/pyxis-ui /usr/bin/cage -- /opt/pyxis/pyxis
+
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+
+# ---- LAW-06.1 systemd sandboxing floor ------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+# ---- Additional hardening (same spirit, safe for the graphics stack) ------
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Wayland, logind and PipeWire talk over AF_UNIX; netlink for the seat/udev.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+# The only writable path the UI is allowed (LAW-02.2 / LAW-02.3).
+ReadWritePaths=/run/pyxis/scratch
+
+# Deliberately not set:
+#   PrivateDevices=yes      - cage needs the DRM/input device nodes.
+#   MemoryDenyWriteExecute  - the graphics stack may JIT; LAW-06.2 only
+#                             requires it for pyxis-sysd.
+#   CapabilityBoundingSet=  - `pyxis` is non-root, so it starts with an empty
+#                             capability set; an empty assignment here would
+#                             trip the unbounded-capability semgrep rule.
+
+[Install]
+WantedBy=multi-user.target

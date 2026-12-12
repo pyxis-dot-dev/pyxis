@@ -1,0 +1,38 @@
+#!/bin/bash
+# mkosi post-install hook: wire the pyxisOS units into the image.
+#
+# mkosi.extra/ is copied into the root automatically, but the unit definitions
+# live in <repo>/systemd/ (next to mkosi/), so they are installed here and then
+# enabled/masked explicitly.
+
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+units_dir="${script_dir}/../systemd"
+
+# Install every unit from the repo. These land in /usr/lib/systemd/system, which
+# also replaces the distribution's tmp.mount with the pyxisOS one.
+install -Dm0644 -t "${BUILDROOT}/usr/lib/systemd/system" \
+    "${units_dir}"/*.service \
+    "${units_dir}"/*.mount
+
+# Enable the kiosk stack. `enable` follows each unit's [Install] section.
+systemctl --root="${BUILDROOT}" enable \
+    pyxis-ui.service \
+    run-pyxis-scratch.mount \
+    tmp.mount \
+    var-tmp.mount \
+    nftables.service \
+    usbguard.service \
+    iwd.service
+
+# LAW-04 (fail closed): no emergency/rescue shells on an immutable appliance.
+systemctl --root="${BUILDROOT}" mask emergency.service rescue.service
+
+# systemd-gpt-auto-generator is a generator binary, not a unit, so it cannot be
+# masked with systemctl. A /dev/null symlink in the generator search path
+# shadows it (belt and braces with systemd.gpt_auto=0 on the kernel command
+# line).
+install -d "${BUILDROOT}/etc/systemd/system-generators"
+ln -sfn /dev/null \
+    "${BUILDROOT}/etc/systemd/system-generators/systemd-gpt-auto-generator"

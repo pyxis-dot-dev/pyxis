@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -e
+
+echo "Running Semgrep security rules..."
+semgrep scan --config semgrep/pyxis-os.yaml --error --strict pyxis-sysd/ systemd/ mkosi/
+
+echo "Running Cargo Clippy strict checks..."
+if [ -f pyxis-sysd/Cargo.toml ]; then
+    cargo clippy --manifest-path pyxis-sysd/Cargo.toml --all-targets -- -D warnings
+fi

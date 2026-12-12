@@ -1,0 +1,205 @@
+rules:
+  # ============================================================================
+  # PRIVILEGE ESCALATION & COMMAND INJECTION (pyxis-sysd Rust)
+  # ============================================================================
+
+  - id: pyxisos-sysd-no-shell-invocation
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/**"
+    message: >
+      LAW-01 Violation: Spawning shells or passing `-c` to Command in pyxis-sysd
+      is forbidden. Invoke exact binary paths with static argument arrays.
+    pattern-either:
+      - pattern: std::process::Command::new("sh")
+      - pattern: std::process::Command::new("/bin/sh")
+      - pattern: std::process::Command::new("bash")
+      - pattern: std::process::Command::new("/bin/bash")
+      - pattern: std::process::Command::new("dash")
+      - pattern: std::process::Command::new("zsh")
+      - pattern: tokio::process::Command::new("sh")
+      - pattern: tokio::process::Command::new("/bin/sh")
+      - pattern: tokio::process::Command::new("bash")
+      - pattern: tokio::process::Command::new("/bin/bash")
+      - pattern: $CMD.arg("-c")
+
+  - id: pyxisos-sysd-broad-socket-permissions
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/**"
+    message: >
+      LAW-01 Violation: Unix socket permissions must be restricted to 0o660
+      (root:pyxis). World-readable or world-writable socket modes are forbidden.
+    patterns:
+      - pattern: Permissions::from_mode($MODE)
+      - metavariable-regex:
+          metavariable: $MODE
+          regex: "^0o?[0-7]{2}[1-7]$"
+
+  # ============================================================================
+  # UNSAFE MOUNTS & DEVICE PATH TRAVERSAL (pyxis-sysd Rust)
+  # ============================================================================
+
+  - id: pyxisos-sysd-unsafe-mount-flags
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/**"
+    message: >
+      LAW-03 Violation: Every mount() call in pyxis-sysd must explicitly include
+      MS_NOEXEC, MS_NOSUID, and MS_NODEV flags.
+    patterns:
+      - pattern-either:
+          - pattern: nix::mount::mount($SRC, $TGT, $FS, $FLAGS, $DATA)
+          - pattern: mount($SRC, $TGT, $FS, $FLAGS, $DATA)
+      - metavariable-pattern:
+          metavariable: $FLAGS
+          patterns:
+            - pattern-not-regex: (?s).*MS_NOEXEC.*MS_NOSUID.*MS_NODEV.*|.*MS_NOEXEC.*MS_NODEV.*MS_NOSUID.*|.*MS_NOSUID.*MS_NOEXEC.*MS_NODEV.*|.*MS_NOSUID.*MS_NODEV.*MS_NOEXEC.*|.*MS_NODEV.*MS_NOEXEC.*MS_NOSUID.*|.*MS_NODEV.*MS_NOSUID.*MS_NOEXEC.*
+
+  - id: pyxisos-sysd-unvalidated-dev-path
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/**"
+    message: >
+      LAW-03 Violation: Formatting dynamic /dev/ paths without canonicalizing
+      and checking S_IFBLK / prefix bounds risks symlink or `..` traversal.
+    patterns:
+      - pattern: format!("/dev/{}", $INPUT)
+      - pattern-not-inside: |
+          {
+            ...
+            std::fs::canonicalize(...)
+            ...
+          }
+
+  # ============================================================================
+  # SECRET & MEMORY LEAKS (pyxis-sysd Rust)
+  # ============================================================================
+
+  - id: pyxisos-sysd-secret-derive-debug
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/**"
+    message: >
+      LAW-07 Violation: Do not #[derive(Debug)] on structs containing secrets,
+      passphrases, keys, or tokens. Implement fmt::Debug manually with redaction.
+    # semgrep's Rust parser rejects `$...FIELDS` in struct field position
+    # (PatternParseError), so the derive + secret-field check is a regex over
+    # the struct body instead of an AST pattern.
+    pattern-regex: '#\[derive\([^)]*\bDebug\b[^)]*\)\][^{;]*\{[^}]*(?i:\b(passphrase|password|secret|master_key|private_key|api_key|token)\b)[^}]*\}'
+
+  - id: pyxisos-sysd-secret-in-logs
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "pyxis-sysd/**"
+    message: >
+      LAW-07 Violation: Potential secret or credential variable passed to a
+      logging or tracing macro.
+    patterns:
+      - pattern-either:
+          - pattern: tracing::trace!($...ARGS)
+          - pattern: tracing::debug!($...ARGS)
+          - pattern: tracing::info!($...ARGS)
+          - pattern: tracing::warn!($...ARGS)
+          - pattern: tracing::error!($...ARGS)
+          - pattern: log::trace!($...ARGS)
+          - pattern: log::debug!($...ARGS)
+          - pattern: log::info!($...ARGS)
+          - pattern: log::warn!($...ARGS)
+          - pattern: log::error!($...ARGS)
+      - metavariable-regex:
+          metavariable: $...ARGS
+          regex: (?i)\b(passphrase|password|secret|master_key|private_key|vault_key|token)\b
+
+  # ============================================================================
+  # SYSTEMD UNIT HARDENING & UNSAFE MOUNTS (*.service, *.mount)
+  # ============================================================================
+
+  - id: pyxisos-systemd-missing-core-sandboxing
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.service"
+    message: >
+      LAW-06 Violation: Every [Service] unit in pyxisOS must enforce
+      NoNewPrivileges=yes, ProtectSystem=strict, ProtectHome=yes, PrivateTmp=yes,
+      and RestrictSUIDSGID=yes.
+    pattern-either:
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^NoNewPrivileges\s*=\s*(yes|true|1)\b
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^ProtectSystem\s*=\s*strict\b
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^ProtectHome\s*=\s*(yes|true|1)\b
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^PrivateTmp\s*=\s*(yes|true|1)\b
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^RestrictSUIDSGID\s*=\s*(yes|true|1)\b
+
+  - id: pyxisos-systemd-weakened-sandboxing
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.service"
+    message: >
+      LAW-06 Violation: Explicit weakening of systemd sandboxing directives
+      (NoNewPrivileges=no, ProtectSystem=false/off, MemoryDenyWriteExecute=no, or
+      unbounded CAP_ALL) is forbidden.
+    pattern-regex: (?m)^(NoNewPrivileges\s*=\s*(no|false|0)|ProtectSystem\s*=\s*(no|false|off)|ProtectHome\s*=\s*(no|false|0)|PrivateTmp\s*=\s*(no|false|0)|MemoryDenyWriteExecute\s*=\s*(no|false|0)|CapabilityBoundingSet\s*=\s*~?\s*)\s*$
+
+  - id: pyxisos-systemd-ui-privileged-user
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*pyxis-ui*.service"
+        - "*cage*.service"
+    message: >
+      LAW-01 Violation: The UI / Wayland kiosk service must run as User=pyxis
+      and must not declare ambient or bounding capabilities.
+    pattern-either:
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^User\s*=\s*pyxis\b
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
+          - pattern-regex: (?m)^AmbientCapabilities\s*=\s*\S+
+
+  - id: pyxisos-systemd-unsafe-mount-unit
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.mount"
+    message: >
+      LAW-02 / LAW-03 Violation: Systemd .mount units must enforce noexec,
+      nosuid, and nodev in Options=.
+    pattern-either:
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Mount\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^Options\s*=.*\bnoexec\b
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Mount\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^Options\s*=.*\bnosuid\b
+      - patterns:
+          - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Mount\]\s*$))[\s\S]*\z'
+          - pattern-not-regex: (?m)^Options\s*=.*\bnodev\b

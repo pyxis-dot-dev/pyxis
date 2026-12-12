@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pyxis-mlock", "crates/pyxis-core", "crates/pyxis-cli", "crates/pyxis-service", "crates/pyxis-ffi"]
+members = ["crates/pyxis-mlock", "crates/pyxis-core", "crates/pyxis-cli", "crates/pyxis-service", "crates/pyxis-ffi", "pyxis-sysd"]
 resolver = "2"
 
 # Shared package metadata. Each crate opts in with `license.workspace = true`.

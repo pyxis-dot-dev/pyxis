@@ -1,0 +1,22 @@
+# LAW-02.2 / LAW-02.3: RAM-only scratch for decrypted previews, archive
+# spillover and thumbnails. It is never backed by disk, cannot execute
+# anything, and is recreated from scratch on every boot (and on panic lock).
+
+[Unit]
+Description=pyxisOS ephemeral scratch (tmpfs, LAW-02)
+DefaultDependencies=no
+After=systemd-sysusers.service
+Conflicts=umount.target
+Before=local-fs.target umount.target pyxis-ui.service pyxis-sysd.service
+
+[Mount]
+What=tmpfs
+Where=/run/pyxis/scratch
+Type=tmpfs
+# mode=0700 and ownership by the unprivileged kiosk user; no device nodes,
+# no setuid binaries, no executables. 2 GiB hard cap so a hostile archive
+# cannot exhaust RAM.
+Options=mode=0700,uid=pyxis,gid=pyxis,nosuid,nodev,noexec,size=2G
+
+[Install]
+WantedBy=local-fs.target
