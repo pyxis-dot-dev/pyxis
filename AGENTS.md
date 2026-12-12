@@ -29,8 +29,15 @@
    After changes under `pyxis-sysd/`, `systemd/`, or `mkosi/`, also build the image and run the QEMU gate:
 
    ```sh
+   PYXIS_SB_KEY=/path/outside/repo/pyxisos-secureboot.key \
+   PYXIS_SB_CERT=/path/outside/repo/pyxisos-secureboot.crt \
    FLUTTER=/path/to/flutter/bin/flutter scripts/build-image.sh --force
    scripts/verify-qemu.py
    ```
 
    A passing unit test is not proof: a fix counts only when the gate passes on the booted image.
+
+   Gate test 8 (Secure Boot) needs `virt-fw-vars` from `virt-firmware` (`pacman -S virt-firmware`,
+   or `python3 -m venv build/cache/virt-firmware && build/cache/virt-firmware/bin/pip install virt-firmware`).
+6. The Secure Boot signing key never enters the repository, the image, a log or a chat (`LAW-04.1`).
+   Do not copy it, print it or pass `--unsigned` to make a build work; ask the owner for the key path.

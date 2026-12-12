@@ -174,6 +174,20 @@ and the QEMU gate stops masking them.
   Microsoft keys and the pyxisOS MOK enrolled in OVMF and Secure Boot
   enforced; a UKI signed with another key is refused; an appended
   `systemd.debug_shell` is ignored.
+  *Progress:* boot chain done (`fix(C2): sign the UKI, boot it through
+  shim`). `build-image.sh` needs `PYXIS_SB_KEY`/`PYXIS_SB_CERT` (or
+  `--unsigned` for a dev image), stages the pinned Fedora shim 16.1-7 and
+  MokManager (SHA-256 checked) and puts `ENROLL-pyxisOS-key.cer` on the ESP;
+  `systemd.import_credentials=no`; debug shell and sysext/confext masked in
+  the image and the initrd. Gate test 8 passes: ESP holds only the pinned
+  shim, MokManager, the UKI and the `.cer`; firmware → shim → UKI reaches the
+  UI with db = UEFI CA 2011 and with db = UEFI CA 2023 only; a UKI re-signed
+  with another key is refused by shim; a `-kernel` boot with an appended
+  `console=ttyS0 systemd.debug_shell` ignores it; the probe boot shows the
+  debug shell masked and an SMBIOS credential not imported. The gate's own
+  shell now comes from an appended initrd archive, only in its `-kernel`
+  boots. **Open:** the "this PC did not verify pyxisOS" notice when Secure
+  Boot is off (LAW-04.5).
 - [ ] **C4. Detect a replaced stick (anti-evil-maid).** With factory Secure
   Boot keys, any Microsoft-signed boot chain boots, so a stick swapped for a
   look-alike system could phish the vault passphrase. Seal a user-chosen
@@ -291,6 +305,10 @@ and the QEMU gate stops masking them.
 - [ ] **M7. Gettys and VT switching.** `NAutoVTs=0`, `ReserveVT=0`, mask
   `getty@`, `autovt@`, `serial-getty@` and `console-getty`; UI
   `Restart=always`. Verify root is locked in the rootfs, not just the initrd.
+  *Confirmed (C2 gate, Secure Boot disk boot):* with no `console=` on the
+  cmdline the kernel still ends up with a console on ttyS0 about 30 s into
+  boot, and `serial-getty@ttyS0` shows `archlinux login:` there. Also set the
+  hostname (it is `archlinux`) and decide `console=`/`quiet` on the cmdline.
 - [ ] **M8. Mount handling gaps.** Unmount/eject API; no stale UUID directories
   (`devices.rs:257-262`); a timeout on hostile slow devices; `BLKROSET` before a
   read-only mount; `norecovery` for ext4; identify devices by `diskseq`, not the

@@ -8,27 +8,45 @@
 #    through ExtraTrees=. A plain `mkosi build` without this script fails,
 #    because the staging tree does not exist: an image without the stack is
 #    never built by accident.
-# 4. Run mkosi.
+# 4. Secure Boot (C2, LAW-04.1): stage the Microsoft-signed shim and MokManager
+#    (a pinned Fedora build, checked against fixed SHA-256 sums) and the
+#    pyxisOS certificate for MOK enrollment; mkosi signs the UKI with the key.
+# 5. Run mkosi.
 #
-# Usage: scripts/build-image.sh [--without-ui] [--force] [-- <extra mkosi args>]
+# Usage: scripts/build-image.sh [--without-ui] [--unsigned] [--force]
+#                               [-- <extra mkosi args>]
 #   --without-ui  build a sysd-only development image (the QEMU gate then needs
 #                 --allow-missing-ui). Never ship such an image.
+#   --unsigned    development image without Secure Boot signing or shim: boots
+#                 only on PCs with Secure Boot off. Never ship such an image.
 #   --force       pass --force to mkosi (rebuild even if an image exists).
 # Environment: PYXIS_UI_BUNDLE=<Flutter bundle dir>, FLUTTER=<flutter binary,
 #   default: flutter on PATH>, PYXIS_MKOSI_WORKSPACE=<dir
 #   on a disk with room for the full root tree, outside the repo: mkosi refuses
-#   a workspace inside its BuildSources=..>.
+#   a workspace inside its BuildSources=..>,
+#   PYXIS_SB_KEY=<PEM private key>, PYXIS_SB_CERT=<PEM certificate>: the
+#   pyxisOS signing key pair. Both must live outside the repository.
 
 set -euo pipefail
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 stage="${repo}/build/pyxisos-root"
 with_ui=1
+signed=1
 mkosi_args=()
+
+# Microsoft-signed shim 16.1 and MokManager from Fedora (Arch has no signed
+# shim). Bump all four values together, after checking the new shim's
+# signatures (Microsoft UEFI CA 2011 and 2023) and its SBAT level.
+SHIM_RPM_URL="https://kojipkgs.fedoraproject.org/packages/shim/16.1/7/x86_64/shim-x64-16.1-7.x86_64.rpm"
+SHIM_RPM_SHA256="0a119f3488e5da27ca55c1864ee8e131afa5ecf27689385ba09b805eb00dd608"
+SHIMX64_SHA256="351e131d3c4a636704e9cae7d1296baf8a05beca9922cfebbfa48933c9bf1ad3"
+MMX64_SHA256="ed4442fa88cccba3a9e6a32d21a8f4c56bf5aab184f1fb9aadde8d3a9d04dc27"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --without-ui) with_ui=0 ;;
+        --unsigned) signed=0 ;;
         --force) mkosi_args+=(--force) ;;
         --) shift; mkosi_args+=("$@"); break ;;
         *) echo "build-image: unknown argument: $1" >&2; exit 2 ;;
@@ -76,7 +94,71 @@ else
     log "WARNING: --without-ui: development image without /opt/pyxis (never ship it)"
 fi
 
-# ---- 3. image --------------------------------------------------------------
+# ---- 3. Secure Boot ----------------------------------------------------------
+check_sha256() { # <file> <expected>
+    local got
+    got="$(sha256sum -- "$1" | cut -d' ' -f1)"
+    if [ "${got}" != "$2" ]; then
+        log "checksum mismatch for $1: got ${got}, expected $2"
+        return 1
+    fi
+}
+
+if [ "${signed}" -eq 1 ]; then
+    key="${PYXIS_SB_KEY:-}"
+    cert="${PYXIS_SB_CERT:-}"
+    if [ -z "${key}" ] || [ -z "${cert}" ] || [ ! -r "${key}" ] || [ ! -r "${cert}" ]; then
+        log "PYXIS_SB_KEY and PYXIS_SB_CERT must name the readable pyxisOS signing"
+        log "key and certificate (PEM), or pass --unsigned for a development image."
+        exit 1
+    fi
+    key="$(realpath -- "${key}")"
+    cert="$(realpath -- "${cert}")"
+    case "${key}/" in
+        "${repo}"/*) log "refusing a signing key inside the repository: ${key}"; exit 1 ;;
+    esac
+    if [ "$(openssl x509 -in "${cert}" -noout -pubkey | sha256sum)" != \
+         "$(openssl pkey -in "${key}" -pubout | sha256sum)" ]; then
+        log "PYXIS_SB_CERT does not belong to PYXIS_SB_KEY"
+        exit 1
+    fi
+    log "signing with $(openssl x509 -in "${cert}" -noout -subject)"
+
+    # Signed shim + MokManager, downloaded once into build/cache and verified
+    # on every build.
+    cache="${repo}/build/cache"
+    rpm="${cache}/$(basename -- "${SHIM_RPM_URL}")"
+    install -d -m 0755 "${cache}"
+    if [ ! -f "${rpm}" ] || ! check_sha256 "${rpm}" "${SHIM_RPM_SHA256}" 2>/dev/null; then
+        log "downloading ${SHIM_RPM_URL}"
+        curl -fsSL --proto '=https' --tlsv1.2 -o "${rpm}.part" -- "${SHIM_RPM_URL}"
+        mv -f -- "${rpm}.part" "${rpm}"
+    fi
+    check_sha256 "${rpm}" "${SHIM_RPM_SHA256}"
+    shim_tmp="$(mktemp -d)"
+    trap 'rm -rf -- "${shim_tmp}"' EXIT
+    # Whole tree: the RPM stores shimx64.efi as a hard link to BOOTX64.EFI.
+    bsdtar -xf "${rpm}" -C "${shim_tmp}" './usr/lib/efi/shim'
+    shim_dir="$(dirname -- "$(find "${shim_tmp}" -name shimx64.efi -print -quit)")"
+    check_sha256 "${shim_dir}/shimx64.efi" "${SHIMX64_SHA256}"
+    check_sha256 "${shim_dir}/mmx64.efi" "${MMX64_SHA256}"
+    # Debian file names: mkosi's ShimBootloader=signed picks these up and
+    # installs them as EFI/BOOT/BOOTX64.EFI and EFI/BOOT/mmx64.efi.
+    install -D -m 0644 "${shim_dir}/shimx64.efi" "${stage}/usr/lib/shim/shimx64.efi.signed"
+    install -D -m 0644 "${shim_dir}/mmx64.efi" "${stage}/usr/lib/shim/mmx64.efi.signed"
+
+    # The public certificate in DER form at the ESP root, where MokManager's
+    # "Enroll key from disk" finds it on first boot.
+    install -d -m 0755 "${stage}/efi"
+    openssl x509 -in "${cert}" -outform DER -out "${stage}/efi/ENROLL-pyxisOS-key.cer"
+
+    mkosi_args=(--secure-boot-key="${key}" --secure-boot-certificate="${cert}" "${mkosi_args[@]}")
+else
+    log "WARNING: --unsigned: no Secure Boot signing and no shim (never ship it)"
+    mkosi_args=(--secure-boot=no --shim-bootloader=none "${mkosi_args[@]}")
+fi
+
+# ---- 4. image --------------------------------------------------------------
 # PYXIS_MKOSI_WORKSPACE moves mkosi's workspace (which also backs the
 # sandbox's /var/tmp, where systemd-repart copies the whole root tree to size
 # the EROFS partition) off a small root disk.

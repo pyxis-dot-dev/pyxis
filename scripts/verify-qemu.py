@@ -16,6 +16,14 @@ the runtime security invariants that cannot be checked statically:
        via pyxis-sysd is ro,nosuid,nodev,noexec in the    LAW-05.3,
        host and UI namespaces; PanicLock kills the UI,    LAW-07.4 b)
        removes the mount and leaves an empty scratch
+    8. Secure Boot chain (C2): with Microsoft keys    (LAW-04.1, LAW-04.5)
+       and the pyxisOS certificate in MOK, OVMF with
+       Secure Boot enforced boots firmware -> shim ->
+       UKI from the disk to the UI; a UKI re-signed
+       with another key is refused; a UKI given an
+       appended cmdline (console, debug shell) ignores
+       it; the ESP holds only the pinned shim,
+       MokManager, the UKI and the .cer to enroll
 
 How the guest is driven
 -----------------------
@@ -29,14 +37,22 @@ appended to the command line:
 
     console=ttyS0,115200 systemd.debug_shell=ttyS0 systemd.mask=serial-getty@ttyS0.service
 
-which gives the harness a root shell on the serial console to run the probe
-commands.  The debug shell is detected passively (its prompt and systemd's
-OSC 3008 telemetry) because sending serial input while OVMF hands control to
-the fw_cfg kernel empirically freezes the boot; input is only sent once the
-shell is provably up.  Nothing else changes: the root filesystem is still the
-dm-verity protected EROFS partition from the disk image under test, so every
-runtime assertion measures the shipped system.  The debug shell exists only
-in the harness boot; it is not part of the shipped cmdline.
+The image masks debug-shell.service (C2), so systemd.debug_shell must do
+nothing; the probe asserts that.  The harness gets its root shell on ttyS0
+from a second, uncompressed initrd archive appended after the shipped one
+(only in these -kernel boots): it adds a oneshot unit to the initrd that
+copies pxv-shell.service into /run/systemd/system before switch-root, so the
+real root starts it.  The shell is detected passively (its prompt and
+systemd's OSC 3008 telemetry) because sending serial input while OVMF hands
+control to the fw_cfg kernel empirically freezes the boot; input is only sent
+once the shell is provably up.  Nothing else changes: the root filesystem is
+still the dm-verity protected EROFS partition from the disk image under test,
+so every runtime assertion measures the shipped system.
+
+The Secure Boot boots (test 8) use OVMF_CODE.secboot with SMM and a vars
+store built by virt-fw-vars (Microsoft KEK/db, pyxisOS certificate in
+MokList, Secure Boot on).  They boot from the disk with no -kernel, so there
+is no serial console; reaching the UI is detected from QMP screendumps.
 
 pyxis-ui.service and pyxis-sysd.service run normally during the probe boot:
 scripts/build-image.sh packages both binaries, and test 6 fails if either is
@@ -113,8 +129,10 @@ APPEND_ARGS = ("console=ttyS0,115200 systemd.debug_shell=ttyS0 "
 # test 6 asserts they run.
 STACK_UNITS = ("pyxis-ui.service", "pyxis-sysd.service")
 
-# OVMF firmware autodetection.  The pyxisOS UKI is currently unsigned, so the
-# non-Secure-Boot code firmware is preferred.
+# OVMF firmware autodetection.  The probe and tamper boots load the UKI's
+# kernel and initrd through fw_cfg, which only works with Secure Boot off, so
+# the non-Secure-Boot code firmware is used for them; test 8 uses the
+# secboot build below.
 OVMF_CODE_CANDIDATES = [
     "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
     "/usr/share/edk2/x64/OVMF_CODE_4M.fd",
@@ -134,6 +152,13 @@ OVMF_VARS_CANDIDATES = [
     "/usr/share/ovmf/OVMF_VARS.fd",
     "/usr/share/qemu/OVMF_VARS.fd",
     "/usr/share/qemu/edk2-x86_64-vars.fd",
+]
+
+OVMF_SECBOOT_CODE_CANDIDATES = [
+    "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd",
+    "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
+    "/usr/share/OVMF/OVMF_CODE.secboot.fd",
+    "/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd",
 ]
 
 
@@ -669,12 +694,22 @@ class VMSpec:
     netdev_user: bool
     no_reboot: bool
     usb_stick: str = ""
+    # Test 8: SMM + secure pflash, so the guest cannot write the varstore
+    # behind the firmware's back (the Secure Boot keys are real).
+    secure_boot: bool = False
+    # Throwaway writes to the disk (QEMU's temporary overlay).
+    snapshot: bool = False
+    # QMP socket for screendumps (test 8, probe reference picture).
+    qmp: bool = False
+    smbios: tuple = ()
 
 
-def qemu_cmd(spec: VMSpec, serial_sock: str) -> list[str]:
-    """QEMU arguments (without the binary name) for one verification boot."""
+def qemu_cmd(spec: VMSpec, serial_sock: str, qmp_sock: str = "") -> list[str]:
+    """QEMU arguments (without the binary name) for one verification boot.
+
+    With an empty spec.kernel the firmware boots the disk itself."""
     cmd = [
-        "-machine", "q35",
+        "-machine", "q35,smm=on" if spec.secure_boot else "q35",
         "-accel", spec.accel,
         "-cpu", spec.cpu,
         "-nodefaults",
@@ -684,10 +719,18 @@ def qemu_cmd(spec: VMSpec, serial_sock: str) -> list[str]:
         "-smp", str(spec.smp),
         "-drive", f"if=pflash,format=raw,readonly=on,file={spec.ovmf_code}",
         "-drive", f"if=pflash,format=raw,file={spec.ovmf_vars}",
-        "-kernel", spec.kernel,
-        "-initrd", spec.initrd,
-        "-append", spec.append,
-        "-drive", f"file={spec.image},format=raw,if=none,id=hd0",
+    ]
+    if spec.secure_boot:
+        cmd += ["-global", "driver=cfi.pflash01,property=secure,value=on"]
+    if spec.kernel:
+        cmd += ["-kernel", spec.kernel]
+        if spec.initrd:
+            cmd += ["-initrd", spec.initrd]
+        if spec.append:
+            cmd += ["-append", spec.append]
+    snap = ",snapshot=on" if spec.snapshot else ""
+    cmd += [
+        "-drive", f"file={spec.image},format=raw,if=none,id=hd0{snap}",
         "-device", "virtio-blk-pci,drive=hd0",
         # DRM device for cage (test 6); -display none keeps it headless.
         "-device", "virtio-gpu-pci",
@@ -704,9 +747,218 @@ def qemu_cmd(spec: VMSpec, serial_sock: str) -> list[str]:
             "-drive", f"if=none,id=pxstick,format=raw,readonly=on,file={spec.usb_stick}",
             "-device", "usb-storage,bus=xhci.0,drive=pxstick,removable=on",
         ]
+    for value in spec.smbios:
+        cmd += ["-smbios", value]
+    if qmp_sock:
+        cmd += ["-qmp", f"unix:{qmp_sock},server=on,wait=off"]
     if spec.no_reboot:
         cmd += ["-no-reboot"]
     return cmd
+
+
+class QmpError(Exception):
+    pass
+
+
+class Qmp:
+    """Minimal QMP client (one command at a time, events skipped)."""
+
+    def __init__(self, sock_path: str, connect_timeout: float = 30.0):
+        deadline = time.monotonic() + connect_timeout
+        while True:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                self.sock.connect(sock_path)
+                break
+            except OSError as e:
+                self.sock.close()
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"cannot connect to QMP socket: {e}")
+                time.sleep(0.25)
+        self.sock.settimeout(30)
+        self.rfile = self.sock.makefile("rb")
+        self._read()  # greeting
+        self.command("qmp_capabilities")
+
+    def _read(self) -> dict:
+        import json
+        while True:
+            line = self.rfile.readline()
+            if not line:
+                raise QmpError("QMP connection closed")
+            msg = json.loads(line)
+            if "event" not in msg:
+                return msg
+
+    def command(self, name: str, **args) -> object:
+        import json
+        req = {"execute": name}
+        if args:
+            req["arguments"] = args
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+        msg = self._read()
+        if "error" in msg:
+            raise QmpError(f"{name}: {msg['error']}")
+        return msg.get("return")
+
+    def close(self) -> None:
+        try:
+            self.rfile.close()
+            self.sock.close()
+        except OSError:
+            pass
+
+
+@dataclass
+class Screen:
+    """Summary of one QMP screendump (PPM, P6)."""
+    width: int
+    height: int
+    colors: int        # distinct colours in a sample of the pixels
+    lit: float         # share of sampled pixels that are not near-black
+
+    @staticmethod
+    def from_ppm(data: bytes) -> "Screen":
+        fields: list[bytes] = []
+        pos = 0
+        while len(fields) < 4:
+            while pos < len(data) and data[pos:pos + 1].isspace():
+                pos += 1
+            if data[pos:pos + 1] == b"#":
+                pos = data.index(b"\n", pos)
+                continue
+            end = pos
+            while end < len(data) and not data[end:end + 1].isspace():
+                end += 1
+            fields.append(data[pos:end])
+            pos = end
+        if fields[0] != b"P6" or fields[3] != b"255":
+            raise ValueError("not an 8-bit P6 PPM")
+        width, height = int(fields[1]), int(fields[2])
+        pixels = data[pos + 1:pos + 1 + width * height * 3]
+        if len(pixels) != width * height * 3:
+            raise ValueError("short PPM")
+        seen: set[bytes] = set()
+        lit = total = 0
+        # Every 7th pixel: an odd stride so text columns do not alias.
+        for i in range(0, len(pixels) - 2, 3 * 7):
+            px = pixels[i:i + 3]
+            seen.add(px)
+            total += 1
+            if max(px) > 24:
+                lit += 1
+        return Screen(width, height, len(seen), lit / max(total, 1))
+
+    def looks_like_ui(self) -> bool:
+        """A rendered Flutter UI, not firmware, shim or kernel text.
+
+        Firmware, MokManager and the kernel console draw a few flat colours
+        on black; the UI is antialiased and fills the screen.
+        """
+        return self.colors >= UI_MIN_COLORS and self.lit >= UI_MIN_LIT
+
+    def __str__(self) -> str:
+        return (f"{self.width}x{self.height}, {self.colors} colours, "
+                f"{self.lit:.0%} lit")
+
+
+# Thresholds for Screen.looks_like_ui (calibrated on the probe boot, whose
+# reference screendump is logged as "UI reference").
+UI_MIN_COLORS = 64
+UI_MIN_LIT = 0.30
+
+
+# --------------------------------------------------------------------------
+# Harness shell for the -kernel boots (the image masks debug-shell.service)
+# --------------------------------------------------------------------------
+
+HARNESS_SHELL_UNIT = """[Unit]
+Description=pyxisOS QEMU gate root shell on ttyS0 (gate boots only)
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+ConditionPathExists=/dev/ttyS0
+# Real root only: an initrd daemon-reload (e.g. after the emergency target
+# in a failed verity boot) would otherwise start it from /run in the initrd.
+ConditionPathExists=!/etc/initrd-release
+
+[Service]
+Environment=TERM=linux
+ExecStart=/bin/sh
+Restart=always
+RestartSec=0
+StandardInput=tty
+TTYPath=/dev/ttyS0
+TTYReset=yes
+TTYVHangup=yes
+KillMode=process
+IgnoreSIGPIPE=no
+KillSignal=SIGHUP
+"""
+HARNESS_STAGE_UNIT = """[Unit]
+Description=pyxisOS QEMU gate: hand the gate shell to the real root
+DefaultDependencies=no
+Before=initrd.target initrd-switch-root.target
+ConditionPathExists=/etc/initrd-release
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-tmpfiles --create /pxv-gate/stage.conf
+"""
+# /run survives switch-root; the real root's PID1 loads units from
+# /run/systemd/system when it re-executes.
+HARNESS_TMPFILES = """d /run/systemd/system/sysinit.target.wants 0755 root root -
+C /run/systemd/system/pxv-shell.service - - - - /pxv-gate/pxv-shell.service
+L /run/systemd/system/sysinit.target.wants/pxv-shell.service - - - - ../pxv-shell.service
+"""
+
+
+def cpio_newc(entries: list[tuple[str, int, bytes]]) -> bytes:
+    """An uncompressed newc archive of (path, mode, data) entries; symlink
+    data is the link target."""
+    out = bytearray()
+
+    def add(name: str, mode: int, data: bytes, ino: int) -> None:
+        nb = name.encode() + b"\0"
+        out.extend(b"070701" + b"".join(b"%08X" % v for v in (
+            ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nb), 0)))
+        out.extend(nb)
+        out.extend(b"\0" * (-len(out) % 4))
+        out.extend(data)
+        out.extend(b"\0" * (-len(out) % 4))
+
+    for ino, (name, mode, data) in enumerate(entries, start=1):
+        add(name, mode, data, ino)
+    add("TRAILER!!!", 0, b"", 0)
+    out.extend(b"\0" * (-len(out) % 512))
+    return bytes(out)
+
+
+def harness_initrd_archive() -> bytes:
+    d, f, l = 0o040755, 0o100644, 0o120777
+    return cpio_newc([
+        ("etc", d, b""),
+        ("etc/systemd", d, b""),
+        ("etc/systemd/system", d, b""),
+        ("etc/systemd/system/initrd.target.wants", d, b""),
+        ("etc/systemd/system/pxv-gate-stage.service", f,
+         HARNESS_STAGE_UNIT.encode()),
+        ("etc/systemd/system/initrd.target.wants/pxv-gate-stage.service", l,
+         b"../pxv-gate-stage.service"),
+        ("pxv-gate", d, b""),
+        ("pxv-gate/pxv-shell.service", f, HARNESS_SHELL_UNIT.encode()),
+        ("pxv-gate/stage.conf", f, HARNESS_TMPFILES.encode()),
+    ])
+
+
+def write_harness_initrd(shipped_initrd: str, dest: str) -> None:
+    """The shipped initrd followed by the harness archive.  The kernel
+    unpacks concatenated archives in order (compressed or not); zero
+    padding in between is skipped."""
+    with open(shipped_initrd, "rb") as src, open(dest, "wb") as out:
+        shutil.copyfileobj(src, out)
+        pad = -out.tell() % 4
+        out.write(b"\0" * pad + harness_initrd_archive())
 
 
 class VM:
@@ -714,13 +966,15 @@ class VM:
                  qemu_bin: str, qemu_log_prefix: str):
         self.spec = spec
         self.serial_sock = os.path.join(spec.workdir, f"serial-{tag}.sock")
+        self.qmp_sock = (os.path.join(spec.workdir, f"qmp-{tag}.sock")
+                         if spec.qmp else "")
         self.qemu_log = os.path.join(logdir, f"qemu-{qemu_log_prefix}.log")
         # Fresh NVRAM per boot: a reused vars file could carry boot entries
         # from a previous VM run.
         vars_copy = os.path.join(spec.workdir, f"ovmf-vars-{tag}.fd")
         shutil.copyfile(spec.ovmf_vars, vars_copy)
         run_spec = VMSpec(**{**spec.__dict__, "ovmf_vars": vars_copy})
-        cmd = [qemu_bin] + qemu_cmd(run_spec, self.serial_sock)
+        cmd = [qemu_bin] + qemu_cmd(run_spec, self.serial_sock, self.qmp_sock)
         log(f"  starting QEMU ({tag}): {os.path.basename(qemu_bin)} "
             f"machine=q35 accel={spec.accel} disk={os.path.basename(spec.image)}")
         self.log_fh = open(self.qemu_log, "wb")
@@ -729,16 +983,30 @@ class VM:
             env={**os.environ, "LANG": "C"},
         )
         self.console = SerialConsole(self.serial_sock)
+        self.qmp = Qmp(self.qmp_sock) if self.qmp_sock else None
         self.tag = tag
 
     def alive(self) -> bool:
         return self.proc.poll() is None
+
+    def screendump(self, path: str) -> "Screen | None":
+        """The guest display now, or None if QMP cannot provide it."""
+        if self.qmp is None or not self.alive():
+            return None
+        try:
+            self.qmp.command("screendump", filename=path)
+            with open(path, "rb") as f:
+                return Screen.from_ppm(f.read())
+        except (OSError, ValueError, QmpError):
+            return None
 
     def stop(self) -> None:
         try:
             self.console.close()
         except Exception:
             pass
+        if self.qmp is not None:
+            self.qmp.close()
         if self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -750,7 +1018,7 @@ class VM:
 
 
 DEBUG_SHELL_MARKER = re.compile(
-    rb"servicename=debug-shell\.service|sh-[0-9][0-9.]*# ")
+    rb"servicename=pxv-shell\.service|sh-[0-9][0-9.]*# ")
 PONG = re.compile(rb"[\r\n]PXV_PONG_READY")
 
 
@@ -928,6 +1196,9 @@ echo PXV_NFT_END
 timeout {egress_timeout} bash -c 'exec 3<>/dev/tcp/10.0.2.2/80' 2>/dev/null
 echo PXV_KV egress_rc=$?
 echo PXV_KV cmdline=$(cat /proc/cmdline | tr ' ' '|')
+echo PXV_KV debug_shell_unit=$(systemctl is-enabled debug-shell.service 2>/dev/null)/$(systemctl is-active debug-shell.service 2>/dev/null)
+echo PXV_KV ext_units=$(for u in systemd-sysext.service systemd-sysext.socket systemd-confext.service; do printf '%s,' "$(systemctl is-enabled $u 2>/dev/null)"; done)
+echo PXV_KV cred_imported=$([ -e /run/credentials/@system/pxv.gate.leak ] && echo yes || echo no)
 timeout 600 systemctl is-system-running --wait >/dev/null 2>&1
 sleep 10
 echo PXV_KV boot_state=$(systemctl is-system-running 2>/dev/null)
@@ -969,7 +1240,7 @@ EXPECTED_KV = STACK_KV + (
     "zram_module", "scratch_fstype", "scratch_opts", "tmp_opts", "vartmp_opts", "varlib_opts",
     "core_pattern", "suid_dumpable", "ulimit_c", "coredumpctl_present",
     "crash_rc", "coredump_dir", "route_rows", "route_rows_after",
-    "egress_rc", "cmdline",
+    "egress_rc", "cmdline", "debug_shell_unit", "ext_units", "cred_imported",
 )
 
 
@@ -1170,6 +1441,30 @@ def eval_runtime_tests(report: Report, kv: dict[str, str],
                    arg in running, "present" if arg in running else "MISSING")
 
 
+def eval_c2_probe(report: Report, kv: dict[str, str]) -> None:
+    """C2 checks measured in the probe boot (whose cmdline carries
+    systemd.debug_shell=ttyS0 and whose SMBIOS carries a credential)."""
+    group = "secureboot"
+    cmdline = kv.get("cmdline", "").split("|")
+    report.add(group, "debug shell masked despite systemd.debug_shell",
+               "LAW-04.1", kv.get("debug_shell_unit") == "masked/inactive",
+               f"debug-shell.service: {kv.get('debug_shell_unit')!r}")
+    ext = [v for v in kv.get("ext_units", "").split(",") if v]
+    report.add(group, "sysext/confext masked", "LAW-04.1",
+               len(ext) == 3 and all(v == "masked" for v in ext),
+               f"is-enabled: {ext}")
+    report.add(group, "credentials import disabled on the UKI cmdline",
+               "LAW-04.1", "systemd.import_credentials=no" in cmdline,
+               "systemd.import_credentials=no present"
+               if "systemd.import_credentials=no" in cmdline else
+               "systemd.import_credentials=no missing from /proc/cmdline")
+    report.add(group, "SMBIOS credential not imported", "LAW-04.1",
+               kv.get("cred_imported") == "no",
+               "io.systemd.credential:pxv.gate.leak absent from "
+               "/run/credentials/@system" if kv.get("cred_imported") == "no"
+               else "the SMBIOS credential reached /run/credentials/@system")
+
+
 def eval_stack_tests(report: Report, kv: dict[str, str],
                      allow_missing_ui: bool) -> None:
     """Test 6: the shipped kiosk stack runs (LAW-01, S1.1-S1.3)."""
@@ -1345,6 +1640,457 @@ def make_usb_stick(path: str) -> None:
 # Tamper test (test 5, LAW-04.3)
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# Test 8: Secure Boot chain (C2)
+# --------------------------------------------------------------------------
+
+# Pinned in scripts/build-image.sh too; bump both together.
+SHIMX64_SHA256 = "351e131d3c4a636704e9cae7d1296baf8a05beca9922cfebbfa48933c9bf1ad3"
+MMX64_SHA256 = "ed4442fa88cccba3a9e6a32d21a8f4c56bf5aab184f1fb9aadde8d3a9d04dc27"
+ENROLL_CER = "/ENROLL-pyxisOS-key.cer"
+# Everything the ESP may hold: shim (as the removable-media loader), the
+# UKI as shim's second stage, MokManager, and the certificate to enroll.
+# Anything else (a second loader, *.cred, *.addon.efi, *.sysext.raw) is a
+# hole: systemd-stub passes ESP extras to the initrd.
+ESP_EXPECTED = {
+    "/efi/boot/bootx64.efi", "/efi/boot/grubx64.efi", "/efi/boot/mmx64.efi",
+    ENROLL_CER.lower(),
+}
+# Plain-text marker files that no loader or stub executes or passes on.
+ESP_HARMLESS = {
+    "/loader/entries.srel",  # "type1": boot loader spec marker from bootctl
+}
+SHIM_LOCK_GUID = "605dab50-e046-4300-abb6-3dd810dd8b23"
+# Units that must be masked in the initrd as well as in the root (C2).
+C2_MASKED_UNITS = (
+    "debug-shell.service", "systemd-sysext.service",
+    "systemd-sysext-initrd.service", "systemd-sysext-sysroot.service",
+    "systemd-sysext.socket", "systemd-sysext@.service",
+    "systemd-confext.service", "systemd-confext-initrd.service",
+    "systemd-confext-sysroot.service",
+)
+SHIM_REFUSAL = re.compile(
+    rb"(?i)Verification failed|Security Violation|Access Denied|"
+    rb"start_image\(\) returned|Failed to load image")
+
+
+def esp_files(fat: "FatFs") -> list[tuple[str, int]]:
+    """Every file on the ESP as (path, size)."""
+    out: list[tuple[str, int]] = []
+
+    def walk(prefix: str, handle) -> None:
+        for e in fat._entries(handle):
+            if e["name"] in (".", ".."):
+                continue
+            path = f"{prefix}/{e['name']}"
+            if e["dir"]:
+                walk(path, fat._handle_for(e))
+            else:
+                out.append((path, e["size"]))
+
+    walk("", ("root",))
+    return out
+
+
+def _read_exact(stream, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            raise ValueError("truncated cpio archive")
+        buf += chunk
+    return bytes(buf)
+
+
+def _cpio_members(stream, want, found: dict, one_archive: bool) -> None:
+    """Walk newc archives on a stream (just one if one_archive, else all
+    concatenated ones to EOF); keep entries whose path want() accepts as
+    found[path] = (mode, data-if-symlink)."""
+    pending = b""
+    while True:
+        head = pending or stream.read(4)
+        pending = b""
+        if not head:
+            return
+        if head == b"\0\0\0\0":
+            continue  # padding between archives
+        head += _read_exact(stream, 110 - len(head))
+        if head[:6] != b"070701":
+            raise ValueError(f"not a newc cpio header: {head[:6]!r}")
+        fields = [int(head[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
+        mode, size, namesize = fields[1], fields[6], fields[11]
+        name = _read_exact(stream, namesize)[:-1].decode(errors="replace")
+        _read_exact(stream, -(110 + namesize) % 4)
+        if name == "TRAILER!!!":
+            if one_archive:
+                return
+            continue
+        name = name.lstrip("./") if name.startswith("./") else name.lstrip("/")
+        keep = want(name)
+        if keep and (mode & 0o170000) == 0o120000:
+            found[name] = (mode, _read_exact(stream, size))
+        else:
+            if keep:
+                found[name] = (mode, b"")
+            left = size
+            while left:
+                left -= len(_read_exact(stream, min(left, 1 << 20)))
+        _read_exact(stream, -size % 4)
+
+
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def zstd_frame_end(f, start: int) -> int:
+    """Offset just past the zstd frame at `start` (walks the block headers;
+    RFC 8878 section 3.1.1)."""
+    f.seek(start)
+    head = f.read(6)
+    if head[:4] != ZSTD_MAGIC:
+        raise ValueError("not a zstd frame")
+    fhd = head[4]
+    single_segment = (fhd >> 5) & 1
+    pos = start + 5 + (0 if single_segment else 1)
+    pos += (0, 1, 2, 4)[fhd & 3]                          # dictionary id
+    pos += ((1 if single_segment else 0), 2, 4, 8)[fhd >> 6]  # content size
+    while True:
+        f.seek(pos)
+        raw = f.read(3)
+        if len(raw) != 3:
+            raise ValueError("truncated zstd frame")
+        bh = int.from_bytes(raw, "little")
+        btype, bsize = (bh >> 1) & 3, bh >> 3
+        if btype == 3:
+            raise ValueError("reserved zstd block type")
+        pos += 3 + (1 if btype == 1 else bsize)
+        if bh & 1:
+            break
+    return pos + (4 if (fhd >> 2) & 1 else 0)
+
+
+def initrd_members(path: str, want) -> dict:
+    """Members of an initrd made of concatenated uncompressed and zstd newc
+    archives, later archives overriding earlier ones as in the kernel."""
+    found: dict = {}
+    with open(path, "rb", buffering=0) as f:
+        size = os.fstat(f.fileno()).st_size
+        while f.tell() < size:
+            here = f.tell()
+            magic = f.read(4)
+            if magic == b"\0\0\0\0":
+                continue
+            f.seek(here)
+            if magic == b"0707":
+                # Uncompressed (kernel modules, CPU microcode): in place.
+                _cpio_members(f, want, found, one_archive=True)
+                continue
+            if magic == ZSTD_MAGIC:
+                end = here
+                while True:  # consecutive frames form one stream
+                    end = zstd_frame_end(f, end)
+                    f.seek(end)
+                    if f.read(4) != ZSTD_MAGIC:
+                        break
+                f.seek(here)
+                compressed = f.read(end - here)
+                proc = subprocess.Popen(["zstd", "-dcq"], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE)
+
+                def feed() -> None:
+                    try:
+                        proc.stdin.write(compressed)
+                    finally:
+                        proc.stdin.close()
+                writer = threading.Thread(target=feed, daemon=True)
+                writer.start()
+                try:
+                    _cpio_members(proc.stdout, want, found, one_archive=False)
+                finally:
+                    proc.stdout.close()
+                    writer.join()
+                    if proc.wait() != 0:
+                        raise ValueError("zstd failed on an initrd segment")
+                f.seek(end)
+                continue
+            raise ValueError(f"unknown initrd segment magic {magic!r}")
+    return found
+
+
+def check_initrd_masks(report: Report, initrd_path: str) -> None:
+    group = "secureboot"
+    prefix = "etc/systemd/system/"
+    try:
+        members = initrd_members(
+            initrd_path, lambda n: n.startswith(prefix) and "/" not in n[len(prefix):])
+    except (OSError, ValueError) as e:
+        report.add(group, "initrd masks debug shell and extensions", "LAW-04.1",
+                   False, f"cannot read the UKI initrd: {e}")
+        return
+    bad = []
+    for unit in C2_MASKED_UNITS:
+        mode, target = members.get(prefix + unit, (0, b""))
+        if (mode & 0o170000) != 0o120000 or target != b"/dev/null":
+            bad.append(unit)
+    report.add(group, "initrd masks debug shell and extensions", "LAW-04.1",
+               not bad, "not masked: " + ", ".join(bad) if bad else
+               f"{len(C2_MASKED_UNITS)} units -> /dev/null in the UKI initrd")
+
+
+def check_esp_layout(report: Report, image: str, esp: Partition,
+                     uki_sha256: str, cert_out: str) -> bool:
+    """Static ESP checks; writes the enrollment certificate to cert_out.
+    Returns False if the boot tests cannot run."""
+    import hashlib
+    group = "secureboot"
+    with open(image, "rb") as f:
+        fat = FatFs(f, esp.offset)
+        files = esp_files(fat)
+        names = {p.lower(): p for p, _ in files}
+        extra = sorted(p for p, _ in files
+                       if p.lower() not in ESP_EXPECTED | ESP_HARMLESS)
+        missing = sorted(ESP_EXPECTED - set(names))
+        report.add(group, "ESP holds only shim, MokManager, UKI, .cer",
+                   "LAW-04.1", not extra and not missing,
+                   (f"unexpected: {extra} " if extra else "") +
+                   (f"missing: {missing}" if missing else "") or
+                   ", ".join(sorted(names.values())))
+        if missing:
+            return False
+        digest = {k: hashlib.sha256(fat.read_file(names[k])).hexdigest()
+                  for k in ("/efi/boot/bootx64.efi", "/efi/boot/mmx64.efi",
+                            "/efi/boot/grubx64.efi")}
+        cert = fat.read_file(names[ENROLL_CER.lower()])
+    report.add(group, "BOOTX64.EFI is the pinned Microsoft-signed shim",
+               "LAW-04.1", digest["/efi/boot/bootx64.efi"] == SHIMX64_SHA256,
+               f"sha256 {digest['/efi/boot/bootx64.efi']}")
+    report.add(group, "mmx64.efi is the pinned MokManager", "LAW-04.1",
+               digest["/efi/boot/mmx64.efi"] == MMX64_SHA256,
+               f"sha256 {digest['/efi/boot/mmx64.efi']}")
+    report.add(group, "shim's second stage is the tested UKI", "LAW-04.1",
+               digest["/efi/boot/grubx64.efi"] == uki_sha256,
+               "EFI/BOOT/grubx64.efi = the UKI the probe boot measured"
+               if digest["/efi/boot/grubx64.efi"] == uki_sha256 else
+               "the ESP's UKI differs from the one the probe boot used")
+    with open(cert_out, "wb") as f:
+        f.write(cert)
+    proc = subprocess.run(
+        ["openssl", "x509", "-inform", "DER", "-in", cert_out, "-noout",
+         "-subject", "-fingerprint", "-sha256"],
+        capture_output=True, text=True)
+    report.add(group, "ESP certificate is a valid X.509 certificate",
+               "LAW-04.1", proc.returncode == 0,
+               " ".join(proc.stdout.split()) or proc.stderr.strip())
+    return proc.returncode == 0
+
+
+def make_sb_vars(virt_fw_vars: str, template: str, dest: str, cert: str,
+                 microsoft_db: str, cert_in_db: bool = False) -> None:
+    """An OVMF varstore like a PC with factory Microsoft keys (db profile
+    `microsoft_db`), the pyxisOS certificate enrolled through MokManager,
+    and Secure Boot enforced."""
+    cmd = [virt_fw_vars, "--input", template, "--output", dest,
+           "--enroll-microsoft", "--microsoft-db", microsoft_db,
+           "--add-mok", SHIM_LOCK_GUID, cert, "--secure-boot"]
+    if cert_in_db:
+        cmd += ["--add-db", SHIM_LOCK_GUID, cert]
+    subprocess.run(cmd, check=True, capture_output=True)
+
+
+def strip_and_resign(src: bytes, key: str, cert: str, sbsign: str,
+                     workdir: str) -> bytes:
+    """The PE with its Authenticode signatures removed, then signed by
+    key/cert (a key that is not the pyxisOS key)."""
+    pe = bytearray(src)
+    e_lfanew = struct.unpack_from("<I", pe, 0x3C)[0]
+    opt = e_lfanew + 4 + 20
+    magic = struct.unpack_from("<H", pe, opt)[0]
+    ddir = opt + (112 if magic == 0x20B else 96)
+    sec = ddir + 4 * 8
+    off, size = struct.unpack_from("<II", pe, sec)
+    if off:
+        if off + size != len(pe):
+            raise ValueError("certificate table is not at the end of the PE")
+        del pe[off:]
+        struct.pack_into("<II", pe, sec, 0, 0)
+    unsigned = os.path.join(workdir, "uki-unsigned.efi")
+    signed = os.path.join(workdir, "uki-other-key.efi")
+    with open(unsigned, "wb") as f:
+        f.write(pe)
+    subprocess.run([sbsign, "sign", f"--private-key={key}",
+                    f"--certificate={cert}", f"--output={signed}", unsigned],
+                   check=True, capture_output=True)
+    with open(signed, "rb") as f:
+        out = f.read()
+    os.unlink(unsigned)
+    os.unlink(signed)
+    return out
+
+
+def watch_for_ui(vm: "VM", timeout: float, shots: str,
+                 stop_on: "re.Pattern | None" = None) -> tuple[bool, str]:
+    """Poll screendumps until two in a row look like the UI.
+    Returns (reached, last screen description)."""
+    deadline = time.monotonic() + timeout
+    streak, last, n = 0, "no screendump", 0
+    while time.monotonic() < deadline and vm.alive():
+        n += 1
+        scr = vm.screendump(f"{shots}-{n % 2}.ppm")
+        if scr is not None:
+            last = str(scr)
+            streak = streak + 1 if scr.looks_like_ui() else 0
+            if streak >= 2:
+                shutil.copyfile(f"{shots}-{n % 2}.ppm", f"{shots}-ui.ppm")
+                return True, last
+        if stop_on is not None and stop_on.search(vm.console.clean()):
+            # Give a refused boot a moment, then keep watching the screen
+            # for the rest of a short window only.
+            deadline = min(deadline, time.monotonic() + 45)
+            stop_on = None
+        time.sleep(4)
+    return False, last
+
+
+def run_sb_boot(report: Report, spec: VMSpec, qemu_bin: str, logdir: str,
+                tag: str, name: str, timeout: float, expect_ui: bool,
+                serial_check) -> None:
+    group = "secureboot"
+    vm = None
+    try:
+        try:
+            vm = VM(spec, tag, logdir, qemu_bin, tag)
+        except (TimeoutError, OSError) as e:
+            report.add(group, name, "LAW-04.1", False,
+                       f"QEMU did not start: {e}")
+            return
+        reached, last = watch_for_ui(
+            vm, timeout, os.path.join(logdir, f"screen-{tag}"),
+            stop_on=None if expect_ui else SHIM_REFUSAL)
+        serial = vm.console.clean()
+        ok_serial, serial_detail = serial_check(serial)
+        ok = (reached == expect_ui) and ok_serial
+        what = "reached the UI" if reached else f"no UI ({last})"
+        report.add(group, name, "LAW-04.1", ok, f"{what}; {serial_detail}")
+    finally:
+        if vm is not None:
+            try:
+                with open(os.path.join(logdir, f"{tag}-serial.log"), "wb") as f:
+                    f.write(vm.console.raw())
+            except Exception:
+                pass
+            vm.stop()
+
+
+def run_secureboot_tests(report: Report, base_spec: VMSpec, qemu_bin: str,
+                         logdir: str, artifacts: str, image: str,
+                         esp: Partition, uki_file: str, timeout: float,
+                         virt_fw_vars: str, ovmf_secboot: str) -> None:
+    import hashlib
+    group = "secureboot"
+    with open(uki_file, "rb") as f:
+        uki_sha = hashlib.sha256(f.read()).hexdigest()
+    cert = os.path.join(artifacts, "pyxisos.cer")
+    if not check_esp_layout(report, image, esp, uki_sha, cert):
+        return
+    sbsign = shutil.which("systemd-sbsign") or "/usr/lib/systemd/systemd-sbsign"
+    for tool, what in ((virt_fw_vars, "virt-fw-vars (virt-firmware)"),
+                       (ovmf_secboot, "OVMF_CODE.secboot"),
+                       (sbsign, "systemd-sbsign")):
+        if not tool or not os.path.exists(tool):
+            report.add(group, "Secure Boot boots can run", "LAW-04.1", False,
+                       f"{what} not found")
+            return
+    sb_spec = VMSpec(**{**base_spec.__dict__, "kernel": "", "initrd": "",
+                        "append": "", "ovmf_code": ovmf_secboot,
+                        "secure_boot": True, "snapshot": True, "qmp": True,
+                        "netdev_user": False, "usb_stick": "", "smbios": ()})
+
+    def no_refusal(serial: bytes) -> tuple[bool, str]:
+        m = SHIM_REFUSAL.search(serial)
+        return (m is None, "no verification error on the firmware console"
+                if m is None else f"firmware console: {m.group(0)!r}")
+
+    def refused(serial: bytes) -> tuple[bool, str]:
+        m = SHIM_REFUSAL.search(serial)
+        return (m is not None, f"shim refused it: {m.group(0)!r}"
+                if m is not None else "no refusal message on the console")
+
+    # 8a/8b: factory keys of older (2011 CA) and newer (2023 CA only) PCs.
+    for profile, label in (("uefi11", "Microsoft UEFI CA 2011"),
+                           ("uefi23", "Microsoft UEFI CA 2023 only")):
+        vars_fd = os.path.join(artifacts, f"sb-vars-{profile}.fd")
+        try:
+            make_sb_vars(virt_fw_vars, base_spec.ovmf_vars, vars_fd, cert,
+                         profile)
+        except subprocess.CalledProcessError as e:
+            report.add(group, "Secure Boot varstore built", "LAW-04.1", False,
+                       (e.stderr or b"").decode(errors="replace")[-300:])
+            return
+        log(f"  Secure Boot boot from disk, db: {label}, pyxisOS key in MOK")
+        run_sb_boot(report, VMSpec(**{**sb_spec.__dict__,
+                                      "ovmf_vars": vars_fd}),
+                    qemu_bin, logdir, f"sb-{profile}",
+                    f"firmware -> shim -> UKI boots to the UI ({label})",
+                    timeout, True, no_refusal)
+
+    # 8c: the same chain with the UKI re-signed by a key that is not enrolled.
+    log("  Secure Boot boot of a copy whose UKI is signed with another key")
+    other_key = os.path.join(artifacts, "other.key")
+    other_crt = os.path.join(artifacts, "other.crt")
+    subprocess.run(["openssl", "req", "-new", "-x509", "-newkey", "rsa:2048",
+                    "-nodes", "-days", "1", "-subj", "/CN=pyxisOS gate impostor",
+                    "-keyout", other_key, "-out", other_crt],
+                   check=True, capture_output=True)
+    with open(image, "rb") as f:
+        uki = FatFs(f, esp.offset).read_file("/EFI/BOOT/grubx64.efi")
+    forged = os.path.join(artifacts, "grubx64-other-key.efi")
+    with open(forged, "wb") as f:
+        f.write(strip_and_resign(uki, other_key, other_crt, sbsign, artifacts))
+    del uki
+    forged_img = os.path.join(artifacts, "other-key.raw")
+    subprocess.run(["cp", "--reflink=auto", "--", image, forged_img], check=True)
+    subprocess.run(["mcopy", "-o", "-i", f"{forged_img}@@{esp.offset}",
+                    forged, "::/EFI/BOOT/grubx64.efi"], check=True,
+                   env={**os.environ, "MTOOLS_SKIP_CHECK": "1"})
+    os.unlink(forged)
+    vars_fd = os.path.join(artifacts, "sb-vars-uefi11.fd")
+    run_sb_boot(report, VMSpec(**{**sb_spec.__dict__, "image": forged_img,
+                                  "ovmf_vars": vars_fd}),
+                qemu_bin, logdir, "sb-other-key",
+                "UKI signed with another key is refused", min(timeout, 180),
+                False, refused)
+    os.unlink(forged_img)
+
+    # 8d: an appended command line must be ignored under Secure Boot. OVMF
+    # verifies a -kernel image against db only (no shim), so this boot also
+    # puts the pyxisOS certificate in db.
+    vars_fd = os.path.join(artifacts, "sb-vars-db.fd")
+    make_sb_vars(virt_fw_vars, base_spec.ovmf_vars, vars_fd, cert, "uefi11",
+                 cert_in_db=True)
+
+    # The image's own boot reaches ttyS0 late (see M7), so an honoured
+    # console=ttyS0 shows up as kernel output from the first second.
+    early_console = re.compile(
+        rb"Command line: |Linux version |\[\s*0\.[0-9]{6}\]")
+
+    def no_kernel_console(serial: bytes) -> tuple[bool, str]:
+        shell = SHELL_MARKERS.search(serial) or DEBUG_SHELL_MARKER.search(serial)
+        early = early_console.search(serial)
+        if shell:
+            return False, "a shell appeared on ttyS0"
+        if early:
+            return False, ("console=ttyS0 from the appended cmdline took "
+                           f"effect: {early.group(0)!r}")
+        return True, "no early kernel console and no shell on ttyS0"
+
+    log("  Secure Boot -kernel boot of the signed UKI with an appended "
+        "console + debug shell cmdline")
+    run_sb_boot(report, VMSpec(**{**sb_spec.__dict__, "kernel": uki_file,
+                                  "append": APPEND_ARGS, "ovmf_vars": vars_fd}),
+                qemu_bin, logdir, "sb-cmdline",
+                "appended cmdline is ignored under Secure Boot", timeout,
+                True, no_kernel_console)
+
+
 SHELL_MARKERS = re.compile(
     rb"[\r\n](?:"
     rb"dracut:\/?# |\(initramfs\)[\$#] |\(ramfs\)[\$#] |"
@@ -1359,7 +2105,7 @@ SHELL_MARKERS = re.compile(
 # Userspace reached: the debug shell (or any getty/graphical target) only
 # exists after switch_root succeeded, i.e. after verity let the boot through.
 USERSPACE_MARKERS = re.compile(
-    rb"servicename=debug-shell\.service|"
+    rb"servicename=(?:debug|pxv)-shell\.service|"
     rb"Reached target Multi-User System|"
     rb"Welcome to |"
     rb"Starting pyxisOS kiosk UI"
@@ -1809,7 +2555,8 @@ def run_self_test() -> int:
 # --------------------------------------------------------------------------
 
 
-ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack", "panic")
+ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack", "panic",
+             "secureboot")
 
 
 def discover_image(explicit: str, repo: str) -> str:
@@ -1849,6 +2596,11 @@ def main() -> int:
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     parser.add_argument("--ovmf-code", help="OVMF code flash image")
     parser.add_argument("--ovmf-vars", help="OVMF vars flash image (template)")
+    parser.add_argument("--ovmf-secboot-code",
+                        help="Secure Boot OVMF code flash image (test 8)")
+    parser.add_argument("--virt-fw-vars",
+                        help="virt-fw-vars from virt-firmware (test 8; default: "
+                             "PATH, then build/cache/virt-firmware/bin)")
     parser.add_argument("--workdir", default=os.path.join(repo, ".verify-work"))
     parser.add_argument("--accel", choices=("auto", "kvm", "tcg"), default="auto")
     parser.add_argument("--memory", type=int, default=4096, help="guest MiB "
@@ -2000,6 +2752,14 @@ def main() -> int:
         f.write(secs[".linux"])
     with open(initrd_path, "wb") as f:
         f.write(secs[".initrd"])
+    # The -kernel boots get the harness shell from an appended archive.
+    harness_initrd = os.path.join(artifacts, "uki-harness.initrd")
+    write_harness_initrd(initrd_path, harness_initrd)
+    uki_file = ""
+    if "secureboot" in tests:
+        uki_file = os.path.join(artifacts, "uki.efi")
+        with open(uki_file, "wb") as f:
+            f.write(uki)
 
     # The UKI and its sections (~0.5-1 GiB together) are no longer needed;
     # drop them before QEMU maps gigabytes of guest RAM, or the host OOM
@@ -2049,7 +2809,7 @@ def main() -> int:
     log(f"probe cmdline: {append}")
 
     base_spec = VMSpec(
-        image=image, kernel=kernel_path, initrd=initrd_path, append=append,
+        image=image, kernel=kernel_path, initrd=harness_initrd, append=append,
         ovmf_code=ovmf_code, ovmf_vars=ovmf_vars, workdir=workdir,
         accel=accel, cpu=cpu, memory_mb=opts.memory, smp=opts.smp,
         netdev_user=False, no_reboot=False,
@@ -2073,9 +2833,12 @@ def main() -> int:
     if runtime_tests:
         log("")
         log("probe boot (OVMF + shipped kernel/initrd/cmdline + debug shell):")
+        # The SMBIOS credential must not be imported (C2).
         spec = VMSpec(**{**base_spec.__dict__,
                          "netdev_user": "nft" in tests,
-                         "usb_stick": usb_stick})
+                         "usb_stick": usb_stick, "qmp": True,
+                         "smbios": ("type=11,value=io.systemd.credential:"
+                                    "pxv.gate.leak=1",)})
         vm = None
         try:
             try:
@@ -2121,6 +2884,11 @@ def main() -> int:
                     missing = [k for k in expected_kv if k not in kv]
                     if not missing:
                         log(f"  probe done: {len(kv)} measurements collected")
+                        scr = vm.screendump(os.path.join(logdir, "screen-probe.ppm"))
+                        report.info("boot", "UI reference screendump", "C2",
+                                    f"{scr} (looks like the UI: "
+                                    f"{scr.looks_like_ui()})" if scr else
+                                    "no screendump")
                         break
                     attempt += 1
                     if attempt > 1:
@@ -2146,6 +2914,8 @@ def main() -> int:
                        "LAW-07.3", True, "debug shell answered on ttyS0")
             eval_runtime_tests(report, kv, ruleset, cdb,
                                kv.get("cmdline", "").replace("|", " "))
+            if "secureboot" in tests:
+                eval_c2_probe(report, kv)
             if "stack" in tests:
                 if opts.mask_services:
                     report.info("stack", "kiosk stack checks skipped",
@@ -2184,6 +2954,21 @@ def main() -> int:
             run_tamper_boot(report, spec, qemu_bin, logdir, tamper_timeout)
     else:
         log("tamper test skipped (--tests selection excludes it)")
+
+    # ---- Secure Boot chain (test 8) --------------------------------------
+    if "secureboot" in tests:
+        log("")
+        log("Secure Boot chain (C2):")
+        check_initrd_masks(report, initrd_path)
+        ovmf_secboot = opts.ovmf_secboot_code or next(
+            (p for p in OVMF_SECBOOT_CODE_CANDIDATES if os.path.exists(p)), "")
+        vfv = opts.virt_fw_vars or shutil.which("virt-fw-vars") or os.path.join(
+            repo, "build", "cache", "virt-firmware", "bin", "virt-fw-vars")
+        run_secureboot_tests(report, base_spec, qemu_bin, logdir, artifacts,
+                             image, esp, uki_file, boot_timeout, vfv,
+                             ovmf_secboot)
+    else:
+        log("Secure Boot tests skipped (--tests selection excludes them)")
 
     # ---- cleanup ----------------------------------------------------------
     if not opts.keep:
