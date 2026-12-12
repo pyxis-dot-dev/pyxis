@@ -48,10 +48,11 @@ Every commit to `pyxisOS` (system daemon, initramfs hooks, `mkosi` image definit
 ---
 
 ## LAW-04: Immutable Root & Verified Boot Chain
-1. **Signed UKI:** The kernel, initramfs, and hardened command line MUST be packaged into a Unified Kernel Image (`.efi`) signed with owner-controlled UEFI Secure Boot keys.
+1. **Signed UKI:** The kernel, initramfs, and hardened command line MUST be packaged into a Unified Kernel Image (`.efi`) signed with the owner-controlled pyxisOS signing key. So that pyxisOS boots on PCs with factory Secure Boot settings, the UKI is started by Microsoft-signed `shim`, which MUST verify the UKI against the pyxisOS certificate enrolled once per PC in shim's MOK list. Nothing unsigned may be started after shim, and the signing key MUST never be stored in the repository or the image.
 2. **Read-Only Verified Root:** The root filesystem MUST be immutable (`EROFS` or `SquashFS`) protected by a `dm-verity` Merkle root hash embedded in the signed UKI.
 3. **Fail-Closed Verification:** Any `dm-verity` block mismatch MUST immediately panic or halt boot. Writable root overlays or emergency debug shells on verification failure are forbidden.
 4. **LiveUSB Detach (`toram`):** LiveUSB boots MUST copy and verify the root image into RAM before mounting userspace and unmount the physical USB boot partition so the stick can be removed post-boot. Removing the boot medium after `toram` completes is normal operation and MUST NOT by itself trigger panic lock (see `LAW-05.3`).
+5. **Supported Firmware:** pyxisOS supports x86-64 PCs with UEFI firmware only. Legacy-BIOS-only PCs (no UEFI, roughly pre-2012) are not supported: they cannot anchor verified boot, and the image MUST NOT ship a BIOS boot path. On UEFI PCs with Secure Boot disabled, pyxisOS still boots, but MUST tell the user before the unlock screen that this PC did not verify the image.
 
 ---
 

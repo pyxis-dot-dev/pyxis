@@ -162,14 +162,25 @@ and the QEMU gate stops masking them.
 - [ ] **C2. Verified boot is not anchored.** The UKI is unsigned (the gate
   itself logs this), the cmdline can be edited, and `debug-shell.service` is not
   masked (`mkosi.postinst:38`).
-  *Fix:* `SecureBoot=yes` with owner keys; boot the UKI directly
-  (`Bootloader=uki`, or a loader with `editor no`); mask `debug-shell.service` in
-  both the image and the initrd; the debug shell lives only in the S1.4 test
-  profile.
-  *Decide first:* owner-controlled keys versus "LiveUSB that boots any laptop"
-  (shim+MOK, or key enrolment per machine).
-  *Done when:* the gate boots via firmware → UKI (no `-kernel`), Secure Boot is
-  enforced in OVMF, and an appended `systemd.debug_shell` is ignored.
+  *Fix (decided, see "Decisions"):* sign the UKI with the pyxisOS key
+  (`SecureBoot=yes`, key path from the environment, never in the repo); boot
+  Microsoft-signed `shim` → UKI with no editable menu (`ShimBootloader=signed`;
+  put the certificate's `.cer` on the ESP for MokManager's "enroll from
+  disk"); mask `debug-shell.service` in both the image and the initrd; the
+  debug shell lives only in the S1.4 test profile; UEFI only, no BIOS boot
+  path (LAW-04.5); show a "this PC did not verify pyxisOS" notice when Secure
+  Boot is off.
+  *Done when:* the gate boots via firmware → shim → UKI (no `-kernel`) with
+  Microsoft keys and the pyxisOS MOK enrolled in OVMF and Secure Boot
+  enforced; a UKI signed with another key is refused; an appended
+  `systemd.debug_shell` is ignored.
+- [ ] **C4. Detect a replaced stick (anti-evil-maid).** With factory Secure
+  Boot keys, any Microsoft-signed boot chain boots, so a stick swapped for a
+  look-alike system could phish the vault passphrase. Seal a user-chosen
+  phrase in the PC's TPM to the genuine pyxisOS boot (systemd signed PCR
+  policy, so signed updates keep working) and show it before the unlock
+  screen. Needs a home for the sealed blob that respects LAW-03.6. Also
+  works on PCs with Secure Boot off.
 - [ ] **C3. LiveUSB boot de-authorizes its own root device.**
   `rules.conf:6` blocks class 08 and `PresentDevicePolicy=apply-policy`
   (`usbguard-daemon.conf:12`) applies it to the boot stick; `toram` (LAW-04.4) is
@@ -344,7 +355,22 @@ and the QEMU gate stops masking them.
 
 ## Decisions still needed
 
-- **Secure Boot keys vs. boot-anywhere LiveUSB** (blocks C2).
+- ~~Secure Boot keys vs. boot-anywhere LiveUSB~~ **Decided 2026-12-12:**
+  pyxisOS should boot on most PCs with their factory settings, run by
+  someone who is an admin of that PC's installed OS but is not expected to
+  change firmware settings. Boot chain: Microsoft-signed `shim` → UKI signed
+  with the pyxisOS key; each PC with Secure Boot on enrolls the pyxisOS
+  certificate once in shim's MOK screen; PCs with Secure Boot off boot
+  without it and get a "not verified" warning. Legacy-BIOS-only PCs are not
+  supported (LAW-04.5). Key: RSA 2048 / SHA-256, created 2026-12-12, kept
+  outside the repo (owner moves it to secure storage); certificate SHA-256
+  `86:86:9A:D4:…:53:74:BC:A3`. Known limit: with factory keys a PC trusts
+  every Microsoft-signed boot chain, so Secure Boot cannot stop a stick from
+  being *replaced* by a look-alike system; that needs the TPM "genuine
+  pyxisOS" secret (new item C4) and keeping the stick in your possession.
+  If pyxisOS is shared widely, consider a Microsoft-signed shim with the
+  pyxisOS certificate built in (shim review + EV code-signing certificate),
+  which removes the per-PC enrollment step.
 - **Wi-Fi decision:** nothing in the app needs the network today, and
   `nftables` drops all egress anyway. Recommendation: delete `wifi.rs`, iwd,
   cfg80211/mac80211 and the Wi-Fi firmware until a feature needs them. That
