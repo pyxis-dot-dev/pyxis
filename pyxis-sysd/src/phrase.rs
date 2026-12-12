@@ -6,24 +6,32 @@
 //! from the read-only mount and asks systemd's varlink Credentials service to
 //! unseal them: no `systemd-creds` process is spawned (AGENTS rule 3). Only
 //! the genuine pyxisOS boot on the PC that sealed a file can unseal it.
+//!
+//! Saving (LAW-00.5) seals through varlink `Encrypt` and writes the file only
+//! into a live `LAW-03.4` exposure, `/run/pyxis/vaults/<uuid>/pyxisos-phrase`.
+//! "This PC's file" is whichever file unseals here: saving replaces those, so
+//! no PC identifier is ever written to the stick.
 
 use std::{
     fmt,
-    fs::{self, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
-    os::unix::{fs::OpenOptionsExt, net::UnixStream},
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use nix::fcntl::OFlag;
-use serde::{Serialize, Serializer};
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
 use crate::{
     devices::valid_component,
     error::{Error, ErrorCode, Result},
+    exposure::VAULT_ROOT,
 };
 
 const CREDENTIALS_SOCKET: &str = "/run/systemd/io.systemd.Credentials";
@@ -36,11 +44,21 @@ const CREDENTIAL_NAME: &str = "pyxisos-phrase";
 const MAX_FILES: usize = 32;
 const MAX_FILE_BYTES: u64 = 16 * 1024;
 const MAX_PHRASE_CHARS: usize = 128;
+/// Varlink buffers are allocated once at this size and never grow.
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BYTES: usize = 32 * 1024;
 /// Unsealing takes a few TPM round trips; a stuck TPM must not hang sysd.
 const VARLINK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The unsealed phrase. Zeroized on drop; never printed.
+/// A phrase: unsealed for the UI, or sent by the UI to be sealed. Zeroized
+/// on drop; never printed.
 pub struct Phrase(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for Phrase {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|text| Self(Zeroizing::new(text)))
+    }
+}
 
 impl fmt::Debug for Phrase {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -116,8 +134,12 @@ fn sealed_files(uuid: &str, directory: &str) -> Result<Vec<PathBuf>> {
     if !is_real_directory(&Path::new(MOUNT_ROOT).join(uuid)) || !is_real_directory(&vault) {
         return Err(Error::new(ErrorCode::NotFound, "vault directory not found"));
     }
-    let phrases = vault.join(PHRASE_DIRECTORY);
-    match fs::symlink_metadata(&phrases) {
+    list_sealed(&vault.join(PHRASE_DIRECTORY))
+}
+
+/// The `<16 hex>.cred` regular files in `phrases`; none if it does not exist.
+fn list_sealed(phrases: &Path) -> Result<Vec<PathBuf>> {
+    match fs::symlink_metadata(phrases) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(Error::io("cannot inspect the phrase directory")),
         Ok(metadata) if !metadata.file_type().is_dir() => {
@@ -126,7 +148,7 @@ fn sealed_files(uuid: &str, directory: &str) -> Result<Vec<PathBuf>> {
         Ok(_) => {}
     }
     let mut files = Vec::new();
-    for entry in fs::read_dir(&phrases).map_err(|_| Error::io("cannot list phrase files"))? {
+    for entry in fs::read_dir(phrases).map_err(|_| Error::io("cannot list phrase files"))? {
         let entry = entry.map_err(|_| Error::io("cannot list phrase files"))?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -206,56 +228,148 @@ fn decode_base64(text: &str) -> Option<Zeroizing<Vec<u8>>> {
     Some(out)
 }
 
-/// One varlink call on systemd's Credentials socket. `Err` carries the
-/// varlink error name (for the journal; it names no secret).
-fn varlink_decrypt(blob: &str) -> std::result::Result<Zeroizing<String>, String> {
+/// One varlink call on systemd's Credentials socket. `request` is the
+/// encoded call (it may hold the phrase); the reply comes back in a
+/// zeroizing buffer. `Err` carries a reason for the journal, never a secret.
+fn varlink_call(request: &[u8]) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
     let mut stream =
         UnixStream::connect(CREDENTIALS_SOCKET).map_err(|_| "connect failed".to_owned())?;
     stream
         .set_read_timeout(Some(VARLINK_TIMEOUT))
         .and_then(|()| stream.set_write_timeout(Some(VARLINK_TIMEOUT)))
         .map_err(|_| "socket setup failed".to_owned())?;
-    let request = json!({
-        "method": "io.systemd.Credentials.Decrypt",
-        "parameters": {
-            "name": CREDENTIAL_NAME,
-            "blob": blob,
-            "scope": "system",
-            "allowNull": false,
-        },
-    });
-    let mut message = serde_json::to_vec(&request).map_err(|_| "encode failed".to_owned())?;
-    message.push(0);
     stream
-        .write_all(&message)
+        .write_all(request)
+        .and_then(|()| stream.write_all(&[0]))
         .map_err(|_| "write failed".to_owned())?;
-    // The reply holds the phrase in Base64: keep every copy zeroizing.
-    let mut reply = Zeroizing::new(Vec::new());
+    // Fixed capacity: the reply never reallocates, so no copy escapes.
+    let mut reply = Zeroizing::new(Vec::with_capacity(MAX_REPLY_BYTES));
     let mut byte = [0u8; 1];
     loop {
         stream
             .read_exact(&mut byte)
             .map_err(|_| "read failed".to_owned())?;
         if byte[0] == 0 {
-            break;
+            return Ok(reply);
         }
-        if reply.len() >= 64 * 1024 {
+        if reply.len() >= MAX_REPLY_BYTES {
             return Err("reply too large".to_owned());
         }
         reply.push(byte[0]);
     }
-    let reply: Value = serde_json::from_slice(&reply).map_err(|_| "bad reply".to_owned())?;
-    if let Some(error) = reply.get("error").and_then(Value::as_str) {
+}
+
+/// A varlink reply. Fields borrow from the zeroizing reply buffer, so the
+/// unsealed phrase is never copied into an ordinary `String`.
+#[derive(Deserialize)]
+struct VarlinkReply<'a> {
+    #[serde(borrow, default)]
+    error: Option<&'a str>,
+    #[serde(borrow, default)]
+    parameters: Option<VarlinkParameters<'a>>,
+}
+
+#[derive(Deserialize)]
+struct VarlinkParameters<'a> {
+    #[serde(borrow, default)]
+    data: Option<&'a str>,
+    #[serde(borrow, default)]
+    blob: Option<&'a str>,
+}
+
+fn parse_reply(reply: &[u8]) -> std::result::Result<VarlinkParameters<'_>, String> {
+    let reply: VarlinkReply<'_> =
+        serde_json::from_slice(reply).map_err(|_| "bad reply".to_owned())?;
+    if let Some(error) = reply.error {
         return Err(error.chars().take(96).collect());
     }
-    let data = reply
-        .get("parameters")
-        .and_then(|parameters| parameters.get("data"))
-        .and_then(Value::as_str)
+    reply
+        .parameters
+        .ok_or_else(|| "reply without parameters".to_owned())
+}
+
+#[derive(Serialize)]
+struct VarlinkRequest<P: Serialize> {
+    method: &'static str,
+    parameters: P,
+}
+
+fn encode_request<P: Serialize>(
+    method: &'static str,
+    parameters: P,
+) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
+    // Fixed capacity, as above: the request may hold the phrase.
+    let mut request = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_BYTES));
+    let call = VarlinkRequest { method, parameters };
+    serde_json::to_writer(&mut *request, &call).map_err(|_| "encode failed".to_owned())?;
+    if request.len() > MAX_REQUEST_BYTES {
+        return Err("request too large".to_owned());
+    }
+    Ok(request)
+}
+
+fn varlink_decrypt(blob: &str) -> std::result::Result<Zeroizing<String>, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Decrypt<'a> {
+        name: &'static str,
+        blob: &'a str,
+        scope: &'static str,
+        allow_null: bool,
+    }
+    let request = encode_request(
+        "io.systemd.Credentials.Decrypt",
+        Decrypt {
+            name: CREDENTIAL_NAME,
+            blob,
+            scope: "system",
+            allow_null: false,
+        },
+    )?;
+    let reply = varlink_call(&request)?;
+    let data = parse_reply(&reply)?
+        .data
         .ok_or_else(|| "reply without data".to_owned())?;
     let bytes = decode_base64(data).ok_or_else(|| "bad Base64".to_owned())?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "phrase is not UTF-8".to_owned())?;
     Ok(Zeroizing::new(text.to_owned()))
+}
+
+/// Seal `text` to this PC's TPM: the signed PCR 11 policy from the UKI's
+/// `.pcrpkey`, plus PCR 7 from the `systemd-creds@` drop-in, no host key.
+fn varlink_encrypt(text: &str) -> std::result::Result<String, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Encrypt<'a> {
+        name: &'static str,
+        text: &'a str,
+        scope: &'static str,
+        with_key: &'static str,
+    }
+    let request = encode_request(
+        "io.systemd.Credentials.Encrypt",
+        Encrypt {
+            name: CREDENTIAL_NAME,
+            text,
+            scope: "system",
+            with_key: "tpm2_with_public_key",
+        },
+    )?;
+    let reply = varlink_call(&request)?;
+    let blob = parse_reply(&reply)?
+        .blob
+        .ok_or_else(|| "reply without blob".to_owned())?;
+    if blob.is_empty() || blob.len() as u64 >= MAX_FILE_BYTES || !blob.bytes().all(is_base64_byte) {
+        return Err("sealed blob is not Base64 of a sane size".to_owned());
+    }
+    Ok(blob.to_owned())
+}
+
+/// The phrase sealed in `path`, if this PC's genuine boot can unseal it.
+/// `Err` only says why not, for the journal.
+fn unseal_file(path: &Path) -> std::result::Result<Zeroizing<String>, String> {
+    let blob = read_sealed_file(path).map_err(|error| error.message.to_owned())?;
+    varlink_decrypt(&blob)
 }
 
 fn show_blocking(uuid: &str, directory: &str) -> Result<(PhraseState, Option<Phrase>)> {
@@ -270,10 +384,7 @@ fn show_blocking(uuid: &str, directory: &str) -> Result<(PhraseState, Option<Phr
         return Ok((PhraseState::NoTpm, None));
     }
     for path in files {
-        let Ok(blob) = read_sealed_file(&path) else {
-            continue;
-        };
-        match varlink_decrypt(&blob) {
+        match unseal_file(&path) {
             Ok(text) if valid_phrase(&text) => {
                 return Ok((PhraseState::Shown, Some(Phrase(text))));
             }
@@ -292,9 +403,190 @@ pub(crate) async fn show(uuid: String, directory: String) -> Result<(PhraseState
         .map_err(|_| Error::io("phrase task failed"))?
 }
 
+/// A sealed phrase ready to be written into an exposure. Holds no secret.
+pub(crate) struct SealedPhrase {
+    phrases: PathBuf,
+    blob: String,
+    /// Files that unseal on this PC: replaced by the new one.
+    replace: Vec<PathBuf>,
+}
+
+/// The slow half of saving: no file is written. Seals `phrase` and finds the
+/// files of this PC in the exposure `/run/pyxis/vaults/<uuid>`.
+fn seal_blocking(uuid: &str, phrase: &Phrase) -> Result<SealedPhrase> {
+    if !valid_component(uuid, 64) {
+        return Err(Error::invalid("invalid vault location"));
+    }
+    if !valid_phrase(&phrase.0) {
+        return Err(Error::invalid(
+            "the phrase must be 1 to 128 visible characters, without leading or trailing spaces",
+        ));
+    }
+    if !Path::new(TPM_SYSFS).exists() {
+        return Err(Error::new(ErrorCode::Unsupported, "this PC has no TPM"));
+    }
+    let vault = Path::new(VAULT_ROOT).join(uuid);
+    if !is_real_directory(&vault) {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "no vault exposure for this volume",
+        ));
+    }
+    let phrases = vault.join(PHRASE_DIRECTORY);
+    let existing = list_sealed(&phrases)?;
+    let replace: Vec<PathBuf> = existing
+        .iter()
+        .filter(|path| unseal_file(path).is_ok())
+        .cloned()
+        .collect();
+    if existing.len() - replace.len() >= MAX_FILES {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "this vault already holds phrases for too many PCs",
+        ));
+    }
+    let blob = varlink_encrypt(&phrase.0).map_err(|reason| {
+        eprintln!("pyxis-sysd: phrase: not sealed: {reason}");
+        Error::io("the TPM could not seal the phrase")
+    })?;
+    Ok(SealedPhrase {
+        phrases,
+        blob,
+        replace,
+    })
+}
+
+pub(crate) async fn seal(uuid: String, phrase: Phrase) -> Result<SealedPhrase> {
+    tokio::task::spawn_blocking(move || seal_blocking(&uuid, &phrase))
+        .await
+        .map_err(|_| Error::io("phrase task failed"))?
+}
+
+fn random_file_stem() -> Result<String> {
+    let mut bytes = [0u8; 8];
+    File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut bytes))
+        .map_err(|_| Error::io("no randomness for a phrase file name"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| Error::io("cannot flush the phrase directory"))
+}
+
+/// The fast half: write the new file (temporary name, flushed, renamed),
+/// then remove this PC's old ones. A crash in between leaves two files that
+/// unseal here; the next save replaces both.
+fn write_blocking(sealed: &SealedPhrase) -> Result<usize> {
+    match fs::symlink_metadata(&sealed.phrases) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => return Err(Error::invalid("phrase directory is not a directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .mode(0o770)
+                .create(&sealed.phrases)
+                .map_err(|_| Error::io("cannot create the phrase directory"))?;
+        }
+        Err(_) => return Err(Error::io("cannot inspect the phrase directory")),
+    }
+    // Leftovers of an interrupted save: never read, so remove them.
+    if let Ok(entries) = fs::read_dir(&sealed.phrases) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let stale = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".tmp"))
+                .is_some_and(is_sealed_file_name);
+            if stale && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    let stem = random_file_stem()?;
+    let target = sealed.phrases.join(format!("{stem}.cred"));
+    let temporary = sealed.phrases.join(format!("{stem}.cred.tmp"));
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o660)
+        .custom_flags(OFlag::O_NOFOLLOW.bits())
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(sealed.blob.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()
+        });
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(Error::io("cannot write the phrase file"));
+    }
+    if fs::rename(&temporary, &target).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(Error::io("cannot write the phrase file"));
+    }
+    sync_directory(&sealed.phrases)?;
+    let mut replaced = 0;
+    for old in &sealed.replace {
+        match fs::remove_file(old) {
+            Ok(()) => replaced += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Error::io("cannot remove this PC's old phrase file")),
+        }
+    }
+    sync_directory(&sealed.phrases)?;
+    Ok(replaced)
+}
+
+/// LAW-00.5: write a sealed phrase. The caller checks, right before, that the
+/// session is unlocked and the exposure is live.
+pub(crate) async fn write(sealed: SealedPhrase) -> Result<usize> {
+    tokio::task::spawn_blocking(move || write_blocking(&sealed))
+        .await
+        .map_err(|_| Error::io("phrase task failed"))?
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decode_base64, is_sealed_file_name, valid_phrase, valid_vault_directory};
+    use super::{
+        decode_base64, encode_request, is_sealed_file_name, parse_reply, valid_phrase,
+        valid_vault_directory,
+    };
+
+    #[test]
+    fn varlink_requests_and_replies() {
+        #[derive(serde::Serialize)]
+        struct Parameters<'a> {
+            text: &'a str,
+        }
+        let request = encode_request(
+            "io.systemd.Credentials.Encrypt",
+            Parameters { text: "a \"q\"" },
+        );
+        let value = request
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        assert_eq!(
+            value,
+            Some(serde_json::json!({
+                "method": "io.systemd.Credentials.Encrypt",
+                "parameters": {"text": "a \"q\""},
+            }))
+        );
+
+        let reply = br#"{"parameters":{"data":"Zm9v"}}"#;
+        assert_eq!(parse_reply(reply).ok().and_then(|p| p.data), Some("Zm9v"));
+        let reply = br#"{"parameters":{"blob":"YWJj"}}"#;
+        assert_eq!(parse_reply(reply).ok().and_then(|p| p.blob), Some("YWJj"));
+        let reply = br#"{"error":"io.systemd.Credentials.BadFormat","parameters":{}}"#;
+        assert_eq!(
+            parse_reply(reply).err().as_deref(),
+            Some("io.systemd.Credentials.BadFormat")
+        );
+        assert!(parse_reply(b"{}").is_err());
+        assert!(parse_reply(b"not json").is_err());
+    }
 
     #[test]
     fn base64_round_trips_known_vectors() {

@@ -37,6 +37,13 @@ pub enum Request {
         uuid: String,
         directory: String,
     },
+    /// LAW-00.5: seal `phrase` to this PC's TPM and save it in the live
+    /// exposure of the volume `uuid`, replacing this PC's earlier phrase.
+    /// Only while the session is unlocked.
+    PhraseSave {
+        uuid: String,
+        phrase: Phrase,
+    },
     /// LAW-03.4: expose `directory` of the volume on `device` read-write at
     /// `/run/pyxis/vaults/<uuid>`. Only while the session is unlocked. With
     /// `create`, sysd makes the new, empty directory itself; without it, the
@@ -75,6 +82,11 @@ impl fmt::Debug for Request {
                 .field("uuid", uuid)
                 .field("directory", directory)
                 .finish(),
+            Self::PhraseSave { uuid, phrase: _ } => formatter
+                .debug_struct("PhraseSave")
+                .field("uuid", uuid)
+                .field("phrase", &"[REDACTED]")
+                .finish(),
             Self::VaultExpose {
                 device,
                 directory,
@@ -108,6 +120,10 @@ pub enum Response {
     },
     Mounted(MountInfo),
     VaultExposed(VaultExposure),
+    /// LAW-00.5: the phrase is saved; `replaced` older files of this PC went.
+    PhraseSaved {
+        replaced: usize,
+    },
     PanicLocked {
         failures: Vec<PanicFailure>,
     },
@@ -179,5 +195,19 @@ mod tests {
             let json = format!(r#"{{"op":"{op}"}}"#);
             assert!(serde_json::from_str::<Request>(&json).is_err(), "{op}");
         }
+    }
+
+    /// The phrase never shows up in logs of a request.
+    #[test]
+    fn phrase_save_debug_is_redacted() {
+        let request = serde_json::from_str::<Request>(
+            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":"secret heron"}"#,
+        );
+        let shown = format!("{:?}", request.as_ref().ok());
+        assert!(
+            shown.starts_with("Some(PhraseSave") && shown.contains("1234-ABCD"),
+            "{shown}"
+        );
+        assert!(!shown.contains("heron"));
     }
 }

@@ -97,6 +97,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import base64
 import gc
 import hashlib
 import json
@@ -1045,9 +1046,41 @@ def write_harness_initrd(shipped_initrd: str, dest: str,
         out.write(b"\0" * pad + harness_initrd_archive(extra))
 
 
+# QEMU's own overhead on top of the guest RAM, plus room for the host.
+HOST_MEMORY_MARGIN_MB = 512
+
+
+def host_memory_available_mb() -> int:
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    return 0
+
+
+def require_host_memory(memory_mb: int, tag: str) -> None:
+    """A guest that does not fit stalls in the firmware (black screen, no
+    serial output) until the host OOM killer ends QEMU, which looked like a
+    boot failure of the image. Refuse to start instead. Waits up to 30 s,
+    since the previous VM may still be releasing its memory."""
+    need = memory_mb + HOST_MEMORY_MARGIN_MB
+    deadline = time.monotonic() + 30
+    while True:
+        have = host_memory_available_mb()
+        if have >= need:
+            return
+        if time.monotonic() > deadline:
+            die_env(f"the {tag} VM needs {memory_mb} MiB of guest RAM plus "
+                    f"{HOST_MEMORY_MARGIN_MB} MiB for QEMU, but the host has "
+                    f"only {have} MiB available (MemAvailable); close other "
+                    f"programs and run the gate again")
+        time.sleep(1)
+
+
 class VM:
     def __init__(self, spec: VMSpec, tag: str, logdir: str,
                  qemu_bin: str, qemu_log_prefix: str):
+        require_host_memory(spec.memory_mb, tag)
         self.spec = spec
         self.serial_sock = os.path.join(spec.workdir, f"serial-{tag}.sock")
         self.qmp_sock = (os.path.join(spec.workdir, f"qmp-{tag}.sock")
@@ -1580,7 +1613,11 @@ def run_detach(vm: "VM", kv: dict[str, str]) -> bool:
 # sysd reading the file from a read-only vault mount, the PCR 7 and PCR 11
 # bindings) runs the real code.
 PHRASE_TEXT = "blue heron at dawn"
+# Saved by sysd while unlocked (LAW-00.5), replacing PHRASE_TEXT.
+PHRASE_NEW_TEXT = "quiet lantern, 42 steps"
 PHRASE_UUID = "C4C4-0001"
+# A sealed-looking file no TPM can open: saving must keep it, showing skips it.
+PHRASE_FOREIGN = "fedcba9876543210.cred"
 # systemd-stub measures these sections (name incl. NUL, then contents) into
 # PCR 11 in this order; .pcrsig is never measured.
 UKI_MEASURED_SECTIONS = (".linux", ".osrel", ".cmdline", ".initrd", ".ucode",
@@ -1636,8 +1673,9 @@ def check_pcr11_replay(raw: dict[str, bytes], workdir: str) -> bytes:
 
 
 def make_phrase_stick(path: str, blob: str) -> None:
-    """A FAT stick with vault directory Vault/ holding one sealed phrase file,
-    and Plain/ without one."""
+    """A FAT stick with vault directory Vault/ holding one sealed phrase file
+    and one foreign file, and Plain/ without one. Vault/ also has a stand-in
+    vault (header magic only) so sysd will expose it for saving."""
     with open(path, "wb") as f:
         f.truncate(16 * 1024 * 1024)
     subprocess.run(["mkfs.vfat", "-i", PHRASE_UUID.replace("-", ""), "-n",
@@ -1649,6 +1687,19 @@ def make_phrase_stick(path: str, blob: str) -> None:
                     "::Plain"], check=True)
     subprocess.run(["mcopy", "-i", path, cred,
                     "::Vault/pyxisos-phrase/0123456789abcdef.cred"], check=True)
+    foreign = os.path.join(os.path.dirname(path), PHRASE_FOREIGN)
+    with open(foreign, "w", encoding="ascii") as f:
+        f.write(base64.b64encode(os.urandom(96)).decode() + "\n")
+    header = os.path.join(os.path.dirname(path), "vault.pxh")
+    with open(header, "wb") as f:
+        f.write(b"PYXH" + bytes(4092))
+    container = os.path.join(os.path.dirname(path), "vault.pxc")
+    with open(container, "wb") as f:
+        f.write(bytes(4096))
+    subprocess.run(["mcopy", "-i", path, foreign,
+                    "::Vault/pyxisos-phrase/" + PHRASE_FOREIGN], check=True)
+    subprocess.run(["mcopy", "-i", path, header, container, "::Vault/"],
+                   check=True)
 
 
 PHRASE_TPM_PY = """import base64, json, os, socket, struct, sys
@@ -1710,8 +1761,10 @@ elif op == "decrypt":
         kv(sys.argv[2], "ok:" + ("match" if text == PHRASE else "mismatch"))
 """
 
-PHRASE_SYSD_PY = """import json, socket, sys
+PHRASE_SYSD_PY = """import json, os, re, socket, sys
 PHRASE = "__PHRASE__"
+NEW = "__NEWPHRASE__"
+TEXTS = {"new": NEW, "padded": " " + NEW, "short": "x"}
 def call(req):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(120)
@@ -1737,19 +1790,57 @@ elif op == "mount":
     devs = call({"op": "devices_list"}).get("devices", [])
     hit = [d for d in devs if d.get("uuid") == "__UUID__"]
     r = call({"op": "device_mount", "device": hit[0]["device"]}) if hit else {}
-    kv("phrase_mount", r.get("result", "missing"))
+    kv(sys.argv[2] if len(sys.argv) > 2 else "phrase_mount", r.get("result", "missing"))
 elif op == "show":
     r = call({"op": "phrase_show", "uuid": "__UUID__", "directory": sys.argv[3]})
     if r.get("result") == "phrase":
         value = r.get("state")
         if "phrase" in r:
-            value += ":" + ("match" if r["phrase"] == PHRASE else "mismatch")
+            value += ":" + {PHRASE: "match", NEW: "match_new"}.get(r["phrase"], "mismatch")
     else:
         value = str(r.get("result")) + ":" + str(r.get("message", ""))
     kv(sys.argv[2], value)
+elif op == "expose":
+    call({"op": "session_unlock"})
+    devs = call({"op": "devices_list"}).get("devices", [])
+    hit = [d for d in devs if d.get("uuid") == "__UUID__"]
+    r = (call({"op": "vault_expose", "device": hit[0]["device"], "directory": "Vault"})
+         if hit else {})
+    kv("phrase_expose", str(r.get("result", "missing")) + ":" + str(r.get("mount_point", "")))
+elif op == "save":
+    r = call({"op": "phrase_save", "uuid": "__UUID__", "phrase": TEXTS[sys.argv[3]]})
+    if r.get("result") == "phrase_saved":
+        kv(sys.argv[2], "saved:" + str(r.get("replaced")))
+    else:
+        kv(sys.argv[2], str(r.get("result")) + ":" + str(r.get("code", "")))
+elif op == "files":
+    d = "/run/pyxis/vaults/__UUID__/pyxisos-phrase"
+    try:
+        names = sorted(os.listdir(d))
+    except OSError as e:
+        kv(sys.argv[2], "error:" + type(e).__name__)
+        sys.exit(0)
+    own = [n for n in names if re.fullmatch("[0-9a-f]{16}[.]cred", n)
+           and n not in ("0123456789abcdef.cred", "__FOREIGN__")]
+    kv(sys.argv[2], "own=" + "+".join(own)
+       + ";old=" + ("yes" if "0123456789abcdef.cred" in names else "no")
+       + ";foreign=" + ("yes" if "__FOREIGN__" in names else "no")
+       + ";other=" + str(len(names) - len(own) - ("0123456789abcdef.cred" in names)
+                         - ("__FOREIGN__" in names)))
+elif op == "release":
+    r = call({"op": "vault_release", "uuid": "__UUID__"})
+    kv("phrase_release", r.get("result", "missing"))
+elif op == "lock":
+    r = call({"op": "session_lock"})
+    kv("phrase_lock", "locked" if r.get("unlocked") is False else "error")
 """
 
-PHRASE1_SCRIPT = """cp /run/pxv-gate/pcrsig.json /run/systemd/tpm2-pcr-signature.json
+# Lines are typed ahead while earlier ones still run. With tty echo on, the
+# kernel echoes them as they arrive, into the middle of a command's output
+# ("PXV_KV tpm_pcr11=<hex>python3 ..."). Echo off for the phrase scripts:
+# bash still shows each line when it reads it, after the previous output.
+PHRASE1_SCRIPT = """stty -echo
+cp /run/pxv-gate/pcrsig.json /run/systemd/tpm2-pcr-signature.json
 cp /run/pxv-gate/pcrpkey.pem /run/systemd/tpm2-pcr-public-key.pem
 cat > /run/pxv-tpm.py <<'PXVTPM'
 __TPMPY__PXVTPM
@@ -1773,12 +1864,26 @@ python3 /run/pxv-phrase.py show phrase_show_vault Vault
 python3 /run/pxv-phrase.py show phrase_show_plain Plain
 python3 /run/pxv-phrase.py show phrase_show_bad ..
 runuser -u pyxis -- python3 /run/pxv-tpm.py decrypt phrase_pyxis_decrypt blob1
+python3 /run/pxv-phrase.py save phrase_save_locked new
+python3 /run/pxv-phrase.py expose
+python3 /run/pxv-phrase.py save phrase_save_padded padded
+python3 /run/pxv-phrase.py files phrase_files_0
+python3 /run/pxv-phrase.py save phrase_save_1 new
+python3 /run/pxv-phrase.py files phrase_files_1
+python3 /run/pxv-phrase.py save phrase_save_2 new
+python3 /run/pxv-phrase.py files phrase_files_2
+python3 /run/pxv-phrase.py release
+python3 /run/pxv-phrase.py save phrase_save_released new
+python3 /run/pxv-phrase.py lock
+python3 /run/pxv-phrase.py mount phrase_mount2
+python3 /run/pxv-phrase.py show phrase_show_saved Vault
 python3 /run/pxv-tpm.py extend 7
 python3 /run/pxv-phrase.py show phrase_show_after_pcr7 Vault
 python3 /run/pxv-tpm.py seal blob2
 python3 /run/pxv-tpm.py decrypt phrase_pcr11_before blob2
 python3 /run/pxv-tpm.py extend 11
 python3 /run/pxv-tpm.py decrypt phrase_pcr11_after blob2
+stty echo
 echo PXV_PHRASE2_DONE
 """
 PHRASE1_DONE = re.compile(rb"[\r\n]PXV_PHRASE1_DONE")
@@ -1787,7 +1892,10 @@ PHRASE_KV = (
     "tpm_present", "tpm_units", "tpm_pcr11_start", "tpm_replay_rc", "tpm_pcr11",
     "blob1", "phrase_allow", "phrase_dev", "phrase_mount", "phrase_show_vault",
     "phrase_show_plain", "phrase_show_bad", "phrase_pyxis_decrypt",
-    "tpm_extend_7", "phrase_show_after_pcr7", "blob2", "phrase_pcr11_before",
+    "phrase_save_locked", "phrase_expose", "phrase_save_padded", "phrase_files_0",
+    "phrase_save_1", "phrase_files_1", "phrase_save_2", "phrase_files_2",
+    "phrase_release", "phrase_save_released", "phrase_lock", "phrase_mount2",
+    "phrase_show_saved", "tpm_extend_7", "phrase_show_after_pcr7", "blob2", "phrase_pcr11_before",
     "tpm_extend_11", "phrase_pcr11_after",
 )
 
@@ -1795,6 +1903,8 @@ PHRASE_KV = (
 def phrase_scripts(events: list[bytes]) -> tuple[str, str]:
     tpm_py = PHRASE_TPM_PY.replace("__PHRASE__", PHRASE_TEXT)
     sysd_py = (PHRASE_SYSD_PY.replace("__PHRASE__", PHRASE_TEXT)
+               .replace("__NEWPHRASE__", PHRASE_NEW_TEXT)
+               .replace("__FOREIGN__", PHRASE_FOREIGN)
                .replace("__UUID__", PHRASE_UUID))
     first = (PHRASE1_SCRIPT.replace("__TPMPY__", tpm_py)
              .replace("__SYSDPY__", sysd_py)
@@ -1826,8 +1936,8 @@ def run_phrase(vm: "VM", kv: dict[str, str], events: list[bytes],
     make_phrase_stick(stick, blob)
     try:
         vm.qmp.command("blockdev-add", **{
-            "node-name": "pxphrase", "driver": "raw", "read-only": True,
-            "file": {"driver": "file", "filename": stick, "read-only": True}})
+            "node-name": "pxphrase", "driver": "raw", "read-only": False,
+            "file": {"driver": "file", "filename": stick, "read-only": False}})
         vm.qmp.command("device_add", driver="usb-storage", bus="xhci.0",
                        drive="pxphrase", id="pxphrasedev", serial="pxvphrase",
                        removable=True)
@@ -3008,6 +3118,42 @@ def eval_phrase_tests(report: Report, kv: dict[str, str], expected_pcr11: bytes)
     report.add(group, "the pyxis user cannot unseal the phrase", "LAW-01.1",
                kv.get("phrase_pyxis_decrypt", "").startswith("error:"),
                f"decrypt as pyxis: {kv.get('phrase_pyxis_decrypt', '?')}")
+    save = {k: kv.get(k, "?") for k in (
+        "phrase_save_locked", "phrase_expose", "phrase_save_padded", "phrase_files_0",
+        "phrase_save_1", "phrase_files_1", "phrase_save_2", "phrase_files_2",
+        "phrase_release", "phrase_save_released", "phrase_lock", "phrase_mount2",
+        "phrase_show_saved")}
+    report.add(group, "saving a phrase is refused while the session is locked",
+               "LAW-00.5", save["phrase_save_locked"] == "error:locked",
+               f"save while locked: {save['phrase_save_locked']}")
+    report.add(group, "a padded phrase is refused and nothing is written",
+               "LAW-00.5", save["phrase_expose"].startswith("vault_exposed:")
+               and save["phrase_save_padded"] == "error:invalid_request"
+               and save["phrase_files_0"] == "own=;old=yes;foreign=yes;other=0",
+               f"expose={save['phrase_expose']}, save={save['phrase_save_padded']}, "
+               f"files={save['phrase_files_0']}")
+    own1 = re.fullmatch(r"own=([0-9a-f]{16}\.cred);old=no;foreign=yes;other=0",
+                        save["phrase_files_1"])
+    own2 = re.fullmatch(r"own=([0-9a-f]{16}\.cred);old=no;foreign=yes;other=0",
+                        save["phrase_files_2"])
+    report.add(group, "saving through the exposure replaces this PC's phrase "
+                      "and keeps the other PC's file", "LAW-00.5",
+               save["phrase_save_1"] == "saved:1" and own1 is not None,
+               f"save={save['phrase_save_1']}, files={save['phrase_files_1']}")
+    report.add(group, "saving again leaves exactly one new file for this PC",
+               "LAW-00.5", save["phrase_save_2"] == "saved:1" and own2 is not None
+               and own1 is not None and own1.group(1) != own2.group(1),
+               f"save={save['phrase_save_2']}, files={save['phrase_files_2']}")
+    report.add(group, "without an exposure, saving is refused", "LAW-03.4",
+               save["phrase_release"] == "ok"
+               and save["phrase_save_released"] == "error:not_found",
+               f"release={save['phrase_release']}, save={save['phrase_save_released']}")
+    report.add(group, "after locking, sysd shows the saved phrase before unlock",
+               "LAW-04.6", save["phrase_lock"] == "locked"
+               and save["phrase_mount2"] == "mounted"
+               and save["phrase_show_saved"] == "shown:match_new",
+               f"lock={save['phrase_lock']}, mount={save['phrase_mount2']}, "
+               f"show={save['phrase_show_saved']}")
     report.add(group, "after PCR 7 changes the phrase is not shown", "LAW-00.5",
                kv.get("tpm_extend_7") == "0"
                and kv.get("phrase_show_after_pcr7") == "not_unsealed",

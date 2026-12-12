@@ -245,8 +245,26 @@ and the QEMU gate stops masking them.
   varlink, hot-plugs a stick with the sealed file, and sysd shows the
   phrase; no-file and bad-name cases; `pyxis` cannot unseal; changing PCR 7
   hides it; changing PCR 11 stops unsealing. Full gate 119 passed, 0 failed.
-  *Still open:* saving the phrase while unlocked (needs F1's LAW-03.4 write
-  exposure) and the UI screen that shows it before unlock (LAW-04.6).
+  **Saving done 2026-12-12:** sysd `phrase_save {uuid, phrase}` works only
+  while the session is unlocked and the volume has a live LAW-03.4 exposure.
+  It seals through varlink `Encrypt` (`tpm2_with_public_key`, plus PCR 7 from
+  the drop-in) holding no lock, so a panic lock never waits on the TPM. It
+  then re-checks the session and exposure and writes
+  `pyxisos-phrase/<random 16 hex>.cred` into the exposure (temporary name,
+  flushed, renamed), then removes the files that unseal on this PC. "This
+  PC's file" is simply the one that unseals here, so no PC identifier is
+  written to the stick. Files of other PCs are kept (at most 32). The phrase
+  and every varlink buffer that holds it are zeroizing with a fixed capacity;
+  the Decrypt reply is parsed by borrowing, so no plain `String` copy is
+  made. Gate (`phrase`):
+  - refused while locked, refused if padded, refused without an exposure;
+  - the first save replaces the old file and keeps a foreign one;
+  - a second save leaves exactly one new file;
+  - after locking, sysd shows the new phrase from the read-only mount;
+  - after PCR 7 changes it is not shown.
+  *Still open:* the UI screens: show the phrase before unlock (LAW-04.6) and
+  a "save my phrase" screen while unlocked. They need the pyxisOS
+  stick-and-vault flow in the UI (F9).
 - [x] **C3. LiveUSB boot de-authorizes its own root device.**
   `rules.conf:6` blocks class 08 and `PresentDevicePolicy=apply-policy`
   (`usbguard-daemon.conf:12`) applies it to the boot stick; `toram` (LAW-04.4) is
@@ -440,6 +458,25 @@ and the QEMU gate stops masking them.
   the UI has no recover flow yet. The gate does it the way the app could:
   `recover` into scratch (ciphertext only), then copy `vault.pxh`/`vault.pxc`
   back through the exposure. Owner to decide the UI flow.
+- [ ] **F9. The pyxisOS UI has no stick-and-vault flow** (found 2026-12-12
+  while starting C4's UI). The app opens vaults through a file picker
+  (`rfd`, `providers.rs:113`), which needs desktop services that pyxisOS does
+  not ship. It never calls sysd's `usb_storage_*`, `device_mount`,
+  `session_unlock`, `vault_expose` or `phrase_show`. Unlocking also takes
+  `.pyxis.lock` in the vault folder (`store.rs` `open_exclusive`), which
+  fails on the read-only mount. So on the image the UI can neither open a
+  vault on a stick nor write one. Needed:
+  - a pyxisOS start screen that lists sticks and allows one;
+  - mounting it read-only and listing its vault folders;
+  - the C4 phrase before the password field;
+  - then unlock, expose and open for writing.
+
+  **Decided 2026-12-12 (owner):** the password is checked against the
+  read-only copy first, with nothing written; only then does the UI ask sysd to
+  unlock the session and expose the folder. It opens the writable copy with
+  the key it already derived, after checking the header is byte-for-byte the
+  one it verified. The panic hotkey is also missing on pyxisOS: add it with
+  this flow.
 
 ---
 
@@ -471,7 +508,10 @@ and the QEMU gate stops masking them.
   buffer with no reallocation (`server.rs:230,259`); wipe `chunk` (231); a
   dedicated passphrase deserializer instead of an internally tagged enum
   (`ipc.rs:14,22`). *Since Wi-Fi was dropped no request carries a credential
-  into sysd*, so only the generic request buffers are left.
+  into sysd*, so only the generic request buffers are left. C4's
+  `phrase_save` now carries the anti-evil-maid phrase (not a vault secret, but
+  private): serde's internally tagged enum buffers it in a non-zeroizing copy
+  before `Phrase` wraps it. Fix with the dedicated deserializer.
 - [ ] **M6. Lifecycle fragility.** Move scratch out of sysd's
   `RuntimeDirectory=pyxis` (or `RuntimeDirectoryPreserve=yes`); UI
   `BindsTo=pyxis-sysd.service` so the UI fails closed when sysd dies; socket
