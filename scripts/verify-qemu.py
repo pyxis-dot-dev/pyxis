@@ -1602,6 +1602,100 @@ def run_detach(vm: "VM", kv: dict[str, str]) -> bool:
 
 
 # --------------------------------------------------------------------------
+# F9 / LAW-05.3: the panic hotkey, pressed on the emulated keyboard
+# --------------------------------------------------------------------------
+
+# Only panic lock restarts the scratch mount (step 4): a new InvocationID of
+# run-pyxis-scratch.mount proves sysd ran it. A new InvocationID of
+# pyxis-ui.service proves the UI was stopped and started again (steps 2, 5).
+# Escape alone is the negative control.
+HOTKEY_PY = """import subprocess, sys, time
+def show(unit):
+    return subprocess.run(["systemctl", "show", "-p", "InvocationID", "--value", unit],
+                          capture_output=True, text=True).stdout.strip() or "none"
+def snap():
+    return (show("run-pyxis-scratch.mount"), show("pyxis-ui.service"))
+op, key = sys.argv[1], sys.argv[2]
+if op == "snap":
+    scratch, ui = snap()
+    open("/run/pxv-hk-" + key, "w").write(scratch + " " + ui)
+    print("PXV_KV " + key + "=" + scratch[:8] + ":" + ui[:8])
+else:
+    before = open("/run/pxv-hk-" + sys.argv[3]).read().split()
+    deadline = time.monotonic() + float(sys.argv[4])
+    now = snap()
+    while time.monotonic() < deadline and (now[0] == before[0] or now[1] == before[1]
+                                           or now[1] == "none"):
+        time.sleep(0.5)
+        now = snap()
+    def word(a, b):
+        return "same" if a == b else "new"
+    print("PXV_KV " + key + "=" + word(now[0], before[0]) + ":" + word(now[1], before[1]))
+"""
+HOTKEY_KV = ("hk_before", "hk_esc_only", "hk_panic")
+
+
+def hotkey_step(vm: "VM", command: str, tag: str, timeout: float = 60) -> dict[str, str]:
+    start = len(vm.console.raw())
+    vm.console.send_paced(f"{command}; printf 'PXV_%s%s\\n' HKDONE {tag}\n")
+    try:
+        vm.console.expect(re.compile(rb"[\r\n]PXV_HKDONE" + tag.encode()),
+                          timeout=timeout, from_pos=start)
+    except TimeoutError:
+        return {}
+    return parse_probe_output(ANSI_RE.sub(b"", vm.console.raw()[start:]))
+
+
+def run_hotkey(vm: "VM", kv: dict[str, str]) -> None:
+    """F9: Ctrl+Alt+Escape in the UI runs the panic lock; Escape alone does
+    not. Adds hk_* keys."""
+    if vm.qmp is None:
+        return
+    script = "cat > /run/pxv-hk.py <<'PXVHK'\n" + HOTKEY_PY + "PXVHK\n"
+    vm.console.send_paced(script)
+    # The UI must be up and focused: the probe's own panic test restarted it.
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        scr = vm.screendump(os.path.join(os.path.dirname(vm.qemu_log),
+                                         "screen-hotkey.ppm"))
+        if scr is not None and scr.looks_like_ui():
+            break
+        time.sleep(2)
+    time.sleep(3)
+    kv.update(hotkey_step(vm, "python3 /run/pxv-hk.py snap hk_before", "1"))
+
+    def press(*keys: str) -> None:
+        vm.qmp.command("send-key", keys=[{"type": "qcode", "data": k}
+                                         for k in keys])
+    try:
+        press("esc")
+    except QmpError as e:
+        log(f"  QMP send-key failed: {e}")
+        return
+    kv.update(hotkey_step(vm, "python3 /run/pxv-hk.py wait hk_esc_only hk_before 5",
+                          "2"))
+    press("ctrl", "alt", "esc")
+    kv.update(hotkey_step(vm, "python3 /run/pxv-hk.py wait hk_panic hk_before 40",
+                          "3", timeout=90))
+
+
+def eval_hotkey_tests(report: Report, kv: dict[str, str]) -> None:
+    group = "hotkey"
+    before = kv.get("hk_before", "")
+    report.add(group, "hotkey test ran (harness check)", "LAW-05.3",
+               bool(before) and not before.startswith("none"),
+               f"before={before or '?'}")
+    report.add(group, "Escape alone does not panic-lock", "LAW-05.3",
+               kv.get("hk_esc_only") == "same:same",
+               f"after Escape: {kv.get('hk_esc_only', '?')}")
+    panic = kv.get("hk_panic", "")
+    report.add(group, "Ctrl+Alt+Escape in the UI runs the panic lock "
+                      "(scratch recreated, UI stopped and started)", "LAW-05.3",
+               panic == "new:new",
+               f"after Ctrl+Alt+Escape: {panic or '?'} (scratch:UI)")
+
+
+# --------------------------------------------------------------------------
 # C4 phrase tests (LAW-00.5, LAW-04.6)
 # --------------------------------------------------------------------------
 
@@ -4732,7 +4826,8 @@ def run_self_test() -> int:
 
 
 ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack", "panic",
-             "secureboot", "toram", "lowmem", "phrase", "fs", "vault")
+             "secureboot", "toram", "lowmem", "phrase", "fs", "vault",
+             "hotkey")
 # Named groups for --tests (AGENTS.md rule 5). While iterating, run the
 # group the change touches; before a commit, "commit" (plus "secureboot" when
 # the boot chain changed); before a push or merge, "all".
@@ -4743,7 +4838,7 @@ TEST_GROUPS = {
     # the probe boot: tests 1-4, 6, 7, 9 (one boot, plus the second boot
     # after the vault power cut)
     "probe": ("swap", "scratch", "nft", "coredump", "stack", "panic", "toram",
-              "phrase", "fs", "vault"),
+              "phrase", "fs", "vault", "hotkey"),
     # one boot, no USB stick or network: tests 1, 2, 4, 6
     "quick": ("swap", "scratch", "coredump", "stack"),
     # the boots that check the boot chain: tests 5, 8 and 10
@@ -5061,7 +5156,8 @@ def main() -> int:
     )
 
     runtime_tests = [t for t in ("swap", "scratch", "nft", "coredump", "stack",
-                                 "panic", "toram", "phrase", "fs", "vault")
+                                 "panic", "toram", "phrase", "fs", "vault",
+                                 "hotkey")
                      if t in tests]
     panic_test = "panic" in tests and not opts.mask_services
     expected_kv = EXPECTED_KV + (PANIC_KV if panic_test else ())
@@ -5082,6 +5178,7 @@ def main() -> int:
     fs_ran = False
     fs_test = "fs" in tests and not opts.mask_services
     vault_test = "vault" in tests and not opts.mask_services
+    hotkey_test = "hotkey" in tests and not opts.mask_services
     vault_record = None
     phrase_test = ("phrase" in tests and bool(phrase_events)
                    and not opts.mask_services)
@@ -5163,6 +5260,8 @@ def main() -> int:
                                     f"{scr} (looks like the UI: "
                                     f"{scr.looks_like_ui()})" if scr else
                                     "no screendump")
+                        if hotkey_test:
+                            run_hotkey(vm, kv)
                         if phrase_test:
                             phrased = run_phrase(vm, kv, phrase_events, artifacts)
                         if fs_test:
@@ -5210,6 +5309,8 @@ def main() -> int:
                 eval_usb_tests(report, kv)
                 eval_same_stick_tests(report, kv)
                 eval_panic_tests(report, kv)
+            if hotkey_test:
+                eval_hotkey_tests(report, kv)
             if phrase_test:
                 if not phrased:
                     report.add("phrase", "phrase steps completed (harness check)",

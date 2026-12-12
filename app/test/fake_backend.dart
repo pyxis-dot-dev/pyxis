@@ -57,6 +57,13 @@ class FakePyxisBackend implements PyxisBackend {
     deleteAfterImport: false,
     autoLockChoices: Uint32List.fromList([0, 1, 5, 15, 30]),
     notice: null,
+    themeMode: 'dark',
+    darkSurface: 'midnight',
+    lightSurface: 'daylight',
+    accentPreset: 'blue',
+    uiDensity: 'comfortable',
+    textScale: 'normal',
+    reducedMotion: false,
   );
 
   @override
@@ -197,7 +204,12 @@ class FakePyxisBackend implements PyxisBackend {
       );
     }
     selectedPath = '/tmp/new-vault';
-    return const FfiFolderInfo(path: '/tmp/new-vault', kind: 'empty');
+    return const FfiFolderInfo(
+      path: '/tmp/new-vault',
+      kind: 'empty',
+      requiresKeyfile: false,
+      hasRecoveryKey: false,
+    );
   }
 
   @override
@@ -271,7 +283,12 @@ class FakePyxisBackend implements PyxisBackend {
       );
     }
     selectedPath = place == 'app' ? '/data/vaults/$name' : '/storage/emulated/0/Documents/Pyxis/$name';
-    return FfiFolderInfo(path: selectedPath!, kind: create ? 'empty' : 'vault');
+    return FfiFolderInfo(
+      path: selectedPath!,
+      kind: create ? 'empty' : 'vault',
+      requiresKeyfile: false,
+      hasRecoveryKey: false,
+    );
   }
 
   @override
@@ -340,6 +357,40 @@ class FakePyxisBackend implements PyxisBackend {
     pendingKeyfile = null;
     unlocked = true;
   }
+
+  /// The password verified against the read-only copy (F9), if any.
+  String? verifiedPassword;
+
+  @override
+  Future<void> verifyPasswordReadonly(String password) async {
+    verifiedPassword = null;
+    if (password != this.password) {
+      throw const FfiError(
+        code: 'wrong-password',
+        message: 'Wrong password.',
+        hint: 'Check Caps Lock and try again.',
+        detail: '',
+      );
+    }
+    verifiedPassword = password;
+  }
+
+  @override
+  Future<void> unlockVerified(String writablePath) async {
+    if (verifiedPassword == null) {
+      throw const FfiError(
+        code: 'error',
+        message: 'Type the password again.',
+        hint: '',
+        detail: '',
+      );
+    }
+    verifiedPassword = null;
+    unlocked = true;
+  }
+
+  @override
+  void forgetVerified() => verifiedPassword = null;
 
   @override
   Future<void> lock() async {

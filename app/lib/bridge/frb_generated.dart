@@ -68,7 +68,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -119578246;
+  int get rustContentHash => 1110482344;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -115,6 +115,10 @@ abstract class RustLibApi extends BaseApi {
     required PyxisHandle that,
   });
 
+  Future<void> crateApiPyxisHandleClearPendingKeyfile({
+    required PyxisHandle that,
+  });
+
   Future<void> crateApiPyxisHandleClosePdf({
     required PyxisHandle that,
     String? docToken,
@@ -143,6 +147,13 @@ abstract class RustLibApi extends BaseApi {
   Future<FfiCreateArchiveResult> crateApiPyxisHandleCreateArchive({
     required PyxisHandle that,
     required FfiCreateArchiveRequest request,
+  });
+
+  Future<FfiEntryInfo> crateApiPyxisHandleCreateTextFile({
+    required PyxisHandle that,
+    required String folder,
+    required String fileName,
+    required String content,
   });
 
   Future<void> crateApiPyxisHandleCreateVault({
@@ -174,6 +185,8 @@ abstract class RustLibApi extends BaseApi {
     required PyxisHandle that,
     required FfiExtractRequest request,
   });
+
+  Future<String> crateApiPyxisHandleFindDuplicates({required PyxisHandle that});
 
   Future<FfiOpResult> crateApiPyxisHandleFmApply({
     required PyxisHandle that,
@@ -208,6 +221,17 @@ abstract class RustLibApi extends BaseApi {
 
   Future<FfiSettingsView> crateApiPyxisHandleForgetLastVault({
     required PyxisHandle that,
+  });
+
+  void crateApiPyxisHandleForgetVerified({required PyxisHandle that});
+
+  Future<String?> crateApiPyxisHandleGenerateKeyfile({
+    required PyxisHandle that,
+  });
+
+  Future<String> crateApiPyxisHandleGenerateRecoveryKey({
+    required PyxisHandle that,
+    required String currentPassword,
   });
 
   Future<bool> crateApiPyxisHandleGenerateVideoThumb({
@@ -308,6 +332,8 @@ abstract class RustLibApi extends BaseApi {
     required PyxisHandle that,
   });
 
+  Future<String?> crateApiPyxisHandlePickKeyfile({required PyxisHandle that});
+
   Future<String?> crateApiPyxisHandlePickRecoverDest({
     required PyxisHandle that,
   });
@@ -346,6 +372,11 @@ abstract class RustLibApi extends BaseApi {
 
   Future<void> crateApiPyxisHandleQuickUnlock({required PyxisHandle that});
 
+  Future<String> crateApiPyxisHandleReadTextFile({
+    required PyxisHandle that,
+    required String entryId,
+  });
+
   void crateApiPyxisHandleRecordWatchdogProbe({
     required PyxisHandle that,
     required BigInt delayMs,
@@ -368,6 +399,11 @@ abstract class RustLibApi extends BaseApi {
     required String password,
   });
 
+  Future<void> crateApiPyxisHandleRemoveRecoveryKey({
+    required PyxisHandle that,
+    required String currentPassword,
+  });
+
   Future<MediaBytes> crateApiPyxisHandleRenderPdfPage({
     required PyxisHandle that,
     required String docToken,
@@ -378,6 +414,12 @@ abstract class RustLibApi extends BaseApi {
   Future<FfiSettingsView> crateApiPyxisHandleSaveSettings({
     required PyxisHandle that,
     required FfiSettingsInput settings,
+  });
+
+  Future<FfiEntryInfo> crateApiPyxisHandleSaveTextFile({
+    required PyxisHandle that,
+    required String entryId,
+    required String content,
   });
 
   Future<FfiSaveResult?> crateApiPyxisHandleSaveToDevice({
@@ -397,14 +439,30 @@ abstract class RustLibApi extends BaseApi {
     required String query,
   });
 
+  Future<String> crateApiPyxisHandleSearchTextFiles({
+    required PyxisHandle that,
+    required String query,
+  });
+
   Future<FfiFolderInfo> crateApiPyxisHandleSelectFolderPath({
     required PyxisHandle that,
     required String path,
   });
 
+  Future<void> crateApiPyxisHandleSetKeyfile({
+    required PyxisHandle that,
+    required String currentPassword,
+    required bool attachPending,
+  });
+
   Future<BigInt> crateApiPyxisHandleSharedWaiting({required PyxisHandle that});
 
   Future<void> crateApiPyxisHandleShutdown({required PyxisHandle that});
+
+  Future<String> crateApiPyxisHandleStripImageMetadata({
+    required PyxisHandle that,
+    required String entryId,
+  });
 
   Stream<PyxisEvent> crateApiPyxisHandleSubscribeEvents({
     required PyxisHandle that,
@@ -438,6 +496,19 @@ abstract class RustLibApi extends BaseApi {
     required String password,
   });
 
+  Future<void> crateApiPyxisHandleUnlockVerified({
+    required PyxisHandle that,
+    required String writablePath,
+  });
+
+  Future<void> crateApiPyxisHandleUnlockWithRecoveryKey({
+    required PyxisHandle that,
+    required String recoveryKey,
+    required String newPassword,
+    required bool keepRecovery,
+    required bool usePendingKeyfile,
+  });
+
   Future<FfiVaultDetails> crateApiPyxisHandleVaultDetails({
     required PyxisHandle that,
   });
@@ -450,76 +521,17 @@ abstract class RustLibApi extends BaseApi {
     required PyxisHandle that,
   });
 
+  Future<void> crateApiPyxisHandleVerifyPasswordReadonly({
+    required PyxisHandle that,
+    required String password,
+  });
+
   Future<String?> crateApiPyxisHandleVideoProblem({
     required PyxisHandle that,
     required String id,
   });
 
   Future<String?> crateApiPyxisHandleVideoSource({required PyxisHandle that});
-
-  Future<String> crateApiPyxisHandleReadTextFile({
-    required PyxisHandle that,
-    required String entryId,
-  });
-
-  Future<FfiEntryInfo> crateApiPyxisHandleSaveTextFile({
-    required PyxisHandle that,
-    required String entryId,
-    required String content,
-  });
-
-  Future<FfiEntryInfo> crateApiPyxisHandleCreateTextFile({
-    required PyxisHandle that,
-    required String folder,
-    required String fileName,
-    required String content,
-  });
-
-  Future<String> crateApiPyxisHandleSearchTextFiles({
-    required PyxisHandle that,
-    required String query,
-  });
-
-  Future<String> crateApiPyxisHandleStripImageMetadata({
-    required PyxisHandle that,
-    required String entryId,
-  });
-
-  Future<String> crateApiPyxisHandleFindDuplicates({required PyxisHandle that});
-
-  Future<String?> crateApiPyxisHandlePickKeyfile({required PyxisHandle that});
-
-  Future<String?> crateApiPyxisHandleGenerateKeyfile({
-    required PyxisHandle that,
-  });
-
-  Future<void> crateApiPyxisHandleClearPendingKeyfile({
-    required PyxisHandle that,
-  });
-
-  Future<String> crateApiPyxisHandleGenerateRecoveryKey({
-    required PyxisHandle that,
-    required String currentPassword,
-  });
-
-  Future<void> crateApiPyxisHandleRemoveRecoveryKey({
-    required PyxisHandle that,
-    required String currentPassword,
-  });
-
-  Future<void> crateApiPyxisHandleUnlockWithRecoveryKey({
-    required PyxisHandle that,
-    required String recoveryKey,
-    required String newPassword,
-    required bool keepRecovery,
-    required bool usePendingKeyfile,
-  });
-
-  Future<void> crateApiPyxisHandleSetKeyfile({
-    required PyxisHandle that,
-    required String currentPassword,
-    required bool attachPending,
-  });
 
   PyxisHandle crateApiCreateApp({String? configDir, String? dataDir});
 
@@ -797,6 +809,42 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<void> crateApiPyxisHandleClearPendingKeyfile({
+    required PyxisHandle that,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 8,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiPyxisHandleClearPendingKeyfileConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleClearPendingKeyfileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_clear_pending_keyfile",
+        argNames: ["that"],
+      );
+
+  @override
   Future<void> crateApiPyxisHandleClosePdf({
     required PyxisHandle that,
     String? docToken,
@@ -813,7 +861,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 8,
+            funcId: 9,
             port: port_,
           );
         },
@@ -849,7 +897,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 9,
+            funcId: 10,
             port: port_,
           );
         },
@@ -887,7 +935,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 10,
+            funcId: 11,
             port: port_,
           );
         },
@@ -929,7 +977,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 11,
+            funcId: 12,
             port: port_,
           );
         },
@@ -965,7 +1013,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 12,
+            funcId: 13,
             port: port_,
           );
         },
@@ -1006,7 +1054,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 13,
+            funcId: 14,
             port: port_,
           );
         },
@@ -1025,6 +1073,48 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "PyxisHandle_create_archive",
         argNames: ["that", "request"],
+      );
+
+  @override
+  Future<FfiEntryInfo> crateApiPyxisHandleCreateTextFile({
+    required PyxisHandle that,
+    required String folder,
+    required String fileName,
+    required String content,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(folder, serializer);
+          sse_encode_String(fileName, serializer);
+          sse_encode_String(content, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 15,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ffi_entry_info,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleCreateTextFileConstMeta,
+        argValues: [that, folder, fileName, content],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleCreateTextFileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_create_text_file",
+        argNames: ["that", "folder", "fileName", "content"],
       );
 
   @override
@@ -1052,7 +1142,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 14,
+            funcId: 16,
             port: port_,
           );
         },
@@ -1095,7 +1185,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 15,
+            funcId: 17,
             port: port_,
           );
         },
@@ -1130,7 +1220,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             serializer,
           );
           sse_encode_String(token, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -1159,7 +1249,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -1195,7 +1285,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 20,
             port: port_,
           );
         },
@@ -1233,7 +1323,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 21,
             port: port_,
           );
         },
@@ -1255,6 +1345,42 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<String> crateApiPyxisHandleFindDuplicates({
+    required PyxisHandle that,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 22,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleFindDuplicatesConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleFindDuplicatesConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_find_duplicates",
+        argNames: ["that"],
+      );
+
+  @override
   Future<FfiOpResult> crateApiPyxisHandleFmApply({
     required PyxisHandle that,
     required FfiOpRequest request,
@@ -1273,7 +1399,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 23,
             port: port_,
           );
         },
@@ -1310,7 +1436,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 24,
             port: port_,
           );
         },
@@ -1347,7 +1473,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 22,
+            funcId: 25,
             port: port_,
           );
         },
@@ -1385,7 +1511,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 26,
             port: port_,
           );
         },
@@ -1423,7 +1549,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 27,
             port: port_,
           );
         },
@@ -1460,7 +1586,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 25,
+            funcId: 28,
             port: port_,
           );
         },
@@ -1495,7 +1621,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 29,
             port: port_,
           );
         },
@@ -1517,6 +1643,109 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  void crateApiPyxisHandleForgetVerified({required PyxisHandle that}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiPyxisHandleForgetVerifiedConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleForgetVerifiedConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_forget_verified",
+        argNames: ["that"],
+      );
+
+  @override
+  Future<String?> crateApiPyxisHandleGenerateKeyfile({
+    required PyxisHandle that,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 31,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleGenerateKeyfileConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleGenerateKeyfileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_generate_keyfile",
+        argNames: ["that"],
+      );
+
+  @override
+  Future<String> crateApiPyxisHandleGenerateRecoveryKey({
+    required PyxisHandle that,
+    required String currentPassword,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(currentPassword, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 32,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleGenerateRecoveryKeyConstMeta,
+        argValues: [that, currentPassword],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleGenerateRecoveryKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_generate_recovery_key",
+        argNames: ["that", "currentPassword"],
+      );
+
+  @override
   Future<bool> crateApiPyxisHandleGenerateVideoThumb({
     required PyxisHandle that,
     required String id,
@@ -1533,7 +1762,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 27,
+            funcId: 33,
             port: port_,
           );
         },
@@ -1571,7 +1800,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 28,
+            funcId: 34,
             port: port_,
           );
         },
@@ -1602,7 +1831,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 29)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 35)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_ffi_settings_view,
@@ -1638,7 +1867,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 30,
+            funcId: 36,
             port: port_,
           );
         },
@@ -1676,7 +1905,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 31,
+            funcId: 37,
             port: port_,
           );
         },
@@ -1718,7 +1947,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 32,
+            funcId: 38,
             port: port_,
           );
         },
@@ -1758,7 +1987,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 33,
+            funcId: 39,
             port: port_,
           );
         },
@@ -1798,7 +2027,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 34,
+            funcId: 40,
             port: port_,
           );
         },
@@ -1834,7 +2063,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 35,
+            funcId: 41,
             port: port_,
           );
         },
@@ -1870,7 +2099,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 36,
+            funcId: 42,
             port: port_,
           );
         },
@@ -1904,7 +2133,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 37,
+            funcId: 43,
             port: port_,
           );
         },
@@ -1943,7 +2172,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 38,
+            funcId: 44,
             port: port_,
           );
         },
@@ -1979,7 +2208,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 39,
+            funcId: 45,
             port: port_,
           );
         },
@@ -2017,7 +2246,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 40,
+            funcId: 46,
             port: port_,
           );
         },
@@ -2051,7 +2280,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 41,
+            funcId: 47,
             port: port_,
           );
         },
@@ -2085,7 +2314,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 42,
+            funcId: 48,
             port: port_,
           );
         },
@@ -2122,7 +2351,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_String(kind, serializer);
           sse_encode_list_String(paths, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 43)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 49)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -2151,7 +2380,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 44)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 50)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -2187,7 +2416,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 45,
+            funcId: 51,
             port: port_,
           );
         },
@@ -2223,7 +2452,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 46,
+            funcId: 52,
             port: port_,
           );
         },
@@ -2263,7 +2492,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 47,
+            funcId: 53,
             port: port_,
           );
         },
@@ -2298,7 +2527,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 48,
+            funcId: 54,
             port: port_,
           );
         },
@@ -2320,6 +2549,40 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<String?> crateApiPyxisHandlePickKeyfile({required PyxisHandle that}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 55,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandlePickKeyfileConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandlePickKeyfileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_pick_keyfile",
+        argNames: ["that"],
+      );
+
+  @override
   Future<String?> crateApiPyxisHandlePickRecoverDest({
     required PyxisHandle that,
   }) {
@@ -2334,7 +2597,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 49,
+            funcId: 56,
             port: port_,
           );
         },
@@ -2370,7 +2633,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 50,
+            funcId: 57,
             port: port_,
           );
         },
@@ -2401,7 +2664,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 51)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 58)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_ffi_platform_info,
@@ -2433,7 +2696,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 52,
+            funcId: 59,
             port: port_,
           );
         },
@@ -2477,7 +2740,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 53,
+            funcId: 60,
             port: port_,
           );
         },
@@ -2513,7 +2776,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 54,
+            funcId: 61,
             port: port_,
           );
         },
@@ -2557,7 +2820,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 55,
+            funcId: 62,
             port: port_,
           );
         },
@@ -2593,7 +2856,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 56,
+            funcId: 63,
             port: port_,
           );
         },
@@ -2627,7 +2890,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 57,
+            funcId: 64,
             port: port_,
           );
         },
@@ -2649,6 +2912,44 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<String> crateApiPyxisHandleReadTextFile({
+    required PyxisHandle that,
+    required String entryId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(entryId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 65,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleReadTextFileConstMeta,
+        argValues: [that, entryId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleReadTextFileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_read_text_file",
+        argNames: ["that", "entryId"],
+      );
+
+  @override
   void crateApiPyxisHandleRecordWatchdogProbe({
     required PyxisHandle that,
     required BigInt delayMs,
@@ -2662,7 +2963,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             serializer,
           );
           sse_encode_u_64(delayMs, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 58)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 66)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -2702,7 +3003,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 59,
+            funcId: 67,
             port: port_,
           );
         },
@@ -2737,7 +3038,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             serializer,
           );
           sse_encode_String(name, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 60)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 68)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -2773,7 +3074,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 61,
+            funcId: 69,
             port: port_,
           );
         },
@@ -2792,6 +3093,44 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "PyxisHandle_rekey_vault",
         argNames: ["that", "password"],
+      );
+
+  @override
+  Future<void> crateApiPyxisHandleRemoveRecoveryKey({
+    required PyxisHandle that,
+    required String currentPassword,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(currentPassword, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 70,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleRemoveRecoveryKeyConstMeta,
+        argValues: [that, currentPassword],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleRemoveRecoveryKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_remove_recovery_key",
+        argNames: ["that", "currentPassword"],
       );
 
   @override
@@ -2815,7 +3154,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 62,
+            funcId: 71,
             port: port_,
           );
         },
@@ -2853,7 +3192,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 63,
+            funcId: 72,
             port: port_,
           );
         },
@@ -2875,6 +3214,46 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<FfiEntryInfo> crateApiPyxisHandleSaveTextFile({
+    required PyxisHandle that,
+    required String entryId,
+    required String content,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(entryId, serializer);
+          sse_encode_String(content, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 73,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_ffi_entry_info,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleSaveTextFileConstMeta,
+        argValues: [that, entryId, content],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleSaveTextFileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_save_text_file",
+        argNames: ["that", "entryId", "content"],
+      );
+
+  @override
   Future<FfiSaveResult?> crateApiPyxisHandleSaveToDevice({
     required PyxisHandle that,
     required List<FfiItemRef> items,
@@ -2891,7 +3270,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 64,
+            funcId: 74,
             port: port_,
           );
         },
@@ -2931,7 +3310,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 65,
+            funcId: 75,
             port: port_,
           );
         },
@@ -2971,7 +3350,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 66,
+            funcId: 76,
             port: port_,
           );
         },
@@ -2993,6 +3372,44 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<String> crateApiPyxisHandleSearchTextFiles({
+    required PyxisHandle that,
+    required String query,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(query, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 77,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleSearchTextFilesConstMeta,
+        argValues: [that, query],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleSearchTextFilesConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_search_text_files",
+        argNames: ["that", "query"],
+      );
+
+  @override
   Future<FfiFolderInfo> crateApiPyxisHandleSelectFolderPath({
     required PyxisHandle that,
     required String path,
@@ -3009,7 +3426,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 67,
+            funcId: 78,
             port: port_,
           );
         },
@@ -3031,6 +3448,46 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<void> crateApiPyxisHandleSetKeyfile({
+    required PyxisHandle that,
+    required String currentPassword,
+    required bool attachPending,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(currentPassword, serializer);
+          sse_encode_bool(attachPending, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 79,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleSetKeyfileConstMeta,
+        argValues: [that, currentPassword, attachPending],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleSetKeyfileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_set_keyfile",
+        argNames: ["that", "currentPassword", "attachPending"],
+      );
+
+  @override
   Future<BigInt> crateApiPyxisHandleSharedWaiting({required PyxisHandle that}) {
     return handler.executeNormal(
       NormalTask(
@@ -3043,7 +3500,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 68,
+            funcId: 80,
             port: port_,
           );
         },
@@ -3077,7 +3534,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 69,
+            funcId: 81,
             port: port_,
           );
         },
@@ -3099,6 +3556,44 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<String> crateApiPyxisHandleStripImageMetadata({
+    required PyxisHandle that,
+    required String entryId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(entryId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 82,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleStripImageMetadataConstMeta,
+        argValues: [that, entryId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleStripImageMetadataConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_strip_image_metadata",
+        argNames: ["that", "entryId"],
+      );
+
+  @override
   Stream<PyxisEvent> crateApiPyxisHandleSubscribeEvents({
     required PyxisHandle that,
   }) {
@@ -3116,7 +3611,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 70,
+              funcId: 83,
               port: port_,
             );
           },
@@ -3158,7 +3653,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 71,
+            funcId: 84,
             port: port_,
           );
         },
@@ -3195,7 +3690,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 72,
+            funcId: 85,
             port: port_,
           );
         },
@@ -3235,7 +3730,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 73,
+            funcId: 86,
             port: port_,
           );
         },
@@ -3275,7 +3770,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 74,
+            funcId: 87,
             port: port_,
           );
         },
@@ -3313,7 +3808,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 75,
+            funcId: 88,
             port: port_,
           );
         },
@@ -3334,6 +3829,100 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
+  Future<void> crateApiPyxisHandleUnlockVerified({
+    required PyxisHandle that,
+    required String writablePath,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(writablePath, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 89,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleUnlockVerifiedConstMeta,
+        argValues: [that, writablePath],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleUnlockVerifiedConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_unlock_verified",
+        argNames: ["that", "writablePath"],
+      );
+
+  @override
+  Future<void> crateApiPyxisHandleUnlockWithRecoveryKey({
+    required PyxisHandle that,
+    required String recoveryKey,
+    required String newPassword,
+    required bool keepRecovery,
+    required bool usePendingKeyfile,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(recoveryKey, serializer);
+          sse_encode_String(newPassword, serializer);
+          sse_encode_bool(keepRecovery, serializer);
+          sse_encode_bool(usePendingKeyfile, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 90,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleUnlockWithRecoveryKeyConstMeta,
+        argValues: [
+          that,
+          recoveryKey,
+          newPassword,
+          keepRecovery,
+          usePendingKeyfile,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleUnlockWithRecoveryKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_unlock_with_recovery_key",
+        argNames: [
+          "that",
+          "recoveryKey",
+          "newPassword",
+          "keepRecovery",
+          "usePendingKeyfile",
+        ],
+      );
+
+  @override
   Future<FfiVaultDetails> crateApiPyxisHandleVaultDetails({
     required PyxisHandle that,
   }) {
@@ -3348,7 +3937,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 76,
+            funcId: 91,
             port: port_,
           );
         },
@@ -3384,7 +3973,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 77,
+            funcId: 92,
             port: port_,
           );
         },
@@ -3420,7 +4009,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 78,
+            funcId: 93,
             port: port_,
           );
         },
@@ -3442,6 +4031,44 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<void> crateApiPyxisHandleVerifyPasswordReadonly({
+    required PyxisHandle that,
+    required String password,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(password, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 94,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleVerifyPasswordReadonlyConstMeta,
+        argValues: [that, password],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleVerifyPasswordReadonlyConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_verify_password_readonly",
+        argNames: ["that", "password"],
+      );
+
+  @override
   Future<String?> crateApiPyxisHandleVideoProblem({
     required PyxisHandle that,
     required String id,
@@ -3458,7 +4085,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 79,
+            funcId: 95,
             port: port_,
           );
         },
@@ -3492,7 +4119,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 80,
+            funcId: 96,
             port: port_,
           );
         },
@@ -3514,516 +4141,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<String> crateApiPyxisHandleReadTextFile({
-    required PyxisHandle that,
-    required String entryId,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          sse_encode_String(entryId, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 83,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_String,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleReadTextFileConstMeta,
-        argValues: [that, entryId],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleReadTextFileConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_read_text_file",
-        argNames: ["that", "entryId"],
-      );
-
-  @override
-  Future<FfiEntryInfo> crateApiPyxisHandleSaveTextFile({
-    required PyxisHandle that,
-    required String entryId,
-    required String content,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          sse_encode_String(entryId, serializer);
-          sse_encode_String(content, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 84,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_ffi_entry_info,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleSaveTextFileConstMeta,
-        argValues: [that, entryId, content],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleSaveTextFileConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_save_text_file",
-        argNames: ["that", "entryId", "content"],
-      );
-
-  @override
-  Future<FfiEntryInfo> crateApiPyxisHandleCreateTextFile({
-    required PyxisHandle that,
-    required String folder,
-    required String fileName,
-    required String content,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          sse_encode_String(folder, serializer);
-          sse_encode_String(fileName, serializer);
-          sse_encode_String(content, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 85,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_ffi_entry_info,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleCreateTextFileConstMeta,
-        argValues: [that, folder, fileName, content],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleCreateTextFileConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_create_text_file",
-        argNames: ["that", "folder", "fileName", "content"],
-      );
-
-  @override
-  Future<String> crateApiPyxisHandleSearchTextFiles({
-    required PyxisHandle that,
-    required String query,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          sse_encode_String(query, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 86,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_String,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleSearchTextFilesConstMeta,
-        argValues: [that, query],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleSearchTextFilesConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_search_text_files",
-        argNames: ["that", "query"],
-      );
-
-  @override
-  Future<String> crateApiPyxisHandleStripImageMetadata({
-    required PyxisHandle that,
-    required String entryId,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          sse_encode_String(entryId, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 87,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_String,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleStripImageMetadataConstMeta,
-        argValues: [that, entryId],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleStripImageMetadataConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_strip_image_metadata",
-        argNames: ["that", "entryId"],
-      );
-
-  @override
-  Future<String> crateApiPyxisHandleFindDuplicates({
-    required PyxisHandle that,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 88,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_String,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleFindDuplicatesConstMeta,
-        argValues: [that],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleFindDuplicatesConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_find_duplicates",
-        argNames: ["that"],
-      );
-
-  @override
-  Future<String?> crateApiPyxisHandlePickKeyfile({required PyxisHandle that}) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 89,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_opt_String,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandlePickKeyfileConstMeta,
-        argValues: [that],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandlePickKeyfileConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_pick_keyfile",
-        argNames: ["that"],
-      );
-
-  @override
-  Future<String?> crateApiPyxisHandleGenerateKeyfile({
-    required PyxisHandle that,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 90,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_opt_String,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleGenerateKeyfileConstMeta,
-        argValues: [that],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleGenerateKeyfileConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_generate_keyfile",
-        argNames: ["that"],
-      );
-
-  @override
-  Future<void> crateApiPyxisHandleClearPendingKeyfile({
-    required PyxisHandle that,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 91,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiPyxisHandleClearPendingKeyfileConstMeta,
-        argValues: [that],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleClearPendingKeyfileConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_clear_pending_keyfile",
-        argNames: ["that"],
-      );
-
-  @override
-  Future<String> crateApiPyxisHandleGenerateRecoveryKey({
-    required PyxisHandle that,
-    required String currentPassword,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          sse_encode_String(currentPassword, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 92,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_String,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleGenerateRecoveryKeyConstMeta,
-        argValues: [that, currentPassword],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleGenerateRecoveryKeyConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_generate_recovery_key",
-        argNames: ["that", "currentPassword"],
-      );
-
-  @override
-  Future<void> crateApiPyxisHandleRemoveRecoveryKey({
-    required PyxisHandle that,
-    required String currentPassword,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          sse_encode_String(currentPassword, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 93,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleRemoveRecoveryKeyConstMeta,
-        argValues: [that, currentPassword],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleRemoveRecoveryKeyConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_remove_recovery_key",
-        argNames: ["that", "currentPassword"],
-      );
-
-  @override
-  Future<void> crateApiPyxisHandleUnlockWithRecoveryKey({
-    required PyxisHandle that,
-    required String recoveryKey,
-    required String newPassword,
-    required bool keepRecovery,
-    required bool usePendingKeyfile,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          sse_encode_String(recoveryKey, serializer);
-          sse_encode_String(newPassword, serializer);
-          sse_encode_bool(keepRecovery, serializer);
-          sse_encode_bool(usePendingKeyfile, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 94,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleUnlockWithRecoveryKeyConstMeta,
-        argValues: [
-          that,
-          recoveryKey,
-          newPassword,
-          keepRecovery,
-          usePendingKeyfile,
-        ],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleUnlockWithRecoveryKeyConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_unlock_with_recovery_key",
-        argNames: [
-          "that",
-          "recoveryKey",
-          "newPassword",
-          "keepRecovery",
-          "usePendingKeyfile",
-        ],
-      );
-
-  @override
-  Future<void> crateApiPyxisHandleSetKeyfile({
-    required PyxisHandle that,
-    required String currentPassword,
-    required bool attachPending,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          sse_encode_String(currentPassword, serializer);
-          sse_encode_bool(attachPending, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 95,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleSetKeyfileConstMeta,
-        argValues: [that, currentPassword, attachPending],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleSetKeyfileConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_set_keyfile",
-        argNames: ["that", "currentPassword", "attachPending"],
-      );
-
-  @override
   PyxisHandle crateApiCreateApp({String? configDir, String? dataDir}) {
     return handler.executeSync(
       SyncTask(
@@ -4031,7 +4148,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_opt_String(configDir, serializer);
           sse_encode_opt_String(dataDir, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 81)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 97)!;
         },
         codec: SseCodec(
           decodeSuccessData:
@@ -4056,7 +4173,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 82)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 98)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_ffi_strength_choices,
@@ -9263,6 +9380,9 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
   Future<FfiCheckView> checkContainer() =>
       RustLib.instance.api.crateApiPyxisHandleCheckContainer(that: this);
 
+  Future<void> clearPendingKeyfile() =>
+      RustLib.instance.api.crateApiPyxisHandleClearPendingKeyfile(that: this);
+
   Future<void> closePdf({String? docToken}) => RustLib.instance.api
       .crateApiPyxisHandleClosePdf(that: this, docToken: docToken);
 
@@ -9293,6 +9413,17 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
   }) => RustLib.instance.api.crateApiPyxisHandleCreateArchive(
     that: this,
     request: request,
+  );
+
+  Future<FfiEntryInfo> createTextFile({
+    required String folder,
+    required String fileName,
+    required String content,
+  }) => RustLib.instance.api.crateApiPyxisHandleCreateTextFile(
+    that: this,
+    folder: folder,
+    fileName: fileName,
+    content: content,
   );
 
   Future<void> createVault({
@@ -9330,6 +9461,9 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
     request: request,
   );
 
+  Future<String> findDuplicates() =>
+      RustLib.instance.api.crateApiPyxisHandleFindDuplicates(that: this);
+
   Future<FfiOpResult> fmApply({
     required FfiOpRequest request,
     Map<String, String>? decisions,
@@ -9363,6 +9497,19 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
 
   Future<FfiSettingsView> forgetLastVault() =>
       RustLib.instance.api.crateApiPyxisHandleForgetLastVault(that: this);
+
+  /// pyxisOS (F9): drop a verified key that will not be used.
+  void forgetVerified() =>
+      RustLib.instance.api.crateApiPyxisHandleForgetVerified(that: this);
+
+  Future<String?> generateKeyfile() =>
+      RustLib.instance.api.crateApiPyxisHandleGenerateKeyfile(that: this);
+
+  Future<String> generateRecoveryKey({required String currentPassword}) =>
+      RustLib.instance.api.crateApiPyxisHandleGenerateRecoveryKey(
+        that: this,
+        currentPassword: currentPassword,
+      );
 
   Future<bool> generateVideoThumb({required String id}) => RustLib.instance.api
       .crateApiPyxisHandleGenerateVideoThumb(that: this, id: id);
@@ -9478,6 +9625,9 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
   Future<FfiFolderInfo?> pickFolder() =>
       RustLib.instance.api.crateApiPyxisHandlePickFolder(that: this);
 
+  Future<String?> pickKeyfile() =>
+      RustLib.instance.api.crateApiPyxisHandlePickKeyfile(that: this);
+
   Future<String?> pickRecoverDest() =>
       RustLib.instance.api.crateApiPyxisHandlePickRecoverDest(that: this);
 
@@ -9525,6 +9675,9 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
   Future<void> quickUnlock() =>
       RustLib.instance.api.crateApiPyxisHandleQuickUnlock(that: this);
 
+  Future<String> readTextFile({required String entryId}) => RustLib.instance.api
+      .crateApiPyxisHandleReadTextFile(that: this, entryId: entryId);
+
   /// Records a UI main-thread watchdog measurement (in milliseconds).
   void recordWatchdogProbe({required BigInt delayMs}) => RustLib.instance.api
       .crateApiPyxisHandleRecordWatchdogProbe(that: this, delayMs: delayMs);
@@ -9548,6 +9701,12 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
       .api
       .crateApiPyxisHandleRekeyVault(that: this, password: password);
 
+  Future<void> removeRecoveryKey({required String currentPassword}) =>
+      RustLib.instance.api.crateApiPyxisHandleRemoveRecoveryKey(
+        that: this,
+        currentPassword: currentPassword,
+      );
+
   Future<MediaBytes> renderPdfPage({
     required String docToken,
     required int pageIndex,
@@ -9564,6 +9723,15 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
         that: this,
         settings: settings,
       );
+
+  Future<FfiEntryInfo> saveTextFile({
+    required String entryId,
+    required String content,
+  }) => RustLib.instance.api.crateApiPyxisHandleSaveTextFile(
+    that: this,
+    entryId: entryId,
+    content: content,
+  );
 
   Future<FfiSaveResult?> saveToDevice({required List<FfiItemRef> items}) =>
       RustLib.instance.api.crateApiPyxisHandleSaveToDevice(
@@ -9587,11 +9755,25 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
     query: query,
   );
 
+  Future<String> searchTextFiles({required String query}) => RustLib
+      .instance
+      .api
+      .crateApiPyxisHandleSearchTextFiles(that: this, query: query);
+
   /// Selects a vault directory directly by path (for tests, CLI args, or custom pickers).
   Future<FfiFolderInfo> selectFolderPath({required String path}) => RustLib
       .instance
       .api
       .crateApiPyxisHandleSelectFolderPath(that: this, path: path);
+
+  Future<void> setKeyfile({
+    required String currentPassword,
+    required bool attachPending,
+  }) => RustLib.instance.api.crateApiPyxisHandleSetKeyfile(
+    that: this,
+    currentPassword: currentPassword,
+    attachPending: attachPending,
+  );
 
   Future<BigInt> sharedWaiting() =>
       RustLib.instance.api.crateApiPyxisHandleSharedWaiting(that: this);
@@ -9599,6 +9781,11 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
   /// Cleanly locks the vault, stops the loopback video server, and drops the event sink.
   Future<void> shutdown() =>
       RustLib.instance.api.crateApiPyxisHandleShutdown(that: this);
+
+  Future<String> stripImageMetadata({required String entryId}) => RustLib
+      .instance
+      .api
+      .crateApiPyxisHandleStripImageMetadata(that: this, entryId: entryId);
 
   /// Subscribes Flutter to outbound Rust events (progress, background lock,
   /// drag-and-drop notices, Android share-sheet notifications).
@@ -9636,81 +9823,11 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
   Future<void> unlock({required String password}) => RustLib.instance.api
       .crateApiPyxisHandleUnlock(that: this, password: password);
 
-  Future<FfiVaultDetails> vaultDetails() =>
-      RustLib.instance.api.crateApiPyxisHandleVaultDetails(that: this);
-
-  Future<FfiVaultInfo> vaultInfo() =>
-      RustLib.instance.api.crateApiPyxisHandleVaultInfo(that: this);
-
-  Future<FfiVaultSize> vaultSize() =>
-      RustLib.instance.api.crateApiPyxisHandleVaultSize(that: this);
-
-  Future<String?> videoProblem({required String id}) =>
-      RustLib.instance.api.crateApiPyxisHandleVideoProblem(that: this, id: id);
-
-  /// Returns the authenticated loopback base URL (`http://127.0.0.1:<port>/v/<token>`)
-  /// for `media_kit` video playback (Phase 3 Step 3a parity; superseded by
-  /// `mpv_stream_cb_add_ro` in Step 3b).
-  Future<String?> videoSource() =>
-      RustLib.instance.api.crateApiPyxisHandleVideoSource(that: this);
-
-  Future<String> readTextFile({required String entryId}) => RustLib.instance.api
-      .crateApiPyxisHandleReadTextFile(that: this, entryId: entryId);
-
-  Future<FfiEntryInfo> saveTextFile({
-    required String entryId,
-    required String content,
-  }) => RustLib.instance.api.crateApiPyxisHandleSaveTextFile(
-    that: this,
-    entryId: entryId,
-    content: content,
-  );
-
-  Future<FfiEntryInfo> createTextFile({
-    required String folder,
-    required String fileName,
-    required String content,
-  }) => RustLib.instance.api.crateApiPyxisHandleCreateTextFile(
-    that: this,
-    folder: folder,
-    fileName: fileName,
-    content: content,
-  );
-
-  Future<String> searchTextFiles({required String query}) => RustLib
-      .instance
-      .api
-      .crateApiPyxisHandleSearchTextFiles(that: this, query: query);
-
-  Future<String> stripImageMetadata({required String entryId}) => RustLib
-      .instance
-      .api
-      .crateApiPyxisHandleStripImageMetadata(that: this, entryId: entryId);
-
-  Future<String> findDuplicates() =>
-      RustLib.instance.api.crateApiPyxisHandleFindDuplicates(that: this);
-
-  Future<String?> pickKeyfile() =>
-      RustLib.instance.api.crateApiPyxisHandlePickKeyfile(that: this);
-
-  Future<String?> generateKeyfile() =>
-      RustLib.instance.api.crateApiPyxisHandleGenerateKeyfile(that: this);
-
-  Future<void> clearPendingKeyfile() =>
-      RustLib.instance.api.crateApiPyxisHandleClearPendingKeyfile(that: this);
-
-  Future<String> generateRecoveryKey({required String currentPassword}) =>
-      RustLib.instance.api.crateApiPyxisHandleGenerateRecoveryKey(
+  /// pyxisOS (F9): open the writable exposure of the vault just verified.
+  Future<void> unlockVerified({required String writablePath}) =>
+      RustLib.instance.api.crateApiPyxisHandleUnlockVerified(
         that: this,
-        currentPassword: currentPassword,
-      );
-
-  Future<void> removeRecoveryKey({required String currentPassword}) => RustLib
-      .instance
-      .api
-      .crateApiPyxisHandleRemoveRecoveryKey(
-        that: this,
-        currentPassword: currentPassword,
+        writablePath: writablePath,
       );
 
   Future<void> unlockWithRecoveryKey({
@@ -9726,12 +9843,29 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
     usePendingKeyfile: usePendingKeyfile,
   );
 
-  Future<void> setKeyfile({
-    required String currentPassword,
-    required bool attachPending,
-  }) => RustLib.instance.api.crateApiPyxisHandleSetKeyfile(
-    that: this,
-    currentPassword: currentPassword,
-    attachPending: attachPending,
-  );
+  Future<FfiVaultDetails> vaultDetails() =>
+      RustLib.instance.api.crateApiPyxisHandleVaultDetails(that: this);
+
+  Future<FfiVaultInfo> vaultInfo() =>
+      RustLib.instance.api.crateApiPyxisHandleVaultInfo(that: this);
+
+  Future<FfiVaultSize> vaultSize() =>
+      RustLib.instance.api.crateApiPyxisHandleVaultSize(that: this);
+
+  /// pyxisOS (F9): check the password against the read-only vault folder
+  /// picked with `select_folder_path`; nothing is written there.
+  Future<void> verifyPasswordReadonly({required String password}) =>
+      RustLib.instance.api.crateApiPyxisHandleVerifyPasswordReadonly(
+        that: this,
+        password: password,
+      );
+
+  Future<String?> videoProblem({required String id}) =>
+      RustLib.instance.api.crateApiPyxisHandleVideoProblem(that: this, id: id);
+
+  /// Returns the authenticated loopback base URL (`http://127.0.0.1:<port>/v/<token>`)
+  /// for `media_kit` video playback (Phase 3 Step 3a parity; superseded by
+  /// `mpv_stream_cb_add_ro` in Step 3b).
+  Future<String?> videoSource() =>
+      RustLib.instance.api.crateApiPyxisHandleVideoSource(that: this);
 }

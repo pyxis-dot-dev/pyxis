@@ -11,6 +11,8 @@ import 'package:pyxis/media/audio_controller.dart';
 import 'package:pyxis/media/media_cache.dart';
 import 'package:pyxis/media/media_session.dart';
 import 'package:pyxis/features/auth/idle_controller.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
+import 'package:pyxis/platform/pyxis_os_sticks.dart';
 
 enum AppScreen { start, unlock, create, vault }
 
@@ -530,8 +532,112 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
+  // ---- pyxisOS: vaults on USB sticks through pyxis-sysd (F9) -------------
+
+  /// The vault picked on a stick, waiting for its password.
+  PyxisOsVault? osVault;
+
+  /// The anti-evil-maid phrase for [osVault] (LAW-04.6), once sysd answered.
+  PhraseResult? osPhrase;
+
+  /// The volume whose vault folder is writable now (LAW-03.4), if any.
+  String? osExposedUuid;
+
+  /// Open [vault] on its read-only mount and ask sysd for its phrase.
+  Future<void> openOsVault(PyxisOsVault vault) async {
+    clearError();
+    osVault = vault;
+    osPhrase = null;
+    try {
+      final info = await backend.selectFolderPath(vault.readOnlyPath);
+      await _openFolderInfo(info);
+    } catch (e) {
+      osVault = null;
+      error = PyxisUiError.from(e);
+      notifyListeners();
+      return;
+    }
+    final phrase = await showPhrase(vault);
+    if (identical(osVault, vault)) {
+      osPhrase = phrase;
+      notifyListeners();
+    }
+  }
+
+  /// LAW-03.4 with the owner's F9 decision: the password is checked against
+  /// the read-only copy first; only then does the folder become writable.
+  Future<void> _unlockOnPyxisOs(PyxisOsVault vault, String password) async {
+    await backend.verifyPasswordReadonly(password);
+    try {
+      final writable = await exposeVault(vault);
+      osExposedUuid = vault.uuid;
+      await backend.unlockVerified(writable);
+    } catch (_) {
+      backend.forgetVerified();
+      osExposedUuid = null;
+      await lockSession();
+      rethrow;
+    }
+  }
+
+  /// Make a new, empty vault folder [name] on [volume] writable, then show
+  /// the create screen for it. Locking or going back ends the exposure.
+  Future<void> createOsVault(PyxisOsVolume volume, String name) async {
+    clearError();
+    final vault = PyxisOsVault(
+      device: volume.device,
+      uuid: volume.uuid,
+      directory: name,
+      filesystem: volume.filesystem,
+    );
+    try {
+      final writable = await exposeVault(vault, create: true);
+      osExposedUuid = vault.uuid;
+      osVault = vault;
+      osPhrase = null;
+      final info = await backend.selectFolderPath(writable);
+      await _openFolderInfo(info);
+    } catch (e) {
+      osVault = null;
+      osExposedUuid = null;
+      await lockSession();
+      error = PyxisUiError.from(e);
+      notifyListeners();
+    }
+  }
+
+  /// LAW-04.6 / LAW-00.5: seal [phrase] to this PC and keep it next to the
+  /// open vault. Only while a vault on a stick is unlocked.
+  Future<void> saveOsPhrase(String phrase) async {
+    final uuid = osExposedUuid;
+    if (uuid == null) {
+      throw const SysdError('not_found', 'No vault on a stick is open.');
+    }
+    await savePhrase(uuid, phrase);
+  }
+
+  /// LAW-05.3 step 1, then the system steps in sysd (which ends this
+  /// process). Bound to the panic hotkey.
+  Future<void> panic() async {
+    if (!kPyxisOs) return;
+    try {
+      await lockVault();
+    } finally {
+      await panicLock();
+    }
+  }
+
   void backToStart() {
     clearError();
+    if (kPyxisOs) {
+      backend.forgetVerified();
+      osVault = null;
+      osPhrase = null;
+      if (osExposedUuid != null) {
+        osExposedUuid = null;
+        unawaited(lockSession());
+      }
+    }
     pendingFolder = null;
     pendingKeyfileName = null;
     quickStatus = null;
@@ -670,7 +776,12 @@ class PyxisAppController extends ChangeNotifier {
     clearError();
     _setBusy(true);
     try {
-      await backend.unlock(password);
+      final vault = osVault;
+      if (kPyxisOs && vault != null) {
+        await _unlockOnPyxisOs(vault, password);
+      } else {
+        await backend.unlock(password);
+      }
       await _enterUnlockedVault();
       return true;
     } catch (e) {
@@ -755,6 +866,13 @@ class PyxisAppController extends ChangeNotifier {
 
   Future<void> _handleLockedLocally({String? reason}) async {
     autoLock.setUnlocked(false);
+    if (kPyxisOs) {
+      // LAW-03.4: every lock path ends the write exposure.
+      osVault = null;
+      osPhrase = null;
+      osExposedUuid = null;
+      await lockSession();
+    }
     unawaited(secureClipboard.clearNow());
     await audio.stopOnLock();
     await mediaSession?.onVaultLocked();

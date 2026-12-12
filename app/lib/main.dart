@@ -10,6 +10,7 @@ import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/auth_screens.dart';
+import 'package:pyxis/features/auth/pyxis_os_screens.dart';
 import 'package:pyxis/features/browser/archive_dialogs.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/vault_shell.dart';
@@ -380,7 +381,10 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
                       MediaQuery.disableAnimationsOf(context) ||
                       _app.reducedMotion,
                 ),
-                child: child ?? const SizedBox.shrink(),
+                child: PanicHotkey(
+                  controller: _app,
+                  child: child ?? const SizedBox.shrink(),
+                ),
               ),
             ),
           );

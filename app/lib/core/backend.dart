@@ -157,6 +157,16 @@ abstract class PyxisBackend {
     int? pageCount,
   });
   Future<void> unlock(String password);
+
+  /// pyxisOS (F9): check the password against the read-only folder picked
+  /// with [selectFolderPath]; nothing is written there.
+  Future<void> verifyPasswordReadonly(String password);
+
+  /// pyxisOS (F9): open the writable exposure of the vault just verified.
+  Future<void> unlockVerified(String writablePath);
+
+  /// pyxisOS (F9): drop a verified key that will not be used.
+  void forgetVerified();
   Future<void> lock();
   void cancelOperation();
 
@@ -354,6 +364,14 @@ class FfiPyxisBackend implements PyxisBackend {
   );
   @override
   Future<void> unlock(String password) => _handle.unlock(password: password);
+  @override
+  Future<void> verifyPasswordReadonly(String password) =>
+      _handle.verifyPasswordReadonly(password: password);
+  @override
+  Future<void> unlockVerified(String writablePath) =>
+      _handle.unlockVerified(writablePath: writablePath);
+  @override
+  void forgetVerified() => _handle.forgetVerified();
   @override
   Future<void> lock() => _handle.lock();
   @override

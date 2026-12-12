@@ -7,6 +7,7 @@ import 'package:pyxis/core/kdf_text.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/auth_screens.dart';
+import 'package:pyxis/features/auth/pyxis_os_screens.dart';
 import 'package:pyxis/features/settings/appearance_screen.dart';
 import 'package:pyxis/features/settings/recovery_dialogs.dart';
 
@@ -494,6 +495,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Text(_message!),
+            ),
+            const SizedBox(height: 12),
+          ],
+
+          // pyxisOS (C4, LAW-00.5): the anti-evil-maid phrase for this PC.
+          if (app.osExposedUuid != null) ...[
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Phrase for this PC',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'pyxisOS shows this phrase before you type your '
+                      'password on this PC. If it is ever missing here, do '
+                      'not unlock.',
+                      style: TextStyle(fontSize: 13, color: p.muted),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        await showSavePhraseDialog(context, app);
+                        if (mounted) setState(() {});
+                      },
+                      icon: const PyxisIcon('shield-check'),
+                      label: const Text('Set phrase for this PC…'),
+                    ),
+                  ],
+                ),
+              ),
             ),
             const SizedBox(height: 12),
           ],

@@ -58,6 +58,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiCheckView> checkContainer();
 
+  Future<void> clearPendingKeyfile();
+
   Future<void> closePdf({String? docToken});
 
   Future<FfiCompactionPlan?> compactContainer();
@@ -74,6 +76,12 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiCreateArchiveResult> createArchive({
     required FfiCreateArchiveRequest request,
+  });
+
+  Future<FfiEntryInfo> createTextFile({
+    required String folder,
+    required String fileName,
+    required String content,
   });
 
   Future<void> createVault({
@@ -95,6 +103,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiExtractResult> extractArchive({required FfiExtractRequest request});
 
+  Future<String> findDuplicates();
+
   Future<FfiOpResult> fmApply({
     required FfiOpRequest request,
     Map<String, String>? decisions,
@@ -111,6 +121,13 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   Future<FfiOpResult> fmUndo({required List<FfiUndoItem> items});
 
   Future<FfiSettingsView> forgetLastVault();
+
+  /// pyxisOS (F9): drop a verified key that will not be used.
+  void forgetVerified();
+
+  Future<String?> generateKeyfile();
+
+  Future<String> generateRecoveryKey({required String currentPassword});
 
   Future<bool> generateVideoThumb({required String id});
 
@@ -173,6 +190,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiFolderInfo?> pickFolder();
 
+  Future<String?> pickKeyfile();
+
   Future<String?> pickRecoverDest();
 
   Future<FfiFolderInfo?> pickVault();
@@ -201,6 +220,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<void> quickUnlock();
 
+  Future<String> readTextFile({required String entryId});
+
   /// Records a UI main-thread watchdog measurement (in milliseconds).
   void recordWatchdogProbe({required BigInt delayMs});
 
@@ -214,6 +235,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiRekeyResult> rekeyVault({required String password});
 
+  Future<void> removeRecoveryKey({required String currentPassword});
+
   Future<MediaBytes> renderPdfPage({
     required String docToken,
     required int pageIndex,
@@ -221,6 +244,11 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   });
 
   Future<FfiSettingsView> saveSettings({required FfiSettingsInput settings});
+
+  Future<FfiEntryInfo> saveTextFile({
+    required String entryId,
+    required String content,
+  });
 
   Future<FfiSaveResult?> saveToDevice({required List<FfiItemRef> items});
 
@@ -231,13 +259,22 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required String query,
   });
 
+  Future<String> searchTextFiles({required String query});
+
   /// Selects a vault directory directly by path (for tests, CLI args, or custom pickers).
   Future<FfiFolderInfo> selectFolderPath({required String path});
+
+  Future<void> setKeyfile({
+    required String currentPassword,
+    required bool attachPending,
+  });
 
   Future<BigInt> sharedWaiting();
 
   /// Cleanly locks the vault, stops the loopback video server, and drops the event sink.
   Future<void> shutdown();
+
+  Future<String> stripImageMetadata({required String entryId});
 
   /// Subscribes Flutter to outbound Rust events (progress, background lock,
   /// drag-and-drop notices, Android share-sheet notifications).
@@ -259,47 +296,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<void> unlock({required String password});
 
-  Future<FfiVaultDetails> vaultDetails();
-
-  Future<FfiVaultInfo> vaultInfo();
-
-  Future<FfiVaultSize> vaultSize();
-
-  Future<String?> videoProblem({required String id});
-
-  /// Returns the authenticated loopback base URL (`http://127.0.0.1:<port>/v/<token>`)
-  /// for `media_kit` video playback (Phase 3 Step 3a parity; superseded by
-  /// `mpv_stream_cb_add_ro` in Step 3b).
-  Future<String?> videoSource();
-
-  Future<String> readTextFile({required String entryId});
-
-  Future<FfiEntryInfo> saveTextFile({
-    required String entryId,
-    required String content,
-  });
-
-  Future<FfiEntryInfo> createTextFile({
-    required String folder,
-    required String fileName,
-    required String content,
-  });
-
-  Future<String> searchTextFiles({required String query});
-
-  Future<String> stripImageMetadata({required String entryId});
-
-  Future<String> findDuplicates();
-
-  Future<String?> pickKeyfile();
-
-  Future<String?> generateKeyfile();
-
-  Future<void> clearPendingKeyfile();
-
-  Future<String> generateRecoveryKey({required String currentPassword});
-
-  Future<void> removeRecoveryKey({required String currentPassword});
+  /// pyxisOS (F9): open the writable exposure of the vault just verified.
+  Future<void> unlockVerified({required String writablePath});
 
   Future<void> unlockWithRecoveryKey({
     required String recoveryKey,
@@ -308,8 +306,20 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required bool usePendingKeyfile,
   });
 
-  Future<void> setKeyfile({
-    required String currentPassword,
-    required bool attachPending,
-  });
+  Future<FfiVaultDetails> vaultDetails();
+
+  Future<FfiVaultInfo> vaultInfo();
+
+  Future<FfiVaultSize> vaultSize();
+
+  /// pyxisOS (F9): check the password against the read-only vault folder
+  /// picked with `select_folder_path`; nothing is written there.
+  Future<void> verifyPasswordReadonly({required String password});
+
+  Future<String?> videoProblem({required String id});
+
+  /// Returns the authenticated loopback base URL (`http://127.0.0.1:<port>/v/<token>`)
+  /// for `media_kit` video playback (Phase 3 Step 3a parity; superseded by
+  /// `mpv_stream_cb_add_ro` in Step 3b).
+  Future<String?> videoSource();
 }

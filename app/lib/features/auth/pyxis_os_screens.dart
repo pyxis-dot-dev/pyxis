@@ -1,0 +1,410 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
+import 'package:pyxis/platform/pyxis_os_sticks.dart';
+
+/// pyxisOS start screen body (F9): USB sticks are blocked until the user
+/// allows one (LAW-03.7); its volumes are mounted read-only (LAW-03.3) and
+/// the vault folders on them are listed.
+class PyxisOsSticksPanel extends StatefulWidget {
+  const PyxisOsSticksPanel({super.key, required this.controller});
+
+  final PyxisAppController controller;
+
+  @override
+  State<PyxisOsSticksPanel> createState() => _PyxisOsSticksPanelState();
+}
+
+class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
+  List<PyxisOsStick> _sticks = const [];
+  List<PyxisOsVolume> _volumes = const [];
+  bool _working = false;
+  String? _message;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refresh());
+  }
+
+  Future<void> _run(Future<void> Function() action) async {
+    if (_working) return;
+    setState(() {
+      _working = true;
+      _message = null;
+    });
+    try {
+      await action();
+    } on SysdError catch (e) {
+      _message = e.message;
+    } catch (_) {
+      _message = 'pyxisOS could not reach the system service. Try again.';
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Future<void> _refresh() => _run(() async {
+    final sticks = await listSticks();
+    final volumes = sticks.any((s) => s.allowed)
+        ? await findVolumes(wait: Duration.zero)
+        : const <PyxisOsVolume>[];
+    if (!mounted) return;
+    setState(() {
+      _sticks = sticks;
+      _volumes = volumes;
+    });
+  });
+
+  Future<void> _allow(PyxisOsStick stick) => _run(() async {
+    await allowStick(stick.id);
+    final volumes = await findVolumes();
+    final sticks = await listSticks();
+    if (!mounted) return;
+    setState(() {
+      _sticks = sticks;
+      _volumes = volumes;
+      if (volumes.isEmpty) {
+        _message =
+            'pyxisOS found nothing it can open on this stick. It reads '
+            'FAT32, exFAT and ext4 volumes.';
+      }
+    });
+  });
+
+  Future<void> _newVault(PyxisOsVolume volume) async {
+    final nameCtrl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('New vault on this stick'),
+        content: TextField(
+          controller: nameCtrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'Vault name',
+            hintText: 'Photos',
+          ),
+          onSubmitted: (v) => Navigator.of(ctx).pop(v.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(nameCtrl.text.trim()),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    if (name == null || name.isEmpty) return;
+    await widget.controller.createOsVault(volume, name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    final c = widget.controller;
+    final busy = _working || c.busy;
+    final blocked = _sticks.where((s) => !s.allowed).toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final volume in _volumes) ...[
+          Card(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final vault in volume.vaults)
+                  ListTile(
+                    leading: const PyxisIcon('lock', size: 18),
+                    title: Text(vault.directory),
+                    subtitle: Text(
+                      volume.writable
+                          ? 'On a USB stick'
+                          : 'On a USB stick (ext4: read-only for now)',
+                      style: TextStyle(color: p.muted, fontSize: 12),
+                    ),
+                    onTap: busy || !vault.writable
+                        ? null
+                        : () => unawaited(c.openOsVault(vault)),
+                  ),
+                if (volume.vaults.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Text(
+                      'No vault on this stick yet.',
+                      style: TextStyle(color: p.muted, fontSize: 13),
+                    ),
+                  ),
+                if (volume.writable)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                    child: OutlinedButton.icon(
+                      onPressed: busy ? null : () => _newVault(volume),
+                      icon: const PyxisIcon('folder-plus', size: 18),
+                      label: const Text('New vault on this stick'),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        for (final stick in blocked)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: OutlinedButton.icon(
+              onPressed: busy || !stick.storageOnly
+                  ? null
+                  : () => _allow(stick),
+              icon: const PyxisIcon('folder', size: 18),
+              label: Text(
+                stick.storageOnly
+                    ? 'Use ${stick.label}'
+                    : '${stick.label} is not only a storage device',
+              ),
+            ),
+          ),
+        if (_sticks.isEmpty && !_working)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              'Plug in the USB stick with your vault.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: p.muted, fontSize: 13),
+            ),
+          ),
+        if (_message != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              _message!,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: p.warning, fontSize: 13),
+            ),
+          ),
+        TextButton.icon(
+          onPressed: busy ? null : _refresh,
+          icon: _working
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const PyxisIcon('rotate-cw', size: 16),
+          label: const Text('Look for sticks again'),
+        ),
+      ],
+    );
+  }
+}
+
+/// LAW-04.6: the user's phrase (or why there is none), above the password.
+class PhraseNotice extends StatelessWidget {
+  const PhraseNotice({super.key, required this.result});
+
+  /// Null while sysd is still asked.
+  final PhraseResult? result;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    final r = result;
+    if (r == null) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 16),
+        child: Text(
+          'Checking your phrase…',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: p.muted, fontSize: 13),
+        ),
+      );
+    }
+    final shown = r.state == 'shown' && r.phrase != null;
+    final (title, body) = switch (r.state) {
+      'shown' => ('Your phrase', ''),
+      'none_saved' => (
+        'No phrase saved for this vault',
+        'After unlocking, you can save a phrase in Settings. pyxisOS then '
+            'shows it here on this PC, which proves the stick was not '
+            'replaced.',
+      ),
+      'no_tpm' => (
+        'This PC cannot show your phrase',
+        'It has no security chip (TPM), so pyxisOS cannot prove this stick '
+            'is genuine here.',
+      ),
+      _ => (
+        'Your phrase could not be shown',
+        'This is expected on a PC where you never saved it. On a PC where '
+            'you saw your phrase before, a missing phrase means: do not '
+            'unlock. The stick or this PC may have been tampered with.',
+      ),
+    };
+    final color = shown ? p.success : p.warning;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.12),
+          border: Border.all(color: color.withValues(alpha: 0.45)),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              title,
+              style: TextStyle(
+                color: color,
+                fontWeight: FontWeight.w700,
+                fontSize: 13,
+              ),
+            ),
+            const SizedBox(height: 4),
+            if (shown)
+              SelectableText.rich(
+                TextSpan(
+                  text: r.phrase,
+                  style: TextStyle(color: p.text, fontSize: 18),
+                ),
+              )
+            else
+              Text(body, style: TextStyle(color: p.text, fontSize: 13)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Settings while a vault on a stick is unlocked: save the phrase (LAW-00.5).
+Future<void> showSavePhraseDialog(
+  BuildContext context,
+  PyxisAppController controller,
+) async {
+  final ctrl = TextEditingController();
+  String? problem;
+  var saving = false;
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDialogState) => AlertDialog(
+        title: const Text('Your phrase for this PC'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'pyxisOS seals this phrase to this PC and shows it before you '
+              'type your password. If you ever do not see it on this PC, '
+              'do not unlock. Pick something you will recognize; it is not '
+              'a password.',
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              maxLength: 128,
+              decoration: InputDecoration(
+                labelText: 'Phrase',
+                errorText: problem,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: saving ? null : () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: saving
+                ? null
+                : () async {
+                    final text = ctrl.text.trim();
+                    if (text.isEmpty) {
+                      setDialogState(() => problem = 'Type a phrase.');
+                      return;
+                    }
+                    setDialogState(() {
+                      saving = true;
+                      problem = null;
+                    });
+                    try {
+                      await controller.saveOsPhrase(text);
+                      if (ctx.mounted) Navigator.of(ctx).pop();
+                    } on SysdError catch (e) {
+                      setDialogState(() {
+                        saving = false;
+                        problem = e.message;
+                      });
+                    } catch (_) {
+                      setDialogState(() {
+                        saving = false;
+                        problem = 'The phrase was not saved. Try again.';
+                      });
+                    }
+                  },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    ),
+  );
+  ctrl.clear();
+  ctrl.dispose();
+}
+
+/// LAW-05.3: Ctrl+Alt+Escape anywhere in the app runs the panic lock. A
+/// global keyboard handler, so it works whatever has focus (dialogs too).
+class PanicHotkey extends StatefulWidget {
+  const PanicHotkey({
+    super.key,
+    required this.controller,
+    required this.child,
+  });
+
+  final PyxisAppController controller;
+  final Widget child;
+
+  @override
+  State<PanicHotkey> createState() => _PanicHotkeyState();
+}
+
+class _PanicHotkeyState extends State<PanicHotkey> {
+  @override
+  void initState() {
+    super.initState();
+    if (kPyxisOs) HardwareKeyboard.instance.addHandler(_onKey);
+  }
+
+  @override
+  void dispose() {
+    if (kPyxisOs) HardwareKeyboard.instance.removeHandler(_onKey);
+    super.dispose();
+  }
+
+  bool _onKey(KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.escape) {
+      return false;
+    }
+    final keys = HardwareKeyboard.instance;
+    if (!keys.isControlPressed || !keys.isAltPressed) return false;
+    unawaited(widget.controller.panic());
+    return true;
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
