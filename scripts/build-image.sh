@@ -21,7 +21,8 @@
 #                 only on PCs with Secure Boot off. Never ship such an image.
 #   --force       pass --force to mkosi (rebuild even if an image exists).
 # Environment: PYXIS_UI_BUNDLE=<Flutter bundle dir>, FLUTTER=<flutter binary,
-#   default: flutter on PATH>, PYXIS_MKOSI_WORKSPACE=<dir
+#   default: flutter on PATH; a PYXIS_UI_BUNDLE must be built with
+#   --dart-define=PYXIS_OS=true>, PYXIS_MKOSI_WORKSPACE=<dir
 #   on a disk with room for the full root tree, outside the repo: mkosi refuses
 #   a workspace inside its BuildSources=..>,
 #   PYXIS_SB_KEY=<PEM private key>, PYXIS_SB_CERT=<PEM certificate>: the
@@ -78,7 +79,9 @@ if [ "${with_ui}" -eq 1 ]; then
             exit 1
         fi
         log "building the Flutter UI (release)"
-        (cd -- "${repo}/app" && "${flutter}" build linux --release)
+        # PYXIS_OS=true: the kiosk build (talks to pyxis-sysd, shows the
+        # LAW-04.5 not-verified notice; F5 removes plaintext export there).
+        (cd -- "${repo}/app" && "${flutter}" build linux --release --dart-define=PYXIS_OS=true)
         bundle="${repo}/app/build/linux/x64/release/bundle"
     fi
     if [ ! -x "${bundle}/pyxis" ] || [ ! -d "${bundle}/lib" ] || [ ! -d "${bundle}/data" ]; then

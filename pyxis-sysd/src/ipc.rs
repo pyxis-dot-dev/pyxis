@@ -3,7 +3,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::error::{Error, ErrorCode};
+use crate::{
+    boot::SecureBootState,
+    error::{Error, ErrorCode},
+};
 
 /// Requests accepted on `/run/pyxis/sysd.sock`.
 ///
@@ -29,6 +32,7 @@ pub enum Request {
         device: String,
     },
     PanicLock,
+    BootStatus,
 }
 
 impl fmt::Debug for Request {
@@ -57,6 +61,7 @@ impl fmt::Debug for Request {
                 .field("device", device)
                 .finish(),
             Self::PanicLock => formatter.write_str("PanicLock"),
+            Self::BootStatus => formatter.write_str("BootStatus"),
         }
     }
 }
@@ -77,6 +82,11 @@ pub enum Response {
     Mounted(MountInfo),
     PanicLocked {
         failures: Vec<PanicFailure>,
+    },
+    /// LAW-04.5: the UI shows a notice before unlock unless `verified`.
+    BootStatus {
+        secure_boot: SecureBootState,
+        verified: bool,
     },
     Error {
         code: ErrorCode,

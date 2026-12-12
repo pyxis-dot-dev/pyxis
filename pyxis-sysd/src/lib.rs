@@ -16,6 +16,7 @@
 //! panic lock returns it to that state. No secret is ever included in a response
 //! or logged by this crate.
 
+mod boot;
 mod devices;
 mod error;
 mod ipc;

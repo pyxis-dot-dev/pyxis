@@ -159,7 +159,7 @@ and the QEMU gate stops masking them.
   *Still open:* the device-removal trigger. Removal of a plain read-only
   stick is handled by `BindsTo=` (systemd unmounts it) and is not a panic
   trigger by law; the trigger belongs to vault exposures, so it lands with F1.
-- [ ] **C2. Verified boot is not anchored.** The UKI is unsigned (the gate
+- [x] **C2. Verified boot is not anchored.** The UKI is unsigned (the gate
   itself logs this), the cmdline can be edited, and `debug-shell.service` is not
   masked (`mkosi.postinst:38`).
   *Fix (decided, see "Decisions"):* sign the UKI with the pyxisOS key
@@ -186,8 +186,13 @@ and the QEMU gate stops masking them.
   `console=ttyS0 systemd.debug_shell` ignores it; the probe boot shows the
   debug shell masked and an SMBIOS credential not imported. The gate's own
   shell now comes from an appended initrd archive, only in its `-kernel`
-  boots. **Open:** the "this PC did not verify pyxisOS" notice when Secure
-  Boot is off (LAW-04.5).
+  boots. Notice done (`fix(C2): not-verified notice`): sysd `boot_status`
+  reads the firmware's `SecureBoot`/`SetupMode` variables; the kiosk build
+  (`--dart-define=PYXIS_OS=true`) shows an amber "This PC did not verify
+  pyxisOS" notice on the start, unlock and create-vault screens unless sysd
+  says `enabled`, and fails closed if sysd cannot be asked. Gate: sysd says
+  `disabled` and the notice is on screen in the SB-off probe boot; no notice
+  on any Secure Boot boot; sysd agrees with the variable read by the probe.
 - [ ] **C4. Detect a replaced stick (anti-evil-maid).** With factory Secure
   Boot keys, any Microsoft-signed boot chain boots, so a stick swapped for a
   look-alike system could phish the vault passphrase. Seal a user-chosen

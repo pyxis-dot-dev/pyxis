@@ -7,10 +7,7 @@
 
 use std::time::Duration;
 
-use zbus::{
-    Connection, Proxy,
-    OwnedObjectPath, OwnedVariant, Variant,
-};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 use crate::error::{Error, ErrorCode, Result};
 
@@ -148,12 +145,7 @@ impl Systemd {
         })
     }
 
-    async fn job_call(
-        &self,
-        method: &str,
-        unit: &str,
-        limit: Duration,
-    ) -> Result<UnitState> {
+    async fn job_call(&self, method: &str, unit: &str, limit: Duration) -> Result<UnitState> {
         let manager = self.manager().await?;
         let job: OwnedObjectPath = manager
             .call(method, &(unit, "replace"))
@@ -240,7 +232,10 @@ impl Systemd {
         let deps = vec![mount.device_unit];
         let timeout_usec = u64::try_from(limit.as_micros()).unwrap_or(u64::MAX);
         let properties: Vec<(&str, Variant<'_>)> = vec![
-            ("Description", Variant::from("pyxisOS removable media (read-only)")),
+            (
+                "Description",
+                Variant::from("pyxisOS removable media (read-only)"),
+            ),
             ("What", Variant::from(mount.what)),
             ("Where", Variant::from(mount.where_)),
             ("Type", Variant::from(mount.fstype)),

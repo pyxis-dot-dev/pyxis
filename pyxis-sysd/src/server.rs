@@ -16,7 +16,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::{
-    devices,
+    boot, devices,
     error::{Error, Result},
     ipc::{Request, Response},
     lockdown,
@@ -108,6 +108,13 @@ impl Daemon {
                     }
                 }
                 Ok(Response::Ok)
+            }
+            Request::BootStatus => {
+                let secure_boot = boot::secure_boot_state();
+                Ok(Response::BootStatus {
+                    secure_boot,
+                    verified: secure_boot.verified(),
+                })
             }
             Request::DevicesList => Ok(Response::Devices {
                 devices: devices::list().await?,
