@@ -98,6 +98,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import json
 import os
 import re
 import shutil
@@ -1119,6 +1120,9 @@ echo PXV_UIDBG1_END
 # afterwards (LAW-07.4 b), including the PAM user manager (M1).
 STICK_UUID = "1234-ABCD"
 STICK_TEXT = "pxv-stick-ok"
+# The probe boots from one stick holding pyxisOS and a vault partition, made
+# by scripts/make-stick.sh (LAW-03.6); this file sits in its vault partition.
+SAME_STICK_TEXT = "pxv-same-stick-ok"
 PANIC_SCRIPT = """cat > /run/pxv-sysd.py <<'PXVPY'
 import json, socket, sys
 def call(req):
@@ -1153,6 +1157,34 @@ elif sys.argv[1] == "allow":
     print("PXV_KV usb_allow_result=" + word(r.get("result")) + ":" + word(r.get("message", "")))
 elif sys.argv[1] == "state":
     print("PXV_KV usb_stick_" + sys.argv[2] + "=" + state(stick("pxvstick")))
+    print("PXV_KV usb_boot_" + sys.argv[2] + "=" + state(stick("pxvboot")))
+elif sys.argv[1] == "boot":
+    dev = stick("pxvboot")
+    r = call({"op": "usb_storage_allow", "id": dev["id"]}) if dev else {}
+    print("PXV_KV same_allow=" + word(r.get("result")) + ":" + word(r.get("message", "")))
+elif sys.argv[1] == "same":
+    disk, esp, vault = sys.argv[2:5]
+    listing = call({"op": "devices_list"}).get("devices", [])
+    on = [d["device"] + ":" + str(d.get("filesystem")) for d in listing
+          if d["device"].startswith(disk)] if disk != "/dev/" else []
+    print("PXV_KV same_listed=" + (",".join(on) or "none"))
+    r = call({"op": "device_mount", "device": esp}) if esp else {}
+    print("PXV_KV same_esp_mount=" + word(r.get("result")) + ":" + word(r.get("message", "")))
+    r = call({"op": "device_mount", "device": disk}) if disk != "/dev/" else {}
+    print("PXV_KV same_disk_mount=" + word(r.get("result")) + ":" + word(r.get("message", "")))
+    r = call({"op": "device_mount", "device": vault}) if vault else {}
+    point = r.get("mount_point", "")
+    print("PXV_KV same_vault_mount=" + word(r.get("result")) + ":" + word(r.get("message", "")))
+    opts = "none"
+    for line in open("/proc/self/mountinfo"):
+        f = line.split()
+        if point and f[4] == point:
+            opts = f[5]
+    print("PXV_KV same_vault_opts=" + opts)
+    try:
+        print("PXV_KV same_vault_content=" + word(open(point + "/PXVAULT.TXT").read().strip()))
+    except OSError:
+        print("PXV_KV same_vault_content=none")
 elif sys.argv[1] == "mount":
     listing = call({"op": "devices_list"})
     print("PXV_DIAG devices_list=" + json.dumps(listing))
@@ -1185,6 +1217,13 @@ UIPID=$(systemctl show -p MainPID --value pyxis-ui.service 2>/dev/null)
 echo PXV_KV mnt_ui_opts=$(nsenter -t $UIPID -m findmnt -rn -o OPTIONS --mountpoint $MP 2>/dev/null || echo none)
 echo PXV_KV mnt_ui_read=$(nsenter -t $UIPID -m runuser -u pyxis -- cat $MP/HELLO.TXT 2>/dev/null || echo none)
 echo PXV_KV mnt_ui_write=$(nsenter -t $UIPID -m runuser -u pyxis -- touch $MP/pxv-write 2>/dev/null && echo yes || echo no)
+# One stick for pyxisOS and a vault (LAW-03.6): allow the boot stick, made by
+# scripts/make-stick.sh; only its vault partition may be listed or mounted.
+python3 /run/pxv-sysd.py boot
+echo PXV_KV same_dev=$(udevadm wait --timeout=30 /dev/disk/by-label/PYXISVAULT /dev/disk/by-partuuid/$DATA_UUID >/dev/null 2>&1 && echo present || echo missing)
+BDISK=/dev/$(lsblk -no PKNAME "$(readlink -e /dev/disk/by-partuuid/$DATA_UUID)" 2>/dev/null)
+ESP=$(lsblk -rnpo NAME,PARTTYPE $BDISK 2>/dev/null | while read -r n t; do [ "$t" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ] && echo $n; done)
+python3 /run/pxv-sysd.py same $BDISK "$ESP" "$(readlink -e /dev/disk/by-label/PYXISVAULT)"
 touch /run/pyxis/scratch/pxv-marker
 echo PXV_KV panic_marker_before=$(ls -A /run/pyxis/scratch 2>/dev/null | wc -l)
 # cage and the app run in a logind session scope (pam_systemd), not in the
@@ -1834,7 +1873,9 @@ PANIC_KV = (
     "panic_ui_ns_mount", "panic_ui_ns_scratch", "panic_sysd_state",
     "panic_sysd_restarts", "usbguard_state", "usb_stick_before", "usb_boot_state",
     "usb_pyxis_allow", "usb_stick_after_pyxis", "usb_allow_result",
-    "usb_dev_after_allow", "usb_stick_after_panic",
+    "usb_dev_after_allow", "usb_stick_after_panic", "usb_boot_after_panic",
+    "same_allow", "same_dev", "same_listed", "same_esp_mount", "same_disk_mount",
+    "same_vault_mount", "same_vault_opts", "same_vault_content",
 )
 
 
@@ -1842,6 +1883,37 @@ def _inert_ro(options: str) -> list[str]:
     """Flags of a read-only removable mount that are missing from `options`."""
     have = set(options.split(","))
     return [f for f in ("ro", "nosuid", "nodev", "noexec") if f not in have]
+
+
+def eval_same_stick_tests(report: Report, kv: dict[str, str]) -> None:
+    """LAW-03.6: pyxisOS and a vault on one stick (scripts/make-stick.sh)."""
+    group = "stick"
+    report.add(group, "sysd allows the boot stick and its vault appears", "LAW-03.7",
+               kv.get("same_allow", "").startswith("ok")
+               and kv.get("same_dev") == "present",
+               f"result={kv.get('same_allow', '?')}, "
+               f"partitions {kv.get('same_dev', '?')}")
+    listed = [d for d in kv.get("same_listed", "none").split(",") if d != "none"]
+    report.add(group, "only the vault partition of the boot stick is listed",
+               "LAW-03.6", len(listed) == 1 and listed[0].endswith("4:vfat"),
+               f"listed: {kv.get('same_listed', '?')}")
+    report.add(group, "sysd refuses to mount the stick's EFI partition", "LAW-03.6",
+               kv.get("same_esp_mount", "").startswith("error:operating_system"),
+               f"result={kv.get('same_esp_mount', '?')}")
+    # systemd-repart's El Torito header makes the whole stick look like iso9660.
+    report.add(group, "sysd refuses to mount the whole stick", "LAW-03.6",
+               kv.get("same_disk_mount", "").startswith("error:a_partitioned_disk"),
+               f"result={kv.get('same_disk_mount', '?')}")
+    opts = kv.get("same_vault_opts", "none")
+    miss = _inert_ro(opts) if opts != "none" else ["mount"]
+    report.add(group, "the vault partition mounts ro,nosuid,nodev,noexec", "LAW-03.3",
+               kv.get("same_vault_mount", "").startswith("mounted") and not miss
+               and kv.get("same_vault_content") == SAME_STICK_TEXT,
+               f"result={kv.get('same_vault_mount', '?')}, options={opts}, "
+               f"content={kv.get('same_vault_content', '?')}")
+    report.add(group, "panic lock blocks the boot stick again", "LAW-05.3",
+               kv.get("usb_boot_after_panic") == "blocked",
+               f"after panic: {kv.get('usb_boot_after_panic', '?')}")
 
 
 def eval_usb_tests(report: Report, kv: dict[str, str]) -> None:
@@ -1961,6 +2033,26 @@ def make_usb_stick(path: str) -> None:
     with open(text, "w", encoding="ascii") as f:
         f.write(STICK_TEXT)
     subprocess.run(["mcopy", "-i", path, text, "::HELLO.TXT"], check=True)
+
+
+def make_same_stick(image: str, path: str) -> None:
+    """pyxisOS plus a 64 MiB FAT vault partition, as make-stick.sh writes a
+    real stick, with SAME_STICK_TEXT in PXVAULT.TXT on the vault."""
+    tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "make-stick.sh")
+    size = os.path.getsize(image) + 72 * 1024 * 1024
+    subprocess.run([tool, "--image", image, "--fs", "vfat", "--size", str(size),
+                    "--yes", path], check=True, stdout=subprocess.DEVNULL)
+    table = json.loads(subprocess.run(["sfdisk", "--json", path], check=True,
+                                      capture_output=True, text=True).stdout)
+    vault = [p for p in table["partitiontable"]["partitions"]
+             if p.get("name") == "pyxis-vault"]
+    if len(vault) != 1:
+        die_env(f"make-stick.sh made no vault partition in {path}")
+    text = os.path.join(os.path.dirname(path), "PXVAULT.TXT")
+    with open(text, "w", encoding="ascii") as f:
+        f.write(SAME_STICK_TEXT)
+    subprocess.run(["mcopy", "-i", f"{path}@@{vault[0]['start'] * 512}", text,
+                    "::PXVAULT.TXT"], check=True)
 
 
 # --------------------------------------------------------------------------
@@ -3257,9 +3349,12 @@ def main() -> int:
     panic_test = "panic" in tests and not opts.mask_services
     expected_kv = EXPECTED_KV + (PANIC_KV if panic_test else ())
     usb_stick = ""
+    probe_image = image
     if panic_test:
         usb_stick = os.path.join(artifacts, "usb-stick.img")
         make_usb_stick(usb_stick)
+        probe_image = os.path.join(artifacts, "same-stick.raw")
+        make_same_stick(image, probe_image)
     kv: dict[str, str] = {}
     probe_screen = None
     ruleset = ""
@@ -3275,6 +3370,7 @@ def main() -> int:
         # The SMBIOS credential must not be imported (C2).
         spec = VMSpec(**{**base_spec.__dict__,
                          "netdev_user": "nft" in tests,
+                         "image": probe_image,
                          "usb_stick": usb_stick, "qmp": True,
                          "boot_usb": True, "snapshot": False,
                          "smbios": ("type=11,value=io.systemd.credential:"
@@ -3367,6 +3463,7 @@ def main() -> int:
                     eval_stack_tests(report, kv, opts.allow_missing_ui)
             if panic_test:
                 eval_usb_tests(report, kv)
+                eval_same_stick_tests(report, kv)
                 eval_panic_tests(report, kv)
             if "toram" in tests:
                 eval_toram_tests(report, kv, detached)

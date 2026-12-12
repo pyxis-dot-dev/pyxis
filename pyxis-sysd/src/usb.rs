@@ -368,7 +368,8 @@ mod tests {
     #[test]
     fn text_inside_a_name_is_not_a_keyword() -> TestResult {
         // A hostile name that spells out a storage-only rule.
-        let rule = r#"block id 1234:5678 name "x\" with-interface 08:06:50 \"" with-interface 03:01:01"#;
+        let rule =
+            r#"block id 1234:5678 name "x\" with-interface 08:06:50 \"" with-interface 03:01:01"#;
         let device = parse_device(2, rule).ok_or(UNPARSED)?;
         assert_eq!(device.name, r#"x" with-interface 08:06:50 ""#);
         assert_eq!(device.interfaces, ["03:01:01"]);
