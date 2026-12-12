@@ -27,11 +27,30 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Every removable mount is read-only and inert (LAW-03.3). Filesystem-specific
 /// options are appended to this, never substituted for it.
 const BASE_MOUNT_OPTIONS: &str = "ro,nosuid,nodev,noexec";
+/// Partition types of an OS image (UAPI Discoverable Partitions, as udev
+/// reports them in `ID_PART_ENTRY_TYPE`): the EFI system partition (GPT and
+/// MBR), XBOOTLDR, and the x86-64 root, `/usr`, verity and verity-signature
+/// partitions. sysd never lists or mounts them, on the pyxisOS stick or any
+/// other, so a vault partition can share the boot stick while the image's
+/// own partitions stay untouched (LAW-03.6).
+const OS_IMAGE_PARTITION_TYPES: [&str; 9] = [
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", // esp
+    "0xef",                                 // esp (MBR)
+    "bc13c2ff-59e6-4262-a352-b275fd6f7172", // xbootldr
+    "4f68bce3-e8cd-4db1-96e7-fbcaf984b709", // root-x86-64
+    "8484680c-9521-48c6-9c11-b0720656f69e", // usr-x86-64
+    "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5", // root-x86-64-verity
+    "77ff5f63-e7b6-4633-acf4-1565b864c0e6", // usr-x86-64-verity
+    "41092b05-9fc8-4523-994f-2def0408b176", // root-x86-64-verity-sig
+    "e7bb33fb-06cf-4e81-8273-e543b413e2e2", // usr-x86-64-verity-sig
+];
 
 #[derive(Default)]
 struct UdevProperties {
     uuid: Option<String>,
     filesystem: Option<String>,
+    partition_type: Option<String>,
+    partition_table: bool,
     removable: bool,
     usb: bool,
 }
@@ -86,6 +105,10 @@ fn read_udev_properties(sysfs_path: &Path) -> Result<UdevProperties> {
             properties.uuid = Some(value.to_owned());
         } else if let Some(value) = line.strip_prefix("E:ID_FS_TYPE=") {
             properties.filesystem = Some(value.to_owned());
+        } else if let Some(value) = line.strip_prefix("E:ID_PART_ENTRY_TYPE=") {
+            properties.partition_type = Some(value.to_ascii_lowercase());
+        } else if line.starts_with("E:ID_PART_TABLE_TYPE=") {
+            properties.partition_table = true;
         } else if line == "E:ID_REMOVABLE=1" {
             properties.removable = true;
         } else if line == "E:ID_BUS=usb" {
@@ -170,6 +193,20 @@ fn is_removable(device: &ValidatedDevice) -> bool {
         || device.properties.usb
 }
 
+/// A whole disk with a partition table is used only through its partitions.
+/// A filesystem signature on it is a hybrid image header (the El Torito ISO
+/// that systemd-repart writes over the pyxisOS stick), not a medium.
+fn is_partitioned_whole_disk(device: &ValidatedDevice) -> bool {
+    device.properties.partition_table && !device.sysfs_path.join("partition").exists()
+}
+
+fn is_os_image_partition(properties: &UdevProperties) -> bool {
+    properties
+        .partition_type
+        .as_deref()
+        .is_some_and(|kind| OS_IMAGE_PARTITION_TYPES.contains(&kind))
+}
+
 fn public_device(device: &ValidatedDevice) -> Result<RemovableDevice> {
     let path = device
         .path
@@ -215,7 +252,10 @@ fn list_blocking() -> Result<Vec<RemovableDevice>> {
         let Ok(device) = inspect_device(&requested) else {
             continue;
         };
-        if !is_removable(&device) {
+        if !is_removable(&device)
+            || is_os_image_partition(&device.properties)
+            || is_partitioned_whole_disk(&device)
+        {
             continue;
         }
         if let Ok(public) = public_device(&device) {
@@ -357,6 +397,18 @@ fn prepare_mount_blocking(requested: &str) -> Result<PreparedMount> {
             "block device is not removable",
         ));
     }
+    if is_os_image_partition(&device.properties) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "operating system partitions are never mounted",
+        ));
+    }
+    if is_partitioned_whole_disk(&device) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "a partitioned disk is mounted only through its partitions",
+        ));
+    }
     let public = public_device(&device)?;
     let uuid = public.uuid.clone().ok_or(Error::new(
         ErrorCode::Unsupported,
@@ -452,8 +504,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        filesystem_policy, inspect_device, is_block_device, is_direct_dev_child, mount_options,
-        valid_component,
+        UdevProperties, filesystem_policy, inspect_device, is_block_device, is_direct_dev_child,
+        is_os_image_partition, mount_options, valid_component,
     };
 
     #[test]
@@ -501,6 +553,34 @@ mod tests {
         assert!(filesystem_policy("ntfs", Gid::from_raw(1000)).is_none());
         assert!(filesystem_policy("btrfs", Gid::from_raw(1000)).is_none());
         assert!(filesystem_policy("crypto_LUKS", Gid::from_raw(1000)).is_none());
+    }
+
+    #[test]
+    fn os_image_partitions_are_recognized() {
+        let with = |kind: &str| UdevProperties {
+            partition_type: Some(kind.to_owned()),
+            ..UdevProperties::default()
+        };
+        // The three partitions of the pyxisOS image (mkosi.repart).
+        assert!(is_os_image_partition(&with(
+            "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+        )));
+        assert!(is_os_image_partition(&with(
+            "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5"
+        )));
+        assert!(is_os_image_partition(&with(
+            "4f68bce3-e8cd-4db1-96e7-fbcaf984b709"
+        )));
+        assert!(is_os_image_partition(&with("0xef")));
+        // Microsoft basic data (make-stick.sh vault partition), Linux data, MBR FAT32.
+        assert!(!is_os_image_partition(&with(
+            "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+        )));
+        assert!(!is_os_image_partition(&with(
+            "0fc63daf-8483-4772-8e79-3d69d8477de4"
+        )));
+        assert!(!is_os_image_partition(&with("0xc")));
+        assert!(!is_os_image_partition(&UdevProperties::default()));
     }
 
     #[test]

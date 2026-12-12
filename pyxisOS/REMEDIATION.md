@@ -301,6 +301,8 @@ and the QEMU gate stops masking them.
   is always `MS_RDONLY`. Do it as PID1 transient units like C1, and bring
   F4's device-removal panic trigger with it (watch the exposure's mount unit
   going inactive without sysd having stopped it).
+  Also: import a vault from another removable medium (ciphertext copy into
+  the exposed vault directory), decided 2026-12-12 with the shared stick.
 - [ ] **F2. UI `ReadWritePaths=/run/pyxis/vaults`** (`pyxis-ui.service:67`),
   needs F1.
 - [ ] **F6. LAW-07.4 combined gate checks:** Vault Law 13 crash tests on a real
@@ -476,6 +478,25 @@ and the QEMU gate stops masking them.
   internal disks is **not** decided: ask the owner first (the laws forbid
   mounting internal storage read-write; read-only import needs its own
   decision).
+  **Done 2026-12-12 (except import).** `scripts/make-stick.sh`, run on the
+  owner's own OS, writes the image, checks it reads back, moves the GPT
+  backup header to the end, appends a "Microsoft basic data" partition
+  labelled `PYXISVAULT` (exFAT by default, `--fs vfat` optional), formats it
+  and checks every byte of the pyxisOS partitions is unchanged. It refuses a
+  non-USB/non-removable disk, a disk with anything mounted, the disk the
+  host runs from, and erases only after the device name is typed again.
+  `devices.rs` never lists or mounts a partition whose GPT/MBR type is an
+  OS-image type (ESP, XBOOTLDR, x86-64 root, `/usr`, verity,
+  verity-signature), on any medium, nor a whole disk that has a partition
+  table (systemd-repart's El Torito header makes the stick itself look like
+  iso9660). LAW-03.6 reworded. Gate: the probe boot
+  now boots from such a combined stick; group `stick` allows it through
+  sysd, checks only the vault partition is listed, the ESP and whole-disk mounts
+  are refused,
+  the vault mounts `ro,nosuid,nodev,noexec` and reads back, and panic lock
+  blocks the stick again. Full gate: 107 passed. *Import* (ciphertext copy from another removable
+  vault into the vault directory) needs the LAW-03.4 write exposure, so it
+  moves to F1. Import from internal disks: still the owner's decision.
 - **Read-write filesystem allowlist** for vault volumes (F1, LAW-03.4).
 - **Audio:** PipeWire through sysd (LAW-01.2) or no audio (M1).
 - **Image size vs. `toram`:** `toram` (C3) needs RAM for the whole root image.
