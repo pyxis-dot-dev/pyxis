@@ -1,0 +1,21 @@
+# LAW-02.2 / LAW-04.2: the root filesystem is an immutable dm-verity EROFS, so
+# services with StateDirectory= (systemd-logind, iwd, timesyncd, ...) cannot
+# create their state under /var/lib and fail at boot (logind failing means cage
+# never gets a seat). /var/lib is therefore RAM only: nothing survives a reboot,
+# nothing here can carry setuid binaries, device nodes or executables, and it
+# is capped so state cannot exhaust memory.
+
+[Unit]
+Description=pyxisOS /var/lib (tmpfs, LAW-02)
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target umount.target
+
+[Mount]
+What=tmpfs
+Where=/var/lib
+Type=tmpfs
+Options=mode=0755,nosuid,nodev,noexec,size=64M
+
+[Install]
+WantedBy=local-fs.target

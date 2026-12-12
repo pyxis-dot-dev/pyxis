@@ -30,12 +30,25 @@ systemctl --root="${BUILDROOT}" enable \
     run-pyxis-scratch.mount \
     tmp.mount \
     var-tmp.mount \
+    var-lib.mount \
     nftables.service \
     usbguard.service \
     iwd.service
 
 # LAW-04 (fail closed): no emergency/rescue shells on an immutable appliance.
 systemctl --root="${BUILDROOT}" mask emergency.service rescue.service
+
+# LAW-02.4: no core dump handler at all. systemd >= 262 ships
+# systemd-coredump-register.service, which rewrites kernel.core_pattern at
+# runtime to its own socket (@@/run/systemd/coredumpd/kernel) and overrides the
+# sysctl.d "/dev/null" pattern; even with Storage=none the core is still read
+# into systemd-coredumpd's memory. Masking the whole stack keeps the kernel
+# pattern at /dev/null, so no process ever receives a core.
+systemctl --root="${BUILDROOT}" mask \
+    systemd-coredump.socket \
+    systemd-coredump@.service \
+    systemd-coredumpd.service \
+    systemd-coredump-register.service
 
 # systemd-gpt-auto-generator is a generator binary, not a unit, so it cannot be
 # masked with systemctl. A /dev/null symlink in the generator search path

@@ -14,7 +14,8 @@
 #   --without-ui  build a sysd-only development image (the QEMU gate then needs
 #                 --allow-missing-ui). Never ship such an image.
 #   --force       pass --force to mkosi (rebuild even if an image exists).
-# Environment: PYXIS_UI_BUNDLE=<Flutter bundle dir>, PYXIS_MKOSI_WORKSPACE=<dir
+# Environment: PYXIS_UI_BUNDLE=<Flutter bundle dir>, FLUTTER=<flutter binary,
+#   default: flutter on PATH>, PYXIS_MKOSI_WORKSPACE=<dir
 #   on a disk with room for the full root tree, outside the repo: mkosi refuses
 #   a workspace inside its BuildSources=..>.
 
@@ -50,14 +51,16 @@ install -m 0755 "${repo}/target/release/pyxis-sysd" "${stage}/usr/bin/pyxis-sysd
 if [ "${with_ui}" -eq 1 ]; then
     bundle="${PYXIS_UI_BUNDLE:-}"
     if [ -z "${bundle}" ]; then
-        if ! command -v flutter >/dev/null 2>&1; then
-            log "flutter is not installed and PYXIS_UI_BUNDLE is not set."
+        flutter="${FLUTTER:-flutter}"
+        if ! command -v "${flutter}" >/dev/null 2>&1; then
+            log "flutter (${flutter}) is not found and PYXIS_UI_BUNDLE is not set."
+            log "Set FLUTTER=<path to flutter/bin/flutter>,"
             log "Set PYXIS_UI_BUNDLE=<path to build/linux/x64/release/bundle>,"
             log "or pass --without-ui for a sysd-only development image."
             exit 1
         fi
         log "building the Flutter UI (release)"
-        (cd -- "${repo}/app" && flutter build linux --release)
+        (cd -- "${repo}/app" && "${flutter}" build linux --release)
         bundle="${repo}/app/build/linux/x64/release/bundle"
     fi
     if [ ! -x "${bundle}/pyxis" ] || [ ! -d "${bundle}/lib" ] || [ ! -d "${bundle}/data" ]; then
