@@ -347,7 +347,7 @@ and the QEMU gate stops masking them.
 
 ## Phase 3: High
 
-- [ ] **H7. Make the gates real** (do this early, so later fixes are checked).
+- [~] **H7. Make the gates real** (do this early, so later fixes are checked).
   - Semgrep scans untracked files: pass explicit file lists, or run it in CI on
     the committed tree (AGENTS/pre-commit currently scan only tracked files).
   - CI runs `semgrep/pyxis-os.yaml` (today `ci.yml:191` runs only
@@ -355,6 +355,18 @@ and the QEMU gate stops masking them.
   - CI builds the image and runs `scripts/verify-qemu.py` (needs KVM or TCG).
   - The pre-commit hook scans the staged tree, not the working tree (L7).
   *Done when:* a deliberately bad unit or `Command::new("sh")` fails CI.
+  *Note (CI image build + QEMU gate):* blocked on the owner providing the
+  signing keys as CI secrets and a self-hosted KVM runner (or approving TCG).
+  **Partly done 2026-12-13** (delegate, Antigravity Gemini 4 Neon, reviewed
+  here): `scripts/semgrep-pyxis-os.sh` scans an explicit file list (sysd
+  sources, units, drop-ins, `.socket` units, mkosi config and
+  `mkosi.extra` units) and fails if it finds none. CI's semgrep job runs it,
+  the rule fixtures (`semgrep/tests/run.sh`) and
+  `scripts/check-gates-selftest.sh`, which proves in a scratch repo that a
+  staged or untracked `ExecStart=/bin/sh -c` unit and a
+  `Command::new("sh")` file fail (19 checks, all pass locally). Open: the
+  first CI run on GitHub (nothing is pushed yet) and the image build + QEMU
+  gate in CI.
 - [~] **H1. Hostile filesystems reach the kernel.** The fstype comes from blkid
   (`devices.rs:79-80, 276`) and mounts are allowed while locked
   (`server.rs:109-114`).
@@ -851,7 +863,11 @@ and the QEMU gate stops masking them.
 - [x] **L6.** UI-before-socket race: fixed by socket activation (moved from H2 to M6).
   **Done 2026-12-13 with `Type=notify` (M6):** the UI starts only after
   sysd reports ready, which it does after binding the socket. Commit + Secure Boot gate 234 passed, 0 failed.
-- [ ] **L7.** Pre-commit scans the staged tree (with H7).
+- [x] **L7.** Pre-commit scans the staged tree (with H7).
+  **Done 2026-12-13:** `.githooks/pre-commit` exports the index with
+  `git checkout-index` to a temporary directory and scans that, so untracked
+  or unstaged files neither hide nor cause a finding (self-test checks both).
+  Clippy still builds the working tree.
 - [ ] **L8.** `BuildSources=..` binds the whole repo; bind only what the build
   needs (`mkosi.conf:14`).
 - [x] **L9.** Device check-then-mount race: fixed by `diskseq` (C1/M8). The
