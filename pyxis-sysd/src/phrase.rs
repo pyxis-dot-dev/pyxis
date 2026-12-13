@@ -54,9 +54,42 @@ const VARLINK_TIMEOUT: Duration = Duration::from_secs(30);
 /// on drop; never printed.
 pub struct Phrase(Zeroizing<String>);
 
+impl Phrase {
+    #[cfg(test)]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl<'de> Deserialize<'de> for Phrase {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        String::deserialize(deserializer).map(|text| Self(Zeroizing::new(text)))
+        struct PhraseVisitor;
+
+        impl serde::de::Visitor<'_> for PhraseVisitor {
+            type Value = Phrase;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a phrase string")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                value: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                let mut text = Zeroizing::new(String::with_capacity(value.len()));
+                text.push_str(value);
+                Ok(Phrase(text))
+            }
+
+            fn visit_string<E: serde::de::Error>(
+                self,
+                value: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(Phrase(Zeroizing::new(value)))
+            }
+        }
+
+        deserializer.deserialize_str(PhraseVisitor)
     }
 }
 

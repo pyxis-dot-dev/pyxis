@@ -8,6 +8,7 @@ import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Bounded in-memory LRU cache for rendered PDF page PNG bytes.
 ///
@@ -515,7 +516,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                   },
                 ),
               ],
-              if (widget.onExportEntry != null)
+              if (!isPyxisOs && widget.onExportEntry != null)
                 IconButton(
                   icon: const PyxisIcon('folder-up', size: 19),
                   tooltip: 'Export PDF',

@@ -672,7 +672,7 @@ and the QEMU gate stops masking them.
   **Done 2026-12-12.** **Gate (probe):** in sysd's mount namespace,
   `/proc/sys/kernel/hostname` is not writable and `/proc/sys/vm/drop_caches`
   is; the panic lock's `drop_caches` step reports no failure.
-- [ ] **M5. Credential copies escape `Zeroizing`.** Fixed 64 KiB `Zeroizing`
+- [x] **M5. Credential copies escape `Zeroizing`.** Fixed 64 KiB `Zeroizing`
   buffer with no reallocation (`server.rs:230,259`); wipe `chunk` (231); a
   dedicated passphrase deserializer instead of an internally tagged enum
   (`ipc.rs:14,22`). *Since Wi-Fi was dropped no request carries a credential
@@ -680,6 +680,19 @@ and the QEMU gate stops masking them.
   `phrase_save` now carries the anti-evil-maid phrase (not a vault secret, but
   private): serde's internally tagged enum buffers it in a non-zeroizing copy
   before `Phrase` wraps it. Fix with the dedicated deserializer.
+  **Done 2026-12-12** (delegate commit reviewed here).
+  - `Request` has a hand-written `MapAccess` deserializer, so no field is
+    buffered in serde's `Content`. It still refuses unknown, duplicate and
+    other-op fields, as `deny_unknown_fields` did.
+  - `Phrase` copies a borrowed string straight into a `Zeroizing` buffer of
+    the right size.
+  - The request buffer is a fixed 64 KiB `Zeroizing` vector that never
+    grows; `chunk` is `Zeroizing` and wiped after each read; replies are
+    serialized into a `Zeroizing` buffer.
+  - Known limit: a phrase with JSON backslash escapes is unescaped in
+    serde_json's own scratch buffer, which is not wiped. This only happens
+    when the phrase contains a `"`, a `\` or a control character.
+  Commit gate 196 passed, 0 failed.
 - [ ] **M6. Lifecycle fragility.** Move scratch out of sysd's
   `RuntimeDirectory=pyxis` (or `RuntimeDirectoryPreserve=yes`); UI
   `BindsTo=pyxis-sysd.service` so the UI fails closed when sysd dies; socket
@@ -713,11 +726,39 @@ and the QEMU gate stops masking them.
   **Partly done with C1:** diskseq identity, 30 s timeout, ext4 `norecovery`,
   filesystem allowlist, stale mount-point directories are reused. Still open:
   unmount/eject IPC, `BLKROSET` before mounting.
-- [ ] **F3. Scratch directory is `/run/pyxis/scratch` on pyxisOS** with no
+- [x] **F3. Scratch directory is `/run/pyxis/scratch` on pyxisOS** with no
   fallback (LAW-02.3): `crates/pyxis-service/src/archive/mod.rs:677-683`.
-- [ ] **F5. pyxisOS UI build:** remove plaintext export (LAW-03.5:
+  **Done 2026-12-12.** The changes come from a delegate (Antigravity, Gemini 4
+  Neon), were reviewed here, and their tests were fixed to compile.
+  `AppService::scratch_dir()` is the only source of the scratch path. On
+  pyxisOS it is `/run/pyxis/scratch` and nothing else: if that is missing, a
+  symlink, not a directory, read-only or unreadable, the operation fails
+  with a clear error. `ArchiveScratch` does not create the directory there
+  (`with_create_dir(false)`), so it can never appear somewhere else. Stale
+  spill files are still cleaned on each lookup. pyxisOS is detected at run
+  time when `PYXIS_OS=1` is set *or* `/usr/bin/pyxis-sysd` or the sysd socket
+  exists; on the image the binary is always there, so unsetting the variable
+  turns nothing off. Unit tests cover the present, missing, symlink,
+  read-only and desktop cases, and that `app_data_dir()/scratch` is never
+  created. Commit gate 196 passed, 0 failed.
+- [x] **F5. pyxisOS UI build:** remove plaintext export (LAW-03.5:
   `files.rs:236`, `lib.rs:2115`) and the loopback fallback (LAW-05.4:
   `lib.rs:1490`, `app/lib/media/video_controller.dart:270`).
+  **Done 2026-12-12** (same delegate and review as F3).
+  - Export, three layers deep:
+    - `export_entry`, `fm_export` and `save_to_device` refuse on pyxisOS
+      ("not on this device");
+    - `platformInfo` and `vaultInfo` report export and save-to-device off,
+      and quick unlock off;
+    - every screen hides its Export item when `isPyxisOs` (the compile-time
+      `PYXIS_OS` flag), even if a callback is passed in.
+  - Loopback: `LoopbackServer::start`, `loopback_video_base_url` and the
+    ffmpeg thumbnailer refuse on pyxisOS. The video and audio players use
+    only `pyxis://`; without it they show an error and never ask for a
+    loopback URL.
+  - Tests: Rust (each API refuses on pyxisOS and works on desktop) and
+    Flutter (`app/test/pyxis_os_hardening_test.dart`). The image's UI
+    already has no `AF_INET` (F6). Commit gate 196 passed, 0 failed.
 
 ---
 
@@ -742,8 +783,16 @@ and the QEMU gate stops masking them.
   the journal on panic lock.
 - [x] **L4.** iwd agent checks the D-Bus sender is iwd. **Closed 2026-12-12:**
   Wi-Fi was dropped, `wifi.rs` and the agent no longer exist.
-- [ ] **L5.** Connection cap and read timeout on `sysd.sock`
+- [x] **L5.** Connection cap and read timeout on `sysd.sock`
   (`server.rs:142-156`).
+  **Done 2026-12-12** (delegate commit reviewed here). At most 16 connections
+  at once; the 17th gets `busy` and is closed. The peer check (H2) runs
+  first, and a refusal's reply has a 5 s write limit. A connection that sends
+  no complete line within 30 s of connecting, or of its last reply, is
+  closed. Only the wait for input is timed: a slow request (panic lock, a
+  mount) is never cut off. The app opens one connection per request, so the
+  timeout never hits it. Unit tests: cap and recovery, idle, partial line,
+  idle after a reply. Commit gate 196 passed, 0 failed.
 - [ ] **L6.** UI-before-socket race: fixed by socket activation (moved from H2 to M6).
 - [ ] **L7.** Pre-commit scans the staged tree (with H7).
 - [ ] **L8.** `BuildSources=..` binds the whole repo; bind only what the build

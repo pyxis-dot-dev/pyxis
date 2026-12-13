@@ -13,6 +13,7 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/context_menu.dart';
 import 'package:pyxis/features/viewer/slideshow_controller.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Modern encrypted photo lightbox with animated `PageView` swiping,
 /// instant cached-thumbnail preview while full resolution decodes,
@@ -585,7 +586,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                               }
                             },
                           ),
-                          if (widget.onExportEntry != null)
+                          if (!isPyxisOs && widget.onExportEntry != null)
                             IconButton(
                               icon: const PyxisIcon('folder-up', size: 18),
                               tooltip: 'Export',

@@ -26,6 +26,7 @@ import 'package:pyxis/features/viewer/photo_viewer.dart';
 import 'package:pyxis/features/viewer/text_editor_screen.dart';
 import 'package:pyxis/platform/android_channel.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -166,7 +167,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               builder: (_) => PdfViewerScreen(
                 app: _app,
                 entry: entry,
-                onExportEntry: _app.platformInfo.export_
+                onExportEntry: !isPyxisOs && _app.platformInfo.export_
                     ? (e) async {
                         final dest = await _app.backend.exportEntry(e.id);
                         if (dest != null) {
@@ -200,7 +201,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
                 initialContent: initialContent,
                 initialLine: initialLine,
                 initialSearchQuery: initialSearchQuery,
-                onExportEntry: _app.platformInfo.export_
+                onExportEntry: !isPyxisOs && _app.platformInfo.export_
                     ? (e) async {
                         final dest = await _app.backend.exportEntry(e.id);
                         if (dest != null) {
@@ -257,7 +258,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
                 images: images,
                 initialIndex: idx,
                 autoStartSlideshow: startSlideshow,
-                onExportEntry: _app.platformInfo.export_
+                onExportEntry: !isPyxisOs && _app.platformInfo.export_
                     ? (e) async {
                         final dest = await _app.backend.exportEntry(e.id);
                         if (dest != null) {
@@ -299,7 +300,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
                 entry: entry,
                 videos: videos,
                 initialIndex: idx,
-                onExportEntry: _app.platformInfo.export_
+                onExportEntry: !isPyxisOs && _app.platformInfo.export_
                     ? (e) async {
                         final dest = await _app.backend.exportEntry(e.id);
                         if (dest != null) {

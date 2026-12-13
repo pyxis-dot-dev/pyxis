@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:pyxis/bridge/api.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Repeat mode for the encrypted in-vault audio player.
 enum AudioRepeatMode { off, all, one }
@@ -253,6 +254,29 @@ class PyxisAudioController extends ChangeNotifier {
     await playIndex(idx);
   }
 
+  /// Resolves the playback URI for audio track [entryId].
+  ///
+  /// Uses `pyxis://` when [streamProtocolAttached] is true. Otherwise fails
+  /// closed on pyxisOS (`LAW-05.4`) without calling [fetchLoopbackBase].
+  @visibleForTesting
+  static Future<String?> resolvePlaybackUri({
+    required String entryId,
+    required bool streamProtocolAttached,
+    required Future<String?> Function() fetchLoopbackBase,
+  }) async {
+    if (streamProtocolAttached) {
+      return 'pyxis://$entryId';
+    }
+    if (isPyxisOs) {
+      return null;
+    }
+    final baseUrl = await fetchLoopbackBase();
+    if (baseUrl == null || baseUrl.isEmpty) {
+      return null;
+    }
+    return '$baseUrl/$entryId';
+  }
+
   /// Plays the track at [index] in the current queue.
   Future<void> playIndex(int index) async {
     if (_disposed || index < 0 || index >= _queue.length) return;
@@ -281,18 +305,18 @@ class PyxisAudioController extends ChangeNotifier {
       final h = handle;
       if (player == null || h == null) return;
 
-      String uri;
-      if (_streamProtocolAttached) {
-        uri = 'pyxis://${entry.id}';
-      } else {
-        final baseUrl = await h.videoSource();
-        if (_disposed || gen != _opGen) return;
-        if (baseUrl == null || baseUrl.isEmpty) {
-          _errorMessage = 'Could not start encrypted audio stream.';
-          notifyListeners();
-          return;
-        }
-        uri = '$baseUrl/${entry.id}';
+      final uri = await resolvePlaybackUri(
+        entryId: entry.id,
+        streamProtocolAttached: _streamProtocolAttached,
+        fetchLoopbackBase: h.videoSource,
+      );
+      if (_disposed || gen != _opGen) return;
+      if (uri == null) {
+        _errorMessage = isPyxisOs
+            ? 'In-memory audio playback (pyxis://) is unavailable on pyxisOS.'
+            : 'Could not start encrypted audio stream.';
+        notifyListeners();
+        return;
       }
 
       await player.open(Media(uri), play: true);

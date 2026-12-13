@@ -244,6 +244,12 @@ fn token_allows(shared: &Shared, token: &str, id: &EntryId) -> bool {
 impl LoopbackServer {
     /// Starts listening on 127.0.0.1 with a port chosen by the OS.
     pub fn start(session: Weak<Session>, limits: Limits) -> io::Result<Self> {
+        if crate::platform::detect_pyxis_os() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Loopback media server is disabled on pyxisOS (LAW-05.4).",
+            ));
+        }
         // Port 0 = "any free port". 127.0.0.1 = this computer only.
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let port = listener.local_addr()?.port();

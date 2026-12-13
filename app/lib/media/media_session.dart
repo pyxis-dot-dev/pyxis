@@ -5,6 +5,7 @@ import 'package:pyxis/media/media_cache.dart';
 import 'package:pyxis/media/pyxis_image_provider.dart';
 import 'package:pyxis/media/video_controller.dart';
 import 'package:pyxis/media/video_thumb_queue.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Coordinates all in-memory media state for an unlocked vault session so a
 /// single [onVaultLocked] call guarantees:
@@ -24,7 +25,9 @@ class MediaSession {
       onPlaybackActivity: onPlaybackActivity,
     );
     videoThumbs = VideoThumbQueue(
-      generator: (entryId) => handle.generateVideoThumb(id: entryId),
+      generator: (entryId) => isPyxisOs
+          ? Future<bool>.value(false)
+          : handle.generateVideoThumb(id: entryId),
       onReady: (entryId) {
         this.cache.evict(entryId, thumb: true, full: false);
         onVideoThumbReady?.call(entryId);

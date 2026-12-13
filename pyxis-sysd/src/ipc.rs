@@ -1,6 +1,9 @@
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor},
+};
 
 use crate::{
     boot::SecureBootState,
@@ -11,11 +14,11 @@ use crate::{
 
 /// Requests accepted on `/run/pyxis/sysd.sock`.
 ///
-/// No request carries a secret (Wi-Fi, the only one that did, was removed).
-/// The manual `Debug` below stays so a future secret field is redacted by
-/// default (LAW-07.1).
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+/// `Deserialize` is implemented manually via `MapAccess` (rather than serde's
+/// internally tagged enum `#[serde(tag = "op")]`) so `phrase_save`'s `phrase`
+/// field is never buffered in serde's non-zeroizing `Content` representation
+/// before `Phrase` wraps it (M5). The manual `Debug` below redacts `phrase`
+/// and any future secret field by default (LAW-07.1).
 pub enum Request {
     SessionUnlock,
     SessionLock,
@@ -51,13 +54,164 @@ pub enum Request {
     VaultExpose {
         device: String,
         directory: String,
-        #[serde(default)]
         create: bool,
     },
     /// End the exposure of the volume `uuid` (the volume is left unmounted).
     VaultRelease {
         uuid: String,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RequestOp {
+    SessionUnlock,
+    SessionLock,
+    UsbStorageList,
+    UsbStorageAllow,
+    DevicesList,
+    DeviceMount,
+    PanicLock,
+    BootStatus,
+    PhraseShow,
+    PhraseSave,
+    VaultExpose,
+    VaultRelease,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum RequestField {
+    Op,
+    Id,
+    Device,
+    Uuid,
+    Directory,
+    Phrase,
+    Create,
+}
+
+fn next_once<'de, A, T>(
+    slot: &mut Option<T>,
+    name: &'static str,
+    map: &mut A,
+) -> Result<(), A::Error>
+where
+    A: MapAccess<'de>,
+    T: Deserialize<'de>,
+{
+    if slot.is_some() {
+        return Err(de::Error::duplicate_field(name));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = Request;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a pyxis-sysd IPC request object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut op: Option<RequestOp> = None;
+                let mut id: Option<u32> = None;
+                let mut device: Option<String> = None;
+                let mut uuid: Option<String> = None;
+                let mut directory: Option<String> = None;
+                let mut phrase: Option<Phrase> = None;
+                let mut create: Option<bool> = None;
+
+                while let Some(field) = map.next_key::<RequestField>()? {
+                    match field {
+                        RequestField::Op => next_once(&mut op, "op", &mut map)?,
+                        RequestField::Id => next_once(&mut id, "id", &mut map)?,
+                        RequestField::Device => next_once(&mut device, "device", &mut map)?,
+                        RequestField::Uuid => next_once(&mut uuid, "uuid", &mut map)?,
+                        RequestField::Directory => {
+                            next_once(&mut directory, "directory", &mut map)?;
+                        }
+                        RequestField::Phrase => next_once(&mut phrase, "phrase", &mut map)?,
+                        RequestField::Create => next_once(&mut create, "create", &mut map)?,
+                    }
+                }
+
+                let op = op.ok_or_else(|| de::Error::missing_field("op"))?;
+                let request = match op {
+                    RequestOp::SessionUnlock => Request::SessionUnlock,
+                    RequestOp::SessionLock => Request::SessionLock,
+                    RequestOp::UsbStorageList => Request::UsbStorageList,
+                    RequestOp::UsbStorageAllow => Request::UsbStorageAllow {
+                        id: id.take().ok_or_else(|| de::Error::missing_field("id"))?,
+                    },
+                    RequestOp::DevicesList => Request::DevicesList,
+                    RequestOp::DeviceMount => Request::DeviceMount {
+                        device: device
+                            .take()
+                            .ok_or_else(|| de::Error::missing_field("device"))?,
+                    },
+                    RequestOp::PanicLock => Request::PanicLock,
+                    RequestOp::BootStatus => Request::BootStatus,
+                    RequestOp::PhraseShow => Request::PhraseShow {
+                        uuid: uuid
+                            .take()
+                            .ok_or_else(|| de::Error::missing_field("uuid"))?,
+                        directory: directory
+                            .take()
+                            .ok_or_else(|| de::Error::missing_field("directory"))?,
+                    },
+                    RequestOp::PhraseSave => Request::PhraseSave {
+                        uuid: uuid
+                            .take()
+                            .ok_or_else(|| de::Error::missing_field("uuid"))?,
+                        phrase: phrase
+                            .take()
+                            .ok_or_else(|| de::Error::missing_field("phrase"))?,
+                    },
+                    RequestOp::VaultExpose => Request::VaultExpose {
+                        device: device
+                            .take()
+                            .ok_or_else(|| de::Error::missing_field("device"))?,
+                        directory: directory
+                            .take()
+                            .ok_or_else(|| de::Error::missing_field("directory"))?,
+                        create: create.take().unwrap_or(false),
+                    },
+                    RequestOp::VaultRelease => Request::VaultRelease {
+                        uuid: uuid
+                            .take()
+                            .ok_or_else(|| de::Error::missing_field("uuid"))?,
+                    },
+                };
+
+                // Reject any known field that does not belong to the chosen `op`
+                // (equivalent to `#[serde(deny_unknown_fields)]`).
+                if let Some(extra) = [
+                    id.is_some().then_some("id"),
+                    device.is_some().then_some("device"),
+                    uuid.is_some().then_some("uuid"),
+                    directory.is_some().then_some("directory"),
+                    phrase.is_some().then_some("phrase"),
+                    create.is_some().then_some("create"),
+                ]
+                .into_iter()
+                .flatten()
+                .next()
+                {
+                    return Err(de::Error::unknown_field(extra, &[]));
+                }
+
+                Ok(request)
+            }
+        }
+
+        deserializer.deserialize_map(RequestVisitor)
+    }
 }
 
 impl fmt::Debug for Request {
@@ -197,17 +351,151 @@ mod tests {
         }
     }
 
+    /// `phrase_save` parses with the right uuid and phrase regardless of JSON
+    /// field order, including escaped characters.
+    #[test]
+    fn phrase_save_parses_in_any_field_order() {
+        let standard = serde_json::from_str::<Request>(
+            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":"blue heron at dawn"}"#,
+        );
+        assert!(matches!(
+            &standard,
+            Ok(Request::PhraseSave { uuid, phrase })
+                if uuid == "1234-ABCD" && phrase.as_str() == "blue heron at dawn"
+        ));
+
+        let phrase_first = serde_json::from_str::<Request>(
+            r#"{"phrase":"heron \"quoted\" \u00e9","uuid":"5678-EF01","op":"phrase_save"}"#,
+        );
+        assert!(matches!(
+            &phrase_first,
+            Ok(Request::PhraseSave { uuid, phrase })
+                if uuid == "5678-EF01" && phrase.as_str() == "heron \"quoted\" é"
+        ));
+    }
+
+    /// Malformed `phrase_save` payloads are rejected cleanly.
+    #[test]
+    fn malformed_phrase_save_is_rejected() {
+        let bad_cases = [
+            // Missing required fields.
+            r#"{"op":"phrase_save","uuid":"1234-ABCD"}"#,
+            r#"{"op":"phrase_save","phrase":"blue heron"}"#,
+            r#"{"uuid":"1234-ABCD","phrase":"blue heron"}"#,
+            // Wrong field types.
+            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":123}"#,
+            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":null}"#,
+            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":["blue"]}"#,
+            r#"{"op":"phrase_save","uuid":42,"phrase":"blue heron"}"#,
+            // Unknown or cross-op fields.
+            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":"blue heron","extra":true}"#,
+            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":"blue heron","directory":"Vault"}"#,
+            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":"blue heron","create":false}"#,
+            // Duplicate fields.
+            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":"a","phrase":"b"}"#,
+            r#"{"op":"phrase_save","op":"phrase_save","uuid":"1234-ABCD","phrase":"a"}"#,
+            // Non-object JSON.
+            r#"["phrase_save","1234-ABCD","blue heron"]"#,
+            r#""phrase_save""#,
+        ];
+        for json in bad_cases {
+            assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
+        }
+    }
+
+    /// Every other op still parses with the exact same wire format and rejects
+    /// unexpected fields.
+    #[test]
+    fn all_other_ops_parse_and_reject_unexpected_fields() {
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"session_unlock"}"#),
+            Ok(Request::SessionUnlock)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"session_lock"}"#),
+            Ok(Request::SessionLock)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"usb_storage_list"}"#),
+            Ok(Request::UsbStorageList)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"usb_storage_allow","id":7}"#),
+            Ok(Request::UsbStorageAllow { id: 7 })
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"devices_list"}"#),
+            Ok(Request::DevicesList)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"device_mount","device":"/dev/sda1"}"#),
+            Ok(Request::DeviceMount { device }) if device == "/dev/sda1"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"panic_lock"}"#),
+            Ok(Request::PanicLock)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"boot_status"}"#),
+            Ok(Request::BootStatus)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(
+                r#"{"op":"phrase_show","uuid":"1234-ABCD","directory":"Vault"}"#
+            ),
+            Ok(Request::PhraseShow { uuid, directory })
+                if uuid == "1234-ABCD" && directory == "Vault"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(
+                r#"{"op":"vault_expose","device":"/dev/sda1","directory":"Vault"}"#
+            ),
+            Ok(Request::VaultExpose {
+                device,
+                directory,
+                create: false,
+            }) if device == "/dev/sda1" && directory == "Vault"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(
+                r#"{"op":"vault_expose","device":"/dev/sda1","directory":"Vault","create":true}"#
+            ),
+            Ok(Request::VaultExpose {
+                device,
+                directory,
+                create: true,
+            }) if device == "/dev/sda1" && directory == "Vault"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"vault_release","uuid":"1234-ABCD"}"#),
+            Ok(Request::VaultRelease { uuid }) if uuid == "1234-ABCD"
+        ));
+
+        for bad in [
+            r#"{"op":"boot_status","uuid":"1234-ABCD"}"#,
+            r#"{"op":"boot_status","phrase":"blue heron"}"#,
+            r#"{"op":"vault_expose","device":"/dev/sda1","directory":"Vault","create":null}"#,
+            r#"{"op":"usb_storage_allow"}"#,
+            r#"{"op":"vault_release","device":"/dev/sda1"}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
+        }
+    }
+
     /// The phrase never shows up in logs of a request.
     #[test]
     fn phrase_save_debug_is_redacted() {
         let request = serde_json::from_str::<Request>(
-            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":"secret heron"}"#,
+            r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":"quiet heron"}"#,
         );
         let shown = format!("{:?}", request.as_ref().ok());
         assert!(
-            shown.starts_with("Some(PhraseSave") && shown.contains("1234-ABCD"),
+            shown.starts_with("Some(PhraseSave")
+                && shown.contains("1234-ABCD")
+                && shown.contains("[REDACTED]"),
             "{shown}"
         );
         assert!(!shown.contains("heron"));
+        assert!(!shown.contains("quiet"));
     }
 }
