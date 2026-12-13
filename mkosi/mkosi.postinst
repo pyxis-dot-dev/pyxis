@@ -8,9 +8,9 @@
 set -euo pipefail
 
 # mkosi runs this script sandboxed at /work/postinst, where paths relative to
-# the real script location do not exist. mkosi binds the repository root
-# (BuildSources=..) at /work/src and exports $SRCDIR; prefer it and fall back
-# to the source-tree path for unsandboxed/older invocations.
+# the real script location do not exist. mkosi binds <repo>/systemd only
+# (L8, BuildSources=../systemd:systemd) at $SRCDIR/systemd; prefer it and
+# fall back to the source-tree path for unsandboxed/older invocations.
 units_dir="${SRCDIR:-}/systemd"
 if [ ! -d "${units_dir}" ]; then
     script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -230,10 +230,9 @@ RULES
 # N4: root services the appliance never uses, several of which accept
 # requests from any local user over varlink or D-Bus (image mounting, user
 # namespaces, home directories, VM/container registration, image import,
-# updates, repartitioning, storage export, reports). Disabled first (drops
-# their enable and alias links), then masked so nothing can start them.
-# networkd/resolved stay: the gate's egress test configures a NIC through
-# networkd (REMEDIATION N4).
+# updates, repartitioning, storage export, reports, networking/DNS). Disabled
+# first (drops their enable and alias links), then masked so nothing can start
+# them.
 n4_units=(
     systemd-mountfsd.socket systemd-mountfsd.service
     systemd-nsresourced.socket systemd-nsresourced.service
@@ -256,6 +255,12 @@ n4_units=(
     systemd-report-files.socket systemd-report-sign-plain.socket
     systemd-report-sign-tpm2.socket systemd-report-sign-tsm.socket
     systemd-journalctl-metrics.socket
+    systemd-networkd.service systemd-networkd.socket
+    systemd-networkd-varlink.socket systemd-networkd-varlink-metrics.socket
+    systemd-networkd-resolve-hook.socket systemd-networkd-wait-online.service
+    systemd-network-generator.service
+    systemd-resolved.service systemd-resolved-monitor.socket
+    systemd-resolved-varlink.socket
 )
 systemctl --root="${BUILDROOT}" disable "${n4_units[@]}"
 systemctl --root="${BUILDROOT}" mask "${n4_units[@]}"

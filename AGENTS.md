@@ -50,6 +50,10 @@
      the boot chain: the UKI, its signing or PCR signing, shim/MOK, the kernel command line, the ESP layout,
      `scripts/build-image.sh`, or the Secure Boot test itself. The `commit` group must keep the swap,
      core-dump, nftables and dm-verity tamper tests: `LAW-07.3` requires them on every agent commit.
+   - **Batch before you gate.** Stack several findings (and any delegate results ready to merge) into one tree,
+     then build once and run `--tests commit` once. Commit them together, or as a series whose last tree is
+     the one you gated. Do not rebuild and re-gate per finding. If a batched gate fails, the failing check's
+     finding ID tells you which change broke it; fix that in the batch and gate again.
    - **Before every push or merge:** run the full gate (`--tests all`, the default) once, on an image built from
      the commit you push. If it fails, fix it in a new commit and run the full gate again.
    - **No rebuild needed** when only `scripts/verify-qemu.py`, docs, or `*.md` changed since the last image

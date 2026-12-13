@@ -56,7 +56,7 @@ and the QEMU gate stops masking them.
   `systemd-coredumpd` despite our `/dev/null` sysctl (LAW-02.4). Fixed: the
   whole coredump stack is masked in `mkosi.postinst`. Gate: core-dump checks
   pass. The preset step logs `systemd-coredumpd.service is masked`; harmless.
-- [~] **N2. Read-only `/var/lib` broke every `StateDirectory=` unit:**
+- [x] **N2. Read-only `/var/lib` broke every `StateDirectory=` unit:**
   `systemd-logind` (so cage could never get a seat), `iwd`, `timesyncd`,
   `homed`, `networkd-persistent-storage`. Fixed by `systemd/var-lib.mount`
   (tmpfs, `nosuid,nodev,noexec`, 64M). **Verified:** logind, timesyncd and
@@ -64,6 +64,10 @@ and the QEMU gate stops masking them.
   `systemd-homed` (`CacheDirectory=` in read-only `/var/cache`;
   mask it, the kiosk does not use it). `iwd` is gone with Wi-Fi (2026-12-12),
   so `/var/lib` no longer holds Wi-Fi PSKs.
+  **Done 2026-12-13:** homed is disabled and masked with the other unused
+  root services (N4), and networkd with it (below). The gate's "failed
+  units after boot" line, until now informational, is a check: no unit may
+  fail during boot. Commit + Secure Boot gate 244 passed, 0 failed.
 - [x] **N3. `usbguard.service` never starts, so USB policy is not enforced
   at all** (M2's fail-open, confirmed on the real image). Current cause:
   `Permissions for /etc/usbguard/usbguard-daemon.conf should be 0600`; the
@@ -102,6 +106,14 @@ and the QEMU gate stops masking them.
   resolved's sockets, because the gate's egress test configures a NIC
   through networkd; dropping them needs another way to set up that NIC.
   Commit + Secure Boot gate 234 passed, 0 failed.
+  **Follow-up done 2026-12-13** (delegate, Antigravity Gemini 4 Neon,
+  reviewed here): networkd, its sockets, wait-online, network-generator,
+  resolved and its sockets are disabled and masked too. The gate brings
+  its own NIC setup: a stdlib-only rtnetlink helper (link up, address,
+  default route), byte-checked against the kernel headers in `--self-test`.
+  *Gate:* "the harness configured the NIC (control)" plus the unchanged
+  egress test (connect times out with three route rows); the masked-unit
+  check now includes networkd and resolved. Commit + Secure Boot gate 244 passed, 0 failed.
 - [x] **N5. `pyxis-ui.service` reports `active` even when `/opt/pyxis/pyxis`
   is missing:** `ExecStart=/usr/bin/env … cage -- /opt/pyxis/pyxis` hides the
   missing client from systemd. Fixed with
@@ -895,13 +907,30 @@ and the QEMU gate stops masking them.
   `git checkout-index` to a temporary directory and scans that, so untracked
   or unstaged files neither hide nor cause a finding (self-test checks both).
   Clippy still builds the working tree.
-- [ ] **L8.** `BuildSources=..` binds the whole repo; bind only what the build
+- [x] **L8.** `BuildSources=..` binds the whole repo; bind only what the build
   needs (`mkosi.conf:14`).
+  **Done 2026-12-13:** `BuildSources=../systemd:systemd`. Both postinst
+  scripts read only `$SRCDIR/systemd`, which stays at the same path; `.git`,
+  build caches and the other crates no longer reach the build sandbox. A
+  Semgrep rule (`pyxisos-mkosi-narrow-build-sources`, with fixtures) refuses
+  `..` coming back. The image built and every unit and initrd rule check
+  passed. Commit + Secure Boot gate 244 passed, 0 failed.
 - [x] **L9.** Device check-then-mount race: fixed by `diskseq` (C1/M8). The
   validated `/dev/<name>` must equal the canonical target of its
   `by-diskseq` link, and PID1 mounts the by-diskseq path.
-- [ ] **L10.** UI `AF_NETLINK` broader than `KOBJECT_UEVENT`; seccomp argument
+- [x] **L10.** UI `AF_NETLINK` broader than `KOBJECT_UEVENT`; seccomp argument
   filter if it matters.
+  **Decided 2026-12-13: no protocol filter; proven harmless instead.**
+  systemd can only filter the address family, not the netlink protocol, so
+  a filter would mean a new seccomp loader in front of cage, on the boot
+  path, for little gain. The UI has no capabilities and cannot make a user
+  namespace (`RestrictNamespaces=yes`), so it can never get `CAP_NET_ADMIN`.
+  Every netlink request that changes state needs that, so the UI can only
+  read link and route state.
+  *Gate (probe, inside the UI's own sandbox):* the uevent socket opens (libinput
+  needs it), `RTM_NEWLINK` on `lo` is refused with `EPERM`, and
+  `unshare(CLONE_NEWUSER)` is refused with `EPERM`; root does both (control).
+  Commit + Secure Boot gate 244 passed, 0 failed. Reopen if the UI ever gains a capability or user namespaces.
 
 ---
 
