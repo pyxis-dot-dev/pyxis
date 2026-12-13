@@ -193,13 +193,16 @@ void main() {
 
       expect(find.text('Unlock vault'), findsOneWidget);
 
-      // Wrong password shows error and clears the password field.
+      // Wrong password shows error and clears the password field. Submitted
+      // with Enter, as a keyboard-only user (and the F9 gate) does.
       await tester.enterText(find.byType(TextField), 'wrong-pass');
-      await tester.tap(find.widgetWithText(FilledButton, 'Unlock'));
+      await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pumpAndSettle();
       expect(find.text('Wrong password.'), findsOneWidget);
       final pwField = tester.widget<TextField>(find.byType(TextField));
       expect(pwField.controller?.text, isEmpty);
+      // F9: the field gets its focus back, so a keyboard-only user can retry.
+      expect(pwField.focusNode?.hasFocus, isTrue);
 
       // Correct password enters vault.
       await tester.enterText(find.byType(TextField), 'correct-horse-battery');

@@ -91,9 +91,12 @@ Future<void> allowStick(int id) =>
 
 /// Mounts every listed volume read-only and returns those that sysd could
 /// mount, with their vault folders. Volumes of a just-allowed stick take a
-/// moment to appear, so this waits up to [wait] for at least one.
+/// moment to appear, so this waits up to [wait] for at least one whose UUID
+/// is not in [known] (the volumes already shown, e.g. of another stick that
+/// is still mounted).
 Future<List<PyxisOsVolume>> findVolumes({
   Duration wait = const Duration(seconds: 15),
+  Set<String> known = const {},
 }) async {
   final deadline = DateTime.now().add(wait);
   while (true) {
@@ -134,7 +137,8 @@ Future<List<PyxisOsVolume>> findVolumes({
         }
       }
     }
-    if (volumes.isNotEmpty || DateTime.now().isAfter(deadline)) {
+    if (volumes.any((v) => !known.contains(v.uuid)) ||
+        DateTime.now().isAfter(deadline)) {
       return volumes;
     }
     await Future<void>.delayed(const Duration(seconds: 1));

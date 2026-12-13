@@ -302,7 +302,15 @@ impl Daemon {
     }
 
     async fn dispatch(&self, request: Request) -> Response {
-        match self.dispatch_inner(request).await {
+        let op = request.op_name();
+        let audit = !request.is_query();
+        let result = self.dispatch_inner(request).await;
+        if audit {
+            // Op name and outcome only: no UUID, folder, device or phrase
+            // (LAW-07.1); the journal is volatile (RAM) on pyxisOS.
+            eprintln!("pyxis-sysd: request {op}: {}", audit_outcome(&result));
+        }
+        match result {
             Ok(response) => response,
             Err(error) => Response::from(error),
         }
@@ -392,6 +400,15 @@ enum EjectTarget {
 
 /// Decide the authoritative `by-diskseq` target for `device_eject` without
 /// ever selecting a device solely from a client-chosen UUID (L9).
+/// `ok`, the phrase state for `phrase_show`, or the error code.
+fn audit_outcome(result: &Result<Response>) -> &'static str {
+    match result {
+        Ok(Response::Phrase { state, .. }) => state.as_str(),
+        Ok(_) => "ok",
+        Err(error) => error.code.as_str(),
+    }
+}
+
 fn select_eject_target(
     ro_active: bool,
     unit_what: Option<&str>,
