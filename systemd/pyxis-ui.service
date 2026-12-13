@@ -7,7 +7,9 @@
 [Unit]
 Description=pyxisOS kiosk UI (cage + Pyxis) on tty1
 Conflicts=getty@tty1.service
-After=systemd-user-sessions.service pyxis-sysd.service
+After=systemd-user-sessions.service pyxis-sysd.service seatd.service
+# M1: seatd hands cage the DRM and input devices (no logind session).
+Requires=seatd.service
 RequiresMountsFor=/run/pyxis/scratch
 # A missing UI binary must show up as an inactive unit, not as an `env`
 # wrapper that keeps restarting cage (REMEDIATION N5).
@@ -20,11 +22,18 @@ Type=simple
 User=pyxis
 Group=pyxis
 
-# A logind session is required to get a seat (DRM + input devices) on tty1.
-# pam_systemd exports XDG_RUNTIME_DIR=/run/user/<uid> and overrides
-# Environment=, but LAW-06's ProtectHome=yes masks /run/user, so the
-# environment is re-asserted on the command line to point at the
-# RuntimeDirectory below instead.
+# M1: no PAM/logind session. With PAMName=login, pam_systemd moved cage and
+# the app out of this unit's cgroup into a session scope (so KillUnit,
+# DevicePolicy= and cgroup checks missed them) and started an unsandboxed
+# user@1000 manager. Instead seatd (root, its own sandboxed unit) opens the
+# DRM card and input devices for cage and passes the descriptors over
+# /run/seatd.sock, which group `seat` may use. `video` and `audio` replace
+# the logind ACLs on the DRM and ALSA nodes: Mesa's software renderer opens
+# the card node itself when the GPU has no render node (virtio-gpu without
+# 3D, simpledrm), and playback opens ALSA (PipeWire is not used).
+# DevicePolicy= below still limits both to DRM and ALSA. XDG_RUNTIME_DIR is
+# set on the command line to the RuntimeDirectory below (/run/user is
+# masked by ProtectHome=yes).
 #
 # GLYCIN_DISABLE_SANDBOX: gdk-pixbuf decodes every image (GTK's theme icons
 # included) through glycin, which by default runs its decoder under bwrap in
@@ -41,7 +50,7 @@ Group=pyxis
 # Mesa's shader cache is disabled so nothing derived is written anywhere
 # ($HOME stays unwritable; LAW-02.3).
 
-PAMName=login
+SupplementaryGroups=seat video audio
 TTYPath=/dev/tty1
 StandardInput=tty
 StandardOutput=journal
@@ -53,6 +62,7 @@ TTYVTDisallocate=yes
 RuntimeDirectory=pyxis-ui
 RuntimeDirectoryMode=0700
 Environment=GLYCIN_DISABLE_SANDBOX=i-know-the-risks MESA_SHADER_CACHE_DISABLE=true
+Environment=LIBSEAT_BACKEND=seatd
 ExecStart=/usr/bin/env XDG_RUNTIME_DIR=/run/pyxis-ui /usr/bin/cage -- /opt/pyxis/pyxis
 
 # M7: the kiosk comes back whatever ended it (the panic lock stops and starts
@@ -85,7 +95,7 @@ KeyringMode=private
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-# Wayland, logind and PipeWire talk over AF_UNIX; netlink for the seat/udev.
+# Wayland and seatd talk over AF_UNIX; netlink for udev (libinput hotplug).
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 
 # The only writable paths the UI is allowed (LAW-06.1): scratch (LAW-02.2 /
@@ -97,13 +107,11 @@ ReadWritePaths=/run/pyxis/scratch /run/pyxis/vaults
 # is non-root and starts without any, so this only closes the door for good.
 CapabilityBoundingSet=
 
-# B7: device nodes. The DRM card and input devices come from logind as open
-# file descriptors (TakeDevice), which this filter does not affect. What the
-# UI opens itself: the render node (Mesa, wlroots), tty1 and, while PipeWire
-# is unreachable (M1), the ALSA nodes for playback. Everything else, e.g.
-# /dev/rfkill and block devices, is closed. Caveat (M1): pam_systemd moves
-# cage and the app into a session scope, outside this unit's cgroup, so this
-# cgroup filter does not follow them until M1 is fixed.
+# B7: device nodes. The DRM card and input devices come from seatd as open
+# file descriptors, which this filter does not affect. What the UI opens
+# itself: the render node (Mesa, wlroots), tty1 and the ALSA nodes for
+# playback. Everything else, e.g. /dev/rfkill and block devices, is closed.
+# Since M1 every UI process stays in this unit's cgroup, so it applies to all.
 DevicePolicy=closed
 DeviceAllow=char-drm rw
 DeviceAllow=char-alsa rw
