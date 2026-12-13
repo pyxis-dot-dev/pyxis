@@ -419,6 +419,24 @@ and the QEMU gate stops masking them.
   mount. The session flag is also self-asserted by the UI until H2. The
   remaining kernel exposure is the vfat/exfat/ext4 parsers on a stick the
   user asked for; the FUSE idea above is what would close it.
+  **FUSE design decided 2026-12-13 (owner, after a delegate study):**
+  - keep all three formats: exFAT and FAT32 read-write (vault folder
+    only), ext4 read-only;
+  - each mounted stick is parsed by its own FUSE driver, started by PID1
+    as a transient unit with no capabilities, no network, seccomp, and only
+    that one block device. Drivers: `fuse2fs -o ro,norecovery` (ext4), the
+    C `exfat-fuse` driver (exFAT, accepted only if it passes the LAW-07.4
+    power-cut gate; to be replaced by Rust later), and a small Rust FAT32
+    driver of our own (`fuser` + `fatfs`);
+  - a tiny helper (about 150 lines of Rust, started by PID1, never reads
+    the stick) opens `/dev/fuse`, makes the mount and hands the fd to the
+    driver. `fusermount3` (setuid root) is not shipped. A new LAW-06.3 will
+    define the drivers' sandbox;
+  - stages: (1) plumbing + ext4 via fuse2fs, (2) exFAT, then remove
+    `exfat.ko`, (3) Rust FAT32, then remove `fat`/`nls`. About 4–6 weeks;
+  - partition-table parsing in the kernel and udev's blkid probe remain,
+    as separate later questions.
+  Scheduled later (owner): not started yet.
 - [x] **H2. No peer authentication on `sysd.sock`.** `server.rs:144` ignores
   peer credentials and `SessionUnlock` is self-asserted (`server.rs:57-60`).
   *Fix:* `SO_PEERCRED` uid check plus `SO_PEERPIDFD` and a cgroup check for
