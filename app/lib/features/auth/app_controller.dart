@@ -841,6 +841,254 @@ class PyxisAppController extends ChangeNotifier {
     );
   }
 
+  /// F8 / LAW-03.4: recover a (possibly degraded) vault from removable medium
+  /// [source] (read-only mount) into a new empty folder [targetName] on
+  /// writable removable [targetVolume] (either the same stick or a second
+  /// stick).
+  ///
+  /// Runs in order:
+  /// 1. closes the open degraded session if any (without locking sysd yet);
+  /// 2. calls `vault_release` on the old exposure when the target is on the
+  ///    same volume;
+  /// 3. calls `session_unlock` if the sysd session is not already unlocked;
+  /// 4. calls `vault_expose {device, directory, create: true}` on
+  ///    [targetVolume];
+  /// 5. calls [PyxisBackend.recoverContainerIntoDir] from the read-only source
+  ///    mount into the newly exposed writable folder;
+  /// 6. releases any prior exposure on a different volume, then opens the
+  ///    recovered vault the way F9 opens a vault after expose.
+  ///
+  /// On any failure, drops any verified key, releases any active exposure, and
+  /// calls `session_lock`. Returns the [FfiSalvageView] summary on success, or
+  /// `null` on failure (with [error] set).
+  ///
+  /// The optional [sourcePathOverride] and [sysd] hooks are for tests only and
+  /// are ignored in release builds.
+  Future<FfiSalvageView?> recoverOsVault({
+    required PyxisOsVault source,
+    required PyxisOsVolume targetVolume,
+    required String targetName,
+    required String sourcePassword,
+    required String destPassword,
+    bool includePartial = false,
+    String? sourcePathOverride,
+    SysdCaller? sysd,
+  }) async {
+    clearError();
+    final cleanName = targetName.trim();
+    if (!isValidVaultDirectoryName(cleanName)) {
+      error = PyxisUiError(
+        code: 'invalid-input',
+        message: 'Choose a valid vault folder name.',
+        hint:
+            'Use a single folder name without slashes or hidden control characters.',
+      );
+      notifyListeners();
+      return null;
+    }
+    if (!targetVolume.writable) {
+      error = PyxisUiError(
+        code: 'invalid-input',
+        message: 'Pick a writable USB stick (FAT32 or exFAT).',
+      );
+      notifyListeners();
+      return null;
+    }
+    final sameVolume =
+        targetVolume.uuid == source.uuid || targetVolume.device == source.device;
+    if (sameVolume && cleanName == source.directory) {
+      error = PyxisUiError(
+        code: 'invalid-input',
+        message: 'Choose a new folder name different from the damaged vault.',
+      );
+      notifyListeners();
+      return null;
+    }
+    if (sourcePassword.isEmpty) {
+      error = PyxisUiError(
+        code: 'invalid-input',
+        message: 'Type the vault password.',
+      );
+      notifyListeners();
+      return null;
+    }
+    final minChars = appInfo.minPasswordChars.toInt();
+    if (destPassword.runes.length < minChars) {
+      error = PyxisUiError(
+        code: 'invalid-input',
+        message: 'Use at least $minChars characters for the new vault password.',
+      );
+      notifyListeners();
+      return null;
+    }
+
+    _setBusy(true);
+    final callSysd = kReleaseMode ? sysdCall : (sysd ?? sysdCall);
+    final sourcePath = kReleaseMode
+        ? source.readOnlyPath
+        : (sourcePathOverride ?? source.readOnlyPath);
+    final hadOpenSession = screen == AppScreen.vault || vaultInfo != null;
+    final oldExposedUuid = osExposedUuid;
+    var sessionUnlocked = oldExposedUuid != null;
+    var oldExposureActive = oldExposedUuid != null;
+    var backendUnlocked = false;
+    String? newExposedUuid;
+
+    try {
+      // Step 1: close the open degraded session if any (without sending
+      // session_lock to sysd, so an existing read-only mount on another stick
+      // stays intact and we control the exact release/expose order).
+      if (hadOpenSession) {
+        autoLock.setUnlocked(false);
+        unawaited(secureClipboard.clearNow());
+        await audio.stopOnLock();
+        await mediaSession?.onVaultLocked();
+        mediaCache.clearOnLock();
+        await backend.lock();
+        pendingKeyfileName = null;
+        vaultInfo = null;
+        entryList = null;
+        sharedWaitingCount = 0;
+        dropOverlayVisible = false;
+        _thumbVersions.clear();
+        notifyListeners();
+      }
+
+      // Step 2: release the old exposure first when recovering onto the same
+      // volume (sysd refuses a second exposure on the same volume).
+      if (oldExposedUuid != null &&
+          (oldExposedUuid == targetVolume.uuid ||
+              (sameVolume && oldExposedUuid == source.uuid))) {
+        await releaseVaultExposure(oldExposedUuid, call: callSysd);
+        oldExposureActive = false;
+        osExposedUuid = null;
+      }
+
+      // Step 3: ensure the sysd session is unlocked before vault_expose.
+      if (!sessionUnlocked) {
+        await callSysd({'op': 'session_unlock'});
+        sessionUnlocked = true;
+      }
+
+      // Step 4: expose the new empty destination folder on targetVolume.
+      final reply = await callSysd(
+        {
+          'op': 'vault_expose',
+          'device': targetVolume.device,
+          'directory': cleanName,
+          'create': true,
+        },
+        timeout: const Duration(seconds: 60),
+      );
+      final mountPoint = reply['mount_point'];
+      if (mountPoint is! String || mountPoint.isEmpty) {
+        throw const SysdError('invalid_reply', 'pyxisOS gave an invalid answer.');
+      }
+      newExposedUuid = targetVolume.uuid;
+      osExposedUuid = targetVolume.uuid;
+      osVault = PyxisOsVault(
+        device: targetVolume.device,
+        uuid: targetVolume.uuid,
+        directory: cleanName,
+        filesystem: targetVolume.filesystem,
+      );
+      osPhrase = null;
+
+      // Step 5: recover authenticated entries from the read-only source into
+      // the newly exposed empty directory.
+      progress = const ProgressState(
+        label: 'Recovering vault…',
+        done: 0,
+        total: 0,
+        cancellable: true,
+      );
+      notifyListeners();
+      final report = await backend.recoverContainerIntoDir(
+        source: sourcePath,
+        dest: mountPoint,
+        sourcePassword: sourcePassword,
+        destPassword: destPassword,
+        includePartial: includePartial,
+      );
+
+      // If recovery wrote onto a second stick while the old degraded stick
+      // still had an active exposure, release the old exposure now so only the
+      // recovered vault remains exposed (LAW-03.4 / LAW-05.3).
+      if (oldExposureActive && oldExposedUuid != null) {
+        try {
+          await releaseVaultExposure(oldExposedUuid, call: callSysd);
+        } catch (_) {
+          // Best-effort: session_lock on lockVault will also end it.
+        }
+        oldExposureActive = false;
+      }
+
+      // Step 6: open the recovered vault the way F9 opens a vault after expose.
+      pendingFolder = await backend.selectFolderPath(mountPoint);
+      await backend.verifyPasswordReadonly(destPassword);
+      await backend.unlockVerified(mountPoint);
+      backendUnlocked = true;
+      await _enterUnlockedVault();
+      statusBanner =
+          'Vault recovered into a new folder. Save a phrase for this PC in Settings if you use one.';
+      notifyListeners();
+      return report;
+    } catch (e) {
+      backend.forgetVerified();
+      if (backendUnlocked) {
+        try {
+          await backend.lock();
+        } catch (_) {}
+      }
+      osExposedUuid = null;
+      osVault = null;
+      osPhrase = null;
+      if (newExposedUuid != null) {
+        try {
+          await releaseVaultExposure(newExposedUuid, call: callSysd);
+        } catch (_) {}
+      }
+      if (oldExposureActive && oldExposedUuid != null) {
+        try {
+          await releaseVaultExposure(oldExposedUuid, call: callSysd);
+        } catch (_) {}
+      }
+      if (sessionUnlocked) {
+        try {
+          await callSysd(
+            {'op': 'session_lock'},
+            timeout: const Duration(seconds: 30),
+          );
+        } catch (_) {}
+      }
+      if (hadOpenSession || backendUnlocked) {
+        pendingFolder = null;
+        pendingKeyfileName = null;
+        vaultInfo = null;
+        entryList = null;
+        screen = AppScreen.start;
+      }
+      error = _recoverErrorToUi(e);
+      notifyListeners();
+      return null;
+    } finally {
+      progress = null;
+      _setBusy(false);
+    }
+  }
+
+  PyxisUiError _recoverErrorToUi(Object raw) {
+    if (raw is PyxisUiError || raw is FfiError) {
+      return PyxisUiError.from(raw);
+    }
+    if (raw is SysdError) {
+      return PyxisUiError(message: raw.message);
+    }
+    return PyxisUiError(
+      message: 'pyxisOS could not recover the vault. Try again.',
+    );
+  }
+
   /// LAW-05.3 step 1, then the system steps in sysd (which ends this
   /// process). Bound to the panic hotkey.
   Future<void> panic() async {

@@ -15,16 +15,20 @@
 //! panic lock, `LAW-05.3`; see `server.rs`).
 
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions},
+    future::Future,
     io::{ErrorKind, Read},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use nix::{
     fcntl::OFlag,
     unistd::{Gid, Uid, chown},
 };
+use tokio::sync::{Mutex, watch};
 
 use crate::{
     devices::{
@@ -72,20 +76,56 @@ pub(crate) fn is_staging_path(path: &str) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ActiveExposure {
     created_directory: Option<String>,
+    /// Unique watcher instance id for this exposure (assigned by `server.rs`).
+    pub(crate) watch_id: u64,
+    /// True while `vault_release` is tearing this exposure down; keeps the
+    /// entry visible to `panic_lock` while preventing the watcher from racing
+    /// the release.
+    pub(crate) releasing: bool,
 }
 
 impl ActiveExposure {
     pub(crate) fn existing() -> Self {
         Self {
             created_directory: None,
+            watch_id: 0,
+            releasing: false,
         }
     }
 
     fn created(directory: String) -> Self {
         Self {
             created_directory: Some(directory),
+            watch_id: 0,
+            releasing: false,
         }
     }
+}
+
+/// Lock-free check that the session generation captured when `vault_expose`
+/// began is still active (no lock or lock-then-unlock happened in between).
+pub(crate) struct SessionGuard {
+    generation: u64,
+    watch: watch::Receiver<Option<u64>>,
+}
+
+impl SessionGuard {
+    pub(crate) fn new(generation: u64, watch: watch::Receiver<Option<u64>>) -> Self {
+        Self { generation, watch }
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        *self.watch.borrow() == Some(self.generation)
+    }
+}
+
+/// Failure from `expose`: distinguishes a clean failure from one where mount
+/// teardown or `BLKROSET` restoration also failed, leaving `what` potentially
+/// writable or mounted so the caller must escalate to `panic_lock`.
+#[derive(Debug)]
+pub(crate) enum ExposeError {
+    Failed(Error),
+    CleanupFailed { error: Error, what: String },
 }
 
 /// Outcome of trying to remove an empty vault directory created by this
@@ -394,76 +434,196 @@ async fn teardown(
     vault_stopped && read_only_stopped && staging_stopped
 }
 
-/// Expose `directory` of the volume on `requested` read-write
-/// (`LAW-03.4`). The caller checks that a session is unlocked.
+fn locked_error() -> Error {
+    Error::new(ErrorCode::Locked, "the session is locked")
+}
+
+struct ExposeSteps<SetRw, MountStagingAndRo, MountVaultRw, Teardown, RestoreRo> {
+    set_rw: SetRw,
+    mount_staging_and_ro: MountStagingAndRo,
+    mount_vault_rw: MountVaultRw,
+    teardown: Teardown,
+    restore_ro: RestoreRo,
+}
+
+/// Run the mutating phase of `expose`: register `what` as in-flight before
+/// `--setrw`, verify the session generation before `--setrw`, before staging
+/// mount, and before the rw vault bind, and escalate any cleanup failure.
+async fn run_expose_mutations<
+    SetRw,
+    SetRwFut,
+    MountStagingAndRo,
+    MountStagingAndRoFut,
+    MountVaultRw,
+    MountVaultRwFut,
+    Teardown,
+    TeardownFut,
+    RestoreRo,
+    RestoreRoFut,
+>(
+    what: &str,
+    session: &SessionGuard,
+    in_flight_whats: &Mutex<HashSet<String>>,
+    steps: ExposeSteps<SetRw, MountStagingAndRo, MountVaultRw, Teardown, RestoreRo>,
+) -> std::result::Result<(), ExposeError>
+where
+    SetRw: FnOnce() -> SetRwFut,
+    SetRwFut: Future<Output = Result<()>>,
+    MountStagingAndRo: FnOnce() -> MountStagingAndRoFut,
+    MountStagingAndRoFut: Future<Output = Result<()>>,
+    MountVaultRw: FnOnce() -> MountVaultRwFut,
+    MountVaultRwFut: Future<Output = Result<()>>,
+    Teardown: FnOnce() -> TeardownFut,
+    TeardownFut: Future<Output = bool>,
+    RestoreRo: FnOnce() -> RestoreRoFut,
+    RestoreRoFut: Future<Output = Result<()>>,
+{
+    let ExposeSteps {
+        set_rw,
+        mount_staging_and_ro,
+        mount_vault_rw,
+        teardown: teardown_mounts,
+        restore_ro,
+    } = steps;
+
+    // Register `what` BEFORE checking session generation or clearing BLKROSET:
+    // panic_lock locks the session first and then reads `in_flight_whats`, so
+    // at least one side observes the other.
+    in_flight_whats.lock().await.insert(what.to_owned());
+
+    if !session.is_current() {
+        in_flight_whats.lock().await.remove(what);
+        return Err(ExposeError::Failed(locked_error()));
+    }
+
+    // M8: clear BLKROSET only for this validated LAW-03.4 staging mount.
+    // Fails closed: if clearing read-only fails, refuse the exposure.
+    if let Err(error) = set_rw().await {
+        // The helper may have run even if its unit's result was not seen.
+        if restore_ro().await.is_err() {
+            eprintln!("pyxis-sysd: could not restore BLKROSET after a failed clear");
+            return Err(ExposeError::CleanupFailed {
+                error,
+                what: what.to_owned(),
+            });
+        }
+        in_flight_whats.lock().await.remove(what);
+        return Err(ExposeError::Failed(error));
+    }
+
+    let mount_result = async {
+        if !session.is_current() {
+            return Err(locked_error());
+        }
+        mount_staging_and_ro().await?;
+        if !session.is_current() {
+            return Err(locked_error());
+        }
+        mount_vault_rw().await
+    }
+    .await;
+
+    if let Err(error) = mount_result {
+        let torn_down = teardown_mounts().await;
+        let restored = restore_ro().await.is_ok();
+        if !torn_down || !restored {
+            if !torn_down {
+                eprintln!("pyxis-sysd: could not tear down mounts after a failed exposure");
+            }
+            if !restored {
+                eprintln!("pyxis-sysd: could not restore BLKROSET after a failed exposure");
+            }
+            return Err(ExposeError::CleanupFailed {
+                error,
+                what: what.to_owned(),
+            });
+        }
+        in_flight_whats.lock().await.remove(what);
+        return Err(ExposeError::Failed(error));
+    }
+
+    // Keep `what` in `in_flight_whats` until the caller either records the
+    // exposure in `exposures` + `volumes` or releases it cleanly.
+    Ok(())
+}
+
+/// Expose `directory` of the volume on `requested` read-write (`LAW-03.4`).
+///
+/// The caller supplies `session` (so this aborts if the session locks mid-way)
+/// and `in_flight_whats` (which holds `what` from before `--setrw` until either
+/// cleanup succeeds or the caller tracks/releases the returned exposure).
 pub(crate) async fn expose(
     requested: String,
     directory: String,
     create: bool,
-) -> Result<(VaultExposure, TrackedVolume, ActiveExposure)> {
+    session: &SessionGuard,
+    in_flight_whats: &Mutex<HashSet<String>>,
+) -> std::result::Result<(VaultExposure, TrackedVolume, ActiveExposure), ExposeError> {
     let plan = {
         let directory = directory.clone();
         tokio::task::spawn_blocking(move || plan_blocking(&requested, &directory))
             .await
-            .map_err(|_| Error::io("vault exposure task failed"))??
+            .map_err(|_| ExposeError::Failed(Error::io("vault exposure task failed")))?
+            .map_err(ExposeError::Failed)?
     };
-    let units = ExposureUnits::for_uuid(&plan.uuid)?;
-    let systemd = Systemd::connect().await?;
-    if systemd.unit_state(&units.vault).await? != UnitState::Inactive
-        || systemd.unit_state(&units.staging).await? != UnitState::Inactive
+    let units = ExposureUnits::for_uuid(&plan.uuid).map_err(ExposeError::Failed)?;
+    let systemd = Systemd::connect().await.map_err(ExposeError::Failed)?;
+    if systemd
+        .unit_state(&units.vault)
+        .await
+        .map_err(ExposeError::Failed)?
+        != UnitState::Inactive
+        || systemd
+            .unit_state(&units.staging)
+            .await
+            .map_err(ExposeError::Failed)?
+            != UnitState::Inactive
     {
-        return Err(Error::new(
+        return Err(ExposeError::Failed(Error::new(
             ErrorCode::Conflict,
             "a directory of this volume is already exposed",
-        ));
+        )));
     }
     // The read-only mount becomes the read-only bind of the staging mount.
     if !stop_units(&systemd, &[&units.read_only]).await {
-        return Err(Error::new(
+        return Err(ExposeError::Failed(Error::new(
             ErrorCode::Mount,
             "the read-only mount did not stop",
-        ));
+        )));
     }
     let plan = tokio::task::spawn_blocking(move || prepare_points_blocking(&plan).map(|()| plan))
         .await
-        .map_err(|_| Error::io("vault exposure task failed"))??;
-    // M8: clear BLKROSET only for this validated LAW-03.4 staging mount.
-    // Fails closed: if clearing read-only fails, refuse the exposure.
-    if let Err(error) = set_volume_access(&systemd, &plan.what, BlockAccess::ReadWrite).await {
-        // The helper may have run even if its unit's result was not seen.
-        if restore_volume_read_only(&systemd, &plan.what)
-            .await
-            .is_err()
-        {
-            eprintln!("pyxis-sysd: could not restore BLKROSET after a failed clear");
+        .map_err(|_| ExposeError::Failed(Error::io("vault exposure task failed")))?
+        .map_err(ExposeError::Failed)?;
+
+    let created_dir = AtomicBool::new(false);
+    let make_active = || {
+        if created_dir.load(Ordering::Relaxed) {
+            ActiveExposure::created(directory.clone())
+        } else {
+            ActiveExposure::existing()
         }
-        return Err(error);
-    }
-    let mut created_dir = false;
-    let result = mount_all(
-        &systemd,
-        &plan,
-        &units,
-        &directory,
-        create,
-        &mut created_dir,
-    )
-    .await;
-    let active = if created_dir {
-        ActiveExposure::created(directory.clone())
-    } else {
-        ActiveExposure::existing()
     };
-    if result.is_err() {
-        teardown(&systemd, &plan.uuid, &units, &active).await;
-        if restore_volume_read_only(&systemd, &plan.what)
-            .await
-            .is_err()
-        {
-            eprintln!("pyxis-sysd: could not restore BLKROSET after a failed exposure");
-        }
-    }
-    result?;
+    run_expose_mutations(
+        &plan.what,
+        session,
+        in_flight_whats,
+        ExposeSteps {
+            set_rw: || set_volume_access(&systemd, &plan.what, BlockAccess::ReadWrite),
+            mount_staging_and_ro: || {
+                mount_staging_and_read_only(&systemd, &plan, &units, &directory, create, &created_dir)
+            },
+            mount_vault_rw: || mount_vault_bind(&systemd, &plan, &units, &directory),
+            teardown: || async {
+                let active = make_active();
+                teardown(&systemd, &plan.uuid, &units, &active).await
+            },
+            restore_ro: || restore_volume_read_only(&systemd, &plan.what),
+        },
+    )
+    .await?;
+
+    let active = make_active();
     let usbguard_id = match &plan.usb {
         Some(identity) => usb::find_storage_device_id(&identity.port, &identity.usb_id)
             .await
@@ -484,13 +644,13 @@ pub(crate) async fn expose(
     Ok((exposure, tracked, active))
 }
 
-async fn mount_all(
+async fn mount_staging_and_read_only(
     systemd: &Systemd,
     plan: &Plan,
     units: &ExposureUnits,
     directory: &str,
     create: bool,
-    created_directory: &mut bool,
+    created_directory: &AtomicBool,
 ) -> Result<()> {
     start(
         systemd,
@@ -511,7 +671,7 @@ async fn mount_all(
             .await
             .map_err(|_| Error::io("vault directory check failed"))??;
         if create {
-            *created_directory = true;
+            created_directory.store(true, Ordering::Relaxed);
         }
     }
     start(
@@ -525,7 +685,15 @@ async fn mount_all(
             binds_to: &units.staging,
         },
     )
-    .await?;
+    .await
+}
+
+async fn mount_vault_bind(
+    systemd: &Systemd,
+    plan: &Plan,
+    units: &ExposureUnits,
+    directory: &str,
+) -> Result<()> {
     let source = format!("{}/{directory}", plan.staging);
     start(
         systemd,
@@ -591,15 +759,21 @@ pub(crate) async fn is_active(uuid: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashSet,
         fs,
         path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::atomic::{AtomicBool, AtomicU64, Ordering},
     };
 
+    use tokio::sync::{Mutex, watch};
+
+    use crate::error::{Error, ErrorCode};
+
     use super::{
-        ActiveExposure, CreatedDirCleanup, ExposureUnits, READ_ONLY_BIND_MOUNT_OPTIONS,
-        STAGING_MOUNT_OPTIONS, VAULT_BIND_MOUNT_OPTIONS, is_staging_path,
-        remove_empty_created_dir_blocking, select_release_what,
+        ActiveExposure, CreatedDirCleanup, ExposeError, ExposeSteps, ExposureUnits,
+        READ_ONLY_BIND_MOUNT_OPTIONS, STAGING_MOUNT_OPTIONS, SessionGuard,
+        VAULT_BIND_MOUNT_OPTIONS, is_staging_path, remove_empty_created_dir_blocking,
+        run_expose_mutations, select_release_what,
     };
 
     fn unique_temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
@@ -805,5 +979,203 @@ mod tests {
             None
         );
         assert_eq!(select_release_what(None, None), None);
+    }
+
+    #[tokio::test]
+    async fn expose_aborts_before_setrw_when_session_generation_changed() {
+        let (tx, rx) = watch::channel(Some(1));
+        let guard = SessionGuard::new(1, rx);
+        let in_flight = Mutex::new(HashSet::new());
+        let set_rw_called = AtomicBool::new(false);
+        let what = "/dev/disk/by-diskseq/9-part1";
+
+        tx.send_replace(None);
+        let result = run_expose_mutations(
+            what,
+            &guard,
+            &in_flight,
+            ExposeSteps {
+                set_rw: || async {
+                    set_rw_called.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+                mount_staging_and_ro: || async { Ok(()) },
+                mount_vault_rw: || async { Ok(()) },
+                teardown: || async { true },
+                restore_ro: || async { Ok(()) },
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(ExposeError::Failed(error)) if matches!(error.code, ErrorCode::Locked)
+        ));
+        assert!(!set_rw_called.load(Ordering::Relaxed));
+        assert!(in_flight.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expose_registers_in_flight_before_setrw_and_aborts_before_rw_bind() {
+        let (tx, rx) = watch::channel(Some(1));
+        let guard = SessionGuard::new(1, rx);
+        let in_flight = Mutex::new(HashSet::new());
+        let saw_in_flight_at_setrw = AtomicBool::new(false);
+        let vault_rw_called = AtomicBool::new(false);
+        let teardown_called = AtomicBool::new(false);
+        let restore_called = AtomicBool::new(false);
+        let what = "/dev/disk/by-diskseq/9-part1";
+
+        let result = run_expose_mutations(
+            what,
+            &guard,
+            &in_flight,
+            ExposeSteps {
+                set_rw: || async {
+                    let present = in_flight.lock().await.contains(what);
+                    saw_in_flight_at_setrw.store(present, Ordering::Relaxed);
+                    Ok(())
+                },
+                mount_staging_and_ro: || async {
+                    // Simulate panic_lock / session_lock firing before rw bind.
+                    tx.send_replace(Some(3));
+                    Ok(())
+                },
+                mount_vault_rw: || async {
+                    vault_rw_called.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+                teardown: || async {
+                    teardown_called.store(true, Ordering::Relaxed);
+                    true
+                },
+                restore_ro: || async {
+                    restore_called.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+            },
+        )
+        .await;
+
+        assert!(saw_in_flight_at_setrw.load(Ordering::Relaxed));
+        assert!(!vault_rw_called.load(Ordering::Relaxed));
+        assert!(teardown_called.load(Ordering::Relaxed));
+        assert!(restore_called.load(Ordering::Relaxed));
+        assert!(matches!(
+            result,
+            Err(ExposeError::Failed(error)) if matches!(error.code, ErrorCode::Locked)
+        ));
+        assert!(in_flight.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expose_cleanup_failures_return_cleanup_failed_and_keep_in_flight() {
+        let what = "/dev/disk/by-diskseq/11-part1";
+
+        // Case 1: set_rw fails AND restore_ro fails.
+        {
+            let (_tx, rx) = watch::channel(Some(2));
+            let guard = SessionGuard::new(2, rx);
+            let in_flight = Mutex::new(HashSet::new());
+            let result = run_expose_mutations(
+                what,
+                &guard,
+                &in_flight,
+                ExposeSteps {
+                    set_rw: || async { Err(Error::new(ErrorCode::Dbus, "setrw failed")) },
+                    mount_staging_and_ro: || async { Ok(()) },
+                    mount_vault_rw: || async { Ok(()) },
+                    teardown: || async { true },
+                    restore_ro: || async { Err(Error::new(ErrorCode::Dbus, "setro failed")) },
+                },
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(ExposeError::CleanupFailed {
+                    what: ref returned_what,
+                    ..
+                }) if returned_what == what
+            ));
+            assert!(in_flight.lock().await.contains(what));
+        }
+
+        // Case 2: mount fails AND teardown returns false (even if restore_ro succeeds).
+        {
+            let (_tx, rx) = watch::channel(Some(2));
+            let guard = SessionGuard::new(2, rx);
+            let in_flight = Mutex::new(HashSet::new());
+            let result = run_expose_mutations(
+                what,
+                &guard,
+                &in_flight,
+                ExposeSteps {
+                    set_rw: || async { Ok(()) },
+                    mount_staging_and_ro: || async { Ok(()) },
+                    mount_vault_rw: || async { Err(Error::new(ErrorCode::Mount, "bind failed")) },
+                    teardown: || async { false },
+                    restore_ro: || async { Ok(()) },
+                },
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(ExposeError::CleanupFailed {
+                    error,
+                    what: ref returned_what,
+                }) if matches!(error.code, ErrorCode::Mount) && returned_what == what
+            ));
+            assert!(in_flight.lock().await.contains(what));
+        }
+
+        // Case 3: mount fails AND restore_ro fails (even if teardown succeeds).
+        {
+            let (_tx, rx) = watch::channel(Some(2));
+            let guard = SessionGuard::new(2, rx);
+            let in_flight = Mutex::new(HashSet::new());
+            let result = run_expose_mutations(
+                what,
+                &guard,
+                &in_flight,
+                ExposeSteps {
+                    set_rw: || async { Ok(()) },
+                    mount_staging_and_ro: || async { Ok(()) },
+                    mount_vault_rw: || async { Err(Error::new(ErrorCode::Mount, "bind failed")) },
+                    teardown: || async { true },
+                    restore_ro: || async { Err(Error::new(ErrorCode::Dbus, "setro failed")) },
+                },
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(ExposeError::CleanupFailed {
+                    what: ref returned_what,
+                    ..
+                }) if returned_what == what
+            ));
+            assert!(in_flight.lock().await.contains(what));
+        }
+
+        // Case 4: success keeps `what` in `in_flight` until caller tracks it.
+        {
+            let (_tx, rx) = watch::channel(Some(2));
+            let guard = SessionGuard::new(2, rx);
+            let in_flight = Mutex::new(HashSet::new());
+            let result = run_expose_mutations(
+                what,
+                &guard,
+                &in_flight,
+                ExposeSteps {
+                    set_rw: || async { Ok(()) },
+                    mount_staging_and_ro: || async { Ok(()) },
+                    mount_vault_rw: || async { Ok(()) },
+                    teardown: || async { true },
+                    restore_ro: || async { Ok(()) },
+                },
+            )
+            .await;
+            assert!(result.is_ok());
+            assert!(in_flight.lock().await.contains(what));
+        }
     }
 }

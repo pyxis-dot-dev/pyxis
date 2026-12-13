@@ -65,7 +65,7 @@ pub use plan::{
 };
 pub use recover::{
     CheckReport, EntryIssue, HealthyEntry, PartialEntry, SalvageOptions, SalvageReport, SlotStatus,
-    check, salvage,
+    check, salvage, salvage_into_empty_dir,
 };
 pub use rekey::{
     COMMIT_MARKER, OLD_CONTAINER, OLD_HEADER, PENDING_CONTAINER, PENDING_HEADER, needs_recover,
@@ -3381,7 +3381,99 @@ fn create_inner(
     Ok((header, key, lock, container))
 }
 
-fn vault_path_exists(dir: &Path) -> bool {
+/// Creates a new container written to an explicit staged file path
+/// `container_path` inside `dir` under an already-held `VaultLock` for `dir`,
+/// without writing `vault.pxh` yet.
+///
+/// Generates a fresh master key and fresh vault id, wraps `header` with
+/// `password` (no keyfile 2FA and no recovery key slot), and fills
+/// `container_path` with both superblock slots and dummy ciphertext pages.
+/// Used by [`recover::salvage_into_empty_dir`] so both `vault.pxc` and
+/// `vault.pxh` are staged inside `dir` and renamed into place only after all
+/// entries have been copied and synced.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_staged_container(
+    dir: &Path,
+    container_path: &Path,
+    lock: &VaultLock,
+    password: &[u8],
+    algorithm: vault::Algorithm,
+    kdf: KdfParams,
+    page_size: u32,
+    page_count: u32,
+    progress: &mut dyn FnMut(u32, u32),
+    should_stop: &dyn Fn() -> bool,
+) -> Result<(Header, Container), ContainerError> {
+    check_lock(lock, dir)?;
+    validate_params(page_size, page_count)?;
+    if !new_password_ok(password) {
+        return Err(VaultError::PasswordTooShort.into());
+    }
+    if should_stop() {
+        return Err(ContainerError::Cancelled);
+    }
+
+    let mut vault_id = [0u8; 16];
+    OsRng.fill_bytes(&mut vault_id);
+    let params = ContainerParams {
+        vault_id,
+        page_size,
+        page_count,
+    };
+    let mut free = vec![0xffu8; free_map_len(page_count)];
+    for i in page_count..((free_map_len(page_count) as u32) * 8) {
+        bit_set(&mut free, i, false);
+    }
+    encode_superblock(&params, 1, 1, &[], &free)?;
+
+    let mut master = zeroize::Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *master);
+    let header = vault::wrap_container_header_with_keyfile(
+        algorithm,
+        &master,
+        password,
+        None,
+        kdf,
+        params.clone(),
+    )?;
+    if should_stop() {
+        return Err(ContainerError::Cancelled);
+    }
+    let key = VaultKey::new(algorithm, master);
+
+    let file = match store::create_new_rw_file(container_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            return Err(ContainerError::AlreadyExists);
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let mut container = Container {
+        dir: dir.to_path_buf(),
+        file,
+        key,
+        params,
+        generation: 1,
+        slot_gen: [Some(1), Some(1)],
+        health: SuperblockHealth::Clean,
+        index: empty_index(),
+        index_pages: Vec::new(),
+        free,
+        pinned: BTreeSet::new(),
+        auto_grow: false,
+        grow_progress: None,
+        #[cfg(test)]
+        written_r: Vec::new(),
+        #[cfg(test)]
+        batch_crash_at_commit: None,
+    };
+
+    fill_new_container(&mut container, progress, should_stop)?;
+    Ok((header, container))
+}
+
+pub(crate) fn vault_path_exists(dir: &Path) -> bool {
     dir.join(HEADER_FILE).exists() || dir.join(CONTAINER_FILE).exists()
 }
 

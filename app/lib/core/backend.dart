@@ -221,6 +221,16 @@ abstract class PyxisBackend {
     required String password,
     required bool includePartial,
   });
+
+  /// pyxisOS (F8): recover a (possibly read-only) container vault at [source]
+  /// into an existing, empty directory [dest] without an open session.
+  Future<FfiSalvageView> recoverContainerIntoDir({
+    required String source,
+    required String dest,
+    required String sourcePassword,
+    required String destPassword,
+    required bool includePartial,
+  });
   Future<void> changePassword({
     required String currentPassword,
     required String newPassword,
@@ -504,6 +514,20 @@ class FfiPyxisBackend implements PyxisBackend {
   }) => _handle.recoverContainer(
     dest: dest,
     password: password,
+    includePartial: includePartial,
+  );
+  @override
+  Future<FfiSalvageView> recoverContainerIntoDir({
+    required String source,
+    required String dest,
+    required String sourcePassword,
+    required String destPassword,
+    required bool includePartial,
+  }) => _handle.recoverContainerIntoDir(
+    source: source,
+    dest: dest,
+    sourcePassword: sourcePassword,
+    destPassword: destPassword,
     includePartial: includePartial,
   );
   @override

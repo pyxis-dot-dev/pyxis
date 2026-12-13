@@ -3,7 +3,10 @@ use std::{
     fs::{self, Permissions},
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -19,7 +22,7 @@ use crate::{
     boot,
     devices::{self, TrackedVolume, UsbIdentity},
     error::{Error, ErrorCode, Result},
-    exposure::{self, ActiveExposure, ExposureUnits},
+    exposure::{self, ActiveExposure, ExposeError, ExposureUnits, SessionGuard},
     ipc::{PanicFailure, Request, Response},
     lockdown, peer, phrase,
     session::Session,
@@ -42,18 +45,47 @@ const REFUSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often each vault exposure is checked for a pulled device (F4).
 const EXPOSURE_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
+#[derive(Debug, PartialEq, Eq)]
+enum WatchState {
+    /// Entry still matches `watch_id` and is not releasing; poll `is_active`.
+    Active,
+    /// Entry is currently being released by `VaultRelease`; wait without polling.
+    Releasing,
+    /// Entry is absent or replaced by another `watch_id`; exit watcher.
+    Gone,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WatchClaim {
+    /// Atomically claimed: all live exposures were drained and their
+    /// `by-diskseq` paths captured for `panic_lock_with`.
+    Claimed(Vec<String>),
+    /// `VaultRelease` began while polling; do not panic-lock, sleep and re-check
+    /// in case `VaultRelease` fails and clears `releasing`.
+    Releasing,
+    /// Claim failed (entry removed, replaced, or already claimed); exit watcher.
+    Lost,
+}
+
 /// State shared by the request handlers and the exposure watchers.
 struct Shared {
     session: Mutex<Session>,
     /// Serializes panic locks: a second request waits for the first to finish.
     panic: Arc<Mutex<()>>,
-    /// Live `LAW-03.4` exposures, keyed by validated volume UUID. An entry is
-    /// removed before sysd itself ends the exposure, so its watcher can tell
-    /// a release from a pulled device.
+    /// Live `LAW-03.4` exposures, keyed by validated volume UUID. While
+    /// `VaultRelease` runs, the entry stays here with `releasing = true` so a
+    /// concurrent `panic_lock` still sees its `by-diskseq` path.
     exposures: Mutex<HashMap<String, ActiveExposure>>,
     /// Authoritative `by-diskseq` and usbguard identity of volumes mounted or
     /// exposed by this daemon, keyed by validated UUID (L9, M8).
     volumes: Mutex<HashMap<String, TrackedVolume>>,
+    /// M8: `by-diskseq` paths of in-flight `vault_expose` operations from
+    /// before `--setrw` until tracked or cleanly undone, plus failed cleanups
+    /// escalating to `panic_lock`. `panic_lock` reads this without taking
+    /// `mounts`.
+    in_flight_whats: Mutex<HashSet<String>>,
+    /// Monotonic watcher id counter assigned to each newly tracked exposure.
+    next_watch_id: AtomicU64,
     /// M8: device_mount, device_eject, vault_expose and vault_release run one
     /// at a time, so an eject can never stop the read-only mount an exposure
     /// of the same volume is being built on (or the other way round). Panic
@@ -66,10 +98,18 @@ struct Shared {
 }
 
 impl Shared {
+    fn next_watch_id(&self) -> u64 {
+        self.next_watch_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// `LAW-05.3`: lock, forget every exposure (their units are stopped by
     /// the lockdown), then run the system steps in their own task, so a
     /// dropped connection (the UI is killed in step 2) cannot cancel them.
     async fn panic_lock(&self) -> Vec<PanicFailure> {
+        self.panic_lock_with(Vec::new()).await
+    }
+
+    async fn panic_lock_with(&self, extra_whats: Vec<String>) -> Vec<PanicFailure> {
         self.session.lock().await.lock();
         let exposed_uuids: HashSet<String> = self
             .exposures
@@ -79,7 +119,15 @@ impl Shared {
             .map(|(uuid, _)| uuid)
             .collect();
         let mut volumes = self.volumes.lock().await;
-        let exposed_whats = collect_exposed_whats(&exposed_uuids, &volumes);
+        let in_flight: Vec<String> = self
+            .in_flight_whats
+            .lock()
+            .await
+            .iter()
+            .cloned()
+            .collect();
+        let exposed_whats =
+            collect_exposed_whats(&exposed_uuids, &volumes, &in_flight, &extra_whats);
         volumes.clear();
         drop(volumes);
         let panic = self.panic.clone();
@@ -93,6 +141,112 @@ impl Shared {
                 message: "system lockdown task failed",
             }]
         })
+    }
+
+    /// Escalate a failed exposure cleanup to `panic_lock`, ensuring `what` is
+    /// covered by both `in_flight_whats` (for any concurrent lockdown) and
+    /// this lockdown's exposed set.
+    async fn escalate_cleanup_failure(&self, what: String) {
+        self.in_flight_whats.lock().await.insert(what.clone());
+        let failures = self.panic_lock_with(vec![what.clone()]).await;
+        self.in_flight_whats.lock().await.remove(&what);
+        if !failures.is_empty() {
+            eprintln!("pyxis-sysd: panic lock after exposure cleanup failure had failures");
+        }
+    }
+
+    async fn watch_state(&self, uuid: &str, watch_id: u64) -> WatchState {
+        match self.exposures.lock().await.get(uuid) {
+            Some(entry) if entry.watch_id == watch_id && entry.releasing => WatchState::Releasing,
+            Some(entry) if entry.watch_id == watch_id => WatchState::Active,
+            _ => WatchState::Gone,
+        }
+    }
+
+    /// Atomically verify `uuid` still carries `watch_id` and is not releasing,
+    /// then drain all exposures and collect their `by-diskseq` paths before
+    /// releasing the locks so two concurrent watchers cannot trigger
+    /// back-to-back panic locks.
+    async fn try_claim_for_panic(&self, uuid: &str, watch_id: u64) -> WatchClaim {
+        let mut exposures = self.exposures.lock().await;
+        match exposures.get(uuid) {
+            Some(entry) if entry.watch_id == watch_id && entry.releasing => {
+                return WatchClaim::Releasing;
+            }
+            Some(entry) if entry.watch_id == watch_id => {}
+            _ => return WatchClaim::Lost,
+        }
+        let exposed_uuids: HashSet<String> = exposures.drain().map(|(id, _)| id).collect();
+        let mut volumes = self.volumes.lock().await;
+        let claimed_whats = collect_exposed_whats(&exposed_uuids, &volumes, &[], &[]);
+        volumes.clear();
+        drop(volumes);
+        drop(exposures);
+        WatchClaim::Claimed(claimed_whats)
+    }
+
+    /// Mark `uuid` as releasing without removing it (so `panic_lock` still
+    /// sees its `by-diskseq` path) and capture the current session generation.
+    async fn begin_release(
+        &self,
+        uuid: &str,
+    ) -> Result<(ActiveExposure, Option<u64>, Option<String>)> {
+        let generation = self.session.lock().await.unlocked_generation();
+        let mut exposures = self.exposures.lock().await;
+        let Some(entry) = exposures.get_mut(uuid) else {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "no vault exposure for this volume",
+            ));
+        };
+        if entry.releasing {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "vault exposure is already being released",
+            ));
+        }
+        entry.releasing = true;
+        let active = entry.clone();
+        drop(exposures);
+        let tracked_what = self
+            .volumes
+            .lock()
+            .await
+            .get(uuid)
+            .map(|record| record.what.clone());
+        Ok((active, generation, tracked_what))
+    }
+
+    /// Finalize `VaultRelease`: remove the entry on success; on error, clear
+    /// `releasing` only if the session generation is unchanged (never spawning
+    /// a second watcher).
+    async fn finish_release(
+        &self,
+        uuid: &str,
+        watch_id: u64,
+        generation: Option<u64>,
+        succeeded: bool,
+    ) {
+        if succeeded {
+            let mut exposures = self.exposures.lock().await;
+            if exposures
+                .get(uuid)
+                .is_some_and(|entry| entry.watch_id == watch_id)
+            {
+                exposures.remove(uuid);
+            }
+            return;
+        }
+        let session = self.session.lock().await;
+        let unchanged = generation.is_some() && session.unlocked_generation() == generation;
+        if unchanged {
+            let mut exposures = self.exposures.lock().await;
+            if let Some(entry) = exposures.get_mut(uuid)
+                && entry.watch_id == watch_id
+            {
+                entry.releasing = false;
+            }
+        }
     }
 
     /// `LAW-03.4`: locking ends every exposure. The session is locked first,
@@ -133,26 +287,30 @@ impl Shared {
 
 /// F4 / `LAW-05.3`: the device of a live exposure disappeared (its mounts
 /// went away without sysd ending them): panic lock.
-async fn watch_exposure(shared: Arc<Shared>, uuid: String) {
+async fn watch_exposure(shared: Arc<Shared>, uuid: String, watch_id: u64) {
     loop {
         tokio::time::sleep(EXPOSURE_WATCH_INTERVAL).await;
-        if !shared.exposures.lock().await.contains_key(&uuid) {
-            return;
+        match shared.watch_state(&uuid, watch_id).await {
+            WatchState::Active => {}
+            WatchState::Releasing => continue,
+            WatchState::Gone => return,
         }
         // A D-Bus hiccup is not a removal; check again next round.
         if !matches!(exposure::is_active(&uuid).await, Ok(false)) {
             continue;
         }
-        // Left in the list: panic_lock takes it from there, with its
-        // by-diskseq path, so the read-only flag is restored too (M8).
-        if shared.exposures.lock().await.contains_key(&uuid) {
-            eprintln!("pyxis-sysd: a vault device was removed; panic lock");
-            let failures = shared.panic_lock().await;
-            if !failures.is_empty() {
-                eprintln!("pyxis-sysd: panic lock after removal had failures");
+        match shared.try_claim_for_panic(&uuid, watch_id).await {
+            WatchClaim::Claimed(claimed_whats) => {
+                eprintln!("pyxis-sysd: a vault device was removed; panic lock");
+                let failures = shared.panic_lock_with(claimed_whats).await;
+                if !failures.is_empty() {
+                    eprintln!("pyxis-sysd: panic lock after removal had failures");
+                }
+                return;
             }
+            WatchClaim::Releasing => continue,
+            WatchClaim::Lost => return,
         }
-        return;
     }
 }
 
@@ -173,6 +331,8 @@ impl Daemon {
                 panic: Arc::new(Mutex::new(())),
                 exposures: Mutex::new(HashMap::new()),
                 volumes: Mutex::new(HashMap::new()),
+                in_flight_whats: Mutex::new(HashSet::new()),
+                next_watch_id: AtomicU64::new(1),
                 mounts: Mutex::new(()),
                 boot_media,
             }),
@@ -186,10 +346,30 @@ impl Daemon {
         create: bool,
     ) -> Result<Response> {
         let locked = || Error::new(ErrorCode::Locked, "the session is locked");
-        let Some(generation) = self.shared.session.lock().await.unlocked_generation() else {
-            return Err(locked());
+        let (generation, guard) = {
+            let session = self.shared.session.lock().await;
+            let Some(generation) = session.unlocked_generation() else {
+                return Err(locked());
+            };
+            (generation, SessionGuard::new(generation, session.subscribe()))
         };
-        let (exposed, tracked, active) = exposure::expose(device, directory, create).await?;
+        let (exposed, tracked, mut active) = match exposure::expose(
+            device,
+            directory,
+            create,
+            &guard,
+            &self.shared.in_flight_whats,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(ExposeError::Failed(error)) => return Err(error),
+            Err(ExposeError::CleanupFailed { error, what }) => {
+                eprintln!("pyxis-sysd: vault exposure cleanup failed; panic lock");
+                self.shared.escalate_cleanup_failure(what).await;
+                return Err(error);
+            }
+        };
         // The session may have been locked (and even unlocked again) while
         // the mounts were made: decide under the session lock, against the
         // generation checked above, so a lock either sees this exposure or
@@ -197,9 +377,21 @@ impl Daemon {
         let session = self.shared.session.lock().await;
         if session.unlocked_generation() != Some(generation) {
             drop(session);
-            let _ = exposure::release(&exposed.uuid, &active, Some(&tracked.what)).await;
+            if exposure::release(&exposed.uuid, &active, Some(&tracked.what))
+                .await
+                .is_err()
+            {
+                eprintln!(
+                    "pyxis-sysd: vault exposure release after session lock failed; panic lock"
+                );
+                self.shared.escalate_cleanup_failure(tracked.what).await;
+            } else {
+                self.shared.in_flight_whats.lock().await.remove(&tracked.what);
+            }
             return Err(locked());
         }
+        let watch_id = self.shared.next_watch_id();
+        active.watch_id = watch_id;
         self.shared
             .exposures
             .lock()
@@ -209,9 +401,14 @@ impl Daemon {
             .volumes
             .lock()
             .await
-            .insert(exposed.uuid.clone(), tracked);
+            .insert(exposed.uuid.clone(), tracked.clone());
         drop(session);
-        tokio::spawn(watch_exposure(self.shared.clone(), exposed.uuid.clone()));
+        self.shared.in_flight_whats.lock().await.remove(&tracked.what);
+        tokio::spawn(watch_exposure(
+            self.shared.clone(),
+            exposed.uuid.clone(),
+            watch_id,
+        ));
         Ok(Response::VaultExposed(exposed))
     }
 
@@ -326,12 +523,19 @@ impl Daemon {
         })
     }
 
-    /// The session is unlocked and `uuid` has a live exposure.
+    /// The session is unlocked and `uuid` has a live, non-releasing exposure.
     async fn unlocked_exposure(&self, uuid: &str) -> Result<()> {
         if !self.shared.session.lock().await.unlocked() {
             return Err(Error::new(ErrorCode::Locked, "the session is locked"));
         }
-        if !self.shared.exposures.lock().await.contains_key(uuid) {
+        if !self
+            .shared
+            .exposures
+            .lock()
+            .await
+            .get(uuid)
+            .is_some_and(|entry| !entry.releasing)
+        {
             return Err(Error::new(
                 ErrorCode::NotFound,
                 "no vault exposure for this volume",
@@ -423,31 +627,12 @@ impl Daemon {
             }
             Request::VaultRelease { uuid } => {
                 let _serialized = self.shared.mounts.lock().await;
-                let Some(active) = self.shared.exposures.lock().await.remove(&uuid) else {
-                    return Err(Error::new(
-                        ErrorCode::NotFound,
-                        "no vault exposure for this volume",
-                    ));
-                };
-                let tracked_what = self
-                    .shared
-                    .volumes
-                    .lock()
-                    .await
-                    .get(&uuid)
-                    .map(|record| record.what.clone());
-                if let Err(error) = exposure::release(&uuid, &active, tracked_what.as_deref()).await
-                {
-                    // Not ended: keep tracking it, so a retry, the session
-                    // lock and the removal watcher still see it.
-                    self.shared
-                        .exposures
-                        .lock()
-                        .await
-                        .insert(uuid.clone(), active);
-                    tokio::spawn(watch_exposure(self.shared.clone(), uuid));
-                    return Err(error);
-                }
+                let (active, generation, tracked_what) = self.shared.begin_release(&uuid).await?;
+                let result = exposure::release(&uuid, &active, tracked_what.as_deref()).await;
+                self.shared
+                    .finish_release(&uuid, active.watch_id, generation, result.is_ok())
+                    .await;
+                result?;
                 Ok(Response::Ok)
             }
             Request::PanicLock => Ok(Response::PanicLocked {
@@ -458,20 +643,33 @@ impl Daemon {
 }
 
 /// Collect deduplicated, validated `by-diskseq` paths for every UUID in
-/// `exposures`, so panic lock can restore `BLKROSET` read-only best-effort
-/// without holding any map lock or blocking lockdown.
+/// `exposures`, plus any `in_flight` or `extra` paths (e.g. an exposure mid-
+/// setup or whose cleanup failed), so panic lock restores `BLKROSET` read-only
+/// on all of them.
 fn collect_exposed_whats(
     exposures: &HashSet<String>,
     volumes: &HashMap<String, TrackedVolume>,
+    in_flight: &[String],
+    extra: &[String],
 ) -> Vec<String> {
     let mut whats = Vec::new();
-    for uuid in exposures {
-        if let Some(record) = volumes.get(uuid)
-            && devices::parse_diskseq_what(&record.what).is_some()
-            && !whats.contains(&record.what)
+    let mut push_valid = |what: &str| {
+        if devices::parse_diskseq_what(what).is_some()
+            && !whats.iter().any(|existing: &String| existing == what)
         {
-            whats.push(record.what.clone());
+            whats.push(what.to_owned());
         }
+    };
+    for uuid in exposures {
+        if let Some(record) = volumes.get(uuid) {
+            push_valid(&record.what);
+        }
+    }
+    for what in in_flight {
+        push_valid(what);
+    }
+    for what in extra {
+        push_valid(what);
     }
     whats.sort();
     whats
@@ -861,9 +1059,9 @@ mod tests {
     };
 
     use super::{
-        Daemon, EjectTarget, MAX_REQUEST_BYTES, ReadLine, collect_exposed_whats, handle_connection,
-        read_request_line, select_eject_target, serve_authorized, try_acquire_connection,
-        verify_usbguard_id,
+        Daemon, EjectTarget, MAX_REQUEST_BYTES, ReadLine, WatchClaim, WatchState,
+        collect_exposed_whats, handle_connection, read_request_line, select_eject_target,
+        serve_authorized, try_acquire_connection, verify_usbguard_id,
     };
 
     async fn read_line(stream: &mut UnixStream) -> Option<String> {
@@ -1291,12 +1489,167 @@ mod tests {
             },
         );
 
+        let in_flight = vec![
+            "/dev/disk/by-diskseq/21-part1".to_owned(),
+            "/dev/disk/by-diskseq/9-part1".to_owned(),
+            "/dev/sdc1".to_owned(),
+        ];
+        let extra = vec![
+            "/dev/disk/by-diskseq/30".to_owned(),
+            "/dev/disk/by-diskseq/21-part1".to_owned(),
+        ];
+
         assert_eq!(
-            collect_exposed_whats(&exposures, &volumes),
+            collect_exposed_whats(&exposures, &volumes, &in_flight, &extra),
             vec![
                 "/dev/disk/by-diskseq/12".to_owned(),
+                "/dev/disk/by-diskseq/21-part1".to_owned(),
+                "/dev/disk/by-diskseq/30".to_owned(),
                 "/dev/disk/by-diskseq/9-part1".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn watcher_claim_is_atomic_and_prevents_back_to_back_panic_locks() {
+        let daemon = Daemon::new();
+        daemon.shared.session.lock().await.unlock();
+
+        let id_a = daemon.shared.next_watch_id();
+        let id_b = daemon.shared.next_watch_id();
+        assert_ne!(id_a, id_b);
+
+        let mut exp_a = ActiveExposure::existing();
+        exp_a.watch_id = id_a;
+        let mut exp_b = ActiveExposure::existing();
+        exp_b.watch_id = id_b;
+        daemon
+            .shared
+            .exposures
+            .lock()
+            .await
+            .insert("uuid-a".to_owned(), exp_a);
+        daemon
+            .shared
+            .exposures
+            .lock()
+            .await
+            .insert("uuid-b".to_owned(), exp_b);
+        daemon.shared.volumes.lock().await.insert(
+            "uuid-a".to_owned(),
+            TrackedVolume {
+                what: "/dev/disk/by-diskseq/10-part1".to_owned(),
+                usbguard_id: Some(1),
+            },
+        );
+        daemon.shared.volumes.lock().await.insert(
+            "uuid-b".to_owned(),
+            TrackedVolume {
+                what: "/dev/disk/by-diskseq/11-part1".to_owned(),
+                usbguard_id: Some(2),
+            },
+        );
+
+        // Stale watch id cannot claim and sees Gone.
+        assert_eq!(
+            daemon.shared.watch_state("uuid-a", id_a + 99).await,
+            WatchState::Gone
+        );
+        assert_eq!(
+            daemon.shared.try_claim_for_panic("uuid-a", id_a + 99).await,
+            WatchClaim::Lost
+        );
+
+        // First watcher claims atomically and collects BOTH sticks' by-diskseq paths.
+        assert_eq!(
+            daemon.shared.try_claim_for_panic("uuid-a", id_a).await,
+            WatchClaim::Claimed(vec![
+                "/dev/disk/by-diskseq/10-part1".to_owned(),
+                "/dev/disk/by-diskseq/11-part1".to_owned(),
+            ])
+        );
+        // Second watcher (e.g. second stick pulled together) sees Lost and exits.
+        assert_eq!(
+            daemon.shared.try_claim_for_panic("uuid-b", id_b).await,
+            WatchClaim::Lost
+        );
+        assert!(daemon.shared.exposures.lock().await.is_empty());
+        assert!(daemon.shared.volumes.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_keeps_entry_visible_and_clears_releasing_only_if_gen_unchanged() {
+        let daemon = Daemon::new();
+        daemon.shared.session.lock().await.unlock();
+
+        let id = daemon.shared.next_watch_id();
+        let mut active = ActiveExposure::existing();
+        active.watch_id = id;
+        daemon
+            .shared
+            .exposures
+            .lock()
+            .await
+            .insert("uuid-a".to_owned(), active);
+        daemon.shared.volumes.lock().await.insert(
+            "uuid-a".to_owned(),
+            TrackedVolume {
+                what: "/dev/disk/by-diskseq/9-part1".to_owned(),
+                usbguard_id: Some(3),
+            },
+        );
+
+        // begin_release marks releasing=true while keeping the entry tracked.
+        let started = daemon.shared.begin_release("uuid-a").await;
+        assert!(started.is_ok());
+        let Ok((released_active, generation, tracked_what)) = started else {
+            return;
+        };
+        assert_eq!(released_active.watch_id, id);
+        assert_eq!(tracked_what.as_deref(), Some("/dev/disk/by-diskseq/9-part1"));
+        assert!(daemon.shared.exposures.lock().await.contains_key("uuid-a"));
+        assert_eq!(
+            daemon.shared.watch_state("uuid-a", id).await,
+            WatchState::Releasing
+        );
+        // Watcher must not trigger panic_lock while release is in progress.
+        assert_eq!(
+            daemon.shared.try_claim_for_panic("uuid-a", id).await,
+            WatchClaim::Releasing
+        );
+        // phrase_save sees the releasing exposure as unavailable.
+        assert!(daemon.unlocked_exposure("uuid-a").await.is_err());
+
+        // Failed release with unchanged generation clears releasing (same watcher resumes).
+        daemon
+            .shared
+            .finish_release("uuid-a", id, generation, false)
+            .await;
+        assert_eq!(
+            daemon.shared.watch_state("uuid-a", id).await,
+            WatchState::Active
+        );
+
+        // Failed release after a lock+unlock (generation changed) does NOT clear releasing.
+        let started2 = daemon.shared.begin_release("uuid-a").await;
+        assert!(started2.is_ok());
+        let Ok((_, gen2, _)) = started2 else {
+            return;
+        };
+        daemon.shared.session.lock().await.lock();
+        daemon.shared.session.lock().await.unlock();
+        daemon.shared.finish_release("uuid-a", id, gen2, false).await;
+        assert_eq!(
+            daemon.shared.watch_state("uuid-a", id).await,
+            WatchState::Releasing
+        );
+
+        // Successful release removes the entry so the watcher sees Gone and exits.
+        daemon.shared.finish_release("uuid-a", id, gen2, true).await;
+        assert_eq!(
+            daemon.shared.watch_state("uuid-a", id).await,
+            WatchState::Gone
+        );
+        assert!(!daemon.shared.exposures.lock().await.contains_key("uuid-a"));
     }
 }

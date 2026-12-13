@@ -603,7 +603,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
                     label: const Text('Unlock with Recovery Key…'),
                   ),
                 ],
-                if (widget.onOpenRecover != null) ...[
+                if (!isPyxisOs && widget.onOpenRecover != null) ...[
                   const SizedBox(height: 18),
                   TextButton(
                     onPressed: c.busy ? null : widget.onOpenRecover,

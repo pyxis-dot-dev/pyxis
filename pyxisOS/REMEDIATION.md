@@ -654,7 +654,7 @@ and the QEMU gate stops masking them.
   reply) before writing anything, and releases whatever sysd did expose if
   not; its clean-up deletes copied files only after its own copy finished,
   never files that were already in the target folder.
-- [ ] **F8. Recover a degraded vault on pyxisOS.** After a crash mid-commit
+- [x] **F8. Recover a degraded vault on pyxisOS.** After a crash mid-commit
   (see F1) the vault opens read-only until recovered into a new container;
   the UI has no recover flow yet. The gate does it the way the app could:
   `recover` into scratch (ciphertext only), then copy `vault.pxh`/`vault.pxc`
@@ -673,6 +673,29 @@ and the QEMU gate stops masking them.
   and to read a read-only source without `.pyxis.lock`; that groundwork is
   in progress. Also: the unlock screen's "Check or recover damaged vault…"
   button needs an open session and cannot work on pyxisOS; hide it there.
+  **Decided 2026-12-13 (owner):** A now, B later through the same engine.
+  **Option A done 2026-12-13** (core and UI by a delegate, reviewed here).
+  - `salvage_into_empty_dir` (pyxis-core) recovers every fully
+    authenticated entry from a read-only source (no `.pyxis.lock` there)
+    into an existing empty folder, and the new container must pass `check`.
+  - On pyxisOS a degraded vault's banner offers "Recover this vault…" and
+    takes the keyboard focus. The screen prefills a free name
+    (`<folder> recovered`), Tab reaches the password, Enter recovers. The
+    app releases the old exposure, asks sysd to expose the new empty
+    folder (`create: true`, no new sysd op), recovers into it, and shows
+    what was recovered, partly recovered and lost; Enter opens the new
+    vault for writing. The original folder is never written. The unlock
+    screen's damaged-vault button is hidden on pyxisOS.
+  *Gate (`ui`):* the host builds a vault with two files on a FAT stick and
+  tears the superblock copy holding the older generation, so pyxisOS opens
+  it degraded with both files. By keys alone: open, Enter on the banner
+  button, Tab, password, Enter. sysd sees `vault_release` then
+  `vault_expose` and no lock or panic in between; the exposed folder holds
+  only `vault.pxh`, `vault.pxc` and `.pyxis.lock`. After unplugging, the
+  host's `pyxis check` passes on the new vault with both files listed, and
+  the original's ciphertext is byte-for-byte unchanged. Enter on the
+  summary opens the new vault; Ctrl+Alt+Escape ends its exposure.
+  Commit gate 251 passed, 0 failed. Open: B (recover onto a second stick).
 - [x] **F9. The pyxisOS UI has no stick-and-vault flow** (found 2026-12-12
   while starting C4's UI). The app opens vaults through a file picker
   (`rfd`, `providers.rs:113`), which needs desktop services that pyxisOS does
@@ -774,6 +797,9 @@ and the QEMU gate stops masking them.
   (so another stick of the same model on that port is not hidden); it then
   marks that stick `boot_medium` and the start screen hides it. A stick that
   also holds a vault partition is not recorded and stays offered.
+  Second review (2026-12-13): `pyxis-toram` strips trailing carriage
+  returns from the serial as sysd does, and both accept the longest USB
+  serial (378 bytes of UTF-8).
   *Gate (`ui`):* booted from a pyxisOS-only stick, `pxvboot` reports
   `boot_medium: true` and the flow runs with it still blocked; booted from
   a combined stick (pyxisOS plus a vault partition, the `panic` group's
@@ -967,7 +993,8 @@ and the QEMU gate stops masking them.
     `DevicePolicy=closed` with that one node readable, and the LAW-06 floor.
     sysd spawns nothing itself. Fail closed: if setting the flag fails the
     mount is refused, and if clearing it fails the exposure is refused;
-  - panic lock restores it in a detached task (it never waits on it).
+  - panic lock restores it, bounded (10 s, in parallel), and reports a
+    failure (see the second review below).
   *Gate (`phrase`):* after mounting, `/sys/class/block/<dev>/ro` is 1 and
   root's write of the unchanged first sector fails with `EPERM`; while
   exposed it is 0; after release and a new mount it is 1 and the write fails
@@ -1001,6 +1028,31 @@ and the QEMU gate stops masking them.
   has set it back to 1. The H1 stick is now attached writable at the QEMU
   level, so both checks measure pyxisOS, not a write-protected image.
   Commit + Secure Boot gate 265 passed, 0 failed.
+  **Second review follow-ups 2026-12-13** (independent delegate review of
+  74757b5; fixes by a delegate, reviewed here):
+  - an exposure whose clean-up failed (after a lock during the expose, or a
+    failed mount or `--setrw`) was dropped silently. sysd now runs the panic
+    lockdown with that volume's path, so its flag is restored;
+  - a panic lock does not wait for the `mounts` lock, so an exposure in
+    progress could clear the flag and mount after it. The volume's path is
+    now registered before `--setrw` (the lockdown reads it), and the expose
+    re-checks the session generation before `--setrw`, before the staging
+    mount and before the writable bind, undoing everything if it changed;
+  - at start, a volume that cannot be set read-only again (or a failed
+    scan) now de-authorizes every USB stick instead of only logging it;
+    volumes are restored in parallel, so one slow stick cannot use up the
+    30 s budget;
+  - a removed stick's watcher claims its exposure atomically and an entry
+    stays listed (marked releasing) during `vault_release`, so two watchers
+    cannot run two lockdowns back to back and a lockdown during a release
+    still restores that volume;
+  - lockdown now waits (bounded) for the read-only restore and reports a
+    failure, instead of restoring in a detached task; a volume whose
+    `by-diskseq` link is already gone counts as restored;
+  - the start-up scan skips empty drives and `loop`/`ram`/`dm-`/`zram`/`sr`/
+    `fd`/`nbd` devices (as the udev rule does) and treats a disk with
+    partitions in sysfs as partitioned even without udev data.
+  Commit gate 251 passed, 0 failed (with F8).
 - [x] **F3. Scratch directory is `/run/pyxis/scratch` on pyxisOS** with no
   fallback (LAW-02.3): `crates/pyxis-service/src/archive/mod.rs:677-683`.
   **Done 2026-12-12.** The changes come from a delegate (Antigravity, Gemini 4

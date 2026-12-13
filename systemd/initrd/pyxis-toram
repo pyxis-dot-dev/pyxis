@@ -132,7 +132,10 @@ record_boot_medium() { # <partition device>
                 if [ -r "${node}/serial" ]; then
                     IFS= read -r serial <"${node}/serial" || true
                 fi
-                [ "${#serial}" -le 126 ] || return 1
+                while [[ "${serial}" == *$'\r' ]]; do
+                    serial="${serial%$'\r'}"
+                done
+                [ "${#serial}" -le 378 ] || return 1
                 hex=""
                 for ((i = 0; i < ${#serial}; i++)); do
                     printf -v byte '%02x' "'${serial:i:1}"

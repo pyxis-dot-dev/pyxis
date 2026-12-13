@@ -398,8 +398,9 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
             ),
             AppScreen.unlock => UnlockScreen(
               controller: _app,
-              onOpenRecover: () =>
-                  _openContainerTools(context, recoveryOnly: true),
+              onOpenRecover: isPyxisOs
+                  ? null
+                  : () => _openContainerTools(context, recoveryOnly: true),
             ),
             AppScreen.create => CreateVaultScreen(controller: _app),
             AppScreen.vault => VaultShell(

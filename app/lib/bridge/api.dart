@@ -231,6 +231,18 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required bool includePartial,
   });
 
+  /// Recovers a (possibly read-only) container vault at `source` into an
+  /// existing, empty directory `dest` without writing outside `dest` or
+  /// taking `.pyxis.lock` on `source`. Does not carry over keyfile 2FA,
+  /// recovery key slots, or `pyxisos-phrase/`.
+  Future<FfiSalvageView> recoverContainerIntoDir({
+    required String source,
+    required String dest,
+    required String sourcePassword,
+    required String destPassword,
+    required bool includePartial,
+  });
+
   String recoverDestFromName({required String name});
 
   Future<FfiRekeyResult> rekeyVault({required String password});
