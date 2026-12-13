@@ -695,7 +695,39 @@ and the QEMU gate stops masking them.
   host's `pyxis check` passes on the new vault with both files listed, and
   the original's ciphertext is byte-for-byte unchanged. Enter on the
   summary opens the new vault; Ctrl+Alt+Escape ends its exposure.
-  Commit gate 251 passed, 0 failed. Open: B (recover onto a second stick).
+  Commit gate 251 passed, 0 failed.
+  **Option B done 2026-12-13** (delegate, reviewed here). The recover
+  screen's "Recover onto" list offers the damaged vault's own stick first
+  (option A) and every other mounted FAT32/exFAT stick (F7's filter; the
+  boot medium is never listed). A read-only source (ext4) defaults to
+  another stick. Only sticks with a live mount in `/proc/self/mountinfo`
+  count. For another stick the app releases the damaged folder, has sysd
+  mount that stick read-only again (BLKROSET back on), then exposes the new
+  folder on the target and recovers from the read-only path.
+  **Review follow-ups 2026-12-13** (independent delegate review of A and
+  B; fixes by a delegate and here):
+  - the password is checked against the read-only copy before anything
+    reaches sysd: a wrong one changes nothing and leaves the vault open;
+  - clean-up deletes copied files only after this run's copy finished;
+    every failure after the first sysd call ends with `session_lock`;
+  - the password field is cleared as soon as it is read;
+  - `vault_expose` must name the volume (`uuid`): sysd refuses a device
+    that now holds another volume (a swapped stick) before anything is
+    made writable or created;
+  - salvage refuses a `.pyxis.lock` that is a symlink or not a regular
+    file, and opens the source only if `vault.pxh`/`vault.pxc` are regular
+    files (no FIFO or symlink on a hostile read-only stick);
+  - the vault view gives the keyboard back to itself when the recover
+    button goes away, only while it is the top screen.
+  *Gate (`ui`, `phrase`):* option B by keys alone (Shift+Tab, Enter, Down,
+  Enter picks the other stick). sysd sees the release, `device_mount`,
+  then `vault_expose`. The new folder holds only the vault files, and on
+  the host the new vault (with a fresh header) passes `pyxis check` and
+  every file exports byte for byte. The damaged stick holds only its
+  original folder, unchanged. In both A and B, the step after the summary
+  saves a phrase through Ctrl+K, which proves the summary really closed.
+  A `vault_expose` naming another volume is refused (`conflict`) and
+  creates nothing.
 - [x] **F9. The pyxisOS UI has no stick-and-vault flow** (found 2026-12-12
   while starting C4's UI). The app opens vaults through a file picker
   (`rfd`, `providers.rs:113`), which needs desktop services that pyxisOS does

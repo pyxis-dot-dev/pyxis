@@ -514,6 +514,7 @@ void main() {
         'vault_expose',
       ]);
       expect(sysdCalls[1]['device'], targetVolume.device);
+      expect(sysdCalls[1]['uuid'], targetVolume.uuid);
       expect(sysdCalls[1]['directory'], 'ImportedVault');
       expect(sysdCalls[1]['create'], isTrue);
 

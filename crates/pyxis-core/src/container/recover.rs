@@ -288,6 +288,13 @@ impl Inspector {
     /// in-place rekey recovery. Authenticates the header MAC before touching
     /// any page.
     fn open_readonly(dir: &Path, key: VaultKey) -> Result<Inspector, ContainerError> {
+        let header_path = dir.join(HEADER_FILE);
+        let header_meta = fs::symlink_metadata(&header_path)?;
+        if header_meta.file_type().is_symlink() || !header_meta.file_type().is_file() {
+            return Err(ContainerError::InvalidInput(
+                "vault.pxh must be a regular file",
+            ));
+        }
         let header = store::read_header(dir)?;
         let params = header.container().clone();
         if key.algorithm() != header.algorithm {
@@ -296,10 +303,17 @@ impl Inspector {
             ));
         }
         header.verify_mac(&key)?;
+        let container_path = dir.join(CONTAINER_FILE);
+        let container_meta = fs::symlink_metadata(&container_path)?;
+        if container_meta.file_type().is_symlink() || !container_meta.file_type().is_file() {
+            return Err(ContainerError::InvalidInput(
+                "vault.pxc must be a regular file",
+            ));
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(false)
-            .open(dir.join(CONTAINER_FILE))?;
+            .open(&container_path)?;
         let kdf = header.kdf()?;
         Ok(Inspector {
             file,
@@ -313,10 +327,17 @@ impl Inspector {
     fn from_open(container: &Container) -> Result<Inspector, ContainerError> {
         let header = store::read_header(&container.dir)?;
         let params = header.container().clone();
+        let container_path = container.dir.join(CONTAINER_FILE);
+        let container_meta = fs::symlink_metadata(&container_path)?;
+        if container_meta.file_type().is_symlink() || !container_meta.file_type().is_file() {
+            return Err(ContainerError::InvalidInput(
+                "vault.pxc must be a regular file",
+            ));
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(false)
-            .open(container.dir.join(CONTAINER_FILE))?;
+            .open(&container_path)?;
         let kdf = header.kdf()?;
         Ok(Inspector {
             file,
@@ -1301,11 +1322,18 @@ fn check_existing_empty_dest(dest: &Path) -> Result<(), ContainerError> {
     }
     for entry in fs::read_dir(dest)? {
         let entry = entry?;
-        if entry.file_name() != store::LOCK_FILE {
-            return Err(ContainerError::InvalidInput(
-                "the recovery destination is not empty; a recovered container is only written to an empty folder and never overwrites an existing vault",
-            ));
+        if entry.file_name() == store::LOCK_FILE {
+            let lock_meta = fs::symlink_metadata(entry.path())?;
+            if lock_meta.file_type().is_symlink() || !lock_meta.file_type().is_file() {
+                return Err(ContainerError::InvalidInput(
+                    "the recovery destination contains an invalid .pyxis.lock entry",
+                ));
+            }
+            continue;
         }
+        return Err(ContainerError::InvalidInput(
+            "the recovery destination is not empty; a recovered container is only written to an empty folder and never overwrites an existing vault",
+        ));
     }
     Ok(())
 }
@@ -2517,5 +2545,182 @@ mod tests {
         );
         drop(dest_c);
         drop(dlock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn salvage_into_empty_dir_rejects_symlinked_or_non_regular_dest_lock_file() {
+        let tmp = Scratch::new();
+        let vault = tmp.vault();
+        let (_h, key, lock, mut c) =
+            Container::create_for_tests(&vault, PW, Algorithm::XChaCha20Poly1305, PAGE, PAGES)
+                .unwrap();
+        c.add(&lock, "a.txt", b"payload").unwrap();
+        drop(c);
+        drop(lock);
+
+        // 1) `.pyxis.lock` symlink pointing to an existing outside file.
+        let outside = tmp.0.join("outside-target");
+        fs::write(&outside, b"do-not-touch").unwrap();
+        let dest_link = tmp.0.join("dest-lock-link");
+        fs::create_dir(&dest_link).unwrap();
+        std::os::unix::fs::symlink(&outside, dest_link.join(store::LOCK_FILE)).unwrap();
+
+        let err = salvage_into_empty_dir(
+            &vault,
+            key.duplicate(),
+            &dest_link,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+        assert_eq!(fs::read(&outside).unwrap(), b"do-not-touch");
+        assert!(
+            fs::symlink_metadata(dest_link.join(store::LOCK_FILE))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // 2) Dangling `.pyxis.lock` symlink.
+        let dest_dangling = tmp.0.join("dest-lock-dangling");
+        fs::create_dir(&dest_dangling).unwrap();
+        std::os::unix::fs::symlink(
+            tmp.0.join("does-not-exist"),
+            dest_dangling.join(store::LOCK_FILE),
+        )
+        .unwrap();
+
+        let err = salvage_into_empty_dir(
+            &vault,
+            key.duplicate(),
+            &dest_dangling,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+        assert!(!tmp.0.join("does-not-exist").exists());
+
+        // 3) `.pyxis.lock` is a directory instead of a regular file.
+        let dest_dir_lock = tmp.0.join("dest-lock-dir");
+        fs::create_dir(&dest_dir_lock).unwrap();
+        fs::create_dir(dest_dir_lock.join(store::LOCK_FILE)).unwrap();
+
+        let err = salvage_into_empty_dir(
+            &vault,
+            key,
+            &dest_dir_lock,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn salvage_into_empty_dir_rejects_symlink_or_fifo_source_files() {
+        let tmp = Scratch::new();
+        let vault = tmp.vault();
+        let (_h, key, lock, mut c) =
+            Container::create_for_tests(&vault, PW, Algorithm::XChaCha20Poly1305, PAGE, PAGES)
+                .unwrap();
+        c.add(&lock, "a.txt", b"payload").unwrap();
+        drop(c);
+        drop(lock);
+
+        let dest = tmp.dest();
+        fs::create_dir(&dest).unwrap();
+
+        // 1) Symlinked vault.pxh.
+        let sym_hdr = tmp.0.join("src-sym-hdr");
+        fs::create_dir(&sym_hdr).unwrap();
+        std::os::unix::fs::symlink(vault.join(HEADER_FILE), sym_hdr.join(HEADER_FILE)).unwrap();
+        fs::copy(vault.join(CONTAINER_FILE), sym_hdr.join(CONTAINER_FILE)).unwrap();
+        let err = salvage_into_empty_dir(
+            &sym_hdr,
+            key.duplicate(),
+            &dest,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+
+        // 2) Symlinked vault.pxc.
+        let sym_ctr = tmp.0.join("src-sym-ctr");
+        fs::create_dir(&sym_ctr).unwrap();
+        fs::copy(vault.join(HEADER_FILE), sym_ctr.join(HEADER_FILE)).unwrap();
+        std::os::unix::fs::symlink(vault.join(CONTAINER_FILE), sym_ctr.join(CONTAINER_FILE))
+            .unwrap();
+        let err = salvage_into_empty_dir(
+            &sym_ctr,
+            key.duplicate(),
+            &dest,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+
+        // 3) FIFO vault.pxh (would hang if opened without symlink_metadata check).
+        let fifo_hdr = tmp.0.join("src-fifo-hdr");
+        fs::create_dir(&fifo_hdr).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            fifo_hdr.join(HEADER_FILE),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        fs::copy(vault.join(CONTAINER_FILE), fifo_hdr.join(CONTAINER_FILE)).unwrap();
+        let err = salvage_into_empty_dir(
+            &fifo_hdr,
+            key.duplicate(),
+            &dest,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+
+        // 4) FIFO vault.pxc (would hang if opened without symlink_metadata check).
+        let fifo_ctr = tmp.0.join("src-fifo-ctr");
+        fs::create_dir(&fifo_ctr).unwrap();
+        fs::copy(vault.join(HEADER_FILE), fifo_ctr.join(HEADER_FILE)).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            fifo_ctr.join(CONTAINER_FILE),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        let err = salvage_into_empty_dir(
+            &fifo_ctr,
+            key,
+            &dest,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
     }
 }

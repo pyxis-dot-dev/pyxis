@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 import 'package:pyxis/platform/pyxis_os_sticks.dart';
 
+export 'package:pyxis/platform/pyxis_os.dart' show SysdCaller;
+
 /// pyxisOS (F7): import a vault from one removable medium (read-only mount)
 /// into an exposed vault directory on another writable removable medium
 /// (`LAW-03.4`) by copying only raw ciphertext (`vault.pxh`, `vault.pxc`).
@@ -31,12 +33,6 @@ const int kMaxVaultHeaderBytes = 1024 * 1024;
 
 /// Streaming chunk size for ciphertext copy (256 KiB).
 const int kVaultCopyChunkBytes = 256 * 1024;
-
-/// Signature matching [sysdCall], injectable in tests.
-typedef SysdCaller = Future<Map<String, dynamic>> Function(
-  Map<String, Object?> request, {
-  Duration timeout,
-});
 
 /// Progress callback for ciphertext copy: `(copiedBytes, totalBytes)`.
 typedef VaultCopyProgress = void Function(int copiedBytes, int totalBytes);
@@ -253,9 +249,9 @@ Future<Uint8List> readRegularSourceHeader(String sourceDir) async {
 /// `.pyxis.lock`, or `*.pxtmp`. Best-effort: never throws.
 Future<void> cleanupImportedVaultContents(String destDir) async {
   try {
-    final dirType = await FileSystemEntity.type(destDir, followLinks: false);
+    final dirType = FileSystemEntity.typeSync(destDir, followLinks: false);
     if (dirType != FileSystemEntityType.directory) return;
-    await for (final entity in Directory(destDir).list(followLinks: false)) {
+    for (final entity in Directory(destDir).listSync(followLinks: false)) {
       final name = _baseName(entity.path);
       final removable =
           name == kVaultHeaderFile ||
@@ -264,12 +260,12 @@ Future<void> cleanupImportedVaultContents(String destDir) async {
           name.endsWith(kVaultImportTempSuffix);
       if (!removable) continue;
       try {
-        final type = await FileSystemEntity.type(
+        final type = FileSystemEntity.typeSync(
           entity.path,
           followLinks: false,
         );
         if (type == FileSystemEntityType.file) {
-          await File(entity.path).delete();
+          File(entity.path).deleteSync();
         }
       } catch (_) {}
     }

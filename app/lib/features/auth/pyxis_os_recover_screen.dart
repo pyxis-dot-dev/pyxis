@@ -99,15 +99,62 @@ String suggestRecoveredVaultName(
   );
 }
 
+/// Writable removable volumes that can receive a recovered copy of [source]
+/// (F8 Options A and B):
+/// - the source stick itself first (Option A), when its filesystem is on the
+///   `LAW-03.4` write allowlist (`vfat` or `exfat`);
+/// - followed by every other mounted volume accepted by F7's
+///   [writableImportTargets] filter (writable FAT32/exFAT, distinct from the
+///   source stick, never the boot medium or internal storage).
+List<PyxisOsVolume> writableRecoverTargets(
+  PyxisOsVault source,
+  List<PyxisOsVolume> volumes,
+) {
+  final result = <PyxisOsVolume>[];
+  final seenUuids = <String>{};
+  final seenDevices = <String>{};
+
+  if (source.writable) {
+    PyxisOsVolume? sourceVol;
+    for (final v in volumes) {
+      if (v.writable && (v.uuid == source.uuid || v.device == source.device)) {
+        sourceVol = v;
+        break;
+      }
+    }
+    final primary =
+        sourceVol ??
+        PyxisOsVolume(
+          device: source.device,
+          uuid: source.uuid,
+          filesystem: source.filesystem,
+          vaults: [source],
+        );
+    result.add(primary);
+    seenUuids.add(primary.uuid);
+    seenDevices.add(primary.device);
+  }
+
+  for (final other in writableImportTargets(source, volumes)) {
+    if (seenUuids.add(other.uuid) && seenDevices.add(other.device)) {
+      result.add(other);
+    }
+  }
+  return result;
+}
+
 /// Opens [PyxisOsRecoverScreen] to recover a degraded vault [source] into a
-/// new folder on the same stick (F8 Option A).
+/// new folder on the same stick (Option A) or another writable stick (Option B).
 Future<void> openPyxisOsRecoverScreen(
   BuildContext context, {
   required PyxisAppController controller,
   required PyxisOsVault source,
+  List<PyxisOsVolume>? volumes,
   @visibleForTesting Iterable<String>? existingFolders,
   @visibleForTesting VolumeFolderLister? listVolumeFolders,
+  @visibleForTesting Future<List<PyxisOsVolume>> Function()? loadVolumes,
   @visibleForTesting String? sourcePathOverride,
+  @visibleForTesting String? vaultRootOverride,
   @visibleForTesting SysdCaller? sysd,
 }) {
   return Navigator.of(context).push<void>(
@@ -115,41 +162,61 @@ Future<void> openPyxisOsRecoverScreen(
       builder: (_) => PyxisOsRecoverScreen(
         controller: controller,
         source: source,
+        volumes: volumes,
         existingFolders: existingFolders,
         listVolumeFolders: listVolumeFolders,
+        loadVolumes: loadVolumes,
         sourcePathOverride: sourcePathOverride,
+        vaultRootOverride: vaultRootOverride,
         sysd: sysd,
       ),
     ),
   );
 }
 
-/// F8 Option A screen: recover a degraded vault on a USB stick into a new
-/// folder on the same stick, leaving the damaged original untouched.
+/// F8 Options A & B screen: recover a degraded vault on a USB stick into a new
+/// folder on the same stick or onto another writable stick, leaving the
+/// damaged original untouched.
 class PyxisOsRecoverScreen extends StatefulWidget {
   const PyxisOsRecoverScreen({
     super.key,
     required this.controller,
     required this.source,
+    this.volumes,
     @visibleForTesting this.existingFolders,
     @visibleForTesting this.listVolumeFolders,
+    @visibleForTesting this.loadVolumes,
     @visibleForTesting this.sourcePathOverride,
+    @visibleForTesting this.vaultRootOverride,
     @visibleForTesting this.sysd,
   });
 
   final PyxisAppController controller;
   final PyxisOsVault source;
 
-  /// Optional pre-populated existing folder names on the volume (for tests).
+  /// Optional list of currently mounted removable volumes. When omitted, the
+  /// screen starts from [PyxisAppController.osVolumes] and refreshes from
+  /// `pyxis-sysd` on pyxisOS.
+  final List<PyxisOsVolume>? volumes;
+
+  /// Optional pre-populated existing folder names on the source volume (for
+  /// tests).
   @visibleForTesting
   final Iterable<String>? existingFolders;
 
-  /// Optional async lister for existing names on the volume (for tests).
+  /// Optional async lister for existing names on any target volume (for tests).
   @visibleForTesting
   final VolumeFolderLister? listVolumeFolders;
 
+  /// Optional async loader for mounted removable volumes (for tests).
+  @visibleForTesting
+  final Future<List<PyxisOsVolume>> Function()? loadVolumes;
+
   @visibleForTesting
   final String? sourcePathOverride;
+
+  @visibleForTesting
+  final String? vaultRootOverride;
 
   @visibleForTesting
   final SysdCaller? sysd;
@@ -161,11 +228,15 @@ class PyxisOsRecoverScreen extends StatefulWidget {
 class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
   late final TextEditingController _nameCtrl;
   final TextEditingController _passwordCtrl = TextEditingController();
+  final FocusNode _targetFocus = FocusNode(debugLabel: 'recover target stick');
   final FocusNode _nameFocus = FocusNode(debugLabel: 'recover folder name');
   final FocusNode _passwordFocus = FocusNode(debugLabel: 'recover password');
   final FocusNode _doneFocus = FocusNode(debugLabel: 'recover done');
 
-  late Set<String> _existingLower;
+  late List<PyxisOsVolume> _targets;
+  String? _selectedTargetUuid;
+  final Map<String, Set<String>> _existingLowerByUuid = {};
+  final Set<String> _loadedFolderUuids = {};
   bool _userEditedName = false;
   bool _obscure = true;
   bool _includePartial = false;
@@ -173,54 +244,201 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
   String? _localError;
   FfiSalvageView? _summary;
   String? _recoveredFolderName;
+  bool _recoveredSameVolume = true;
+  String? _recoveredTargetLabel;
 
-  bool get _writable => widget.source.writable;
+  PyxisOsVolume? get _selectedTarget {
+    if (_targets.isEmpty) return null;
+    final uuid = _selectedTargetUuid;
+    if (uuid != null) {
+      for (final target in _targets) {
+        if (target.uuid == uuid) return target;
+      }
+    }
+    return _targets.first;
+  }
+
+  bool get _hasTarget => _selectedTarget != null;
+
+  bool get _isSameVolume {
+    final target = _selectedTarget;
+    if (target == null) return true;
+    return target.uuid == widget.source.uuid ||
+        target.device == widget.source.device;
+  }
+
+  bool get _showTargetSelector =>
+      _targets.length > 1 || (_selectedTarget != null && !_isSameVolume);
+
+  String _targetLabel(PyxisOsVolume volume) {
+    final fs = volume.filesystem.isEmpty
+        ? 'USB'
+        : volume.filesystem.toUpperCase();
+    final isSource =
+        volume.uuid == widget.source.uuid ||
+        volume.device == widget.source.device;
+    if (isSource) {
+      return 'This stick ($fs · ${volume.uuid})';
+    }
+    return 'Other USB stick ($fs · ${volume.uuid})';
+  }
+
+  void _seedExistingFor(PyxisOsVolume volume) {
+    final set = _existingLowerByUuid.putIfAbsent(volume.uuid, () => <String>{});
+    for (final vault in volume.vaults) {
+      set.add(vault.directory.trim().toLowerCase());
+    }
+    if (volume.uuid == widget.source.uuid) {
+      set.add(widget.source.directory.trim().toLowerCase());
+      if (widget.existingFolders != null) {
+        for (final name in widget.existingFolders!) {
+          set.add(name.trim().toLowerCase());
+        }
+      }
+    }
+  }
+
+  Set<String> _existingLowerFor(PyxisOsVolume target) {
+    _seedExistingFor(target);
+    return _existingLowerByUuid[target.uuid]!;
+  }
+
+  void _syncSuggestedNameFor(PyxisOsVolume target, {bool force = false}) {
+    if (_userEditedName) return;
+    final existing = _existingLowerFor(target);
+    final current = _nameCtrl.text.trim();
+    if (force ||
+        current.isEmpty ||
+        !isValidVaultDirectoryName(current) ||
+        existing.contains(current.toLowerCase())) {
+      final next = suggestRecoveredVaultName(widget.source.directory, existing);
+      _nameCtrl.value = TextEditingValue(
+        text: next,
+        selection: TextSelection.collapsed(offset: next.length),
+      );
+    }
+  }
+
+  void _loadFoldersForTarget(PyxisOsVolume target) {
+    if (_loadedFolderUuids.contains(target.uuid)) return;
+    final lister =
+        widget.listVolumeFolders ??
+        (target.uuid == widget.source.uuid && widget.existingFolders != null
+            ? null
+            : listVolumeFolderNames);
+    if (lister == null) return;
+    _loadedFolderUuids.add(target.uuid);
+    unawaited(
+      lister(target.uuid).then((names) {
+        if (!mounted) return;
+        final set = _existingLowerFor(target);
+        for (final name in names) {
+          set.add(name.trim().toLowerCase());
+        }
+        if (_selectedTarget?.uuid == target.uuid) {
+          setState(() {
+            _syncSuggestedNameFor(target);
+          });
+        }
+      }).catchError((Object _) {
+        // Best-effort listing; sysd enforces uniqueness on vault_expose.
+      }),
+    );
+  }
+
+  void _selectTarget(String uuid) {
+    PyxisOsVolume? chosen;
+    for (final target in _targets) {
+      if (target.uuid == uuid) {
+        chosen = target;
+        break;
+      }
+    }
+    if (chosen == null) return;
+    setState(() {
+      _selectedTargetUuid = chosen!.uuid;
+      _nameError = null;
+      _localError = null;
+      _syncSuggestedNameFor(chosen, force: true);
+    });
+    _loadFoldersForTarget(chosen);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _nameFocus.canRequestFocus) {
+        _nameFocus.requestFocus();
+      }
+    });
+  }
+
+  void _replaceTargets(List<PyxisOsVolume> nextTargets) {
+    final hadTarget = _hasTarget;
+    for (final v in nextTargets) {
+      _seedExistingFor(v);
+    }
+    final prevUuid = _selectedTargetUuid;
+    final stillValid =
+        prevUuid != null && nextTargets.any((v) => v.uuid == prevUuid);
+    final nextUuid = stillValid ? prevUuid : nextTargets.firstOrNull?.uuid;
+    final targetChanged = nextUuid != prevUuid;
+    setState(() {
+      _targets = nextTargets;
+      _selectedTargetUuid = nextUuid;
+      if (targetChanged && _selectedTarget != null) {
+        _nameError = null;
+        _localError = null;
+        _syncSuggestedNameFor(_selectedTarget!, force: true);
+      }
+    });
+    final active = _selectedTarget;
+    if (active != null && targetChanged) {
+      _loadFoldersForTarget(active);
+    }
+    if (!hadTarget && _hasTarget) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _nameFocus.canRequestFocus) {
+          _nameFocus.requestFocus();
+        }
+      });
+    }
+  }
 
   @override
   void initState() {
     super.initState();
-    final initialExisting = <String>[
-      widget.source.directory,
-      ...?widget.existingFolders,
-    ];
-    _existingLower = {
-      for (final name in initialExisting) name.trim().toLowerCase(),
-    };
+    final initialVolumes = widget.volumes ?? widget.controller.osVolumes;
+    _targets = writableRecoverTargets(widget.source, initialVolumes);
+    for (final volume in _targets) {
+      _seedExistingFor(volume);
+    }
+    _selectedTargetUuid = _targets.isNotEmpty ? _targets.first.uuid : null;
+
+    final initialTarget = _selectedTarget;
+    final initialExisting = initialTarget != null
+        ? _existingLowerFor(initialTarget)
+        : <String>[widget.source.directory, ...?widget.existingFolders];
     _nameCtrl = TextEditingController(
       text: suggestRecoveredVaultName(widget.source.directory, initialExisting),
     );
 
-    final lister =
-        widget.listVolumeFolders ??
-        (widget.existingFolders == null ? listVolumeFolderNames : null);
-    if (lister != null) {
+    if (initialTarget != null) {
+      _loadFoldersForTarget(initialTarget);
+    }
+
+    final volumeLoader =
+        widget.loadVolumes ??
+        (widget.volumes == null && kPyxisOs ? listMountedVolumes : null);
+    if (volumeLoader != null) {
       unawaited(
-        lister(widget.source.uuid).then((names) {
+        volumeLoader().then((loaded) {
           if (!mounted) return;
-          final merged = <String>[widget.source.directory, ...names];
-          final lower = {
-            for (final name in merged) name.trim().toLowerCase(),
-          };
-          setState(() {
-            _existingLower = lower;
-            if (!_userEditedName) {
-              final current = _nameCtrl.text.trim();
-              if (current.isEmpty ||
-                  !isValidVaultDirectoryName(current) ||
-                  lower.contains(current.toLowerCase())) {
-                final next = suggestRecoveredVaultName(
-                  widget.source.directory,
-                  merged,
-                );
-                _nameCtrl.value = TextEditingValue(
-                  text: next,
-                  selection: TextSelection.collapsed(offset: next.length),
-                );
-              }
-            }
-          });
+          widget.controller.osVolumes = List<PyxisOsVolume>.unmodifiable(
+            loaded,
+          );
+          _replaceTargets(writableRecoverTargets(widget.source, loaded));
         }).catchError((Object _) {
-          // Best-effort listing; sysd enforces uniqueness on vault_expose.
+          if (!mounted) return;
+          // Live mount refresh failed: drop any stale cached second sticks
+          // and offer only the source stick (Option A) if it is writable.
+          _replaceTargets(writableRecoverTargets(widget.source, const []));
         }),
       );
     }
@@ -231,6 +449,7 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
     _passwordCtrl.clear();
     _passwordCtrl.dispose();
     _nameCtrl.dispose();
+    _targetFocus.dispose();
     _nameFocus.dispose();
     _passwordFocus.dispose();
     _doneFocus.dispose();
@@ -238,6 +457,8 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
   }
 
   bool _validateNameOnly() {
+    final target = _selectedTarget;
+    if (target == null) return false;
     final name = _nameCtrl.text.trim();
     if (name.isEmpty) {
       setState(() => _nameError = 'Type a new folder name.');
@@ -252,7 +473,8 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
       _nameFocus.requestFocus();
       return false;
     }
-    if (name.toLowerCase() == widget.source.directory.toLowerCase()) {
+    if (_isSameVolume &&
+        name.toLowerCase() == widget.source.directory.toLowerCase()) {
       setState(
         () => _nameError =
             'Choose a new folder name different from the damaged vault.',
@@ -260,9 +482,11 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
       _nameFocus.requestFocus();
       return false;
     }
-    if (_existingLower.contains(name.toLowerCase())) {
+    if (_existingLowerFor(target).contains(name.toLowerCase())) {
       setState(
-        () => _nameError = 'That folder name already exists on this stick.',
+        () => _nameError = _isSameVolume
+            ? 'That folder name already exists on this stick.'
+            : 'That folder name already exists on the chosen stick.',
       );
       _nameFocus.requestFocus();
       return false;
@@ -274,9 +498,16 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
   }
 
   Future<void> _submit() async {
-    if (widget.controller.busy || !_writable || _summary != null) return;
-    if (!_validateNameOnly()) return;
+    final targetVolume = _selectedTarget;
+    if (widget.controller.busy || targetVolume == null || _summary != null) {
+      return;
+    }
+    if (!_validateNameOnly()) {
+      _passwordCtrl.clear();
+      return;
+    }
     final password = _passwordCtrl.text;
+    _passwordCtrl.clear();
     if (password.isEmpty) {
       setState(() => _localError = 'Type the vault password.');
       _passwordFocus.requestFocus();
@@ -285,12 +516,8 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
     setState(() => _localError = null);
 
     final targetName = _nameCtrl.text.trim();
-    final targetVolume = PyxisOsVolume(
-      device: widget.source.device,
-      uuid: widget.source.uuid,
-      filesystem: widget.source.filesystem,
-      vaults: [widget.source],
-    );
+    final sameVolume = _isSameVolume;
+    final targetLabel = _targetLabel(targetVolume);
 
     final report = await widget.controller.recoverOsVault(
       source: widget.source,
@@ -300,15 +527,18 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
       destPassword: password,
       includePartial: _includePartial,
       sourcePathOverride: widget.sourcePathOverride,
+      vaultRootOverride: widget.vaultRootOverride,
       sysd: widget.sysd,
     );
     if (!mounted) return;
+    _passwordCtrl.clear();
 
     if (report != null) {
-      _passwordCtrl.clear();
       setState(() {
         _summary = report;
         _recoveredFolderName = targetName;
+        _recoveredSameVolume = sameVolume;
+        _recoveredTargetLabel = targetLabel;
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _doneFocus.canRequestFocus) {
@@ -319,14 +549,14 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
     }
 
     if (widget.controller.screen == AppScreen.start) {
-      _passwordCtrl.clear();
       if (Navigator.of(context).canPop()) {
         Navigator.of(context).pop();
       }
       return;
     }
 
-    if (widget.controller.error?.code == 'invalid-input') {
+    if (widget.controller.error?.code == 'invalid-input' ||
+        widget.controller.error?.code == 'wrong-password') {
       _passwordFocus.requestFocus();
     }
   }
@@ -413,7 +643,10 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
     ProgressState? progress,
     String fsLabel,
   ) {
-    final editable = !busy && _writable;
+    final hasTarget = _hasTarget;
+    final editable = !busy && hasTarget;
+    final selectedTarget = _selectedTarget;
+    final sameVolume = _isSameVolume;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -439,15 +672,19 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
               ),
               const SizedBox(height: 4),
               Text(
-                'Your files are copied into a new folder on this stick. '
-                'The damaged folder is left as it is. '
-                'You need free space for a second copy.',
+                sameVolume
+                    ? 'Your files are copied into a new folder on this stick. '
+                          'The damaged folder is left as it is. '
+                          'You need free space for a second copy.'
+                    : 'Your files are copied into a new folder on the chosen '
+                          'USB stick. The damaged folder on the original stick '
+                          'is left as it is.',
                 style: TextStyle(color: p.muted, fontSize: 12.5),
               ),
             ],
           ),
         ),
-        if (!_writable) ...[
+        if (!hasTarget) ...[
           const SizedBox(height: 14),
           Container(
             key: const Key('recover-readonly-warning'),
@@ -471,10 +708,44 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
                 const SizedBox(height: 4),
                 Text(
                   'Recovery needs a FAT32/exFAT stick. '
-                  'This stick cannot be written to.',
+                  'This stick cannot be written to and no other FAT32/exFAT '
+                  'stick is mounted.',
                   style: TextStyle(color: p.text, fontSize: 13),
                 ),
               ],
+            ),
+          ),
+        ],
+        if (_showTargetSelector && selectedTarget != null) ...[
+          const SizedBox(height: 16),
+          InputDecorator(
+            decoration: const InputDecoration(
+              labelText: 'Recover onto',
+              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                key: const Key('recover-target-dropdown'),
+                focusNode: _targetFocus,
+                value: selectedTarget.uuid,
+                isExpanded: true,
+                items: [
+                  for (final target in _targets)
+                    DropdownMenuItem<String>(
+                      value: target.uuid,
+                      child: Text(
+                        _targetLabel(target),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+                onChanged: !editable || _targets.length < 2
+                    ? null
+                    : (uuid) {
+                        if (uuid == null) return;
+                        _selectTarget(uuid);
+                      },
+              ),
             ),
           ),
         ],
@@ -483,7 +754,7 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
           key: const Key('recover-folder-field'),
           controller: _nameCtrl,
           focusNode: _nameFocus,
-          autofocus: _writable,
+          autofocus: hasTarget,
           enabled: editable,
           textInputAction: TextInputAction.next,
           decoration: InputDecoration(
@@ -624,7 +895,7 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
           const SizedBox(height: 8),
           TextButton(
             key: const Key('recover-cancel-button'),
-            autofocus: !_writable,
+            autofocus: !hasTarget,
             onPressed: _cancel,
             child: const Text('Cancel'),
           ),
@@ -664,8 +935,11 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
               ),
               const SizedBox(height: 4),
               Text(
-                'Saved to "$folderName" on this stick. '
-                'The damaged folder "${widget.source.directory}" was left as it is.',
+                _recoveredSameVolume
+                    ? 'Saved to "$folderName" on this stick. '
+                          'The damaged folder "${widget.source.directory}" was left as it is.'
+                    : 'Saved to "$folderName" on ${_recoveredTargetLabel ?? 'the chosen USB stick'}. '
+                          'The damaged folder "${widget.source.directory}" on the original stick was left as it is.',
                 style: TextStyle(color: p.text, fontSize: 13),
               ),
             ],

@@ -55,9 +55,12 @@ pub enum Request {
     /// LAW-03.4: expose `directory` of the volume on `device` read-write at
     /// `/run/pyxis/vaults/<uuid>`. Only while the session is unlocked. With
     /// `create`, sysd makes the new, empty directory itself; without it, the
-    /// directory must already hold a vault.
+    /// directory must already hold a vault. `uuid` is the volume the caller
+    /// chose: sysd refuses if the device now holds another one (a stick
+    /// swapped between listing and exposing), before anything is written.
     VaultExpose {
         device: String,
+        uuid: String,
         directory: String,
         create: bool,
     },
@@ -216,6 +219,9 @@ impl<'de> Deserialize<'de> for Request {
                         device: device
                             .take()
                             .ok_or_else(|| de::Error::missing_field("device"))?,
+                        uuid: uuid
+                            .take()
+                            .ok_or_else(|| de::Error::missing_field("uuid"))?,
                         directory: directory
                             .take()
                             .ok_or_else(|| de::Error::missing_field("directory"))?,
@@ -286,11 +292,13 @@ impl fmt::Debug for Request {
                 .finish(),
             Self::VaultExpose {
                 device,
+                uuid,
                 directory,
                 create,
             } => formatter
                 .debug_struct("VaultExpose")
                 .field("device", device)
+                .field("uuid", uuid)
                 .field("directory", directory)
                 .field("create", create)
                 .finish(),
@@ -415,7 +423,7 @@ mod tests {
                 false,
             ),
             (
-                r#"{"op":"vault_expose","device":"/dev/sdb1","directory":"V","create":false}"#,
+                r#"{"op":"vault_expose","device":"/dev/sdb1","uuid":"1234-ABCD","directory":"V","create":false}"#,
                 false,
             ),
             (r#"{"op":"vault_release","uuid":"1234-ABCD"}"#, false),
@@ -577,23 +585,25 @@ mod tests {
         ));
         assert!(matches!(
             serde_json::from_str::<Request>(
-                r#"{"op":"vault_expose","device":"/dev/sda1","directory":"Vault"}"#
+                r#"{"op":"vault_expose","device":"/dev/sda1","uuid":"1234-ABCD","directory":"Vault"}"#
             ),
             Ok(Request::VaultExpose {
                 device,
+                uuid,
                 directory,
                 create: false,
-            }) if device == "/dev/sda1" && directory == "Vault"
+            }) if device == "/dev/sda1" && uuid == "1234-ABCD" && directory == "Vault"
         ));
         assert!(matches!(
             serde_json::from_str::<Request>(
-                r#"{"op":"vault_expose","device":"/dev/sda1","directory":"Vault","create":true}"#
+                r#"{"op":"vault_expose","device":"/dev/sda1","uuid":"1234-ABCD","directory":"Vault","create":true}"#
             ),
             Ok(Request::VaultExpose {
                 device,
+                uuid,
                 directory,
                 create: true,
-            }) if device == "/dev/sda1" && directory == "Vault"
+            }) if device == "/dev/sda1" && uuid == "1234-ABCD" && directory == "Vault"
         ));
         assert!(matches!(
             serde_json::from_str::<Request>(r#"{"op":"vault_release","uuid":"1234-ABCD"}"#),
@@ -603,7 +613,9 @@ mod tests {
         for bad in [
             r#"{"op":"boot_status","uuid":"1234-ABCD"}"#,
             r#"{"op":"boot_status","phrase":"blue heron"}"#,
-            r#"{"op":"vault_expose","device":"/dev/sda1","directory":"Vault","create":null}"#,
+            r#"{"op":"vault_expose","device":"/dev/sda1","uuid":"1234-ABCD","directory":"Vault","create":null}"#,
+            // The volume must be named (a swapped stick is refused by uuid).
+            r#"{"op":"vault_expose","device":"/dev/sda1","directory":"Vault","create":true}"#,
             r#"{"op":"usb_storage_allow"}"#,
             r#"{"op":"vault_release","device":"/dev/sda1"}"#,
             r#"{"op":"device_eject"}"#,
