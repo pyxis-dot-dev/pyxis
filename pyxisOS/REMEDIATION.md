@@ -345,13 +345,33 @@ and the QEMU gate stops masking them.
   mount. The session flag is also self-asserted by the UI until H2. The
   remaining kernel exposure is the vfat/exfat/ext4 parsers on a stick the
   user asked for; the FUSE idea above is what would close it.
-- [ ] **H2. No peer authentication on `sysd.sock`.** `server.rs:144` ignores
+- [x] **H2. No peer authentication on `sysd.sock`.** `server.rs:144` ignores
   peer credentials and `SessionUnlock` is self-asserted (`server.rs:57-60`).
   *Fix:* `SO_PEERCRED` uid check plus `SO_PEERPIDFD` and a cgroup check for
   `pyxis-ui.service`; socket activation (`pyxis-sysd.socket`, root:pyxis 0660);
   remove `SessionUnlock` or bind it to real proof.
   Note: since M1 (2026-12-12) the UI is in `pyxis-ui.service`'s cgroup, so
   the cgroup check can be added.
+  **Peer check done 2026-12-12** (`peer.rs`). Every connection is judged from
+  the kernel's view of the peer, before any request is read:
+  - root is accepted (it can already do all sysd does);
+  - `pyxis` is accepted only if its process is in
+    `/system.slice/pyxis-ui.service`. The cgroup is read for the pid the
+    peer's `SO_PEERPIDFD` names, and that pidfd is checked again afterwards,
+    so a reused pid cannot pass;
+  - everyone else gets `forbidden` and the connection is closed.
+
+  **Gate (probe):** root's `boot_status` is answered; a `pyxis` process forked
+  from the debug shell's cgroup gets `error:forbidden`; the UI's own calls
+  (the panic, hotkey and vault tests) still work.
+  *Not done here:*
+  - **Socket activation** moves to M6. Taking the listening socket from
+    `LISTEN_FDS` needs `unsafe` (`FromRawFd`), which sysd forbids, or a new
+    dependency; that is an owner decision. sysd keeps binding the socket
+    itself, `root:pyxis 0660`, checked after `bind`.
+  - **`session_unlock` stays self-asserted by the UI.** Only the UI can send
+    it now. Real proof would mean sysd checking the vault key itself, and a
+    compromised UI already holds the open vault anyway.
 - [x] **H3. Radios are on at boot, and the UI can unblock them.**
   *Wi-Fi is gone (2026-12-12):* no 802.11 stack, no Wi-Fi firmware, no iwd
   in the image (gate checks under `nft`). What is left is Bluetooth and any
@@ -667,7 +687,7 @@ and the QEMU gate stops masking them.
   Wi-Fi was dropped, `wifi.rs` and the agent no longer exist.
 - [ ] **L5.** Connection cap and read timeout on `sysd.sock`
   (`server.rs:142-156`).
-- [ ] **L6.** UI-before-socket race: fixed by socket activation (H2).
+- [ ] **L6.** UI-before-socket race: fixed by socket activation (moved from H2 to M6).
 - [ ] **L7.** Pre-commit scans the staged tree (with H7).
 - [ ] **L8.** `BuildSources=..` binds the whole repo; bind only what the build
   needs (`mkosi.conf:14`).

@@ -1437,6 +1437,36 @@ for d in glob.glob("/proc/[0-9]*"):
     except OSError:
         pass
 kv("pyxis_cgroups", ",".join(k + "=" + str(v) for k, v in sorted(cgroups.items())) or "none")
+# H2: sysd answers root, and pyxis only from the UI unit's cgroup. This
+# process is root in the debug shell's cgroup; a forked pyxis child is not.
+import json, socket
+def ask_sysd():
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(10)
+    s.connect("/run/pyxis/sysd.sock")
+    s.sendall(json.dumps({"op": "boot_status"}).encode() + bytes([10]))
+    reply = json.loads(s.makefile().readline() or "{}")
+    return str(reply.get("result")) + ":" + str(reply.get("code", "-"))
+try:
+    kv("sysd_peer_root", ask_sysd())
+except (OSError, ValueError):
+    kv("sysd_peer_root", "error")
+r, w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r)
+    try:
+        os.initgroups("pyxis", pw.pw_gid)
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+        out = ask_sysd()
+    except (OSError, ValueError) as e:
+        out = "oserror:" + type(e).__name__
+    os.write(w, out.encode())
+    os._exit(0)
+os.close(w)
+os.waitpid(pid, 0)
+kv("sysd_peer_pyxis", os.read(r, 200).decode() or "none")
 PXVHD
 python3 /run/pxv-harden.py
 """
@@ -1445,7 +1475,7 @@ HARDEN_KV = (
     "masked_units", "login_procs", "nautovts", "hostname", "root_password",
     "iommu_units", "iommu_group_types", "iommu_strict_log", "verity_table_panic",
     "sysd_sysctl_rw", "login_sessions", "user_manager", "seatd_state",
-    "pyxis_cgroups",
+    "pyxis_cgroups", "sysd_peer_root", "sysd_peer_pyxis",
 )
 
 
@@ -3838,6 +3868,14 @@ def eval_hardening(report: Report, kv: dict[str, str], running: list[str]) -> No
                f"cgroups: {cgs}")
 
     group = "sysd"
+    report.add(group, "sysd answers root (control)", "H2",
+               kv.get("sysd_peer_root", "").startswith("boot_status:"),
+               f"root asks boot_status: {kv.get('sysd_peer_root', '?')}")
+    report.add(group, "sysd refuses pyxis outside the UI unit's cgroup", "H2",
+               kv.get("sysd_peer_pyxis") == "error:forbidden",
+               f"pyxis from the debug shell's cgroup: "
+               f"{kv.get('sysd_peer_pyxis', '?')} (the UI's own calls are "
+               "the panic, hotkey and vault tests)")
     rw = kv.get("sysd_sysctl_rw", "?:?").split(":")
     report.add(group, "sysd sees /proc/sys read-only (ProtectKernelTunables)",
                "M4", rw[0] == "1", f"test -w /proc/sys/kernel/hostname rc={rw[0]}")
