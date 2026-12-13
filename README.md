@@ -233,6 +233,21 @@ pyxis decrypt out.pxsf in-copy.jpg
 | [SECURITY.md](SECURITY.md) | Private vulnerability reporting policy, scope, and documented non-vulnerabilities |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Local checks (`./test.sh`), GitHub Actions CI, manual release builds, and code/format rules |
 | [ROADMAP.md](ROADMAP.md) | Architecture, shipped vs. planned status, benchmarks, known limitations, and backlog |
+| [IDEAS.md](IDEAS.md) | Exploratory ideas for Pyxis and pyxisOS that are not planned work |
+
+### pyxisOS
+
+pyxisOS is a small, air-gapped operating system that boots from a USB stick, runs entirely from RAM, and opens Pyxis vaults without touching the PC's own disks or network.
+
+| Document | What It Covers |
+| :--- | :--- |
+| [pyxisOS/README.md](pyxisOS/README.md) | What pyxisOS is, what it protects against, requirements, status |
+| [pyxisOS/USER_GUIDE.md](pyxisOS/USER_GUIDE.md) | Making the stick, first start and key enrollment, opening vaults, the phrase, panic lock, import, recovery, troubleshooting |
+| [pyxisOS/ARCHITECTURE.md](pyxisOS/ARCHITECTURE.md) | Boot chain, `toram`, image layout, services, `pyxis-sysd` and its IPC protocol, USB and mount policy |
+| [pyxisOS/BUILDING.md](pyxisOS/BUILDING.md) | Signing keys, building the image, writing a stick, checks and the QEMU gate |
+| [pyxisOS/THREAT_MODEL.md](pyxisOS/THREAT_MODEL.md) | What pyxisOS protects, what it does not, residual risks |
+| [pyxisOS/laws.md](pyxisOS/laws.md) | The OS laws (`LAW-NN.M`) every pyxisOS change must keep |
+| [pyxisOS/REMEDIATION.md](pyxisOS/REMEDIATION.md) | Security findings, fixes and the on-image check for each |
 
 ---
 
