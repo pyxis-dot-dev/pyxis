@@ -15,6 +15,7 @@ use crate::{
     error::{Error, ErrorCode, Result},
     ipc::{MountInfo, RemovableDevice},
     systemd::{Systemd, TransientMount, UnitState, unit_name_from_path},
+    usb,
 };
 
 const DEV_ROOT: &str = "/dev";
@@ -377,6 +378,106 @@ fn diskseq_path(device: &ValidatedDevice) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Identity of the physical USB device hosting a removable block device,
+/// read from its `DEVTYPE=usb_device` sysfs ancestor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UsbIdentity {
+    /// Sysfs port name (e.g. `"1-1"`, `"2-1.3"`), matching usbguard's `via-port`.
+    pub(crate) port: String,
+    /// Lowercase `"vvvv:pppp"` (`idVendor:idProduct`), matching usbguard's `id`.
+    pub(crate) usb_id: String,
+}
+
+/// Authoritative kernel identity of a mounted or exposed removable volume,
+/// kept so `device_eject` can still revoke usbguard after `vault_release`
+/// without trusting a client-chosen UUID (L9, M8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrackedVolume {
+    /// `/dev/disk/by-diskseq/<seq>[-part<n>]` (L9).
+    pub(crate) what: String,
+    /// Per-plug-in usbguard device id captured while `what` was live.
+    pub(crate) usbguard_id: Option<u32>,
+}
+
+/// Result of re-validating a `by-diskseq` mount source against the live device.
+pub(crate) struct LiveDiskseq {
+    pub(crate) diskseq: u64,
+    pub(crate) canonical_path: PathBuf,
+    pub(crate) usb: Option<UsbIdentity>,
+}
+
+/// Parse `/dev/disk/by-diskseq/<seq>` or `/dev/disk/by-diskseq/<seq>-part<n>`.
+///
+/// Both `seq` and `n` must be non-zero ASCII decimal integers. Any other path
+/// (traversal, raw `/dev/sdX`, staging bind path, trailing junk) returns `None`.
+pub(crate) fn parse_diskseq_what(what: &str) -> Option<(u64, Option<u64>)> {
+    let suffix = what.strip_prefix(DISKSEQ_ROOT)?.strip_prefix('/')?;
+    let parse_pos = |digits: &str| -> Option<u64> {
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let value = digits.parse::<u64>().ok()?;
+        (value > 0).then_some(value)
+    };
+    if let Some((seq_str, part_str)) = suffix.split_once("-part") {
+        Some((parse_pos(seq_str)?, Some(parse_pos(part_str)?)))
+    } else {
+        Some((parse_pos(suffix)?, None))
+    }
+}
+
+/// True for a Linux USB device sysfs port name (`<bus>-<port>[.<port>...]`),
+/// excluding root hubs (`usb1`) and USB interfaces (`1-1:1.0`).
+fn is_usb_device_port(name: &str) -> bool {
+    let Some((bus, chain)) = name.split_once('-') else {
+        return false;
+    };
+    if bus.is_empty() || !bus.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    if chain.is_empty() {
+        return false;
+    }
+    chain
+        .split('.')
+        .all(|segment| !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn is_hex4(value: &str) -> bool {
+    value.len() == 4 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Walk up a canonical sysfs block-device path to its closest
+/// `DEVTYPE=usb_device` ancestor (the physical USB device, never a parent hub
+/// or root hub). Returns `None` for non-USB removable devices.
+pub(crate) fn usb_identity_from_sysfs(sysfs_path: &Path) -> Option<UsbIdentity> {
+    for ancestor in sysfs_path.ancestors() {
+        let uevent = fs::read_to_string(ancestor.join("uevent")).ok();
+        let is_usb_device = uevent
+            .as_deref()
+            .is_some_and(|text| text.lines().any(|line| line == "DEVTYPE=usb_device"));
+        if !is_usb_device {
+            continue;
+        }
+        let port = ancestor.file_name()?.to_str()?;
+        if !is_usb_device_port(port) {
+            return None;
+        }
+        let vendor = fs::read_to_string(ancestor.join("idVendor")).ok()?;
+        let product = fs::read_to_string(ancestor.join("idProduct")).ok()?;
+        let vendor = vendor.trim().to_ascii_lowercase();
+        let product = product.trim().to_ascii_lowercase();
+        if !is_hex4(&vendor) || !is_hex4(&product) {
+            return None;
+        }
+        return Some(UsbIdentity {
+            port: port.to_owned(),
+            usb_id: format!("{vendor}:{product}"),
+        });
+    }
+    None
+}
+
 /// A removable volume that passed every check for mounting (`LAW-03.2`,
 /// `LAW-03.6`), with the stable name PID1 mounts it by.
 pub(crate) struct Volume {
@@ -387,6 +488,7 @@ pub(crate) struct Volume {
     pub(crate) what: String,
     pub(crate) device_unit: String,
     pub(crate) group: Gid,
+    pub(crate) usb: Option<UsbIdentity>,
 }
 
 /// Validate `requested` as a mountable removable volume. Blocking.
@@ -428,6 +530,7 @@ pub(crate) fn validate_volume(requested: &str) -> Result<Volume> {
         .ok_or(Error::invalid("by-diskseq path is not UTF-8"))?
         .to_owned();
     let device_unit = unit_name_from_path(&what, ".device")?;
+    let usb = usb_identity_from_sysfs(&device.sysfs_path);
     Ok(Volume {
         public,
         uuid,
@@ -435,6 +538,7 @@ pub(crate) fn validate_volume(requested: &str) -> Result<Volume> {
         what,
         device_unit,
         group: group.gid,
+        usb,
     })
 }
 
@@ -447,6 +551,7 @@ struct PreparedMount {
     fstype: &'static str,
     options: String,
     device_unit: String,
+    usb: Option<UsbIdentity>,
 }
 
 pub(crate) fn prepare_target(target: &Path, group: Gid) -> Result<()> {
@@ -496,6 +601,7 @@ fn prepare_mount_blocking(requested: &str) -> Result<PreparedMount> {
         fstype,
         options: mount_options(&extra),
         device_unit: volume.device_unit,
+        usb: volume.usb,
     })
 }
 
@@ -503,7 +609,7 @@ fn prepare_mount_blocking(requested: &str) -> Result<PreparedMount> {
 /// `/run/pyxis/mounts/<uuid>`. PID1 performs the mount (C1), so it exists in
 /// the host namespace and propagates into the UI's; `BindsTo=` the device
 /// unit makes systemd unmount it when the medium disappears.
-pub(crate) async fn mount_device(requested: String) -> Result<MountInfo> {
+pub(crate) async fn mount_device(requested: String) -> Result<(MountInfo, TrackedVolume)> {
     let prepared = tokio::task::spawn_blocking(move || prepare_mount_blocking(&requested))
         .await
         .map_err(|_| Error::io("removable mount task failed"))??;
@@ -534,12 +640,160 @@ pub(crate) async fn mount_device(requested: String) -> Result<MountInfo> {
             "read-only removable mount failed",
         ));
     }
-    Ok(MountInfo {
+    let usbguard_id = match &prepared.usb {
+        Some(identity) => usb::find_storage_device_id(&identity.port, &identity.usb_id)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let tracked = TrackedVolume {
+        what: prepared.what,
+        usbguard_id,
+    };
+    let info = MountInfo {
         device: prepared.public.device,
         uuid: prepared.uuid,
         mount_point: prepared.target,
         filesystem: prepared.public.filesystem,
+    };
+    Ok((info, tracked))
+}
+
+fn inspect_mounted_diskseq_blocking(
+    what: &str,
+    expected_uuid: &str,
+) -> Result<Option<LiveDiskseq>> {
+    let Some((diskseq, _)) = parse_diskseq_what(what) else {
+        return Err(Error::invalid(
+            "mount source is not a validated diskseq path",
+        ));
+    };
+    let canonical = match fs::canonicalize(what) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Error::io("cannot canonicalize diskseq path")),
+    };
+    let canonical_str = canonical
+        .to_str()
+        .ok_or(Error::invalid("block-device path is not UTF-8"))?;
+    let device = inspect_device(canonical_str)?;
+    if !is_removable(&device) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "block device is not removable",
+        ));
+    }
+    if is_os_image_partition(&device.properties) || is_partitioned_whole_disk(&device) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "operating system or whole-disk devices cannot be ejected",
+        ));
+    }
+    if diskseq_path(&device)? != Path::new(what) {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "device changed during validation",
+        ));
+    }
+    let public = public_device(&device)?;
+    if public.uuid.as_deref() != Some(expected_uuid) {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "mounted volume UUID does not match device",
+        ));
+    }
+    let usb = usb_identity_from_sysfs(&device.sysfs_path);
+    Ok(Some(LiveDiskseq {
+        diskseq,
+        canonical_path: device.path,
+        usb,
+    }))
+}
+
+/// Re-validate a `by-diskseq` mount source against the live block device (L9).
+/// Returns `Ok(None)` if the `by-diskseq` link has already disappeared.
+pub(crate) async fn inspect_mounted_diskseq(
+    what: String,
+    expected_uuid: String,
+) -> Result<Option<LiveDiskseq>> {
+    tokio::task::spawn_blocking(move || inspect_mounted_diskseq_blocking(&what, &expected_uuid))
+        .await
+        .map_err(|_| Error::io("diskseq inspection task failed"))?
+}
+
+/// Confirm that `what` still canonicalizes to `expected_canonical` (L9).
+pub(crate) async fn diskseq_still_matches(
+    what: String,
+    expected_canonical: PathBuf,
+) -> Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        if parse_diskseq_what(&what).is_none() {
+            return false;
+        }
+        fs::canonicalize(&what).is_ok_and(|path| path == expected_canonical)
     })
+    .await
+    .map_err(|_| Error::io("diskseq re-check task failed"))
+}
+
+fn mount_source_diskseq_blocking(what: &str) -> Option<String> {
+    if parse_diskseq_what(what).is_some() {
+        return Some(what.to_owned());
+    }
+    let device = inspect_device(what).ok()?;
+    let path = diskseq_path(&device).ok()?;
+    let path = path.to_str()?.to_owned();
+    parse_diskseq_what(&path).map(|_| path)
+}
+
+/// The `by-diskseq` path for a mount unit's `What`.
+///
+/// sysd mounts `/dev/disk/by-diskseq/...`, but `mount(8)` resolves that link
+/// first, so PID1 reports the kernel node (`/dev/sdb1`) once the mount is
+/// active. The node cannot be reused while it is mounted, so mapping it back
+/// through sysfs names the same device. `None` for anything that is not a
+/// direct `/dev` block device with a `by-diskseq` link (binds, staging paths).
+pub(crate) async fn mount_source_diskseq(what: String) -> Result<Option<String>> {
+    tokio::task::spawn_blocking(move || mount_source_diskseq_blocking(&what))
+        .await
+        .map_err(|_| Error::io("mount source lookup task failed"))
+}
+
+/// Resolve a `by-diskseq` path to its physical USB port, if any.
+pub(crate) async fn usb_port_for_diskseq(what: String) -> Result<Option<String>> {
+    tokio::task::spawn_blocking(move || {
+        parse_diskseq_what(&what)?;
+        let canonical = fs::canonicalize(&what).ok()?;
+        let canonical_str = canonical.to_str()?;
+        let device = inspect_device(canonical_str).ok()?;
+        usb_identity_from_sysfs(&device.sysfs_path).map(|identity| identity.port)
+    })
+    .await
+    .map_err(|_| Error::io("USB port lookup task failed"))
+}
+
+fn remove_empty_dir_if_real(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return;
+    }
+    let _ = fs::remove_dir(path);
+}
+
+/// Best-effort removal of an unmounted `/run/pyxis/mounts/<uuid>` directory.
+/// If a lazy unmount keeps it briefly busy, `prepare_target` reuses it on the
+/// next mount.
+pub(crate) async fn remove_mount_point(uuid: String) {
+    if !valid_component(&uuid, 64) {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        remove_empty_dir_if_real(&Path::new(MOUNT_ROOT).join(uuid));
+    })
+    .await;
 }
 
 /// Unit-name globs for every removable mount and vault exposure sysd makes.
@@ -556,9 +810,31 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        UdevProperties, filesystem_policy, inspect_device, is_block_device, is_direct_dev_child,
-        is_os_image_partition, mount_options, valid_component,
+        UdevProperties, UsbIdentity, filesystem_policy, inspect_device, is_block_device,
+        is_direct_dev_child, is_os_image_partition, is_usb_device_port, mount_options,
+        mount_source_diskseq_blocking, parse_diskseq_what, remove_empty_dir_if_real,
+        usb_identity_from_sysfs, valid_component,
     };
+
+    #[test]
+    fn mount_source_maps_only_diskseq_or_real_block_devices() {
+        // A diskseq source passes through untouched.
+        assert_eq!(
+            mount_source_diskseq_blocking("/dev/disk/by-diskseq/9-part1").as_deref(),
+            Some("/dev/disk/by-diskseq/9-part1")
+        );
+        // Bind sources, traversal, and non-block files never map to a device.
+        for bad in [
+            "/run/pyxis/staging/1234-ABCD",
+            "/dev/../etc/passwd",
+            "/dev/null",
+            "/dev/disk/by-diskseq/0",
+            "relative",
+            "",
+        ] {
+            assert_eq!(mount_source_diskseq_blocking(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn uuid_and_device_components_are_restricted() {
@@ -675,6 +951,139 @@ mod tests {
     fn regular_files_are_not_block_devices() -> Result<(), std::io::Error> {
         let metadata = std::fs::metadata(std::env::current_exe()?)?;
         assert!(!is_block_device(&metadata));
+        Ok(())
+    }
+
+    #[test]
+    fn diskseq_what_parser_accepts_only_valid_diskseq_paths() {
+        assert_eq!(
+            parse_diskseq_what("/dev/disk/by-diskseq/9"),
+            Some((9, None))
+        );
+        assert_eq!(
+            parse_diskseq_what("/dev/disk/by-diskseq/12-part1"),
+            Some((12, Some(1)))
+        );
+        assert_eq!(
+            parse_diskseq_what("/dev/disk/by-diskseq/42-part15"),
+            Some((42, Some(15)))
+        );
+        for bad in [
+            "",
+            "/dev/sda1",
+            "/run/pyxis/staging/1234-ABCD",
+            "/dev/disk/by-diskseq/",
+            "/dev/disk/by-diskseq/0",
+            "/dev/disk/by-diskseq/9-part0",
+            "/dev/disk/by-diskseq/9-part",
+            "/dev/disk/by-diskseq/-part1",
+            "/dev/disk/by-diskseq/+9",
+            "/dev/disk/by-diskseq/9/part1",
+            "/dev/disk/by-diskseq/../sda1",
+            "/dev/disk/by-diskseq/9-part1-extra",
+            "/dev/disk/by-diskseq/abc",
+        ] {
+            assert_eq!(parse_diskseq_what(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn usb_device_port_rejects_hubs_interfaces_and_junk() {
+        for good in ["1-1", "2-1.3", "10-2.1.4"] {
+            assert!(is_usb_device_port(good), "{good}");
+        }
+        for bad in [
+            "", "usb1", "1-1:1.0", "1-", "-1", "1-1.", "1-.1", "1-1..2", "../1-1", "a-1",
+        ] {
+            assert!(!is_usb_device_port(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn usb_identity_finds_closest_usb_device_ancestor() -> Result<(), std::io::Error> {
+        let unique = format!(
+            "pyxis-sysd-usb-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let root = std::env::temp_dir().join(unique);
+        // Simulate root hub -> external hub -> stick -> interface -> scsi -> block -> partition.
+        let hub = root.join("usb2/2-1");
+        let stick = hub.join("2-1.3");
+        let part = stick.join("2-1.3:1.0/host0/target0:0:0/0:0:0:0/block/sda/sda1");
+        std::fs::create_dir_all(&part)?;
+        std::fs::write(root.join("usb2/uevent"), "DEVTYPE=usb_device\n")?;
+        std::fs::write(hub.join("uevent"), "DEVTYPE=usb_device\n")?;
+        std::fs::write(hub.join("idVendor"), "1111\n")?;
+        std::fs::write(hub.join("idProduct"), "2222\n")?;
+        std::fs::write(stick.join("uevent"), "DEVTYPE=usb_device\n")?;
+        std::fs::write(stick.join("idVendor"), "46F4\n")?;
+        std::fs::write(stick.join("idProduct"), "0001\n")?;
+        std::fs::write(stick.join("2-1.3:1.0/uevent"), "DEVTYPE=usb_interface\n")?;
+        std::fs::write(part.join("uevent"), "DEVTYPE=partition\n")?;
+
+        let found = usb_identity_from_sysfs(&part);
+        assert_eq!(
+            found,
+            Some(UsbIdentity {
+                port: "2-1.3".to_owned(),
+                usb_id: "46f4:0001".to_owned(),
+            })
+        );
+
+        // Non-USB block device has no usb_device ancestor.
+        let nvme = root.join("pci0/nvme0/nvme0n1/nvme0n1p1");
+        std::fs::create_dir_all(&nvme)?;
+        std::fs::write(nvme.join("uevent"), "DEVTYPE=partition\n")?;
+        assert_eq!(usb_identity_from_sysfs(&nvme), None);
+
+        // Root hub alone is never returned.
+        let under_root_hub = root.join("usb2/block/sdb");
+        std::fs::create_dir_all(&under_root_hub)?;
+        assert_eq!(usb_identity_from_sysfs(&under_root_hub), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_mount_point_only_removes_real_empty_dirs() -> Result<(), std::io::Error> {
+        let unique = format!(
+            "pyxis-sysd-rmdir-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root)?;
+
+        // Real empty dir is removed.
+        let empty = root.join("empty");
+        std::fs::create_dir(&empty)?;
+        remove_empty_dir_if_real(&empty);
+        assert!(!empty.exists());
+
+        // Non-empty dir is left alone without failing.
+        let nonempty = root.join("nonempty");
+        std::fs::create_dir(&nonempty)?;
+        std::fs::write(nonempty.join("file"), b"x")?;
+        remove_empty_dir_if_real(&nonempty);
+        assert!(nonempty.exists());
+
+        // Symlink to a real empty dir is neither followed nor removed.
+        let target = root.join("target");
+        std::fs::create_dir(&target)?;
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link)?;
+        remove_empty_dir_if_real(&link);
+        assert!(link.symlink_metadata().is_ok());
+        assert!(target.exists());
+
+        // Missing path is a no-op.
+        remove_empty_dir_if_real(&root.join("missing"));
+
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

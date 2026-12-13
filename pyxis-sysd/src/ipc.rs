@@ -32,6 +32,11 @@ pub enum Request {
     DeviceMount {
         device: String,
     },
+    /// M8: safely unmount a read-only removable volume (refusing if a
+    /// `LAW-03.4` vault exposure is active) and revoke its usbguard grant.
+    DeviceEject {
+        uuid: String,
+    },
     PanicLock,
     BootStatus,
     /// LAW-04.6: unseal the phrase stored with the vault directory
@@ -71,6 +76,7 @@ enum RequestOp {
     UsbStorageAllow,
     DevicesList,
     DeviceMount,
+    DeviceEject,
     PanicLock,
     BootStatus,
     PhraseShow,
@@ -155,6 +161,11 @@ impl<'de> Deserialize<'de> for Request {
                             .take()
                             .ok_or_else(|| de::Error::missing_field("device"))?,
                     },
+                    RequestOp::DeviceEject => Request::DeviceEject {
+                        uuid: uuid
+                            .take()
+                            .ok_or_else(|| de::Error::missing_field("uuid"))?,
+                    },
                     RequestOp::PanicLock => Request::PanicLock,
                     RequestOp::BootStatus => Request::BootStatus,
                     RequestOp::PhraseShow => Request::PhraseShow {
@@ -229,6 +240,10 @@ impl fmt::Debug for Request {
                 .debug_struct("DeviceMount")
                 .field("device", device)
                 .finish(),
+            Self::DeviceEject { uuid } => formatter
+                .debug_struct("DeviceEject")
+                .field("uuid", uuid)
+                .finish(),
             Self::PanicLock => formatter.write_str("PanicLock"),
             Self::BootStatus => formatter.write_str("BootStatus"),
             Self::PhraseShow { uuid, directory } => formatter
@@ -273,6 +288,12 @@ pub enum Response {
         devices: Vec<RemovableDevice>,
     },
     Mounted(MountInfo),
+    /// M8: the volume is unmounted and (when safe) its USB storage grant is
+    /// revoked. Both fields are `false` when already unmounted with no grant.
+    Ejected {
+        unmounted: bool,
+        usb_blocked: bool,
+    },
     VaultExposed(VaultExposure),
     /// LAW-00.5: the phrase is saved; `replaced` older files of this PC went.
     PhraseSaved {
@@ -432,6 +453,14 @@ mod tests {
             Ok(Request::DeviceMount { device }) if device == "/dev/sda1"
         ));
         assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"device_eject","uuid":"1234-ABCD"}"#),
+            Ok(Request::DeviceEject { uuid }) if uuid == "1234-ABCD"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"uuid":"5678-EF01","op":"device_eject"}"#),
+            Ok(Request::DeviceEject { uuid }) if uuid == "5678-EF01"
+        ));
+        assert!(matches!(
             serde_json::from_str::<Request>(r#"{"op":"panic_lock"}"#),
             Ok(Request::PanicLock)
         ));
@@ -477,9 +506,34 @@ mod tests {
             r#"{"op":"vault_expose","device":"/dev/sda1","directory":"Vault","create":null}"#,
             r#"{"op":"usb_storage_allow"}"#,
             r#"{"op":"vault_release","device":"/dev/sda1"}"#,
+            r#"{"op":"device_eject"}"#,
+            r#"{"op":"device_eject","device":"/dev/sda1"}"#,
+            r#"{"op":"device_eject","uuid":42}"#,
+            r#"{"op":"device_eject","uuid":"1234-ABCD","directory":"Vault"}"#,
+            r#"{"op":"device_eject","uuid":"1234-ABCD","extra":true}"#,
+            r#"{"op":"device_eject","uuid":"1234-ABCD","uuid":"5678-EF01"}"#,
         ] {
             assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn device_eject_debug_and_response_format() {
+        let request = Request::DeviceEject {
+            uuid: "1234-ABCD".to_owned(),
+        };
+        let shown = format!("{request:?}");
+        assert!(shown.contains("DeviceEject") && shown.contains("1234-ABCD"));
+
+        let response = super::Response::Ejected {
+            unmounted: true,
+            usb_blocked: true,
+        };
+        let encoded = serde_json::to_string(&response).unwrap_or_default();
+        assert_eq!(
+            encoded,
+            r#"{"result":"ejected","unmounted":true,"usb_blocked":true}"#
+        );
     }
 
     /// The phrase never shows up in logs of a request.

@@ -28,13 +28,14 @@ use nix::{
 
 use crate::{
     devices::{
-        MOUNT_ROOT, MOUNT_TIMEOUT, prepare_mount_root, prepare_target, rw_filesystem_policy,
-        validate_volume,
+        MOUNT_ROOT, MOUNT_TIMEOUT, TrackedVolume, UsbIdentity, prepare_mount_root, prepare_target,
+        rw_filesystem_policy, validate_volume,
     },
     error::{Error, ErrorCode, Result},
     ipc::VaultExposure,
     phrase::valid_vault_directory,
     systemd::{Systemd, TransientMount, UnitState, unit_name_from_path},
+    usb,
 };
 
 /// Root-only: the UI never sees the read-write volume.
@@ -50,6 +51,15 @@ const HEADER_FILE: &str = "vault.pxh";
 const CONTAINER_FILE: &str = "vault.pxc";
 /// `pyxis-core`'s vault header magic (`vault.rs`).
 const HEADER_MAGIC: &[u8; 4] = b"PYXH";
+
+/// True if `path` lies under the root-only staging directory of an exposure.
+pub(crate) fn is_staging_path(path: &str) -> bool {
+    path.starts_with(STAGING_ROOT)
+        && path
+            .as_bytes()
+            .get(STAGING_ROOT.len())
+            .is_some_and(|byte| *byte == b'/')
+}
 
 /// The three mount units of one exposure, innermost first.
 pub(crate) struct ExposureUnits {
@@ -110,6 +120,7 @@ struct Plan {
     read_only: String,
     vault: String,
     group: Gid,
+    usb: Option<UsbIdentity>,
 }
 
 /// Validate the request and the volume. Touches no mount point: they may
@@ -143,6 +154,7 @@ fn plan_blocking(requested: &str, directory: &str) -> Result<Plan> {
         fstype,
         staging_options: format!("{STAGING_MOUNT_OPTIONS},{extra}"),
         group: volume.group,
+        usb: volume.usb,
     })
 }
 
@@ -243,7 +255,7 @@ pub(crate) async fn expose(
     requested: String,
     directory: String,
     create: bool,
-) -> Result<VaultExposure> {
+) -> Result<(VaultExposure, TrackedVolume)> {
     let plan = {
         let directory = directory.clone();
         tokio::task::spawn_blocking(move || plan_blocking(&requested, &directory))
@@ -275,12 +287,24 @@ pub(crate) async fn expose(
         stop_units(&systemd, &units.innermost_first()).await;
     }
     result?;
-    Ok(VaultExposure {
+    let usbguard_id = match &plan.usb {
+        Some(identity) => usb::find_storage_device_id(&identity.port, &identity.usb_id)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let tracked = TrackedVolume {
+        what: plan.what,
+        usbguard_id,
+    };
+    let exposure = VaultExposure {
         device: plan.device,
         uuid: plan.uuid,
         directory,
         mount_point: plan.vault,
-    })
+    };
+    Ok((exposure, tracked))
 }
 
 async fn mount_all(
@@ -362,7 +386,7 @@ pub(crate) async fn is_active(uuid: &str) -> Result<bool> {
 mod tests {
     use super::{
         ExposureUnits, READ_ONLY_BIND_MOUNT_OPTIONS, STAGING_MOUNT_OPTIONS,
-        VAULT_BIND_MOUNT_OPTIONS,
+        VAULT_BIND_MOUNT_OPTIONS, is_staging_path,
     };
 
     #[test]
@@ -387,5 +411,13 @@ mod tests {
         assert_eq!(units.read_only, "run-pyxis-mounts-1234\\x2dABCD.mount");
         assert_eq!(units.staging, "run-pyxis-staging-1234\\x2dABCD.mount");
         Ok(())
+    }
+
+    #[test]
+    fn staging_path_check_requires_directory_boundary() {
+        assert!(is_staging_path("/run/pyxis/staging/1234-ABCD"));
+        assert!(!is_staging_path("/run/pyxis/staging"));
+        assert!(!is_staging_path("/run/pyxis/staging-other/1234"));
+        assert!(!is_staging_path("/dev/disk/by-diskseq/9-part1"));
     }
 }

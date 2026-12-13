@@ -316,6 +316,55 @@ pub(crate) async fn allow_storage(id: u32) -> Result<()> {
     usbguard.apply(id, TARGET_ALLOW).await
 }
 
+/// Find the unique storage-bearing USB device at `port` with `usb_id`.
+///
+/// Returns `None` if no storage device matches or if more than one does
+/// (never guesses).
+fn find_matching_storage_id(devices: &[UsbDevice], port: &str, usb_id: &str) -> Option<u32> {
+    if port.is_empty() || usb_id.is_empty() {
+        return None;
+    }
+    let mut matches = devices.iter().filter(|device| {
+        device.has_storage() && device.port == port && device.usb_id.eq_ignore_ascii_case(usb_id)
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first.id)
+}
+
+/// Look up usbguard's per-plug-in device id for the storage device at `port`
+/// with `usb_id` (`vvvv:pppp`).
+pub(crate) async fn find_storage_device_id(port: &str, usb_id: &str) -> Result<Option<u32>> {
+    let devices = Usbguard::connect().await?.devices().await?;
+    Ok(find_matching_storage_id(&devices, port, usb_id))
+}
+
+/// Revoke the authorization of one USB storage device by its per-plug-in
+/// usbguard id (M8, LAW-03.7).
+///
+/// Returns `Ok(true)` if the device was allowed and is now blocked, or
+/// `Ok(false)` if the device is already gone or already blocked/rejected.
+pub(crate) async fn block_storage_by_id(id: u32) -> Result<bool> {
+    let usbguard = Usbguard::connect().await?;
+    let devices = usbguard.devices().await?;
+    let Some(device) = devices.iter().find(|device| device.id == id) else {
+        return Ok(false);
+    };
+    if !device.has_storage() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "USB device is not mass storage",
+        ));
+    }
+    if device.target != Target::Allow {
+        return Ok(false);
+    }
+    usbguard.apply(id, TARGET_BLOCK).await?;
+    Ok(true)
+}
+
 /// Panic lock: block every storage device that is allowed. Returns how many
 /// could not be blocked.
 pub(crate) async fn block_all_storage() -> Result<usize> {
@@ -334,7 +383,7 @@ pub(crate) async fn block_all_storage() -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, display, parse_device};
+    use super::{Target, display, find_matching_storage_id, parse_device};
 
     type TestResult = Result<(), &'static str>;
     const UNPARSED: &str = "rule does not parse";
@@ -405,6 +454,53 @@ mod tests {
     fn a_device_without_interfaces_is_not_storage_only() -> TestResult {
         let device = parse_device(4, "block id 1:2").ok_or(UNPARSED)?;
         assert!(!device.is_storage_only());
+        Ok(())
+    }
+
+    #[test]
+    fn matching_storage_id_requires_unique_port_id_and_storage() -> TestResult {
+        let storage = parse_device(
+            7,
+            r#"allow id 46f4:0001 serial "s1" name "Stick" via-port "1-1" with-interface 08:06:50"#,
+        )
+        .ok_or(UNPARSED)?;
+        let other_stick = parse_device(
+            8,
+            r#"allow id 46f4:0001 serial "s2" name "Stick 2" via-port "1-2" with-interface 08:06:50"#,
+        )
+        .ok_or(UNPARSED)?;
+        let keyboard = parse_device(
+            9,
+            r#"allow id 46f4:0001 name "Keyboard" via-port "1-3" with-interface 03:01:01"#,
+        )
+        .ok_or(UNPARSED)?;
+
+        let devices = vec![storage.clone(), other_stick, keyboard];
+        assert_eq!(
+            find_matching_storage_id(&devices, "1-1", "46f4:0001"),
+            Some(7)
+        );
+        assert_eq!(
+            find_matching_storage_id(&devices, "1-1", "46F4:0001"),
+            Some(7)
+        );
+        assert_eq!(
+            find_matching_storage_id(&devices, "1-2", "46f4:0001"),
+            Some(8)
+        );
+        // Keyboard on port 1-3 is never matched even with same usb_id.
+        assert_eq!(find_matching_storage_id(&devices, "1-3", "46f4:0001"), None);
+        // Wrong port or wrong usb_id never matches.
+        assert_eq!(find_matching_storage_id(&devices, "1-4", "46f4:0001"), None);
+        assert_eq!(find_matching_storage_id(&devices, "1-1", "1234:5678"), None);
+        assert_eq!(find_matching_storage_id(&devices, "", "46f4:0001"), None);
+        assert_eq!(find_matching_storage_id(&devices, "1-1", ""), None);
+        // Ambiguous duplicate port+id returns None rather than guessing.
+        let duplicate = vec![storage.clone(), storage];
+        assert_eq!(
+            find_matching_storage_id(&duplicate, "1-1", "46f4:0001"),
+            None
+        );
         Ok(())
     }
 }

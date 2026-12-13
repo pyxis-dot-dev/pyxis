@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, Permissions},
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
@@ -16,12 +16,14 @@ use tokio::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    boot, devices,
+    boot,
+    devices::{self, TrackedVolume},
     error::{Error, ErrorCode, Result},
-    exposure,
+    exposure::{self, ExposureUnits},
     ipc::{PanicFailure, Request, Response},
     lockdown, peer, phrase,
     session::Session,
+    systemd::{Systemd, UnitState},
     usb,
 };
 
@@ -49,6 +51,14 @@ struct Shared {
     /// removed before sysd itself ends the exposure, so its watcher can tell
     /// a release from a pulled device.
     exposures: Mutex<HashSet<String>>,
+    /// Authoritative `by-diskseq` and usbguard identity of volumes mounted or
+    /// exposed by this daemon, keyed by validated UUID (L9, M8).
+    volumes: Mutex<HashMap<String, TrackedVolume>>,
+    /// M8: device_mount, device_eject, vault_expose and vault_release run one
+    /// at a time, so an eject can never stop the read-only mount an exposure
+    /// of the same volume is being built on (or the other way round). Panic
+    /// lock does not take it: it must never wait behind a slow mount.
+    mounts: Mutex<()>,
 }
 
 impl Shared {
@@ -58,6 +68,7 @@ impl Shared {
     async fn panic_lock(&self) -> Vec<PanicFailure> {
         self.session.lock().await.lock();
         self.exposures.lock().await.clear();
+        self.volumes.lock().await.clear();
         let panic = self.panic.clone();
         let task = tokio::spawn(async move {
             let _serialized = panic.lock().await;
@@ -118,6 +129,8 @@ impl Daemon {
                 session: Mutex::new(Session::new()),
                 panic: Arc::new(Mutex::new(())),
                 exposures: Mutex::new(HashSet::new()),
+                volumes: Mutex::new(HashMap::new()),
+                mounts: Mutex::new(()),
             }),
         }
     }
@@ -132,7 +145,7 @@ impl Daemon {
         if !self.shared.session.lock().await.unlocked() {
             return Err(locked());
         }
-        let exposed = exposure::expose(device, directory, create).await?;
+        let (exposed, tracked) = exposure::expose(device, directory, create).await?;
         // The session may have been locked while the mounts were made:
         // decide under the session lock, so a lock either sees this exposure
         // or this check sees the lock.
@@ -147,9 +160,119 @@ impl Daemon {
             .lock()
             .await
             .insert(exposed.uuid.clone());
+        self.shared
+            .volumes
+            .lock()
+            .await
+            .insert(exposed.uuid.clone(), tracked);
         drop(session);
         tokio::spawn(watch_exposure(self.shared.clone(), exposed.uuid.clone()));
         Ok(Response::VaultExposed(exposed))
+    }
+
+    /// M8: safely unmount a read-only removable volume and revoke its usbguard
+    /// grant so the stick is safe to pull.
+    ///
+    /// Allowed while the session is locked or unlocked (nothing in `LAW-03`
+    /// restricts unmounting read-only media or re-blocking USB storage; a user
+    /// must be able to remove a stick before unlocking). Refuses with
+    /// `Conflict` if a `LAW-03.4` vault exposure is active on this volume.
+    /// Idempotent: ejecting a volume that is already unmounted with no active
+    /// grant returns `Response::Ejected { unmounted: false, usb_blocked: false }`.
+    async fn device_eject(&self, uuid: String) -> Result<Response> {
+        if !devices::valid_component(&uuid, 64) {
+            return Err(Error::invalid("invalid volume UUID"));
+        }
+        let units = ExposureUnits::for_uuid(&uuid)?;
+        if self.shared.exposures.lock().await.contains(&uuid) {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "a vault exposure is active on this volume",
+            ));
+        }
+
+        let systemd = Systemd::connect().await?;
+        if systemd.unit_state(&units.vault).await? != UnitState::Inactive
+            || systemd.unit_state(&units.staging).await? != UnitState::Inactive
+        {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "a vault exposure is active on this volume",
+            ));
+        }
+
+        let ro_state = systemd.unit_state(&units.read_only).await?;
+        let ro_active = ro_state != UnitState::Inactive;
+        let unit_what = if ro_active {
+            match systemd.mount_what(&units.read_only).await? {
+                Some(what) if exposure::is_staging_path(&what) => Some(what),
+                Some(what) => devices::mount_source_diskseq(what).await?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let tracked = self.shared.volumes.lock().await.get(&uuid).cloned();
+        let target = select_eject_target(ro_active, unit_what.as_deref(), tracked.as_ref())?;
+        let (is_mounted, what, tracked_usbguard_id) = match target {
+            EjectTarget::Mounted {
+                what,
+                tracked_usbguard_id,
+            } => (true, what, tracked_usbguard_id),
+            EjectTarget::UnmountedTracked(record) => (false, record.what, record.usbguard_id),
+            EjectTarget::Nothing => {
+                return Ok(Response::Ejected {
+                    unmounted: false,
+                    usb_blocked: false,
+                });
+            }
+        };
+
+        // L9: re-validate the authoritative `by-diskseq` path against the live
+        // removable device before stopping mounts or resolving usbguard.
+        let live = devices::inspect_mounted_diskseq(what.clone(), uuid.clone()).await?;
+        let mut usb_target: Option<(u32, u64, String)> = None;
+        if let Some(live_info) = live
+            && let Some(usb_info) = live_info.usb
+        {
+            let live_id = usb::find_storage_device_id(&usb_info.port, &usb_info.usb_id).await?;
+            if devices::diskseq_still_matches(what.clone(), live_info.canonical_path).await?
+                && let Some(id) = verify_usbguard_id(tracked_usbguard_id, live_id)?
+            {
+                usb_target = Some((id, live_info.diskseq, usb_info.port));
+            }
+        }
+
+        let mut unmounted = false;
+        if is_mounted {
+            if !exposure::stop_units(&systemd, &[&units.read_only]).await {
+                return Err(Error::new(
+                    ErrorCode::Mount,
+                    "the removable mount did not stop",
+                ));
+            }
+            devices::remove_mount_point(uuid.clone()).await;
+            unmounted = true;
+        }
+
+        let mut usb_blocked = false;
+        if let Some((usbguard_id, diskseq, usb_port)) = usb_target {
+            if self.shared.exposures.lock().await.contains(&uuid) {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "a vault exposure is active on this volume",
+                ));
+            }
+            if !has_sibling_mount(&systemd, &units.read_only, diskseq, &usb_port).await? {
+                usb_blocked = usb::block_storage_by_id(usbguard_id).await?;
+            }
+        }
+
+        self.shared.volumes.lock().await.remove(&uuid);
+        Ok(Response::Ejected {
+            unmounted,
+            usb_blocked,
+        })
     }
 
     /// The session is unlocked and `uuid` has a live exposure.
@@ -218,14 +341,29 @@ impl Daemon {
                 devices: devices::list().await?,
             }),
             Request::DeviceMount { device } => {
-                Ok(Response::Mounted(devices::mount_device(device).await?))
+                let _serialized = self.shared.mounts.lock().await;
+                let (info, tracked) = devices::mount_device(device).await?;
+                self.shared
+                    .volumes
+                    .lock()
+                    .await
+                    .insert(info.uuid.clone(), tracked);
+                Ok(Response::Mounted(info))
+            }
+            Request::DeviceEject { uuid } => {
+                let _serialized = self.shared.mounts.lock().await;
+                self.device_eject(uuid).await
             }
             Request::VaultExpose {
                 device,
                 directory,
                 create,
-            } => self.vault_expose(device, directory, create).await,
+            } => {
+                let _serialized = self.shared.mounts.lock().await;
+                self.vault_expose(device, directory, create).await
+            }
             Request::VaultRelease { uuid } => {
+                let _serialized = self.shared.mounts.lock().await;
                 if !self.shared.exposures.lock().await.remove(&uuid) {
                     return Err(Error::new(
                         ErrorCode::NotFound,
@@ -240,6 +378,113 @@ impl Daemon {
             }),
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EjectTarget {
+    Mounted {
+        what: String,
+        tracked_usbguard_id: Option<u32>,
+    },
+    UnmountedTracked(TrackedVolume),
+    Nothing,
+}
+
+/// Decide the authoritative `by-diskseq` target for `device_eject` without
+/// ever selecting a device solely from a client-chosen UUID (L9).
+fn select_eject_target(
+    ro_active: bool,
+    unit_what: Option<&str>,
+    tracked: Option<&TrackedVolume>,
+) -> Result<EjectTarget> {
+    if ro_active {
+        let Some(what) = unit_what else {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "mount source is not a validated diskseq device",
+            ));
+        };
+        if exposure::is_staging_path(what) {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "a vault exposure is active on this volume",
+            ));
+        }
+        if devices::parse_diskseq_what(what).is_none() {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "mount source is not a validated diskseq device",
+            ));
+        }
+        let tracked_usbguard_id = tracked
+            .filter(|record| record.what == what)
+            .and_then(|record| record.usbguard_id);
+        return Ok(EjectTarget::Mounted {
+            what: what.to_owned(),
+            tracked_usbguard_id,
+        });
+    }
+    match tracked {
+        Some(record) if devices::parse_diskseq_what(&record.what).is_some() => {
+            Ok(EjectTarget::UnmountedTracked(record.clone()))
+        }
+        _ => Ok(EjectTarget::Nothing),
+    }
+}
+
+/// Refuse to revoke usbguard if the per-plug-in device id changed since the
+/// volume was mounted or exposed.
+fn verify_usbguard_id(tracked_id: Option<u32>, live_id: Option<u32>) -> Result<Option<u32>> {
+    match (tracked_id, live_id) {
+        (Some(recorded), Some(live)) if recorded != live => Err(Error::new(
+            ErrorCode::Conflict,
+            "USB device changed before eject",
+        )),
+        (_, live) => Ok(live),
+    }
+}
+
+/// True if another active mount or vault exposure sits on the same physical
+/// disk (`diskseq`) or the same USB device (`usb_port`), so revoking usbguard
+/// would rip that sibling away.
+async fn has_sibling_mount(
+    systemd: &Systemd,
+    self_unit: &str,
+    diskseq: u64,
+    usb_port: &str,
+) -> Result<bool> {
+    let units = systemd.units_matching(devices::MOUNT_UNIT_PATTERNS).await?;
+    for unit in units {
+        if unit == self_unit {
+            continue;
+        }
+        if systemd.unit_state(&unit).await? == UnitState::Inactive {
+            continue;
+        }
+        let Some(what) = systemd.mount_what(&unit).await? else {
+            if unit.starts_with("run-pyxis-staging-") || unit.starts_with("run-pyxis-vaults-") {
+                return Ok(true);
+            }
+            continue;
+        };
+        let what = devices::mount_source_diskseq(what.clone())
+            .await?
+            .unwrap_or(what);
+        if let Some((other_seq, _)) = devices::parse_diskseq_what(&what) {
+            if other_seq == diskseq {
+                return Ok(true);
+            }
+            if devices::usb_port_for_diskseq(what)
+                .await?
+                .is_some_and(|port| port == usb_port)
+            {
+                return Ok(true);
+            }
+        } else if unit.starts_with("run-pyxis-staging-") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) struct Server {
@@ -498,13 +743,14 @@ mod tests {
     use zeroize::Zeroizing;
 
     use crate::{
+        devices::TrackedVolume,
         error::ErrorCode,
         ipc::{Request, Response},
     };
 
     use super::{
-        Daemon, MAX_REQUEST_BYTES, ReadLine, handle_connection, read_request_line,
-        serve_authorized, try_acquire_connection,
+        Daemon, EjectTarget, MAX_REQUEST_BYTES, ReadLine, handle_connection, read_request_line,
+        select_eject_target, serve_authorized, try_acquire_connection, verify_usbguard_id,
     };
 
     async fn read_line(stream: &mut UnixStream) -> Option<String> {
@@ -598,6 +844,109 @@ mod tests {
                 code: crate::ErrorCode::NotFound,
                 ..
             }
+        ));
+    }
+
+    #[tokio::test]
+    async fn device_eject_rejects_invalid_uuids_and_active_exposures() {
+        let daemon = Daemon::new();
+        // Invalid UUIDs are refused before touching D-Bus, both locked and unlocked.
+        for bad in ["", ".", "..", "../escape", "a/b", "bad,opt", "bad uuid"] {
+            assert!(
+                matches!(
+                    daemon
+                        .dispatch(Request::DeviceEject {
+                            uuid: bad.to_owned(),
+                        })
+                        .await,
+                    Response::Error {
+                        code: ErrorCode::InvalidRequest,
+                        ..
+                    }
+                ),
+                "{bad}"
+            );
+        }
+
+        // Active vault exposure must be refused with Conflict, never silently released.
+        daemon.dispatch(Request::SessionUnlock).await;
+        daemon
+            .shared
+            .exposures
+            .lock()
+            .await
+            .insert("1234-ABCD".to_owned());
+        assert!(matches!(
+            daemon
+                .dispatch(Request::DeviceEject {
+                    uuid: "1234-ABCD".to_owned(),
+                })
+                .await,
+            Response::Error {
+                code: ErrorCode::Conflict,
+                ..
+            }
+        ));
+        assert!(daemon.shared.exposures.lock().await.contains("1234-ABCD"));
+    }
+
+    #[test]
+    fn select_eject_target_enforces_diskseq_and_staging_checks() {
+        let tracked = TrackedVolume {
+            what: "/dev/disk/by-diskseq/9-part1".to_owned(),
+            usbguard_id: Some(7),
+        };
+        // Active RO mount with matching diskseq keeps tracked usbguard id.
+        assert_eq!(
+            select_eject_target(true, Some("/dev/disk/by-diskseq/9-part1"), Some(&tracked)).ok(),
+            Some(EjectTarget::Mounted {
+                what: "/dev/disk/by-diskseq/9-part1".to_owned(),
+                tracked_usbguard_id: Some(7),
+            })
+        );
+        // Active RO mount whose diskseq differs drops stale tracked usbguard id.
+        assert_eq!(
+            select_eject_target(true, Some("/dev/disk/by-diskseq/10-part1"), Some(&tracked)).ok(),
+            Some(EjectTarget::Mounted {
+                what: "/dev/disk/by-diskseq/10-part1".to_owned(),
+                tracked_usbguard_id: None,
+            })
+        );
+        // Active RO bind of a staging mount is refused as an active exposure.
+        assert!(matches!(
+            select_eject_target(true, Some("/run/pyxis/staging/1234-ABCD"), Some(&tracked)),
+            Err(error) if matches!(error.code, ErrorCode::Conflict)
+        ));
+        // Active mount with non-diskseq or missing source is refused.
+        assert!(matches!(
+            select_eject_target(true, Some("/dev/sda1"), None),
+            Err(error) if matches!(error.code, ErrorCode::Conflict)
+        ));
+        assert!(matches!(
+            select_eject_target(true, None, Some(&tracked)),
+            Err(error) if matches!(error.code, ErrorCode::Conflict)
+        ));
+        // Inactive mount with tracked volume (e.g. after vault_release) uses tracked diskseq.
+        assert_eq!(
+            select_eject_target(false, None, Some(&tracked)).ok(),
+            Some(EjectTarget::UnmountedTracked(tracked))
+        );
+        // Inactive mount with no tracked volume is an idempotent no-op.
+        assert_eq!(
+            select_eject_target(false, None, None).ok(),
+            Some(EjectTarget::Nothing)
+        );
+    }
+
+    #[test]
+    fn verify_usbguard_id_catches_device_swap() {
+        assert_eq!(verify_usbguard_id(Some(7), Some(7)).ok(), Some(Some(7)));
+        assert_eq!(verify_usbguard_id(None, Some(7)).ok(), Some(Some(7)));
+        assert_eq!(verify_usbguard_id(Some(7), None).ok(), Some(None));
+        assert_eq!(verify_usbguard_id(None, None).ok(), Some(None));
+        assert!(matches!(
+            verify_usbguard_id(Some(7), Some(8)),
+            Err(error) if matches!(error.code, ErrorCode::Conflict)
         ));
     }
 
