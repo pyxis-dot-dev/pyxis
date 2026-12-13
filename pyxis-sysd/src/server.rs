@@ -17,9 +17,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     boot,
-    devices::{self, TrackedVolume},
+    devices::{self, TrackedVolume, UsbIdentity},
     error::{Error, ErrorCode, Result},
-    exposure::{self, ExposureUnits},
+    exposure::{self, ActiveExposure, ExposureUnits},
     ipc::{PanicFailure, Request, Response},
     lockdown, peer, phrase,
     session::Session,
@@ -47,10 +47,10 @@ struct Shared {
     session: Mutex<Session>,
     /// Serializes panic locks: a second request waits for the first to finish.
     panic: Arc<Mutex<()>>,
-    /// UUIDs of the volumes with a live `LAW-03.4` exposure. An entry is
+    /// Live `LAW-03.4` exposures, keyed by validated volume UUID. An entry is
     /// removed before sysd itself ends the exposure, so its watcher can tell
     /// a release from a pulled device.
-    exposures: Mutex<HashSet<String>>,
+    exposures: Mutex<HashMap<String, ActiveExposure>>,
     /// Authoritative `by-diskseq` and usbguard identity of volumes mounted or
     /// exposed by this daemon, keyed by validated UUID (L9, M8).
     volumes: Mutex<HashMap<String, TrackedVolume>>,
@@ -59,6 +59,10 @@ struct Shared {
     /// of the same volume is being built on (or the other way round). Panic
     /// lock does not take it: it must never wait behind a slow mount.
     mounts: Mutex<()>,
+    /// F9: USB identities of boot-only pyxisOS media detected at daemon
+    /// startup. Preserved across panic locks; empty if the stick was already
+    /// blocked on startup (e.g. after an M6 restart).
+    boot_media: HashSet<UsbIdentity>,
 }
 
 impl Shared {
@@ -67,12 +71,21 @@ impl Shared {
     /// dropped connection (the UI is killed in step 2) cannot cancel them.
     async fn panic_lock(&self) -> Vec<PanicFailure> {
         self.session.lock().await.lock();
-        self.exposures.lock().await.clear();
-        self.volumes.lock().await.clear();
+        let exposed_uuids: HashSet<String> = self
+            .exposures
+            .lock()
+            .await
+            .drain()
+            .map(|(uuid, _)| uuid)
+            .collect();
+        let mut volumes = self.volumes.lock().await;
+        let exposed_whats = collect_exposed_whats(&exposed_uuids, &volumes);
+        volumes.clear();
+        drop(volumes);
         let panic = self.panic.clone();
         let task = tokio::spawn(async move {
             let _serialized = panic.lock().await;
-            lockdown::system_lockdown().await
+            lockdown::system_lockdown(exposed_whats).await
         });
         task.await.unwrap_or_else(|_| {
             vec![PanicFailure {
@@ -86,9 +99,19 @@ impl Shared {
     /// locked even if an unmount fails.
     async fn lock_session(&self) {
         self.session.lock().await.lock();
-        let uuids: Vec<String> = self.exposures.lock().await.drain().collect();
-        for uuid in uuids {
-            if exposure::release(&uuid).await.is_err() {
+        let exposures: Vec<(String, ActiveExposure)> =
+            self.exposures.lock().await.drain().collect();
+        for (uuid, active) in exposures {
+            let tracked_what = self
+                .volumes
+                .lock()
+                .await
+                .get(&uuid)
+                .map(|record| record.what.clone());
+            if exposure::release(&uuid, &active, tracked_what.as_deref())
+                .await
+                .is_err()
+            {
                 eprintln!("pyxis-sysd: a vault exposure did not end on lock");
             }
         }
@@ -100,14 +123,14 @@ impl Shared {
 async fn watch_exposure(shared: Arc<Shared>, uuid: String) {
     loop {
         tokio::time::sleep(EXPOSURE_WATCH_INTERVAL).await;
-        if !shared.exposures.lock().await.contains(&uuid) {
+        if !shared.exposures.lock().await.contains_key(&uuid) {
             return;
         }
         // A D-Bus hiccup is not a removal; check again next round.
         if !matches!(exposure::is_active(&uuid).await, Ok(false)) {
             continue;
         }
-        if shared.exposures.lock().await.remove(&uuid) {
+        if shared.exposures.lock().await.remove(&uuid).is_some() {
             eprintln!("pyxis-sysd: a vault device was removed; panic lock");
             let failures = shared.panic_lock().await;
             if !failures.is_empty() {
@@ -123,14 +146,20 @@ struct Daemon {
 }
 
 impl Daemon {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_boot_media(HashSet::new())
+    }
+
+    fn with_boot_media(boot_media: HashSet<UsbIdentity>) -> Self {
         Self {
             shared: Arc::new(Shared {
                 session: Mutex::new(Session::new()),
                 panic: Arc::new(Mutex::new(())),
-                exposures: Mutex::new(HashSet::new()),
+                exposures: Mutex::new(HashMap::new()),
                 volumes: Mutex::new(HashMap::new()),
                 mounts: Mutex::new(()),
+                boot_media,
             }),
         }
     }
@@ -145,21 +174,21 @@ impl Daemon {
         if !self.shared.session.lock().await.unlocked() {
             return Err(locked());
         }
-        let (exposed, tracked) = exposure::expose(device, directory, create).await?;
+        let (exposed, tracked, active) = exposure::expose(device, directory, create).await?;
         // The session may have been locked while the mounts were made:
         // decide under the session lock, so a lock either sees this exposure
         // or this check sees the lock.
         let session = self.shared.session.lock().await;
         if !session.unlocked() {
             drop(session);
-            let _ = exposure::release(&exposed.uuid).await;
+            let _ = exposure::release(&exposed.uuid, &active, Some(&tracked.what)).await;
             return Err(locked());
         }
         self.shared
             .exposures
             .lock()
             .await
-            .insert(exposed.uuid.clone());
+            .insert(exposed.uuid.clone(), active);
         self.shared
             .volumes
             .lock()
@@ -184,7 +213,7 @@ impl Daemon {
             return Err(Error::invalid("invalid volume UUID"));
         }
         let units = ExposureUnits::for_uuid(&uuid)?;
-        if self.shared.exposures.lock().await.contains(&uuid) {
+        if self.shared.exposures.lock().await.contains_key(&uuid) {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "a vault exposure is active on this volume",
@@ -231,6 +260,7 @@ impl Daemon {
         // L9: re-validate the authoritative `by-diskseq` path against the live
         // removable device before stopping mounts or resolving usbguard.
         let live = devices::inspect_mounted_diskseq(what.clone(), uuid.clone()).await?;
+        let live_present = live.is_some();
         let mut usb_target: Option<(u32, u64, String)> = None;
         if let Some(live_info) = live
             && let Some(usb_info) = live_info.usb
@@ -254,10 +284,15 @@ impl Daemon {
             devices::remove_mount_point(uuid.clone()).await;
             unmounted = true;
         }
+        // M8: ensure the ejected volume is back to read-only at kernel level
+        // before usbguard runs (also covers sibling-mount and non-USB cases).
+        if live_present {
+            let _ = devices::restore_volume_read_only(&systemd, &what).await;
+        }
 
         let mut usb_blocked = false;
         if let Some((usbguard_id, diskseq, usb_port)) = usb_target {
-            if self.shared.exposures.lock().await.contains(&uuid) {
+            if self.shared.exposures.lock().await.contains_key(&uuid) {
                 return Err(Error::new(
                     ErrorCode::Conflict,
                     "a vault exposure is active on this volume",
@@ -280,7 +315,7 @@ impl Daemon {
         if !self.shared.session.lock().await.unlocked() {
             return Err(Error::new(ErrorCode::Locked, "the session is locked"));
         }
-        if !self.shared.exposures.lock().await.contains(uuid) {
+        if !self.shared.exposures.lock().await.contains_key(uuid) {
             return Err(Error::new(
                 ErrorCode::NotFound,
                 "no vault exposure for this volume",
@@ -339,7 +374,7 @@ impl Daemon {
             }
             Request::PhraseSave { uuid, phrase } => self.phrase_save(uuid, phrase).await,
             Request::UsbStorageList => Ok(Response::UsbStorage {
-                devices: usb::list_storage().await?,
+                devices: usb::list_storage(&self.shared.boot_media).await?,
             }),
             Request::UsbStorageAllow { id } => {
                 usb::allow_storage(id).await?;
@@ -372,13 +407,20 @@ impl Daemon {
             }
             Request::VaultRelease { uuid } => {
                 let _serialized = self.shared.mounts.lock().await;
-                if !self.shared.exposures.lock().await.remove(&uuid) {
+                let Some(active) = self.shared.exposures.lock().await.remove(&uuid) else {
                     return Err(Error::new(
                         ErrorCode::NotFound,
                         "no vault exposure for this volume",
                     ));
-                }
-                exposure::release(&uuid).await?;
+                };
+                let tracked_what = self
+                    .shared
+                    .volumes
+                    .lock()
+                    .await
+                    .get(&uuid)
+                    .map(|record| record.what.clone());
+                exposure::release(&uuid, &active, tracked_what.as_deref()).await?;
                 Ok(Response::Ok)
             }
             Request::PanicLock => Ok(Response::PanicLocked {
@@ -386,6 +428,26 @@ impl Daemon {
             }),
         }
     }
+}
+
+/// Collect deduplicated, validated `by-diskseq` paths for every UUID in
+/// `exposures`, so panic lock can restore `BLKROSET` read-only best-effort
+/// without holding any map lock or blocking lockdown.
+fn collect_exposed_whats(
+    exposures: &HashSet<String>,
+    volumes: &HashMap<String, TrackedVolume>,
+) -> Vec<String> {
+    let mut whats = Vec::new();
+    for uuid in exposures {
+        if let Some(record) = volumes.get(uuid)
+            && devices::parse_diskseq_what(&record.what).is_some()
+            && !whats.contains(&record.what)
+        {
+            whats.push(record.what.clone());
+        }
+    }
+    whats.sort();
+    whats
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -515,6 +577,7 @@ pub(crate) struct Server {
 
 impl Server {
     pub(crate) async fn bind() -> Result<Self> {
+        let boot_media = devices::detect_boot_media().await;
         prepare_socket().await?;
         let listener = UnixListener::bind(SOCKET_PATH)
             .map_err(|_| Error::io("cannot bind pyxis-sysd socket"))?;
@@ -526,7 +589,7 @@ impl Server {
             .as_raw();
         Ok(Self {
             listener,
-            daemon: Arc::new(Daemon::new()),
+            daemon: Arc::new(Daemon::with_boot_media(boot_media)),
             ui_uid,
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         })
@@ -750,7 +813,11 @@ async fn handle_connection(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::Arc,
+        time::Duration,
+    };
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -762,12 +829,14 @@ mod tests {
     use crate::{
         devices::TrackedVolume,
         error::ErrorCode,
+        exposure::ActiveExposure,
         ipc::{Request, Response},
     };
 
     use super::{
-        Daemon, EjectTarget, MAX_REQUEST_BYTES, ReadLine, handle_connection, read_request_line,
-        select_eject_target, serve_authorized, try_acquire_connection, verify_usbguard_id,
+        Daemon, EjectTarget, MAX_REQUEST_BYTES, ReadLine, collect_exposed_whats, handle_connection,
+        read_request_line, select_eject_target, serve_authorized, try_acquire_connection,
+        verify_usbguard_id,
     };
 
     async fn read_line(stream: &mut UnixStream) -> Option<String> {
@@ -892,7 +961,7 @@ mod tests {
             .exposures
             .lock()
             .await
-            .insert("1234-ABCD".to_owned());
+            .insert("1234-ABCD".to_owned(), ActiveExposure::existing());
         assert!(matches!(
             daemon
                 .dispatch(Request::DeviceEject {
@@ -904,7 +973,14 @@ mod tests {
                 ..
             }
         ));
-        assert!(daemon.shared.exposures.lock().await.contains("1234-ABCD"));
+        assert!(
+            daemon
+                .shared
+                .exposures
+                .lock()
+                .await
+                .contains_key("1234-ABCD")
+        );
     }
 
     #[test]
@@ -1140,5 +1216,60 @@ mod tests {
         let too_large = read_request_line(&mut oversized_slice, &mut pending, &mut chunk).await;
         assert!(matches!(too_large, Ok(ReadLine::TooLarge)));
         assert_eq!(pending.capacity(), MAX_REQUEST_BYTES);
+    }
+
+    #[test]
+    fn collect_exposed_whats_returns_only_valid_exposed_diskseq_paths() {
+        let mut exposures = HashSet::new();
+        exposures.insert("uuid-a".to_owned());
+        exposures.insert("uuid-b".to_owned());
+        exposures.insert("uuid-dup".to_owned());
+        exposures.insert("uuid-bad".to_owned());
+        exposures.insert("uuid-missing".to_owned());
+
+        let mut volumes = HashMap::new();
+        volumes.insert(
+            "uuid-a".to_owned(),
+            TrackedVolume {
+                what: "/dev/disk/by-diskseq/9-part1".to_owned(),
+                usbguard_id: Some(7),
+            },
+        );
+        volumes.insert(
+            "uuid-b".to_owned(),
+            TrackedVolume {
+                what: "/dev/disk/by-diskseq/12".to_owned(),
+                usbguard_id: None,
+            },
+        );
+        volumes.insert(
+            "uuid-dup".to_owned(),
+            TrackedVolume {
+                what: "/dev/disk/by-diskseq/9-part1".to_owned(),
+                usbguard_id: Some(7),
+            },
+        );
+        volumes.insert(
+            "uuid-bad".to_owned(),
+            TrackedVolume {
+                what: "/dev/sdb1".to_owned(),
+                usbguard_id: None,
+            },
+        );
+        volumes.insert(
+            "uuid-ro-only".to_owned(),
+            TrackedVolume {
+                what: "/dev/disk/by-diskseq/15-part1".to_owned(),
+                usbguard_id: None,
+            },
+        );
+
+        assert_eq!(
+            collect_exposed_whats(&exposures, &volumes),
+            vec![
+                "/dev/disk/by-diskseq/12".to_owned(),
+                "/dev/disk/by-diskseq/9-part1".to_owned(),
+            ]
+        );
     }
 }

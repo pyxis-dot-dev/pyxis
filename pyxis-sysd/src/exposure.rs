@@ -28,13 +28,14 @@ use nix::{
 
 use crate::{
     devices::{
-        MOUNT_ROOT, MOUNT_TIMEOUT, TrackedVolume, UsbIdentity, prepare_mount_root, prepare_target,
-        rw_filesystem_policy, validate_volume,
+        MOUNT_ROOT, MOUNT_TIMEOUT, TrackedVolume, UsbIdentity, mount_source_diskseq,
+        parse_diskseq_what, prepare_mount_root, prepare_target, restore_volume_read_only,
+        rw_filesystem_policy, set_volume_access, valid_component, validate_volume,
     },
     error::{Error, ErrorCode, Result},
     ipc::VaultExposure,
     phrase::valid_vault_directory,
-    systemd::{Systemd, TransientMount, UnitState, unit_name_from_path},
+    systemd::{BlockAccess, Systemd, TransientMount, UnitState, unit_name_from_path},
     usb,
 };
 
@@ -61,7 +62,52 @@ pub(crate) fn is_staging_path(path: &str) -> bool {
             .is_some_and(|byte| *byte == b'/')
 }
 
-/// The three mount units of one exposure, innermost first.
+/// Per-exposure state retained by the daemon while a `LAW-03.4` exposure is
+/// live.
+///
+/// Only a directory that this `pyxis-sysd` process created with `create: true`
+/// is recorded here, so `vault_release` or `session_lock` can `rmdir` it if it
+/// is still empty. Pre-existing directories (`create: false`) store `None` and
+/// are never removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActiveExposure {
+    created_directory: Option<String>,
+}
+
+impl ActiveExposure {
+    pub(crate) fn existing() -> Self {
+        Self {
+            created_directory: None,
+        }
+    }
+
+    fn created(directory: String) -> Self {
+        Self {
+            created_directory: Some(directory),
+        }
+    }
+}
+
+/// Outcome of trying to remove an empty vault directory created by this
+/// exposure.
+#[derive(Debug, PartialEq, Eq)]
+enum CreatedDirCleanup {
+    /// The exposure used a pre-existing directory; nothing to remove.
+    NotCreated,
+    /// The created directory was still empty and was removed.
+    Removed,
+    /// The created directory is non-empty (`ENOTEMPTY`/`EEXIST`); kept.
+    KeptNonEmpty,
+    /// The created directory is already absent (`ENOENT`).
+    AlreadyGone,
+    /// Refused to remove: invalid name, or staging root / target is a symlink
+    /// or not a real directory.
+    SkippedUnsafe,
+    /// Metadata inspection or `rmdir` failed with another I/O error.
+    Failed,
+}
+
+/// The three mount units of one exposure.
 pub(crate) struct ExposureUnits {
     pub(crate) vault: String,
     pub(crate) read_only: String,
@@ -75,10 +121,6 @@ impl ExposureUnits {
             read_only: unit_name_from_path(&format!("{MOUNT_ROOT}/{uuid}"), ".mount")?,
             staging: unit_name_from_path(&format!("{STAGING_ROOT}/{uuid}"), ".mount")?,
         })
-    }
-
-    fn innermost_first(&self) -> [&str; 3] {
-        [&self.vault, &self.read_only, &self.staging]
     }
 }
 
@@ -249,13 +291,116 @@ async fn start(systemd: &Systemd, mount: &TransientMount<'_>) -> Result<()> {
     }
 }
 
+/// Best-effort removal of an empty directory that this `pyxis-sysd` process
+/// created during `vault_expose { create: true }`.
+///
+/// Operates relative to `staging_root` using the single-component validated
+/// directory name, re-checks `symlink_metadata` so symlinks are never followed
+/// or removed, and uses plain `rmdir` (`fs::remove_dir`, never recursive) so
+/// any non-empty directory is kept untouched.
+fn remove_empty_created_dir_blocking(
+    staging_root: &Path,
+    active: &ActiveExposure,
+) -> CreatedDirCleanup {
+    let Some(directory) = active.created_directory.as_deref() else {
+        return CreatedDirCleanup::NotCreated;
+    };
+    if !valid_vault_directory(directory) {
+        return CreatedDirCleanup::SkippedUnsafe;
+    }
+    let root_metadata = match fs::symlink_metadata(staging_root) {
+        Ok(metadata) => metadata,
+        Err(_) => return CreatedDirCleanup::Failed,
+    };
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        return CreatedDirCleanup::SkippedUnsafe;
+    }
+
+    let target = staging_root.join(directory);
+    let metadata = match fs::symlink_metadata(&target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return CreatedDirCleanup::AlreadyGone;
+        }
+        Err(_) => return CreatedDirCleanup::Failed,
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return CreatedDirCleanup::SkippedUnsafe;
+    }
+
+    match fs::remove_dir(&target) {
+        Ok(()) => CreatedDirCleanup::Removed,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
+            ) =>
+        {
+            CreatedDirCleanup::KeptNonEmpty
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => CreatedDirCleanup::AlreadyGone,
+        Err(_) => CreatedDirCleanup::Failed,
+    }
+}
+
+/// Stop an exposure's mounts innermost first. If this exposure created the
+/// vault directory (`create: true`), try a non-recursive `rmdir` after the
+/// vault bind (and read-only bind) have stopped and while the read-write
+/// staging mount is still active. Any failure to remove the directory is
+/// logged with a static message (never the folder name, `LAW-07.1`) and never
+/// fails the teardown.
+async fn teardown(
+    systemd: &Systemd,
+    uuid: &str,
+    units: &ExposureUnits,
+    active: &ActiveExposure,
+) -> bool {
+    let vault_stopped = stop_units(systemd, &[&units.vault]).await;
+    let read_only_stopped = stop_units(systemd, &[&units.read_only]).await;
+
+    if vault_stopped
+        && active.created_directory.is_some()
+        && valid_component(uuid, 64)
+        && matches!(
+            systemd.unit_state(&units.staging).await,
+            Ok(UnitState::Active)
+        )
+    {
+        let staging = Path::new(STAGING_ROOT).join(uuid);
+        let active = active.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            remove_empty_created_dir_blocking(&staging, &active)
+        })
+        .await;
+        match outcome {
+            Ok(
+                CreatedDirCleanup::NotCreated
+                | CreatedDirCleanup::Removed
+                | CreatedDirCleanup::KeptNonEmpty
+                | CreatedDirCleanup::AlreadyGone,
+            ) => {}
+            Ok(CreatedDirCleanup::SkippedUnsafe) => {
+                eprintln!(
+                    "pyxis-sysd: skipped removing created vault directory (not a real directory)"
+                );
+            }
+            Ok(CreatedDirCleanup::Failed) | Err(_) => {
+                eprintln!("pyxis-sysd: could not remove empty created vault directory");
+            }
+        }
+    }
+
+    let staging_stopped = stop_units(systemd, &[&units.staging]).await;
+    vault_stopped && read_only_stopped && staging_stopped
+}
+
 /// Expose `directory` of the volume on `requested` read-write
 /// (`LAW-03.4`). The caller checks that a session is unlocked.
 pub(crate) async fn expose(
     requested: String,
     directory: String,
     create: bool,
-) -> Result<(VaultExposure, TrackedVolume)> {
+) -> Result<(VaultExposure, TrackedVolume, ActiveExposure)> {
     let plan = {
         let directory = directory.clone();
         tokio::task::spawn_blocking(move || plan_blocking(&requested, &directory))
@@ -282,9 +427,27 @@ pub(crate) async fn expose(
     let plan = tokio::task::spawn_blocking(move || prepare_points_blocking(&plan).map(|()| plan))
         .await
         .map_err(|_| Error::io("vault exposure task failed"))??;
-    let result = mount_all(&systemd, &plan, &units, &directory, create).await;
+    // M8: clear BLKROSET only for this validated LAW-03.4 staging mount.
+    // Fails closed: if clearing read-only fails, refuse the exposure.
+    set_volume_access(&systemd, &plan.what, BlockAccess::ReadWrite).await?;
+    let mut created_dir = false;
+    let result = mount_all(
+        &systemd,
+        &plan,
+        &units,
+        &directory,
+        create,
+        &mut created_dir,
+    )
+    .await;
+    let active = if created_dir {
+        ActiveExposure::created(directory.clone())
+    } else {
+        ActiveExposure::existing()
+    };
     if result.is_err() {
-        stop_units(&systemd, &units.innermost_first()).await;
+        teardown(&systemd, &plan.uuid, &units, &active).await;
+        let _ = restore_volume_read_only(&systemd, &plan.what).await;
     }
     result?;
     let usbguard_id = match &plan.usb {
@@ -304,7 +467,7 @@ pub(crate) async fn expose(
         directory,
         mount_point: plan.vault,
     };
-    Ok((exposure, tracked))
+    Ok((exposure, tracked, active))
 }
 
 async fn mount_all(
@@ -313,6 +476,7 @@ async fn mount_all(
     units: &ExposureUnits,
     directory: &str,
     create: bool,
+    created_directory: &mut bool,
 ) -> Result<()> {
     start(
         systemd,
@@ -332,6 +496,9 @@ async fn mount_all(
         tokio::task::spawn_blocking(move || check_directory_blocking(&staging, &directory, create))
             .await
             .map_err(|_| Error::io("vault directory check failed"))??;
+        if create {
+            *created_directory = true;
+        }
     }
     start(
         systemd,
@@ -360,19 +527,44 @@ async fn mount_all(
     .await
 }
 
-/// End the exposure of `uuid`: unmount the vault bind, the read-only bind and
-/// the staging mount. The volume is left unmounted.
-pub(crate) async fn release(uuid: &str) -> Result<()> {
+/// Pick the authoritative `by-diskseq` path to re-lock read-only when an
+/// exposure ends: prefer the live staging unit's `What`, falling back to the
+/// daemon's tracked record if the staging unit was already stopped.
+fn select_release_what(staging_what: Option<&str>, tracked_what: Option<&str>) -> Option<String> {
+    staging_what
+        .filter(|what| parse_diskseq_what(what).is_some())
+        .or_else(|| tracked_what.filter(|what| parse_diskseq_what(what).is_some()))
+        .map(str::to_owned)
+}
+
+/// End the exposure of `uuid`: unmount the vault bind and the read-only bind,
+/// remove the created vault directory if it is still empty while staging is
+/// mounted, then unmount the staging mount and restore `BLKROSET` read-only
+/// on the block volume (M8). The volume is left unmounted.
+pub(crate) async fn release(
+    uuid: &str,
+    active: &ActiveExposure,
+    tracked_what: Option<&str>,
+) -> Result<()> {
     let units = ExposureUnits::for_uuid(uuid)?;
     let systemd = Systemd::connect().await?;
-    if stop_units(&systemd, &units.innermost_first()).await {
-        Ok(())
-    } else {
-        Err(Error::new(
+    let staging_what = match systemd.mount_what(&units.staging).await.ok().flatten() {
+        Some(what) => mount_source_diskseq(what).await.ok().flatten(),
+        None => None,
+    };
+    let what = select_release_what(staging_what.as_deref(), tracked_what);
+    let stopped = teardown(&systemd, uuid, &units, active).await;
+    let restored = match what {
+        Some(what) => restore_volume_read_only(&systemd, &what).await,
+        None => Ok(()),
+    };
+    if !stopped {
+        return Err(Error::new(
             ErrorCode::Mount,
             "a vault exposure mount did not stop",
-        ))
+        ));
     }
+    restored
 }
 
 /// True while the vault bind of `uuid` is mounted.
@@ -384,10 +576,28 @@ pub(crate) async fn is_active(uuid: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ExposureUnits, READ_ONLY_BIND_MOUNT_OPTIONS, STAGING_MOUNT_OPTIONS,
-        VAULT_BIND_MOUNT_OPTIONS, is_staging_path,
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
     };
+
+    use super::{
+        ActiveExposure, CreatedDirCleanup, ExposureUnits, READ_ONLY_BIND_MOUNT_OPTIONS,
+        STAGING_MOUNT_OPTIONS, VAULT_BIND_MOUNT_OPTIONS, is_staging_path,
+        remove_empty_created_dir_blocking, select_release_what,
+    };
+
+    fn unique_temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "pyxis-sysd-exposure-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(path)
+    }
 
     #[test]
     fn every_exposure_mount_is_inert() {
@@ -419,5 +629,167 @@ mod tests {
         assert!(!is_staging_path("/run/pyxis/staging"));
         assert!(!is_staging_path("/run/pyxis/staging-other/1234"));
         assert!(!is_staging_path("/dev/disk/by-diskseq/9-part1"));
+    }
+
+    #[test]
+    fn empty_created_folder_is_removed() -> Result<(), std::io::Error> {
+        let staging = unique_temp_dir("empty-created")?;
+        let vault = staging.join("NewVault");
+        fs::create_dir(&vault)?;
+
+        let outcome = remove_empty_created_dir_blocking(
+            &staging,
+            &ActiveExposure::created("NewVault".to_owned()),
+        );
+        assert_eq!(outcome, CreatedDirCleanup::Removed);
+        assert!(!vault.exists());
+        assert!(staging.exists());
+
+        let _ = fs::remove_dir_all(&staging);
+        Ok(())
+    }
+
+    #[test]
+    fn non_empty_created_folder_is_kept() -> Result<(), std::io::Error> {
+        let staging = unique_temp_dir("non-empty")?;
+
+        // Directory with a file inside is kept.
+        let with_file = staging.join("WithFile");
+        fs::create_dir(&with_file)?;
+        fs::write(with_file.join("vault.pxh"), b"PYXH")?;
+        let outcome = remove_empty_created_dir_blocking(
+            &staging,
+            &ActiveExposure::created("WithFile".to_owned()),
+        );
+        assert_eq!(outcome, CreatedDirCleanup::KeptNonEmpty);
+        assert!(with_file.is_dir());
+        assert!(with_file.join("vault.pxh").is_file());
+
+        // Directory with an empty subdirectory is also kept (never recursive).
+        let with_subdir = staging.join("WithSubdir");
+        fs::create_dir_all(with_subdir.join("nested"))?;
+        let outcome = remove_empty_created_dir_blocking(
+            &staging,
+            &ActiveExposure::created("WithSubdir".to_owned()),
+        );
+        assert_eq!(outcome, CreatedDirCleanup::KeptNonEmpty);
+        assert!(with_subdir.join("nested").is_dir());
+
+        let _ = fs::remove_dir_all(&staging);
+        Ok(())
+    }
+
+    #[test]
+    fn preexisting_folder_is_never_removed_even_when_empty() -> Result<(), std::io::Error> {
+        let staging = unique_temp_dir("preexisting")?;
+        let vault = staging.join("ExistingVault");
+        fs::create_dir(&vault)?;
+
+        let outcome = remove_empty_created_dir_blocking(&staging, &ActiveExposure::existing());
+        assert_eq!(outcome, CreatedDirCleanup::NotCreated);
+        assert!(vault.is_dir());
+
+        let _ = fs::remove_dir_all(&staging);
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_in_place_of_folder_is_kept_and_not_followed() -> Result<(), std::io::Error> {
+        let root = unique_temp_dir("symlink")?;
+        let staging = root.join("staging");
+        let outside = root.join("outside-empty");
+        fs::create_dir(&staging)?;
+        fs::create_dir(&outside)?;
+
+        let link = staging.join("VaultLink");
+        std::os::unix::fs::symlink(&outside, &link)?;
+
+        let outcome = remove_empty_created_dir_blocking(
+            &staging,
+            &ActiveExposure::created("VaultLink".to_owned()),
+        );
+        assert_eq!(outcome, CreatedDirCleanup::SkippedUnsafe);
+        assert!(
+            fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()),
+            "symlink itself must remain untouched"
+        );
+        assert!(outside.is_dir(), "symlink target must not be removed");
+
+        // Regular file in place of the folder is likewise untouched.
+        let file = staging.join("RegularFile");
+        fs::write(&file, b"data")?;
+        let outcome = remove_empty_created_dir_blocking(
+            &staging,
+            &ActiveExposure::created("RegularFile".to_owned()),
+        );
+        assert_eq!(outcome, CreatedDirCleanup::SkippedUnsafe);
+        assert!(file.is_file());
+
+        // Symlink as staging root is also refused and never followed.
+        let staging_link = root.join("staging-link");
+        let real_dir = root.join("real-staging");
+        fs::create_dir_all(real_dir.join("InnerEmpty"))?;
+        std::os::unix::fs::symlink(&real_dir, &staging_link)?;
+        let outcome = remove_empty_created_dir_blocking(
+            &staging_link,
+            &ActiveExposure::created("InnerEmpty".to_owned()),
+        );
+        assert_eq!(outcome, CreatedDirCleanup::SkippedUnsafe);
+        assert!(real_dir.join("InnerEmpty").is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_names_and_missing_dirs_are_handled_safely() -> Result<(), std::io::Error> {
+        let root = unique_temp_dir("edge-cases")?;
+        let staging = root.join("staging");
+        let sibling = root.join("sibling-empty");
+        fs::create_dir(&staging)?;
+        fs::create_dir(&sibling)?;
+
+        for bad in ["", ".", "..", "../sibling-empty", "a/b", "a\\b"] {
+            let outcome = remove_empty_created_dir_blocking(
+                &staging,
+                &ActiveExposure::created(bad.to_owned()),
+            );
+            assert_eq!(outcome, CreatedDirCleanup::SkippedUnsafe, "{bad}");
+        }
+        assert!(sibling.is_dir());
+
+        let missing = remove_empty_created_dir_blocking(
+            &staging,
+            &ActiveExposure::created("AlreadyRemoved".to_owned()),
+        );
+        assert_eq!(missing, CreatedDirCleanup::AlreadyGone);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn release_what_prefers_validated_staging_then_tracked() {
+        assert_eq!(
+            select_release_what(
+                Some("/dev/disk/by-diskseq/9-part1"),
+                Some("/dev/disk/by-diskseq/8-part1")
+            )
+            .as_deref(),
+            Some("/dev/disk/by-diskseq/9-part1")
+        );
+        assert_eq!(
+            select_release_what(None, Some("/dev/disk/by-diskseq/8-part1")).as_deref(),
+            Some("/dev/disk/by-diskseq/8-part1")
+        );
+        assert_eq!(
+            select_release_what(Some("/dev/sdb1"), Some("/dev/disk/by-diskseq/8-part1")).as_deref(),
+            Some("/dev/disk/by-diskseq/8-part1")
+        );
+        assert_eq!(
+            select_release_what(Some("/run/pyxis/staging/1234"), Some("/dev/sdb1")),
+            None
+        );
+        assert_eq!(select_release_what(None, None), None);
     }
 }

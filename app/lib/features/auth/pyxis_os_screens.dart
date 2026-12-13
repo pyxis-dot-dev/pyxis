@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/auth/pyxis_os_import_screen.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 import 'package:pyxis/platform/pyxis_os_sticks.dart';
 
@@ -11,9 +12,22 @@ import 'package:pyxis/platform/pyxis_os_sticks.dart';
 /// allows one (LAW-03.7); its volumes are mounted read-only (LAW-03.3) and
 /// the vault folders on them are listed.
 class PyxisOsSticksPanel extends StatefulWidget {
-  const PyxisOsSticksPanel({super.key, required this.controller});
+  const PyxisOsSticksPanel({
+    super.key,
+    required this.controller,
+    this.loadSticks = listSticks,
+    this.allowStickFn = allowStick,
+    this.loadVolumes = findVolumes,
+  });
 
   final PyxisAppController controller;
+  final Future<List<PyxisOsStick>> Function() loadSticks;
+  final Future<void> Function(int id) allowStickFn;
+  final Future<List<PyxisOsVolume>> Function({
+    Duration wait,
+    Set<String> known,
+  })
+  loadVolumes;
 
   @override
   State<PyxisOsSticksPanel> createState() => _PyxisOsSticksPanelState();
@@ -75,9 +89,9 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
   }
 
   Future<void> _refresh() => _run(() async {
-    final sticks = await listSticks();
+    final sticks = await widget.loadSticks();
     final volumes = sticks.any((s) => s.allowed)
-        ? await findVolumes(wait: Duration.zero)
+        ? await widget.loadVolumes(wait: Duration.zero)
         : const <PyxisOsVolume>[];
     if (!mounted) return;
     setState(() {
@@ -88,9 +102,9 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
 
   Future<void> _allow(PyxisOsStick stick) => _run(() async {
     final known = {for (final volume in _volumes) volume.uuid};
-    await allowStick(stick.id);
-    final volumes = await findVolumes(known: known);
-    final sticks = await listSticks();
+    await widget.allowStickFn(stick.id);
+    final volumes = await widget.loadVolumes(known: known);
+    final sticks = await widget.loadSticks();
     if (!mounted) return;
     setState(() {
       _sticks = sticks;
@@ -144,7 +158,9 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
     final p = PyxisPalette.of(context);
     final c = widget.controller;
     final busy = _working || c.busy;
-    final blocked = _sticks.where((s) => !s.allowed).toList();
+    final userSticks = _sticks.where((s) => !s.bootMedium).toList();
+    final hasBootMedium = _sticks.any((s) => s.bootMedium);
+    final blocked = userSticks.where((s) => !s.allowed).toList();
     final openable = _volumes
         .expand((volume) => volume.vaults)
         .where((vault) => vault.writable);
@@ -162,7 +178,7 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                for (final vault in volume.vaults)
+                for (final vault in volume.vaults) ...[
                   ListTile(
                     focusNode: identical(vault, firstVault) ? _nextStep : null,
                     leading: const PyxisIcon('lock', size: 18),
@@ -177,6 +193,13 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
                         ? null
                         : () => unawaited(c.openOsVault(vault)),
                   ),
+                  PyxisOsImportButton(
+                    controller: c,
+                    source: vault,
+                    volumes: _volumes,
+                    busy: busy,
+                  ),
+                ],
                 if (volume.vaults.isEmpty)
                   Padding(
                     padding: const EdgeInsets.all(14),
@@ -215,13 +238,22 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
               ),
             ),
           ),
-        if (_sticks.isEmpty && !_working)
+        if (userSticks.isEmpty && !_working)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
               'Plug in the USB stick with your vault.',
               textAlign: TextAlign.center,
               style: TextStyle(color: p.muted, fontSize: 13),
+            ),
+          ),
+        if (hasBootMedium && !_working)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              'pyxisOS boot stick (no vaults)',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: p.muted, fontSize: 12),
             ),
           ),
         if (_message != null)

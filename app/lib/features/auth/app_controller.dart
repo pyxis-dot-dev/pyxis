@@ -12,6 +12,7 @@ import 'package:pyxis/media/media_cache.dart';
 import 'package:pyxis/media/media_session.dart';
 import 'package:pyxis/features/auth/idle_controller.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
+import 'package:pyxis/platform/pyxis_os_import.dart';
 import 'package:pyxis/platform/pyxis_os_sticks.dart';
 
 enum AppScreen { start, unlock, create, vault }
@@ -629,6 +630,190 @@ class PyxisAppController extends ChangeNotifier {
       throw const SysdError('not_found', 'No vault on a stick is open.');
     }
     await savePhrase(uuid, phrase);
+  }
+
+  /// F7 / LAW-03.4: import a vault from removable medium [source] (read-only
+  /// mount) into a new folder [targetName] on another writable removable
+  /// [targetVolume] by copying only ciphertext (`vault.pxh`, `vault.pxc`).
+  ///
+  /// Keeps the owner's F9 rule: [password] is verified against the read-only
+  /// copy first; on a wrong password nothing reaches `pyxis-sysd`.
+  ///
+  /// The optional [sourcePathOverride], [sysd], and [copyCiphertext] hooks are
+  /// for tests only and are ignored in release builds.
+  Future<bool> importOsVault({
+    required PyxisOsVault source,
+    required PyxisOsVolume targetVolume,
+    required String targetName,
+    required String password,
+    String? sourcePathOverride,
+    SysdCaller? sysd,
+    VaultCiphertextCopier? copyCiphertext,
+  }) async {
+    clearError();
+    final cleanName = targetName.trim();
+    if (!isValidVaultDirectoryName(cleanName)) {
+      error = PyxisUiError(
+        code: 'invalid-input',
+        message: 'Choose a valid vault folder name.',
+        hint: 'Use a single folder name without slashes or hidden control characters.',
+      );
+      notifyListeners();
+      return false;
+    }
+    if (!targetVolume.writable ||
+        targetVolume.uuid == source.uuid ||
+        targetVolume.device == source.device) {
+      error = PyxisUiError(
+        code: 'invalid-input',
+        message: 'Pick another writable USB stick (FAT32 or exFAT).',
+      );
+      notifyListeners();
+      return false;
+    }
+    if (password.isEmpty) {
+      error = PyxisUiError(
+        code: 'invalid-input',
+        message: 'Type the source vault password.',
+      );
+      notifyListeners();
+      return false;
+    }
+
+    _setBusy(true);
+    final callSysd = kReleaseMode ? sysdCall : (sysd ?? sysdCall);
+    final copier = kReleaseMode
+        ? copyVaultCiphertext
+        : (copyCiphertext ?? copyVaultCiphertext);
+    var sessionUnlocked = false;
+    var backendUnlocked = false;
+    String? exposedUuid;
+    String? writablePath;
+
+    try {
+      final sourcePath = kReleaseMode
+          ? source.readOnlyPath
+          : (sourcePathOverride ?? source.readOnlyPath);
+
+      // Step 1 (F9): verify password against the read-only copy on stick A.
+      // Nothing is written and nothing reaches sysd if this fails.
+      await backend.selectFolderPath(sourcePath);
+      await backend.verifyPasswordReadonly(password);
+
+      // Validate source files on stick A before unlocking the session or
+      // creating a folder on stick B.
+      final expectedHeader = await readRegularSourceHeader(sourcePath);
+
+      // Step 2: unlock session and expose the new target folder on stick B.
+      await callSysd({'op': 'session_unlock'});
+      sessionUnlocked = true;
+
+      final reply = await callSysd(
+        {
+          'op': 'vault_expose',
+          'device': targetVolume.device,
+          'directory': cleanName,
+          'create': true,
+        },
+        timeout: const Duration(seconds: 60),
+      );
+      final mountPoint = reply['mount_point'];
+      if (mountPoint is! String || mountPoint.isEmpty) {
+        throw const SysdError('invalid_reply', 'pyxisOS gave an invalid answer.');
+      }
+      exposedUuid = targetVolume.uuid;
+      writablePath = mountPoint;
+      osExposedUuid = targetVolume.uuid;
+      osVault = PyxisOsVault(
+        device: targetVolume.device,
+        uuid: targetVolume.uuid,
+        directory: cleanName,
+        filesystem: targetVolume.filesystem,
+      );
+      osPhrase = null;
+
+      // Step 3: copy ONLY ciphertext files (vault.pxh, vault.pxc) into the
+      // exposed folder on B, verify header byte-for-byte and copied sizes.
+      progress = const ProgressState(
+        label: 'Importing vault…',
+        done: 0,
+        total: 0,
+        cancellable: false,
+      );
+      notifyListeners();
+      await copier(
+        sourceDir: sourcePath,
+        destDir: mountPoint,
+        expectedHeader: expectedHeader,
+        onProgress: (done, total) {
+          progress = ProgressState(
+            label: 'Importing vault…',
+            done: done,
+            total: total,
+            cancellable: false,
+          );
+          notifyListeners();
+        },
+      );
+
+      // Step 4: open the imported vault on B with the already-derived key.
+      await backend.unlockVerified(mountPoint);
+      backendUnlocked = true;
+      await _enterUnlockedVault();
+      statusBanner =
+          'Vault imported to the other USB stick. Save a phrase for this PC in Settings if you use one.';
+      notifyListeners();
+      return true;
+    } catch (e) {
+      backend.forgetVerified();
+      if (backendUnlocked) {
+        try {
+          await backend.lock();
+        } catch (_) {}
+      }
+      // Remove partial contents BEFORE releasing the exposure, while the
+      // target folder is still mounted read-write.
+      if (writablePath != null) {
+        await cleanupImportedVaultContents(writablePath);
+      }
+      osExposedUuid = null;
+      osVault = null;
+      osPhrase = null;
+      if (exposedUuid != null) {
+        try {
+          await releaseVaultExposure(exposedUuid, call: callSysd);
+        } catch (_) {}
+      }
+      if (sessionUnlocked) {
+        try {
+          await callSysd(
+            {'op': 'session_lock'},
+            timeout: const Duration(seconds: 30),
+          );
+        } catch (_) {}
+      }
+      error = _importErrorToUi(e);
+      notifyListeners();
+      return false;
+    } finally {
+      progress = null;
+      _setBusy(false);
+    }
+  }
+
+  PyxisUiError _importErrorToUi(Object raw) {
+    if (raw is PyxisUiError || raw is FfiError) {
+      return PyxisUiError.from(raw);
+    }
+    if (raw is PyxisOsImportError) {
+      return PyxisUiError(code: raw.code, message: raw.message);
+    }
+    if (raw is SysdError) {
+      return PyxisUiError(message: raw.message);
+    }
+    return PyxisUiError(
+      message: 'pyxisOS could not import the vault. Try again.',
+    );
   }
 
   /// LAW-05.3 step 1, then the system steps in sysd (which ends this

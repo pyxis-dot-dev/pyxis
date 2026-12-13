@@ -1,0 +1,28 @@
+# M8 / LAW-03.3: mark removable block volumes read-only at kernel level as
+# soon as udev adds them (defense in depth behind pyxis-sysd's fail-closed
+# BLKROSET before every mount).
+#
+# Only partitions and unpartitioned disks are flagged -- never a partitioned
+# whole disk. Linux's bdev_read_only() ORs the parent disk's read-only flag
+# into every partition, so flagging a partitioned disk would block LAW-03.4
+# read-write vault exposures on one partition without unprotecting sibling
+# partitions (such as OS-image partitions on a shared boot stick).
+#
+# ACTION=="add" only: clearing BLKROSET for a LAW-03.4 exposure can emit a
+# change uevent, which must not flip the device back to read-only mid-mount.
+ACTION!="add", GOTO="pyxisos_block_ro_end"
+SUBSYSTEM!="block", GOTO="pyxisos_block_ro_end"
+KERNEL=="loop*|ram*|dm-*|zram*|sr*|fd*|nbd*", GOTO="pyxisos_block_ro_end"
+
+# Match removable or USB block devices (same criterion as pyxis-sysd devices.rs).
+ENV{ID_BUS}=="usb", GOTO="pyxisos_block_ro_check_type"
+ENV{ID_REMOVABLE}=="1", GOTO="pyxisos_block_ro_check_type"
+ENV{DEVTYPE}=="disk", ATTR{removable}=="1", GOTO="pyxisos_block_ro_check_type"
+ENV{DEVTYPE}=="partition", SUBSYSTEMS=="block", ATTRS{removable}=="1", GOTO="pyxisos_block_ro_check_type"
+GOTO="pyxisos_block_ro_end"
+
+LABEL="pyxisos_block_ro_check_type"
+ENV{DEVTYPE}=="partition", RUN+="/usr/bin/blockdev --setro $devnode"
+ENV{DEVTYPE}=="disk", ENV{ID_PART_TABLE_TYPE}!="?*", RUN+="/usr/bin/blockdev --setro $devnode"
+
+LABEL="pyxisos_block_ro_end"

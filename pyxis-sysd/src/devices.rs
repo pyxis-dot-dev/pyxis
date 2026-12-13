@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, Metadata},
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
@@ -13,8 +14,12 @@ use nix::{
 
 use crate::{
     error::{Error, ErrorCode, Result},
+    exposure::ExposureUnits,
     ipc::{MountInfo, RemovableDevice},
-    systemd::{Systemd, TransientMount, UnitState, unit_name_from_path},
+    systemd::{
+        BLOCKDEV_TIMEOUT, BlockAccess, BlockdevOp, Systemd, TransientMount, UnitState,
+        unit_name_from_path,
+    },
     usb,
 };
 
@@ -276,6 +281,129 @@ pub(crate) async fn list() -> Result<Vec<RemovableDevice>> {
         .map_err(|_| Error::io("block-device listing task failed"))?
 }
 
+/// Summary of the removable block devices observed under one physical USB
+/// device, used at daemon startup to tell a boot-only pyxisOS stick from a
+/// combined boot+vault stick (`LAW-03.6`) or a regular vault stick (F9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UsbBlockSummary {
+    has_os_image_partition: bool,
+    has_usable_volume: bool,
+}
+
+impl UsbBlockSummary {
+    /// True only when the USB device holds OS image partition(s) and zero
+    /// usable non-OS volumes. A stick built with `scripts/make-stick.sh` has a
+    /// vault partition too (`has_usable_volume == true`) and stays offered.
+    fn is_boot_only_medium(self) -> bool {
+        self.has_os_image_partition && !self.has_usable_volume
+    }
+}
+
+/// Pure classification helper for boot-only USB media (F9).
+///
+/// Each observation is `(usb_identity, is_os_image_partition, is_usable_volume)`.
+fn classify_boot_media(
+    observations: impl IntoIterator<Item = (UsbIdentity, bool, bool)>,
+) -> HashSet<UsbIdentity> {
+    let mut by_usb: HashMap<UsbIdentity, UsbBlockSummary> = HashMap::new();
+    for (identity, is_os_image, is_usable) in observations {
+        let entry = by_usb.entry(identity).or_default();
+        if is_os_image {
+            entry.has_os_image_partition = true;
+        }
+        if is_usable {
+            entry.has_usable_volume = true;
+        }
+    }
+    by_usb
+        .into_iter()
+        .filter_map(|(identity, summary)| summary.is_boot_only_medium().then_some(identity))
+        .collect()
+}
+
+/// Written by `pyxis-toram` in the initrd (root-only tmpfs, kept across
+/// switch-root): `"<usb port> <vvvv:pppp>"` of a boot-only boot stick.
+const BOOT_MEDIUM_RECORD: &str = "/run/pyxis-toram/boot-medium";
+const USB_DEVICES: &str = "/sys/bus/usb/devices";
+
+/// Parse the initrd's boot-medium record: exactly one line, a sysfs USB port
+/// and a lowercase `vvvv:pppp` id. Anything else is ignored (fail safe: the
+/// stick is then offered like any other).
+fn parse_boot_medium_record(text: &str) -> Option<(String, String)> {
+    let line = text.strip_suffix('\n')?;
+    if line.contains('\n') {
+        return None;
+    }
+    let (port, usb_id) = line.split_once(' ')?;
+    let (vendor, product) = usb_id.split_once(':')?;
+    let lower_hex4 = |value: &str| is_hex4(value) && value == value.to_ascii_lowercase();
+    (is_usb_device_port(port) && lower_hex4(vendor) && lower_hex4(product))
+        .then(|| (port.to_owned(), usb_id.to_owned()))
+}
+
+/// F9: the boot stick recorded by the initrd, if the same USB device (port
+/// and id) is still present. usbguard blocks the stick before this daemon
+/// starts, so its partitions can no longer be inspected here.
+fn recorded_boot_medium_blocking() -> Option<UsbIdentity> {
+    let text = fs::read_to_string(BOOT_MEDIUM_RECORD).ok()?;
+    if text.len() > 64 {
+        return None;
+    }
+    let (port, usb_id) = parse_boot_medium_record(&text)?;
+    let identity = usb_identity_from_sysfs(&Path::new(USB_DEVICES).join(&port))?;
+    (identity.port == port && identity.usb_id == usb_id).then_some(identity)
+}
+
+fn detect_boot_media_blocking() -> HashSet<UsbIdentity> {
+    // B4: list /dev itself rather than joining names onto "/dev".
+    let Ok(entries) = fs::read_dir(DEV_ROOT) else {
+        return HashSet::new();
+    };
+    let mut observations = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_block_device()) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid_component(&name, 255) {
+            continue;
+        }
+        let Ok(requested) = entry.path().into_os_string().into_string() else {
+            continue;
+        };
+        let Ok(device) = inspect_device(&requested) else {
+            continue;
+        };
+        if !is_removable(&device) {
+            continue;
+        }
+        let Some(identity) = usb_identity_from_sysfs(&device.sysfs_path) else {
+            continue;
+        };
+        let is_os_image = is_os_image_partition(&device.properties);
+        let is_usable = !is_os_image && !is_partitioned_whole_disk(&device);
+        observations.push((identity, is_os_image, is_usable));
+    }
+    let mut media = classify_boot_media(observations);
+    media.extend(recorded_boot_medium_blocking());
+    media
+}
+
+/// F9: find the USB identity of any boot-only pyxisOS medium visible at daemon
+/// startup (OS image partitions only, no usable non-OS volume). Fails safe to
+/// an empty set if `/dev` cannot be read or the boot stick is already blocked
+/// (e.g. after an M6 restart), so a user's vault stick is never hidden.
+pub(crate) async fn detect_boot_media() -> HashSet<UsbIdentity> {
+    tokio::task::spawn_blocking(detect_boot_media_blocking)
+        .await
+        .unwrap_or_default()
+}
+
 pub(crate) fn prepare_mount_root(group: Gid) -> Result<()> {
     fs::create_dir_all(MOUNT_ROOT).map_err(|_| Error::io("cannot create removable mount root"))?;
     let metadata = fs::symlink_metadata(MOUNT_ROOT)
@@ -380,12 +508,15 @@ fn diskseq_path(device: &ValidatedDevice) -> Result<PathBuf> {
 
 /// Identity of the physical USB device hosting a removable block device,
 /// read from its `DEVTYPE=usb_device` sysfs ancestor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct UsbIdentity {
     /// Sysfs port name (e.g. `"1-1"`, `"2-1.3"`), matching usbguard's `via-port`.
     pub(crate) port: String,
     /// Lowercase `"vvvv:pppp"` (`idVendor:idProduct`), matching usbguard's `id`.
     pub(crate) usb_id: String,
+    /// USB serial string from sysfs `serial` (empty if absent), matching
+    /// usbguard's `serial`.
+    pub(crate) serial: String,
 }
 
 /// Authoritative kernel identity of a mounted or exposed removable volume,
@@ -404,6 +535,43 @@ pub(crate) struct LiveDiskseq {
     pub(crate) diskseq: u64,
     pub(crate) canonical_path: PathBuf,
     pub(crate) usb: Option<UsbIdentity>,
+}
+
+/// Re-validated removable block volume identity for `BLKROSET` (M8).
+///
+/// Both paths are derived by `pyxis-sysd` itself, never taken raw from IPC:
+/// - `diskseq_what`: `/dev/disk/by-diskseq/<seq>[-part<n>]` (L9).
+/// - `canonical_dev`: `/dev/<name>`, direct child of `/dev`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedBlockTarget {
+    pub(crate) diskseq_what: String,
+    pub(crate) canonical_dev: String,
+}
+
+impl ValidatedBlockTarget {
+    /// Enforce the path invariants for a `(by-diskseq, /dev/<name>)` pair.
+    pub(crate) fn new(diskseq_what: String, canonical_dev: String) -> Result<Self> {
+        if parse_diskseq_what(&diskseq_what).is_none() {
+            return Err(Error::invalid(
+                "block-device target is not a validated diskseq path",
+            ));
+        }
+        let Some(name) = canonical_dev.strip_prefix("/dev/") else {
+            return Err(Error::invalid(
+                "canonical block device must be a direct /dev path",
+            ));
+        };
+        if !valid_component(name, 255)
+            || name.contains('/')
+            || !is_direct_dev_child(Path::new(&canonical_dev), name)
+        {
+            return Err(Error::invalid("invalid canonical block-device path"));
+        }
+        Ok(Self {
+            diskseq_what,
+            canonical_dev,
+        })
+    }
 }
 
 /// Parse `/dev/disk/by-diskseq/<seq>` or `/dev/disk/by-diskseq/<seq>-part<n>`.
@@ -470,9 +638,13 @@ pub(crate) fn usb_identity_from_sysfs(sysfs_path: &Path) -> Option<UsbIdentity> 
         if !is_hex4(&vendor) || !is_hex4(&product) {
             return None;
         }
+        let serial = fs::read_to_string(ancestor.join("serial"))
+            .map(|text| text.trim_end_matches(['\r', '\n']).to_owned())
+            .unwrap_or_default();
         return Some(UsbIdentity {
             port: port.to_owned(),
             usb_id: format!("{vendor}:{product}"),
+            serial,
         });
     }
     None
@@ -632,13 +804,19 @@ pub(crate) async fn mount_device(requested: String) -> Result<(MountInfo, Tracke
         .await
         .map_err(|_| Error::io("removable mount task failed"))??;
     let systemd = Systemd::connect().await?;
-    let unit = unit_name_from_path(&prepared.target, ".mount")?;
-    if systemd.unit_state(&unit).await? != UnitState::Inactive {
+    let units = ExposureUnits::for_uuid(&prepared.uuid)?;
+    if systemd.unit_state(&units.read_only).await? != UnitState::Inactive
+        || systemd.unit_state(&units.staging).await? != UnitState::Inactive
+        || systemd.unit_state(&units.vault).await? != UnitState::Inactive
+    {
         return Err(Error::new(
             ErrorCode::Conflict,
             "a volume with this UUID is already mounted",
         ));
     }
+    // M8: enforce kernel-level read-only (BLKROSET) before mounting read-only.
+    // Fails closed: if this fails, the volume is never mounted.
+    set_volume_access(&systemd, &prepared.what, BlockAccess::ReadOnly).await?;
     let state = systemd
         .start_transient_mount(
             &TransientMount {
@@ -755,6 +933,97 @@ pub(crate) async fn diskseq_still_matches(
     .map_err(|_| Error::io("diskseq re-check task failed"))
 }
 
+fn revalidate_diskseq_target_blocking(what: &str) -> Result<Option<ValidatedBlockTarget>> {
+    if parse_diskseq_what(what).is_none() {
+        return Err(Error::invalid(
+            "block-device target is not a validated diskseq path",
+        ));
+    }
+    let canonical = match fs::canonicalize(what) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Error::io("cannot canonicalize diskseq path")),
+    };
+    let canonical_str = canonical
+        .to_str()
+        .ok_or(Error::invalid("block-device path is not UTF-8"))?;
+    let device = inspect_device(canonical_str)?;
+    if !is_removable(&device) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "block device is not removable",
+        ));
+    }
+    if is_os_image_partition(&device.properties) || is_partitioned_whole_disk(&device) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "operating system or whole-disk devices cannot be toggled",
+        ));
+    }
+    if diskseq_path(&device)? != Path::new(what) {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "device changed during validation",
+        ));
+    }
+    let canonical_dev = device
+        .path
+        .to_str()
+        .ok_or(Error::invalid("block-device path is not UTF-8"))?
+        .to_owned();
+    ValidatedBlockTarget::new(what.to_owned(), canonical_dev).map(Some)
+}
+
+async fn revalidate_diskseq_target(what: String) -> Result<Option<ValidatedBlockTarget>> {
+    tokio::task::spawn_blocking(move || revalidate_diskseq_target_blocking(&what))
+        .await
+        .map_err(|_| Error::io("diskseq target validation task failed"))?
+}
+
+/// Set or clear `BLKROSET` on a live removable volume (M8). Fails closed if
+/// the device vanished, fails re-validation, or PID1's `blockdev` helper fails.
+pub(crate) async fn set_volume_access(
+    systemd: &Systemd,
+    what: &str,
+    access: BlockAccess,
+) -> Result<()> {
+    let target = revalidate_diskseq_target(what.to_owned())
+        .await?
+        .ok_or(Error::new(
+            ErrorCode::NotFound,
+            "block device disappeared before BLKROSET",
+        ))?;
+    systemd
+        .set_block_access(
+            &BlockdevOp {
+                diskseq_what: &target.diskseq_what,
+                canonical_dev: &target.canonical_dev,
+                access,
+            },
+            BLOCKDEV_TIMEOUT,
+        )
+        .await
+}
+
+/// Restore `BLKROSET` read-only on a removable volume after a mount or
+/// exposure ends (M8). A vanished device (`NotFound` on the `by-diskseq` link)
+/// returns `Ok(())`; any failure on a live device returns `Err`.
+pub(crate) async fn restore_volume_read_only(systemd: &Systemd, what: &str) -> Result<()> {
+    let Some(target) = revalidate_diskseq_target(what.to_owned()).await? else {
+        return Ok(());
+    };
+    systemd
+        .set_block_access(
+            &BlockdevOp {
+                diskseq_what: &target.diskseq_what,
+                canonical_dev: &target.canonical_dev,
+                access: BlockAccess::ReadOnly,
+            },
+            BLOCKDEV_TIMEOUT,
+        )
+        .await
+}
+
 fn mount_source_diskseq_blocking(what: &str) -> Option<String> {
     if parse_diskseq_what(what).is_some() {
         return Some(what.to_owned());
@@ -828,9 +1097,10 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        UdevProperties, UsbIdentity, filesystem_policy, inspect_device, is_block_device,
-        is_direct_dev_child, is_mount_point, is_os_image_partition, is_usb_device_port,
-        mount_options, mount_source_diskseq_blocking, parse_diskseq_what, remove_empty_dir_if_real,
+        UdevProperties, UsbIdentity, ValidatedBlockTarget, classify_boot_media, filesystem_policy,
+        inspect_device, is_block_device, is_direct_dev_child, is_mount_point,
+        is_os_image_partition, is_usb_device_port, mount_options, mount_source_diskseq_blocking,
+        parse_boot_medium_record, parse_diskseq_what, remove_empty_dir_if_real,
         usb_identity_from_sysfs, valid_component,
     };
 
@@ -1062,6 +1332,20 @@ mod tests {
             Some(UsbIdentity {
                 port: "2-1.3".to_owned(),
                 usb_id: "46f4:0001".to_owned(),
+                serial: String::new(),
+            })
+        );
+
+        // When sysfs exposes a serial attribute, it is read with trailing
+        // newlines trimmed to match usbguard's `serial` attribute.
+        std::fs::write(stick.join("serial"), "pxvboot\n")?;
+        let found_with_serial = usb_identity_from_sysfs(&part);
+        assert_eq!(
+            found_with_serial,
+            Some(UsbIdentity {
+                port: "2-1.3".to_owned(),
+                usb_id: "46f4:0001".to_owned(),
+                serial: "pxvboot".to_owned(),
             })
         );
 
@@ -1118,5 +1402,101 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn boot_medium_record_is_parsed_strictly() {
+        assert_eq!(
+            parse_boot_medium_record("1-1 46f4:0001\n"),
+            Some(("1-1".to_owned(), "46f4:0001".to_owned()))
+        );
+        assert_eq!(
+            parse_boot_medium_record("3-2.4 abcd:ef01\n"),
+            Some(("3-2.4".to_owned(), "abcd:ef01".to_owned()))
+        );
+        for bad in [
+            "",
+            "1-1 46f4:0001",
+            "1-1 46f4:0001\n\n",
+            "1-1 46F4:0001\n",
+            "1-1  46f4:0001\n",
+            "../1-1 46f4:0001\n",
+            "1-1 46f4:0001 x\n",
+            "usb1 1d6b:0003\n",
+            "1-1 46f4\n",
+        ] {
+            assert_eq!(parse_boot_medium_record(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn classify_boot_media_marks_only_boot_only_sticks() {
+        let boot_only = UsbIdentity {
+            port: "1-1".to_owned(),
+            usb_id: "46f4:0001".to_owned(),
+            serial: "pxvboot".to_owned(),
+        };
+        let combined = UsbIdentity {
+            port: "1-2".to_owned(),
+            usb_id: "46f4:0001".to_owned(),
+            serial: "pxvsame".to_owned(),
+        };
+        let vault_only = UsbIdentity {
+            port: "1-3".to_owned(),
+            usb_id: "46f4:0001".to_owned(),
+            serial: "pxvvault".to_owned(),
+        };
+
+        let media = classify_boot_media([
+            // Boot-only stick: partitioned whole disk + ESP + verity + root.
+            (boot_only.clone(), false, false),
+            (boot_only.clone(), true, false),
+            (boot_only.clone(), true, false),
+            (boot_only.clone(), true, false),
+            // Combined make-stick.sh stick (LAW-03.6): OS partitions + vault partition.
+            (combined.clone(), false, false),
+            (combined.clone(), true, false),
+            (combined.clone(), true, false),
+            (combined.clone(), false, true),
+            // Regular vault stick: usable whole disk or data partition only.
+            (vault_only.clone(), false, true),
+        ]);
+
+        assert!(media.contains(&boot_only));
+        assert!(!media.contains(&combined));
+        assert!(!media.contains(&vault_only));
+        assert_eq!(media.len(), 1);
+    }
+
+    #[test]
+    fn validated_block_target_enforces_diskseq_and_direct_dev_child() {
+        assert!(
+            ValidatedBlockTarget::new("/dev/disk/by-diskseq/9".to_owned(), "/dev/sdb".to_owned())
+                .is_ok()
+        );
+        assert!(
+            ValidatedBlockTarget::new(
+                "/dev/disk/by-diskseq/12-part4".to_owned(),
+                "/dev/sdb4".to_owned()
+            )
+            .is_ok()
+        );
+        for (what, dev) in [
+            ("/dev/sdb1", "/dev/sdb1"),
+            ("/dev/disk/by-diskseq/0", "/dev/sdb"),
+            ("/dev/disk/by-diskseq/9-part0", "/dev/sdb1"),
+            ("/dev/disk/by-diskseq/../sdb1", "/dev/sdb1"),
+            ("/run/pyxis/staging/1234", "/dev/sdb1"),
+            ("/dev/disk/by-diskseq/9-part1", "/dev/disk/sdb1"),
+            ("/dev/disk/by-diskseq/9-part1", "/dev/../dev/sdb1"),
+            ("/dev/disk/by-diskseq/9-part1", "sdb1"),
+            ("/dev/disk/by-diskseq/9-part1", "/dev/"),
+            ("/dev/disk/by-diskseq/9-part1", "/tmp/sdb1"),
+        ] {
+            assert!(
+                ValidatedBlockTarget::new(what.to_owned(), dev.to_owned()).is_err(),
+                "{what} -> {dev}"
+            );
+        }
     }
 }

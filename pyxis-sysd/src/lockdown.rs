@@ -14,7 +14,7 @@ use std::{
 use nix::unistd::User;
 
 use crate::{
-    devices::MOUNT_UNIT_PATTERNS,
+    devices::{self, MOUNT_UNIT_PATTERNS},
     error::Result,
     ipc::PanicFailure,
     systemd::{SIGKILL, Systemd, UnitState},
@@ -142,9 +142,31 @@ async fn local_step(
     }
 }
 
+/// True for a `LAW-03.4` staging mount unit name.
+fn is_staging_unit(unit: &str) -> bool {
+    unit.starts_with("run-pyxis-staging-") && unit.ends_with(".mount")
+}
+
+/// Best-effort restoration of `BLKROSET` read-only on volumes that were
+/// exposed read-write before panic lock or crash recovery (M8). Run in a
+/// detached task so the panic path never waits on slow or hostile media.
+async fn restore_read_only_best_effort(whats: Vec<String>) {
+    let Ok(systemd) = Systemd::connect().await else {
+        return;
+    };
+    for what in whats {
+        if devices::restore_volume_read_only(&systemd, &what)
+            .await
+            .is_err()
+        {
+            eprintln!("pyxis-sysd: best-effort BLKROSET after lockdown failed");
+        }
+    }
+}
+
 /// Steps 2-7 of LAW-05.3 (step 1, the in-process lock, ran before this).
-pub(crate) async fn system_lockdown() -> Vec<PanicFailure> {
-    lockdown(true).await
+pub(crate) async fn system_lockdown(exposed_whats: Vec<String>) -> Vec<PanicFailure> {
+    lockdown(true, exposed_whats).await
 }
 
 /// M6: a sysd that starts while removable mounts or vault exposures are up
@@ -159,20 +181,27 @@ pub(crate) async fn system_lockdown() -> Vec<PanicFailure> {
 pub(crate) async fn recover_after_restart() -> Result<Vec<PanicFailure>> {
     let systemd = Systemd::connect().await?;
     let mut stale = false;
+    let mut exposed_whats = Vec::new();
     for unit in systemd.units_matching(MOUNT_UNIT_PATTERNS).await? {
         if !matches!(
             systemd.unit_state(&unit).await?,
             UnitState::Inactive | UnitState::Failed
         ) {
             stale = true;
-            break;
+            if is_staging_unit(&unit)
+                && let Some(what) = systemd.mount_what(&unit).await.ok().flatten()
+                && let Some(diskseq) = devices::mount_source_diskseq(what).await.ok().flatten()
+                && !exposed_whats.contains(&diskseq)
+            {
+                exposed_whats.push(diskseq);
+            }
         }
     }
     if !stale {
         return Ok(Vec::new());
     }
     eprintln!("pyxis-sysd: removable mounts survived a restart; locking down");
-    Ok(lockdown(false).await)
+    Ok(lockdown(false, exposed_whats).await)
 }
 
 /// M6: (re)start the UI once the socket is ready. At boot this merges with
@@ -187,7 +216,7 @@ pub(crate) async fn ensure_ui_started() -> Vec<PanicFailure> {
     failures
 }
 
-async fn lockdown(restart: bool) -> Vec<PanicFailure> {
+async fn lockdown(restart: bool, exposed_whats: Vec<String>) -> Vec<PanicFailure> {
     let mut failures = Vec::new();
     let systemd = match Systemd::connect().await {
         Ok(systemd) => Some(systemd),
@@ -201,6 +230,13 @@ async fn lockdown(restart: bool) -> Vec<PanicFailure> {
         unmount_all(systemd, &mut failures).await;
     }
     block_usb_storage(&mut failures).await;
+    // M8: restore BLKROSET read-only in a detached best-effort task so the
+    // panic path never waits on slow devices or an extra transient unit. USB
+    // sticks are already de-authorized above; this covers non-USB removable
+    // media or a failed usbguard call.
+    if !exposed_whats.is_empty() {
+        tokio::spawn(restore_read_only_best_effort(exposed_whats));
+    }
     if let Some(systemd) = &systemd {
         recreate_scratch(systemd, &mut failures).await;
     }
@@ -211,4 +247,17 @@ async fn lockdown(restart: bool) -> Vec<PanicFailure> {
         restart_ui(systemd, &mut failures).await;
     }
     failures
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_staging_unit;
+
+    #[test]
+    fn staging_unit_matcher_identifies_only_staging_mounts() {
+        assert!(is_staging_unit("run-pyxis-staging-1234\\x2dABCD.mount"));
+        assert!(!is_staging_unit("run-pyxis-mounts-1234\\x2dABCD.mount"));
+        assert!(!is_staging_unit("run-pyxis-vaults-1234\\x2dABCD.mount"));
+        assert!(!is_staging_unit("run-pyxis-staging-1234.service"));
+    }
 }

@@ -611,14 +611,56 @@ and the QEMU gate stops masking them.
   - opening `/dev/rfkill` for reading gives `EPERM` from the device cgroup.
 
   The same script as `pyxis` outside the unit opens all three (control).
-- [ ] **F7. Import a vault from another removable medium** (from F1, decided
+- [x] **F7. Import a vault from another removable medium** (from F1, decided
   2026-12-12 with the shared stick): ciphertext copy into the exposed vault
   directory. Not from the PC's internal disks (owner, 2026-12-12).
+  **Done 2026-12-13** (delegate, Antigravity Gemini 4 Neon, reviewed here).
+  Under each vault on a stick the start screen offers "Copy this vault to
+  another stick" (`pyxis_os_import_screen.dart`, `pyxis_os_import.dart`):
+  - the user picks a writable FAT/exFAT volume on another stick and a new
+    folder name;
+  - the C4 phrase of the source is shown, then the source password is
+    checked on the read-only copy (nothing written);
+  - only then `session_unlock` and `vault_expose {create: true}` on the
+    target, and the app copies `vault.pxh` and `vault.pxc` byte for byte
+    (ciphertext only; `RandomAccessFile` is allowed in this one file by a
+    scoped carve-out in `security_and_invariants_test.dart`) and opens the
+    copy.
+  Also, a folder sysd made with `create: true` that is still empty when the
+  exposure ends is removed again (plain `rmdir` while staging is mounted,
+  never recursive; panic lock leaves it), so cancelling leaves nothing
+  behind and the same name works again.
+  *Gate (group `ui`, keyboard-driven):* a second stick is hot-plugged; both
+  sticks mount read-only; the phrase is shown before unlock; the audit order
+  is `session_unlock` then `vault_expose` with the lock held; the target
+  folder holds only `vault.pxh`, `vault.pxc` and `.pyxis.lock`, byte for byte
+  equal to the source; panic ends the exposure. Empty-folder cleanup: expose
+  and release twice with the same new name, and the folder is gone after a
+  remount. One commit-gate run listed the combined boot stick's vault
+  partition as the target; QEMU attaches the boot stick read-only, so
+  `vault_expose` failed with `io`, sysd set the block device read-only again
+  (M8) and the UI locked the session. That is the right outcome for a
+  write-protected stick; the flow now allows only its two sticks.
+  Commit + Secure Boot gate 259 passed, 0 failed.
 - [ ] **F8. Recover a degraded vault on pyxisOS.** After a crash mid-commit
   (see F1) the vault opens read-only until recovered into a new container;
   the UI has no recover flow yet. The gate does it the way the app could:
   `recover` into scratch (ciphertext only), then copy `vault.pxh`/`vault.pxc`
   back through the exposure. Owner to decide the UI flow.
+  **Options for the owner (2026-12-13, delegate study):**
+  - A. recover into a new folder on the same stick: the degraded original
+    stays as a read-only safety net, no new sysd op; needs free space for a
+    second copy, and the C4 phrase is saved again for the new folder;
+  - B. the same onto a second stick, with F7's target picker;
+  - C. repair in place through `/run/pyxis/scratch`: overwrites the
+    original, capped by the 2 GiB scratch tmpfs, and strains LAW-02.3
+    (scratch is for archive spill files only).
+  Recommended: A now, B later through the same engine. A and B both need
+  `salvage` to stage inside an existing empty folder (today it writes a
+  sibling temp dir and renames it, which fails on `/run/pyxis/vaults/<uuid>`)
+  and to read a read-only source without `.pyxis.lock`; that groundwork is
+  in progress. Also: the unlock screen's "Check or recover damaged vault…"
+  button needs an open session and cannot work on pyxisOS; hide it there.
 - [x] **F9. The pyxisOS UI has no stick-and-vault flow** (found 2026-12-12
   while starting C4's UI). The app opens vaults through a file picker
   (`rfd`, `providers.rs:113`), which needs desktop services that pyxisOS does
@@ -709,6 +751,24 @@ and the QEMU gate stops masking them.
   this; the gate now allows every other stick again before the flow. Proper fix:
   sysd remembers the boot medium's USB identity at start and marks it in
   `usb_storage_list`, so the UI never offers it.
+  **Done 2026-12-13.** usbguard blocks the boot stick before sysd starts, so
+  sysd cannot inspect its partitions itself (the first gate run showed
+  `boot_medium=false`). `pyxis-toram` now records it in the initrd, while
+  the stick is still readable: if every partition on it is a pyxisOS image
+  partition, it writes `"<usb port> <vvvv:pppp>"` to
+  `/run/pyxis-toram/boot-medium` (root-only tmpfs, kept across switch-root;
+  best effort, it never stops the boot). sysd parses it strictly and accepts
+  it only if the live USB device on that port has the same id; it then
+  marks that stick `boot_medium` and the start screen hides it. A stick that
+  also holds a vault partition is not recorded and stays offered.
+  *Gate (`ui`):* booted from a pyxisOS-only stick, `pxvboot` reports
+  `boot_medium: true` and the flow runs with it still blocked; booted from
+  a combined stick (pyxisOS plus a vault partition, the `panic` group's
+  probe), it reports `false` and its vault stays offered (LAW-03.6). The
+  first commit gate caught the second case: the check had assumed a
+  pyxisOS-only stick. It also caught the import flow sending keys before
+  the restarted UI was on screen; the flow now waits for it, as the F9 flow
+  already did.
 
 ---
 
@@ -840,7 +900,7 @@ and the QEMU gate stops masking them.
   **Gate (probe):** all of those units report `masked`; no `agetty` or
   `login` process runs; NAutoVTs is 0; the hostname is right; root's password
   is locked in the running root.
-- [~] **M8. Mount handling gaps.** Unmount/eject API; no stale UUID directories
+- [x] **M8. Mount handling gaps.** Unmount/eject API; no stale UUID directories
   (`devices.rs:257-262`); a timeout on hostile slow devices; `BLKROSET` before a
   read-only mount; `norecovery` for ext4; identify devices by `diskseq`, not the
   attacker-chosen UUID. Mostly solved by C1's transient units.
@@ -870,10 +930,29 @@ and the QEMU gate stops masking them.
   *Gate (lifecycle, second probe boot):* eject unmounts and re-blocks the
   stick, a second eject is a no-op, `../etc` is refused, and UI and sysd
   keep their InvocationID and restart count. Commit gate 217 passed, 0 failed.
-  *Still open:* `BLKROSET`. It needs an ioctl, which `#![forbid(unsafe_code)]`
-  rules out in sysd, and it must be cleared again for a LAW-03.4 read-write
-  exposure. The read-only mount options already keep vfat/exfat from
-  writing and ext4 is mounted `norecovery`.
+  **`BLKROSET` done 2026-12-13** (delegate, Antigravity Gemini 4 Neon,
+  reviewed here). Neither `rustix` nor `nix` has a safe wrapper, and
+  `#![forbid(unsafe_code)]` stays, so:
+  - a udev rule (`80-pyxisos-block-ro.rules`, `ACTION=="add"` only) runs
+    `/usr/bin/blockdev --setro` on every removable or USB partition and
+    unpartitioned disk (never a partitioned whole disk: the kernel ORs the
+    disk's flag into every partition, which would make a LAW-03.4 exposure
+    of one partition impossible);
+  - sysd sets it again before every read-only mount, clears it only for a
+    LAW-03.4 staging mount and sets it back on release, session lock, eject
+    and failed exposures. It does so through a PID1 transient oneshot
+    running `/usr/bin/blockdev` with a fixed argument list and only the
+    re-validated `by-diskseq` path, `CapabilityBoundingSet=CAP_SYS_ADMIN`,
+    `DevicePolicy=closed` with that one node readable, and the LAW-06 floor.
+    sysd spawns nothing itself. Fail closed: if setting the flag fails the
+    mount is refused, and if clearing it fails the exposure is refused;
+  - panic lock restores it in a detached task (it never waits on it).
+  *Gate (`phrase`):* after mounting, `/sys/class/block/<dev>/ro` is 1 and
+  root's write of the unchanged first sector fails with `EPERM`; while
+  exposed it is 0; after release and a new mount it is 1 and the write fails
+  again. (Linux lets a read-only block device be opened for writing and
+  refuses the write itself, which the first version of this check missed.)
+  Commit + Secure Boot gate 259 passed, 0 failed.
 - [x] **F3. Scratch directory is `/run/pyxis/scratch` on pyxisOS** with no
   fallback (LAW-02.3): `crates/pyxis-service/src/archive/mod.rs:677-683`.
   **Done 2026-12-12.** The changes come from a delegate (Antigravity, Gemini 4

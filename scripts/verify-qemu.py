@@ -2579,7 +2579,7 @@ elif op == "decrypt":
         kv(sys.argv[2], "ok:" + ("match" if text == PHRASE else "mismatch"))
 """
 
-PHRASE_SYSD_PY = """import json, os, re, socket, sys
+PHRASE_SYSD_PY = """import errno, json, os, re, socket, sys
 PHRASE = "__PHRASE__"
 NEW = "__NEWPHRASE__"
 TEXTS = {"new": NEW, "padded": " " + NEW, "short": "x"}
@@ -2628,10 +2628,10 @@ def lock_state(path):
         return "held"
     finally:
         os.close(fd)
-def ui_state():
+def ui_state(uuid="__UUID__"):
     a = audit()
-    mounts = "/run/pyxis/mounts/__UUID__"
-    vaults = "/run/pyxis/vaults/__UUID__"
+    mounts = "/run/pyxis/mounts/" + uuid
+    vaults = "/run/pyxis/vaults/" + uuid
     return {"mounted": "yes" if os.path.ismount(mounts) else "no",
             "exposed": "yes" if os.path.ismount(vaults) else "no",
             "lock": lock_state(vaults + "/.pyxis.lock"),
@@ -2662,11 +2662,82 @@ elif op == "allowothers":
     # screen offers, as for a user with one stick to choose.
     done = []
     for d in call({"op": "usb_storage_list"}).get("devices", []):
-        if d.get("serial") == "pxvphrase" or d.get("allowed"):
+        if d.get("serial") == "pxvboot":
+            kv("ui_boot_medium", str(d.get("boot_medium")))
+        # The boot stick stays blocked: the UI must not offer it (F9).
+        if d.get("serial") == "pxvphrase" or d.get("allowed") or d.get("boot_medium"):
             continue
         r = call({"op": "usb_storage_allow", "id": d["id"]})
         done.append(str(d.get("serial") or d.get("id")) + ":" + str(r.get("result", "missing")))
     kv(sys.argv[2], "+".join(done) or "none")
+elif op == "prepimport":
+    # F7: both sticks allowed and mounted read-only by root, so the start
+    # screen lists the vault (source) and an empty writable stick (target).
+    import subprocess, time
+    # The target stick was just hot-plugged: wait until usbguard lists it.
+    devs = []
+    for _ in range(60):
+        devs = call({"op": "usb_storage_list"}).get("devices", [])
+        if any(d.get("serial") == "pxvimport" for d in devs):
+            break
+        time.sleep(0.5)
+    # Only the source and the target: the boot stick stays blocked. QEMU
+    # attaches it read-only (pyxisOS must never write its own boot medium),
+    # so a combined boot stick's vault partition listed as an import target
+    # would fail with `io`, which is right but not what this flow checks.
+    for d in devs:
+        if d.get("serial") in ("pxvphrase", "pxvimport") and not d.get("allowed"):
+            call({"op": "usb_storage_allow", "id": d["id"]})
+    out = []
+    for uuid in ("__UUID__", sys.argv[3]):
+        subprocess.run(["udevadm", "wait", "--timeout=30", "/dev/disk/by-uuid/" + uuid],
+                       capture_output=True)
+        subprocess.run(["udevadm", "settle", "--timeout=30"], capture_output=True)
+        hit = []
+        for _ in range(20):
+            devs = call({"op": "devices_list"}).get("devices", [])
+            hit = [d for d in devs if d.get("uuid") == uuid]
+            if hit:
+                break
+            time.sleep(0.5)
+        r = call({"op": "device_mount", "device": hit[0]["device"]}) if hit else {}
+        out.append(str(r.get("result", "missing")))
+    kv(sys.argv[2], "+".join(out))
+elif op == "importcheck":
+    # Names in the imported folder, and whether both ciphertext files are
+    # byte-identical to the source vault (Vault/ on the phrase stick).
+    import hashlib
+    dst = "/run/pyxis/vaults/" + sys.argv[3]
+    src = "/run/pyxis/mounts/__UUID__/Vault"
+    def digest(path):
+        try:
+            with open(path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return "missing"
+    try:
+        names = sorted(os.listdir(dst))
+    except OSError as e:
+        names = ["error-" + type(e).__name__]
+    same = all(digest(src + "/" + n) == digest(dst + "/" + n) != "missing"
+               for n in ("vault.pxh", "vault.pxc"))
+    kv(sys.argv[2], "names=" + "+".join(names) + ";same=" + ("yes" if same else "no"))
+elif op == "emptydir":
+    # F1/F7: a folder sysd created for an exposure that ends empty is
+    # removed again, so the same name can be created once more.
+    devs = call({"op": "devices_list"}).get("devices", [])
+    hit = [d for d in devs if d.get("uuid") == "__UUID__"]
+    out = []
+    for _ in range(2):
+        r = (call({"op": "vault_expose", "device": hit[0]["device"],
+                   "directory": "PxvEmpty", "create": True}) if hit else {})
+        out.append(str(r.get("result", "missing")) + "/" + str(r.get("code", "")))
+        r = call({"op": "vault_release", "uuid": "__UUID__"})
+        out.append(str(r.get("result", "missing")))
+    kv(sys.argv[2], "+".join(out))
+elif op == "exists":
+    kv(sys.argv[2], "present" if os.path.lexists("/run/pyxis/mounts/__UUID__/" + sys.argv[3])
+       else "absent")
 elif op == "cursor":
     cur = ""
     for line in journal("-n", "0", "--show-cursor").splitlines():
@@ -2678,8 +2749,9 @@ elif op == "uiwait":
     import time
     cond = CONDS[sys.argv[3]]
     deadline = time.monotonic() + float(sys.argv[4])
+    uuid = sys.argv[5] if len(sys.argv) > 5 else "__UUID__"
     while True:
-        st, a = ui_state()
+        st, a = ui_state(uuid)
         met = cond(st, a)
         if met or time.monotonic() > deadline:
             break
@@ -2700,6 +2772,38 @@ elif op == "show":
     else:
         value = str(r.get("result")) + ":" + str(r.get("message", ""))
     kv(sys.argv[2], value)
+elif op == "blkro":
+    # M8: the kernel read-only flag (BLKROSET) of the volume and, with
+    # "write", whether root can write to it. Linux lets a read-only block
+    # device be opened for writing and refuses the write itself (EPERM), so
+    # the probe writes back the first sector unchanged: harmless if the
+    # kernel wrongly accepts it, and only done where it must be refused.
+    devs = call({"op": "devices_list"}).get("devices", [])
+    hit = [d for d in devs if d.get("uuid") == "__UUID__"]
+    if not hit:
+        kv(sys.argv[2], "not_listed")
+        sys.exit(0)
+    name = os.path.basename(os.path.realpath(hit[0]["device"]))
+    try:
+        flag = open("/sys/class/block/" + name + "/ro").read().strip()
+    except OSError as e:
+        flag = "error-" + type(e).__name__
+    wres = "skipped"
+    if len(sys.argv) > 3 and sys.argv[3] == "write":
+        try:
+            fd = os.open("/dev/" + name, os.O_RDONLY)
+            try:
+                sector = os.pread(fd, 512, 0)
+            finally:
+                os.close(fd)
+            fd = os.open("/dev/" + name, os.O_WRONLY)
+            try:
+                wres = "written" if os.pwrite(fd, sector, 0) == len(sector) else "short"
+            finally:
+                os.close(fd)
+        except OSError as e:
+            wres = "refused-" + errno.errorcode.get(e.errno, str(e.errno))
+    kv(sys.argv[2], "ro=" + flag + ";write=" + wres)
 elif op == "expose":
     call({"op": "session_unlock"})
     devs = call({"op": "devices_list"}).get("devices", [])
@@ -2760,12 +2864,14 @@ PHRASE2_SCRIPT = """sleep 3
 python3 /run/pxv-phrase.py allow
 echo PXV_KV phrase_dev=$(udevadm wait --timeout=30 /dev/disk/by-uuid/__UUID__ >/dev/null 2>&1 && echo present || echo missing)
 python3 /run/pxv-phrase.py mount
+python3 /run/pxv-phrase.py blkro phrase_blkro_mounted write
 python3 /run/pxv-phrase.py show phrase_show_vault Vault
 python3 /run/pxv-phrase.py show phrase_show_plain Plain
 python3 /run/pxv-phrase.py show phrase_show_bad ..
 runuser -u pyxis -- /run/pxv-gate/python3 /run/pxv-tpm.py decrypt phrase_pyxis_decrypt blob1
 python3 /run/pxv-phrase.py save phrase_save_locked new
 python3 /run/pxv-phrase.py expose
+python3 /run/pxv-phrase.py blkro phrase_blkro_exposed
 python3 /run/pxv-phrase.py save phrase_save_padded padded
 python3 /run/pxv-phrase.py files phrase_files_0
 python3 /run/pxv-phrase.py save phrase_save_1 new
@@ -2773,10 +2879,14 @@ python3 /run/pxv-phrase.py files phrase_files_1
 python3 /run/pxv-phrase.py save phrase_save_2 new
 python3 /run/pxv-phrase.py files phrase_files_2
 python3 /run/pxv-phrase.py release
+python3 /run/pxv-phrase.py mount phrase_mount_empty
+python3 /run/pxv-phrase.py blkro phrase_blkro_released write
+python3 /run/pxv-phrase.py emptydir phrase_emptydir
 python3 /run/pxv-phrase.py save phrase_save_released new
 python3 /run/pxv-phrase.py lock
 python3 /run/pxv-phrase.py mount phrase_mount2
 python3 /run/pxv-phrase.py show phrase_show_saved Vault
+python3 /run/pxv-phrase.py exists phrase_emptydir_after PxvEmpty
 python3 /run/pxv-phrase.py eject phrase_eject
 echo PXV_PHRASE2A_DONE
 """
@@ -2807,8 +2917,11 @@ PHRASE_KV = (
     "phrase_save_locked", "phrase_expose", "phrase_save_padded", "phrase_files_0",
     "phrase_save_1", "phrase_files_1", "phrase_save_2", "phrase_files_2",
     "phrase_release", "phrase_save_released", "phrase_lock", "phrase_mount2",
-    "phrase_show_saved", "phrase_eject", "ui_other_sticks", "ui_cursor", "ui_listed", "ui_allow",
-    "ui_phrase", "ui_wrong", "ui_open", "ui_panic", "phrase_mount3", "tpm_extend_7", "phrase_show_after_pcr7", "blob2", "phrase_pcr11_before",
+    "phrase_show_saved", "phrase_mount_empty", "phrase_emptydir",
+    "phrase_blkro_mounted", "phrase_blkro_exposed", "phrase_blkro_released",
+    "phrase_emptydir_after", "phrase_eject", "ui_boot_medium", "ui_other_sticks", "ui_cursor", "ui_listed", "ui_allow",
+    "ui_phrase", "ui_wrong", "ui_open", "ui_panic", "ui_imp_prep",
+    "ui_imp_listed", "ui_imp_screen", "ui_import", "ui_imp_files", "ui_imp_panic", "phrase_mount3", "tpm_extend_7", "phrase_show_after_pcr7", "blob2", "phrase_pcr11_before",
     "tpm_extend_11", "phrase_pcr11_after",
 )
 
@@ -2868,8 +2981,9 @@ def run_phrase(vm: "VM", kv: dict[str, str], events: list[bytes],
         return False
     out = parse_probe_output(ANSI_RE.sub(b"", vm.console.raw()[start:]))
     kv.update({k: v for k, v in out.items() if k in PHRASE_KV})
-    # F9/C4: the UI itself, driven by keys, while the saved phrase unseals.
-    run_ui_flow(vm, kv)
+    # F9/C4: the UI itself, driven by keys, while the saved phrase unseals;
+    # then F7, importing that vault to a second stick.
+    run_ui_flow(vm, kv, artifacts)
     start = len(vm.console.raw())
     vm.console.send_paced(third)
     try:
@@ -2887,7 +3001,18 @@ UI_VAULT_PASSWORD = "pxvuigate2026"
 UI_WRONG_PASSWORD = "pxvwrongpass9"
 
 
-def run_ui_flow(vm: "VM", kv: dict[str, str]) -> None:
+IMPORT_UUID = "C4C4-0002"
+
+
+def make_import_stick(path: str) -> None:
+    """F7: an empty FAT stick, the import target."""
+    with open(path, "wb") as f:
+        f.truncate(32 * 1024 * 1024)
+    subprocess.run(["mkfs.vfat", "-i", IMPORT_UUID.replace("-", ""), "-n",
+                    "PXIMPORT", path], check=True, stdout=subprocess.DEVNULL)
+
+
+def run_ui_flow(vm: "VM", kv: dict[str, str], artifacts: str = "") -> None:
     """Drive the real UI with QEMU's keyboard: restart it on the start
     screen with the phrase stick blocked, Enter allows the stick (focused
     "Use" button), Enter opens the vault (focused tile), which asks sysd for
@@ -2915,15 +3040,20 @@ def run_ui_flow(vm: "VM", kv: dict[str, str]) -> None:
     def shot(tag: str) -> None:
         vm.screendump(os.path.join(shots, f"screen-ui-{tag}.ppm"))
 
+    def wait_drawn() -> None:
+        # The restarted UI must be on screen before any key is sent: keys
+        # sent to a black screen are lost or land on a later widget.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            scr = vm.screendump(os.path.join(shots, "screen-uiflow.ppm"))
+            if scr is not None and scr.looks_like_ui():
+                return
+            time.sleep(1)
+        log("  UI flow: the restarted UI never appeared on screen")
+
     step(f"{py} allowothers ui_other_sticks; {py} cursor; "
          "systemctl restart pyxis-ui.service", "U0")
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        scr = vm.screendump(os.path.join(os.path.dirname(vm.qemu_log),
-                                         "screen-uiflow.ppm"))
-        if scr is not None and scr.looks_like_ui():
-            break
-        time.sleep(1)
+    wait_drawn()
     # The start screen has listed the sticks; one frame later the first
     # "Use" button is focused.
     step(f"{py} uiwait ui_listed listed 60", "U1", 90)
@@ -2951,6 +3081,9 @@ def run_ui_flow(vm: "VM", kv: dict[str, str]) -> None:
         press("ctrl", "alt", "esc")
         step(f"{py} uiwait ui_panic panic 60", "U6", 90)
         shot("U6")
+        if artifacts:
+            run_import_flow(vm, kv, artifacts, step, press, type_text, shot,
+                            wait_drawn)
     except QmpError as e:
         log(f"  QMP send-key failed: {e}")
     # For the log only: sysd, usbguard and kernel lines since the UI restart,
@@ -2960,6 +3093,52 @@ def run_ui_flow(vm: "VM", kv: dict[str, str]) -> None:
                 f"journalctl -q --no-pager -o short-monotonic {cur} -u pyxis-sysd -u usbguard; "
                 f"journalctl -q --no-pager -o short-monotonic {cur} -k; "
                 "echo PXV_UIDIAG_END", "U7", 60)
+
+
+def run_import_flow(vm: "VM", kv: dict[str, str], artifacts: str,
+                    step, press, type_text, shot, wait_drawn) -> None:
+    """F7: after the F9 flow's panic lock. An empty FAT stick is plugged in;
+    root allows and mounts it and the phrase stick read-only and restarts the
+    UI. Keys: the vault tile has the focus, Tab reaches "Import to another
+    stick", Enter opens it (folder name prefilled, focused), Enter, the
+    source password, Enter. Adds ui_imp_* keys."""
+    py = "python3 /run/pxv-phrase.py"
+    stick = os.path.join(artifacts, "import-stick.img")
+    make_import_stick(stick)
+    vm.qmp.command("blockdev-add", **{
+        "node-name": "pximport", "driver": "raw", "read-only": False,
+        "file": {"driver": "file", "filename": stick, "read-only": False}})
+    vm.qmp.command("device_add", driver="usb-storage", bus="xhci.0",
+                   drive="pximport", id="pximportdev", serial="pxvimport",
+                   removable=True)
+    step(f"{py} prepimport ui_imp_prep {IMPORT_UUID}; {py} cursor; "
+         "systemctl restart pyxis-ui.service", "I0", 150)
+    wait_drawn()
+    step(f"{py} uiwait ui_imp_listed listed 60", "I1", 90)
+    time.sleep(3)
+    shot("I1")
+    press("tab")
+    time.sleep(1)
+    press("ret")
+    step(f"{py} uiwait ui_imp_screen phrase 60 {IMPORT_UUID}", "I2", 90)
+    time.sleep(3)
+    shot("I2")
+    press("ret")
+    time.sleep(1)
+    type_text(UI_VAULT_PASSWORD)
+    press("ret")
+    step(f"{py} uiwait ui_import open 120 {IMPORT_UUID}", "I3", 150)
+    shot("I3")
+    step(f"{py} importcheck ui_imp_files {IMPORT_UUID}", "I4", 60)
+    press("ctrl", "alt", "esc")
+    step(f"{py} uiwait ui_imp_panic panic 60 {IMPORT_UUID}", "I5", 90)
+    # Unplug it again: the later tests expect their own set of sticks.
+    try:
+        vm.qmp.command("device_del", id="pximportdev")
+        time.sleep(2)
+        vm.qmp.command("blockdev-del", **{"node-name": "pximport"})
+    except QmpError as e:
+        log(f"  import stick removal: {e}")
 
 
 # H1: filesystem allowlist. One hot-plugged GPT stick: an ext4 partition
@@ -4306,6 +4485,70 @@ def eval_ui_flow(report: Report, kv: dict[str, str]) -> None:
                       "(panic lock)", "LAW-05.3",
                st.get("met") == "yes" and st.get("exposed") == "no",
                kv.get("ui_panic", "?"))
+
+    if kv.get("gate_boot_stick") == "combined":
+        report.add(group, "a boot stick that also holds a vault partition is not "
+                          "marked as the boot medium, so its vault stays offered",
+                   "LAW-03.6", kv.get("ui_boot_medium") == "False",
+                   f"pxvboot (pyxisOS + vault partition) "
+                   f"boot_medium={kv.get('ui_boot_medium', '?')}")
+    else:
+        report.add(group, "sysd marks the boot-only stick as the boot medium, so the "
+                          "start screen does not offer it", "F9",
+                   kv.get("ui_boot_medium") == "True",
+                   f"pxvboot boot_medium={kv.get('ui_boot_medium', '?')} (the flow "
+                   "above ran with it still blocked)")
+    ro_ok = "ro=1;write=refused-EPERM"
+    report.add(group, "the kernel keeps a mounted stick read-only (BLKROSET) and "
+                      "lifts it only while a vault folder is exposed", "M8",
+               kv.get("phrase_blkro_mounted") == ro_ok
+               and kv.get("phrase_blkro_exposed") == "ro=0;write=skipped"
+               and kv.get("phrase_blkro_released") == ro_ok,
+               f"mounted: {kv.get('phrase_blkro_mounted', '?')}, exposed: "
+               f"{kv.get('phrase_blkro_exposed', '?')}, released and remounted: "
+               f"{kv.get('phrase_blkro_released', '?')}")
+    report.add(group, "an empty folder sysd created is removed when the exposure "
+                      "ends, so the name can be created again", "F7",
+               kv.get("phrase_emptydir") == "vault_exposed/+ok+vault_exposed/+ok"
+               and kv.get("phrase_emptydir_after") == "absent",
+               f"expose/release twice: {kv.get('phrase_emptydir', '?')}, "
+               f"mount={kv.get('phrase_mount_empty', '?')}, "
+               f"after remount: {kv.get('phrase_emptydir_after', '?')}")
+
+    # F7: import the vault to an empty second stick.
+    report.add(group, "import: both sticks mounted read-only and the UI restarted "
+                      "(control)", "F7",
+               kv.get("ui_imp_prep") == "mounted+mounted"
+               and _ui_step(kv, "ui_imp_listed")[0].get("met") == "yes",
+               f"prep={kv.get('ui_imp_prep', '?')}, listed={kv.get('ui_imp_listed', '?')}")
+    st, audit = _ui_step(kv, "ui_imp_screen")
+    report.add(group, "import: the screen asks sysd for the source vault's phrase "
+                      "before the password", "LAW-04.6",
+               st.get("met") == "yes" and "phrase_show:shown" in audit
+               and not any(a.startswith(("session_unlock", "vault_expose"))
+                           for a in audit),
+               kv.get("ui_imp_screen", "?"))
+    st, audit = _ui_step(kv, "ui_import")
+    order = [a for a in audit if a.startswith(("session_unlock", "vault_expose"))]
+    report.add(group, "import: the source password unlocks, the target folder is "
+                      "exposed and the UI opens the copy", "F7",
+               st.get("met") == "yes"
+               and order == ["session_unlock:ok", "vault_expose:ok"]
+               and st.get("lock") == "held",
+               kv.get("ui_import", "?"))
+    files = dict(e.split("=", 1) for e in kv.get("ui_imp_files", "").split(";")
+                 if "=" in e)
+    names = set(files.get("names", "").split("+"))
+    report.add(group, "import: only the ciphertext is copied, byte for byte (no "
+                      "phrase files, no side files)", "F7",
+               files.get("same") == "yes"
+               and {"vault.pxh", "vault.pxc"} <= names
+               and names <= {"vault.pxh", "vault.pxc", ".pyxis.lock"},
+               kv.get("ui_imp_files", "?"))
+    st, audit = _ui_step(kv, "ui_imp_panic")
+    report.add(group, "import: Ctrl+Alt+Escape ends the target's exposure",
+               "LAW-05.3", st.get("met") == "yes" and st.get("exposed") == "no",
+               kv.get("ui_imp_panic", "?"))
 
 
 def eval_phrase_tests(report: Report, kv: dict[str, str], expected_pcr11: bytes) -> None:
@@ -6622,6 +6865,9 @@ def main() -> int:
         probe_image = os.path.join(artifacts, "same-stick.raw")
         make_same_stick(image, probe_image)
     kv: dict[str, str] = {}
+    # Which stick the probe boots from: the F9 boot-medium check expects
+    # sysd to mark a boot-only stick, never one that also holds a vault.
+    boot_stick = "combined" if probe_image != image else "boot-only"
     probe_screen = None
     ruleset = ""
     cdb = ""
@@ -6692,6 +6938,7 @@ def main() -> int:
                         break
                     clean = vm.console.clean()
                     kv = parse_probe_output(clean)
+                    kv["gate_boot_stick"] = boot_stick
                     ruleset = nft_ruleset_slice(clean)
                     cdb = marker_slice(clean, b"PXV_CDB_BEGIN", b"PXV_CDB_END")
                     missing = [k for k in expected_kv if k not in kv]

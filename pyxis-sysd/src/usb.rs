@@ -14,10 +14,15 @@
 //! inside a name can never pose as a rule keyword, and they reach the UI only
 //! as short printable display strings.
 
+use std::collections::HashSet;
+
 use serde::Serialize;
 use zbus::{Connection, Proxy};
 
-use crate::error::{Error, ErrorCode, Result};
+use crate::{
+    devices::UsbIdentity,
+    error::{Error, ErrorCode, Result},
+};
 
 const USBGUARD_SERVICE: &str = "org.usbguard1";
 const DEVICES_PATH: &str = "/org/usbguard1/Devices";
@@ -68,6 +73,16 @@ impl UsbDevice {
                 .iter()
                 .all(|interface| interface.starts_with(MASS_STORAGE_CLASS))
     }
+
+    /// True if this usbguard device matches a physical USB identity read from
+    /// sysfs (`via-port`, case-insensitive `vvvv:pppp` id, and `serial`).
+    fn matches_identity(&self, identity: &UsbIdentity) -> bool {
+        !identity.port.is_empty()
+            && !identity.usb_id.is_empty()
+            && self.port == identity.port
+            && self.usb_id.eq_ignore_ascii_case(&identity.usb_id)
+            && self.serial == identity.serial
+    }
 }
 
 /// What the UI sees of a USB storage device.
@@ -79,6 +94,10 @@ pub struct UsbStorageDevice {
     pub allowed: bool,
     /// Devices that are not storage-only are listed but cannot be allowed.
     pub storage_only: bool,
+    /// True when this device matches a boot-only pyxisOS medium remembered at
+    /// daemon startup (F9). The UI skips offering a "Use ..." button for it;
+    /// `usb_storage_allow` still allows it if asked explicitly.
+    pub boot_medium: bool,
     pub usb_id: String,
     pub name: String,
     pub serial: String,
@@ -278,22 +297,34 @@ impl Usbguard {
     }
 }
 
-/// Every USB device with a mass-storage interface.
-pub(crate) async fn list_storage() -> Result<Vec<UsbStorageDevice>> {
-    let devices = Usbguard::connect().await?.devices().await?;
-    Ok(devices
+fn storage_devices_from_list(
+    devices: &[UsbDevice],
+    boot_media: &HashSet<UsbIdentity>,
+) -> Vec<UsbStorageDevice> {
+    devices
         .iter()
         .filter(|device| device.has_storage())
         .map(|device| UsbStorageDevice {
             id: device.id,
             allowed: device.target == Target::Allow,
             storage_only: device.is_storage_only(),
+            boot_medium: boot_media
+                .iter()
+                .any(|identity| device.matches_identity(identity)),
             usb_id: display(&device.usb_id),
             name: display(&device.name),
             serial: display(&device.serial),
             port: display(&device.port),
         })
-        .collect())
+        .collect()
+}
+
+/// Every USB device with a mass-storage interface.
+pub(crate) async fn list_storage(
+    boot_media: &HashSet<UsbIdentity>,
+) -> Result<Vec<UsbStorageDevice>> {
+    let devices = Usbguard::connect().await?.devices().await?;
+    Ok(storage_devices_from_list(&devices, boot_media))
 }
 
 /// Authorize exactly one storage-only device, on an explicit user request.
@@ -383,7 +414,13 @@ pub(crate) async fn block_all_storage() -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, display, find_matching_storage_id, parse_device};
+    use std::collections::HashSet;
+
+    use crate::devices::UsbIdentity;
+
+    use super::{
+        Target, display, find_matching_storage_id, parse_device, storage_devices_from_list,
+    };
 
     type TestResult = Result<(), &'static str>;
     const UNPARSED: &str = "rule does not parse";
@@ -501,6 +538,95 @@ mod tests {
             find_matching_storage_id(&duplicate, "1-1", "46f4:0001"),
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn boot_medium_matching_checks_port_usb_id_and_serial() -> TestResult {
+        let boot_stick = parse_device(
+            1,
+            r#"block id 46F4:0001 serial "pxvboot" name "QEMU USB HARDDRIVE" via-port "1-1" with-interface 08:06:50"#,
+        )
+        .ok_or(UNPARSED)?;
+        let different_port = parse_device(
+            2,
+            r#"block id 46f4:0001 serial "pxvboot" name "QEMU USB HARDDRIVE" via-port "1-2" with-interface 08:06:50"#,
+        )
+        .ok_or(UNPARSED)?;
+        let different_serial_same_port = parse_device(
+            3,
+            r#"block id 46f4:0001 serial "pxvphrase" name "QEMU USB HARDDRIVE" via-port "1-1" with-interface 08:06:50"#,
+        )
+        .ok_or(UNPARSED)?;
+        let different_vendor_same_port = parse_device(
+            4,
+            r#"block id 1234:5678 serial "pxvboot" name "Other Stick" via-port "1-1" with-interface 08:06:50"#,
+        )
+        .ok_or(UNPARSED)?;
+        let empty_serial_same_port = parse_device(
+            5,
+            r#"block id 46f4:0001 serial "" name "No Serial Stick" via-port "1-1" with-interface 08:06:50"#,
+        )
+        .ok_or(UNPARSED)?;
+
+        let mut boot_media = HashSet::new();
+        boot_media.insert(UsbIdentity {
+            port: "1-1".to_owned(),
+            usb_id: "46f4:0001".to_owned(),
+            serial: "pxvboot".to_owned(),
+        });
+
+        let listed = storage_devices_from_list(
+            &[
+                boot_stick,
+                different_port,
+                different_serial_same_port,
+                different_vendor_same_port,
+                empty_serial_same_port,
+            ],
+            &boot_media,
+        );
+        assert_eq!(listed.len(), 5);
+        assert!(listed[0].boot_medium);
+        assert!(!listed[1].boot_medium);
+        assert!(!listed[2].boot_medium);
+        assert!(!listed[3].boot_medium);
+        assert!(!listed[4].boot_medium);
+
+        // Fail safe after an M6 restart (empty remembered set): mark nothing.
+        let empty = HashSet::new();
+        let listed_after_restart = storage_devices_from_list(
+            &[parse_device(
+                1,
+                r#"block id 46f4:0001 serial "pxvboot" name "QEMU USB HARDDRIVE" via-port "1-1" with-interface 08:06:50"#,
+            )
+            .ok_or(UNPARSED)?],
+            &empty,
+        );
+        assert_eq!(listed_after_restart.len(), 1);
+        assert!(!listed_after_restart[0].boot_medium);
+
+        // A malformed remembered identity with empty port or usb_id never matches.
+        let mut incomplete = HashSet::new();
+        incomplete.insert(UsbIdentity {
+            port: String::new(),
+            usb_id: "46f4:0001".to_owned(),
+            serial: "pxvboot".to_owned(),
+        });
+        incomplete.insert(UsbIdentity {
+            port: "1-1".to_owned(),
+            usb_id: String::new(),
+            serial: "pxvboot".to_owned(),
+        });
+        let listed_incomplete = storage_devices_from_list(
+            &[parse_device(
+                1,
+                r#"block id 46f4:0001 serial "pxvboot" name "QEMU USB HARDDRIVE" via-port "1-1" with-interface 08:06:50"#,
+            )
+            .ok_or(UNPARSED)?],
+            &incomplete,
+        );
+        assert!(!listed_incomplete[0].boot_medium);
         Ok(())
     }
 }
