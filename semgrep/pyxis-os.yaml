@@ -581,3 +581,16 @@ rules:
       - patterns:
           - pattern-regex: '(?s)\A(?=[\s\S]*(?m:^\[Service\]\s*$))[\s\S]*\z'
           - pattern-not-regex: (?m)^DevicePolicy\s*=\s*(closed|strict)\s*$
+
+  - id: pyxisos-mkosi-narrow-build-sources
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "mkosi.conf"
+        - "**/mkosi.conf"
+    message: >
+      L8 Violation: BuildSources= must not bind the repository root (..) into
+      the build sandbox. Bind only the directories the build scripts read
+      (today ../systemd:systemd), so .git, caches and unrelated trees stay out.
+    pattern-regex: (?m)^BuildSources\s*=(?:[^\n]*[,\s])?\s*\.\./?(?::|[,\s]|$)

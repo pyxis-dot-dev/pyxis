@@ -77,11 +77,11 @@ superblock).  Pass criteria: kernel starts, but no userspace and no shell is
 ever reached (fail-closed, LAW-04.3), with dm-verity failure evidence logged.
 
 Air-gapped egress proof: the probe boot attaches a QEMU slirp NIC and the
-harness deliberately configures a static address/route via systemd-networkd
-inside the guest -- with the LAW-05.1 default-drop OUTPUT policy a TCP
-connect to the virtual gateway must time out (packets silently dropped); a
-successful or refused connection means packets left the host and the law is
-violated.
+harness deliberately configures a static address/route over rtnetlink
+inside the guest (the image masks systemd-networkd and systemd-resolved) --
+with the LAW-05.1 default-drop OUTPUT policy a TCP connect to the virtual
+gateway must time out (packets silently dropped); a successful or refused
+connection means packets left the host and the law is violated.
 
 Exit codes: 0 = all assertions passed (warnings allowed), 1 = at least one
 assertion failed, 2 = environment/harness error (missing tools, unusable
@@ -1566,9 +1566,40 @@ open("/run/pxv-sbx.py", "w").write(NL.join([
     "        out.append('rfkill=open')",
     "    except OSError as e:",
     "        out.append('rfkill=' + (errno.errorcode.get(e.errno) or str(e.errno)))",
+    # L10: the uevent socket libinput needs opens; a write over NETLINK_ROUTE
+    # (set lo up, a no-op if it were allowed) and a user namespace (the only
+    # way an unprivileged process gets CAP_NET_ADMIN) are both refused.
+    "import struct, sys",
+    "def en(e):",
+    "    return errno.errorcode.get(e) or str(e)",
+    "try:",
+    "    socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 15).close()",
+    "    out.append('nl_uevent=open')",
+    "except OSError as e:",
+    "    out.append('nl_uevent=' + en(e.errno))",
+    "try:",
+    "    nl = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)",
+    "    nl.settimeout(5)",
+    "    nl.bind((0, 0))",
+    "    body = struct.pack('=BBHiII', 0, 0, 0, 1, 1, 1)",
+    "    nl.send(struct.pack('=IHHII', 16 + len(body), 16, 5, 1, 0) + body)",
+    "    err = struct.unpack_from('=i', nl.recv(4096), 16)[0]",
+    "    nl.close()",
+    "    out.append('nl_route_set=' + ('ok' if err == 0 else en(-err)))",
+    "except OSError as e:",
+    "    out.append('nl_route_set=sock' + en(e.errno))",
+    "child = os.fork()",
+    "if child == 0:",
+    "    try:",
+    "        os.unshare(os.CLONE_NEWUSER)",
+    "        os._exit(0)",
+    "    except OSError as e:",
+    "        os._exit(e.errno or 255)",
+    "rc = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])",
+    "out.append('userns=' + ('created' if rc == 0 else en(rc)))",
     "out.append('cgroup=' + open('/proc/self/cgroup').read().strip().split('::')[-1])",
     "out.append('uid=' + str(os.getuid()))",
-    "open('" + SBX_OUT + "', 'w').write(','.join(out))",
+    "open(sys.argv[1] if len(sys.argv) > 1 else '" + SBX_OUT + "', 'w').write(','.join(out))",
     ""]))
 dropin = "/run/systemd/system/pyxis-ui.service.d/90-pxv-sandbox.conf"
 os.makedirs(os.path.dirname(dropin), exist_ok=True)
@@ -1604,6 +1635,11 @@ try:
     kv("ui_sandbox_control", open(SBX_OUT).read().strip())
 except OSError:
     kv("ui_sandbox_control", "none")
+run("/run/pxv-gate/python3", "/run/pxv-sbx.py", "/run/pxv-sbx-root")
+try:
+    kv("ui_sandbox_root", open("/run/pxv-sbx-root").read().strip())
+except OSError:
+    kv("ui_sandbox_root", "none")
 os.unlink(dropin)
 run("systemctl", "daemon-reload")
 run("systemctl", "restart", "pyxis-ui.service")
@@ -1705,11 +1741,225 @@ HARDEN_KV = (
     "iommu_units", "iommu_group_types", "iommu_strict_log", "verity_table_panic",
     "sysd_sysctl_rw", "login_sessions", "user_manager", "seatd_state",
     "pyxis_cgroups", "sysd_peer_root", "sysd_peer_pyxis", "ui_exec",
-    "ui_sandbox", "ui_sandbox_control", "root_interpreters", "gate_tools",
+    "ui_sandbox", "ui_sandbox_control", "ui_sandbox_root", "root_interpreters", "gate_tools",
     "usb_authorized_default", "usb_rules", "ui_binds_to", "ui_requires", "ui_after",
     "sysd_type", "ui_output", "usb_fw_states", "pyxis_journal_lines", "root_journal_lines", "n4_unmasked",
     "pk_pyxis", "pk_nobody",
 )
+
+
+# Configure the QEMU e1000 NIC over rtnetlink (stdlib only) so the image does
+# not need systemd-networkd/systemd-resolved just to run the LAW-05.1 egress
+# proof. Message builders are pure functions exercised by --self-test.
+NETCFG_PY = r"""import errno, os, socket, struct, sys, time
+
+NETLINK_ROUTE = 0
+NLM_F_REQUEST = 0x01
+NLM_F_ACK = 0x04
+NLM_F_REPLACE = 0x100
+NLM_F_CREATE = 0x400
+NLMSG_ERROR = 2
+
+RTM_NEWLINK = 16
+RTM_NEWADDR = 20
+RTM_NEWROUTE = 24
+
+IFF_UP = 1
+IFA_ADDRESS = 1
+IFA_LOCAL = 2
+
+RT_TABLE_MAIN = 254
+RTPROT_STATIC = 4
+RT_SCOPE_UNIVERSE = 0
+RTN_UNICAST = 1
+RTA_OIF = 4
+RTA_GATEWAY = 5
+
+
+def nlmsg_align(n):
+    return (n + 3) & ~3
+
+
+def build_rta(rta_type, payload):
+    rta_len = 4 + len(payload)
+    pad = (-rta_len) & 3
+    return struct.pack("=HH", rta_len, rta_type) + payload + bytes(pad)
+
+
+def build_nlmsg(msg_type, flags, seq, pid, body):
+    msg_len = 16 + len(body)
+    pad = (-msg_len) & 3
+    return struct.pack("=IHHII", msg_len, msg_type, flags, seq, pid) + body + bytes(pad)
+
+
+def build_link_up(ifindex, seq=1, pid=0):
+    body = struct.pack("=BBHiII", socket.AF_UNSPEC, 0, 0, ifindex, IFF_UP, IFF_UP)
+    return build_nlmsg(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, seq, pid, body)
+
+
+def build_addr_add(ifindex, addr, prefixlen, seq=2, pid=0):
+    ip = socket.inet_aton(addr)
+    body = (
+        struct.pack("=BBBBI", socket.AF_INET, prefixlen, 0, RT_SCOPE_UNIVERSE, ifindex)
+        + build_rta(IFA_LOCAL, ip)
+        + build_rta(IFA_ADDRESS, ip)
+    )
+    flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+    return build_nlmsg(RTM_NEWADDR, flags, seq, pid, body)
+
+
+def build_default_route(ifindex, gateway, seq=3, pid=0):
+    gw = socket.inet_aton(gateway)
+    body = (
+        struct.pack(
+            "=BBBBBBBBI",
+            socket.AF_INET,
+            0,
+            0,
+            0,
+            RT_TABLE_MAIN,
+            RTPROT_STATIC,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            0,
+        )
+        + build_rta(RTA_GATEWAY, gw)
+        + build_rta(RTA_OIF, struct.pack("=I", ifindex))
+    )
+    flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+    return build_nlmsg(RTM_NEWROUTE, flags, seq, pid, body)
+
+
+def parse_ack(buf, seq):
+    off = 0
+    while off + 16 <= len(buf):
+        nlmsg_len, nlmsg_type, _flags, nlmsg_seq, _pid = struct.unpack_from("=IHHII", buf, off)
+        if nlmsg_len < 16 or off + nlmsg_len > len(buf):
+            return -errno.EPROTO
+        if nlmsg_seq == seq and nlmsg_type == NLMSG_ERROR:
+            if nlmsg_len < 20:
+                return -errno.EPROTO
+            return struct.unpack_from("=i", buf, off + 16)[0]
+        off += nlmsg_align(nlmsg_len)
+    return None
+
+
+def find_iface_by_driver(driver="e1000", sys_net="/sys/class/net"):
+    try:
+        names = sorted(os.listdir(sys_net))
+    except OSError:
+        return None, None
+    for name in names:
+        try:
+            target = os.readlink(os.path.join(sys_net, name, "device", "driver"))
+        except OSError:
+            continue
+        if os.path.basename(target) == driver:
+            try:
+                with open(os.path.join(sys_net, name, "ifindex")) as fh:
+                    ifindex = int(fh.read().strip())
+            except (OSError, ValueError):
+                continue
+            return name, ifindex
+    return None, None
+
+
+def kv(key, value):
+    print("PXV_KV " + key + "=" + str(value), flush=True)
+
+
+def print_operstates(sys_net="/sys/class/net"):
+    try:
+        names = sorted(os.listdir(sys_net))
+    except OSError:
+        return
+    for name in names:
+        try:
+            with open(os.path.join(sys_net, name, "operstate")) as fh:
+                state = fh.read().strip()
+        except OSError:
+            state = ""
+        kv("net_after:" + name, state)
+
+
+def wait_operstate_up(iface, timeout=4.0, sys_net="/sys/class/net"):
+    path = os.path.join(sys_net, iface, "operstate")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with open(path) as fh:
+                if fh.read().strip() == "up":
+                    return "up"
+        except OSError:
+            pass
+        time.sleep(0.1)
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def send_and_ack(sock, msg, seq):
+    sock.sendto(msg, (0, 0))
+    while True:
+        buf = sock.recv(4096)
+        if not buf:
+            return errno.EPROTO
+        err = parse_ack(buf, seq)
+        if err is not None:
+            return 0 if err == 0 else (-err if err < 0 else err)
+
+
+def main():
+    iface, ifindex = find_iface_by_driver("e1000")
+    if iface is None:
+        kv("netcfg", "error:find:" + str(errno.ENOENT))
+        print_operstates()
+        return 1
+    print(f"netcfg: iface={iface} ifindex={ifindex} addr=10.0.2.15/24 gw=10.0.2.2", flush=True)
+    sock = None
+    step = "socket"
+    try:
+        sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_ROUTE)
+        sock.settimeout(5.0)
+        sock.bind((0, 0))
+        pid = sock.getsockname()[0]
+        step = "link"
+        rc = send_and_ack(sock, build_link_up(ifindex, seq=1, pid=pid), 1)
+        if rc != 0:
+            kv("netcfg", f"error:{step}:{rc}")
+            print_operstates()
+            return 1
+        state = wait_operstate_up(iface)
+        for step, seq, msg in (
+            ("addr", 2, build_addr_add(ifindex, "10.0.2.15", 24, seq=2, pid=pid)),
+            ("route", 3, build_default_route(ifindex, "10.0.2.2", seq=3, pid=pid)),
+        ):
+            rc = send_and_ack(sock, msg, seq)
+            if rc != 0:
+                kv("netcfg", f"error:{step}:{rc}")
+                print_operstates()
+                return 1
+    except OSError as e:
+        code = e.errno if e.errno is not None else (
+            errno.ETIMEDOUT if isinstance(e, TimeoutError) else errno.EIO
+        )
+        kv("netcfg", f"error:{step}:{code}")
+        print_operstates()
+        return 1
+    finally:
+        if sock is not None:
+            sock.close()
+    print(f"netcfg: {iface} operstate={state}", flush=True)
+    kv("netcfg", "ok")
+    print_operstates()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
 
 
 def probe_script(egress_timeout: int, ui_debug: bool = False,
@@ -1752,17 +2002,10 @@ echo PXV_CDB_END
 echo PXV_KV coredump_dir=$(ls /var/lib/systemd/coredump 2>/dev/null | wc -l)
 for n in /sys/class/net/*; do echo PXV_KV net_before:${{n##*/}}=$(cat $n/operstate 2>/dev/null); done
 echo PXV_KV route_rows=$(wc -l < /proc/net/route)
-mkdir -p /run/systemd/network
-rm -f /run/systemd/network/10-pxv.network
-printf '[Match]\\nDriver=e1000\\n\\n' > /run/systemd/network/10-pxv.network
-printf '[Network]\\nAddress=10.0.2.15/24\\n' >> /run/systemd/network/10-pxv.network
-printf 'Gateway=10.0.2.2\\n' >> /run/systemd/network/10-pxv.network
-systemctl restart systemd-networkd.service
-sleep 4
-for n in /sys/class/net/*; do echo PXV_KV net_after:${{n##*/}}=$(cat $n/operstate 2>/dev/null); done
+cat > /run/pxv-net.py <<'PXVNET'
+{NETCFG_PY}PXVNET
 echo PXV_NETCFG_BEGIN
-cat /run/systemd/network/10-pxv.network
-networkctl list --no-pager
+python3 /run/pxv-net.py 2>&1
 echo PXV_NETCFG_END
 echo PXV_KV route_rows_after=$(wc -l < /proc/net/route)
 echo PXV_NFT_BEGIN
@@ -1854,7 +2097,7 @@ EXPECTED_KV = STACK_KV + (
     "zram_module", "scratch_fstype", "scratch_opts", "scratch_stat", "tmp_opts", "vartmp_opts", "varlib_opts",
     "core_pattern", "suid_dumpable", "ulimit_c", "coredumpctl_present",
     "crash_rc", "devnull_after_crash", "core_limit_sysd", "core_limit_ui", "coredump_dir", "route_rows", "route_rows_after",
-    "egress_rc", "cmdline", "debug_shell_unit", "ext_units", "cred_imported",
+    "netcfg", "egress_rc", "cmdline", "debug_shell_unit", "ext_units", "cred_imported",
     "boot_status", "sb_var", "toram_mnt", "toram_files", "toram_dm_slaves", "toram_links",
     "toram_stick", "toram_stick_holders", "toram_stick_mounts", "memtotal_kib",
     "wifi_kmod", "kmod_control", "wifi_kdirs", "wifi_iwd", "fw_top",
@@ -4048,6 +4291,10 @@ def eval_runtime_tests(report: Report, kv: dict[str, str],
         report.info(group, "interfaces at boot", "LAW-05.1",
                     "all non-lo interfaces down until harness opt-in")
 
+    netcfg = kv.get("netcfg", "?")
+    report.add(group, "the harness configured the NIC (control)", "LAW-05.1",
+               netcfg == "ok", f"netcfg={netcfg}")
+
     route_rows = _to_int(kv.get("route_rows_after", kv.get("route_rows")))
     route_ready = route_rows >= 3
     egress_rc = kv.get("egress_rc", "?")
@@ -4176,6 +4423,7 @@ N4_MASKED = (
     "systemd-repart.socket", "systemd-storage-block.socket", "systemd-storage-fs.socket",
     "systemd-factory-reset.socket", "systemd-bootctl.socket", "systemd-cryptenroll.socket",
     "systemd-pcrlock.socket", "systemd-report.socket",
+    "systemd-networkd.service", "systemd-resolved.service",
 )
 # N4: actions systemd ships with allow_any=yes, i.e. granted to any local
 # user without a session, which is what `pyxis` is since M1.
@@ -4308,6 +4556,22 @@ def eval_hardening(report: Report, kv: dict[str, str], running: list[str]) -> No
                f"inet: {sbx.get('inet', '?')}, inet6: {sbx.get('inet6', '?')}")
     report.add(group, "the UI cannot open /dev/rfkill (device cgroup)", "LAW-05.1",
                sbx.get("rfkill") == "EPERM", f"rfkill: {sbx.get('rfkill', '?')}")
+    root = dict(e.split("=", 1) for e in kv.get("ui_sandbox_root", "").split(",")
+                if "=" in e)
+    report.add(group, "root changes a link over netlink and makes a user namespace "
+                      "(control)", "L10",
+               root.get("nl_route_set") == "ok" and root.get("userns") == "created",
+               f"root: nl_route_set={root.get('nl_route_set', '?')}, "
+               f"userns={root.get('userns', '?')}")
+    report.add(group, "the UI keeps the uevent netlink socket (libinput hotplug)",
+               "L10", sbx.get("nl_uevent") == "open",
+               f"nl_uevent: {sbx.get('nl_uevent', '?')}")
+    report.add(group, "the UI cannot change the network over netlink", "L10",
+               sbx.get("nl_route_set") == "EPERM",
+               f"RTM_NEWLINK lo up: {sbx.get('nl_route_set', '?')}")
+    report.add(group, "the UI cannot make a user namespace (no CAP_NET_ADMIN path)",
+               "L10", sbx.get("userns") == "EPERM",
+               f"unshare(CLONE_NEWUSER): {sbx.get('userns', '?')}")
 
     group = "sysd"
     report.add(group, "sysd answers root (control)", "H2",
@@ -4424,8 +4688,10 @@ def eval_stack_tests(report: Report, kv: dict[str, str],
     group = "stack"
     report.info(group, "system state after boot", "LAW-07.3",
                 kv.get("boot_state", "?"))
-    report.info(group, "failed units after boot", "LAW-07.3",
-                kv.get("failed_units", "").strip(",") or "none")
+    failed = kv.get("failed_units", "?").strip(",")
+    report.add(group, "no unit failed during boot (StateDirectory=/CacheDirectory= "
+                      "units on the read-only root)", "N2",
+               "failed_units" in kv and not failed, f"failed: {failed or 'none'}")
 
     # ---- pyxis-sysd ----------------------------------------------------
     report.add(group, "pyxis-sysd is packaged at /usr/bin/pyxis-sysd", "LAW-01.2",
@@ -5651,10 +5917,88 @@ def run_self_test() -> int:
               f"off={off} old={old:02x} new={new:02x} changed={changed} "
               f"base image untouched={untouched}")
 
+    # rtnetlink guest helper (NETCFG_PY) message layout & parser checks
+    net_ns: dict[str, object] = {"__name__": "pxv_net_selftest"}
+    exec(compile(NETCFG_PY, "/run/pxv-net.py", "exec"), net_ns)
+    check("rtnetlink: probe_script embeds NETCFG_PY verbatim",
+          NETCFG_PY + "PXVNET\n" in probe_script(8))
+
+    # RTA length (excludes trailing padding) and 4-byte alignment
+    rta_ok = True
+    for plen in (0, 1, 2, 3, 4, 5):
+        rta = net_ns["build_rta"](7, b"A" * plen)
+        rlen, rtype = struct.unpack_from("=HH", rta, 0)
+        want_wire = (4 + plen + 3) & ~3
+        if not (rlen == 4 + plen and rtype == 7 and len(rta) == want_wire
+                and len(rta) % 4 == 0 and rta[4:4 + plen] == b"A" * plen
+                and rta[4 + plen:] == bytes(want_wire - 4 - plen)):
+            rta_ok = False
+    check("rtnetlink: build_rta lengths and 4-byte padding", rta_ok)
+
+    # Hand-verified little-endian wire layouts (pyxisOS is x86_64)
+    msg_link = net_ns["build_link_up"](2, seq=1, pid=0)
+    want_link = bytes.fromhex(
+        "20000000 1000 0500 01000000 00000000"  # nlmsghdr: len=32 RTM_NEWLINK REQ|ACK seq=1 pid=0
+        "00 00 0000 02000000 01000000 01000000"  # ifinfomsg: AF_UNSPEC pad type=0 idx=2 IFF_UP IFF_UP
+    )
+    check("rtnetlink: RTM_NEWLINK byte-exact layout",
+          len(msg_link) == 32 and len(msg_link) % 4 == 0
+          and (sys.byteorder != "little" or msg_link == want_link),
+          f"len={len(msg_link)} hex={msg_link.hex()}")
+
+    msg_addr = net_ns["build_addr_add"](2, "10.0.2.15", 24, seq=2, pid=0)
+    want_addr = bytes.fromhex(
+        "28000000 1400 0505 02000000 00000000"  # nlmsghdr: len=40 RTM_NEWADDR REQ|ACK|CREATE|REPLACE seq=2
+        "02 18 00 00 02000000"  # ifaddrmsg: AF_INET /24 flags=0 scope=UNIVERSE idx=2
+        "0800 0200 0a00020f"  # RTA: len=8 IFA_LOCAL=2 10.0.2.15
+        "0800 0100 0a00020f"  # RTA: len=8 IFA_ADDRESS=1 10.0.2.15
+    )
+    check("rtnetlink: RTM_NEWADDR byte-exact layout",
+          len(msg_addr) == 40 and len(msg_addr) % 4 == 0
+          and (sys.byteorder != "little" or msg_addr == want_addr),
+          f"len={len(msg_addr)} hex={msg_addr.hex()}")
+
+    msg_route = net_ns["build_default_route"](2, "10.0.2.2", seq=3, pid=0)
+    want_route = bytes.fromhex(
+        "2c000000 1800 0505 03000000 00000000"  # nlmsghdr: len=44 RTM_NEWROUTE REQ|ACK|CREATE|REPLACE seq=3
+        "02 00 00 00 fe 04 00 01 00000000"  # rtmsg: AF_INET /0 /0 tos=0 MAIN STATIC UNIVERSE UNICAST flags=0
+        "0800 0500 0a000202"  # RTA: len=8 RTA_GATEWAY=5 10.0.2.2
+        "0800 0400 02000000"  # RTA: len=8 RTA_OIF=4 ifindex=2
+    )
+    check("rtnetlink: RTM_NEWROUTE byte-exact layout",
+          len(msg_route) == 44 and len(msg_route) % 4 == 0
+          and (sys.byteorder != "little" or msg_route == want_route),
+          f"len={len(msg_route)} hex={msg_route.hex()}")
+
+    # parse_ack: success, negative errno, skipping unrelated seq, malformed
+    ack_other = struct.pack("=IHHIIi", 20, 2, 0, 99, 0, -13)
+    ack_ok = struct.pack("=IHHIIi", 20, 2, 0, 2, 0, 0)
+    ack_err = struct.pack("=IHHIIi", 20, 2, 0, 3, 0, -101)
+    ack_bad = struct.pack("=IHHII", 12, 2, 0, 1, 0)
+    check("rtnetlink: parse_ack handles ok, error, multi-msg and bad len",
+          net_ns["parse_ack"](ack_other + ack_ok, 2) == 0
+          and net_ns["parse_ack"](ack_err, 3) == -101
+          and net_ns["parse_ack"](ack_other, 2) is None
+          and net_ns["parse_ack"](ack_bad, 1) < 0)
+
+    # find_iface_by_driver on synthetic sysfs
+    with tempfile.TemporaryDirectory() as td:
+        os.makedirs(os.path.join(td, "lo"))
+        os.makedirs(os.path.join(td, "ens3", "device"))
+        os.symlink("../../../../bus/pci/drivers/e1000",
+                   os.path.join(td, "ens3", "device", "driver"))
+        with open(os.path.join(td, "ens3", "ifindex"), "w") as fh:
+            fh.write("2\n")
+        found = net_ns["find_iface_by_driver"]("e1000", sys_net=td)
+        missing = net_ns["find_iface_by_driver"]("virtio_net", sys_net=td)
+        check("rtnetlink: find_iface_by_driver reads sysfs driver symlink",
+              found == ("ens3", 2) and missing == (None, None),
+              f"found={found} missing={missing}")
+
     if failures:
         log(f"self-test FAILED: {failures}")
         return 2
-    log("self-test passed: GPT/FAT/PE parsers OK")
+    log("self-test passed: GPT/FAT/PE parsers and rtnetlink builder OK")
     return 0
 
 

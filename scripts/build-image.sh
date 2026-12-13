@@ -24,7 +24,7 @@
 #   default: flutter on PATH; a PYXIS_UI_BUNDLE must be built with
 #   --dart-define=PYXIS_OS=true>, PYXIS_MKOSI_WORKSPACE=<dir
 #   on a disk with room for the full root tree, outside the repo: mkosi refuses
-#   a workspace inside its BuildSources=..>,
+#   a workspace inside its BuildSources (systemd/)>,
 #   PYXIS_SB_KEY=<PEM private key>, PYXIS_SB_CERT=<PEM certificate>: the
 #   pyxisOS signing key pair. Both must live outside the repository.
 #   PYXIS_PCR_KEY=<PEM private key>, PYXIS_PCR_CERT=<PEM certificate>: the
