@@ -338,6 +338,14 @@ pub struct AppService {
     /// pyxisOS: a key checked against a read-only vault, waiting for its
     /// writable exposure (readonly_unlock.rs). Dropped on lock and new folder.
     pub(crate) verified: Mutex<Option<readonly_unlock::VerifiedKey>>,
+    /// True when running on pyxisOS (runtime-detected): disables plaintext
+    /// export (LAW-03.5), disables the loopback HTTP media server (LAW-05.4),
+    /// and pins scratch to `/run/pyxis/scratch` with no fallback (LAW-02.3).
+    pub(crate) pyxis_os: bool,
+    /// Test-only override for the pyxisOS scratch directory so unit tests can
+    /// verify present, missing, and unusable scratch paths without root.
+    #[cfg(test)]
+    pub(crate) pyxis_os_scratch_override: Option<PathBuf>,
 }
 
 impl Default for AppService {
@@ -349,6 +357,18 @@ impl Default for AppService {
 impl AppService {
     pub fn new(providers: HostProviders) -> Arc<Self> {
         Arc::new(Self::new_raw(providers))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_pyxis_os(
+        providers: HostProviders,
+        pyxis_os: bool,
+        pyxis_os_scratch_override: Option<PathBuf>,
+    ) -> Arc<Self> {
+        let mut svc = Self::new_raw(providers);
+        svc.pyxis_os = pyxis_os;
+        svc.pyxis_os_scratch_override = pyxis_os_scratch_override;
+        Arc::new(svc)
     }
 
     fn new_raw(providers: HostProviders) -> Self {
@@ -375,7 +395,38 @@ impl AppService {
             watchdog: Arc::new(watchdog::Watchdog::default()),
             pending_keyfile: Mutex::new(None),
             verified: Mutex::new(None),
+            pyxis_os: platform::detect_pyxis_os(),
+            #[cfg(test)]
+            pyxis_os_scratch_override: None,
         }
+    }
+
+    pub fn is_pyxis_os(&self) -> bool {
+        self.pyxis_os
+    }
+
+    pub(crate) fn check_feature(&self, feature: Feature) -> Result<(), AppError> {
+        Platform::CURRENT.check_with_pyxis_os(feature, self.pyxis_os)
+    }
+
+    /// Single source of truth for ephemeral encrypted scratch files
+    /// (`ArchiveScratch`, Vault Law 14 / `LAW-02.3`).
+    pub fn scratch_dir(&self) -> Result<PathBuf, AppError> {
+        #[cfg(test)]
+        let pyxis_scratch = self
+            .pyxis_os_scratch_override
+            .as_deref()
+            .unwrap_or_else(|| Path::new(platform::PYXIS_OS_SCRATCH_DIR));
+        #[cfg(not(test))]
+        let pyxis_scratch = Path::new(platform::PYXIS_OS_SCRATCH_DIR);
+
+        let dir = platform::resolve_scratch_dir(
+            self.pyxis_os,
+            pyxis_scratch,
+            self.providers.paths.as_ref(),
+        )?;
+        archive::scratch::cleanup_stale_scratch_files(&dir);
+        Ok(dir)
     }
 
     pub fn diag_ping(&self) -> watchdog::MainThreadLag {
@@ -1171,7 +1222,7 @@ impl AppService {
     }
 
     pub fn platform_info(&self) -> platform::PlatformInfo {
-        platform::PlatformInfo::of(Platform::CURRENT)
+        platform::PlatformInfo::of_with_pyxis_os(Platform::CURRENT, self.pyxis_os)
     }
 
     pub fn mobile_vaults(&self) -> Result<Vec<VaultEntry>, AppError> {
@@ -1471,7 +1522,16 @@ impl AppService {
 
     /// Always starts and returns the loopback server base URL for the open session
     /// (used by desktop `ffmpeg` thumbnailing and fallback video playback).
+    ///
+    /// Refused on pyxisOS (`LAW-05.4`): media plays strictly through the
+    /// in-memory `libmpv` `pyxis://` stream with no IP sockets.
     pub fn loopback_video_base_url(&self) -> Result<String, AppError> {
+        if self.pyxis_os {
+            return Err(AppError::with(
+                Problem::NotOnThisDevice,
+                "Loopback media streaming is disabled on pyxisOS; media plays only via the in-memory pyxis:// stream.",
+            ));
+        }
         let Some(session) = self.current_session() else {
             return Err(AppError::locked());
         };
@@ -1487,6 +1547,12 @@ impl AppService {
         session: &Arc<Session>,
         f: impl FnOnce(&loopback::LoopbackServer) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
+        if self.pyxis_os {
+            return Err(AppError::with(
+                Problem::NotOnThisDevice,
+                "Loopback media streaming is disabled on pyxisOS; media plays only via the in-memory pyxis:// stream.",
+            ));
+        }
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -1527,6 +1593,10 @@ impl AppService {
     }
 
     pub fn generate_video_thumb(&self, id: &str) -> Result<bool, AppError> {
+        if self.pyxis_os {
+            let _ = id;
+            return Ok(false);
+        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let _ = id;
@@ -1601,6 +1671,10 @@ impl AppService {
             } else {
                 None
             };
+            let mut features = session.features();
+            if self.pyxis_os {
+                features.export = false;
+            }
             Ok(VaultInfo {
                 algorithm: algorithm.display_name(),
                 algorithm_id: algorithm.id(),
@@ -1611,7 +1685,7 @@ impl AppService {
                 page_count: cap.as_ref().map(|c| c.page_count),
                 free_pages: cap.as_ref().map(|c| c.free_pages),
                 payload_per_page: cap.as_ref().map(|c| c.payload_per_page),
-                features: session.features(),
+                features,
             })
         })
     }
@@ -2121,7 +2195,7 @@ impl AppService {
 
     /// Decrypts one file and saves it where the user chooses.
     pub fn export_entry(&self, id: &str) -> Result<Option<String>, AppError> {
-        Platform::CURRENT.check(Feature::Export)?;
+        self.check_feature(Feature::Export)?;
         let id = parse_id(id)?;
         self.ensure_not_rekeying()?;
         let expected = self.current_session().ok_or_else(AppError::locked)?;
@@ -2702,5 +2776,52 @@ mod tests {
             first.take_lock().is_some(),
             "the first session should still hold it"
         );
+    }
+
+    #[test]
+    fn pyxis_os_refuses_export_and_loopback_apis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, id) = unlocked_session_with(tmp.path());
+        let id_str = id_text(id);
+
+        let svc = AppService::new_with_pyxis_os(HostProviders::default(), true, None);
+        *guard(&svc.session) = Some(Arc::clone(&session));
+
+        // LAW-03.5: platformInfo and vaultInfo report export disabled.
+        let pinfo = svc.platform_info();
+        assert!(!pinfo.export);
+        assert!(!pinfo.save_to_device);
+        assert!(!pinfo.quick_unlock);
+        let vinfo = svc.vault_info().unwrap();
+        assert!(!vinfo.features.export);
+
+        // LAW-03.5: every plaintext export API refuses immediately.
+        let err = svc.export_entry(&id_str).unwrap_err();
+        assert_eq!(err.code, "not-on-this-device");
+        let Err(err) = svc.fm_export(vec![files::ItemRef::Entry { id: id_str.clone() }]) else {
+            panic!("fm_export must be refused on pyxisOS");
+        };
+        assert_eq!(err.code, "not-on-this-device");
+        let err = svc
+            .save_to_device(vec![files::ItemRef::Entry { id: id_str.clone() }])
+            .unwrap_err();
+        assert_eq!(err.code, "not-on-this-device");
+
+        // LAW-05.4: loopback HTTP server and ffmpeg loopback thumbnailing are disabled.
+        let err = svc.loopback_video_base_url().unwrap_err();
+        assert_eq!(err.code, "not-on-this-device");
+        assert!(guard(&svc.video_server).is_none());
+
+        assert!(!svc.generate_video_thumb(&id_str).unwrap());
+        assert!(guard(&svc.video_server).is_none());
+
+        // Desktop mode (pyxis_os = false) keeps export and loopback working as before.
+        let desktop_svc = AppService::new_with_pyxis_os(HostProviders::default(), false, None);
+        *guard(&desktop_svc.session) = Some(session);
+        assert!(desktop_svc.platform_info().export);
+        assert!(desktop_svc.vault_info().unwrap().features.export);
+        let url = desktop_svc.loopback_video_base_url().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+        desktop_svc.stop_video_server();
     }
 }

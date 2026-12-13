@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:pyxis/bridge/api.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Encrypted video playback controller backed by `media_kit` (`libmpv`).
 ///
@@ -269,8 +270,13 @@ class PyxisVideoController extends ChangeNotifier {
 
   /// Builds the loopback fallback video URL matching `loopback.rs`'s
   /// `/v/<token>/video/<id>` route, handling trailing slashes cleanly.
+  ///
+  /// Forbidden on pyxisOS (`LAW-05.4`): throws [StateError] if called there.
   @visibleForTesting
   static String buildFallbackVideoUri(String base, String entryId) {
+    if (isPyxisOs) {
+      throw StateError('Loopback video playback is disabled on pyxisOS.');
+    }
     final trimmed = base.endsWith('/')
         ? base.substring(0, base.length - 1)
         : base;
@@ -278,6 +284,31 @@ class PyxisVideoController extends ChangeNotifier {
       return '$trimmed/$entryId';
     }
     return '$trimmed/video/$entryId';
+  }
+
+  /// Resolves the playback URI for [entryId].
+  ///
+  /// When [streamProtocolAttached] is true, always uses the in-memory
+  /// `pyxis://` stream. Otherwise on pyxisOS (`LAW-05.4`), fails closed by
+  /// returning `null` without calling [fetchLoopbackBase]. On desktop/Android,
+  /// falls back to the token-gated loopback server.
+  @visibleForTesting
+  static Future<String?> resolvePlaybackUri({
+    required String entryId,
+    required bool streamProtocolAttached,
+    required Future<String?> Function() fetchLoopbackBase,
+  }) async {
+    if (streamProtocolAttached) {
+      return 'pyxis://$entryId';
+    }
+    if (isPyxisOs) {
+      return null;
+    }
+    final base = await fetchLoopbackBase();
+    if (base == null || base.isEmpty) {
+      return null;
+    }
+    return buildFallbackVideoUri(base, entryId);
   }
 
   /// Returns the explicit per-file `demuxer-lavf-format` value to pin for
@@ -323,18 +354,18 @@ class PyxisVideoController extends ChangeNotifier {
 
       _pendingDemuxerFormat = demuxerFormatForName(fileName);
 
-      String uri;
-      if (_streamProtocolAttached) {
-        uri = 'pyxis://$entryId';
-      } else {
-        final base = await handle.videoSource();
-        if (_disposed || gen != _opGen) return;
-        if (base == null || base.isEmpty) {
-          _errorMessage = 'Video playback source is unavailable.';
-          notifyListeners();
-          return;
-        }
-        uri = buildFallbackVideoUri(base, entryId);
+      final uri = await resolvePlaybackUri(
+        entryId: entryId,
+        streamProtocolAttached: _streamProtocolAttached,
+        fetchLoopbackBase: handle.videoSource,
+      );
+      if (_disposed || gen != _opGen) return;
+      if (uri == null) {
+        _errorMessage = isPyxisOs
+            ? 'In-memory video playback (pyxis://) is unavailable on pyxisOS.'
+            : 'Video playback source is unavailable.';
+        notifyListeners();
+        return;
       }
 
       // Load directly via `stop` + `pause` + `add` (`loadfile`) + `jump(0)`

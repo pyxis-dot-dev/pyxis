@@ -9,6 +9,7 @@ import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/viewer/markdown_preview.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Pure text statistics displayed in the editor's status bar.
 class TextDocumentStats {
@@ -741,7 +742,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                       case 'redo':
                         _undoCtrl.redo();
                       case 'export':
-                        if (widget.onExportEntry != null) {
+                        if (!isPyxisOs && widget.onExportEntry != null) {
                           unawaited(widget.onExportEntry!(_entry));
                         }
                     }
@@ -774,7 +775,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                       value: 'smaller',
                       child: Text('Decrease font size'),
                     ),
-                    if (widget.onExportEntry != null) ...[
+                    if (!isPyxisOs && widget.onExportEntry != null) ...[
                       const PopupMenuDivider(),
                       const PopupMenuItem(
                         value: 'export',

@@ -51,6 +51,7 @@ pub struct ArchiveScratch {
     max_bytes: u64,
     spill_threshold: u64,
     spill_dir: PathBuf,
+    create_dir: bool,
 }
 
 enum ScratchInner {
@@ -80,8 +81,10 @@ impl Drop for EncryptedSpill {
 }
 
 impl EncryptedSpill {
-    fn create(dir: &Path) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+    fn create(dir: &Path, create_dir: bool) -> io::Result<Self> {
+        if create_dir {
+            fs::create_dir_all(dir)?;
+        }
         let mut key = Zeroizing::new([0u8; 32]);
         let mut file_id = [0u8; 16];
         getrandom::fill(&mut *key).map_err(|_| io::Error::other("OS randomness failed"))?;
@@ -260,7 +263,18 @@ impl ArchiveScratch {
             max_bytes,
             spill_threshold,
             spill_dir,
+            create_dir: true,
         }
+    }
+
+    /// Controls whether spilling may create `spill_dir` if missing.
+    ///
+    /// On pyxisOS (`LAW-02.3`), `/run/pyxis/scratch` must already exist as the
+    /// systemd tmpfs mount; setting `create_dir = false` ensures spilling fails
+    /// closed if it disappeared instead of creating a directory elsewhere.
+    pub fn with_create_dir(mut self, create_dir: bool) -> Self {
+        self.create_dir = create_dir;
+        self
     }
 
     pub fn len(&self) -> u64 {
@@ -293,7 +307,7 @@ impl ArchiveScratch {
         if matches!(self.inner, ScratchInner::Spilled(_)) {
             return Ok(());
         }
-        let mut spill = EncryptedSpill::create(&self.spill_dir)?;
+        let mut spill = EncryptedSpill::create(&self.spill_dir, self.create_dir)?;
         if let ScratchInner::Ram(buf) = &self.inner
             && !buf.is_empty()
         {

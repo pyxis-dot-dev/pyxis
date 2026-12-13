@@ -10,6 +10,7 @@ import 'package:pyxis/features/browser/archive_dialogs.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/browser_dialogs.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Returns true if [fileName] is a JPEG, PNG, or WebP image supported by
 /// Pyxis's pure-Rust EXIF/GPS/XMP metadata scrubber.
@@ -136,7 +137,7 @@ Future<void> showVaultItemContextMenu(
       _menuItem(p, value: 'compress', icon: 'archive', label: 'Compress…'),
     if (isSingleArchive)
       _menuItem(p, value: 'extract', icon: 'folder-up', label: 'Extract…'),
-    if (app.platformInfo.export_ || app.platformInfo.saveToDevice)
+    if (!isPyxisOs && (app.platformInfo.export_ || app.platformInfo.saveToDevice))
       _menuItem(
         p,
         value: 'export',

@@ -11,6 +11,7 @@ import 'package:pyxis/core/media_theme.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/media/video_controller.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Encrypted video player screen backed by `PyxisVideoController` (`media_kit`
 /// + direct in-memory `mpv_stream_cb_add_ro` decryption), with smooth
@@ -539,7 +540,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                       ? null
                                       : _captureThumbnail,
                                 ),
-                              if (widget.onExportEntry != null)
+                              if (!isPyxisOs && widget.onExportEntry != null)
                                 IconButton(
                                   icon: const PyxisIcon('folder-up', size: 19),
                                   tooltip: 'Export',

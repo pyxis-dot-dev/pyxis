@@ -15,6 +15,7 @@ import 'package:pyxis/features/browser/command_palette.dart';
 import 'package:pyxis/features/browser/context_menu.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/player/audio_mini_player.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Main unlocked vault screen combining adaptive desktop/mobile navigation,
 /// search/sort/view controls, import/share/progress banners, bulk file actions,
@@ -1117,7 +1118,7 @@ class _VaultShellState extends State<VaultShell> {
                               }
                             },
                           ),
-                        if (app.platformInfo.export_ || app.platformInfo.saveToDevice)
+                        if (!isPyxisOs && (app.platformInfo.export_ || app.platformInfo.saveToDevice))
                           OutlinedButton.icon(
                             icon: const PyxisIcon('folder-up', size: 14),
                             label: Text(

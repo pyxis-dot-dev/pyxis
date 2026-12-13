@@ -234,7 +234,7 @@ impl AppService {
     /// Exports folders and/or several files into a folder chosen via the native
     /// folder dialog. Returns `None` if the user closed the dialog.
     pub fn fm_export(&self, items: Vec<ItemRef>) -> Result<Option<ExportResult>, AppError> {
-        crate::Platform::CURRENT.check(crate::Feature::Export)?;
+        self.check_feature(crate::Feature::Export)?;
         self.ensure_not_rekeying()?;
         let srcs = sources(&items)?;
         let expected = self.current_session().ok_or_else(AppError::locked)?;

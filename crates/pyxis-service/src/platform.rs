@@ -76,6 +76,117 @@ pub enum Feature {
     SaveToDevice,
 }
 
+/// Fixed RAM-only tmpfs scratch directory on pyxisOS (LAW-02.2, LAW-02.3).
+pub const PYXIS_OS_SCRATCH_DIR: &str = "/run/pyxis/scratch";
+
+#[cfg(target_os = "linux")]
+const PYXIS_OS_SYSD_SOCKET: &str = "/run/pyxis/sysd.sock";
+#[cfg(target_os = "linux")]
+const PYXIS_OS_SYSD_BIN: &str = "/usr/bin/pyxis-sysd";
+
+/// Detects whether this process is running on pyxisOS.
+///
+/// Additive, fail-closed runtime check on Linux: returns `true` if `PYXIS_OS`
+/// is `"1"` or `"true"` (case-insensitive) OR if either pyxisOS runtime marker
+/// (`/run/pyxis/sysd.sock` per LAW-01.3, or `/usr/bin/pyxis-sysd` on the
+/// immutable dm-verity rootfs) exists. On a real pyxisOS image, unsetting
+/// `PYXIS_OS` or setting `PYXIS_OS=0` cannot disable pyxisOS enforcement.
+pub fn detect_pyxis_os() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let env_on = std::env::var("PYXIS_OS").ok().is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        });
+        if env_on {
+            return true;
+        }
+        detect_pyxis_os_markers(
+            Path::new(PYXIS_OS_SYSD_SOCKET),
+            Path::new(PYXIS_OS_SYSD_BIN),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn detect_pyxis_os_markers(sysd_socket: &Path, sysd_bin: &Path) -> bool {
+    std::fs::symlink_metadata(sysd_socket).is_ok() || std::fs::symlink_metadata(sysd_bin).is_ok()
+}
+
+/// Resolves the scratch directory for ephemeral encrypted spill files
+/// (`ArchiveScratch`, Vault Law 14).
+///
+/// - On pyxisOS (`LAW-02.3`): returns `pyxis_os_scratch` (always
+///   `/run/pyxis/scratch` in production) after verifying it exists, is a real
+///   directory (never a symlink), is not read-only, and can be read by this
+///   process. Fails closed with a clear error if unavailable; never falls back
+///   to `app_data_dir()`, `$HOME`, or `std::env::temp_dir()`.
+/// - Elsewhere (desktop / Android): returns `<app_data_dir>/scratch`, falling
+///   back to `<temp_dir>/pyxis/scratch` if `app_data_dir()` is unavailable.
+pub fn resolve_scratch_dir(
+    pyxis_os: bool,
+    pyxis_os_scratch: &Path,
+    paths: &dyn crate::providers::PlatformPathsProvider,
+) -> Result<PathBuf, AppError> {
+    if pyxis_os {
+        let meta = std::fs::symlink_metadata(pyxis_os_scratch).map_err(|e| {
+            let problem = match e.kind() {
+                std::io::ErrorKind::NotFound => Problem::NotFound,
+                std::io::ErrorKind::PermissionDenied => Problem::PermissionDenied,
+                _ => Problem::Other,
+            };
+            AppError::with(
+                problem,
+                format!(
+                    "pyxisOS scratch directory ({}) is unavailable: {e}",
+                    pyxis_os_scratch.display()
+                ),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(AppError::with(
+                Problem::PermissionDenied,
+                format!(
+                    "pyxisOS scratch path ({}) is not a real directory.",
+                    pyxis_os_scratch.display()
+                ),
+            ));
+        }
+        if meta.permissions().readonly() {
+            return Err(AppError::with(
+                Problem::ReadOnlyDisk,
+                format!(
+                    "pyxisOS scratch directory ({}) is read-only.",
+                    pyxis_os_scratch.display()
+                ),
+            ));
+        }
+        std::fs::read_dir(pyxis_os_scratch).map_err(|e| {
+            let problem = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => Problem::PermissionDenied,
+                _ => Problem::Other,
+            };
+            AppError::with(
+                problem,
+                format!(
+                    "pyxisOS scratch directory ({}) is not accessible: {e}",
+                    pyxis_os_scratch.display()
+                ),
+            )
+        })?;
+        return Ok(pyxis_os_scratch.to_path_buf());
+    }
+
+    let base = paths
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("pyxis"));
+    Ok(base.join("scratch"))
+}
+
 /// Extra free memory we want on top of Argon2's own, for the app itself
 /// and the page (64 MiB). Only used on Android.
 pub const UNLOCK_HEADROOM_KIB: u64 = 64 * 1024;
@@ -114,6 +225,27 @@ impl Platform {
                 | Feature::WipeOriginals => false,
             },
         }
+    }
+
+    /// May this platform do `feature`, also honoring pyxisOS restrictions
+    /// (`LAW-03.5`: no plaintext export or Save to device on pyxisOS)?
+    pub const fn allows_with_pyxis_os(self, feature: Feature, pyxis_os: bool) -> bool {
+        if pyxis_os && matches!(feature, Feature::Export | Feature::SaveToDevice) {
+            return false;
+        }
+        self.allows(feature)
+    }
+
+    /// `Ok` if allowed, else the plain-language error the page shows, also
+    /// honoring pyxisOS restrictions (`LAW-03.5`).
+    pub fn check_with_pyxis_os(self, feature: Feature, pyxis_os: bool) -> Result<(), AppError> {
+        if pyxis_os && matches!(feature, Feature::Export | Feature::SaveToDevice) {
+            return Err(AppError::with(
+                Problem::NotOnThisDevice,
+                "Plaintext export is disabled on pyxisOS.",
+            ));
+        }
+        self.check(feature)
     }
 
     /// `Ok` if allowed, else the plain-language error the page shows.
@@ -498,18 +630,24 @@ pub struct PlatformInfo {
 
 impl PlatformInfo {
     pub fn of(p: Platform) -> PlatformInfo {
+        Self::of_with_pyxis_os(p, false)
+    }
+
+    pub fn of_with_pyxis_os(p: Platform, pyxis_os: bool) -> PlatformInfo {
         PlatformInfo {
             platform: p,
-            folder_picker: p.allows(Feature::FolderPicker),
-            add_folder: p.allows(Feature::AddFolder),
-            drop_import: p.allows(Feature::DropImport),
-            export: p.allows(Feature::Export),
-            wipe_originals: p.allows(Feature::WipeOriginals),
-            delete_originals: p.allows(Feature::DeleteOriginals),
+            folder_picker: p.allows_with_pyxis_os(Feature::FolderPicker, pyxis_os),
+            add_folder: p.allows_with_pyxis_os(Feature::AddFolder, pyxis_os),
+            drop_import: p.allows_with_pyxis_os(Feature::DropImport, pyxis_os),
+            export: p.allows_with_pyxis_os(Feature::Export, pyxis_os),
+            wipe_originals: p.allows_with_pyxis_os(Feature::WipeOriginals, pyxis_os),
+            delete_originals: p.allows_with_pyxis_os(Feature::DeleteOriginals, pyxis_os),
             always_lock_in_background: p.always_lock_in_background(),
-            save_to_device: p.allows(Feature::SaveToDevice),
+            save_to_device: p.allows_with_pyxis_os(Feature::SaveToDevice, pyxis_os),
             vaults_anywhere: p.vaults_anywhere(),
-            quick_unlock: cfg!(target_os = "android") && matches!(p, Platform::Android),
+            quick_unlock: !pyxis_os
+                && cfg!(target_os = "android")
+                && matches!(p, Platform::Android),
         }
     }
 }
@@ -821,5 +959,115 @@ mod tests {
     fn scrub_content_uris_handles_case_and_delimiters() {
         let s = scrub_content_uris("failed reading [CONTENT://com.example/doc?id=1#frag]");
         assert_eq!(s, "failed reading [(picked file)]");
+    }
+
+    #[test]
+    fn pyxis_os_marker_detection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("sysd.sock");
+        let bin = tmp.path().join("pyxis-sysd");
+
+        assert!(!detect_pyxis_os_markers(&sock, &bin));
+
+        std::fs::write(&bin, b"").unwrap();
+        assert!(detect_pyxis_os_markers(&sock, &bin));
+
+        std::fs::remove_file(&bin).unwrap();
+        std::fs::write(&sock, b"").unwrap();
+        assert!(detect_pyxis_os_markers(&sock, &bin));
+    }
+
+    #[test]
+    fn pyxis_os_scratch_resolves_only_to_configured_path_without_fallback() {
+        use crate::providers::StaticPathsProvider;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let app_data = tmp.path().join("app_data");
+        std::fs::create_dir_all(&app_data).unwrap();
+        let paths = StaticPathsProvider {
+            config_dir: Some(app_data.clone()),
+            data_dir: Some(app_data.clone()),
+        };
+
+        // Present real directory on pyxisOS: resolves to that exact directory,
+        // never app_data_dir/scratch or temp_dir.
+        let scratch = tmp.path().join("pyxis-scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        assert_eq!(
+            resolve_scratch_dir(true, &scratch, &paths).unwrap(),
+            scratch
+        );
+
+        // Missing directory on pyxisOS: fails closed with no fallback even when
+        // app_data_dir() is valid.
+        let missing = tmp.path().join("does-not-exist");
+        let err = resolve_scratch_dir(true, &missing, &paths).unwrap_err();
+        assert_eq!(err.code, "not-found");
+        assert!(!app_data.join("scratch").exists());
+
+        // Regular file at scratch path: refused.
+        let not_a_dir = tmp.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let err = resolve_scratch_dir(true, &not_a_dir, &paths).unwrap_err();
+        assert_eq!(err.code, "permission-denied");
+
+        // Symlink at scratch path: refused even if target is a valid directory.
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("symlink-scratch");
+            std::os::unix::fs::symlink(&scratch, &link).unwrap();
+            let err = resolve_scratch_dir(true, &link, &paths).unwrap_err();
+            assert_eq!(err.code, "permission-denied");
+
+            let ro = tmp.path().join("ro-scratch");
+            std::fs::create_dir(&ro).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let err = resolve_scratch_dir(true, &ro, &paths).unwrap_err();
+            assert_eq!(err.code, "read-only");
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // Desktop behavior is unchanged: <app_data>/scratch, falling back to
+        // <temp_dir>/pyxis/scratch when app_data_dir() is unavailable.
+        assert_eq!(
+            resolve_scratch_dir(false, &missing, &paths).unwrap(),
+            app_data.join("scratch")
+        );
+        let no_paths = StaticPathsProvider {
+            config_dir: None,
+            data_dir: None,
+        };
+        assert_eq!(
+            resolve_scratch_dir(false, &missing, &no_paths).unwrap(),
+            std::env::temp_dir().join("pyxis").join("scratch")
+        );
+    }
+
+    #[test]
+    fn pyxis_os_disables_export_and_save_to_device() {
+        let d = Platform::Desktop;
+        assert!(!d.allows_with_pyxis_os(Feature::Export, true));
+        assert!(!d.allows_with_pyxis_os(Feature::SaveToDevice, true));
+        let export_err = d.check_with_pyxis_os(Feature::Export, true).unwrap_err();
+        assert_eq!(export_err.code, "not-on-this-device");
+        let save_err = d
+            .check_with_pyxis_os(Feature::SaveToDevice, true)
+            .unwrap_err();
+        assert_eq!(save_err.code, "not-on-this-device");
+        assert!(
+            !save_err.hint.contains("Export"),
+            "pyxisOS must not suggest Export: {}",
+            save_err.hint
+        );
+
+        let info = PlatformInfo::of_with_pyxis_os(d, true);
+        assert!(!info.export);
+        assert!(!info.save_to_device);
+        assert!(!info.quick_unlock);
+
+        // Desktop stays unchanged when pyxis_os is false.
+        assert!(d.allows_with_pyxis_os(Feature::Export, false));
+        assert!(PlatformInfo::of_with_pyxis_os(d, false).export);
     }
 }

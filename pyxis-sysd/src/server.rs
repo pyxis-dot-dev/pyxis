@@ -9,11 +9,11 @@ use std::{
 
 use nix::unistd::{Group, Uid, User, chown};
 use tokio::{
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::Mutex,
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     boot, devices,
@@ -29,6 +29,14 @@ const SOCKET_PATH: &str = "/run/pyxis/sysd.sock";
 const RUNTIME_DIRECTORY: &str = "/run/pyxis";
 const SOCKET_MODE: u32 = 0o660;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// L5: cap on concurrent active connections on `sysd.sock`.
+const MAX_CONNECTIONS: usize = 16;
+/// L5: a connection that sends no complete request line within this time of
+/// connecting or of its previous reply is closed.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Refused connections get one error line and are closed; bound the write so
+/// a peer that never reads cannot pin a task.
+const REFUSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often each vault exposure is checked for a pulled device (F4).
 const EXPOSURE_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -239,6 +247,8 @@ pub(crate) struct Server {
     daemon: Arc<Daemon>,
     /// The `pyxis` user, the only non-root peer allowed (H2, `peer.rs`).
     ui_uid: u32,
+    /// L5: cap on concurrent active connections.
+    connections: Arc<Semaphore>,
 }
 
 impl Server {
@@ -256,6 +266,7 @@ impl Server {
             listener,
             daemon: Arc::new(Daemon::new()),
             ui_uid,
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         })
     }
 
@@ -268,19 +279,54 @@ impl Server {
                 .map_err(|_| Error::io("pyxis-sysd socket accept failed"))?;
             let daemon = self.daemon.clone();
             let ui_uid = self.ui_uid;
+            let connections = self.connections.clone();
             tokio::spawn(async move {
+                // H2 peer check runs first, before anything else.
                 if let Err(refused) = peer::authorize(&stream, ui_uid) {
                     eprintln!("pyxis-sysd: refused a connection: {refused}");
-                    let (_, mut writer) = stream.into_split();
-                    let _ = write_response(&mut writer, &Response::from(refused)).await;
+                    refuse_connection(stream, refused).await;
                     return;
                 }
-                if let Err(error) = handle_connection(stream, daemon).await {
-                    eprintln!("pyxis-sysd connection: {error}");
-                }
+                serve_authorized(stream, daemon, connections, READ_TIMEOUT).await;
             });
         }
     }
+}
+
+fn try_acquire_connection(connections: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
+    connections
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::new(ErrorCode::Busy, "too many concurrent connections"))
+}
+
+async fn refuse_connection(stream: UnixStream, error: Error) {
+    let (_, mut writer) = stream.into_split();
+    let _ = tokio::time::timeout(
+        REFUSE_WRITE_TIMEOUT,
+        write_response(&mut writer, &Response::from(error)),
+    )
+    .await;
+}
+
+async fn serve_authorized(
+    stream: UnixStream,
+    daemon: Arc<Daemon>,
+    connections: Arc<Semaphore>,
+    read_timeout: Duration,
+) {
+    let permit = match try_acquire_connection(&connections) {
+        Ok(permit) => permit,
+        Err(busy) => {
+            eprintln!("pyxis-sysd: refused a connection: {busy}");
+            refuse_connection(stream, busy).await;
+            return;
+        }
+    };
+    if let Err(error) = handle_connection(stream, daemon, read_timeout).await {
+        eprintln!("pyxis-sysd connection: {error}");
+    }
+    drop(permit);
 }
 
 async fn prepare_socket() -> Result<()> {
@@ -336,8 +382,11 @@ async fn write_response<W>(writer: &mut W, response: &Response) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    let encoded =
-        serde_json::to_vec(response).map_err(|_| Error::io("cannot encode pyxis-sysd response"))?;
+    // Fixed initial capacity holds any `Response::Phrase` without reallocating,
+    // and `Zeroizing` wipes the serialized bytes on drop (M5).
+    let mut encoded = Zeroizing::new(Vec::with_capacity(4096));
+    serde_json::to_writer(&mut *encoded, response)
+        .map_err(|_| Error::io("cannot encode pyxis-sysd response"))?;
     writer
         .write_all(&encoded)
         .await
@@ -352,46 +401,134 @@ where
         .map_err(|_| Error::io("cannot flush pyxis-sysd response"))
 }
 
-async fn handle_connection(stream: UnixStream, daemon: Arc<Daemon>) -> Result<()> {
-    let (mut reader, mut writer) = stream.into_split();
-    let mut pending = Zeroizing::new(Vec::with_capacity(4096));
-    let mut chunk = [0_u8; 4096];
+enum ReadLine {
+    Line(Zeroizing<Vec<u8>>),
+    Eof,
+    TooLarge,
+}
 
+async fn read_request_line<R>(
+    reader: &mut R,
+    pending: &mut Zeroizing<Vec<u8>>,
+    chunk: &mut Zeroizing<[u8; 4096]>,
+) -> Result<ReadLine>
+where
+    R: AsyncRead + Unpin,
+{
     loop {
         if let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
             let line = Zeroizing::new(pending.drain(..=newline).collect::<Vec<u8>>());
+            if pending.is_empty() {
+                pending.zeroize();
+            }
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let response = match serde_json::from_slice::<Request>(&line) {
-                Ok(request) => daemon.dispatch(request).await,
-                Err(_) => Response::from(Error::invalid("invalid JSON IPC request")),
-            };
-            write_response(&mut writer, &response).await?;
-            continue;
+            return Ok(ReadLine::Line(line));
         }
 
         let read = reader
-            .read(&mut chunk)
+            .read(&mut chunk[..])
             .await
             .map_err(|_| Error::io("cannot read pyxis-sysd request"))?;
         if read == 0 {
-            return Ok(());
+            return Ok(ReadLine::Eof);
         }
         if pending.len() + read > MAX_REQUEST_BYTES {
-            let response = Response::from(Error::invalid("IPC request exceeds 64 KiB"));
-            write_response(&mut writer, &response).await?;
-            return Ok(());
+            chunk[..read].zeroize();
+            return Ok(ReadLine::TooLarge);
         }
         pending.extend_from_slice(&chunk[..read]);
+        chunk[..read].zeroize();
+    }
+}
+
+async fn handle_connection(
+    stream: UnixStream,
+    daemon: Arc<Daemon>,
+    read_timeout: Duration,
+) -> Result<()> {
+    let (mut reader, mut writer) = stream.into_split();
+    // Fixed capacity: never reallocates, so no unzeroized copy escapes (M5).
+    let mut pending = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_BYTES));
+    let mut chunk = Zeroizing::new([0_u8; 4096]);
+
+    loop {
+        // L5: only wait-for-input is bounded; dispatch runs outside the timeout
+        // so slow operations (panic_lock, mounts, phrase_save) are never cut off.
+        let read_line = match tokio::time::timeout(
+            read_timeout,
+            read_request_line(&mut reader, &mut pending, &mut chunk),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(Error::new(ErrorCode::Timeout, "IPC request read timed out"));
+            }
+        };
+        let line = match read_line {
+            ReadLine::Line(line) => line,
+            ReadLine::Eof => return Ok(()),
+            ReadLine::TooLarge => {
+                let response = Response::from(Error::invalid("IPC request exceeds 64 KiB"));
+                write_response(&mut writer, &response).await?;
+                return Ok(());
+            }
+        };
+        let parsed = serde_json::from_slice::<Request>(&line);
+        drop(line);
+        let response = match parsed {
+            Ok(request) => daemon.dispatch(request).await,
+            Err(_) => Response::from(Error::invalid("invalid JSON IPC request")),
+        };
+        write_response(&mut writer, &response).await?;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::ipc::{Request, Response};
+    use std::{sync::Arc, time::Duration};
 
-    use super::Daemon;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixStream,
+        sync::Semaphore,
+    };
+    use zeroize::Zeroizing;
+
+    use crate::{
+        error::ErrorCode,
+        ipc::{Request, Response},
+    };
+
+    use super::{
+        Daemon, MAX_REQUEST_BYTES, ReadLine, handle_connection, read_request_line,
+        serve_authorized, try_acquire_connection,
+    };
+
+    async fn read_line(stream: &mut UnixStream) -> Option<String> {
+        let mut bytes = Vec::new();
+        let mut byte = [0_u8; 1];
+        loop {
+            match stream.read(&mut byte).await.ok()? {
+                0 => break,
+                _ => {
+                    bytes.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8(bytes).ok()
+    }
+
+    async fn send_boot_status(stream: &mut UnixStream) -> Option<String> {
+        stream.write_all(b"{\"op\":\"boot_status\"}\n").await.ok()?;
+        stream.flush().await.ok()?;
+        read_line(stream).await
+    }
 
     #[tokio::test]
     async fn session_starts_locked_and_relocks() {
@@ -462,5 +599,180 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn try_acquire_connection_respects_cap() {
+        let connections = Arc::new(Semaphore::new(2));
+        let first = try_acquire_connection(&connections);
+        let second = try_acquire_connection(&connections);
+        assert!(first.is_ok());
+        assert!(second.is_ok());
+        assert!(matches!(
+            try_acquire_connection(&connections),
+            Err(error) if matches!(error.code, ErrorCode::Busy)
+        ));
+        drop(first);
+        assert!(try_acquire_connection(&connections).is_ok());
+    }
+
+    #[tokio::test]
+    async fn connection_cap_refuses_excess_and_recovers_after_close() {
+        let daemon = Arc::new(Daemon::new());
+        let connections = Arc::new(Semaphore::new(2));
+
+        let pair1 = UnixStream::pair();
+        let pair2 = UnixStream::pair();
+        let pair3 = UnixStream::pair();
+        let pair4 = UnixStream::pair();
+        assert!(pair1.is_ok() && pair2.is_ok() && pair3.is_ok() && pair4.is_ok());
+        let (Ok((mut c1, s1)), Ok((mut c2, s2)), Ok((mut c3, s3)), Ok((mut c4, s4))) =
+            (pair1, pair2, pair3, pair4)
+        else {
+            return;
+        };
+
+        let t1 = tokio::spawn(serve_authorized(
+            s1,
+            daemon.clone(),
+            connections.clone(),
+            Duration::from_secs(5),
+        ));
+        let t2 = tokio::spawn(serve_authorized(
+            s2,
+            daemon.clone(),
+            connections.clone(),
+            Duration::from_secs(5),
+        ));
+
+        // Wait until both active connections have answered, proving both
+        // permits are held before the third connection arrives.
+        let r1 = send_boot_status(&mut c1).await.unwrap_or_default();
+        let r2 = send_boot_status(&mut c2).await.unwrap_or_default();
+        assert!(r1.contains("\"result\":\"boot_status\""), "{r1}");
+        assert!(r2.contains("\"result\":\"boot_status\""), "{r2}");
+
+        let t3 = tokio::spawn(serve_authorized(
+            s3,
+            daemon.clone(),
+            connections.clone(),
+            Duration::from_secs(5),
+        ));
+        let mut refused_bytes = Vec::new();
+        assert!(c3.read_to_end(&mut refused_bytes).await.is_ok());
+        let refused = String::from_utf8(refused_bytes).unwrap_or_default();
+        assert!(
+            refused.contains("\"result\":\"error\"") && refused.contains("\"code\":\"busy\""),
+            "{refused}"
+        );
+        assert!(t3.await.is_ok());
+
+        // Closing one active connection frees its permit for the next client.
+        drop(c1);
+        assert!(t1.await.is_ok());
+
+        let t4 = tokio::spawn(serve_authorized(
+            s4,
+            daemon.clone(),
+            connections.clone(),
+            Duration::from_secs(5),
+        ));
+        let r4 = send_boot_status(&mut c4).await.unwrap_or_default();
+        assert!(r4.contains("\"result\":\"boot_status\""), "{r4}");
+
+        drop(c2);
+        drop(c4);
+        assert!(t2.await.is_ok());
+        assert!(t4.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn idle_connection_times_out_and_closes() {
+        let daemon = Arc::new(Daemon::new());
+        let pair = UnixStream::pair();
+        assert!(pair.is_ok());
+        let Ok((mut client, server)) = pair else {
+            return;
+        };
+        let task = tokio::spawn(handle_connection(server, daemon, Duration::from_millis(50)));
+        let mut received = Vec::new();
+        assert!(client.read_to_end(&mut received).await.is_ok());
+        assert!(received.is_empty());
+        assert!(matches!(
+            task.await,
+            Ok(Err(error)) if matches!(error.code, ErrorCode::Timeout)
+        ));
+    }
+
+    #[tokio::test]
+    async fn partial_line_times_out_and_closes() {
+        let daemon = Arc::new(Daemon::new());
+        let pair = UnixStream::pair();
+        assert!(pair.is_ok());
+        let Ok((mut client, server)) = pair else {
+            return;
+        };
+        let task = tokio::spawn(handle_connection(server, daemon, Duration::from_millis(50)));
+        assert!(client.write_all(b"{\"op\":\"boot_status\"").await.is_ok());
+        assert!(client.flush().await.is_ok());
+        let mut received = Vec::new();
+        assert!(client.read_to_end(&mut received).await.is_ok());
+        assert!(received.is_empty());
+        assert!(matches!(
+            task.await,
+            Ok(Err(error)) if matches!(error.code, ErrorCode::Timeout)
+        ));
+    }
+
+    #[tokio::test]
+    async fn idle_after_reply_times_out_and_closes() {
+        let daemon = Arc::new(Daemon::new());
+        let pair = UnixStream::pair();
+        assert!(pair.is_ok());
+        let Ok((mut client, server)) = pair else {
+            return;
+        };
+        let task = tokio::spawn(handle_connection(server, daemon, Duration::from_millis(80)));
+        let reply = send_boot_status(&mut client).await.unwrap_or_default();
+        assert!(reply.contains("\"result\":\"boot_status\""), "{reply}");
+
+        let mut rest = Vec::new();
+        assert!(client.read_to_end(&mut rest).await.is_ok());
+        assert!(rest.is_empty());
+        assert!(matches!(
+            task.await,
+            Ok(Err(error)) if matches!(error.code, ErrorCode::Timeout)
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_request_line_keeps_fixed_capacity_and_rejects_oversized() {
+        let mut pending = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_BYTES));
+        let mut chunk = Zeroizing::new([0_u8; 4096]);
+        let mut input: &[u8] = b"   \n{\"op\":\"boot_status\"}\n{\"op\":\"session_lock\"}\n";
+
+        let first = read_request_line(&mut input, &mut pending, &mut chunk).await;
+        assert!(matches!(
+            first,
+            Ok(ReadLine::Line(line)) if line.as_slice() == b"{\"op\":\"boot_status\"}\n"
+        ));
+        assert_eq!(pending.capacity(), MAX_REQUEST_BYTES);
+
+        let second = read_request_line(&mut input, &mut pending, &mut chunk).await;
+        assert!(matches!(
+            second,
+            Ok(ReadLine::Line(line)) if line.as_slice() == b"{\"op\":\"session_lock\"}\n"
+        ));
+        assert_eq!(pending.capacity(), MAX_REQUEST_BYTES);
+
+        let third = read_request_line(&mut input, &mut pending, &mut chunk).await;
+        assert!(matches!(third, Ok(ReadLine::Eof)));
+        assert_eq!(pending.capacity(), MAX_REQUEST_BYTES);
+
+        let oversized = vec![b'a'; MAX_REQUEST_BYTES + 1];
+        let mut oversized_slice = oversized.as_slice();
+        let too_large = read_request_line(&mut oversized_slice, &mut pending, &mut chunk).await;
+        assert!(matches!(too_large, Ok(ReadLine::TooLarge)));
+        assert_eq!(pending.capacity(), MAX_REQUEST_BYTES);
     }
 }

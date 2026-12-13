@@ -477,7 +477,7 @@ impl crate::AppService {
     /// Export).
     pub fn save_to_device(&self, items: Vec<ItemRef>) -> Result<Option<SaveResult>, AppError> {
         use std::sync::atomic::Ordering;
-        crate::Platform::CURRENT.check(crate::Feature::SaveToDevice)?;
+        self.check_feature(crate::Feature::SaveToDevice)?;
         let single = is_single_file(&items)?;
         self.ensure_not_rekeying()?;
         if !cfg!(target_os = "android") {

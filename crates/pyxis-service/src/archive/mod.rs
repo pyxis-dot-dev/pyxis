@@ -24,7 +24,7 @@ use self::guard::{
     sanitize_member_path,
 };
 use self::reader::VaultEntryReader;
-use self::scratch::{ArchiveScratch, cleanup_stale_scratch_files};
+use self::scratch::ArchiveScratch;
 use crate::errors::AppError;
 use crate::files::{ItemRef, sources};
 use crate::{AppService, Session, import, media, parse_id};
@@ -293,6 +293,10 @@ impl<'a> ExtractContext<'a> {
         &self.spill_dir
     }
 
+    pub fn allow_create_spill_dir(&self) -> bool {
+        !self.service.is_pyxis_os()
+    }
+
     pub fn set_total_items(&mut self, total: usize) {
         self.total_items = total;
         self.service
@@ -379,7 +383,8 @@ impl<'a> ExtractContext<'a> {
             self.spill_dir.clone(),
             self.budget.limits.max_member_bytes,
             self.budget.limits.spill_threshold_bytes,
-        );
+        )
+        .with_create_dir(self.allow_create_spill_dir());
         match copy_bounded(reader, &mut scratch, &mut self.budget) {
             Ok(_) => {}
             Err(CopyAbort::Locked) => return Err(AppError::locked()),
@@ -674,15 +679,11 @@ fn collect_archive_sources(
 
 impl AppService {
     /// Directory where ephemeral encrypted archive scratch files spill if > 32 MiB.
-    pub(crate) fn archive_scratch_dir(&self) -> PathBuf {
-        let base = self
-            .providers
-            .paths
-            .app_data_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("pyxis"));
-        let dir = base.join("scratch");
-        cleanup_stale_scratch_files(&dir);
-        dir
+    ///
+    /// Routes through [`AppService::scratch_dir`] so pyxisOS strictly uses
+    /// `/run/pyxis/scratch` with no fallback (`LAW-02.3`).
+    pub(crate) fn archive_scratch_dir(&self) -> Result<PathBuf, AppError> {
+        self.scratch_dir()
     }
 
     /// Inspects a vault archive (`.zip`, `.7z`, or `.rar`) without extracting it.
@@ -748,7 +749,7 @@ impl AppService {
 
         let cancel = self.reset_cancel();
         let compressed_read = Arc::new(AtomicU64::new(0));
-        let spill_dir = self.archive_scratch_dir();
+        let spill_dir = self.archive_scratch_dir()?;
 
         // Compute extraction root folder (optionally creating an auto-numbered subfolder).
         let dest_root = if req.create_subfolder {
@@ -889,12 +890,13 @@ impl AppService {
             };
 
         let cancel = self.reset_cancel();
-        let spill_dir = self.archive_scratch_dir();
+        let spill_dir = self.archive_scratch_dir()?;
         let mut scratch = ArchiveScratch::with_threshold(
             spill_dir,
             limits.max_create_bytes,
             limits.spill_threshold_bytes,
-        );
+        )
+        .with_create_dir(!self.is_pyxis_os());
 
         self.emit_progress(
             format!("Compressing (0/{})…", source_items.len()),
@@ -1568,5 +1570,113 @@ mod tests {
         // Locked: everything refused.
         svc.lock();
         assert_eq!(extract(&svc, id, "Out").unwrap_err().code, "vault-locked");
+    }
+
+    #[test]
+    fn pyxis_os_archive_uses_pyxis_scratch_and_fails_closed_when_missing() {
+        let cfg = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let providers = HostProviders {
+            paths: Arc::new(StaticPathsProvider {
+                config_dir: Some(cfg.path().to_path_buf()),
+                data_dir: Some(cfg.path().to_path_buf()),
+            }),
+            ..HostProviders::default()
+        };
+
+        // Default pyxisOS scratch path without override resolves to /run/pyxis/scratch.
+        let default_pyxis_svc = AppService::new_with_pyxis_os(providers.clone(), true, None);
+        if std::fs::symlink_metadata(crate::platform::PYXIS_OS_SCRATCH_DIR).is_err() {
+            let err = default_pyxis_svc.scratch_dir().unwrap_err();
+            assert!(
+                err.message.contains(crate::platform::PYXIS_OS_SCRATCH_DIR),
+                "unexpected error: {}",
+                err.message
+            );
+        } else {
+            assert_eq!(
+                default_pyxis_svc.scratch_dir().unwrap(),
+                PathBuf::from(crate::platform::PYXIS_OS_SCRATCH_DIR)
+            );
+        }
+
+        // Missing pyxisOS scratch dir: archive creation fails closed without falling back
+        // to app_data_dir()/scratch.
+        let missing = cfg.path().join("missing-pyxis-scratch");
+        let svc_missing = AppService::new_with_pyxis_os(providers.clone(), true, Some(missing));
+        let (_h, key, lock, container) = pyxis_core::container::Container::create_for_tests(
+            vault.path(),
+            b"archive-pyxisos-pass",
+            pyxis_core::vault::Algorithm::DEFAULT,
+            4096,
+            64,
+        )
+        .unwrap();
+        let session = Arc::new(Session::new(
+            vault.path().to_path_buf(),
+            key,
+            lock,
+            container,
+        ));
+        *crate::guard(&svc_missing.session) = Some(Arc::clone(&session));
+        let file_id = add_bytes(&svc_missing, "note.txt", &[b'X'; 512]);
+        let req = CreateArchiveRequest {
+            items: vec![ItemRef::Entry {
+                id: file_id.clone(),
+            }],
+            dest_folder: String::new(),
+            archive_name: "pack".into(),
+            format: ArchiveFormat::Zip,
+            level: CompressionLevel::Normal,
+            password: None,
+            encrypt_headers: false,
+            delete_originals: false,
+        };
+        assert!(svc_missing.create_archive(req).is_err());
+        assert!(
+            !cfg.path().join("scratch").exists(),
+            "pyxisOS must never fall back to app_data_dir/scratch"
+        );
+
+        // Present pyxisOS scratch dir: spilling succeeds inside that directory and never
+        // touches app_data_dir/scratch.
+        let real_scratch = tempfile::tempdir().unwrap();
+        let svc_ok =
+            AppService::new_with_pyxis_os(providers, true, Some(real_scratch.path().to_path_buf()));
+        *crate::guard(&svc_ok.session) = Some(session);
+        assert_eq!(svc_ok.scratch_dir().unwrap(), real_scratch.path());
+        let limits = ArchiveLimits {
+            spill_threshold_bytes: 64,
+            ..ArchiveLimits::default()
+        };
+        let created = svc_ok
+            .create_archive_with_limits(
+                CreateArchiveRequest {
+                    items: vec![ItemRef::Entry { id: file_id }],
+                    dest_folder: String::new(),
+                    archive_name: "pack".into(),
+                    format: ArchiveFormat::Zip,
+                    level: CompressionLevel::Store,
+                    password: None,
+                    encrypt_headers: false,
+                    delete_originals: false,
+                },
+                limits,
+            )
+            .unwrap();
+        assert_eq!(created.files_archived, 1);
+        assert!(
+            !cfg.path().join("scratch").exists(),
+            "pyxisOS must never create app_data_dir/scratch"
+        );
+        // Spill file was cleaned up on drop.
+        assert_eq!(std::fs::read_dir(real_scratch.path()).unwrap().count(), 0);
+
+        // With create_dir = false, ArchiveScratch refuses to create a missing dir on spill.
+        let vanished = cfg.path().join("vanished-scratch");
+        let mut scratch = ArchiveScratch::with_threshold(vanished.clone(), 1024 * 1024, 32)
+            .with_create_dir(false);
+        assert!(scratch.write_all(&[0xAB; 128]).is_err());
+        assert!(!vanished.exists());
     }
 }

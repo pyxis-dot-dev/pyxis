@@ -16,6 +16,7 @@ pub enum ErrorCode {
     Mount,
     Timeout,
     Forbidden,
+    Busy,
 }
 
 /// An error whose display text is always a static, non-secret message.

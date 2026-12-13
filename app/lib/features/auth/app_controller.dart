@@ -41,7 +41,22 @@ class PyxisAppController extends ChangeNotifier {
   }) : mediaCache = cache ?? MediaMemoryCache(),
        secureClipboard = secureClipboard ?? SecureClipboardController() {
     appInfo = backend.appInfo();
-    platformInfo = backend.platformInfo();
+    final rawPlatform = backend.platformInfo();
+    platformInfo = isPyxisOs
+        ? FfiPlatformInfo(
+            platform: rawPlatform.platform,
+            folderPicker: rawPlatform.folderPicker,
+            addFolder: rawPlatform.addFolder,
+            dropImport: rawPlatform.dropImport,
+            export_: false,
+            wipeOriginals: rawPlatform.wipeOriginals,
+            deleteOriginals: rawPlatform.deleteOriginals,
+            alwaysLockInBackground: rawPlatform.alwaysLockInBackground,
+            saveToDevice: false,
+            vaultsAnywhere: rawPlatform.vaultsAnywhere,
+            quickUnlock: false,
+          )
+        : rawPlatform;
     settings = backend.getSettings();
     _syncThemeFromSettings();
     strengthChoices = backend.kdfPresets();

@@ -223,6 +223,7 @@ pub fn extract(
     let cancel = ctx.cancel_flag();
     let closed = ctx.closed_flag();
     let spill_dir = ctx.spill_dir().to_path_buf();
+    let allow_create_spill_dir = ctx.allow_create_spill_dir();
 
     let mut extract_opts =
         build_read_options(password.filter(|p| !p.is_empty()), &cancel_token, limits);
@@ -299,7 +300,8 @@ pub fn extract(
             spill_dir.clone(),
             limits.max_member_bytes,
             limits.spill_threshold_bytes,
-        );
+        )
+        .with_create_dir(allow_create_spill_dir);
         let writer = VerifiedRarMemberWriter {
             rel_path,
             scratch,

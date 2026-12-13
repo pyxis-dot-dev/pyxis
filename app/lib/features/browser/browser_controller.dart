@@ -1,9 +1,11 @@
 import 'package:flutter/foundation.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/kdf_text.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 enum SidebarTab { folders, tags }
 
@@ -329,6 +331,15 @@ class BrowserController extends ChangeNotifier {
   }
 
   Future<void> exportSelected() async {
+    if (isPyxisOs) {
+      app.setError(
+        PyxisUiError(
+          code: 'not-on-this-device',
+          message: 'Plaintext export is disabled on pyxisOS.',
+        ),
+      );
+      return;
+    }
     final refs = selectedItemRefs();
     if (refs.isEmpty) return;
     app.clearError();

@@ -2,12 +2,23 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// True only in the pyxisOS kiosk build (`--dart-define=PYXIS_OS=true`, set
 /// by scripts/build-image.sh). The desktop and Android apps never talk to
 /// pyxis-sysd.
 const bool kPyxisOs = bool.fromEnvironment('PYXIS_OS');
+
+/// Test-only override so `flutter test` can exercise pyxisOS behavior without
+/// recompiling with `--dart-define=PYXIS_OS=true`. Ignored in release builds
+/// and never turns off [kPyxisOs] in a pyxisOS build.
+@visibleForTesting
+bool? debugOverridePyxisOs;
+
+/// Effective pyxisOS flag: unconditionally `true` in pyxisOS builds
+/// ([kPyxisOs]); in debug/test runs, respects [debugOverridePyxisOs].
+bool get isPyxisOs => kPyxisOs || (kDebugMode && (debugOverridePyxisOs ?? false));
 
 const String _sysdSocket = '/run/pyxis/sysd.sock';
 
