@@ -120,6 +120,18 @@ pub enum PhraseState {
     NoTpm,
 }
 
+impl PhraseState {
+    /// The wire name (`snake_case`), for the audit line. Never the phrase.
+    pub(crate) const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Shown => "shown",
+            Self::NoneSaved => "none_saved",
+            Self::NotUnsealed => "not_unsealed",
+            Self::NoTpm => "no_tpm",
+        }
+    }
+}
+
 /// No control, BiDi-override or zero-width characters (Vault Law 11).
 fn visible_text(text: &str) -> bool {
     text.chars().all(|c| {

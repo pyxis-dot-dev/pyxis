@@ -2116,7 +2116,8 @@ echo PXV_KV detach_stick_before=$([ -e /dev/disk/by-partuuid/$DATA_UUID ] && ech
 echo PXV_DETACH_PRE
 """
 DETACH_PRE_DONE = re.compile(rb"[\r\n]PXV_DETACH_PRE")
-DETACH_SCRIPT = """sleep 5
+DETACH_SCRIPT = """stty -echo
+sleep 5
 echo PXV_KV detach_stick=$([ -e /dev/disk/by-partuuid/$DATA_UUID ] && echo present || echo gone)
 find / -xdev -type f -print0 2>/dev/null | xargs -0 sha256sum >/dev/null 2>/run/pxv-readall.err
 echo PXV_KV detach_readall_rc=$?
@@ -2128,6 +2129,7 @@ echo PXV_KV detach_ui=$(systemctl is-active pyxis-ui.service 2>/dev/null)
 echo PXV_KV detach_sysd=$(systemctl is-active pyxis-sysd.service 2>/dev/null)
 echo PXV_KV detach_ui_restarts=$(systemctl show -p NRestarts --value pyxis-ui.service 2>/dev/null)
 echo PXV_KV detach_state=$(systemctl is-system-running 2>/dev/null)
+stty echo
 echo PXV_DETACH_DONE
 """
 DETACH_DONE = re.compile(rb"[\r\n]PXV_DETACH_DONE")
@@ -2484,10 +2486,15 @@ def check_pcr11_replay(raw: dict[str, bytes], workdir: str) -> bytes:
 
 def make_phrase_stick(path: str, blob: str) -> None:
     """A FAT stick with vault directory Vault/ holding one sealed phrase file
-    and one foreign file, and Plain/ without one. Vault/ also has a stand-in
-    vault (header magic only) so sysd will expose it for saving."""
+    and one foreign file, and Plain/ without one. Vault/ holds a real vault
+    (host pyxis-cli, UI_VAULT_PASSWORD) so the UI flow test can unlock it."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cli = os.path.join(repo, VAULT_CLI)
+    if not os.path.isfile(cli):
+        die_env(f"the phrase test needs {VAULT_CLI}: run `cargo build --release "
+                f"-p pyxis-cli` first")
     with open(path, "wb") as f:
-        f.truncate(16 * 1024 * 1024)
+        f.truncate(32 * 1024 * 1024)
     subprocess.run(["mkfs.vfat", "-i", PHRASE_UUID.replace("-", ""), "-n",
                     "PXPHRASE", path], check=True, stdout=subprocess.DEVNULL)
     cred = os.path.join(os.path.dirname(path), "0123456789abcdef.cred")
@@ -2500,12 +2507,13 @@ def make_phrase_stick(path: str, blob: str) -> None:
     foreign = os.path.join(os.path.dirname(path), PHRASE_FOREIGN)
     with open(foreign, "w", encoding="ascii") as f:
         f.write(base64.b64encode(os.urandom(96)).decode() + "\n")
-    header = os.path.join(os.path.dirname(path), "vault.pxh")
-    with open(header, "wb") as f:
-        f.write(b"PYXH" + bytes(4092))
-    container = os.path.join(os.path.dirname(path), "vault.pxc")
-    with open(container, "wb") as f:
-        f.write(bytes(4096))
+    vdir = os.path.join(os.path.dirname(path), "phrase-vault")
+    shutil.rmtree(vdir, ignore_errors=True)
+    subprocess.run([cli, "--password-stdin", "create", vdir, "--strength", "low",
+                    "--pages", "8"], input=(UI_VAULT_PASSWORD + "\n").encode(),
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    header = os.path.join(vdir, "vault.pxh")
+    container = os.path.join(vdir, "vault.pxc")
     subprocess.run(["mcopy", "-i", path, foreign,
                     "::Vault/pyxisos-phrase/" + PHRASE_FOREIGN], check=True)
     subprocess.run(["mcopy", "-i", path, header, container, "::Vault/"],
@@ -2590,12 +2598,94 @@ def call(req):
     return json.loads(buf) if buf.strip() else {}
 def kv(key, value):
     print("PXV_KV " + key + "=" + str(value).replace(" ", "_"))
+CURSOR = "/run/pxv-ui-cursor"
+def journal(*args):
+    import subprocess
+    return subprocess.run(["journalctl", "-u", "pyxis-sysd", "--no-pager", "-q"]
+                          + list(args), capture_output=True, text=True).stdout
+def audit():
+    try:
+        cursor = open(CURSOR).read().strip()
+    except OSError:
+        return ["nocursor"]
+    out = []
+    for line in journal("-o", "cat", "--after-cursor=" + cursor).splitlines():
+        if line.startswith("pyxis-sysd: request "):
+            op, _, outcome = line[len("pyxis-sysd: request "):].partition(": ")
+            out.append(op + ":" + outcome.strip())
+    return out
+def lock_state(path):
+    import fcntl
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return "missing"
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return "free"
+    except OSError:
+        return "held"
+    finally:
+        os.close(fd)
+def ui_state():
+    a = audit()
+    mounts = "/run/pyxis/mounts/__UUID__"
+    vaults = "/run/pyxis/vaults/__UUID__"
+    return {"mounted": "yes" if os.path.ismount(mounts) else "no",
+            "exposed": "yes" if os.path.ismount(vaults) else "no",
+            "lock": lock_state(vaults + "/.pyxis.lock"),
+            "audit": "+".join(a) or "none"}, a
+CONDS = {
+    "listed": lambda st, a: "usb_storage_list:ok" in a,
+    "allowed": lambda st, a: "device_mount:ok" in a and st["mounted"] == "yes",
+    "phrase": lambda st, a: any(x.startswith("phrase_show:") for x in a),
+    "open": lambda st, a: st["exposed"] == "yes" and st["lock"] == "held",
+    "panic": lambda st, a: "panic_lock:ok" in a and st["exposed"] == "no",
+    "none": lambda st, a: False,
+}
 op = sys.argv[1]
 if op == "allow":
     devs = call({"op": "usb_storage_list"}).get("devices", [])
     hit = [d for d in devs if d.get("serial") == "pxvphrase"]
     r = call({"op": "usb_storage_allow", "id": hit[0]["id"]}) if hit else {}
-    kv("phrase_allow", r.get("result", "missing"))
+    kv(sys.argv[2] if len(sys.argv) > 2 else "phrase_allow", r.get("result", "missing"))
+elif op == "eject":
+    r = call({"op": "device_eject", "uuid": "__UUID__"})
+    if r.get("result") == "ejected":
+        kv(sys.argv[2], "ejected:" + str(r.get("unmounted")) + ":" + str(r.get("usb_blocked")))
+    else:
+        kv(sys.argv[2], str(r.get("result")) + ":" + str(r.get("code", "")))
+elif op == "allowothers":
+    # A panic lock blocks every stick, the (toram) boot stick included.
+    # Allow all but the vault stick again, so it is the only one the start
+    # screen offers, as for a user with one stick to choose.
+    done = []
+    for d in call({"op": "usb_storage_list"}).get("devices", []):
+        if d.get("serial") == "pxvphrase" or d.get("allowed"):
+            continue
+        r = call({"op": "usb_storage_allow", "id": d["id"]})
+        done.append(str(d.get("serial") or d.get("id")) + ":" + str(r.get("result", "missing")))
+    kv(sys.argv[2], "+".join(done) or "none")
+elif op == "cursor":
+    cur = ""
+    for line in journal("-n", "0", "--show-cursor").splitlines():
+        if line.startswith("-- cursor: "):
+            cur = line[len("-- cursor: "):].strip()
+    open(CURSOR, "w").write(cur)
+    kv("ui_cursor", "ok" if cur else "none")
+elif op == "uiwait":
+    import time
+    cond = CONDS[sys.argv[3]]
+    deadline = time.monotonic() + float(sys.argv[4])
+    while True:
+        st, a = ui_state()
+        met = cond(st, a)
+        if met or time.monotonic() > deadline:
+            break
+        time.sleep(0.5)
+    kv(sys.argv[2], "met=" + ("yes" if met else "no") + ";"
+       + ";".join(k + "=" + v for k, v in st.items()))
 elif op == "mount":
     devs = call({"op": "devices_list"}).get("devices", [])
     hit = [d for d in devs if d.get("uuid") == "__UUID__"]
@@ -2687,6 +2777,17 @@ python3 /run/pxv-phrase.py save phrase_save_released new
 python3 /run/pxv-phrase.py lock
 python3 /run/pxv-phrase.py mount phrase_mount2
 python3 /run/pxv-phrase.py show phrase_show_saved Vault
+python3 /run/pxv-phrase.py eject phrase_eject
+echo PXV_PHRASE2A_DONE
+"""
+
+# After the UI flow (which ends in a panic lock): the stick is blocked again
+# or still allowed, mounted or not. Eject (a no-op if nothing is left), allow
+# and mount it for the PCR 7 check.
+PHRASE2B_SCRIPT = """python3 /run/pxv-phrase.py eject phrase_eject2
+python3 /run/pxv-phrase.py allow phrase_allow3
+echo PXV_KV phrase_dev3=$(udevadm wait --timeout=30 /dev/disk/by-uuid/__UUID__ >/dev/null 2>&1 && echo present || echo missing)
+python3 /run/pxv-phrase.py mount phrase_mount3
 python3 /run/pxv-tpm.py extend 7
 python3 /run/pxv-phrase.py show phrase_show_after_pcr7 Vault
 python3 /run/pxv-tpm.py seal blob2
@@ -2698,6 +2799,7 @@ echo PXV_PHRASE2_DONE
 """
 PHRASE1_DONE = re.compile(rb"[\r\n]PXV_PHRASE1_DONE")
 PHRASE2_DONE = re.compile(rb"[\r\n]PXV_PHRASE2_DONE")
+PHRASE2A_DONE = re.compile(rb"[\r\n]PXV_PHRASE2A_DONE")
 PHRASE_KV = (
     "tpm_present", "tpm_units", "tpm_pcr11_start", "tpm_replay_rc", "tpm_pcr11",
     "blob1", "phrase_allow", "phrase_dev", "phrase_mount", "phrase_show_vault",
@@ -2705,12 +2807,13 @@ PHRASE_KV = (
     "phrase_save_locked", "phrase_expose", "phrase_save_padded", "phrase_files_0",
     "phrase_save_1", "phrase_files_1", "phrase_save_2", "phrase_files_2",
     "phrase_release", "phrase_save_released", "phrase_lock", "phrase_mount2",
-    "phrase_show_saved", "tpm_extend_7", "phrase_show_after_pcr7", "blob2", "phrase_pcr11_before",
+    "phrase_show_saved", "phrase_eject", "ui_other_sticks", "ui_cursor", "ui_listed", "ui_allow",
+    "ui_phrase", "ui_wrong", "ui_open", "ui_panic", "phrase_mount3", "tpm_extend_7", "phrase_show_after_pcr7", "blob2", "phrase_pcr11_before",
     "tpm_extend_11", "phrase_pcr11_after",
 )
 
 
-def phrase_scripts(events: list[bytes]) -> tuple[str, str]:
+def phrase_scripts(events: list[bytes]) -> tuple[str, str, str]:
     tpm_py = PHRASE_TPM_PY.replace("__PHRASE__", PHRASE_TEXT)
     sysd_py = (PHRASE_SYSD_PY.replace("__PHRASE__", PHRASE_TEXT)
                .replace("__NEWPHRASE__", PHRASE_NEW_TEXT)
@@ -2719,7 +2822,8 @@ def phrase_scripts(events: list[bytes]) -> tuple[str, str]:
     first = (PHRASE1_SCRIPT.replace("__TPMPY__", tpm_py)
              .replace("__SYSDPY__", sysd_py)
              .replace("__EVENTS__", ",".join(e.hex() for e in events)))
-    return first, PHRASE2_SCRIPT.replace("__UUID__", PHRASE_UUID)
+    return (first, PHRASE2_SCRIPT.replace("__UUID__", PHRASE_UUID),
+            PHRASE2B_SCRIPT.replace("__UUID__", PHRASE_UUID))
 
 
 def run_phrase(vm: "VM", kv: dict[str, str], events: list[bytes],
@@ -2728,7 +2832,7 @@ def run_phrase(vm: "VM", kv: dict[str, str], events: list[bytes],
     and let sysd unseal it. Adds tpm_* and phrase_* keys."""
     if vm.qmp is None:
         return False
-    first, second = phrase_scripts(events)
+    first, second, third = phrase_scripts(events)
     start = len(vm.console.raw())
     vm.console.send_paced(first)
     try:
@@ -2758,6 +2862,17 @@ def run_phrase(vm: "VM", kv: dict[str, str], events: list[bytes],
     start = len(vm.console.raw())
     vm.console.send_paced(second)
     try:
+        vm.console.expect(PHRASE2A_DONE, timeout=300, from_pos=start)
+    except TimeoutError:
+        log("  PXV_PHRASE2A_DONE never appeared")
+        return False
+    out = parse_probe_output(ANSI_RE.sub(b"", vm.console.raw()[start:]))
+    kv.update({k: v for k, v in out.items() if k in PHRASE_KV})
+    # F9/C4: the UI itself, driven by keys, while the saved phrase unseals.
+    run_ui_flow(vm, kv)
+    start = len(vm.console.raw())
+    vm.console.send_paced(third)
+    try:
         vm.console.expect(PHRASE2_DONE, timeout=300, from_pos=start)
     except TimeoutError:
         log("  PXV_PHRASE2_DONE never appeared")
@@ -2765,6 +2880,86 @@ def run_phrase(vm: "VM", kv: dict[str, str], events: list[bytes],
     out = parse_probe_output(ANSI_RE.sub(b"", vm.console.raw()[start:]))
     kv.update({k: v for k, v in out.items() if k in PHRASE_KV})
     return all(k in kv for k in PHRASE_KV)
+
+
+# F9/C4 UI flow. Letters and digits only: each is one QMP qcode.
+UI_VAULT_PASSWORD = "pxvuigate2026"
+UI_WRONG_PASSWORD = "pxvwrongpass9"
+
+
+def run_ui_flow(vm: "VM", kv: dict[str, str]) -> None:
+    """Drive the real UI with QEMU's keyboard: restart it on the start
+    screen with the phrase stick blocked, Enter allows the stick (focused
+    "Use" button), Enter opens the vault (focused tile), which asks sysd for
+    the phrase; a wrong password, then the right one; Ctrl+Alt+Escape. Each
+    step is judged by what reached sysd (its audit lines) and by the mounts
+    and the vault lock, never by pixels. Adds ui_* keys."""
+    if vm.qmp is None:
+        return
+    py = "python3 /run/pxv-phrase.py"
+
+    def step(command: str, tag: str, timeout: float = 120) -> None:
+        kv.update({k: v for k, v in hotkey_step(vm, command, tag, timeout).items()
+                   if k in PHRASE_KV})
+
+    def press(*keys: str) -> None:
+        vm.qmp.command("send-key", keys=[{"type": "qcode", "data": k} for k in keys])
+
+    def type_text(text: str) -> None:
+        for ch in text:
+            press(ch)
+            time.sleep(0.08)
+
+    shots = os.path.dirname(vm.qemu_log)
+
+    def shot(tag: str) -> None:
+        vm.screendump(os.path.join(shots, f"screen-ui-{tag}.ppm"))
+
+    step(f"{py} allowothers ui_other_sticks; {py} cursor; "
+         "systemctl restart pyxis-ui.service", "U0")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        scr = vm.screendump(os.path.join(os.path.dirname(vm.qemu_log),
+                                         "screen-uiflow.ppm"))
+        if scr is not None and scr.looks_like_ui():
+            break
+        time.sleep(1)
+    # The start screen has listed the sticks; one frame later the first
+    # "Use" button is focused.
+    step(f"{py} uiwait ui_listed listed 60", "U1", 90)
+    time.sleep(2)
+    shot("U1")
+    try:
+        press("ret")
+        step(f"{py} uiwait ui_allow allowed 60", "U2", 90)
+        shot("U2")
+        time.sleep(2)
+        press("ret")
+        step(f"{py} uiwait ui_phrase phrase 60", "U3", 90)
+        shot("U3")
+        time.sleep(3)
+        type_text(UI_WRONG_PASSWORD)
+        press("ret")
+        # Nothing may reach sysd, so there is no event to wait for: give the
+        # read-only check (Argon2 "low") ample time, then look.
+        step(f"{py} uiwait ui_wrong none 10", "U4", 60)
+        shot("U4")
+        type_text(UI_VAULT_PASSWORD)
+        press("ret")
+        step(f"{py} uiwait ui_open open 90", "U5", 120)
+        shot("U5")
+        press("ctrl", "alt", "esc")
+        step(f"{py} uiwait ui_panic panic 60", "U6", 90)
+        shot("U6")
+    except QmpError as e:
+        log(f"  QMP send-key failed: {e}")
+    # For the log only: sysd, usbguard and kernel lines since the UI restart,
+    # with monotonic times (logs/probe-serial.log, screen-ui-*.ppm).
+    cur = "--after-cursor=$(cat /run/pxv-ui-cursor)"
+    hotkey_step(vm, "echo PXV_UIDIAG_BEGIN; "
+                f"journalctl -q --no-pager -o short-monotonic {cur} -u pyxis-sysd -u usbguard; "
+                f"journalctl -q --no-pager -o short-monotonic {cur} -k; "
+                "echo PXV_UIDIAG_END", "U7", 60)
 
 
 # H1: filesystem allowlist. One hot-plugged GPT stick: an ext4 partition
@@ -2881,7 +3076,8 @@ elif op == "mount":
         kv(key + "_read", "error:" + type(e).__name__)
 """
 
-FS_SCRIPT = """cat > /run/pxv-fs.py <<'PXVFS'
+FS_SCRIPT = """stty -echo
+cat > /run/pxv-fs.py <<'PXVFS'
 __FSPY__PXVFS
 sleep 3
 python3 /run/pxv-fs.py allow
@@ -2889,6 +3085,7 @@ echo PXV_KV fs_dev=$(udevadm wait --timeout=30 /dev/disk/by-uuid/__EXT4__ /dev/d
 udevadm settle --timeout=30
 python3 /run/pxv-fs.py mount fs_mount_ext4 __EXT4__
 python3 /run/pxv-fs.py mount fs_mount_ext2 __EXT2__
+stty echo
 echo PXV_FS_DONE
 """
 FS_DONE = re.compile(rb"[\r\n]PXV_FS_DONE")
@@ -2976,7 +3173,8 @@ def eval_fs_tests(report: Report, kv: dict[str, str], ran: bool) -> None:
 # plugged in. Expected: the UI is stopped with sysd (BindsTo=), the new sysd
 # finds the mount it does not know about and runs the panic-lock teardown
 # before it reports ready, then starts the UI again.
-CRASH_SCRIPT = r"""cat > /run/pxv-fs.py <<'PXVFS'
+CRASH_SCRIPT = r"""stty -echo
+cat > /run/pxv-fs.py <<'PXVFS'
 __FSPY__PXVFS
 python3 /run/pxv-fs.py allow
 udevadm wait --timeout=30 /dev/disk/by-uuid/__EXT4__ >/dev/null 2>&1
@@ -3011,6 +3209,7 @@ echo PXV_KV crash_after=$(systemctl show -p InvocationID --value pyxis-ui.servic
 echo PXV_KV crash_units_after=$(systemctl list-units --plain --no-legend --state=active 'run-pyxis-mounts-*.mount' | cut -d' ' -f1 | tr '\n' ',')
 echo PXV_KV crash_recovered=$(journalctl -b -u pyxis-sysd.service -o cat --no-pager | python3 -c 'import sys; print(sum("survived a restart" in l for l in sys.stdin))')
 python3 /run/pxv-fs.py status crash_status
+stty echo
 echo PXV_CRASH_DONE
 """
 CRASH_DONE = re.compile(rb"[\r\n]PXV_CRASH_DONE")
@@ -4045,6 +4244,70 @@ def eval_phrase_static(report: Report, raw: dict[str, bytes],
                ok, detail)
 
 
+def _ui_step(kv: dict[str, str], key: str) -> tuple[dict[str, str], list[str]]:
+    st = dict(e.split("=", 1) for e in kv.get(key, "").split(";") if "=" in e)
+    audit = [a for a in st.get("audit", "").split("+") if a and a != "none"]
+    return st, audit
+
+
+def eval_ui_flow(report: Report, kv: dict[str, str]) -> None:
+    """F9/C4: the start and unlock screens, driven by keys (run_ui_flow)."""
+    group = "ui"
+    report.add(group, "the stick is ejected and the UI restarted on the start "
+                      "screen (control)", "F9",
+               kv.get("phrase_eject") == "ejected:True:True"
+               and all(x.endswith(":ok")
+                       for x in kv.get("ui_other_sticks", "?").split("+")
+                       if x != "none")
+               and kv.get("ui_cursor") == "ok"
+               and _ui_step(kv, "ui_listed")[0].get("met") == "yes",
+               f"eject={kv.get('phrase_eject', '?')}, "
+               f"other sticks allowed={kv.get('ui_other_sticks', '?')}, "
+               f"cursor={kv.get('ui_cursor', '?')}, "
+               f"listed={kv.get('ui_listed', '?')}")
+    st, audit = _ui_step(kv, "ui_allow")
+    report.add(group, "Enter on the start screen allows the stick and mounts it "
+                      "read-only", "F9",
+               st.get("met") == "yes" and "usb_storage_allow:ok" in audit
+               and st.get("mounted") == "yes" and st.get("exposed") == "no"
+               and not any(a.startswith(("session_unlock", "vault_expose"))
+                           for a in audit),
+               kv.get("ui_allow", "?"))
+    # The last step's audit holds every request since the UI restart.
+    full = _ui_step(kv, "ui_panic")[1] or _ui_step(kv, "ui_open")[1]
+    mounts = [a for a in full if a.startswith("device_mount:")]
+    report.add(group, "mounting an already-mounted volume answers conflict, not "
+                      "an error (start-screen refresh keeps it listed)", "F9",
+               bool(mounts) and "device_mount:io" not in mounts,
+               "device_mount outcomes: " + (", ".join(sorted(set(mounts))) or "none"))
+    st, audit = _ui_step(kv, "ui_phrase")
+    report.add(group, "Enter on the vault asks sysd for the phrase before the "
+                      "password, and it unseals", "LAW-04.6",
+               st.get("met") == "yes" and "phrase_show:shown" in audit
+               and not any(a.startswith("session_unlock") for a in audit),
+               kv.get("ui_phrase", "?"))
+    st, audit = _ui_step(kv, "ui_wrong")
+    report.add(group, "a wrong password never reaches sysd", "F9",
+               bool(st) and st.get("exposed") == "no"
+               and st.get("lock") == "missing"
+               and not any(a.startswith(("session_unlock", "vault_expose"))
+                           for a in audit),
+               kv.get("ui_wrong", "?"))
+    st, audit = _ui_step(kv, "ui_open")
+    order = [a for a in audit if a.startswith(("session_unlock", "vault_expose"))]
+    report.add(group, "the right password unlocks the session, exposes the "
+                      "folder and opens the writable copy", "F9",
+               st.get("met") == "yes"
+               and order[-2:] == ["session_unlock:ok", "vault_expose:ok"]
+               and st.get("lock") == "held",
+               kv.get("ui_open", "?"))
+    st, audit = _ui_step(kv, "ui_panic")
+    report.add(group, "Ctrl+Alt+Escape with the vault open ends the exposure "
+                      "(panic lock)", "LAW-05.3",
+               st.get("met") == "yes" and st.get("exposed") == "no",
+               kv.get("ui_panic", "?"))
+
+
 def eval_phrase_tests(report: Report, kv: dict[str, str], expected_pcr11: bytes) -> None:
     group = "phrase"
     report.add(group, "the VM has a TPM 2.0 (harness check)", "LAW-04.6",
@@ -4108,9 +4371,12 @@ def eval_phrase_tests(report: Report, kv: dict[str, str], expected_pcr11: bytes)
                and save["phrase_show_saved"] == "shown:match_new",
                f"lock={save['phrase_lock']}, mount={save['phrase_mount2']}, "
                f"show={save['phrase_show_saved']}")
+    eval_ui_flow(report, kv)
     report.add(group, "after PCR 7 changes the phrase is not shown", "LAW-00.5",
                kv.get("tpm_extend_7") == "0"
+               and kv.get("phrase_mount3") == "mounted"
                and kv.get("phrase_show_after_pcr7") == "not_unsealed",
+               f"mount={kv.get('phrase_mount3', '?')}, "
                f"show={kv.get('phrase_show_after_pcr7', '?')}")
     report.add(group, "after PCR 11 changes the phrase does not unseal", "LAW-00.5",
                kv.get("phrase_pcr11_before") == "ok:match"
@@ -4200,7 +4466,8 @@ def _to_int(s, default: int = 0) -> int:
 
 
 def eval_runtime_tests(report: Report, kv: dict[str, str],
-                       ruleset: str, cdb: str, cmdline_running: str) -> None:
+                       ruleset: str, cdb: str, cmdline_running: str,
+                       nic: bool = True) -> None:
     # ---- test 1: swap / zram (LAW-02.1) --------------------------------
     group = "swap"
     report.add(group, "/proc/swaps has zero entries", "LAW-02.1",
@@ -4292,8 +4559,12 @@ def eval_runtime_tests(report: Report, kv: dict[str, str],
                     "all non-lo interfaces down until harness opt-in")
 
     netcfg = kv.get("netcfg", "?")
-    report.add(group, "the harness configured the NIC (control)", "LAW-05.1",
-               netcfg == "ok", f"netcfg={netcfg}")
+    if nic:
+        report.add(group, "the harness configured the NIC (control)", "LAW-05.1",
+                   netcfg == "ok", f"netcfg={netcfg}")
+    else:
+        report.info(group, "the harness configured the NIC", "LAW-05.1",
+                    f"no NIC in this run (the nft test is not selected): netcfg={netcfg}")
 
     route_rows = _to_int(kv.get("route_rows_after", kv.get("route_rows")))
     route_ready = route_rows >= 3
@@ -6483,7 +6754,8 @@ def main() -> int:
             report.add("boot", "image reaches userspace (control boot)",
                        "LAW-07.3", True, "debug shell answered on ttyS0")
             eval_runtime_tests(report, kv, ruleset, cdb,
-                               kv.get("cmdline", "").replace("|", " "))
+                               kv.get("cmdline", "").replace("|", " "),
+                               nic="nft" in tests)
             if "secureboot" in tests:
                 eval_c2_probe(report, kv, probe_screen)
             if "stack" in tests:

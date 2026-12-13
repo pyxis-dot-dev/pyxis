@@ -357,6 +357,7 @@ class UnlockScreen extends StatefulWidget {
 
 class _UnlockScreenState extends State<UnlockScreen> {
   final TextEditingController _passwordCtrl = TextEditingController();
+  final FocusNode _passwordFocus = FocusNode(debugLabel: 'password');
   bool _obscure = true;
   bool _autoPrompted = false;
 
@@ -381,6 +382,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
     widget.controller.removeListener(_maybeAutoPrompt);
     _passwordCtrl.clear();
     _passwordCtrl.dispose();
+    _passwordFocus.dispose();
     super.dispose();
   }
 
@@ -392,6 +394,18 @@ class _UnlockScreenState extends State<UnlockScreen> {
     if (ok || widget.controller.error?.code == 'wrong-password') {
       _passwordCtrl.clear();
     }
+    if (!ok) _refocusPassword();
+  }
+
+  /// The field is disabled while the password is checked, which drops its
+  /// focus; give it back so a keyboard-only user can simply try again.
+  void _refocusPassword() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _passwordFocus.canRequestFocus) {
+        _passwordFocus.requestFocus();
+      }
+    });
+    WidgetsBinding.instance.scheduleFrame();
   }
 
   @override
@@ -477,6 +491,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
                 ],
                 TextField(
                   controller: _passwordCtrl,
+                  focusNode: _passwordFocus,
                   autofocus: qs == null || !qs.allowed,
                   obscureText: _obscure,
                   enabled: !c.busy,

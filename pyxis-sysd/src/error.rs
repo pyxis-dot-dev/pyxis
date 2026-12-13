@@ -26,6 +26,25 @@ pub struct Error {
     pub(crate) message: &'static str,
 }
 
+impl ErrorCode {
+    /// The wire name (`snake_case`), for the audit line.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::Locked => "locked",
+            Self::NotFound => "not_found",
+            Self::Unsupported => "unsupported",
+            Self::Conflict => "conflict",
+            Self::Io => "io",
+            Self::Dbus => "dbus",
+            Self::Mount => "mount",
+            Self::Timeout => "timeout",
+            Self::Forbidden => "forbidden",
+            Self::Busy => "busy",
+        }
+    }
+}
+
 impl Error {
     pub(crate) const fn new(code: ErrorCode, message: &'static str) -> Self {
         Self { code, message }

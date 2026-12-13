@@ -85,6 +85,34 @@ enum RequestOp {
     VaultRelease,
 }
 
+impl Request {
+    /// The IPC `op` name, for the audit line. Never a field value.
+    pub(crate) const fn op_name(&self) -> &'static str {
+        match self {
+            Self::SessionUnlock => "session_unlock",
+            Self::SessionLock => "session_lock",
+            Self::UsbStorageList => "usb_storage_list",
+            Self::UsbStorageAllow { .. } => "usb_storage_allow",
+            Self::DevicesList => "devices_list",
+            Self::DeviceMount { .. } => "device_mount",
+            Self::DeviceEject { .. } => "device_eject",
+            Self::PanicLock => "panic_lock",
+            Self::BootStatus => "boot_status",
+            Self::PhraseShow { .. } => "phrase_show",
+            Self::PhraseSave { .. } => "phrase_save",
+            Self::VaultExpose { .. } => "vault_expose",
+            Self::VaultRelease { .. } => "vault_release",
+        }
+    }
+
+    /// Read-only queries the UI polls (`devices_list` while a stick's
+    /// volumes appear, `boot_status` at start); not worth an audit line each.
+    /// `usb_storage_list` is logged: the UI asks once per start screen.
+    pub(crate) const fn is_query(&self) -> bool {
+        matches!(self, Self::DevicesList | Self::BootStatus)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(field_identifier, rename_all = "snake_case")]
 enum RequestField {
@@ -362,6 +390,78 @@ pub struct PanicFailure {
 #[cfg(test)]
 mod tests {
     use super::Request;
+    use crate::{error::ErrorCode, phrase::PhraseState};
+
+    /// The audit line names each op exactly as the client sent it, and only
+    /// the polled read-only queries are left out.
+    #[test]
+    fn op_names_match_the_wire_and_queries_are_marked() {
+        let cases = [
+            (r#"{"op":"session_unlock"}"#, false),
+            (r#"{"op":"session_lock"}"#, false),
+            (r#"{"op":"usb_storage_list"}"#, false),
+            (r#"{"op":"usb_storage_allow","id":3}"#, false),
+            (r#"{"op":"devices_list"}"#, true),
+            (r#"{"op":"device_mount","device":"/dev/sdb1"}"#, false),
+            (r#"{"op":"device_eject","uuid":"1234-ABCD"}"#, false),
+            (r#"{"op":"panic_lock"}"#, false),
+            (r#"{"op":"boot_status"}"#, true),
+            (
+                r#"{"op":"phrase_show","uuid":"1234-ABCD","directory":"V"}"#,
+                false,
+            ),
+            (
+                r#"{"op":"phrase_save","uuid":"1234-ABCD","phrase":"blue heron"}"#,
+                false,
+            ),
+            (
+                r#"{"op":"vault_expose","device":"/dev/sdb1","directory":"V","create":false}"#,
+                false,
+            ),
+            (r#"{"op":"vault_release","uuid":"1234-ABCD"}"#, false),
+        ];
+        for (json, query) in cases {
+            let parsed = serde_json::from_str::<Request>(json);
+            assert!(parsed.is_ok(), "does not parse: {json}");
+            let Ok(request) = parsed else { continue };
+            let wire = json.split('"').nth(3).unwrap_or_default();
+            assert_eq!(request.op_name(), wire);
+            assert_eq!(request.is_query(), query, "{wire}");
+        }
+    }
+
+    #[test]
+    fn audit_codes_match_serde() {
+        for code in [
+            ErrorCode::InvalidRequest,
+            ErrorCode::Locked,
+            ErrorCode::NotFound,
+            ErrorCode::Unsupported,
+            ErrorCode::Conflict,
+            ErrorCode::Io,
+            ErrorCode::Dbus,
+            ErrorCode::Mount,
+            ErrorCode::Timeout,
+            ErrorCode::Forbidden,
+            ErrorCode::Busy,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&code).ok(),
+                Some(format!("\"{}\"", code.as_str()))
+            );
+        }
+        for state in [
+            PhraseState::Shown,
+            PhraseState::NoneSaved,
+            PhraseState::NotUnsealed,
+            PhraseState::NoTpm,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&state).ok(),
+                Some(format!("\"{}\"", state.as_str()))
+            );
+        }
+    }
 
     /// Wi-Fi is not part of pyxisOS: its requests are unknown operations.
     #[test]

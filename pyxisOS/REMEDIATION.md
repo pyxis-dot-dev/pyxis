@@ -315,6 +315,11 @@ and the QEMU gate stops masking them.
   *Still open:* the UI screens (show the phrase before unlock, LAW-04.6, and
   "save my phrase" while unlocked) are built with F9 (2026-12-12) but not yet
   checked on the image; see F9.
+  **UI checked 2026-12-13 (F9 gate group `ui`):** opening the vault on the
+  image asks sysd for the phrase, which unseals (`shown`), before the
+  password is typed. The "save my phrase" dialog is reached through Settings
+  and is not driven by the gate; sysd's saving path is (group `phrase`).
+  Commit gate 230 passed, 0 failed. C4 stays open until the save dialog is gate-checked too.
 - [x] **C3. LiveUSB boot de-authorizes its own root device.**
   `rules.conf:6` blocks class 08 and `PresentDevicePolicy=apply-policy`
   (`usbguard-daemon.conf:12`) applies it to the boot stick; `toram` (LAW-04.4) is
@@ -614,7 +619,7 @@ and the QEMU gate stops masking them.
   the UI has no recover flow yet. The gate does it the way the app could:
   `recover` into scratch (ciphertext only), then copy `vault.pxh`/`vault.pxc`
   back through the exposure. Owner to decide the UI flow.
-- [ ] **F9. The pyxisOS UI has no stick-and-vault flow** (found 2026-12-12
+- [x] **F9. The pyxisOS UI has no stick-and-vault flow** (found 2026-12-12
   while starting C4's UI). The app opens vaults through a file picker
   (`rfd`, `providers.rs:113`), which needs desktop services that pyxisOS does
   not ship. It never calls sysd's `usb_storage_*`, `device_mount`,
@@ -662,6 +667,48 @@ and the QEMU gate stops masking them.
   *Still open:* the stick, phrase and unlock screens are covered by
   `flutter test` only, not on the image. A gate check needs driving the UI by
   mouse or keyboard through QMP. That is the **Done when** for ticking F9.
+  **Done 2026-12-13: the screens are gate-checked on the image.**
+  - Keyboard use: after each start-screen action the next step is focused
+    (the first vault that can be opened, else the first stick that can be
+    allowed), and after a wrong password the password field gets its focus
+    back. Both were missing: Enter on a single-line field drops its focus,
+    so a keyboard-only user could not retry. `flutter test` checks the retry
+    with Enter (it fails without the fix).
+  - sysd answered `io` instead of `conflict` when asked to mount a volume
+    that was already mounted (it tried to chown the mounted read-only
+    root first), and the UI drops anything but `conflict`, so "Look for
+    sticks again" hid mounted sticks. `prepare_target` now refuses a mount
+    point that is already mounted with `conflict` before touching it.
+  - After allowing a stick, the UI stopped waiting as soon as any volume was
+    listed, so with another stick still mounted the new stick's volume never
+    showed. It now waits for a volume it did not show before, and focuses
+    that stick's first vault.
+  - sysd writes one audit line per request, op name and outcome only (the
+    phrase state for `phrase_show`), never a UUID, folder, device or phrase;
+    `devices_list` and `boot_status` are not logged (polled). The journal is
+    volatile.
+  - *Gate group `ui` (inside the `phrase` test, while the saved phrase
+    unseals):* the phrase stick holds a real vault (host `pyxis-cli`). sysd
+    ejects it, the UI restarts on the start screen, and QEMU's keyboard
+    does the rest. Each step is judged by sysd's audit lines, the mounts and
+    the vault's `flock`, never by pixels:
+    - Enter allows the stick and mounts it read-only;
+    - Enter on the vault makes `phrase_show` answer `shown` before any
+      `session_unlock`;
+    - a wrong password reaches sysd not at all (no `session_unlock`, no
+      exposure, no lock file);
+    - the right one gives `session_unlock`, then `vault_expose`, and the UI
+      holds the writable copy's `.pyxis.lock`;
+    - Ctrl+Alt+Escape then ends the exposure;
+    - no `device_mount` in the flow fails with `io`.
+    Commit gate 230 passed, 0 failed.
+  *Follow-up (UX, not security):* a panic lock blocks the toram boot stick
+  too, and the start screen then offers it ("Use QEMU USB HARDDISK") first,
+  ahead of the vault stick. Allowing it is harmless (sysd never mounts OS
+  partitions) but a dead end for the user. The first gate run hit exactly
+  this; the gate now allows every other stick again before the flow. Proper fix:
+  sysd remembers the boot medium's USB identity at start and marks it in
+  `usb_storage_list`, so the UI never offers it.
 
 ---
 

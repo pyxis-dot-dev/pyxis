@@ -25,10 +25,33 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
   bool _working = false;
   String? _message;
 
+  /// The volume of the stick allowed last; its first vault gets the focus.
+  String? _newestUuid;
+
+  /// The next step for a keyboard-only user: the first vault that can be
+  /// opened, else the first stick that can be allowed. Focused after every
+  /// action, once the buttons are enabled again.
+  final FocusNode _nextStep = FocusNode(debugLabel: 'pyxisOS next step');
+
   @override
   void initState() {
     super.initState();
     unawaited(_refresh());
+  }
+
+  @override
+  void dispose() {
+    _nextStep.dispose();
+    super.dispose();
+  }
+
+  void _focusNextStep() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _nextStep.context != null && _nextStep.canRequestFocus) {
+        _nextStep.requestFocus();
+      }
+    });
+    WidgetsBinding.instance.scheduleFrame();
   }
 
   Future<void> _run(Future<void> Function() action) async {
@@ -44,7 +67,10 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
     } catch (_) {
       _message = 'pyxisOS could not reach the system service. Try again.';
     } finally {
-      if (mounted) setState(() => _working = false);
+      if (mounted) {
+        setState(() => _working = false);
+        _focusNextStep();
+      }
     }
   }
 
@@ -61,14 +87,19 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
   });
 
   Future<void> _allow(PyxisOsStick stick) => _run(() async {
+    final known = {for (final volume in _volumes) volume.uuid};
     await allowStick(stick.id);
-    final volumes = await findVolumes();
+    final volumes = await findVolumes(known: known);
     final sticks = await listSticks();
     if (!mounted) return;
     setState(() {
       _sticks = sticks;
       _volumes = volumes;
-      if (volumes.isEmpty) {
+      _newestUuid = volumes
+          .where((volume) => !known.contains(volume.uuid))
+          .firstOrNull
+          ?.uuid;
+      if (volumes.every((volume) => known.contains(volume.uuid))) {
         _message =
             'pyxisOS found nothing it can open on this stick. It reads '
             'FAT32, exFAT and ext4 volumes.';
@@ -114,6 +145,15 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
     final c = widget.controller;
     final busy = _working || c.busy;
     final blocked = _sticks.where((s) => !s.allowed).toList();
+    final openable = _volumes
+        .expand((volume) => volume.vaults)
+        .where((vault) => vault.writable);
+    final firstVault =
+        openable.where((vault) => vault.uuid == _newestUuid).firstOrNull ??
+        openable.firstOrNull;
+    final firstStick = firstVault == null
+        ? blocked.where((s) => s.storageOnly).firstOrNull
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -124,6 +164,7 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
               children: [
                 for (final vault in volume.vaults)
                   ListTile(
+                    focusNode: identical(vault, firstVault) ? _nextStep : null,
                     leading: const PyxisIcon('lock', size: 18),
                     title: Text(vault.directory),
                     subtitle: Text(
@@ -162,6 +203,7 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: OutlinedButton.icon(
+              focusNode: identical(stick, firstStick) ? _nextStep : null,
               onPressed: busy || !stick.storageOnly
                   ? null
                   : () => _allow(stick),

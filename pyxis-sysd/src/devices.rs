@@ -554,12 +554,30 @@ struct PreparedMount {
     usb: Option<UsbIdentity>,
 }
 
+/// `target` is the root of another filesystem than its parent directory.
+/// An unreadable parent counts as mounted (refuse rather than chown).
+fn is_mount_point(target: &Path, metadata: &fs::Metadata) -> bool {
+    target
+        .parent()
+        .and_then(|parent| fs::symlink_metadata(parent).ok())
+        .is_none_or(|parent| parent.dev() != metadata.dev())
+}
+
 pub(crate) fn prepare_target(target: &Path, group: Gid) -> Result<()> {
     match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "UUID mount point is not a directory",
+            ));
+        }
+        // Something is still mounted here (a refresh of a mounted volume):
+        // refuse before touching it, so the caller sees `Conflict` and not a
+        // failed chown of the mounted read-only root.
+        Ok(metadata) if is_mount_point(target, &metadata) => {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "a volume with this UUID is already mounted",
             ));
         }
         // Left over from an earlier, now stopped, mount of the same volume.
@@ -811,10 +829,25 @@ mod tests {
 
     use super::{
         UdevProperties, UsbIdentity, filesystem_policy, inspect_device, is_block_device,
-        is_direct_dev_child, is_os_image_partition, is_usb_device_port, mount_options,
-        mount_source_diskseq_blocking, parse_diskseq_what, remove_empty_dir_if_real,
+        is_direct_dev_child, is_mount_point, is_os_image_partition, is_usb_device_port,
+        mount_options, mount_source_diskseq_blocking, parse_diskseq_what, remove_empty_dir_if_real,
         usb_identity_from_sysfs, valid_component,
     };
+
+    #[test]
+    fn a_plain_directory_is_not_a_mount_point_but_proc_is() {
+        let child = std::env::temp_dir().join(format!("pyxis-sysd-mp-{}", std::process::id()));
+        assert!(std::fs::create_dir(&child).is_ok());
+        let meta = std::fs::symlink_metadata(&child);
+        assert!(
+            meta.as_ref()
+                .is_ok_and(|meta| !is_mount_point(&child, meta))
+        );
+        assert!(std::fs::remove_dir(&child).is_ok());
+        let proc = Path::new("/proc");
+        let meta = std::fs::symlink_metadata(proc);
+        assert!(meta.as_ref().is_ok_and(|meta| is_mount_point(proc, meta)));
+    }
 
     #[test]
     fn mount_source_maps_only_diskseq_or_real_block_devices() {
