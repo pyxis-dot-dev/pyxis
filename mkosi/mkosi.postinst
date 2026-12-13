@@ -206,3 +206,67 @@ install -m0755 "$(readlink -f "${BUILDROOT}/usr/bin/python3")" \
 # shadow.service is a weekly password-file check run through /bin/sh; there
 # is no shell, no password and no writable /etc.
 systemctl --root="${BUILDROOT}" mask shadow.service shadow.timer
+
+# N4 / LAW-01.1: polkit stays (usbguard-dbus authorizes through it), but the
+# kiosk user gets nothing from it. Since M1 `pyxis` has no logind session,
+# so polkit judges it by each action's allow_any default, and systemd ships
+# allow_any=yes for e.g. mounting images privately, user-namespace
+# allocation and mount delegation. The UI only ever talks to pyxis-sysd, so
+# every polkit request from `pyxis` is refused, before any other rule.
+# In /usr/share, not /etc: in the image /etc/polkit-1/rules.d is 0750
+# root:root, which polkitd (its own user) cannot read, so a rule there is
+# silently ignored (the gate's pkcheck found this). polkit sorts both
+# directories' files by name together, so 00- still comes first.
+install -Dm0644 /dev/stdin "${BUILDROOT}/usr/share/polkit-1/rules.d/00-pyxisos.rules" <<'RULES'
+// pyxisOS N4 / LAW-01.1: the kiosk user `pyxis` is never authorized for
+// anything through polkit. Privileged work goes through pyxis-sysd only.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "pyxis") {
+        return polkit.Result.NO;
+    }
+});
+RULES
+
+# N4: root services the appliance never uses, several of which accept
+# requests from any local user over varlink or D-Bus (image mounting, user
+# namespaces, home directories, VM/container registration, image import,
+# updates, repartitioning, storage export, reports). Disabled first (drops
+# their enable and alias links), then masked so nothing can start them.
+# networkd/resolved stay: the gate's egress test configures a NIC through
+# networkd (REMEDIATION N4).
+n4_units=(
+    systemd-mountfsd.socket systemd-mountfsd.service
+    systemd-nsresourced.socket systemd-nsresourced.service
+    systemd-homed.service systemd-homed-activate.service systemd-homed-firstboot.service
+    systemd-machined.socket systemd-machined.service
+    systemd-importd.socket systemd-importd.service
+    systemd-portabled.service
+    systemd-sysupdate.socket systemd-sysupdate.service systemd-sysupdate.timer
+    systemd-sysupdate@.service systemd-sysupdated.service
+    systemd-sysupdate-update.service systemd-sysupdate-update.timer
+    systemd-sysupdate-reboot.service systemd-sysupdate-reboot.timer
+    systemd-sysupdate-auto-enable.service
+    systemd-sysupdate-notify-bootctl.socket systemd-sysupdate-notify-pcrlock.socket
+    systemd-sysupdate-notify-sysext.socket
+    systemd-sysinstall.socket systemd-repart.socket
+    systemd-storage-block.socket systemd-storage-fs.socket
+    systemd-factory-reset.socket systemd-bootctl.socket
+    systemd-cryptenroll.socket systemd-pcrlock.socket
+    systemd-report.socket systemd-report-basic.socket systemd-report-cgroup.socket
+    systemd-report-files.socket systemd-report-sign-plain.socket
+    systemd-report-sign-tpm2.socket systemd-report-sign-tsm.socket
+    systemd-journalctl-metrics.socket
+)
+systemctl --root="${BUILDROOT}" disable "${n4_units[@]}"
+systemctl --root="${BUILDROOT}" mask "${n4_units[@]}"
+
+# M3: Arch's nftables.service is a oneshot without RemainAfterExit=, so it
+# reads "inactive" right after loading the ruleset. pyxis-ui.service has
+# Requires=/After= on it: with RemainAfterExit=yes the unit stays active
+# while the ruleset is in force, and stopping it stops the UI too. It has no
+# ExecStop=, so this never flushes the ruleset.
+install -d "${BUILDROOT}/usr/lib/systemd/system/nftables.service.d"
+cat >"${BUILDROOT}/usr/lib/systemd/system/nftables.service.d/10-pyxisos.conf" <<'UNIT'
+[Service]
+RemainAfterExit=yes
+UNIT

@@ -15,6 +15,7 @@ use nix::unistd::User;
 
 use crate::{
     devices::MOUNT_UNIT_PATTERNS,
+    error::Result,
     ipc::PanicFailure,
     systemd::{SIGKILL, Systemd, UnitState},
     usb,
@@ -143,6 +144,50 @@ async fn local_step(
 
 /// Steps 2-7 of LAW-05.3 (step 1, the in-process lock, ran before this).
 pub(crate) async fn system_lockdown() -> Vec<PanicFailure> {
+    lockdown(true).await
+}
+
+/// M6: a sysd that starts while removable mounts or vault exposures are up
+/// replaces one that died without tearing them down. Nothing in this new
+/// process knows about them (no exposure watcher, no F4 removal trigger), and
+/// the next UI could write into a stale vault exposure before any unlock
+/// (LAW-03.4). So run steps 2-6 of the panic lock before the socket is
+/// announced ready: the UI is bound to this unit (`BindsTo=`) and ordered
+/// after it, so it is down until then. At a normal boot nothing matches and
+/// this does nothing. `Err` when systemd cannot be asked: sysd then exits
+/// and fails closed rather than serving next to mounts it cannot see.
+pub(crate) async fn recover_after_restart() -> Result<Vec<PanicFailure>> {
+    let systemd = Systemd::connect().await?;
+    let mut stale = false;
+    for unit in systemd.units_matching(MOUNT_UNIT_PATTERNS).await? {
+        if !matches!(
+            systemd.unit_state(&unit).await?,
+            UnitState::Inactive | UnitState::Failed
+        ) {
+            stale = true;
+            break;
+        }
+    }
+    if !stale {
+        return Ok(Vec::new());
+    }
+    eprintln!("pyxis-sysd: removable mounts survived a restart; locking down");
+    Ok(lockdown(false).await)
+}
+
+/// M6: (re)start the UI once the socket is ready. At boot this merges with
+/// the start job `multi-user.target` already queued; after a sysd restart it
+/// brings back the UI that `BindsTo=` stopped.
+pub(crate) async fn ensure_ui_started() -> Vec<PanicFailure> {
+    let mut failures = Vec::new();
+    match Systemd::connect().await {
+        Ok(systemd) => restart_ui(&systemd, &mut failures).await,
+        Err(_) => failures.push(failure("dbus", "cannot reach systemd")),
+    }
+    failures
+}
+
+async fn lockdown(restart: bool) -> Vec<PanicFailure> {
     let mut failures = Vec::new();
     let systemd = match Systemd::connect().await {
         Ok(systemd) => Some(systemd),
@@ -162,7 +207,7 @@ pub(crate) async fn system_lockdown() -> Vec<PanicFailure> {
     // Caches are dropped after the unmounts so their freed pages are included.
     local_step("drop_caches", flush_kernel_caches, &mut failures).await;
     local_step("rfkill", block_radios, &mut failures).await;
-    if let Some(systemd) = &systemd {
+    if restart && let Some(systemd) = &systemd {
         restart_ui(systemd, &mut failures).await;
     }
     failures

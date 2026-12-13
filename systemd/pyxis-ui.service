@@ -8,8 +8,18 @@
 Description=pyxisOS kiosk UI (cage + Pyxis) on tty1
 Conflicts=getty@tty1.service
 After=systemd-user-sessions.service pyxis-sysd.service seatd.service
+After=usbguard.service nftables.service
 # M1: seatd hands cage the DRM and input devices (no logind session).
 Requires=seatd.service
+# M6: the UI lives only while sysd does. If sysd dies, this unit is stopped
+# (the unlocked vault's key dies with the app); sysd is Type=notify, so the
+# UI starts only once the socket is ready (L6), and a restarted sysd cleans
+# up stale mounts first and then starts the UI again.
+BindsTo=pyxis-sysd.service
+# M2 / M3: no kiosk without the USB policy and the firewall. If usbguard or
+# the nftables ruleset fails to load, the UI does not start (fail closed):
+# with usbcore.authorized_default=2 no external USB device works then either.
+Requires=usbguard.service nftables.service
 RequiresMountsFor=/run/pyxis/scratch
 # A missing UI binary must show up as an inactive unit, not as an `env`
 # wrapper that keeps restarting cage (REMEDIATION N5).
@@ -54,8 +64,12 @@ Group=pyxis
 SupplementaryGroups=seat video audio
 TTYPath=/dev/tty1
 StandardInput=tty
-StandardOutput=journal
-StandardError=journal
+# L3 / LAW-02.3: the app's output never reaches the journal. Log lines can
+# name vault files and folders, and the journal is a file (in RAM, but
+# LAW-02.3 forbids decrypted names in any file). systemd still logs the
+# unit's own state changes (start, exit status, restarts).
+StandardOutput=null
+StandardError=null
 TTYReset=yes
 TTYVHangup=yes
 TTYVTDisallocate=yes
