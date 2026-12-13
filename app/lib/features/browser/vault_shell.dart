@@ -7,6 +7,7 @@ import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/auth/pyxis_os_screens.dart';
 import 'package:pyxis/features/browser/archive_dialogs.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/browser_dialogs.dart';
@@ -145,6 +146,9 @@ class _VaultShellState extends State<VaultShell> {
       onOpenSettings: widget.onOpenSettings,
       onOpenAppearance: widget.onOpenAppearance,
       onOpenContainerTools: widget.onOpenContainerTools,
+      onSetOsPhrase: widget.app.osExposedUuid == null
+          ? null
+          : () => unawaited(showSavePhraseDialog(context, widget.app)),
     );
     unawaited(
       showCommandPalette(
@@ -359,8 +363,11 @@ class _VaultShellState extends State<VaultShell> {
         _armBackToExit();
       },
       child: Focus(
+        // Takes the focus when the vault opens and nothing else has it, so
+        // the shortcuts (Ctrl+K) work from the keyboard alone (pyxisOS
+        // kiosk); Tab still moves straight to the first control.
+        autofocus: true,
         skipTraversal: true,
-        canRequestFocus: false,
         onKeyEvent: _onBrowserKeyEvent,
         child: Listener(
           behavior: HitTestBehavior.translucent,

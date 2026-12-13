@@ -19,6 +19,10 @@ const String kVaultContainerFile = 'vault.pxc';
 const String kVaultLockFile = '.pyxis.lock';
 const String kVaultImportTempSuffix = '.pxtmp';
 
+/// Fixed mount root where `pyxis-sysd` exposes a single writable vault
+/// directory under `LAW-03.4` (`/run/pyxis/vaults/<uuid>`).
+const String kPyxisOsVaultsRoot = '/run/pyxis/vaults';
+
 /// `pyxis-core` vault header magic (`PYXH`).
 const List<int> kVaultHeaderMagic = <int>[0x50, 0x59, 0x58, 0x48];
 

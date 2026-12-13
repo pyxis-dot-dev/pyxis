@@ -12,7 +12,7 @@ After=swap.target
 What=tmpfs
 Where=/var/tmp
 Type=tmpfs
-Options=mode=1777,nosuid,nodev,noexec,size=1G
+Options=mode=1777,nosuid,nodev,noexec,size=5%
 
 [Install]
 WantedBy=local-fs.target

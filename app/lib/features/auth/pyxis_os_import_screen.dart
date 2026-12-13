@@ -82,6 +82,7 @@ class PyxisOsImportScreen extends StatefulWidget {
     required this.targets,
     @visibleForTesting this.loadPhrase,
     @visibleForTesting this.sourcePathOverride,
+    @visibleForTesting this.vaultRootOverride,
     @visibleForTesting this.sysd,
     @visibleForTesting this.copyCiphertext,
   });
@@ -95,6 +96,9 @@ class PyxisOsImportScreen extends StatefulWidget {
 
   @visibleForTesting
   final String? sourcePathOverride;
+
+  @visibleForTesting
+  final String? vaultRootOverride;
 
   @visibleForTesting
   final SysdCaller? sysd;
@@ -213,6 +217,7 @@ class _PyxisOsImportScreenState extends State<PyxisOsImportScreen> {
       targetName: _nameCtrl.text.trim(),
       password: password,
       sourcePathOverride: widget.sourcePathOverride,
+      vaultRootOverride: widget.vaultRootOverride,
       sysd: widget.sysd,
       copyCiphertext: widget.copyCiphertext,
     );

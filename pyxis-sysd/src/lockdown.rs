@@ -197,12 +197,39 @@ pub(crate) async fn recover_after_restart() -> Result<Vec<PanicFailure>> {
             }
         }
     }
-    if !stale {
-        return Ok(Vec::new());
+    let mut failures = if stale {
+        eprintln!("pyxis-sysd: removable mounts survived a restart; locking down");
+        lockdown(false, exposed_whats).await
+    } else {
+        Vec::new()
+    };
+    // M8: also a sysd that died after clearing BLKROSET but before a staging
+    // mount came up (or after it went down) leaves a writable volume with no
+    // mount to find. Set every such volume read-only again, and wait for it
+    // (bounded) before the UI is started.
+    let restore = async {
+        let mut ok = true;
+        for what in devices::writable_removable_volumes().await {
+            if devices::restore_volume_read_only(&systemd, &what)
+                .await
+                .is_err()
+            {
+                ok = false;
+            }
+        }
+        ok
+    };
+    match tokio::time::timeout(RESTART_BLKROSET_TIMEOUT, restore).await {
+        Ok(true) => {}
+        Ok(false) | Err(_) => {
+            failures.push(failure("blkroset", "a removable volume stayed writable"));
+        }
     }
-    eprintln!("pyxis-sysd: removable mounts survived a restart; locking down");
-    Ok(lockdown(false, exposed_whats).await)
+    Ok(failures)
 }
+
+/// Bound for restoring BLKROSET at startup (each helper has its own timeout).
+const RESTART_BLKROSET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// M6: (re)start the UI once the socket is ready. At boot this merges with
 /// the start job `multi-user.target` already queued; after a sysd restart it

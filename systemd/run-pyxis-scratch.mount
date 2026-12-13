@@ -16,7 +16,7 @@ Type=tmpfs
 # mode=0700 and ownership by the unprivileged kiosk user; no device nodes,
 # no setuid binaries, no executables. 2 GiB hard cap so a hostile archive
 # cannot exhaust RAM.
-Options=mode=0700,uid=pyxis,gid=pyxis,nosuid,nodev,noexec,size=2G
+Options=mode=0700,uid=pyxis,gid=pyxis,nosuid,nodev,noexec,size=20%
 
 [Install]
 WantedBy=local-fs.target

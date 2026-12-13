@@ -639,14 +639,16 @@ class PyxisAppController extends ChangeNotifier {
   /// Keeps the owner's F9 rule: [password] is verified against the read-only
   /// copy first; on a wrong password nothing reaches `pyxis-sysd`.
   ///
-  /// The optional [sourcePathOverride], [sysd], and [copyCiphertext] hooks are
-  /// for tests only and are ignored in release builds.
+  /// The optional [sourcePathOverride], [vaultRootOverride], [sysd], and
+  /// [copyCiphertext] hooks are for tests only and are ignored in release
+  /// builds.
   Future<bool> importOsVault({
     required PyxisOsVault source,
     required PyxisOsVolume targetVolume,
     required String targetName,
     required String password,
     String? sourcePathOverride,
+    String? vaultRootOverride,
     SysdCaller? sysd,
     VaultCiphertextCopier? copyCiphertext,
   }) async {
@@ -662,6 +664,7 @@ class PyxisAppController extends ChangeNotifier {
       return false;
     }
     if (!targetVolume.writable ||
+        !isValidVaultDirectoryName(targetVolume.uuid) ||
         targetVolume.uuid == source.uuid ||
         targetVolume.device == source.device) {
       error = PyxisUiError(
@@ -685,8 +688,12 @@ class PyxisAppController extends ChangeNotifier {
     final copier = kReleaseMode
         ? copyVaultCiphertext
         : (copyCiphertext ?? copyVaultCiphertext);
+    final vaultRoot = kReleaseMode
+        ? kPyxisOsVaultsRoot
+        : (vaultRootOverride ?? kPyxisOsVaultsRoot);
     var sessionUnlocked = false;
     var backendUnlocked = false;
+    var copyCompleted = false;
     String? exposedUuid;
     String? writablePath;
 
@@ -717,11 +724,26 @@ class PyxisAppController extends ChangeNotifier {
         },
         timeout: const Duration(seconds: 60),
       );
-      final mountPoint = reply['mount_point'];
-      if (mountPoint is! String || mountPoint.isEmpty) {
+      final exposedReplyUuid = reply['uuid'];
+      if (exposedReplyUuid is! String || exposedReplyUuid.isEmpty) {
         throw const SysdError('invalid_reply', 'pyxisOS gave an invalid answer.');
       }
-      exposedUuid = targetVolume.uuid;
+      // Record the UUID sysd actually exposed before validating it, so the
+      // failure path releases the real exposure if the stick changed.
+      exposedUuid = exposedReplyUuid;
+      if (exposedReplyUuid != targetVolume.uuid) {
+        throw const PyxisOsImportError(
+          'The target stick changed; nothing was copied.',
+          code: 'vault-changed',
+        );
+      }
+
+      final expectedMountPoint = '$vaultRoot/${targetVolume.uuid}';
+      final mountPoint = reply['mount_point'];
+      if (mountPoint is! String || mountPoint != expectedMountPoint) {
+        throw const SysdError('invalid_reply', 'pyxisOS gave an invalid answer.');
+      }
+
       writablePath = mountPoint;
       osExposedUuid = targetVolume.uuid;
       osVault = PyxisOsVault(
@@ -755,6 +777,7 @@ class PyxisAppController extends ChangeNotifier {
           notifyListeners();
         },
       );
+      copyCompleted = true;
 
       // Step 4: open the imported vault on B with the already-derived key.
       await backend.unlockVerified(mountPoint);
@@ -771,9 +794,11 @@ class PyxisAppController extends ChangeNotifier {
           await backend.lock();
         } catch (_) {}
       }
-      // Remove partial contents BEFORE releasing the exposure, while the
-      // target folder is still mounted read-write.
-      if (writablePath != null) {
+      // Remove copied files BEFORE releasing the exposure, only once the copy
+      // itself completed (i.e. when unlockVerified or entering the vault
+      // failed). copyVaultCiphertext already cleans up its own partial writes
+      // and never deletes files in a destination that was already non-empty.
+      if (copyCompleted && writablePath != null) {
         await cleanupImportedVaultContents(writablePath);
       }
       osExposedUuid = null;
