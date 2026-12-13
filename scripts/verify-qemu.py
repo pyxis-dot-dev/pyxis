@@ -965,8 +965,11 @@ ConditionPathExists=/dev/ttyS0
 ConditionPathExists=!/etc/initrd-release
 
 [Service]
-Environment=TERM=linux
-ExecStart=/bin/sh
+# S1.4: the image has no shell or Python. The gate's own bash and python3
+# (saved by mkosi.postinst from the same build) ride in this archive and
+# land in /run/pxv-gate; argv[0] "sh" keeps bash in POSIX mode as before.
+Environment=TERM=linux PATH=/run/pxv-gate:/usr/local/sbin:/usr/local/bin:/usr/bin
+ExecStart=@/run/pxv-gate/bash sh
 Restart=always
 RestartSec=0
 StandardInput=tty
@@ -1017,10 +1020,30 @@ def cpio_newc(entries: list[tuple[str, int, bytes]]) -> bytes:
     return bytes(out)
 
 
+# S1.4: the programs the gate needs and the image no longer ships.
+GATE_TOOLS = ("bash", "python3")
+GATE_TOOLS_DIR = "pyxisos-gate-tools"
+
+
+def gate_tools(image: str) -> tuple[tuple[str, bytes], ...]:
+    """bash and python3 from the build that made `image` (mkosi.postinst
+    saves them next to it). The guest's libraries are the same build's."""
+    tools_dir = os.path.join(os.path.dirname(os.path.realpath(image)), GATE_TOOLS_DIR)
+    out = []
+    for name in GATE_TOOLS:
+        path = os.path.join(tools_dir, name)
+        if not os.path.isfile(path):
+            die_env(f"{path} is missing: rebuild the image with "
+                    f"scripts/build-image.sh (mkosi.postinst saves the gate's tools)")
+        with open(path, "rb") as f:
+            out.append((name, f.read()))
+    return tuple(out)
+
+
 def harness_initrd_archive(extra: tuple[tuple[str, bytes], ...] = ()) -> bytes:
     """`extra` files go to /pxv-gate/<name> and are copied to
     /run/pxv-gate/<name>, which survives switch-root."""
-    d, f, l = 0o040755, 0o100644, 0o120777
+    d, f, l, x = 0o040755, 0o100644, 0o120777, 0o100755
     tmpfiles = HARNESS_TMPFILES
     if extra:
         tmpfiles += "d /run/pxv-gate 0755 root root -\n" + "".join(
@@ -1037,7 +1060,8 @@ def harness_initrd_archive(extra: tuple[tuple[str, bytes], ...] = ()) -> bytes:
         ("pxv-gate", d, b""),
         ("pxv-gate/pxv-shell.service", f, HARNESS_SHELL_UNIT.encode()),
         ("pxv-gate/stage.conf", f, tmpfiles.encode()),
-    ] + [(f"pxv-gate/{name}", f, data) for name, data in extra])
+    ] + [(f"pxv-gate/{name}", x if name in GATE_TOOLS else f, data)
+         for name, data in extra])
 
 
 def write_harness_initrd(shipped_initrd: str, dest: str,
@@ -1462,6 +1486,15 @@ for d in glob.glob("/proc/[0-9]*"):
     except OSError:
         pass
 kv("pyxis_cgroups", ",".join(k + "=" + str(v) for k, v in sorted(cgroups.items())) or "none")
+# S1.4: the shipped root has no shell and no script interpreter (the gate's
+# own bash and python3 run from /run/pxv-gate).
+names = ("sh", "bash", "rbash", "dash", "zsh", "ksh", "mksh", "fish", "busybox",
+         "python", "python3", "python3.14", "perl", "lua", "luac", "luajit", "ruby",
+         "tclsh", "node", "php", "guile")
+kv("root_interpreters", ",".join(n for n in names if os.path.lexists("/usr/bin/" + n)
+                                 or os.path.lexists("/usr/sbin/" + n)) or "none")
+kv("gate_tools", ",".join(n for n in ("bash", "python3")
+                          if os.access("/run/pxv-gate/" + n, os.X_OK)) or "none")
 # H6: what the UI may execute, tried as pyxis inside the UI's mount namespace.
 ui = run("systemctl", "show", "-p", "MainPID", "--value", "pyxis-ui.service").stdout.strip()
 r6, w6 = os.pipe()
@@ -1487,7 +1520,7 @@ if pid == 0:
                 written.append(d)
             except OSError:
                 out.append(d + "=nowrite")
-        for p in ("/usr/bin/cage", "/usr/bin/true", "/usr/bin/bash", "/usr/bin/python3") + tuple(written):
+        for p in ("/usr/bin/cage", "/usr/bin/true", "/usr/bin/cat") + tuple(written):
             try:
                 subprocess.run([p, "-v"] if p == "/usr/bin/cage" else [p],
                                capture_output=True, timeout=10)
@@ -1513,7 +1546,8 @@ kv("ui_exec", os.read(r6, 4000).decode() or "none")
 # F6/B8: probes inside the UI unit's own sandbox (seccomp, address families,
 # device cgroup), which setns does not carry. An ExecStartPost= line runs under
 # the unit's full sandbox; a runtime drop-in adds one for a single restart.
-# It also adds ExecPaths=/usr/bin so python3 may run (H6 would refuse it);
+# It also adds ExecPaths=/run/pxv-gate so the gate's python3 may run (H6
+# would refuse it);
 # nothing else of the unit changes.
 NL = chr(10)
 SBX_OUT = "/run/pyxis/scratch/pxv-sbx"
@@ -1538,8 +1572,8 @@ open("/run/pxv-sbx.py", "w").write(NL.join([
     ""]))
 dropin = "/run/systemd/system/pyxis-ui.service.d/90-pxv-sandbox.conf"
 os.makedirs(os.path.dirname(dropin), exist_ok=True)
-open(dropin, "w").write(NL.join(["[Service]", "ExecPaths=/usr/bin",
-                                 "ExecStartPost=-/usr/bin/python3 /run/pxv-sbx.py", ""]))
+open(dropin, "w").write(NL.join(["[Service]", "ExecPaths=/run/pxv-gate",
+                                 "ExecStartPost=-/run/pxv-gate/python3 /run/pxv-sbx.py", ""]))
 try:
     os.unlink(SBX_OUT)
 except OSError:
@@ -1562,7 +1596,7 @@ if pid == 0:
         os.setgroups([pw.pw_gid])
         os.setgid(pw.pw_gid)
         os.setuid(pw.pw_uid)
-        os.execv("/usr/bin/python3", ["python3", "/run/pxv-sbx.py"])
+        os.execv("/run/pxv-gate/python3", ["python3", "/run/pxv-sbx.py"])
     finally:
         os._exit(127)
 os.waitpid(pid, 0)
@@ -1622,7 +1656,7 @@ HARDEN_KV = (
     "iommu_units", "iommu_group_types", "iommu_strict_log", "verity_table_panic",
     "sysd_sysctl_rw", "login_sessions", "user_manager", "seatd_state",
     "pyxis_cgroups", "sysd_peer_root", "sysd_peer_pyxis", "ui_exec",
-    "ui_sandbox", "ui_sandbox_control",
+    "ui_sandbox", "ui_sandbox_control", "root_interpreters", "gate_tools",
 )
 
 
@@ -2342,7 +2376,7 @@ python3 /run/pxv-phrase.py mount
 python3 /run/pxv-phrase.py show phrase_show_vault Vault
 python3 /run/pxv-phrase.py show phrase_show_plain Plain
 python3 /run/pxv-phrase.py show phrase_show_bad ..
-runuser -u pyxis -- python3 /run/pxv-tpm.py decrypt phrase_pyxis_decrypt blob1
+runuser -u pyxis -- /run/pxv-gate/python3 /run/pxv-tpm.py decrypt phrase_pyxis_decrypt blob1
 python3 /run/pxv-phrase.py save phrase_save_locked new
 python3 /run/pxv-phrase.py expose
 python3 /run/pxv-phrase.py save phrase_save_padded padded
@@ -4029,10 +4063,17 @@ def eval_hardening(report: Report, kv: dict[str, str], running: list[str]) -> No
                f"cgroups: {cgs}")
 
     group = "stack"
+    report.add(group, "the image has no shell or script interpreter", "S1.4",
+               kv.get("root_interpreters") == "none",
+               f"in /usr/bin: {kv.get('root_interpreters', '?')}")
+    report.add(group, "the gate's bash and python3 come from its add-on "
+                      "(harness check)", "S1.4",
+               kv.get("gate_tools") == "bash,python3",
+               f"/run/pxv-gate: {kv.get('gate_tools', '?')}")
     ex = dict(e.split("=", 1) for e in kv.get("ui_exec", "").split(",") if "=" in e)
     report.add(group, "the UI may run cage (control)", "H6",
                ex.get("/usr/bin/cage") == "ran", f"cage: {ex.get('/usr/bin/cage', '?')}")
-    shipped = ("/usr/bin/true", "/usr/bin/bash", "/usr/bin/python3")
+    shipped = ("/usr/bin/true", "/usr/bin/cat")
     report.add(group, "the UI cannot run other shipped programs", "H6",
                all(ex.get(p) == "denied" for p in shipped),
                ", ".join(f"{p}: {ex.get(p, '?')}" for p in shipped))
@@ -5608,7 +5649,7 @@ def main() -> int:
     # systemd-measure, and the UKI's signed policy for the guest (run_phrase).
     phrase_events: list[bytes] = []
     phrase_pcr11 = b""
-    harness_extra: tuple[tuple[str, bytes], ...] = ()
+    harness_extra: tuple[tuple[str, bytes], ...] = gate_tools(image)
     if "phrase" in tests:
         raw = pe_sections(uki)
         sb_pub = None
@@ -5627,7 +5668,7 @@ def main() -> int:
         if ".pcrsig" in raw and ".pcrpkey" in raw:
             phrase_events = pcr11_events(raw)
             phrase_pcr11 = check_pcr11_replay(raw, artifacts)
-            harness_extra = (("pcrsig.json", raw[".pcrsig"].rstrip(b"\0")),
+            harness_extra += (("pcrsig.json", raw[".pcrsig"].rstrip(b"\0")),
                              ("pcrpkey.pem", raw[".pcrpkey"].rstrip(b"\0")))
         del raw
     if "vault" in tests and not opts.mask_services:

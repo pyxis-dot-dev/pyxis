@@ -120,10 +120,30 @@ and the QEMU gate stops masking them.
   restarts. Note for S1.4: the image has no `grep`; probe scripts must use
   shell builtins.
 
-- [ ] **S1.4 Separate test profile.** The debug shell, `bash` and every probe
+- [x] **S1.4 Separate test profile.** The debug shell, `bash` and every probe
   tool live in a mkosi test profile, not the shipped image (prerequisite for C2
   and H6). *Done when:* the production image has no shell and the gate still
   runs against the test profile.
+  **Done 2026-12-12, as a gate add-on instead of a second image** (owner's
+  choice): the gate keeps booting the exact image that ships, and brings its
+  own tools.
+  - The root has no shell and no script interpreter. `RemoveFiles=` drops
+    `bash`, `sh`, `rbash`, `python*`, `pydoc*`, `idle*`, `lua*`, `luac*`,
+    `luajit*`, plus the dead `bashbug` and `python*-config` scripts. The
+    packages stay because libraries need them (readline, libpython for mpv,
+    liblua and libluajit); only the programs go. `systemd-ukify` and
+    `erofs-utils` are no longer installed: mkosi runs the host's copies.
+  - `shadow.service`/`.timer` are masked (the only unit that ran a shell).
+  - `mkosi.postinst` copies this build's `bash` and `python3` to
+    `mkosi/pyxisos-gate-tools/` (git-ignored, outside the image). The gate
+    puts them in its initrd add-on at `/run/pxv-gate`, and its debug shell
+    and probes run from there.
+  - The initrd still has `bash`: `pyxis-toram` is a shell script. It runs
+    before the root is switched and is gone after.
+  - Gate: `/usr/bin` and `/usr/sbin` hold none of `sh`, `bash`, `dash`,
+    `zsh`, `ksh`, `mksh`, `fish`, `busybox`, `python*`, `perl`, `lua`,
+    `luac`, `luajit`, `ruby`, `tclsh`, `node`, `php`, `guile`. The gate's
+    tools come from its add-on. Commit gate 196 passed, 0 failed.
 
 ---
 
@@ -424,7 +444,7 @@ and the QEMU gate stops masking them.
   - the next read gives "data block N is corrupted" and then "Kernel panic -
     not syncing: dm-verity device corrupted". There is no EIO return, and
     nothing answers on the console after.
-- [ ] **H6. The UI sandbox has writable+exec paths and the image ships a full
+- [x] **H6. The UI sandbox has writable+exec paths and the image ships a full
   userland.** `/dev/shm` and `/run/pyxis-ui` are writable and executable;
   `bash`, `util-linux`, Python (via `systemd-ukify`) and the `mpv` CLI are in the
   image.
@@ -432,7 +452,8 @@ and the QEMU gate stops masking them.
   `DevicePolicy=closed` with `DeviceAllow=char-drm rw, char-input r,
   /dev/tty1 rw`; drop `bash`/`systemd-ukify`/`erofs-utils` from the runtime image
   (S1.4); later, Landlock self-restriction in the app.
-  **Sandbox half done 2026-12-12; image slimming waits for S1.4.**
+  **Done 2026-12-12: sandbox half, then image slimming with S1.4.** Landlock
+  in the app stays a later layer (Architecture direction 5).
   - `ExecPaths=/usr/bin/cage /opt/pyxis /usr/lib` with
     `NoExecPaths=/ /dev /dev/shm /run /tmp /var/tmp /run/pyxis-ui`. Every
     writable mount has to be named: `/` did not reach `/dev/shm` or the
@@ -450,9 +471,11 @@ and the QEMU gate stops masking them.
   The gate's own UI-namespace helper (`UI_ENTER_PY`) now opens each program
   in the host namespace and runs it from that fd. The noexec check then
   applies to the host mount; the UI has no such fds.
-  *Still open (S1.4):* `bash`, Python, `util-linux` and the `mpv` CLI are
-  still in the image. The gate needs them until there is a separate test
-  profile.
+  **Image slimming (with S1.4):** `bash`, Python, Lua and LuaJIT,
+  `systemd-ukify` and `erofs-utils` are gone; the `mpv` CLI already was.
+  `util-linux` stays: systemd runs `/usr/bin/mount` and `umount` for every
+  mount unit. The exec probes now expect `true` and `cat` to be refused, as
+  shipped programs outside `ExecPaths=`. Commit gate 196 passed, 0 failed.
 - [x] **F1. Vault directory write exposure (LAW-03.4)** (needs C1, C3, H1): new
   IPC request, root-only staging mount, bind-mount of exactly one directory
   `rw,nosuid,nodev,noexec` at `/run/pyxis/vaults/<uuid>`. Today `devices.rs:277`
@@ -530,11 +553,11 @@ and the QEMU gate stops masking them.
   from the host namespace: see F4. Commit gate 136 passed, 0 failed.
   **`AF_INET` and `/dev/rfkill` UI tests done 2026-12-12** (possible since M1
   keeps the UI in its unit). A runtime drop-in adds
-  `ExecStartPost=-/usr/bin/python3 /run/pxv-sbx.py` to `pyxis-ui.service` for
-  one restart. Every `Exec*=` line runs under the unit's full sandbox:
+  `ExecStartPost=-/run/pxv-gate/python3 /run/pxv-sbx.py` to `pyxis-ui.service`
+  for one restart. Every `Exec*=` line runs under the unit's full sandbox:
   seccomp, address families, device cgroup, namespaces. The drop-in also adds
-  `ExecPaths=/usr/bin` so python3 may run (H6), and changes nothing else; it
-  is removed and the UI restarted.
+  `ExecPaths=/run/pxv-gate` so the gate's python3 may run (H6, S1.4), and
+  changes nothing else; it is removed and the UI restarted.
 
   Inside the sandbox, as `pyxis` in `/system.slice/pyxis-ui.service`:
   - `AF_INET` and `AF_INET6` give `EAFNOSUPPORT`;
