@@ -156,16 +156,32 @@ void main() {
       final libDir = Directory('lib');
       for (final entity in libDir.listSync(recursive: true)) {
         if (entity is! File || !entity.path.endsWith('.dart')) continue;
-        if (entity.path.contains('${Platform.pathSeparator}bridge${Platform.pathSeparator}')) {
+        final normalized = entity.path.replaceAll('\\', '/');
+        if (normalized.contains('/bridge/')) {
           continue;
         }
         final src = _stripCodeComments(entity.readAsStringSync());
+        // F7 / LAW-00.4: pyxis_os_import.dart copies raw vault ciphertext
+        // (vault.pxh / vault.pxc) into the exposed vault directory using
+        // RandomAccessFile for chunked streaming and fsync (flush()). It still
+        // must never use temp directories or string/convenience write APIs,
+        // and must never import vault decryption/media code.
+        final isCiphertextImporter =
+            normalized.endsWith('lib/platform/pyxis_os_import.dart');
         for (final api in forbiddenApis) {
+          if (isCiphertextImporter && api == 'RandomAccessFile') continue;
           expect(
             src.contains(api),
             isFalse,
             reason: '${entity.path} must not call $api from Dart',
           );
+        }
+        if (isCiphertextImporter) {
+          expect(src.contains("vault.pxh"), isTrue);
+          expect(src.contains("vault.pxc"), isTrue);
+          expect(src.contains('package:pyxis/bridge/'), isFalse);
+          expect(src.contains('package:pyxis/media/'), isFalse);
+          expect(src.contains('package:pyxis/core/backend.dart'), isFalse);
         }
       }
     });

@@ -83,6 +83,59 @@ if ! [[ "${roothash}" =~ ^[0-9a-f]{64}$ ]]; then
     fail "no 256-bit roothash= on the kernel command line"
 fi
 
+# F9: the start screen must not offer the boot stick itself. After
+# switch-root usbguard blocks it again and its partitions disappear, so
+# pyxis-sysd cannot see later what it was. Record its USB port and id here,
+# while it is still readable: only if every partition on it is a pyxisOS image
+# partition (a stick that also holds a vault partition stays offered).
+# Best effort: nothing here can stop the boot, and no record only means the
+# stick is offered like any other.
+readonly BOOT_MEDIUM_RECORD="${DIR}/boot-medium"
+readonly OS_PART_TYPES=" c12a7328-f81f-11d2-ba4b-00a0c93ec93b 0xef \
+bc13c2ff-59e6-4262-a352-b275fd6f7172 4f68bce3-e8cd-4db1-96e7-fbcaf984b709 \
+8484680c-9521-48c6-9c11-b0720656f69e 2c7357ed-ebd2-46d9-aec1-23d437ec2bf5 \
+77ff5f63-e7b6-4633-acf4-1565b864c0e6 41092b05-9fc8-4523-994f-2def0408b176 \
+e7bb33fb-06cf-4e81-8273-e543b413e2e2 "
+
+record_boot_medium() { # <partition device>
+    local dev sys disk part kind node line vendor product
+    dev="$(readlink -f -- "$1")" || return 1
+    sys="$(readlink -f -- "/sys/class/block/${dev##*/}")" || return 1
+    [ -f "${sys}/partition" ] || return 1
+    disk="${sys%/*}"
+    for part in "${disk}"/*/partition; do
+        part="${part%/partition}"
+        kind="$(udevadm info --query=property --property=ID_PART_ENTRY_TYPE \
+            --value --path="${part}")" || return 1
+        kind="${kind,,}"
+        if [ -z "${kind}" ] || [[ "${OS_PART_TYPES}" != *" ${kind} "* ]]; then
+            log "the boot medium also holds other partitions; it stays offered"
+            return 0
+        fi
+    done
+    node="${disk}"
+    while [[ "${node}" == /sys/devices/*/* ]]; do
+        node="${node%/*}"
+        [ -r "${node}/uevent" ] || continue
+        while IFS= read -r line; do
+            if [ "${line}" = DEVTYPE=usb_device ]; then
+                [[ "${node##*/}" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ]] || return 1
+                read -r vendor <"${node}/idVendor" || return 1
+                read -r product <"${node}/idProduct" || return 1
+                vendor="${vendor,,}"
+                product="${product,,}"
+                [[ "${vendor}:${product}" =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] || return 1
+                printf '%s %s\n' "${node##*/}" "${vendor}:${product}" \
+                    >"${BOOT_MEDIUM_RECORD}"
+                chmod 0400 "${BOOT_MEDIUM_RECORD}"
+                log "boot medium: USB ${node##*/} (${vendor}:${product})"
+                return 0
+            fi
+        done <"${node}/uevent"
+    done
+    return 0 # not a USB medium
+}
+
 partuuid() { # <32 hex digits>
     local h="$1"
     printf '%s-%s-%s-%s-%s' "${h:0:8}" "${h:8:4}" "${h:12:4}" "${h:16:4}" "${h:20:12}"
@@ -109,10 +162,12 @@ if [ $((need_mib + RESERVE_MIB)) -gt $((available_kib / 1024)) ]; then
 fi
 
 # run-pyxis\x2dtoram.mount provides the RAM (0700, nosuid,nodev,noexec);
-# never write the copy anywhere else. Cap it at exactly what is copied.
+# never write the copy anywhere else. Cap it at what is copied, plus one MiB
+# for the boot-medium record.
 [ "$(findmnt -rn -o FSTYPE --mountpoint "${DIR}")" = tmpfs ] ||
     fail "${DIR} is not the toram tmpfs"
-mount -o "remount,size=${need_mib}m" "${DIR}"
+mount -o "remount,size=$((need_mib + 1))m" "${DIR}"
+record_boot_medium "${data}" || log "could not record the boot medium; it stays offered"
 
 log "copying ${need_mib} MiB of pyxisOS into memory"
 dd if="${data}" of="${DIR}/root.img" bs=4M iflag=fullblock status=none

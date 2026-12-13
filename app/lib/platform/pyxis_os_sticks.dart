@@ -15,6 +15,7 @@ class PyxisOsStick {
     required this.id,
     required this.allowed,
     required this.storageOnly,
+    this.bootMedium = false,
     required this.name,
     required this.serial,
   });
@@ -22,6 +23,7 @@ class PyxisOsStick {
   final int id;
   final bool allowed;
   final bool storageOnly;
+  final bool bootMedium;
   final String name;
   final String serial;
 
@@ -69,8 +71,11 @@ class PyxisOsVolume {
   bool get writable => filesystem == 'vfat' || filesystem == 'exfat';
 }
 
-Future<List<PyxisOsStick>> listSticks() async {
-  final reply = await sysdCall({'op': 'usb_storage_list'});
+/// Parses a `usb_storage_list` reply from pyxis-sysd.
+///
+/// `boot_medium` defaults to `false` when absent or malformed (fail safe
+/// toward offering a stick rather than hiding a user's vault stick).
+List<PyxisOsStick> parseSticksReply(Map<String, dynamic> reply) {
   final devices = reply['devices'];
   if (devices is! List) return const [];
   return [
@@ -80,11 +85,15 @@ Future<List<PyxisOsStick>> listSticks() async {
           id: d['id'] as int,
           allowed: d['allowed'] == true,
           storageOnly: d['storage_only'] == true,
+          bootMedium: d['boot_medium'] == true,
           name: d['name'] is String ? d['name'] as String : '',
           serial: d['serial'] is String ? d['serial'] as String : '',
         ),
   ];
 }
+
+Future<List<PyxisOsStick>> listSticks() async =>
+    parseSticksReply(await sysdCall({'op': 'usb_storage_list'}));
 
 Future<void> allowStick(int id) =>
     sysdCall({'op': 'usb_storage_allow', 'id': id});

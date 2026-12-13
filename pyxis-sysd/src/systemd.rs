@@ -5,7 +5,10 @@
 //! view. Every mount and every unit action therefore goes to PID1, which acts in
 //! the host namespace; the UI's namespace receives the mounts by propagation.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
@@ -26,6 +29,117 @@ const JOB_POLL: Duration = Duration::from_millis(50);
 
 /// `SIGKILL`, spelled out so the crate needs no `libc` dependency.
 pub(crate) const SIGKILL: i32 = 9;
+/// Linux `CAP_SYS_ADMIN` bit in systemd's `CapabilityBoundingSet` mask.
+const CAP_SYS_ADMIN_MASK: u64 = 1_u64 << 21;
+/// Linux `EPERM` for `SystemCallErrorNumber`.
+const EPERM: i32 = 1;
+/// Fixed path to `util-linux` `blockdev` inside the immutable root image.
+const BLOCKDEV_BIN: &str = "/usr/bin/blockdev";
+/// Timeout for a single `BLKROSET` ioctl invocation on a removable device.
+pub(crate) const BLOCKDEV_TIMEOUT: Duration = Duration::from_secs(10);
+/// Monotonic counter for unique transient `pyxis-blkro-*.service` unit names.
+static BLOCKDEV_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Desired kernel read-only flag (`BLKROSET`) on a removable block volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockAccess {
+    /// `blockdev --setro`: kernel refuses all writes to this block device.
+    ReadOnly,
+    /// `blockdev --setrw`: kernel permits writes (only for a `LAW-03.4` staging mount).
+    ReadWrite,
+}
+
+impl BlockAccess {
+    pub(crate) const fn blockdev_flag(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "--setro",
+            Self::ReadWrite => "--setrw",
+        }
+    }
+
+    pub(crate) const fn description(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "pyxisOS set block device read-only (BLKROSET)",
+            Self::ReadWrite => "pyxisOS clear block device read-only (LAW-03.4)",
+        }
+    }
+}
+
+/// Parameters for toggling `BLKROSET` on a re-validated removable block volume
+/// through a confined PID1 transient `.service` unit.
+pub(crate) struct BlockdevOp<'a> {
+    /// Sysd-derived `/dev/disk/by-diskseq/<seq>[-part<n>]` path (L9).
+    pub(crate) diskseq_what: &'a str,
+    /// Canonical `/dev/<name>` block node, used to scope `DeviceAllow=` to
+    /// this single device read-only (`r`).
+    pub(crate) canonical_dev: &'a str,
+    pub(crate) access: BlockAccess,
+}
+
+/// Build a unique, valid systemd `.service` unit name for a transient
+/// `blockdev` helper.
+pub(crate) fn blockdev_unit_name(pid: u32, seq: u64) -> String {
+    format!("pyxis-blkro-{pid}-{seq}.service")
+}
+
+/// D-Bus property list for a confined transient `blockdev` oneshot unit.
+///
+/// Running `blockdev` through PID1 keeps `pyxis-sysd.service` at
+/// `DevicePolicy=closed` with only `/dev/rfkill w` (B7), avoids spawning
+/// subprocesses from `pyxis-sysd` (LAW-01.4), and scopes the helper's device
+/// cgroup to the single validated removable block node (`r` only; `BLKROSET`
+/// uses `O_RDONLY` + `CAP_SYS_ADMIN`). `RemainAfterExit=true` with
+/// `CollectMode=inactive-or-failed` makes `UnitState::Active` an unambiguous
+/// proof that `blockdev` exited 0 before the caller immediately stops the unit.
+pub(crate) fn blockdev_unit_properties<'a>(
+    op: &'a BlockdevOp<'a>,
+    limit: Duration,
+) -> Vec<(&'static str, Variant<'a>)> {
+    let timeout_usec = u64::try_from(limit.as_micros()).unwrap_or(u64::MAX);
+    let exec_start: Vec<(&str, Vec<&str>, bool)> = vec![(
+        BLOCKDEV_BIN,
+        vec![BLOCKDEV_BIN, op.access.blockdev_flag(), op.diskseq_what],
+        false,
+    )];
+    let device_allow: Vec<(&str, &str)> = vec![(op.canonical_dev, "r")];
+    let address_families: (bool, Vec<&str>) = (true, Vec::new());
+    let syscall_arch: Vec<&str> = vec!["native"];
+    let syscall_filter: (bool, Vec<&str>) = (true, vec!["@system-service"]);
+    vec![
+        ("Description", Variant::from(op.access.description())),
+        ("Type", Variant::from("oneshot")),
+        ("RemainAfterExit", Variant::from(true)),
+        ("CollectMode", Variant::from("inactive-or-failed")),
+        ("TimeoutStartUSec", Variant::from(timeout_usec)),
+        ("ExecStart", Variant::from(exec_start)),
+        ("NoNewPrivileges", Variant::from(true)),
+        ("ProtectSystem", Variant::from("strict")),
+        ("ProtectHome", Variant::from("yes")),
+        ("PrivateTmp", Variant::from(true)),
+        ("RestrictSUIDSGID", Variant::from(true)),
+        ("MemoryDenyWriteExecute", Variant::from(true)),
+        ("ProtectKernelTunables", Variant::from(true)),
+        ("ProtectControlGroups", Variant::from(true)),
+        ("ProtectKernelLogs", Variant::from(true)),
+        ("ProtectClock", Variant::from(true)),
+        ("ProtectHostname", Variant::from(true)),
+        ("LockPersonality", Variant::from(true)),
+        ("KeyringMode", Variant::from("private")),
+        ("LimitCORE", Variant::from(0_u64)),
+        ("CapabilityBoundingSet", Variant::from(CAP_SYS_ADMIN_MASK)),
+        ("AmbientCapabilities", Variant::from(0_u64)),
+        ("RestrictNamespaces", Variant::from(0_u64)),
+        ("RestrictAddressFamilies", Variant::from(address_families)),
+        ("SystemCallArchitectures", Variant::from(syscall_arch)),
+        ("SystemCallFilter", Variant::from(syscall_filter)),
+        ("SystemCallErrorNumber", Variant::from(EPERM)),
+        ("DevicePolicy", Variant::from("closed")),
+        ("DeviceAllow", Variant::from(device_allow)),
+        ("StandardInput", Variant::from("null")),
+        ("StandardOutput", Variant::from("null")),
+        ("StandardError", Variant::from("null")),
+    ]
+}
 
 /// The final state of a unit after its job finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,6 +393,46 @@ impl Systemd {
         self.wait_job(&job, limit + Duration::from_secs(5)).await?;
         self.unit_state(&unit).await
     }
+
+    /// Ask PID1 to run `/usr/bin/blockdev --setro|--setrw` against a validated
+    /// removable block device in a confined transient `.service` unit (M8).
+    ///
+    /// Fails closed unless the transient unit finishes in `UnitState::Active`
+    /// (`RemainAfterExit=true`), then immediately stops and collects it.
+    pub(crate) async fn set_block_access(
+        &self,
+        op: &BlockdevOp<'_>,
+        limit: Duration,
+    ) -> Result<()> {
+        let seq = BLOCKDEV_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let unit = blockdev_unit_name(std::process::id(), seq);
+        let properties = blockdev_unit_properties(op, limit);
+        let aux: Vec<(&str, Vec<(&str, Variant<'_>)>)> = Vec::new();
+        let manager = self.manager().await?;
+        let job: OwnedObjectPath = manager
+            .call(
+                "StartTransientUnit",
+                &(unit.as_str(), "fail", properties, aux),
+            )
+            .await
+            .map_err(|_| Error::new(ErrorCode::Mount, "systemd refused the blockdev unit"))?;
+        let wait_result = self.wait_job(&job, limit + Duration::from_secs(5)).await;
+        let state = self.unit_state(&unit).await;
+        if !matches!(state, Ok(UnitState::Inactive)) {
+            let _ = self.stop_unit(&unit, Duration::from_secs(5)).await;
+        }
+        wait_result?;
+        match state? {
+            UnitState::Active => Ok(()),
+            _ => Err(Error::new(
+                ErrorCode::Mount,
+                match op.access {
+                    BlockAccess::ReadOnly => "failed to set block device read-only",
+                    BlockAccess::ReadWrite => "failed to clear block device read-only flag",
+                },
+            )),
+        }
+    }
 }
 
 /// Parameters of a removable-media mount done by PID1.
@@ -296,7 +450,14 @@ pub(crate) struct TransientMount<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::unit_name_from_path;
+    use std::time::Duration;
+
+    use zbus::Variant;
+
+    use super::{
+        BLOCKDEV_BIN, BlockAccess, BlockdevOp, CAP_SYS_ADMIN_MASK, blockdev_unit_name,
+        blockdev_unit_properties, unit_name_from_path,
+    };
 
     #[test]
     fn paths_escape_like_systemd() -> Result<(), crate::Error> {
@@ -325,5 +486,114 @@ mod tests {
         assert!(unit_name_from_path("/", ".mount").is_err());
         assert!(unit_name_from_path("/run//pyxis", ".mount").is_err());
         assert!(unit_name_from_path("/run/../etc", ".mount").is_err());
+    }
+
+    #[test]
+    fn blockdev_unit_name_is_unique_and_valid() {
+        let a = blockdev_unit_name(42, 1);
+        let b = blockdev_unit_name(42, 2);
+        assert_eq!(a, "pyxis-blkro-42-1.service");
+        assert_ne!(a, b);
+        assert!(a.len() <= 255);
+        assert!(a.ends_with(".service"));
+    }
+
+    #[test]
+    fn blockdev_unit_properties_carry_expected_confinement_and_signatures() {
+        fn find<'a>(
+            props: &'a [(&'static str, Variant<'a>)],
+            key: &str,
+        ) -> Option<&'a Variant<'a>> {
+            props.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+        }
+
+        for (access, expected_flag) in [
+            (BlockAccess::ReadOnly, "--setro"),
+            (BlockAccess::ReadWrite, "--setrw"),
+        ] {
+            let op = BlockdevOp {
+                diskseq_what: "/dev/disk/by-diskseq/9-part1",
+                canonical_dev: "/dev/sdb1",
+                access,
+            };
+            let props = blockdev_unit_properties(&op, Duration::from_secs(10));
+
+            let exec = find(&props, "ExecStart");
+            assert!(exec.is_some());
+            assert_eq!(
+                exec.map(|v| v.value_signature().to_string()).as_deref(),
+                Some("a(sasb)")
+            );
+            let expected_exec: Variant<'_> = Variant::from(vec![(
+                BLOCKDEV_BIN,
+                vec![BLOCKDEV_BIN, expected_flag, "/dev/disk/by-diskseq/9-part1"],
+                false,
+            )]);
+            assert_eq!(exec, Some(&expected_exec));
+
+            let dev_allow = find(&props, "DeviceAllow");
+            assert_eq!(
+                dev_allow
+                    .map(|v| v.value_signature().to_string())
+                    .as_deref(),
+                Some("a(ss)")
+            );
+            let expected_allow: Variant<'_> = Variant::from(vec![("/dev/sdb1", "r")]);
+            assert_eq!(dev_allow, Some(&expected_allow));
+
+            assert_eq!(find(&props, "DevicePolicy"), Some(&Variant::from("closed")));
+            assert_eq!(
+                find(&props, "CapabilityBoundingSet"),
+                Some(&Variant::from(CAP_SYS_ADMIN_MASK))
+            );
+            assert_eq!(
+                find(&props, "AmbientCapabilities"),
+                Some(&Variant::from(0_u64))
+            );
+            assert_eq!(find(&props, "LimitCORE"), Some(&Variant::from(0_u64)));
+            assert_eq!(
+                find(&props, "RestrictNamespaces"),
+                Some(&Variant::from(0_u64))
+            );
+            assert_eq!(
+                find(&props, "RestrictAddressFamilies")
+                    .map(|v| v.value_signature().to_string())
+                    .as_deref(),
+                Some("(bas)")
+            );
+            assert_eq!(
+                find(&props, "SystemCallFilter")
+                    .map(|v| v.value_signature().to_string())
+                    .as_deref(),
+                Some("(bas)")
+            );
+            assert_eq!(
+                find(&props, "SystemCallArchitectures")
+                    .map(|v| v.value_signature().to_string())
+                    .as_deref(),
+                Some("as")
+            );
+            assert_eq!(
+                find(&props, "TimeoutStartUSec"),
+                Some(&Variant::from(10_000_000_u64))
+            );
+            assert_eq!(find(&props, "NoNewPrivileges"), Some(&Variant::from(true)));
+            assert_eq!(
+                find(&props, "ProtectSystem"),
+                Some(&Variant::from("strict"))
+            );
+            assert_eq!(find(&props, "ProtectHome"), Some(&Variant::from("yes")));
+            assert_eq!(find(&props, "PrivateTmp"), Some(&Variant::from(true)));
+            assert_eq!(find(&props, "RestrictSUIDSGID"), Some(&Variant::from(true)));
+            assert_eq!(
+                find(&props, "MemoryDenyWriteExecute"),
+                Some(&Variant::from(true))
+            );
+            assert_eq!(find(&props, "RemainAfterExit"), Some(&Variant::from(true)));
+            assert_eq!(
+                find(&props, "CollectMode"),
+                Some(&Variant::from("inactive-or-failed"))
+            );
+        }
     }
 }

@@ -390,7 +390,7 @@ pub struct PanicFailure {
 #[cfg(test)]
 mod tests {
     use super::Request;
-    use crate::{error::ErrorCode, phrase::PhraseState};
+    use crate::{error::ErrorCode, phrase::PhraseState, usb::UsbStorageDevice};
 
     /// The audit line names each op exactly as the client sent it, and only
     /// the polled read-only queries are left out.
@@ -651,5 +651,38 @@ mod tests {
         );
         assert!(!shown.contains("heron"));
         assert!(!shown.contains("quiet"));
+    }
+
+    #[test]
+    fn usb_storage_response_includes_boot_medium_field() {
+        let response = super::Response::UsbStorage {
+            devices: vec![
+                UsbStorageDevice {
+                    id: 1,
+                    allowed: false,
+                    storage_only: true,
+                    boot_medium: true,
+                    usb_id: "46f4:0001".to_owned(),
+                    name: "QEMU USB HARDDRIVE".to_owned(),
+                    serial: "pxvboot".to_owned(),
+                    port: "1-1".to_owned(),
+                },
+                UsbStorageDevice {
+                    id: 2,
+                    allowed: false,
+                    storage_only: true,
+                    boot_medium: false,
+                    usb_id: "46f4:0001".to_owned(),
+                    name: "Vault Stick".to_owned(),
+                    serial: "pxvphrase".to_owned(),
+                    port: "1-2".to_owned(),
+                },
+            ],
+        };
+        let encoded = serde_json::to_string(&response).unwrap_or_default();
+        assert_eq!(
+            encoded,
+            r#"{"result":"usb_storage","devices":[{"id":1,"allowed":false,"storage_only":true,"boot_medium":true,"usb_id":"46f4:0001","name":"QEMU USB HARDDRIVE","serial":"pxvboot","port":"1-1"},{"id":2,"allowed":false,"storage_only":true,"boot_medium":false,"usb_id":"46f4:0001","name":"Vault Stick","serial":"pxvphrase","port":"1-2"}]}"#
+        );
     }
 }
