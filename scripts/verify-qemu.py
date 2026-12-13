@@ -1366,7 +1366,7 @@ python3 /run/pxv-sysd.py state after_panic
 
 # H3, H4, M4, M7, L1 and H5 (static half), measured in the probe boot.
 HARDEN_SCRIPT = """cat > /run/pxv-harden.py <<'PXVHD'
-import glob, os, pwd, subprocess
+import glob, os, pwd, subprocess, time
 def kv(k, v):
     print("PXV_KV " + k + "=" + str(v))
 def run(*a):
@@ -1510,6 +1510,74 @@ if pid == 0:
 os.close(w6)
 os.waitpid(pid, 0)
 kv("ui_exec", os.read(r6, 4000).decode() or "none")
+# F6/B8: probes inside the UI unit's own sandbox (seccomp, address families,
+# device cgroup), which setns does not carry. An ExecStartPost= line runs under
+# the unit's full sandbox; a runtime drop-in adds one for a single restart.
+# It also adds ExecPaths=/usr/bin so python3 may run (H6 would refuse it);
+# nothing else of the unit changes.
+NL = chr(10)
+SBX_OUT = "/run/pyxis/scratch/pxv-sbx"
+open("/run/pxv-sbx.py", "w").write(NL.join([
+    "import errno, os, socket",
+    "out = []",
+    "for name, fam in (('inet', socket.AF_INET), ('inet6', socket.AF_INET6)):",
+    "    try:",
+    "        socket.socket(fam, socket.SOCK_STREAM).close()",
+    "        out.append(name + '=open')",
+    "    except OSError as e:",
+    "        out.append(name + '=' + (errno.errorcode.get(e.errno) or str(e.errno)))",
+    "for dev in ('/dev/rfkill',):",
+    "    try:",
+    "        os.close(os.open(dev, os.O_RDONLY))",
+    "        out.append('rfkill=open')",
+    "    except OSError as e:",
+    "        out.append('rfkill=' + (errno.errorcode.get(e.errno) or str(e.errno)))",
+    "out.append('cgroup=' + open('/proc/self/cgroup').read().strip().split('::')[-1])",
+    "out.append('uid=' + str(os.getuid()))",
+    "open('" + SBX_OUT + "', 'w').write(','.join(out))",
+    ""]))
+dropin = "/run/systemd/system/pyxis-ui.service.d/90-pxv-sandbox.conf"
+os.makedirs(os.path.dirname(dropin), exist_ok=True)
+open(dropin, "w").write(NL.join(["[Service]", "ExecPaths=/usr/bin",
+                                 "ExecStartPost=-/usr/bin/python3 /run/pxv-sbx.py", ""]))
+try:
+    os.unlink(SBX_OUT)
+except OSError:
+    pass
+run("systemctl", "daemon-reload")
+run("systemctl", "restart", "pyxis-ui.service")
+sbx = ""
+for _ in range(60):
+    try:
+        sbx = open(SBX_OUT).read().strip()
+        break
+    except OSError:
+        time.sleep(0.5)
+kv("ui_sandbox", sbx or "none")
+# Control: the same tests as pyxis outside the sandbox (no address-family
+# filter, no device cgroup): AF_INET opens, /dev/rfkill reads.
+pid = os.fork()
+if pid == 0:
+    try:
+        os.setgroups([pw.pw_gid])
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+        os.execv("/usr/bin/python3", ["python3", "/run/pxv-sbx.py"])
+    finally:
+        os._exit(127)
+os.waitpid(pid, 0)
+try:
+    kv("ui_sandbox_control", open(SBX_OUT).read().strip())
+except OSError:
+    kv("ui_sandbox_control", "none")
+os.unlink(dropin)
+run("systemctl", "daemon-reload")
+run("systemctl", "restart", "pyxis-ui.service")
+for _ in range(60):
+    if run("systemctl", "is-active", "pyxis-ui.service").stdout.strip() == "active":
+        break
+    time.sleep(0.5)
+time.sleep(5)
 # H2: sysd answers root, and pyxis only from the UI unit's cgroup. This
 # process is root in the debug shell's cgroup; a forked pyxis child is not.
 import json, socket
@@ -1517,7 +1585,11 @@ def ask_sysd():
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(10)
     s.connect("/run/pyxis/sysd.sock")
-    s.sendall(json.dumps({"op": "boot_status"}).encode() + bytes([10]))
+    try:
+        s.sendall(json.dumps({"op": "boot_status"}).encode() + bytes([10]))
+    except BrokenPipeError:
+        # sysd refuses before reading and closes; its reply is still queued.
+        pass
     reply = json.loads(s.makefile().readline() or "{}")
     return str(reply.get("result")) + ":" + str(reply.get("code", "-"))
 try:
@@ -1550,6 +1622,7 @@ HARDEN_KV = (
     "iommu_units", "iommu_group_types", "iommu_strict_log", "verity_table_panic",
     "sysd_sysctl_rw", "login_sessions", "user_manager", "seatd_state",
     "pyxis_cgroups", "sysd_peer_root", "sysd_peer_pyxis", "ui_exec",
+    "ui_sandbox", "ui_sandbox_control",
 )
 
 
@@ -3970,6 +4043,23 @@ def eval_hardening(report: Report, kv: dict[str, str], running: list[str]) -> No
                and any(ex.get(p) == "denied" for p in dropped),
                ", ".join(f"{p}: {ex.get(p, '?')}" for p in dropped)
                + (f"; {kv.get('ui_exec')}" if "setup" in ex else ""))
+
+    sbx = dict(e.split("=", 1) for e in kv.get("ui_sandbox", "").split(",") if "=" in e)
+    ctl = dict(e.split("=", 1) for e in kv.get("ui_sandbox_control", "").split(",")
+               if "=" in e)
+    report.add(group, "sandbox probe ran inside pyxis-ui.service as pyxis "
+                      "(harness check)", "LAW-07.4",
+               sbx.get("cgroup") == "/system.slice/pyxis-ui.service"
+               and sbx.get("uid") == "1000",
+               f"probe: {kv.get('ui_sandbox', '?')}")
+    report.add(group, "the same probe outside the sandbox opens both (control)",
+               "LAW-07.4", ctl.get("inet") == "open" and ctl.get("rfkill") == "open",
+               f"control: {kv.get('ui_sandbox_control', '?')}")
+    report.add(group, "the UI cannot open an AF_INET/AF_INET6 socket", "LAW-05.4",
+               sbx.get("inet") == "EAFNOSUPPORT" and sbx.get("inet6") == "EAFNOSUPPORT",
+               f"inet: {sbx.get('inet', '?')}, inet6: {sbx.get('inet6', '?')}")
+    report.add(group, "the UI cannot open /dev/rfkill (device cgroup)", "LAW-05.1",
+               sbx.get("rfkill") == "EPERM", f"rfkill: {sbx.get('rfkill', '?')}")
 
     group = "sysd"
     report.add(group, "sysd answers root (control)", "H2",
