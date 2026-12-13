@@ -15,6 +15,7 @@ pub enum ErrorCode {
     Dbus,
     Mount,
     Timeout,
+    Forbidden,
 }
 
 /// An error whose display text is always a static, non-secret message.

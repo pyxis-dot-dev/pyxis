@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use nix::unistd::{Group, Uid, chown};
+use nix::unistd::{Group, Uid, User, chown};
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -20,7 +20,7 @@ use crate::{
     error::{Error, ErrorCode, Result},
     exposure,
     ipc::{PanicFailure, Request, Response},
-    lockdown, phrase,
+    lockdown, peer, phrase,
     session::Session,
     usb,
 };
@@ -237,6 +237,8 @@ impl Daemon {
 pub(crate) struct Server {
     listener: UnixListener,
     daemon: Arc<Daemon>,
+    /// The `pyxis` user, the only non-root peer allowed (H2, `peer.rs`).
+    ui_uid: u32,
 }
 
 impl Server {
@@ -245,9 +247,15 @@ impl Server {
         let listener = UnixListener::bind(SOCKET_PATH)
             .map_err(|_| Error::io("cannot bind pyxis-sysd socket"))?;
         secure_socket()?;
+        let ui_uid = User::from_name("pyxis")
+            .map_err(|_| Error::io("cannot look up pyxis user"))?
+            .ok_or(Error::io("pyxis user does not exist"))?
+            .uid
+            .as_raw();
         Ok(Self {
             listener,
             daemon: Arc::new(Daemon::new()),
+            ui_uid,
         })
     }
 
@@ -259,7 +267,14 @@ impl Server {
                 .await
                 .map_err(|_| Error::io("pyxis-sysd socket accept failed"))?;
             let daemon = self.daemon.clone();
+            let ui_uid = self.ui_uid;
             tokio::spawn(async move {
+                if let Err(refused) = peer::authorize(&stream, ui_uid) {
+                    eprintln!("pyxis-sysd: refused a connection: {refused}");
+                    let (_, mut writer) = stream.into_split();
+                    let _ = write_response(&mut writer, &Response::from(refused)).await;
+                    return;
+                }
                 if let Err(error) = handle_connection(stream, daemon).await {
                     eprintln!("pyxis-sysd connection: {error}");
                 }

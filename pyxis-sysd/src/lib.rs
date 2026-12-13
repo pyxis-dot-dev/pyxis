@@ -22,6 +22,7 @@ mod error;
 mod exposure;
 mod ipc;
 mod lockdown;
+mod peer;
 mod phrase;
 mod server;
 mod session;
