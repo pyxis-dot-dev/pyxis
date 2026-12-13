@@ -9,6 +9,7 @@
 /mkosi/*.initrd
 /mkosi/initrd
 /mkosi/initrd.cpio.zst
+/mkosi/pyxisos-gate-tools/
 
 # QEMU/OVMF verification harness workdir (scripts/verify-qemu.py)
 /.verify-work/

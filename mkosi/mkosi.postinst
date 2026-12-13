@@ -193,3 +193,16 @@ UNIT
 install -d "${BUILDROOT}/etc/systemd/system-generators"
 ln -sfn /dev/null \
     "${BUILDROOT}/etc/systemd/system-generators/systemd-gpt-auto-generator"
+
+# S1.4: mkosi.conf removes the shell and the Python interpreter from the
+# image. The QEMU gate needs both, so the exact binaries of this build are
+# saved next to the image (mkosi copies $OUTPUTDIR out); scripts/verify-qemu.py
+# puts them in its own initrd add-on. They never return to the image.
+install -d "${OUTPUTDIR}/pyxisos-gate-tools"
+install -m0755 "${BUILDROOT}/usr/bin/bash" "${OUTPUTDIR}/pyxisos-gate-tools/bash"
+install -m0755 "$(readlink -f "${BUILDROOT}/usr/bin/python3")" \
+    "${OUTPUTDIR}/pyxisos-gate-tools/python3"
+
+# shadow.service is a weekly password-file check run through /bin/sh; there
+# is no shell, no password and no writable /etc.
+systemctl --root="${BUILDROOT}" mask shadow.service shadow.timer
