@@ -1187,8 +1187,8 @@ def wait_for_debug_shell(con: SerialConsole, timeout: float,
 
 # Diagnostics for a crashing UI (--ui-debug). A runtime drop-in under /run
 # only (the shipped unit is not changed) turns on GLib and glycin debug output
-# and stops restarts, then dumps everything the `pyxis` user logged: with
-# PAMName= the UI runs in a logind session scope, so `journalctl -u` misses it.
+# and stops restarts, then dumps everything the `pyxis` user logged (also
+# what a process outside the unit would log; since M1 there should be none).
 UI_DEBUG_SCRIPT = """D=/run/systemd/system/pyxis-ui.service.d; mkdir -p $D
 printf '[Service]\\nEnvironment=G_MESSAGES_DEBUG=all RUST_LOG=glycin_core=debug\\nRestart=no\\n' > $D/50-debug.conf
 systemctl daemon-reload; systemctl stop pyxis-ui.service; systemctl reset-failed pyxis-ui.service; systemctl start pyxis-ui.service; sleep 30
@@ -1313,8 +1313,8 @@ ESP=$(lsblk -rnpo NAME,PARTTYPE $BDISK 2>/dev/null | while read -r n t; do [ "$t
 python3 /run/pxv-sysd.py same $BDISK "$ESP" "$(readlink -e /dev/disk/by-label/PYXISVAULT)"
 touch /run/pyxis/scratch/pxv-marker
 echo PXV_KV panic_marker_before=$(ls -A /run/pyxis/scratch 2>/dev/null | wc -l)
-# cage and the app run in a logind session scope (pam_systemd), not in the
-# unit's cgroup, so "the UI's processes" are all processes owned by pyxis.
+# "The UI's processes" are all processes owned by pyxis: since M1 they all
+# sit in the unit's cgroup (gate check), but any that did not must die too.
 PXUID=$(id -u pyxis)
 OLD=""
 for d in /proc/[0-9]*; do [ "$(stat -c %u $d 2>/dev/null)" = "$PXUID" ] && OLD="$OLD ${d##*/}"; done
@@ -1422,6 +1422,21 @@ sysd = run("systemctl", "show", "-p", "MainPID", "--value", "pyxis-sysd.service"
 def writable(path):
     return run("nsenter", "-t", sysd, "-m", "--", "/usr/bin/test", "-w", path).returncode
 kv("sysd_sysctl_rw", str(writable("/proc/sys/kernel/hostname")) + ":" + str(writable("/proc/sys/vm/drop_caches")))
+# M1: no logind session or user manager; every pyxis process in the UI unit.
+kv("login_sessions", len(run("loginctl", "list-sessions", "--no-legend").stdout.splitlines()))
+kv("user_manager", (run("systemctl", "is-active", "user@" + str(pw.pw_uid) + ".service").stdout.strip() or "?")
+   + "/" + (run("systemctl", "is-enabled", "user@" + str(pw.pw_uid) + ".service").stdout.strip() or "?"))
+kv("seatd_state", run("systemctl", "is-active", "seatd.service").stdout.strip() or "?")
+cgroups = {}
+for d in glob.glob("/proc/[0-9]*"):
+    try:
+        if os.stat(d).st_uid != pw.pw_uid:
+            continue
+        cg = open(d + "/cgroup").read().strip().split("::", 1)[-1]
+        cgroups[cg] = cgroups.get(cg, 0) + 1
+    except OSError:
+        pass
+kv("pyxis_cgroups", ",".join(k + "=" + str(v) for k, v in sorted(cgroups.items())) or "none")
 PXVHD
 python3 /run/pxv-harden.py
 """
@@ -1429,7 +1444,8 @@ HARDEN_KV = (
     "rfkill_root_open", "rfkill_default_state", "rfkill_tags", "rfkill_pyxis_open",
     "masked_units", "login_procs", "nautovts", "hostname", "root_password",
     "iommu_units", "iommu_group_types", "iommu_strict_log", "verity_table_panic",
-    "sysd_sysctl_rw",
+    "sysd_sysctl_rw", "login_sessions", "user_manager", "seatd_state",
+    "pyxis_cgroups",
 )
 
 
@@ -1530,7 +1546,7 @@ echo PXV_FAILED_BEGIN
 for u in $(systemctl list-units --failed --plain --no-legend 2>/dev/null | cut -d' ' -f1); do echo "== $u"; journalctl -b -u "$u" -n 12 --no-pager -o cat 2>&1; done
 echo PXV_FAILED_END
 echo PXV_UI_LOG_BEGIN
-# pam_systemd moves the UI into a session scope, so -u misses its output.
+# By unit, and by user in case anything of pyxis ran outside the unit (M1).
 journalctl -b -u pyxis-ui.service -n 20 --no-pager -o cat 2>&1
 journalctl -b _UID=$(id -u pyxis 2>/dev/null || echo 65534) -n 120 --no-pager -o short-monotonic 2>&1
 echo PXV_UI_LOG_END
@@ -3804,6 +3820,22 @@ def eval_hardening(report: Report, kv: dict[str, str], running: list[str]) -> No
     report.add("verity", "verity root table has panic_on_corruption", "LAW-04.3",
                kv.get("verity_table_panic") == "yes",
                f"dmsetup table root: {kv.get('verity_table_panic', '?')}")
+
+    group = "stack"
+    report.add(group, "no logind session exists (UI runs on seatd)", "M1",
+               kv.get("login_sessions") == "0",
+               f"sessions: {kv.get('login_sessions', '?')}")
+    report.add(group, "no user@ manager for pyxis, and it is masked", "M1",
+               kv.get("user_manager", "").endswith("/masked")
+               and not kv.get("user_manager", "").startswith("active"),
+               f"user@1000: {kv.get('user_manager', '?')}")
+    report.add(group, "seatd is running", "M1", kv.get("seatd_state") == "active",
+               f"seatd.service: {kv.get('seatd_state', '?')}")
+    cgs = kv.get("pyxis_cgroups", "none")
+    report.add(group, "every pyxis process is in pyxis-ui.service's cgroup", "M1",
+               cgs != "none" and all(c.split("=")[0] == "/system.slice/pyxis-ui.service"
+                                     for c in cgs.split(",")),
+               f"cgroups: {cgs}")
 
     group = "sysd"
     rw = kv.get("sysd_sysctl_rw", "?:?").split(":")

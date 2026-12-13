@@ -57,11 +57,11 @@ fn block_radios() -> std::result::Result<(), &'static str> {
 }
 
 /// Step 2: SIGKILL every UI process, then stop the unit so its
-/// `Restart=on-failure` cannot bring it back before step 7.
+/// `Restart=` cannot bring it back before step 7.
 ///
-/// The unit's cgroup alone is not enough: pam_systemd moves cage and the app
-/// into a logind session scope, and `PAMName=` also starts a `user@` manager
-/// (M1). Every process of the `pyxis` user is killed through logind.
+/// Since M1 the UI has no logind session and stays in its unit's cgroup, so
+/// `KillUnit` reaches all of it. `KillUser` through logind stays as a second
+/// net for any other process of the `pyxis` user.
 async fn kill_ui(systemd: &Systemd, failures: &mut Vec<PanicFailure>) {
     if systemd.kill_unit(UI_UNIT, SIGKILL).await.is_err() {
         failures.push(failure("kill_ui", "cannot SIGKILL pyxis-ui.service"));

@@ -350,8 +350,8 @@ and the QEMU gate stops masking them.
   *Fix:* `SO_PEERCRED` uid check plus `SO_PEERPIDFD` and a cgroup check for
   `pyxis-ui.service`; socket activation (`pyxis-sysd.socket`, root:pyxis 0660);
   remove `SessionUnlock` or bind it to real proof.
-  Note: the UI is not in `pyxis-ui.service`'s cgroup today (see M1), so a
-  cgroup check would reject the real UI until M1 is fixed. Do M1 first.
+  Note: since M1 (2026-12-12) the UI is in `pyxis-ui.service`'s cgroup, so
+  the cgroup check can be added.
 - [x] **H3. Radios are on at boot, and the UI can unblock them.**
   *Wi-Fi is gone (2026-12-12):* no 802.11 stack, no Wi-Fi firmware, no iwd
   in the image (gate checks under `nft`). What is left is Bluetooth and any
@@ -548,7 +548,7 @@ and the QEMU gate stops masking them.
 
 ## Phase 4: Medium
 
-- [ ] **M1. `PAMName=login` starts an unsandboxed `user@1000` manager**
+- [x] **M1. `PAMName=login` starts an unsandboxed `user@1000` manager**
   (`pyxis-ui.service:24`), whose children can reach `sysd.sock` and the Wayland
   socket. *Fix:* `user-light` session class (systemd ≥ 256) or seatd; mask
   `user@.service`. Also decide audio (PipeWire is unreachable today).
@@ -560,6 +560,28 @@ and the QEMU gate stops masking them.
   cgroup check H2 plans. Panic lock works around it with logind `KillUser`
   (C1/F4). The real fix is to keep the UI in its own cgroup: seatd (no PAM
   session), or a session that logind attaches to the existing unit.
+  **Done 2026-12-12 with seatd.**
+  - `pyxis-ui.service` has no `PAMName=`. It `Requires=seatd.service` (the
+    Arch unit, already sandboxed: no network, `DevicePolicy=strict`, four
+    capabilities) and sets `LIBSEAT_BACKEND=seatd`.
+  - `SupplementaryGroups=seat video audio`: `seat` for `/run/seatd.sock`.
+    `video` and `audio` replace the logind ACLs. Mesa's software renderer
+    opens the card node itself when the GPU has no render node (virtio-gpu
+    without 3D, simpledrm), and without `video` cage crash-looped on the
+    image. `DevicePolicy=closed` still limits the UI to DRM, ALSA and tty1,
+    and since M1 it applies to every UI process.
+  - `user@.service` is masked. The panic lock keeps logind `KillUser` as a
+    second net behind `KillUnit`; a user logind does not know is not an
+    error.
+  - Audio: playback stays on ALSA directly. PipeWire is not started (no user
+    manager); bringing it in would be a system service and an owner decision.
+
+  **Gate (probe):**
+  - no logind session;
+  - `user@1000.service` is inactive and masked;
+  - seatd is active;
+  - every process owned by `pyxis` is in `/system.slice/pyxis-ui.service`;
+  - the panic, hotkey and vault tests pass unchanged.
 - [ ] **M2. usbguard rules are too broad and fail open.** Use
   `allow with-interface all-of { 03:*:* }` and
   `allow with-interface equals { 09:00:* }`; add `usbcore.authorized_default=2`;

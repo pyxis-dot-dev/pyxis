@@ -176,9 +176,8 @@ impl Systemd {
 
     /// Send `signal` to every process of `uid` through logind (`KillUser`).
     ///
-    /// `PAMName=` makes pam_systemd move the UI into a logind session scope,
-    /// outside its service's cgroup, so `KillUnit` alone does not reach it.
-    /// A user with no processes left is not an error.
+    /// The second net behind `KillUnit` in the panic lock (the UI has had no
+    /// logind session since M1). A user logind does not know is not an error.
     pub(crate) async fn kill_user(&self, uid: u32, signal: i32) -> Result<()> {
         let logind = Proxy::new(
             &self.connection,

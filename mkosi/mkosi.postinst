@@ -98,7 +98,8 @@ systemctl --root="${BUILDROOT}" enable \
     var-lib.mount \
     nftables.service \
     usbguard.service \
-    usbguard-dbus.service
+    usbguard-dbus.service \
+    seatd.service
 
 # C3 / LAW-03.7: usbguard-daemon refuses to start unless its configuration
 # and policy are 0600 (git cannot store that mode). usbguard-dbus is the API
@@ -148,6 +149,10 @@ systemctl --root="${BUILDROOT}" mask \
     serial-getty@.service \
     console-getty.service \
     container-getty@.service
+
+# M1: no per-user service manager. The UI has no logind session (seatd), so
+# nothing should start one; masking makes sure nothing can.
+systemctl --root="${BUILDROOT}" mask user@.service
 
 # L1 / LAW-02.1: nothing can pull in swap (systemd.swap=0 on the cmdline too).
 systemctl --root="${BUILDROOT}" mask swap.target
