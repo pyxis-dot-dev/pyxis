@@ -43,6 +43,8 @@ install -Dm0644 -t "${BUILDROOT}/usr/lib/systemd/system" "${src}/pyxis-toram.ser
 install -Dm0644 "${src}/pyxis-toram.mount" \
     "${BUILDROOT}/usr/lib/systemd/system/"'run-pyxis\x2dtoram.mount'
 install -Dm0644 -t "${BUILDROOT}/usr/lib/udev/rules.d" "${src}/60-pyxis-toram.rules"
+# M2: USB devices are authorized only inside the initrd (see the rule).
+install -Dm0644 -t "${BUILDROOT}/usr/lib/udev/rules.d" "${src}/61-pyxis-usb-initrd.rules"
 
 # The verity root needs the RAM copy: without it, it is never set up (no
 # fallback to the stick).

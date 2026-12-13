@@ -76,7 +76,7 @@ and the QEMU gate stops masking them.
   0600 and enables `usbguard-dbus`; the 226/NAMESPACE error did not recur.
   Gate (`panic`, group `usbguard`): both services active, boot stick and a
   newly plugged stick blocked.
-- [ ] **N4. `polkit` is in the image**, pulled in as a dependency of the UI
+- [x] **N4. `polkit` is in the image**, pulled in as a dependency of the UI
   runtime packages. LAW-01.1 forbids polkit elevation for `pyxis`: add a gate
   check that no polkit rule or `allow_active` action grants `pyxis` anything,
   or remove polkit if nothing needs it.
@@ -84,6 +84,24 @@ and the QEMU gate stops masking them.
   actions give the active seat user (`pyxis`) only `listDevices`,
   `listRules` and `getParameter`; every change is `auth_admin`, and no agent
   runs. The gate checks `pyxis` cannot `applyDevicePolicy`.
+  **Done 2026-12-13.** Since M1 `pyxis` has no logind session, so polkit
+  judges it by `allow_any`, and systemd ships `allow_any=yes` for e.g.
+  mounting images privately, allocating user namespaces and delegating
+  mounts. `mkosi.postinst` writes `/usr/share/polkit-1/rules.d/00-pyxisos.rules`,
+  which refuses `pyxis` everything (the UI talks only to sysd). Not in
+  `/etc`: there the directory is 0750 root:root in the image, polkitd
+  cannot read it, and the first attempt was silently ignored (the gate's
+  `pkcheck` caught it). It also
+  disables and masks 43 root services the appliance never uses, several of
+  which accept any local user: mountfsd, nsresourced, homed, machined,
+  importd, portabled, sysupdate, sysinstall, repart, storage export,
+  factory-reset, bootctl, cryptenroll, pcrlock and the report sockets.
+  *Gate (probe):* 17 of them are masked; `pkcheck` for three `allow_any=yes`
+  actions answers 1 (not authorized) for the UI's process and 0 for a
+  `nobody` process (control). *Still enabled:* `systemd-networkd` and
+  resolved's sockets, because the gate's egress test configures a NIC
+  through networkd; dropping them needs another way to set up that NIC.
+  Commit + Secure Boot gate 234 passed, 0 failed.
 - [x] **N5. `pyxis-ui.service` reports `active` even when `/opt/pyxis/pyxis`
   is missing:** `ExecStart=/usr/bin/env … cage -- /opt/pyxis/pyxis` hides the
   missing client from systemd. Fixed with
@@ -659,13 +677,28 @@ and the QEMU gate stops masking them.
   - seatd is active;
   - every process owned by `pyxis` is in `/system.slice/pyxis-ui.service`;
   - the panic, hotkey and vault tests pass unchanged.
-- [ ] **M2. usbguard rules are too broad and fail open.** Use
+- [x] **M2. usbguard rules are too broad and fail open.** Use
   `allow with-interface all-of { 03:*:* }` and
   `allow with-interface equals { 09:00:* }`; add `usbcore.authorized_default=2`;
   make the UI `Requires=usbguard.service`.
-- [ ] **M3. The firewall fails open.** A drop-in making the UI
+  **Done 2026-12-13.** Rules: storage blocked first, then
+  `allow with-interface all-of { 03:*:* }` and
+  `allow with-interface equals { 09:00:* }`. `usbcore.authorized_default=2`
+  is on the kernel command line. The initrd still has to read the boot
+  stick, and usbguard is not in it, so `systemd/initrd/61-pyxis-usb-initrd.rules`
+  authorizes USB devices in the initrd only; after switch-root usbguard
+  applies its policy to every device present (the boot stick is blocked
+  again). The UI `Requires=`/`After=usbguard.service`. *Gate (probe):*
+  cmdline, `authorized_default` reads 2, the exact rule list, the UI
+  dependency, usbguard active. Commit + Secure Boot gate 234 passed, 0 failed.
+- [x] **M3. The firewall fails open.** A drop-in making the UI
   `Requires=`/`After=nftables.service`. There is no egress toggle to build:
   pyxisOS has no network feature (LAW-05.1, Wi-Fi dropped 2026-12-12).
+  **Done 2026-12-13.** The UI `Requires=`/`After=nftables.service`; a
+  drop-in gives Arch's oneshot `RemainAfterExit=yes`, so the unit stays
+  active while the ruleset is in force (it has no `ExecStop=`, so nothing
+  flushes it). *Gate (probe):* the dependency, and nftables is active.
+  Commit + Secure Boot gate 234 passed, 0 failed.
 - [x] **M4. sysd without `ProtectKernelTunables`** (`pyxis-sysd.service:30-33`).
   Enable it and keep `ReadWritePaths=/proc/sys/vm/drop_caches`; verify the
   deeper path stays writable.
@@ -693,10 +726,27 @@ and the QEMU gate stops masking them.
     serde_json's own scratch buffer, which is not wiped. This only happens
     when the phrase contains a `"`, a `\` or a control character.
   Commit gate 196 passed, 0 failed.
-- [ ] **M6. Lifecycle fragility.** Move scratch out of sysd's
+- [x] **M6. Lifecycle fragility.** Move scratch out of sysd's
   `RuntimeDirectory=pyxis` (or `RuntimeDirectoryPreserve=yes`); UI
   `BindsTo=pyxis-sysd.service` so the UI fails closed when sysd dies; socket
   activation (with H2). `RuntimeDirectoryPreserve=yes` is done (C1).
+  **Done 2026-12-13, with `Type=notify` instead of socket activation**
+  (taking a socket from systemd needs `unsafe` code, which sysd forbids).
+  - The UI has `BindsTo=pyxis-sysd.service`: if sysd dies, the app and its
+    key die with it.
+  - `pyxis-sysd.service` is `Type=notify`; `notify.rs` sends `READY=1` (safe
+    Rust, path or abstract socket) only after the socket is bound and
+    secured.
+  - A sysd that starts while removable mounts or exposures are active
+    replaces one that died without tearing them down. It runs the panic
+    lock's system steps (UI killed, mounts stopped, USB storage blocked,
+    scratch recreated, caches dropped, radios blocked) before it reports
+    ready, then starts the UI. At a normal boot nothing matches and nothing
+    runs.
+  *Gate (lifecycle, second probe boot):* with an ext4 stick mounted through
+  sysd, `systemctl kill -s KILL pyxis-sysd`. sysd is restarted, the UI comes
+  back with a new InvocationID, no removable mount is left, sysd logs the
+  recovery and answers `boot_status`. Commit + Secure Boot gate 234 passed, 0 failed.
 - [ ] **M7. Gettys and VT switching.** `NAutoVTs=0`, `ReserveVT=0`, mask
   `getty@`, `autovt@`, `serial-getty@` and `console-getty`; UI
   `Restart=always`. Verify root is locked in the rootfs, not just the initrd.
@@ -779,8 +829,13 @@ and the QEMU gate stops masking them.
   sysd and the UI (neither has `CAP_SYS_RESOURCE` to raise it). Gate: shell,
   sysd and UI limits are 0, and `/dev/null` is still a device after the
   SIGSEGV test.
-- [ ] **L3.** UI `StandardOutput=null` in release builds, or rotate and vacuum
+- [x] **L3.** UI `StandardOutput=null` in release builds, or rotate and vacuum
   the journal on panic lock.
+  **Done 2026-12-13:** `StandardOutput=null` and `StandardError=null` on the
+  UI in every build (log lines can name vault files; the journal is a file,
+  LAW-02.3). systemd still logs the unit's own state changes. *Gate:* the
+  unit's settings, and 0 journal lines from uid `pyxis` this boot (control:
+  uid 0 has lines). Commit + Secure Boot gate 234 passed, 0 failed.
 - [x] **L4.** iwd agent checks the D-Bus sender is iwd. **Closed 2026-12-12:**
   Wi-Fi was dropped, `wifi.rs` and the agent no longer exist.
 - [x] **L5.** Connection cap and read timeout on `sysd.sock`
@@ -793,7 +848,9 @@ and the QEMU gate stops masking them.
   mount) is never cut off. The app opens one connection per request, so the
   timeout never hits it. Unit tests: cap and recovery, idle, partial line,
   idle after a reply. Commit gate 196 passed, 0 failed.
-- [ ] **L6.** UI-before-socket race: fixed by socket activation (moved from H2 to M6).
+- [x] **L6.** UI-before-socket race: fixed by socket activation (moved from H2 to M6).
+  **Done 2026-12-13 with `Type=notify` (M6):** the UI starts only after
+  sysd reports ready, which it does after binding the socket. Commit + Secure Boot gate 234 passed, 0 failed.
 - [ ] **L7.** Pre-commit scans the staged tree (with H7).
 - [ ] **L8.** `BuildSources=..` binds the whole repo; bind only what the build
   needs (`mkosi.conf:14`).

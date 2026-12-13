@@ -9,7 +9,11 @@ After=dbus.service run-pyxis-scratch.mount
 # Requires= dependency would propagate that restart to this daemon mid-lock.
 
 [Service]
-Type=exec
+# M6 / L6: ready only after the socket is bound and secured and any mounts
+# left by a crashed instance are torn down (notify.rs); the UI is ordered
+# after this unit and bound to it.
+Type=notify
+NotifyAccess=main
 User=root
 Group=pyxis
 ExecStart=/usr/bin/pyxis-sysd

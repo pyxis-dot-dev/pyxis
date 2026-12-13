@@ -1,0 +1,12 @@
+# M2 / LAW-03.7: usbcore.authorized_default=2 (kernel command line) leaves
+# every external USB device unauthorized until usbguard allows it, so a device
+# plugged in before usbguard runs (or while it is down) is never usable.
+#
+# The initrd must still read the boot stick to copy pyxisOS into RAM
+# (pyxis-toram, LAW-04.4), and usbguard is not in the initrd. So inside the
+# initrd only, authorize USB devices as the kernel default would have. This
+# file is installed into the initrd only (mkosi.initrd.conf/mkosi.postinst),
+# never into the root image. After switch-root, usbguard applies its policy
+# to every device already present (PresentDevicePolicy=apply-policy): the
+# boot stick is blocked again and only HID and hubs stay.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{authorized}=="0", ATTR{authorized}="1"

@@ -1646,6 +1646,55 @@ if pid == 0:
 os.close(w)
 os.waitpid(pid, 0)
 kv("sysd_peer_pyxis", os.read(r, 200).decode() or "none")
+# M2: the kernel's USB default and the usbguard policy actually loaded.
+try:
+    kv("usb_authorized_default", open("/sys/module/usbcore/parameters/authorized_default").read().strip())
+except OSError:
+    kv("usb_authorized_default", "missing")
+try:
+    rules = [l.strip() for l in open("/etc/usbguard/rules.conf").read().splitlines()
+             if l.strip() and not l.strip().startswith("#")]
+except OSError:
+    rules = []
+kv("usb_rules", "|".join(rules) or "none")
+# M2 / M3 / M6 / L6 / L3: how the UI and sysd units are wired.
+def prop(unit, name):
+    return run("systemctl", "show", "-p", name, "--value", unit).stdout.strip()
+for key, unit, name in (("ui_binds_to", "pyxis-ui.service", "BindsTo"),
+                        ("ui_requires", "pyxis-ui.service", "Requires"),
+                        ("ui_after", "pyxis-ui.service", "After"),
+                        ("sysd_type", "pyxis-sysd.service", "Type")):
+    kv(key, ",".join(prop(unit, name).split()) or "none")
+kv("ui_output", prop("pyxis-ui.service", "StandardOutput") + "/" + prop("pyxis-ui.service", "StandardError"))
+kv("usb_fw_states", run("systemctl", "is-active", "usbguard.service").stdout.strip() + "/"
+   + run("systemctl", "is-active", "nftables.service").stdout.strip())
+# L3: nothing any pyxis process printed reached the journal this boot.
+kv("pyxis_journal_lines", len(run("journalctl", "-b", "_UID=" + str(pw.pw_uid), "-o", "cat",
+                                  "--no-pager", "-q").stdout.splitlines()))
+# Control: the same query for root returns lines, so 0 above is not a failed query.
+kv("root_journal_lines", len(run("journalctl", "-b", "_UID=0", "-o", "cat", "--no-pager",
+                                 "-q", "-n", "50").stdout.splitlines()))
+# N4: unused root services are masked, and polkit refuses pyxis even the
+# actions systemd grants any local user. Control: the same actions for a
+# process of `nobody` (also no session) are granted, so the refusal comes
+# from the pyxisOS rule, not from polkit being down.
+kv("n4_unmasked", ",".join(u for u in __N4_MASKED__
+                           if not run("systemctl", "is-enabled", u).stdout.strip().startswith("masked")) or "none")
+def pk(pid):
+    return ",".join(str(run("pkcheck", "--action-id", a, "--process", str(pid)).returncode)
+                    for a in __N4_ACTIONS__)
+# The F6 sandbox probe above restarts the UI: ask for its current main PID.
+ui_now = run("systemctl", "show", "-p", "MainPID", "--value", "pyxis-ui.service").stdout.strip()
+kv("pk_pyxis", pk(ui_now) if ui_now.isdigit() and ui_now != "0" else "no_ui")
+try:
+    other = subprocess.Popen(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups",
+                              "--", "sleep", "120"])
+    time.sleep(1)
+    kv("pk_nobody", pk(other.pid))
+    other.kill()
+    other.wait()
+except OSError as e:
+    kv("pk_nobody", "error:" + type(e).__name__)
 PXVHD
 python3 /run/pxv-harden.py
 """
@@ -1657,6 +1706,9 @@ HARDEN_KV = (
     "sysd_sysctl_rw", "login_sessions", "user_manager", "seatd_state",
     "pyxis_cgroups", "sysd_peer_root", "sysd_peer_pyxis", "ui_exec",
     "ui_sandbox", "ui_sandbox_control", "root_interpreters", "gate_tools",
+    "usb_authorized_default", "usb_rules", "ui_binds_to", "ui_requires", "ui_after",
+    "sysd_type", "ui_output", "usb_fw_states", "pyxis_journal_lines", "root_journal_lines", "n4_unmasked",
+    "pk_pyxis", "pk_nobody",
 )
 
 
@@ -1664,6 +1716,8 @@ def probe_script(egress_timeout: int, ui_debug: bool = False,
                  panic: bool = False) -> str:
     # NOTE: the image deliberately ships no grep/pagers; everything below is
     # bash builtins, coreutils or util-linux only.
+    harden = (HARDEN_SCRIPT.replace("__N4_MASKED__", repr(N4_MASKED))
+              .replace("__N4_ACTIONS__", repr(N4_ACTIONS)))
     # stty -echo: the script is typed ahead of the shell, and the tty's echo
     # of a queued line can land inside a command's output (seen splitting
     # "hook input" in the nft ruleset). Only command output reaches the log.
@@ -1773,7 +1827,7 @@ echo PXV_KV ui_state=$(systemctl is-active pyxis-ui.service 2>/dev/null)
 echo PXV_KV ui_restarts=$(systemctl show -p NRestarts --value pyxis-ui.service 2>/dev/null)
 UIPID=$(systemctl show -p MainPID --value pyxis-ui.service 2>/dev/null)
 echo PXV_KV ui_user=$([ -n "$UIPID" ] && [ "$UIPID" != 0 ] && stat -c %U /proc/$UIPID 2>/dev/null || echo none)
-{HARDEN_SCRIPT}{PANIC_SCRIPT if panic else ''}{UI_DEBUG_SCRIPT if ui_debug else ''}stty echo
+{harden}{PANIC_SCRIPT if panic else ''}{UI_DEBUG_SCRIPT if ui_debug else ''}stty echo
 echo PXV_ALLDONE
 """
 
@@ -2540,7 +2594,12 @@ def call(req):
 def kv(key, value):
     print("PXV_KV " + key + "=" + str(value).replace(" ", "_"))
 op = sys.argv[1]
-if op == "allow":
+if op == "status":
+    try:
+        kv(sys.argv[2], call({"op": "boot_status"}).get("result", "missing"))
+    except OSError as e:
+        kv(sys.argv[2], "oserror:" + type(e).__name__)
+elif op == "allow":
     devs = call({"op": "usb_storage_list"}).get("devices", [])
     hit = [d for d in devs if d.get("serial") == "pxvfs"]
     r = call({"op": "usb_storage_allow", "id": hit[0]["id"]}) if hit else {}
@@ -2656,6 +2715,87 @@ def eval_fs_tests(report: Report, kv: dict[str, str], ran: bool) -> None:
     report.add(group, "an ext2 partition is refused (not on the allowlist)", "H1",
                ext2.startswith("error:unsupported:filesystem_is_not_on_the"),
                f"mount={ext2 or '?'}")
+
+
+# M6: sysd dies while a stick is mounted. Runs after the vault test (on its
+# second boot) and before the detach test, with the H1 ext4 stick still
+# plugged in. Expected: the UI is stopped with sysd (BindsTo=), the new sysd
+# finds the mount it does not know about and runs the panic-lock teardown
+# before it reports ready, then starts the UI again.
+CRASH_SCRIPT = r"""cat > /run/pxv-fs.py <<'PXVFS'
+__FSPY__PXVFS
+python3 /run/pxv-fs.py allow
+udevadm wait --timeout=30 /dev/disk/by-uuid/__EXT4__ >/dev/null 2>&1
+udevadm settle --timeout=30
+python3 /run/pxv-fs.py mount crash_mount __EXT4__
+echo PXV_KV crash_units_before=$(systemctl list-units --plain --no-legend --state=active 'run-pyxis-mounts-*.mount' | cut -d' ' -f1 | tr '\n' ',')
+INV=$(systemctl show -p InvocationID --value pyxis-ui.service)
+NR=$(systemctl show -p NRestarts --value pyxis-sysd.service)
+echo PXV_KV crash_before=$INV:$NR
+systemctl kill -s KILL pyxis-sysd.service
+for i in $(seq 1 90); do
+  sleep 1
+  [ "$(systemctl show -p NRestarts --value pyxis-sysd.service)" != "$NR" ] || continue
+  [ "$(systemctl is-active pyxis-sysd.service)" = active ] || continue
+  [ "$(systemctl is-active pyxis-ui.service)" = active ] || continue
+  [ "$(systemctl show -p InvocationID --value pyxis-ui.service)" != "$INV" ] && break
+done
+echo PXV_KV crash_after=$(systemctl show -p InvocationID --value pyxis-ui.service):$(systemctl show -p NRestarts --value pyxis-sysd.service):$(systemctl is-active pyxis-sysd.service):$(systemctl is-active pyxis-ui.service)
+echo PXV_KV crash_units_after=$(systemctl list-units --plain --no-legend --state=active 'run-pyxis-mounts-*.mount' | cut -d' ' -f1 | tr '\n' ',')
+echo PXV_KV crash_recovered=$(journalctl -b -u pyxis-sysd.service -o cat --no-pager | python3 -c 'import sys; print(sum("survived a restart" in l for l in sys.stdin))')
+python3 /run/pxv-fs.py status crash_status
+echo PXV_CRASH_DONE
+"""
+CRASH_DONE = re.compile(rb"[\r\n]PXV_CRASH_DONE")
+CRASH_KV = ("crash_mount", "crash_units_before", "crash_before", "crash_after",
+            "crash_units_after", "crash_recovered", "crash_status")
+
+
+def run_sysd_crash(vm: "VM", kv: dict[str, str]) -> bool:
+    """M6: kill sysd with a stick mounted; it must clean up and bring the UI back."""
+    log("  killing pyxis-sysd with the ext4 stick mounted (M6)")
+    script = (CRASH_SCRIPT.replace("__FSPY__", FS_PY.replace("__TEXT__", FS_TEXT.rstrip("\n") + "\\n"))
+              .replace("__EXT4__", FS_EXT4_UUID))
+    start = len(vm.console.raw())
+    vm.console.send_paced(script)
+    try:
+        vm.console.expect(CRASH_DONE, timeout=240, from_pos=start)
+    except TimeoutError:
+        log("  PXV_CRASH_DONE never appeared")
+        return False
+    out = parse_probe_output(ANSI_RE.sub(b"", vm.console.raw()[start:]))
+    kv.update({k: v for k, v in out.items() if k in CRASH_KV})
+    return all(k in kv for k in ("crash_before", "crash_after", "crash_units_after"))
+
+
+def eval_sysd_crash(report: Report, kv: dict[str, str], ran: bool) -> None:
+    group = "lifecycle"
+    if not ran:
+        report.add(group, "sysd crash steps completed (harness check)", "M6", False,
+                   "see logs/probe-serial.log for PXV_CRASH")
+        return
+    before = [u for u in kv.get("crash_units_before", "").split(",") if u]
+    report.add(group, "a stick is mounted through sysd before the crash (control)",
+               "M6", kv.get("crash_mount") == "mounted:ext4" and len(before) == 1,
+               f"mount={kv.get('crash_mount', '?')}, units={before}")
+    inv0, _, nr0 = kv.get("crash_before", ":").partition(":")
+    after = kv.get("crash_after", "").split(":")
+    restarted = (len(after) == 4 and after[2] == "active" and after[3] == "active"
+                 and after[1] != nr0)
+    report.add(group, "a killed sysd is restarted and the UI runs again", "M6",
+               restarted, f"after: {kv.get('crash_after', '?')} (sysd restarts before: {nr0})")
+    report.add(group, "the UI was stopped with sysd and started anew (BindsTo=)", "M6",
+               restarted and bool(inv0) and after[0] != inv0,
+               f"InvocationID {inv0 or '?'} -> {after[0] if after else '?'}")
+    after_units = [u for u in kv.get("crash_units_after", "?").split(",") if u]
+    report.add(group, "the new sysd tears down the mount it inherited", "M6",
+               "crash_units_after" in kv and not after_units
+               and kv.get("crash_recovered", "0") not in ("0", ""),
+               f"active mounts after: {','.join(after_units) or 'none'}, "
+               f"recovery log lines: {kv.get('crash_recovered', '?')}")
+    report.add(group, "the restarted sysd answers", "M6",
+               kv.get("crash_status") == "boot_status",
+               f"boot_status: {kv.get('crash_status', '?')}")
 
 
 # --------------------------------------------------------------------------
@@ -3981,6 +4121,29 @@ HARDEN_CMDLINE = (
     ("iommu.strict=1", "H4"), ("efi=disable_early_pci_dma", "H4"),
     ("systemd.verity_root_options=panic-on-corruption", "LAW-04.3"),
     ("systemd.getty_auto=0", "M7"),
+    ("usbcore.authorized_default=2", "M2"),
+)
+
+# N4: root services the appliance must not run (masked in mkosi.postinst).
+N4_MASKED = (
+    "systemd-mountfsd.socket", "systemd-nsresourced.socket", "systemd-homed.service",
+    "systemd-machined.socket", "systemd-importd.socket", "systemd-portabled.service",
+    "systemd-sysupdate.socket", "systemd-sysupdated.service", "systemd-sysinstall.socket",
+    "systemd-repart.socket", "systemd-storage-block.socket", "systemd-storage-fs.socket",
+    "systemd-factory-reset.socket", "systemd-bootctl.socket", "systemd-cryptenroll.socket",
+    "systemd-pcrlock.socket", "systemd-report.socket",
+)
+# N4: actions systemd ships with allow_any=yes, i.e. granted to any local
+# user without a session, which is what `pyxis` is since M1.
+N4_ACTIONS = (
+    "io.systemd.namespace-resource.allocate-user-namespace",
+    "io.systemd.mount-file-system.mount-image-privately",
+    "org.freedesktop.login1.set-self-linger",
+)
+USB_RULES_WANT = (
+    "block with-interface one-of { 08:*:* }",
+    "allow with-interface all-of { 03:*:* }",
+    "allow with-interface equals { 09:00:* }",
 )
 
 
@@ -4117,6 +4280,56 @@ def eval_hardening(report: Report, kv: dict[str, str], running: list[str]) -> No
     report.add(group, "sysd can still write /proc/sys/vm/drop_caches", "LAW-05.3",
                len(rw) > 1 and rw[1] == "0",
                f"test -w /proc/sys/vm/drop_caches rc={rw[-1]}")
+    report.add(group, "sysd reports ready only once its socket is up (Type=notify)",
+               "L6", kv.get("sysd_type") == "notify", f"Type={kv.get('sysd_type', '?')}")
+
+    group = "usb"
+    report.add(group, "external USB devices start unauthorized", "M2",
+               kv.get("usb_authorized_default") == "2",
+               f"usbcore authorized_default={kv.get('usb_authorized_default', '?')}")
+    rules = kv.get("usb_rules", "").split("|")
+    report.add(group, "usbguard allows only all-HID devices and plain hubs", "M2",
+               rules == list(USB_RULES_WANT),
+               f"rules: {kv.get('usb_rules', '?')}")
+
+    group = "units"
+    binds = kv.get("ui_binds_to", "").split(",")
+    requires = kv.get("ui_requires", "").split(",")
+    after = kv.get("ui_after", "").split(",")
+    report.add(group, "the UI is bound to and ordered after sysd", "M6",
+               "pyxis-sysd.service" in binds and "pyxis-sysd.service" in after,
+               f"BindsTo={kv.get('ui_binds_to', '?')}")
+    for unit, law in (("usbguard.service", "M2"), ("nftables.service", "M3")):
+        report.add(group, f"the UI requires and follows {unit}", law,
+                   unit in requires and unit in after,
+                   f"Requires={kv.get('ui_requires', '?')}")
+    report.add(group, "usbguard and the firewall are active (control)", "M2",
+               kv.get("usb_fw_states") == "active/active",
+               f"usbguard/nftables: {kv.get('usb_fw_states', '?')}")
+    report.add(group, "the UI's output never reaches the journal", "L3",
+               kv.get("ui_output") == "null/null"
+               and kv.get("pyxis_journal_lines") == "0"
+               and kv.get("root_journal_lines", "0") not in ("0", ""),
+               f"StandardOutput/StandardError={kv.get('ui_output', '?')}, "
+               f"journal lines from uid pyxis: {kv.get('pyxis_journal_lines', '?')} "
+               f"(control, uid 0: {kv.get('root_journal_lines', '?')})")
+
+    group = "polkit"
+    report.add(group, "unused root services are masked", "N4",
+               kv.get("n4_unmasked") == "none",
+               f"not masked: {kv.get('n4_unmasked', '?')}")
+    granted = ["0"] * len(N4_ACTIONS)
+    nobody = kv.get("pk_nobody", "").split(",")
+    pyxis = kv.get("pk_pyxis", "").split(",")
+    report.add(group, "polkit grants these actions to another sessionless user "
+                      "(control)", "N4", nobody == granted,
+               f"pkcheck rc for nobody: {kv.get('pk_nobody', '?')} "
+               f"({', '.join(N4_ACTIONS)})")
+    # pkcheck: 0 authorized, 1 not authorized, 127 error (e.g. no such
+    # process). Only an explicit "not authorized" counts.
+    report.add(group, "polkit refuses pyxis every one of them", "N4",
+               pyxis == ["1"] * len(N4_ACTIONS),
+               f"pkcheck rc for the UI (pyxis): {kv.get('pk_pyxis', '?')}")
 
 
 def eval_c2_probe(report: Report, kv: dict[str, str],
@@ -5757,6 +5970,7 @@ def main() -> int:
     detached = False
     phrased = False
     fs_ran = False
+    crash_ran: bool | None = None
     fs_test = "fs" in tests and not opts.mask_services
     vault_test = "vault" in tests and not opts.mask_services
     hotkey_test = "hotkey" in tests and not opts.mask_services
@@ -5851,6 +6065,8 @@ def main() -> int:
                             vault_record = run_vault(
                                 vm, kv, artifacts,
                                 FS_EXT4_UUID if fs_ran else "", boot_timeout)
+                        if fs_ran:
+                            crash_ran = run_sysd_crash(vm, kv)
                         if "toram" in tests:
                             detached = run_detach(vm, kv)
                         if "verity" in tests:
@@ -5907,6 +6123,8 @@ def main() -> int:
                            False, "no .pcrsig/.pcrpkey in the UKI")
             if fs_test:
                 eval_fs_tests(report, kv, fs_ran)
+                if crash_ran is not None:
+                    eval_sysd_crash(report, kv, crash_ran)
             if vault_test:
                 eval_vault_tests(report, kv, vault_record)
             if "toram" in tests:
