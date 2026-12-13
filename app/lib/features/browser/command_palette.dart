@@ -80,6 +80,7 @@ List<CommandPaletteItem> buildCommandPaletteItems({
   VoidCallback? onOpenSettings,
   VoidCallback? onOpenAppearance,
   VoidCallback? onOpenContainerTools,
+  VoidCallback? onSetOsPhrase,
 }) {
   final readOnly = app.vaultInfo?.readOnly ?? false;
   final features = app.vaultInfo?.features;
@@ -191,6 +192,17 @@ List<CommandPaletteItem> buildCommandPaletteItems({
         category: 'Action',
         icon: 'info',
         onSelected: onOpenContainerTools,
+      ),
+    );
+  }
+  if (onSetOsPhrase != null) {
+    items.add(
+      CommandPaletteItem(
+        title: 'Phrase for this PC',
+        subtitle: 'The phrase pyxisOS shows before you type your password',
+        category: 'Action',
+        icon: 'shield-check',
+        onSelected: onSetOsPhrase,
       ),
     );
   }

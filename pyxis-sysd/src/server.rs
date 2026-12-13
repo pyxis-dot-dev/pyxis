@@ -60,8 +60,8 @@ struct Shared {
     /// lock does not take it: it must never wait behind a slow mount.
     mounts: Mutex<()>,
     /// F9: USB identities of boot-only pyxisOS media detected at daemon
-    /// startup. Preserved across panic locks; empty if the stick was already
-    /// blocked on startup (e.g. after an M6 restart).
+    /// startup (see `devices::detect_boot_media`). Preserved across panic
+    /// locks.
     boot_media: HashSet<UsbIdentity>,
 }
 
@@ -95,12 +95,17 @@ impl Shared {
         })
     }
 
-    /// `LAW-03.4`: locking ends every exposure. Best effort; the session is
-    /// locked even if an unmount fails.
+    /// `LAW-03.4`: locking ends every exposure. The session is locked first,
+    /// so an exposure being built sees the lock; then this waits for it (the
+    /// `mounts` lock) and ends every exposure. If one does not end, it goes
+    /// back on the list and the panic lockdown ends it: a locked session
+    /// never keeps a writable exposure.
     async fn lock_session(&self) {
         self.session.lock().await.lock();
+        let _serialized = self.mounts.lock().await;
         let exposures: Vec<(String, ActiveExposure)> =
             self.exposures.lock().await.drain().collect();
+        let mut failed = Vec::new();
         for (uuid, active) in exposures {
             let tracked_what = self
                 .volumes
@@ -112,7 +117,15 @@ impl Shared {
                 .await
                 .is_err()
             {
-                eprintln!("pyxis-sysd: a vault exposure did not end on lock");
+                eprintln!("pyxis-sysd: a vault exposure did not end on lock; panic lock");
+                failed.push((uuid, active));
+            }
+        }
+        if !failed.is_empty() {
+            self.exposures.lock().await.extend(failed);
+            let failures = self.panic_lock().await;
+            if !failures.is_empty() {
+                eprintln!("pyxis-sysd: panic lock after a failed session lock had failures");
             }
         }
     }
@@ -130,7 +143,9 @@ async fn watch_exposure(shared: Arc<Shared>, uuid: String) {
         if !matches!(exposure::is_active(&uuid).await, Ok(false)) {
             continue;
         }
-        if shared.exposures.lock().await.remove(&uuid).is_some() {
+        // Left in the list: panic_lock takes it from there, with its
+        // by-diskseq path, so the read-only flag is restored too (M8).
+        if shared.exposures.lock().await.contains_key(&uuid) {
             eprintln!("pyxis-sysd: a vault device was removed; panic lock");
             let failures = shared.panic_lock().await;
             if !failures.is_empty() {
@@ -171,15 +186,16 @@ impl Daemon {
         create: bool,
     ) -> Result<Response> {
         let locked = || Error::new(ErrorCode::Locked, "the session is locked");
-        if !self.shared.session.lock().await.unlocked() {
+        let Some(generation) = self.shared.session.lock().await.unlocked_generation() else {
             return Err(locked());
-        }
+        };
         let (exposed, tracked, active) = exposure::expose(device, directory, create).await?;
-        // The session may have been locked while the mounts were made:
-        // decide under the session lock, so a lock either sees this exposure
-        // or this check sees the lock.
+        // The session may have been locked (and even unlocked again) while
+        // the mounts were made: decide under the session lock, against the
+        // generation checked above, so a lock either sees this exposure or
+        // this check sees the lock.
         let session = self.shared.session.lock().await;
-        if !session.unlocked() {
+        if session.unlocked_generation() != Some(generation) {
             drop(session);
             let _ = exposure::release(&exposed.uuid, &active, Some(&tracked.what)).await;
             return Err(locked());
@@ -420,7 +436,18 @@ impl Daemon {
                     .await
                     .get(&uuid)
                     .map(|record| record.what.clone());
-                exposure::release(&uuid, &active, tracked_what.as_deref()).await?;
+                if let Err(error) = exposure::release(&uuid, &active, tracked_what.as_deref()).await
+                {
+                    // Not ended: keep tracking it, so a retry, the session
+                    // lock and the removal watcher still see it.
+                    self.shared
+                        .exposures
+                        .lock()
+                        .await
+                        .insert(uuid.clone(), active);
+                    tokio::spawn(watch_exposure(self.shared.clone(), uuid));
+                    return Err(error);
+                }
                 Ok(Response::Ok)
             }
             Request::PanicLock => Ok(Response::PanicLocked {

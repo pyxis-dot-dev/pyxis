@@ -322,23 +322,59 @@ fn classify_boot_media(
 }
 
 /// Written by `pyxis-toram` in the initrd (root-only tmpfs, kept across
-/// switch-root): `"<usb port> <vvvv:pppp>"` of a boot-only boot stick.
+/// switch-root): `"<usb port> <vvvv:pppp> <hex serial or ->"` of a
+/// boot-only boot stick.
 const BOOT_MEDIUM_RECORD: &str = "/run/pyxis-toram/boot-medium";
 const USB_DEVICES: &str = "/sys/bus/usb/devices";
 
-/// Parse the initrd's boot-medium record: exactly one line, a sysfs USB port
-/// and a lowercase `vvvv:pppp` id. Anything else is ignored (fail safe: the
-/// stick is then offered like any other).
-fn parse_boot_medium_record(text: &str) -> Option<(String, String)> {
+/// Parse the initrd's boot-medium record: exactly one line, a sysfs USB port,
+/// a lowercase `vvvv:pppp` id and the serial as lowercase hex (`-` for none).
+/// Anything else is ignored (fail safe: the stick is then offered like any
+/// other).
+fn parse_boot_medium_record(text: &str) -> Option<UsbIdentity> {
     let line = text.strip_suffix('\n')?;
     if line.contains('\n') {
         return None;
     }
-    let (port, usb_id) = line.split_once(' ')?;
+    let mut fields = line.split(' ');
+    let (port, usb_id, serial_hex) = (fields.next()?, fields.next()?, fields.next()?);
+    if fields.next().is_some() {
+        return None;
+    }
     let (vendor, product) = usb_id.split_once(':')?;
     let lower_hex4 = |value: &str| is_hex4(value) && value == value.to_ascii_lowercase();
-    (is_usb_device_port(port) && lower_hex4(vendor) && lower_hex4(product))
-        .then(|| (port.to_owned(), usb_id.to_owned()))
+    if !(is_usb_device_port(port) && lower_hex4(vendor) && lower_hex4(product)) {
+        return None;
+    }
+    let serial = if serial_hex == "-" {
+        String::new()
+    } else {
+        decode_lower_hex(serial_hex).and_then(|bytes| String::from_utf8(bytes).ok())?
+    };
+    Some(UsbIdentity {
+        port: port.to_owned(),
+        usb_id: usb_id.to_owned(),
+        serial,
+    })
+}
+
+/// Lowercase hex, non-empty, at most 126 bytes (the USB string limit).
+fn decode_lower_hex(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() || !text.len().is_multiple_of(2) || text.len() > 252 {
+        return None;
+    }
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| match pair {
+            [high, low] => Some(digit(*high)? << 4 | digit(*low)?),
+            _ => None,
+        })
+        .collect()
 }
 
 /// F9: the boot stick recorded by the initrd, if the same USB device (port
@@ -346,12 +382,12 @@ fn parse_boot_medium_record(text: &str) -> Option<(String, String)> {
 /// starts, so its partitions can no longer be inspected here.
 fn recorded_boot_medium_blocking() -> Option<UsbIdentity> {
     let text = fs::read_to_string(BOOT_MEDIUM_RECORD).ok()?;
-    if text.len() > 64 {
+    if text.len() > 512 {
         return None;
     }
-    let (port, usb_id) = parse_boot_medium_record(&text)?;
-    let identity = usb_identity_from_sysfs(&Path::new(USB_DEVICES).join(&port))?;
-    (identity.port == port && identity.usb_id == usb_id).then_some(identity)
+    let recorded = parse_boot_medium_record(&text)?;
+    let live = usb_identity_from_sysfs(&Path::new(USB_DEVICES).join(&recorded.port))?;
+    (live == recorded).then_some(live)
 }
 
 fn detect_boot_media_blocking() -> HashSet<UsbIdentity> {
@@ -394,10 +430,64 @@ fn detect_boot_media_blocking() -> HashSet<UsbIdentity> {
     media
 }
 
-/// F9: find the USB identity of any boot-only pyxisOS medium visible at daemon
-/// startup (OS image partitions only, no usable non-OS volume). Fails safe to
-/// an empty set if `/dev` cannot be read or the boot stick is already blocked
-/// (e.g. after an M6 restart), so a user's vault stick is never hidden.
+fn writable_removable_volumes_blocking() -> Vec<String> {
+    let Ok(entries) = fs::read_dir(DEV_ROOT) else {
+        return Vec::new();
+    };
+    let mut whats = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_block_device()) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid_component(&name, 255) {
+            continue;
+        }
+        let Ok(requested) = entry.path().into_os_string().into_string() else {
+            continue;
+        };
+        let Ok(device) = inspect_device(&requested) else {
+            continue;
+        };
+        if !is_removable(&device)
+            || is_partitioned_whole_disk(&device)
+            || is_os_image_partition(&device.properties)
+        {
+            continue;
+        }
+        let read_only =
+            fs::read_to_string(device.sysfs_path.join("ro")).is_ok_and(|flag| flag.trim() == "1");
+        if read_only {
+            continue;
+        }
+        if let Some(what) = diskseq_path(&device)
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .filter(|path| parse_diskseq_what(path).is_some())
+            && !whats.contains(&what)
+        {
+            whats.push(what);
+        }
+    }
+    whats
+}
+
+/// M8 / M6: the removable volumes whose kernel read-only flag is clear. At
+/// startup no exposure exists, so every one of them is left over from a sysd
+/// that died between clearing the flag and setting it again.
+pub(crate) async fn writable_removable_volumes() -> Vec<String> {
+    tokio::task::spawn_blocking(writable_removable_volumes_blocking)
+        .await
+        .unwrap_or_default()
+}
+
+/// F9: the USB identities of boot-only pyxisOS media: the one `pyxis-toram`
+/// recorded in the initrd (port, id and serial must match the live device,
+/// also after an M6 restart), plus any still visible at daemon startup with
+/// OS image partitions and no usable non-OS volume. Fails safe to an empty
+/// set, so a user's vault stick is never hidden.
 pub(crate) async fn detect_boot_media() -> HashSet<UsbIdentity> {
     tokio::task::spawn_blocking(detect_boot_media_blocking)
         .await
@@ -1406,24 +1496,36 @@ mod tests {
 
     #[test]
     fn boot_medium_record_is_parsed_strictly() {
+        let identity = |port: &str, usb_id: &str, serial: &str| UsbIdentity {
+            port: port.to_owned(),
+            usb_id: usb_id.to_owned(),
+            serial: serial.to_owned(),
+        };
         assert_eq!(
-            parse_boot_medium_record("1-1 46f4:0001\n"),
-            Some(("1-1".to_owned(), "46f4:0001".to_owned()))
+            parse_boot_medium_record("1-1 46f4:0001 707876626f6f74\n"),
+            Some(identity("1-1", "46f4:0001", "pxvboot"))
         );
         assert_eq!(
-            parse_boot_medium_record("3-2.4 abcd:ef01\n"),
-            Some(("3-2.4".to_owned(), "abcd:ef01".to_owned()))
+            parse_boot_medium_record("3-2.4 abcd:ef01 -\n"),
+            Some(identity("3-2.4", "abcd:ef01", ""))
         );
         for bad in [
             "",
-            "1-1 46f4:0001",
-            "1-1 46f4:0001\n\n",
-            "1-1 46F4:0001\n",
-            "1-1  46f4:0001\n",
-            "../1-1 46f4:0001\n",
-            "1-1 46f4:0001 x\n",
-            "usb1 1d6b:0003\n",
-            "1-1 46f4\n",
+            "1-1 46f4:0001 -",
+            "1-1 46f4:0001\n",
+            "1-1 46f4:0001 -\n\n",
+            "1-1 46F4:0001 -\n",
+            "1-1  46f4:0001 -\n",
+            "../1-1 46f4:0001 -\n",
+            "1-1 46f4:0001 - x\n",
+            "1-1 46f4:0001 7078\x20\n",
+            "1-1 46f4:0001 707\n",
+            "1-1 46f4:0001 70XX\n",
+            "1-1 46f4:0001 7078 \n",
+            "1-1 46f4:0001 \n",
+            "1-1 46f4:0001 ff\n",
+            "usb1 1d6b:0003 -\n",
+            "1-1 46f4 -\n",
         ] {
             assert_eq!(parse_boot_medium_record(bad), None, "{bad:?}");
         }

@@ -372,7 +372,36 @@ Future<void> showSavePhraseDialog(
   await showDialog<void>(
     context: context,
     builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setDialogState) => AlertDialog(
+      builder: (ctx, setDialogState) {
+        // Save button and Enter in the field (keyboard-only kiosk, F9).
+        Future<void> submit() async {
+          if (saving) return;
+          final text = ctrl.text.trim();
+          if (text.isEmpty) {
+            setDialogState(() => problem = 'Type a phrase.');
+            return;
+          }
+          setDialogState(() {
+            saving = true;
+            problem = null;
+          });
+          try {
+            await controller.saveOsPhrase(text);
+            if (ctx.mounted) Navigator.of(ctx).pop();
+          } on SysdError catch (e) {
+            setDialogState(() {
+              saving = false;
+              problem = e.message;
+            });
+          } catch (_) {
+            setDialogState(() {
+              saving = false;
+              problem = 'The phrase was not saved. Try again.';
+            });
+          }
+        }
+
+        return AlertDialog(
         title: const Text('Your phrase for this PC'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -389,6 +418,8 @@ Future<void> showSavePhraseDialog(
               controller: ctrl,
               autofocus: true,
               maxLength: 128,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => unawaited(submit()),
               decoration: InputDecoration(
                 labelText: 'Phrase',
                 errorText: problem,
@@ -402,37 +433,12 @@ Future<void> showSavePhraseDialog(
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: saving
-                ? null
-                : () async {
-                    final text = ctrl.text.trim();
-                    if (text.isEmpty) {
-                      setDialogState(() => problem = 'Type a phrase.');
-                      return;
-                    }
-                    setDialogState(() {
-                      saving = true;
-                      problem = null;
-                    });
-                    try {
-                      await controller.saveOsPhrase(text);
-                      if (ctx.mounted) Navigator.of(ctx).pop();
-                    } on SysdError catch (e) {
-                      setDialogState(() {
-                        saving = false;
-                        problem = e.message;
-                      });
-                    } catch (_) {
-                      setDialogState(() {
-                        saving = false;
-                        problem = 'The phrase was not saved. Try again.';
-                      });
-                    }
-                  },
+            onPressed: saving ? null : () => unawaited(submit()),
             child: const Text('Save'),
           ),
         ],
-      ),
+      );
+      },
     ),
   );
   ctrl.clear();

@@ -65,6 +65,24 @@ class _RejectingUnlockVerifiedBackend extends FakePyxisBackend {
   }
 }
 
+class _FailingEnterVaultBackend extends FakePyxisBackend {
+  @override
+  Future<void> unlockVerified(String writablePath) async {
+    File('$writablePath/.pyxis.lock').writeAsBytesSync(const []);
+    await super.unlockVerified(writablePath);
+  }
+
+  @override
+  Future<FfiVaultInfo> vaultInfo() async {
+    throw const FfiError(
+      code: 'damaged',
+      message: 'Could not read the imported vault.',
+      hint: '',
+      detail: '',
+    );
+  }
+}
+
 void main() {
   tearDown(() {
     debugOverridePyxisOs = null;
@@ -360,6 +378,7 @@ void main() {
   group('F7 PyxisAppController.importOsVault orchestration', () {
     late Directory root;
     late Directory srcDir;
+    late Directory vaultRoot;
     late Directory dstDir;
 
     const sourceVault = PyxisOsVault(
@@ -378,7 +397,8 @@ void main() {
     setUp(() {
       root = Directory.systemTemp.createTempSync('pyxis-f7-ctrl-');
       srcDir = Directory('${root.path}/src')..createSync();
-      dstDir = Directory('${root.path}/dst')..createSync();
+      vaultRoot = Directory('${root.path}/vaults')..createSync();
+      dstDir = Directory('${vaultRoot.path}/${targetVolume.uuid}')..createSync();
       _populateSourceVault(srcDir, addExtras: true);
     });
 
@@ -461,6 +481,7 @@ void main() {
         targetName: 'ImportedVault',
         password: 'correct-horse-battery',
         sourcePathOverride: srcDir.path,
+        vaultRootOverride: vaultRoot.path,
         sysd: (req, {timeout = const Duration(seconds: 5)}) async {
           sysdCalls.add(Map<String, Object?>.from(req));
           if (req['op'] == 'session_unlock') {
@@ -528,6 +549,7 @@ void main() {
         targetName: 'ImportedVault',
         password: 'correct-horse-battery',
         sourcePathOverride: srcDir.path,
+        vaultRootOverride: vaultRoot.path,
         sysd: (req, {timeout = const Duration(seconds: 5)}) async {
           final op = req['op'] as String;
           sysdOps.add(op);
@@ -535,7 +557,11 @@ void main() {
             return {'result': 'session', 'unlocked': true};
           }
           if (op == 'vault_expose') {
-            return {'result': 'vault_exposed', 'mount_point': dstDir.path};
+            return {
+              'result': 'vault_exposed',
+              'uuid': targetVolume.uuid,
+              'mount_point': dstDir.path,
+            };
           }
           if (op == 'vault_release') {
             expect(req['uuid'], targetVolume.uuid);
@@ -552,12 +578,18 @@ void main() {
           required destDir,
           expectedHeader,
           onProgress,
-        }) async {
-          File('$destDir/vault.pxc').writeAsBytesSync([1, 2, 3]);
-          File('$destDir/.vault.pxh.abcdef0123456789.pxtmp')
-              .writeAsBytesSync([0x50, 0x59]);
-          throw const PyxisOsImportError('Target stick disconnected.');
-        },
+        }) => copyVaultCiphertext(
+          sourceDir: sourceDir,
+          destDir: destDir,
+          expectedHeader: expectedHeader,
+          onProgress: onProgress,
+          debugAfterContainerCopy: (dest) async {
+            expect(File('$dest/vault.pxc').existsSync(), isTrue);
+            File('$dest/.vault.pxh.abcdef0123456789.pxtmp')
+                .writeAsBytesSync([0x50, 0x59]);
+            throw const PyxisOsImportError('Target stick disconnected.');
+          },
+        ),
       );
 
       expect(ok, isFalse);
@@ -594,6 +626,7 @@ void main() {
         targetName: 'ImportedVault',
         password: 'correct-horse-battery',
         sourcePathOverride: srcDir.path,
+        vaultRootOverride: vaultRoot.path,
         sysd: (req, {timeout = const Duration(seconds: 5)}) async {
           final op = req['op'] as String;
           sysdOps.add(op);
@@ -601,7 +634,11 @@ void main() {
             return {'result': 'session', 'unlocked': true};
           }
           if (op == 'vault_expose') {
-            return {'result': 'vault_exposed', 'mount_point': dstDir.path};
+            return {
+              'result': 'vault_exposed',
+              'uuid': targetVolume.uuid,
+              'mount_point': dstDir.path,
+            };
           }
           if (op == 'vault_release') {
             destEmptyAtRelease = dstDir.listSync(followLinks: false).isEmpty;
@@ -619,6 +656,303 @@ void main() {
       expect(app.osExposedUuid, isNull);
       expect(app.screen, AppScreen.start);
       expect(app.error?.code, 'vault-changed');
+      expect(sysdOps, [
+        'session_unlock',
+        'vault_expose',
+        'vault_release',
+        'session_lock',
+      ]);
+    });
+
+    test('refuses vault_expose reply with a different uuid: copies nothing, releases the other uuid, then locks session', () async {
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      const otherUuid = 'CCCC-3333';
+      final otherDir = Directory('${vaultRoot.path}/$otherUuid')..createSync();
+      final sentinelHeader = Uint8List.fromList([0x50, 0x59, 0x58, 0x48, 0xEE]);
+      File('${otherDir.path}/vault.pxh').writeAsBytesSync(sentinelHeader);
+
+      final sysdCalls = <Map<String, Object?>>[];
+      final ok = await app.importOsVault(
+        source: sourceVault,
+        targetVolume: targetVolume,
+        targetName: 'ImportedVault',
+        password: 'correct-horse-battery',
+        sourcePathOverride: srcDir.path,
+        vaultRootOverride: vaultRoot.path,
+        sysd: (req, {timeout = const Duration(seconds: 5)}) async {
+          sysdCalls.add(Map<String, Object?>.from(req));
+          if (req['op'] == 'session_unlock') {
+            return {'result': 'session', 'unlocked': true};
+          }
+          if (req['op'] == 'vault_expose') {
+            return {
+              'result': 'vault_exposed',
+              'device': req['device'],
+              'uuid': otherUuid,
+              'directory': req['directory'],
+              'mount_point': otherDir.path,
+            };
+          }
+          return {'result': 'ok'};
+        },
+      );
+
+      expect(ok, isFalse);
+      expect(app.error?.code, 'vault-changed');
+      expect(
+        app.error?.message,
+        'The target stick changed; nothing was copied.',
+      );
+      expect(sysdCalls.map((c) => c['op']).toList(), [
+        'session_unlock',
+        'vault_expose',
+        'vault_release',
+        'session_lock',
+      ]);
+      expect(sysdCalls[2]['uuid'], otherUuid);
+      // Nothing copied into either stick's directory, and C's existing file was not touched.
+      expect(dstDir.listSync(followLinks: false), isEmpty);
+      expect(
+        File('${otherDir.path}/vault.pxh').readAsBytesSync(),
+        sentinelHeader,
+      );
+      expect(File('${otherDir.path}/vault.pxc').existsSync(), isFalse);
+      expect(backend.verifiedPassword, isNull);
+      expect(backend.unlocked, isFalse);
+      expect(app.osExposedUuid, isNull);
+      expect(app.osVault, isNull);
+      expect(app.screen, AppScreen.start);
+    });
+
+    test('refuses mismatched mount_point or missing uuid in vault_expose reply without copying or deleting', () async {
+      final sentinelHeader = Uint8List.fromList([0x50, 0x59, 0x58, 0x48, 0xAB]);
+      File('${dstDir.path}/vault.pxh').writeAsBytesSync(sentinelHeader);
+
+      final badMountPoints = <Object?>[
+        dstDir.path, // writable temp dir, not /run/pyxis/vaults/<uuid>
+        '/run/pyxis/mounts/${targetVolume.uuid}',
+        '/run/pyxis/vaults/OTHER-9999',
+        '/run/pyxis/vaults/${targetVolume.uuid}/',
+        '/run/pyxis/vaults/${targetVolume.uuid}/../other',
+        '',
+        null,
+      ];
+
+      for (final badMountPoint in badMountPoints) {
+        final backend = FakePyxisBackend();
+        final app = PyxisAppController(backend);
+        addTearDown(() async {
+          app.dispose();
+          await backend.shutdown();
+        });
+
+        final sysdCalls = <Map<String, Object?>>[];
+        final ok = await app.importOsVault(
+          source: sourceVault,
+          targetVolume: targetVolume,
+          targetName: 'ImportedVault',
+          password: 'correct-horse-battery',
+          sourcePathOverride: srcDir.path,
+          // Deliberately omit vaultRootOverride so the real /run/pyxis/vaults/<uuid> rule is checked.
+          sysd: (req, {timeout = const Duration(seconds: 5)}) async {
+            sysdCalls.add(Map<String, Object?>.from(req));
+            if (req['op'] == 'session_unlock') {
+              return {'result': 'session', 'unlocked': true};
+            }
+            if (req['op'] == 'vault_expose') {
+              return {
+                'result': 'vault_exposed',
+                'uuid': targetVolume.uuid,
+                'mount_point': ?badMountPoint,
+              };
+            }
+            return {'result': 'ok'};
+          },
+        );
+
+        expect(ok, isFalse, reason: 'mount_point=$badMountPoint');
+        expect(
+          app.error?.message,
+          'pyxisOS gave an invalid answer.',
+          reason: 'mount_point=$badMountPoint',
+        );
+        expect(
+          sysdCalls.map((c) => c['op']).toList(),
+          ['session_unlock', 'vault_expose', 'vault_release', 'session_lock'],
+          reason: 'mount_point=$badMountPoint',
+        );
+        expect(sysdCalls[2]['uuid'], targetVolume.uuid);
+        expect(
+          File('${dstDir.path}/vault.pxh').readAsBytesSync(),
+          sentinelHeader,
+          reason: 'pre-existing file must be untouched for mount_point=$badMountPoint',
+        );
+        expect(File('${dstDir.path}/vault.pxc').existsSync(), isFalse);
+        expect(backend.verifiedPassword, isNull);
+        expect(backend.unlocked, isFalse);
+        expect(app.osExposedUuid, isNull);
+        expect(app.osVault, isNull);
+      }
+
+      // Missing uuid in vault_expose reply is also refused and locks the session.
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+      final sysdCalls = <Map<String, Object?>>[];
+      final ok = await app.importOsVault(
+        source: sourceVault,
+        targetVolume: targetVolume,
+        targetName: 'ImportedVault',
+        password: 'correct-horse-battery',
+        sourcePathOverride: srcDir.path,
+        vaultRootOverride: vaultRoot.path,
+        sysd: (req, {timeout = const Duration(seconds: 5)}) async {
+          sysdCalls.add(Map<String, Object?>.from(req));
+          if (req['op'] == 'session_unlock') {
+            return {'result': 'session', 'unlocked': true};
+          }
+          if (req['op'] == 'vault_expose') {
+            return {'result': 'vault_exposed', 'mount_point': dstDir.path};
+          }
+          return {'result': 'ok'};
+        },
+      );
+      expect(ok, isFalse);
+      expect(app.error?.message, 'pyxisOS gave an invalid answer.');
+      expect(sysdCalls.map((c) => c['op']).toList(), [
+        'session_unlock',
+        'vault_expose',
+        'session_lock',
+      ]);
+      expect(File('${dstDir.path}/vault.pxh').readAsBytesSync(), sentinelHeader);
+      expect(File('${dstDir.path}/vault.pxc').existsSync(), isFalse);
+    });
+
+    test('destination that already holds files fails with already-exists and leaves existing files untouched', () async {
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      final existingHeader = _fakeHeader(0xCC);
+      final existingContainer = Uint8List.fromList([9, 8, 7, 6, 5, 4, 3, 2]);
+      final existingLock = Uint8List.fromList([0x4C, 0x4F, 0x43, 0x4B]);
+      File('${dstDir.path}/vault.pxh').writeAsBytesSync(existingHeader);
+      File('${dstDir.path}/vault.pxc').writeAsBytesSync(existingContainer);
+      File('${dstDir.path}/.pyxis.lock').writeAsBytesSync(existingLock);
+      File('${dstDir.path}/notes.txt').writeAsStringSync('keep me');
+
+      final sysdCalls = <Map<String, Object?>>[];
+      final ok = await app.importOsVault(
+        source: sourceVault,
+        targetVolume: targetVolume,
+        targetName: 'ImportedVault',
+        password: 'correct-horse-battery',
+        sourcePathOverride: srcDir.path,
+        vaultRootOverride: vaultRoot.path,
+        sysd: (req, {timeout = const Duration(seconds: 5)}) async {
+          sysdCalls.add(Map<String, Object?>.from(req));
+          if (req['op'] == 'session_unlock') {
+            return {'result': 'session', 'unlocked': true};
+          }
+          if (req['op'] == 'vault_expose') {
+            return {
+              'result': 'vault_exposed',
+              'uuid': targetVolume.uuid,
+              'mount_point': dstDir.path,
+            };
+          }
+          return {'result': 'ok'};
+        },
+      );
+
+      expect(ok, isFalse);
+      expect(app.error?.code, 'already-exists');
+      expect(sysdCalls.map((c) => c['op']).toList(), [
+        'session_unlock',
+        'vault_expose',
+        'vault_release',
+        'session_lock',
+      ]);
+      expect(sysdCalls[2]['uuid'], targetVolume.uuid);
+      // Every pre-existing file — including vault.pxh, vault.pxc, .pyxis.lock —
+      // must remain completely untouched.
+      expect(File('${dstDir.path}/vault.pxh').readAsBytesSync(), existingHeader);
+      expect(
+        File('${dstDir.path}/vault.pxc').readAsBytesSync(),
+        existingContainer,
+      );
+      expect(
+        File('${dstDir.path}/.pyxis.lock').readAsBytesSync(),
+        existingLock,
+      );
+      expect(File('${dstDir.path}/notes.txt').readAsStringSync(), 'keep me');
+      expect(backend.verifiedPassword, isNull);
+      expect(backend.unlocked, isFalse);
+      expect(app.osExposedUuid, isNull);
+      expect(app.osVault, isNull);
+    });
+
+    test('failure after copy (while entering vault) locks backend and removes copied files BEFORE vault_release', () async {
+      final backend = _FailingEnterVaultBackend();
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      final sysdOps = <String>[];
+      var destEmptyAtRelease = false;
+
+      final ok = await app.importOsVault(
+        source: sourceVault,
+        targetVolume: targetVolume,
+        targetName: 'ImportedVault',
+        password: 'correct-horse-battery',
+        sourcePathOverride: srcDir.path,
+        vaultRootOverride: vaultRoot.path,
+        sysd: (req, {timeout = const Duration(seconds: 5)}) async {
+          final op = req['op'] as String;
+          sysdOps.add(op);
+          if (op == 'session_unlock') {
+            return {'result': 'session', 'unlocked': true};
+          }
+          if (op == 'vault_expose') {
+            return {
+              'result': 'vault_exposed',
+              'uuid': targetVolume.uuid,
+              'mount_point': dstDir.path,
+            };
+          }
+          if (op == 'vault_release') {
+            expect(req['uuid'], targetVolume.uuid);
+            destEmptyAtRelease = dstDir.listSync(followLinks: false).isEmpty;
+            return {'result': 'ok'};
+          }
+          return {'result': 'ok'};
+        },
+      );
+
+      expect(ok, isFalse);
+      expect(backend.lockCalls, 1);
+      expect(destEmptyAtRelease, isTrue);
+      expect(dstDir.listSync(followLinks: false), isEmpty);
+      expect(backend.unlocked, isFalse);
+      expect(app.osExposedUuid, isNull);
+      expect(app.osVault, isNull);
+      expect(app.screen, AppScreen.start);
+      expect(app.error?.code, 'damaged');
       expect(sysdOps, [
         'session_unlock',
         'vault_expose',
@@ -696,7 +1030,8 @@ void main() {
     ) async {
       final root = Directory.systemTemp.createTempSync('pyxis-f7-ui-');
       final srcDir = Directory('${root.path}/src')..createSync();
-      final dstDir = Directory('${root.path}/dst')..createSync();
+      final vaultRoot = Directory('${root.path}/vaults')..createSync();
+      final dstDir = Directory('${vaultRoot.path}/BBBB-2222')..createSync();
       _populateSourceVault(srcDir, addExtras: true);
       addTearDown(() {
         if (root.existsSync()) root.deleteSync(recursive: true);
@@ -732,7 +1067,11 @@ void main() {
           return {'result': 'session', 'unlocked': true};
         }
         if (req['op'] == 'vault_expose') {
-          return {'result': 'vault_exposed', 'mount_point': dstDir.path};
+          return {
+            'result': 'vault_exposed',
+            'uuid': targetB.uuid,
+            'mount_point': dstDir.path,
+          };
         }
         return {'result': 'ok'};
       }
@@ -759,6 +1098,7 @@ void main() {
                             loadPhrase: (_) async =>
                                 const PhraseResult('shown', 'blue heron dawn'),
                             sourcePathOverride: srcDir.path,
+                            vaultRootOverride: vaultRoot.path,
                             sysd: fakeSysd,
                           ),
                         ),

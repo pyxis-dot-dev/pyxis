@@ -429,7 +429,16 @@ pub(crate) async fn expose(
         .map_err(|_| Error::io("vault exposure task failed"))??;
     // M8: clear BLKROSET only for this validated LAW-03.4 staging mount.
     // Fails closed: if clearing read-only fails, refuse the exposure.
-    set_volume_access(&systemd, &plan.what, BlockAccess::ReadWrite).await?;
+    if let Err(error) = set_volume_access(&systemd, &plan.what, BlockAccess::ReadWrite).await {
+        // The helper may have run even if its unit's result was not seen.
+        if restore_volume_read_only(&systemd, &plan.what)
+            .await
+            .is_err()
+        {
+            eprintln!("pyxis-sysd: could not restore BLKROSET after a failed clear");
+        }
+        return Err(error);
+    }
     let mut created_dir = false;
     let result = mount_all(
         &systemd,
@@ -447,7 +456,12 @@ pub(crate) async fn expose(
     };
     if result.is_err() {
         teardown(&systemd, &plan.uuid, &units, &active).await;
-        let _ = restore_volume_read_only(&systemd, &plan.what).await;
+        if restore_volume_read_only(&systemd, &plan.what)
+            .await
+            .is_err()
+        {
+            eprintln!("pyxis-sysd: could not restore BLKROSET after a failed exposure");
+        }
     }
     result?;
     let usbguard_id = match &plan.usb {

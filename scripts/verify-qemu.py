@@ -1731,6 +1731,20 @@ try:
     other.wait()
 except OSError as e:
     kv("pk_nobody", "error:" + type(e).__name__)
+# R1: the RAM-backed areas, against this PC's memory.
+mem_kib = 0
+for line in open("/proc/meminfo"):
+    if line.startswith("MemTotal:"):
+        mem_kib = int(line.split()[1])
+sizes = []
+for where in ("/run/pyxis/scratch", "/tmp", "/var/tmp", "/var/lib"):
+    try:
+        st = os.statvfs(where)
+        sizes.append(where + ":" + str(st.f_blocks * st.f_frsize // 1024))
+    except OSError:
+        sizes.append(where + ":none")
+kv("r1_memtotal_kib", mem_kib)
+kv("r1_tmpfs_kib", ",".join(sizes))
 PXVHD
 python3 /run/pxv-harden.py
 """
@@ -1744,7 +1758,7 @@ HARDEN_KV = (
     "ui_sandbox", "ui_sandbox_control", "ui_sandbox_root", "root_interpreters", "gate_tools",
     "usb_authorized_default", "usb_rules", "ui_binds_to", "ui_requires", "ui_after",
     "sysd_type", "ui_output", "usb_fw_states", "pyxis_journal_lines", "root_journal_lines", "n4_unmasked",
-    "pk_pyxis", "pk_nobody",
+    "pk_pyxis", "pk_nobody", "r1_memtotal_kib", "r1_tmpfs_kib",
 )
 
 
@@ -2642,6 +2656,7 @@ CONDS = {
     "phrase": lambda st, a: any(x.startswith("phrase_show:") for x in a),
     "open": lambda st, a: st["exposed"] == "yes" and st["lock"] == "held",
     "panic": lambda st, a: "panic_lock:ok" in a and st["exposed"] == "no",
+    "saved": lambda st, a: "phrase_save:ok" in a,
     "none": lambda st, a: False,
 }
 op = sys.argv[1]
@@ -2771,6 +2786,16 @@ elif op == "show":
             value += ":" + {PHRASE: "match", NEW: "match_new"}.get(r["phrase"], "mismatch")
     else:
         value = str(r.get("result")) + ":" + str(r.get("message", ""))
+    kv(sys.argv[2], value)
+elif op == "showtext":
+    # C4: the phrase sysd unseals for a folder, against an expected text.
+    r = call({"op": "phrase_show", "uuid": "__UUID__", "directory": sys.argv[3]})
+    if r.get("result") == "phrase":
+        value = str(r.get("state"))
+        if "phrase" in r:
+            value += ":" + ("match" if r["phrase"] == sys.argv[4] else "mismatch")
+    else:
+        value = str(r.get("result")) + ":" + str(r.get("code", ""))
     kv(sys.argv[2], value)
 elif op == "blkro":
     # M8: the kernel read-only flag (BLKROSET) of the volume and, with
@@ -2920,7 +2945,8 @@ PHRASE_KV = (
     "phrase_show_saved", "phrase_mount_empty", "phrase_emptydir",
     "phrase_blkro_mounted", "phrase_blkro_exposed", "phrase_blkro_released",
     "phrase_emptydir_after", "phrase_eject", "ui_boot_medium", "ui_other_sticks", "ui_cursor", "ui_listed", "ui_allow",
-    "ui_phrase", "ui_wrong", "ui_open", "ui_panic", "ui_imp_prep",
+    "ui_phrase", "ui_wrong", "ui_open", "ui_saved", "ui_saved_show", "ui_panic",
+    "ui_imp_prep",
     "ui_imp_listed", "ui_imp_screen", "ui_import", "ui_imp_files", "ui_imp_panic", "phrase_mount3", "tpm_extend_7", "phrase_show_after_pcr7", "blob2", "phrase_pcr11_before",
     "tpm_extend_11", "phrase_pcr11_after",
 )
@@ -2999,6 +3025,8 @@ def run_phrase(vm: "VM", kv: dict[str, str], events: list[bytes],
 # F9/C4 UI flow. Letters and digits only: each is one QMP qcode.
 UI_VAULT_PASSWORD = "pxvuigate2026"
 UI_WRONG_PASSWORD = "pxvwrongpass9"
+# C4: typed into the save dialog (letters only: QEMU send-key qcodes).
+UI_SAVED_PHRASE = "pxvuiphrase"
 
 
 IMPORT_UUID = "C4C4-0002"
@@ -3078,6 +3106,22 @@ def run_ui_flow(vm: "VM", kv: dict[str, str], artifacts: str = "") -> None:
         press("ret")
         step(f"{py} uiwait ui_open open 90", "U5", 120)
         shot("U5")
+        # C4: Ctrl+K, "phrase", Enter opens "Phrase for this PC"; the field
+        # has the focus; type the phrase, Enter saves it through sysd.
+        time.sleep(3)
+        press("ctrl", "k")
+        time.sleep(2)
+        type_text("phrase")
+        time.sleep(2)
+        shot("P0")
+        press("ret")
+        time.sleep(3)
+        shot("P1")
+        type_text(UI_SAVED_PHRASE)
+        press("ret")
+        step(f"{py} uiwait ui_saved saved 60", "P2", 90)
+        shot("P2")
+        step(f"{py} showtext ui_saved_show Vault {UI_SAVED_PHRASE}", "P3", 60)
         press("ctrl", "alt", "esc")
         step(f"{py} uiwait ui_panic panic 60", "U6", 90)
         shot("U6")
@@ -3278,10 +3322,14 @@ def run_fs(vm: "VM", kv: dict[str, str], artifacts: str) -> bool:
         return False
     stick = os.path.join(artifacts, "fs-stick.img")
     make_fs_stick(stick)
+    # Writable at the QEMU level (a fresh copy every run): a write-protected
+    # stick reads ro=1 whatever pyxisOS does, which would make the M8 checks
+    # on this stick (udev BLKROSET at plug-in, restored after a sysd restart)
+    # pass or fail for the wrong reason. pyxisOS still mounts it read-only.
     try:
         vm.qmp.command("blockdev-add", **{
-            "node-name": "pxfs", "driver": "raw", "read-only": True,
-            "file": {"driver": "file", "filename": stick, "read-only": True}})
+            "node-name": "pxfs", "driver": "raw", "read-only": False,
+            "file": {"driver": "file", "filename": stick, "read-only": False}})
         vm.qmp.command("device_add", driver="usb-storage", bus="xhci.0",
                        drive="pxfs", id="pxfsdev", serial="pxvfs",
                        removable=True)
@@ -3388,6 +3436,24 @@ echo PXV_KV crash_after=$(systemctl show -p InvocationID --value pyxis-ui.servic
 echo PXV_KV crash_units_after=$(systemctl list-units --plain --no-legend --state=active 'run-pyxis-mounts-*.mount' | cut -d' ' -f1 | tr '\n' ',')
 echo PXV_KV crash_recovered=$(journalctl -b -u pyxis-sysd.service -o cat --no-pager | python3 -c 'import sys; print(sum("survived a restart" in l for l in sys.stdin))')
 python3 /run/pxv-fs.py status crash_status
+python3 /run/pxv-fs.py allow
+udevadm wait --timeout=30 /dev/disk/by-uuid/__EXT4__ >/dev/null 2>&1
+udevadm settle --timeout=30
+BD=$(readlink -f /dev/disk/by-uuid/__EXT4__)
+echo PXV_KV blkro_added=$(cat /sys/class/block/${BD##*/}/ro 2>/dev/null || echo none)
+blockdev --setrw "$BD"
+echo PXV_KV blkro_cleared=$(cat /sys/class/block/${BD##*/}/ro 2>/dev/null || echo none)
+INV=$(systemctl show -p InvocationID --value pyxis-ui.service)
+NR=$(systemctl show -p NRestarts --value pyxis-sysd.service)
+systemctl kill -s KILL pyxis-sysd.service
+for i in $(seq 1 90); do
+  sleep 1
+  [ "$(systemctl show -p NRestarts --value pyxis-sysd.service)" != "$NR" ] || continue
+  [ "$(systemctl is-active pyxis-sysd.service)" = active ] || continue
+  [ "$(systemctl is-active pyxis-ui.service)" = active ] || continue
+  [ "$(systemctl show -p InvocationID --value pyxis-ui.service)" != "$INV" ] && break
+done
+echo PXV_KV blkro_restart=$(systemctl is-active pyxis-sysd.service):$(cat /sys/class/block/${BD##*/}/ro 2>/dev/null || echo none)
 stty echo
 echo PXV_CRASH_DONE
 """
@@ -3395,7 +3461,8 @@ CRASH_DONE = re.compile(rb"[\r\n]PXV_CRASH_DONE")
 CRASH_KV = ("eject_mount", "eject_allowed_before", "eject_first", "eject_units",
             "eject_mounted", "eject_allowed_after", "eject_second", "eject_bad",
             "eject_same", "crash_mount", "crash_units_before", "crash_before", "crash_after",
-            "crash_units_after", "crash_recovered", "crash_status")
+            "crash_units_after", "crash_recovered", "crash_status", "blkro_added",
+            "blkro_cleared", "blkro_restart")
 
 
 def run_sysd_crash(vm: "VM", kv: dict[str, str]) -> bool:
@@ -3461,6 +3528,14 @@ def eval_sysd_crash(report: Report, kv: dict[str, str], ran: bool) -> None:
     report.add(group, "the restarted sysd answers", "M6",
                kv.get("crash_status") == "boot_status",
                f"boot_status: {kv.get('crash_status', '?')}")
+    report.add(group, "a stick allowed again comes up read-only (udev BLKROSET rule)",
+               "M8", kv.get("blkro_added") == "1",
+               f"ro flag after allow: {kv.get('blkro_added', '?')}")
+    report.add(group, "a sysd restarted after dying with a volume's read-only flag "
+                      "cleared sets it again before serving", "M8",
+               kv.get("blkro_cleared") == "0" and kv.get("blkro_restart") == "active:1",
+               f"cleared by hand: {kv.get('blkro_cleared', '?')}, after kill and "
+               f"restart: {kv.get('blkro_restart', '?')}")
 
 
 # --------------------------------------------------------------------------
@@ -4480,6 +4555,15 @@ def eval_ui_flow(report: Report, kv: dict[str, str]) -> None:
                and order[-2:] == ["session_unlock:ok", "vault_expose:ok"]
                and st.get("lock") == "held",
                kv.get("ui_open", "?"))
+    st, audit = _ui_step(kv, "ui_saved")
+    saves = [a for a in audit if a.startswith("phrase_save:")]
+    report.add(group, "with the vault open, Ctrl+K \"Phrase for this PC\" saves a "
+                      "typed phrase through sysd, and sysd unseals exactly it", "C4",
+               st.get("met") == "yes" and saves == ["phrase_save:ok"]
+               and st.get("exposed") == "yes"
+               and kv.get("ui_saved_show") == "shown:match",
+               f"{kv.get('ui_saved', '?')}; phrase_show for Vault: "
+               f"{kv.get('ui_saved_show', '?')}")
     st, audit = _ui_step(kv, "ui_panic")
     report.add(group, "Ctrl+Alt+Escape with the vault open ends the exposure "
                       "(panic lock)", "LAW-05.3",
@@ -4926,6 +5010,7 @@ HARDEN_CMDLINE = (
     ("iommu.strict=1", "H4"), ("efi=disable_early_pci_dma", "H4"),
     ("systemd.verity_root_options=panic-on-corruption", "LAW-04.3"),
     ("systemd.getty_auto=0", "M7"),
+    ("quiet", "M7"), ("console=tty0", "M7"),
     ("usbcore.authorized_default=2", "M2"),
 )
 
@@ -4957,6 +5042,22 @@ def eval_hardening(report: Report, kv: dict[str, str], running: list[str]) -> No
     for arg, law in HARDEN_CMDLINE:
         report.add("cmdline", f"running cmdline has {arg}", law,
                    arg in running, "present" if arg in running else "MISSING")
+
+    # R1: every RAM-backed area is capped as a share of this PC's memory, so
+    # together they stay well below what a 4 GB PC has left next to the
+    # toram copy and the kiosk.
+    mem = int(kv.get("r1_memtotal_kib", "0") or 0)
+    caps = dict(e.rsplit(":", 1) for e in kv.get("r1_tmpfs_kib", "").split(",") if ":" in e)
+    want = {"/run/pyxis/scratch": 0.20, "/tmp": 0.05, "/var/tmp": 0.05}
+    got = {k: int(v) for k, v in caps.items() if v.isdigit()}
+    shares_ok = mem > 0 and all(
+        k in got and abs(got[k] - mem * share) <= mem * 0.01 for k, share in want.items())
+    total = sum(got.values())
+    report.add("memory", "RAM-backed areas are sized from total memory and together "
+                         "stay under a third of it", "R1",
+               shares_ok and got.get("/var/lib", 0) <= 65536 and total < mem / 3,
+               f"MemTotal {mem} KiB; caps (KiB) {kv.get('r1_tmpfs_kib', '?')}; "
+               f"sum {100 * total / mem if mem else 0:.1f}%")
 
     group = "radio"
     report.add(group, "root can open /dev/rfkill (control)", "LAW-05.1",

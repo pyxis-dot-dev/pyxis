@@ -267,7 +267,7 @@ and the QEMU gate stops masking them.
   says `enabled`, and fails closed if sysd cannot be asked. Gate: sysd says
   `disabled` and the notice is on screen in the SB-off probe boot; no notice
   on any Secure Boot boot; sysd agrees with the variable read by the probe.
-- [ ] **C4. Detect a replaced stick (anti-evil-maid).** With factory Secure
+- [x] **C4. Detect a replaced stick (anti-evil-maid).** With factory Secure
   Boot keys, any Microsoft-signed boot chain boots, so a stick swapped for a
   look-alike system could phish the vault passphrase. Seal a user-chosen
   phrase in the PC's TPM to the genuine pyxisOS boot (systemd signed PCR
@@ -320,6 +320,13 @@ and the QEMU gate stops masking them.
   password is typed. The "save my phrase" dialog is reached through Settings
   and is not driven by the gate; sysd's saving path is (group `phrase`).
   Commit gate 230 passed, 0 failed. C4 stays open until the save dialog is gate-checked too.
+  **Save dialog checked 2026-12-13, C4 done.** With a vault on a stick open,
+  Ctrl+K lists "Phrase for this PC" (the vault view now takes the keyboard
+  focus when it opens, so the shortcut works without a mouse) and Enter in
+  the phrase field saves. *Gate (`ui`):* Ctrl+K, "phrase", Enter, the phrase,
+  Enter: sysd's audit shows exactly one `phrase_save:ok` while the folder is
+  exposed, and `phrase_show` for that folder unseals exactly the typed text.
+  Commit + Secure Boot gate 265 passed, 0 failed.
 - [x] **C3. LiveUSB boot de-authorizes its own root device.**
   `rules.conf:6` blocks class 08 and `PresentDevicePolicy=apply-policy`
   (`usbguard-daemon.conf:12`) applies it to the boot stick; `toram` (LAW-04.4) is
@@ -642,6 +649,11 @@ and the QEMU gate stops masking them.
   (M8) and the UI locked the session. That is the right outcome for a
   write-protected stick; the flow now allows only its two sticks.
   Commit + Secure Boot gate 259 passed, 0 failed.
+  **Review follow-ups 2026-12-13** (delegate fixes): the import checks that
+  sysd exposed the volume it asked for (`uuid` and `mount_point` in the
+  reply) before writing anything, and releases whatever sysd did expose if
+  not; its clean-up deletes copied files only after its own copy finished,
+  never files that were already in the target folder.
 - [ ] **F8. Recover a degraded vault on pyxisOS.** After a crash mid-commit
   (see F1) the vault opens read-only until recovered into a new container;
   the UI has no recover flow yet. The gate does it the way the app could:
@@ -755,10 +767,11 @@ and the QEMU gate stops masking them.
   sysd cannot inspect its partitions itself (the first gate run showed
   `boot_medium=false`). `pyxis-toram` now records it in the initrd, while
   the stick is still readable: if every partition on it is a pyxisOS image
-  partition, it writes `"<usb port> <vvvv:pppp>"` to
+  partition, it writes `"<usb port> <vvvv:pppp> <hex serial>"` to
   `/run/pyxis-toram/boot-medium` (root-only tmpfs, kept across switch-root;
   best effort, it never stops the boot). sysd parses it strictly and accepts
-  it only if the live USB device on that port has the same id; it then
+  it only if the live USB device on that port has the same id and serial
+  (so another stick of the same model on that port is not hidden); it then
   marks that stick `boot_medium` and the start screen hides it. A stick that
   also holds a vault partition is not recorded and stays offered.
   *Gate (`ui`):* booted from a pyxisOS-only stick, `pxvboot` reports
@@ -878,7 +891,7 @@ and the QEMU gate stops masking them.
   sysd, `systemctl kill -s KILL pyxis-sysd`. sysd is restarted, the UI comes
   back with a new InvocationID, no removable mount is left, sysd logs the
   recovery and answers `boot_status`. Commit + Secure Boot gate 234 passed, 0 failed.
-- [ ] **M7. Gettys and VT switching.** `NAutoVTs=0`, `ReserveVT=0`, mask
+- [x] **M7. Gettys and VT switching.** `NAutoVTs=0`, `ReserveVT=0`, mask
   `getty@`, `autovt@`, `serial-getty@` and `console-getty`; UI
   `Restart=always`. Verify root is locked in the rootfs, not just the initrd.
   *Confirmed (C2 gate, Secure Boot disk boot):* with no `console=` on the
@@ -900,6 +913,14 @@ and the QEMU gate stops masking them.
   **Gate (probe):** all of those units report `masked`; no `agetty` or
   `login` process runs; NAutoVTs is 0; the hostname is right; root's password
   is locked in the running root.
+  **`console=`/`quiet` decided 2026-12-13 (owner): `quiet console=tty0`.**
+  The boot shows only real errors on screen (the "needs 4 GB" notice and
+  verity failures still show), and nothing goes to a serial port; the
+  kernel no longer picks up ttyS0 late in boot. The gate's own boots append
+  `console=ttyS0` for observation, so the probe still reads its serial log;
+  the Secure Boot test that an appended cmdline is ignored is unchanged.
+  *Gate (`cmdline`):* the running cmdline has `quiet` and `console=tty0`.
+  Commit + Secure Boot gate 265 passed, 0 failed.
 - [x] **M8. Mount handling gaps.** Unmount/eject API; no stale UUID directories
   (`devices.rs:257-262`); a timeout on hostile slow devices; `BLKROSET` before a
   read-only mount; `norecovery` for ext4; identify devices by `diskseq`, not the
@@ -953,6 +974,33 @@ and the QEMU gate stops masking them.
   again. (Linux lets a read-only block device be opened for writing and
   refuses the write itself, which the first version of this check missed.)
   Commit + Secure Boot gate 259 passed, 0 failed.
+  **Review follow-ups 2026-12-13** (independent delegate review of
+  f9bcbc2, fixed here):
+  - a failed `vault_release` dropped the exposure from sysd's list before
+    the unmounts ran, so the removal watcher stopped and a later session
+    lock skipped it. It now stays listed (and watched) until it really ends;
+  - `session_lock` did not wait for a mount or exposure in progress. It now
+    locks first, then waits for the `mounts` lock; the session carries a
+    generation number, so an exposure that started before a lock and an
+    unlock is refused. If a lock cannot end an exposure, the panic lockdown
+    ends it;
+  - the removal watcher removed the exposure before calling the panic lock,
+    which then did not restore its read-only flag; a failed `--setrw` did
+    not restore it either;
+  - a sysd that died between clearing the flag and mounting left a writable
+    volume with no mount to find. At start sysd now sets every removable
+    volume whose flag is clear back to read-only, and waits for it (bounded)
+    before the UI starts;
+  - the `blockdev` helper is bound (`BindsTo=`/`After=`) to the
+    `by-diskseq` device unit, so PID1 does not run it once that link is
+    gone. Residual: a stick swapped in the moment before udev removes the
+    old link could still be flagged; only an fd-based `BLKGETDISKSEQ` check
+    (an ioctl, ruled out in sysd) would close that.
+  *Gate (`lifecycle`):* a stick allowed again comes up `ro=1` (the udev
+  rule); with its flag cleared by hand and sysd killed, the restarted sysd
+  has set it back to 1. The H1 stick is now attached writable at the QEMU
+  level, so both checks measure pyxisOS, not a write-protected image.
+  Commit + Secure Boot gate 265 passed, 0 failed.
 - [x] **F3. Scratch directory is `/run/pyxis/scratch` on pyxisOS** with no
   fallback (LAW-02.3): `crates/pyxis-service/src/archive/mod.rs:677-683`.
   **Done 2026-12-12.** The changes come from a delegate (Antigravity, Gemini 4
@@ -1110,12 +1158,20 @@ and the QEMU gate stops masking them.
 
 ## Later
 
-- [ ] **R1. Memory on 4 GB PCs** (deferred by the owner 2026-12-12). With
+- [x] **R1. Memory on 4 GB PCs** (deferred by the owner 2026-12-12). With
   `toram` the root copy holds ~0.8 GiB of RAM, and the RAM-backed areas may
   grow to `run-pyxis-scratch` 2G + `/tmp` 1G + `/var/tmp` 1G + `/var/lib`
   64M on top: more than a 4 GB PC has left once the kiosk runs, so a large
   archive or media operation can run the machine out of memory (no swap,
   LAW-02.1). Size the caps from total RAM, or lower them.
+  **Done 2026-12-13 (owner: do it now).** The caps are shares of total
+  memory: `/run/pyxis/scratch` 20% (was 2G), `/tmp` 5% and `/var/tmp` 5%
+  (were 1G each), `/var/lib` stays 64M. Together just over 30%: about
+  1.1 GiB on a 4 GB PC, next to ~0.85 GiB for the toram copy and the kiosk;
+  a 16 GB PC gets 3.2 GiB of scratch. A full scratch fails the operation
+  (ENOSPC), it does not exhaust memory. *Gate (`memory`):* each area's size
+  matches its share of `MemTotal` and their sum stays under a third of it.
+  Commit + Secure Boot gate 265 passed, 0 failed.
 
 ---
 

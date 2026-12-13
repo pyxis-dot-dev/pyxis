@@ -91,10 +91,16 @@ pub(crate) fn blockdev_unit_name(pid: u32, seq: u64) -> String {
 /// uses `O_RDONLY` + `CAP_SYS_ADMIN`). `RemainAfterExit=true` with
 /// `CollectMode=inactive-or-failed` makes `UnitState::Active` an unambiguous
 /// proof that `blockdev` exited 0 before the caller immediately stops the unit.
+/// `device_unit` is the `.device` unit of `op.diskseq_what`: the helper is
+/// bound to it, so PID1 does not run it once udev has removed that
+/// `by-diskseq` link (a stick pulled, or swapped for another, after sysd
+/// validated the path).
 pub(crate) fn blockdev_unit_properties<'a>(
     op: &'a BlockdevOp<'a>,
+    device_unit: &'a str,
     limit: Duration,
 ) -> Vec<(&'static str, Variant<'a>)> {
+    let deps: Vec<&str> = vec![device_unit];
     let timeout_usec = u64::try_from(limit.as_micros()).unwrap_or(u64::MAX);
     let exec_start: Vec<(&str, Vec<&str>, bool)> = vec![(
         BLOCKDEV_BIN,
@@ -109,6 +115,8 @@ pub(crate) fn blockdev_unit_properties<'a>(
         ("Description", Variant::from(op.access.description())),
         ("Type", Variant::from("oneshot")),
         ("RemainAfterExit", Variant::from(true)),
+        ("BindsTo", Variant::from(deps.clone())),
+        ("After", Variant::from(deps)),
         ("CollectMode", Variant::from("inactive-or-failed")),
         ("TimeoutStartUSec", Variant::from(timeout_usec)),
         ("ExecStart", Variant::from(exec_start)),
@@ -406,7 +414,8 @@ impl Systemd {
     ) -> Result<()> {
         let seq = BLOCKDEV_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
         let unit = blockdev_unit_name(std::process::id(), seq);
-        let properties = blockdev_unit_properties(op, limit);
+        let device_unit = unit_name_from_path(op.diskseq_what, ".device")?;
+        let properties = blockdev_unit_properties(op, &device_unit, limit);
         let aux: Vec<(&str, Vec<(&str, Variant<'_>)>)> = Vec::new();
         let manager = self.manager().await?;
         let job: OwnedObjectPath = manager
@@ -516,7 +525,15 @@ mod tests {
                 canonical_dev: "/dev/sdb1",
                 access,
             };
-            let props = blockdev_unit_properties(&op, Duration::from_secs(10));
+            let props = blockdev_unit_properties(
+                &op,
+                "dev-disk-by\\x2ddiskseq-9\\x2dpart1.device",
+                Duration::from_secs(10),
+            );
+            let expected_deps: Variant<'_> =
+                Variant::from(vec!["dev-disk-by\\x2ddiskseq-9\\x2dpart1.device"]);
+            assert_eq!(find(&props, "BindsTo"), Some(&expected_deps));
+            assert_eq!(find(&props, "After"), Some(&expected_deps));
 
             let exec = find(&props, "ExecStart");
             assert!(exec.is_some());

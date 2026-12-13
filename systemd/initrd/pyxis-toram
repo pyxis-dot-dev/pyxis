@@ -98,7 +98,8 @@ bc13c2ff-59e6-4262-a352-b275fd6f7172 4f68bce3-e8cd-4db1-96e7-fbcaf984b709 \
 e7bb33fb-06cf-4e81-8273-e543b413e2e2 "
 
 record_boot_medium() { # <partition device>
-    local dev sys disk part kind node line vendor product
+    local dev sys disk part kind node line vendor product serial hex byte i
+    local LC_ALL=C
     dev="$(readlink -f -- "$1")" || return 1
     sys="$(readlink -f -- "/sys/class/block/${dev##*/}")" || return 1
     [ -f "${sys}/partition" ] || return 1
@@ -125,7 +126,19 @@ record_boot_medium() { # <partition device>
                 vendor="${vendor,,}"
                 product="${product,,}"
                 [[ "${vendor}:${product}" =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] || return 1
-                printf '%s %s\n' "${node##*/}" "${vendor}:${product}" \
+                # The serial, hex-encoded ("-" if none): a stick of the same
+                # model later plugged into the same port is not the boot stick.
+                serial=""
+                if [ -r "${node}/serial" ]; then
+                    IFS= read -r serial <"${node}/serial" || true
+                fi
+                [ "${#serial}" -le 126 ] || return 1
+                hex=""
+                for ((i = 0; i < ${#serial}; i++)); do
+                    printf -v byte '%02x' "'${serial:i:1}"
+                    hex+="${byte}"
+                done
+                printf '%s %s %s\n' "${node##*/}" "${vendor}:${product}" "${hex:--}" \
                     >"${BOOT_MEDIUM_RECORD}"
                 chmod 0400 "${BOOT_MEDIUM_RECORD}"
                 log "boot medium: USB ${node##*/} (${vendor}:${product})"
