@@ -432,6 +432,27 @@ and the QEMU gate stops masking them.
   `DevicePolicy=closed` with `DeviceAllow=char-drm rw, char-input r,
   /dev/tty1 rw`; drop `bash`/`systemd-ukify`/`erofs-utils` from the runtime image
   (S1.4); later, Landlock self-restriction in the app.
+  **Sandbox half done 2026-12-12; image slimming waits for S1.4.**
+  - `ExecPaths=/usr/bin/cage /opt/pyxis /usr/lib` with
+    `NoExecPaths=/ /dev /dev/shm /run /tmp /var/tmp /run/pyxis-ui`. Every
+    writable mount has to be named: `/` did not reach `/dev/shm` or the
+    RuntimeDirectory, and `/dev` did not reach `/dev/shm`. The gate found
+    both.
+  - `ExecStart=` runs cage directly (no `env` wrapper, possible since M1).
+  - `DevicePolicy=closed` was done in B7 and covers every UI process since M1.
+
+  **Gate (probe), as `pyxis` inside the UI's mount namespace:**
+  - cage runs (control);
+  - `/usr/bin/true`, `bash` and `python3` are refused;
+  - a binary written to `/dev/shm`, `/run/pyxis-ui`, scratch, `/tmp` or
+    `/var/tmp` is refused.
+
+  The gate's own UI-namespace helper (`UI_ENTER_PY`) now opens each program
+  in the host namespace and runs it from that fd. The noexec check then
+  applies to the host mount; the UI has no such fds.
+  *Still open (S1.4):* `bash`, Python, `util-linux` and the `mpv` CLI are
+  still in the image. The gate needs them until there is a separate test
+  profile.
 - [x] **F1. Vault directory write exposure (LAW-03.4)** (needs C1, C3, H1): new
   IPC request, root-only staging mount, bind-mount of exactly one directory
   `rw,nosuid,nodev,noexec` at `/run/pyxis/vaults/<uuid>`. Today `devices.rs:277`

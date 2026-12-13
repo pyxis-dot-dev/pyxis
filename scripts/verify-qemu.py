@@ -1210,7 +1210,32 @@ STICK_TEXT = "pxv-stick-ok"
 # The probe boots from one stick holding pyxisOS and a vault partition, made
 # by scripts/make-stick.sh (LAW-03.6); this file sits in its vault partition.
 SAME_STICK_TEXT = "pxv-same-stick-ok"
-PANIC_SCRIPT = """cat > /run/pxv-sysd.py <<'PXVPY'
+# H6: run a program in the UI's mount namespace as `pyxis`. That namespace
+# is noexec outside cage, /opt/pyxis and /usr/lib, so the program is opened
+# in the host namespace first and run from that fd (fexecve: the noexec check
+# is the host mount's). The UI itself has no such fds. An fd of the gate's
+# vault CLI is passed on as PXV_CLI_FD for programs that run it in turn.
+# Usage: python3 pxv-uienter.py <ui pid> <absolute program path> [args...]
+UI_ENTER_PY = """import os, pwd, sys
+pid, argv = int(sys.argv[1]), sys.argv[2:]
+pw = pwd.getpwnam("pyxis")
+prog = os.open(argv[0], os.O_RDONLY)
+if os.path.exists("/run/pxv-cli/pyxis"):
+    cli = os.open("/run/pxv-cli/pyxis", os.O_RDONLY)
+    os.set_inheritable(cli, True)
+    os.environ["PXV_CLI_FD"] = str(cli)
+os.setns(os.open("/proc/%d/ns/mnt" % pid, os.O_RDONLY), os.CLONE_NEWNS)
+os.chdir("/")
+os.setgroups([pw.pw_gid])
+os.setgid(pw.pw_gid)
+os.setuid(pw.pw_uid)
+os.execve(prog, argv, os.environ)
+"""
+
+
+PANIC_SCRIPT = """cat > /run/pxv-uienter.py <<'PXVUE'
+__UI_ENTER__PXVUE
+cat > /run/pxv-sysd.py <<'PXVPY'
 import json, socket, sys
 def call(req):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1301,9 +1326,9 @@ echo PXV_KV mnt_host_src=$(findmnt -rn -o SOURCE --mountpoint $MP 2>/dev/null ||
 echo PXV_KV mnt_content=$(cat $MP/HELLO.TXT 2>/dev/null || echo none)
 echo PXV_KV mnt_dir_stat=$(stat -c '%U:%G:%a' $MP 2>/dev/null || echo missing)
 UIPID=$(systemctl show -p MainPID --value pyxis-ui.service 2>/dev/null)
-echo PXV_KV mnt_ui_opts=$(nsenter -t $UIPID -m findmnt -rn -o OPTIONS --mountpoint $MP 2>/dev/null || echo none)
-echo PXV_KV mnt_ui_read=$(nsenter -t $UIPID -m runuser -u pyxis -- cat $MP/HELLO.TXT 2>/dev/null || echo none)
-echo PXV_KV mnt_ui_write=$(nsenter -t $UIPID -m runuser -u pyxis -- touch $MP/pxv-write 2>/dev/null && echo yes || echo no)
+echo PXV_KV mnt_ui_opts=$(findmnt -N $UIPID -rn -o OPTIONS --mountpoint $MP 2>/dev/null || echo none)
+echo PXV_KV mnt_ui_read=$(python3 /run/pxv-uienter.py $UIPID /usr/bin/cat $MP/HELLO.TXT 2>/dev/null || echo none)
+echo PXV_KV mnt_ui_write=$(python3 /run/pxv-uienter.py $UIPID /usr/bin/touch $MP/pxv-write 2>/dev/null && echo yes || echo no)
 # One stick for pyxisOS and a vault (LAW-03.6): allow the boot stick, made by
 # scripts/make-stick.sh; only its vault partition may be listed or mounted.
 python3 /run/pxv-sysd.py boot
@@ -1331,8 +1356,8 @@ echo PXV_KV panic_scratch_opts=$(findmnt -rn -o OPTIONS --mountpoint /run/pyxis/
 echo PXV_KV panic_scratch_stat=$(stat -c '%U:%G:%a' /run/pyxis/scratch 2>/dev/null || echo missing)
 echo PXV_KV panic_ui_state=$(systemctl is-active pyxis-ui.service 2>/dev/null)
 NEWPID=$(systemctl show -p MainPID --value pyxis-ui.service 2>/dev/null)
-echo PXV_KV panic_ui_ns_mount=$(nsenter -t $NEWPID -m findmnt -rn --mountpoint $MP >/dev/null 2>&1 && echo present || echo gone)
-echo PXV_KV panic_ui_ns_scratch=$(nsenter -t $NEWPID -m ls -A /run/pyxis/scratch 2>/dev/null | wc -l)
+echo PXV_KV panic_ui_ns_mount=$(findmnt -N $NEWPID -rn --mountpoint $MP >/dev/null 2>&1 && echo present || echo gone)
+echo PXV_KV panic_ui_ns_scratch=$(python3 /run/pxv-uienter.py $NEWPID /usr/bin/ls -A /run/pyxis/scratch 2>/dev/null | wc -l)
 echo PXV_KV panic_sysd_state=$(systemctl is-active pyxis-sysd.service 2>/dev/null)
 echo PXV_KV panic_sysd_restarts=$(systemctl show -p NRestarts --value pyxis-sysd.service 2>/dev/null)
 python3 /run/pxv-sysd.py state after_panic
@@ -1437,6 +1462,54 @@ for d in glob.glob("/proc/[0-9]*"):
     except OSError:
         pass
 kv("pyxis_cgroups", ",".join(k + "=" + str(v) for k, v in sorted(cgroups.items())) or "none")
+# H6: what the UI may execute, tried as pyxis inside the UI's mount namespace.
+ui = run("systemctl", "show", "-p", "MainPID", "--value", "pyxis-ui.service").stdout.strip()
+r6, w6 = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r6)
+    out = []
+    try:
+        os.setns(os.open("/proc/" + ui + "/ns/mnt", os.O_RDONLY), os.CLONE_NEWNS)
+        os.chdir("/")
+        os.setgroups([pw.pw_gid])
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+        data = open("/usr/bin/true", "rb").read()
+        dropped = ("/dev/shm/pxv-h6", "/run/pyxis-ui/pxv-h6", "/run/pyxis/scratch/pxv-h6",
+                   "/tmp/pxv-h6", "/var/tmp/pxv-h6")
+        written = []
+        for d in dropped:
+            try:
+                with open(d, "wb") as f:
+                    f.write(data)
+                os.chmod(d, 0o755)
+                written.append(d)
+            except OSError:
+                out.append(d + "=nowrite")
+        for p in ("/usr/bin/cage", "/usr/bin/true", "/usr/bin/bash", "/usr/bin/python3") + tuple(written):
+            try:
+                subprocess.run([p, "-v"] if p == "/usr/bin/cage" else [p],
+                               capture_output=True, timeout=10)
+                out.append(p + "=ran")
+            except PermissionError:
+                out.append(p + "=denied")
+            except subprocess.TimeoutExpired:
+                out.append(p + "=ran")
+            except OSError as e:
+                out.append(p + "=errno" + str(e.errno))
+        for d in dropped:
+            try:
+                os.unlink(d)
+            except OSError:
+                pass
+    except OSError as e:
+        out.append("setup=errno" + str(e.errno))
+    os.write(w6, ",".join(out).encode())
+    os._exit(0)
+os.close(w6)
+os.waitpid(pid, 0)
+kv("ui_exec", os.read(r6, 4000).decode() or "none")
 # H2: sysd answers root, and pyxis only from the UI unit's cgroup. This
 # process is root in the debug shell's cgroup; a forked pyxis child is not.
 import json, socket
@@ -1470,12 +1543,13 @@ kv("sysd_peer_pyxis", os.read(r, 200).decode() or "none")
 PXVHD
 python3 /run/pxv-harden.py
 """
+PANIC_SCRIPT = PANIC_SCRIPT.replace("__UI_ENTER__", UI_ENTER_PY)
 HARDEN_KV = (
     "rfkill_root_open", "rfkill_default_state", "rfkill_tags", "rfkill_pyxis_open",
     "masked_units", "login_procs", "nautovts", "hostname", "root_password",
     "iommu_units", "iommu_group_types", "iommu_strict_log", "verity_table_panic",
     "sysd_sysctl_rw", "login_sessions", "user_manager", "seatd_state",
-    "pyxis_cgroups", "sysd_peer_root", "sysd_peer_pyxis",
+    "pyxis_cgroups", "sysd_peer_root", "sysd_peer_pyxis", "ui_exec",
 )
 
 
@@ -2508,8 +2582,14 @@ def content(name):
     i = int(name.rsplit("-", 1)[1].split(".")[0])
     size = 131072 * (2 + (i * 7) % 11)
     return hashlib.shake_256(("pxv-vault-" + name).encode()).digest(size)
+def cli_exe():
+    # Inside the UI namespace (pxv-vw.py work) /run/pxv-cli is noexec (H6);
+    # UI_ENTER hands over an fd of the CLI opened in the host namespace.
+    fd = os.environ.get("PXV_CLI_FD")
+    return ("/proc/self/fd/" + fd, (int(fd),)) if fd else (CLI, ())
 def cli(*args):
-    r = subprocess.run([CLI, "--password-stdin"] + list(args), input=PW,
+    exe, fds = cli_exe()
+    r = subprocess.run([exe, "--password-stdin"] + list(args), input=PW, pass_fds=fds,
                        capture_output=True)
     text = (r.stderr + r.stdout).decode(errors="replace").strip().splitlines()
     return r.returncode, r.stdout.decode(errors="replace"), (text[-1] if text else "")
@@ -2548,9 +2628,14 @@ def ui_pid():
     return subprocess.run(["systemctl", "show", "-p", "MainPID", "--value",
                            "pyxis-ui.service"], capture_output=True,
                           text=True).stdout.strip()
+# The UI's mount namespace, as the pyxis user. The UI's namespace is noexec
+# outside cage, /opt/pyxis and /usr/lib (H6), so the program is opened in the
+# host namespace first and run from that fd (fexecve: the noexec check is the
+# host mount's). The UI itself has no such fds. No nsenter/runuser: they
+# would have to be exec'd inside the namespace.
+UI_ENTER = """__UI_ENTER__"""
 def as_ui(args):
-    # The UI's mount namespace, as the pyxis user.
-    return ["nsenter", "-t", ui_pid(), "-m", "runuser", "-u", "pyxis", "--"] + args
+    return ["python3", "-c", UI_ENTER, ui_pid(), shutil.which(args[0]) or args[0]] + args[1:]
 def device(uuid):
     for d in call({"op": "devices_list"}).get("devices", []):
         if d.get("uuid") == uuid:
@@ -2931,9 +3016,12 @@ def vault_extras(repo: str) -> tuple[tuple[str, bytes], ...]:
     with open(cli, "rb") as f:
         binary = f.read()
     common = VAULT_COMMON_PY.replace("__PASSWORD__", VAULT_PASSWORD)
+
+    def script(body: str) -> bytes:
+        return (common + body).replace("__UI_ENTER__", UI_ENTER_PY).encode()
     return (("pyxis-cli", binary),
-            ("pxv-vault.py", (common + VAULT_PY).encode()),
-            ("pxv-vw.py", (common + VAULT_WORK_PY).encode()))
+            ("pxv-vault.py", script(VAULT_PY)),
+            ("pxv-vw.py", script(VAULT_WORK_PY)))
 
 
 def make_vault_stick(path: str, fs: str, uuid: str) -> None:
@@ -3866,6 +3954,22 @@ def eval_hardening(report: Report, kv: dict[str, str], running: list[str]) -> No
                cgs != "none" and all(c.split("=")[0] == "/system.slice/pyxis-ui.service"
                                      for c in cgs.split(",")),
                f"cgroups: {cgs}")
+
+    group = "stack"
+    ex = dict(e.split("=", 1) for e in kv.get("ui_exec", "").split(",") if "=" in e)
+    report.add(group, "the UI may run cage (control)", "H6",
+               ex.get("/usr/bin/cage") == "ran", f"cage: {ex.get('/usr/bin/cage', '?')}")
+    shipped = ("/usr/bin/true", "/usr/bin/bash", "/usr/bin/python3")
+    report.add(group, "the UI cannot run other shipped programs", "H6",
+               all(ex.get(p) == "denied" for p in shipped),
+               ", ".join(f"{p}: {ex.get(p, '?')}" for p in shipped))
+    dropped = ("/dev/shm/pxv-h6", "/run/pyxis-ui/pxv-h6", "/run/pyxis/scratch/pxv-h6",
+               "/tmp/pxv-h6", "/var/tmp/pxv-h6")
+    report.add(group, "the UI cannot run a program it wrote", "H6",
+               all(ex.get(p) in ("denied", "nowrite") for p in dropped)
+               and any(ex.get(p) == "denied" for p in dropped),
+               ", ".join(f"{p}: {ex.get(p, '?')}" for p in dropped)
+               + (f"; {kv.get('ui_exec')}" if "setup" in ex else ""))
 
     group = "sysd"
     report.add(group, "sysd answers root (control)", "H2",

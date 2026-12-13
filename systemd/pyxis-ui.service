@@ -32,8 +32,9 @@ Group=pyxis
 # the card node itself when the GPU has no render node (virtio-gpu without
 # 3D, simpledrm), and playback opens ALSA (PipeWire is not used).
 # DevicePolicy= below still limits both to DRM and ALSA. XDG_RUNTIME_DIR is
-# set on the command line to the RuntimeDirectory below (/run/user is
-# masked by ProtectHome=yes).
+# the RuntimeDirectory below (/run/user is masked by ProtectHome=yes); with
+# no PAM session nothing overrides Environment= any more, so no `env`
+# wrapper is needed.
 #
 # GLYCIN_DISABLE_SANDBOX: gdk-pixbuf decodes every image (GTK's theme icons
 # included) through glycin, which by default runs its decoder under bwrap in
@@ -62,8 +63,8 @@ TTYVTDisallocate=yes
 RuntimeDirectory=pyxis-ui
 RuntimeDirectoryMode=0700
 Environment=GLYCIN_DISABLE_SANDBOX=i-know-the-risks MESA_SHADER_CACHE_DISABLE=true
-Environment=LIBSEAT_BACKEND=seatd
-ExecStart=/usr/bin/env XDG_RUNTIME_DIR=/run/pyxis-ui /usr/bin/cage -- /opt/pyxis/pyxis
+Environment=LIBSEAT_BACKEND=seatd XDG_RUNTIME_DIR=/run/pyxis-ui
+ExecStart=/usr/bin/cage -- /opt/pyxis/pyxis
 
 # M7: the kiosk comes back whatever ended it (the panic lock stops and starts
 # it explicitly, which Restart= does not affect).
@@ -102,6 +103,16 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 # LAW-02.3) and the vault directory exposures sysd makes (LAW-03.4). sysd
 # creates /run/pyxis/vaults before this unit starts (its RuntimeDirectory=).
 ReadWritePaths=/run/pyxis/scratch /run/pyxis/vaults
+
+# H6: nothing is executable except cage, the app and shared libraries
+# (/usr/lib also holds the dynamic loader, Mesa drivers and glycin's image
+# loaders). The writable paths (/dev/shm, /run/pyxis-ui, scratch, vaults)
+# and every other binary in the image (bash, python, coreutils) are noexec
+# for the UI, so a compromised app cannot run a dropped or shipped program.
+# `/` alone reached neither /dev/shm nor the RuntimeDirectory, and `/dev`
+# did not reach /dev/shm (gate H6), so every writable mount is named.
+NoExecPaths=/ /dev /dev/shm /run /tmp /var/tmp /run/pyxis-ui
+ExecPaths=/usr/bin/cage /opt/pyxis /usr/lib
 
 # B7: no capabilities at all (an empty assignment is the empty set). `pyxis`
 # is non-root and starts without any, so this only closes the door for good.
