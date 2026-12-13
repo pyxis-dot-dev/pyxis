@@ -342,6 +342,7 @@ impl Daemon {
     async fn vault_expose(
         &self,
         device: String,
+        uuid: String,
         directory: String,
         create: bool,
     ) -> Result<Response> {
@@ -355,6 +356,7 @@ impl Daemon {
         };
         let (exposed, tracked, mut active) = match exposure::expose(
             device,
+            uuid,
             directory,
             create,
             &guard,
@@ -619,11 +621,12 @@ impl Daemon {
             }
             Request::VaultExpose {
                 device,
+                uuid,
                 directory,
                 create,
             } => {
                 let _serialized = self.shared.mounts.lock().await;
-                self.vault_expose(device, directory, create).await
+                self.vault_expose(device, uuid, directory, create).await
             }
             Request::VaultRelease { uuid } => {
                 let _serialized = self.shared.mounts.lock().await;
@@ -1108,6 +1111,7 @@ mod tests {
         let response = daemon
             .dispatch(Request::VaultExpose {
                 device: "/dev/sda1".to_owned(),
+                uuid: "1234-ABCD".to_owned(),
                 directory: "Vault".to_owned(),
                 create: true,
             })

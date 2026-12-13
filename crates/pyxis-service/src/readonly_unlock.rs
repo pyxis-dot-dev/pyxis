@@ -49,7 +49,13 @@ impl AppService {
                 pyxis_core::kdf::available_memory_kib(),
             )?;
         }
-        let pending_kf = guard(&self.pending_keyfile).clone().map(|(_, d)| d);
+        let pending_kf = guard(&self.pending_keyfile)
+            .clone()
+            .map(|(_, d)| d)
+            .or_else(|| {
+                self.current_session()
+                    .and_then(|s| s.current_keyfile_digest())
+            });
         let key = vault::unlock_with_keyfile(&header, password.as_bytes(), pending_kf.as_deref())
             .map_err(AppError::of)?;
         let keyfile_digest = if header.requires_keyfile() {
@@ -166,5 +172,65 @@ mod tests {
             .ok();
         svc.lock();
         assert!(svc.verified_source().is_none());
+    }
+
+    #[test]
+    fn verify_password_readonly_while_degraded_session_open_leaves_session_intact() {
+        use pyxis_core::container::{Container, SuperblockHealth};
+        use pyxis_core::vault::Algorithm;
+
+        let tmp = TempDir::new().unwrap();
+        let rw = tmp.path().join("rw");
+        let ro = tmp.path().join("ro");
+        fs::create_dir(&rw).unwrap();
+        fs::create_dir(&ro).unwrap();
+
+        let pw = "correct horse battery";
+        {
+            let (_h, _k, lock, mut c) =
+                Container::create_for_tests(&rw, pw.as_bytes(), Algorithm::DEFAULT, 1024, 16)
+                    .unwrap();
+            c.add(&lock, "kept.txt", b"safe-bytes").unwrap();
+        }
+        // Corrupt superblock slot 0 so opening `rw` yields a Degraded read-only session.
+        let ctr_path = rw.join(store::CONTAINER_FILE);
+        let mut ctr = fs::read(&ctr_path).unwrap();
+        ctr[40] ^= 0xff;
+        fs::write(&ctr_path, ctr).unwrap();
+        for name in [store::HEADER_FILE, store::CONTAINER_FILE] {
+            fs::copy(rw.join(name), ro.join(name)).unwrap();
+        }
+
+        let svc = AppService::new(crate::HostProviders::default());
+        svc.set_pending_folder(ro.clone()).unwrap();
+        svc.verify_password_readonly(Zeroizing::new(pw.into()))
+            .unwrap();
+        svc.unlock_verified(rw.clone()).unwrap();
+        let session = svc.current_session().expect("degraded session open");
+        assert_eq!(session.container_health(), Some(SuperblockHealth::Degraded));
+        assert!(session.is_read_only());
+
+        // Wrong password check against the read-only copy must fail without
+        // disturbing the open degraded session.
+        svc.set_pending_folder(ro.clone()).unwrap();
+        assert!(
+            svc.verify_password_readonly(Zeroizing::new("wrong password!".into()))
+                .is_err()
+        );
+        svc.forget_verified();
+        let still_open = svc.current_session().expect("session still open");
+        assert!(still_open.is_read_only());
+        assert_eq!(still_open.entry_list().unwrap().entries.len(), 1);
+        assert_eq!(svc.verified_source(), None);
+
+        // Right password check + forget_verified also leaves the open session intact.
+        svc.set_pending_folder(ro).unwrap();
+        svc.verify_password_readonly(Zeroizing::new(pw.into()))
+            .unwrap();
+        svc.forget_verified();
+        assert!(svc.verified_source().is_none());
+        let still_open = svc.current_session().expect("session still open");
+        assert_eq!(still_open.entry_list().unwrap().entries[0].name, "kept.txt");
+        svc.lock();
     }
 }

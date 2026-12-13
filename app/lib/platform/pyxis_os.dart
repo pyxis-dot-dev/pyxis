@@ -70,6 +70,12 @@ class SysdError implements Exception {
   String toString() => message;
 }
 
+/// Signature matching [sysdCall], injectable in tests.
+typedef SysdCaller = Future<Map<String, dynamic>> Function(
+  Map<String, Object?> request, {
+  Duration timeout,
+});
+
 /// One request to pyxis-sysd, one reply. Throws [SysdError] on an error
 /// reply and on anything malformed; a socket error propagates as is.
 Future<Map<String, dynamic>> sysdCall(

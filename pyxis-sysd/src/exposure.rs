@@ -207,11 +207,19 @@ struct Plan {
 
 /// Validate the request and the volume. Touches no mount point: they may
 /// still be mounts (a read-only mount, or a live exposure).
-fn plan_blocking(requested: &str, directory: &str) -> Result<Plan> {
+fn plan_blocking(requested: &str, expected_uuid: &str, directory: &str) -> Result<Plan> {
     if !valid_vault_directory(directory) {
         return Err(Error::invalid("invalid vault directory name"));
     }
     let volume = validate_volume(requested)?;
+    // From here on everything uses the by-diskseq path of this validated
+    // volume, so a stick swapped after this check is a different device.
+    if volume.uuid != expected_uuid {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "the device holds another volume than the one asked for",
+        ));
+    }
     let (fstype, extra) =
         rw_filesystem_policy(&volume.filesystem, volume.group).ok_or(Error::new(
             ErrorCode::Unsupported,
@@ -554,6 +562,7 @@ where
 /// cleanup succeeds or the caller tracks/releases the returned exposure).
 pub(crate) async fn expose(
     requested: String,
+    expected_uuid: String,
     directory: String,
     create: bool,
     session: &SessionGuard,
@@ -561,7 +570,7 @@ pub(crate) async fn expose(
 ) -> std::result::Result<(VaultExposure, TrackedVolume, ActiveExposure), ExposeError> {
     let plan = {
         let directory = directory.clone();
-        tokio::task::spawn_blocking(move || plan_blocking(&requested, &directory))
+        tokio::task::spawn_blocking(move || plan_blocking(&requested, &expected_uuid, &directory))
             .await
             .map_err(|_| ExposeError::Failed(Error::io("vault exposure task failed")))?
             .map_err(ExposeError::Failed)?

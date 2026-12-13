@@ -180,6 +180,13 @@ pub fn read_header_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
     use std::io::Read;
     let named =
         |e: io::Error| io::Error::new(e.kind(), format!("couldn't read {}: {e}", path.display()));
+    let meta = fs::symlink_metadata(path).map_err(named)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(StoreError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        )));
+    }
     let file = File::open(path).map_err(named)?;
     let limit = vault::MAX_HEADER_LEN as u64;
     if file.metadata().map_err(named)?.len() > limit {
@@ -492,6 +499,28 @@ mod tests {
             std::os::unix::fs::symlink(&target, &link).unwrap();
             assert!(create_new_file(&link).is_err(), "must not follow symlink");
             assert_eq!(fs::read(&target).unwrap(), b"keep");
+
+            // read_header_bytes must reject symlinks and FIFOs before opening.
+            let hdr_link = dir.join("hdr-link.pxh");
+            std::os::unix::fs::symlink(&target, &hdr_link).unwrap();
+            assert!(matches!(
+                read_header_bytes(&hdr_link),
+                Err(StoreError::Io(ref e)) if e.kind() == ErrorKind::InvalidInput
+            ));
+
+            let hdr_fifo = dir.join("hdr-fifo.pxh");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &hdr_fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_bits_truncate(0o600),
+                0,
+            )
+            .unwrap();
+            assert!(matches!(
+                read_header_bytes(&hdr_fifo),
+                Err(StoreError::Io(ref e)) if e.kind() == ErrorKind::InvalidInput
+            ));
         }
         let _ = fs::remove_dir_all(&dir);
     }

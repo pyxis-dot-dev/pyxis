@@ -1,7 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:pyxis/platform/pyxis_os.dart';
+
+/// Fixed mount root where `pyxis-sysd` mounts removable volumes read-only
+/// (`LAW-03.3`).
+const String kPyxisOsMountsRoot = '/run/pyxis/mounts';
+
+/// Default Linux mount table path inspected by [listMountedVolumes].
+const String kProcMountinfoPath = '/proc/self/mountinfo';
 
 /// pyxisOS (F9): finding vaults on USB sticks through pyxis-sysd.
 ///
@@ -154,13 +162,123 @@ Future<List<PyxisOsVolume>> findVolumes({
   }
 }
 
-/// Folders directly under the volume root that hold a regular vault.pxh.
+bool _isOctalDigit(int byte) => byte >= 0x30 && byte <= 0x37;
+
+String _unescapeMountinfoField(String raw) {
+  if (!raw.contains(r'\')) return raw;
+  final rawBytes = utf8.encode(raw);
+  final out = <int>[];
+  var i = 0;
+  while (i < rawBytes.length) {
+    if (rawBytes[i] == 0x5C &&
+        i + 3 < rawBytes.length &&
+        _isOctalDigit(rawBytes[i + 1]) &&
+        _isOctalDigit(rawBytes[i + 2]) &&
+        _isOctalDigit(rawBytes[i + 3])) {
+      final value =
+          ((rawBytes[i + 1] - 0x30) << 6) |
+          ((rawBytes[i + 2] - 0x30) << 3) |
+          (rawBytes[i + 3] - 0x30);
+      out.add(value & 0xFF);
+      i += 4;
+    } else {
+      out.add(rawBytes[i]);
+      i++;
+    }
+  }
+  return utf8.decode(out, allowMalformed: true);
+}
+
+/// Parses Linux `/proc/self/mountinfo` into a map from unescaped mount point
+/// path (field 5) to filesystem type (first field after the `" - "` separator).
+/// When multiple mounts share a mount point, the last (topmost) entry wins.
+Map<String, String> parseMountinfo(String content) {
+  final mounts = <String, String>{};
+  for (final rawLine in const LineSplitter().convert(content)) {
+    final line = rawLine.trim();
+    if (line.isEmpty) continue;
+    final fields = line.split(' ');
+    if (fields.length < 10) continue;
+    final sepIndex = fields.indexOf('-', 6);
+    if (sepIndex < 6 || sepIndex + 1 >= fields.length) continue;
+    final mountPoint = _unescapeMountinfoField(fields[4]);
+    final fsType = _unescapeMountinfoField(fields[sepIndex + 1]);
+    if (mountPoint.isNotEmpty && fsType.isNotEmpty) {
+      mounts[mountPoint] = fsType;
+    }
+  }
+  return mounts;
+}
+
+/// Lists removable volumes currently reported by `pyxis-sysd` (`devices_list`)
+/// that have an active mount entry in [mountinfoPath] (default
+/// `/proc/self/mountinfo`) at exactly `<mountRoot>/<uuid>` with an allowlisted
+/// filesystem (`vfat`/`exfat` for writable targets; `ext4` read-only source).
+/// Pure read-only inspection: never calls `device_mount` and never writes
+/// audit log lines in `pyxis-sysd`.
+Future<List<PyxisOsVolume>> listMountedVolumes({
+  SysdCaller? call,
+  String mountRoot = kPyxisOsMountsRoot,
+  String mountinfoPath = kProcMountinfoPath,
+}) async {
+  final activeMounts = parseMountinfo(await File(mountinfoPath).readAsString());
+  final normalizedRoot = mountRoot.endsWith('/')
+      ? mountRoot.substring(0, mountRoot.length - 1)
+      : mountRoot;
+  final invoke = call ?? sysdCall;
+  final reply = await invoke({'op': 'devices_list'});
+  final devices = reply['devices'];
+  if (devices is! List) return const [];
+  final volumes = <PyxisOsVolume>[];
+  for (final d in devices) {
+    if (d is! Map<String, dynamic>) continue;
+    final device = d['device'];
+    final uuid = d['uuid'];
+    final fs = d['filesystem'];
+    if (device is! String || uuid is! String || uuid.isEmpty) continue;
+    if (uuid == '.' ||
+        uuid == '..' ||
+        uuid.contains('/') ||
+        uuid.contains(r'\')) {
+      continue;
+    }
+    final mountPath = '$normalizedRoot/$uuid';
+    final mountedFs = activeMounts[mountPath];
+    if (mountedFs == null ||
+        (mountedFs != 'vfat' && mountedFs != 'exfat' && mountedFs != 'ext4')) {
+      continue;
+    }
+    if (fs is String && fs.isNotEmpty && fs != mountedFs) {
+      continue;
+    }
+    final type = await FileSystemEntity.type(mountPath, followLinks: false);
+    if (type != FileSystemEntityType.directory) continue;
+    volumes.add(
+      PyxisOsVolume(
+        device: device,
+        uuid: uuid,
+        filesystem: mountedFs,
+        vaults: await _vaultFolders(
+          device,
+          uuid,
+          mountedFs,
+          mountRoot: normalizedRoot,
+        ),
+      ),
+    );
+  }
+  return volumes;
+}
+
+/// Folders directly under the volume root that hold regular `vault.pxh` and
+/// `vault.pxc` files (never following symlinks).
 Future<List<PyxisOsVault>> _vaultFolders(
   String device,
   String uuid,
-  String filesystem,
-) async {
-  final root = Directory('/run/pyxis/mounts/$uuid');
+  String filesystem, {
+  String mountRoot = kPyxisOsMountsRoot,
+}) async {
+  final root = Directory('$mountRoot/$uuid');
   final found = <PyxisOsVault>[];
   try {
     await for (final entry in root.list(followLinks: false)) {
@@ -170,11 +288,17 @@ Future<List<PyxisOsVault>> _vaultFolders(
           .lastOrNull;
       if (name == null || name.startsWith('.')) continue;
       final header = File('${entry.path}/vault.pxh');
-      final type = await FileSystemEntity.type(
+      final headerType = await FileSystemEntity.type(
         header.path,
         followLinks: false,
       );
-      if (type != FileSystemEntityType.file) continue;
+      if (headerType != FileSystemEntityType.file) continue;
+      final container = File('${entry.path}/vault.pxc');
+      final containerType = await FileSystemEntity.type(
+        container.path,
+        followLinks: false,
+      );
+      if (containerType != FileSystemEntityType.file) continue;
       found.add(
         PyxisOsVault(
           device: device,
@@ -225,6 +349,7 @@ Future<String> exposeVault(PyxisOsVault vault, {bool create = false}) async {
   final reply = await sysdCall({
     'op': 'vault_expose',
     'device': vault.device,
+    'uuid': vault.uuid,
     'directory': vault.directory,
     'create': create,
   }, timeout: const Duration(seconds: 60));

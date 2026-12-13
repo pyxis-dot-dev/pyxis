@@ -2657,9 +2657,13 @@ CONDS = {
     "open": lambda st, a: st["exposed"] == "yes" and st["lock"] == "held",
     "panic": lambda st, a: "panic_lock:ok" in a and st["exposed"] == "no",
     "saved": lambda st, a: "phrase_save:ok" in a,
+    "recovered_b": lambda st, a: (a.count("vault_expose:ok") >= 2
+                                  and "vault_release:ok" in a
+                                  and "device_mount:ok" in a
+                                  and st["exposed"] == "yes" and st["lock"] == "held"),
     "recovered": lambda st, a: ("vault_release:ok" in a
                                 and "vault_expose:ok" in a[a.index("vault_release:ok"):]
-                                and st["exposed"] == "yes"),
+                                and st["exposed"] == "yes" and st["lock"] == "held"),
     "none": lambda st, a: False,
 }
 op = sys.argv[1]
@@ -2754,8 +2758,12 @@ elif op == "recfiles":
             return "+".join(sorted(os.listdir(path))) or "empty"
         except OSError as e:
             return "error-" + type(e).__name__
+    other = ""
+    if len(sys.argv) > 4:
+        other = ";source_exposed=" + (
+            "yes" if os.path.ismount("/run/pyxis/vaults/" + sys.argv[4]) else "no")
     kv(sys.argv[2], "exposed=" + names("/run/pyxis/vaults/" + sys.argv[3])
-       + ";volume=" + names("/run/pyxis/mounts/" + sys.argv[3]))
+       + ";volume=" + names("/run/pyxis/mounts/" + sys.argv[3]) + other)
 elif op == "importcheck":
     # Names in the imported folder, and whether both ciphertext files are
     # byte-identical to the source vault (Vault/ on the phrase stick).
@@ -2781,8 +2789,13 @@ elif op == "emptydir":
     devs = call({"op": "devices_list"}).get("devices", [])
     hit = [d for d in devs if d.get("uuid") == "__UUID__"]
     out = []
+    # The volume named must be the one on the device (a swapped stick is
+    # refused before anything is written or made writable).
+    r = (call({"op": "vault_expose", "device": hit[0]["device"], "uuid": "0000-0000",
+               "directory": "PxvWrong", "create": True}) if hit else {})
+    out.append(str(r.get("result", "missing")) + "/" + str(r.get("code", "")))
     for _ in range(2):
-        r = (call({"op": "vault_expose", "device": hit[0]["device"],
+        r = (call({"op": "vault_expose", "device": hit[0]["device"], "uuid": "__UUID__",
                    "directory": "PxvEmpty", "create": True}) if hit else {})
         out.append(str(r.get("result", "missing")) + "/" + str(r.get("code", "")))
         r = call({"op": "vault_release", "uuid": "__UUID__"})
@@ -2871,7 +2884,8 @@ elif op == "expose":
     call({"op": "session_unlock"})
     devs = call({"op": "devices_list"}).get("devices", [])
     hit = [d for d in devs if d.get("uuid") == "__UUID__"]
-    r = (call({"op": "vault_expose", "device": hit[0]["device"], "directory": "Vault"})
+    r = (call({"op": "vault_expose", "device": hit[0]["device"], "uuid": "__UUID__",
+               "directory": "Vault"})
          if hit else {})
     kv("phrase_expose", str(r.get("result", "missing")) + ":" + str(r.get("mount_point", "")))
 elif op == "save":
@@ -2950,6 +2964,7 @@ python3 /run/pxv-phrase.py lock
 python3 /run/pxv-phrase.py mount phrase_mount2
 python3 /run/pxv-phrase.py show phrase_show_saved Vault
 python3 /run/pxv-phrase.py exists phrase_emptydir_after PxvEmpty
+python3 /run/pxv-phrase.py exists phrase_wrong_after PxvWrong
 python3 /run/pxv-phrase.py eject phrase_eject
 echo PXV_PHRASE2A_DONE
 """
@@ -2982,12 +2997,14 @@ PHRASE_KV = (
     "phrase_release", "phrase_save_released", "phrase_lock", "phrase_mount2",
     "phrase_show_saved", "phrase_mount_empty", "phrase_emptydir",
     "phrase_blkro_mounted", "phrase_blkro_exposed", "phrase_blkro_released",
-    "phrase_emptydir_after", "phrase_eject", "ui_boot_medium", "ui_other_sticks", "ui_cursor", "ui_listed", "ui_allow",
+    "phrase_emptydir_after", "phrase_wrong_after", "phrase_eject", "ui_boot_medium", "ui_other_sticks", "ui_cursor", "ui_listed", "ui_allow",
     "ui_phrase", "ui_wrong", "ui_open", "ui_saved", "ui_saved_show", "ui_panic",
     "ui_imp_prep",
     "ui_imp_listed", "ui_imp_screen", "ui_import", "ui_imp_files", "ui_imp_panic",
     "ui_rec_prep", "ui_rec_listed", "ui_rec_phrase", "ui_rec_open", "ui_rec_done",
-    "ui_rec_files", "ui_rec_reopened", "ui_rec_panic", "phrase_mount3", "tpm_extend_7", "phrase_show_after_pcr7", "blob2", "phrase_pcr11_before",
+    "ui_rec_files", "ui_rec_reopened", "ui_rec_panic",
+    "ui_recb_prep", "ui_recb_prept", "ui_recb_listed", "ui_recb_phrase", "ui_recb_open", "ui_recb_done",
+    "ui_recb_files", "ui_recb_reopened", "ui_recb_panic", "phrase_mount3", "tpm_extend_7", "phrase_show_after_pcr7", "blob2", "phrase_pcr11_before",
     "tpm_extend_11", "phrase_pcr11_after",
 )
 
@@ -3109,7 +3126,7 @@ def _sha256(path: str) -> str:
         return hashlib.sha256(f.read()).hexdigest()
 
 
-def make_recover_stick(path: str) -> dict[str, str]:
+def make_recover_stick(path: str, uuid: str = RECOVER_UUID) -> dict[str, str]:
     """F8: a FAT stick whose Vault/ is degraded the way a crash leaves it: the
     older superblock copy torn, the newer one (with both files) intact. Returns
     the SHA-256 of vault.pxh and vault.pxc as copied onto the stick."""
@@ -3147,7 +3164,7 @@ def make_recover_stick(path: str) -> dict[str, str]:
         die_env("F8: could not make a degraded vault that still lists both files")
     with open(path, "wb") as f:
         f.truncate(64 * 1024 * 1024)
-    subprocess.run(["mkfs.vfat", "-i", RECOVER_UUID.replace("-", ""), "-n",
+    subprocess.run(["mkfs.vfat", "-i", uuid.replace("-", ""), "-n",
                     "PXRECOVER", path], check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["mmd", "-i", path, "::" + RECOVER_DIR], check=True)
     header = os.path.join(vdir, "vault.pxh")
@@ -3156,23 +3173,51 @@ def make_recover_stick(path: str) -> dict[str, str]:
     return {"vault.pxh": _sha256(header), "vault.pxc": _sha256(container)}
 
 
-def check_recover_stick(path: str, before: dict[str, str], kv: dict[str, str]) -> None:
-    """F8, on the host after unplugging: the new folder's files, a full
-    `pyxis check` and listing of the recovered vault, and the original's
-    hashes. Adds rec_host_* keys."""
+def check_recover_stick(path: str, before: dict[str, str], kv: dict[str, str],
+                        target: str = "", prefix: str = "rec_host") -> None:
+    """F8, on the host after unplugging: the new folder's files (on `target`,
+    default the same stick), a full `pyxis check` and listing of the
+    recovered vault, and the original's hashes. Adds <prefix>_* keys."""
+    target = target or path
     out = os.path.join(os.path.dirname(path), "recover-out")
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
     new = os.path.join(out, "new")
-    r = subprocess.run(["mcopy", "-s", "-i", path, "::" + RECOVER_NEW_DIR, new],
+    r = subprocess.run(["mcopy", "-s", "-i", target, "::" + RECOVER_NEW_DIR, new],
                        capture_output=True, text=True)
     names = sorted(os.listdir(new)) if r.returncode == 0 and os.path.isdir(new) else []
-    kv["rec_host_names"] = "+".join(names) or "missing"
+    kv[prefix + "_names"] = "+".join(names) or "missing"
     check = _recover_cli("check", new) if names else None
-    kv["rec_host_check"] = ("missing" if check is None else
-                            "ok" if check.returncode == 0 and "degraded" not in check.stdout
-                            else f"rc{check.returncode}")
-    kv["rec_host_list"] = "+".join(_recover_list(new)) if names else "missing"
+    kv[prefix + "_check"] = ("missing" if check is None else
+                             "ok" if check.returncode == 0 and "degraded" not in check.stdout
+                             else f"rc{check.returncode}")
+    kv[prefix + "_list"] = "+".join(_recover_list(new)) if names else "missing"
+    exported = os.path.join(out, "exported")
+    os.makedirs(exported)
+    differs = []
+    for name, data in RECOVER_FILES.items():
+        ok = bool(names) and _recover_cli("export", new, name, exported).returncode == 0
+        try:
+            with open(os.path.join(exported, name), "rb") as f:
+                ok = ok and f.read() == data
+        except OSError:
+            ok = False
+        if not ok:
+            differs.append(name)
+    kv[prefix + "_content"] = "same" if not differs else "differs:" + ",".join(differs)
+    header = os.path.join(new, "vault.pxh")
+    kv[prefix + "_fresh"] = ("yes" if os.path.isfile(header)
+                             and _sha256(header) != before["vault.pxh"] else "no")
+    r = subprocess.run(["mdir", "-b", "-i", path, "::" + RECOVER_DIR],
+                       capture_output=True, text=True)
+    kv[prefix + "_orig_names"] = "+".join(sorted(
+        line.rstrip("/").rsplit("/", 1)[-1] for line in r.stdout.splitlines()
+        if line.strip())) or "none"
+    # Top-level entries on the source stick: B must create nothing there.
+    r = subprocess.run(["mdir", "-b", "-i", path, "::"], capture_output=True, text=True)
+    kv[prefix + "_source_dirs"] = "+".join(sorted(
+        line.rstrip("/").rsplit("/", 1)[-1] for line in r.stdout.splitlines()
+        if line.strip())) or "none"
     orig = os.path.join(out, "orig")
     os.makedirs(orig)
     same = True
@@ -3181,7 +3226,7 @@ def check_recover_stick(path: str, before: dict[str, str], kv: dict[str, str]) -
         r = subprocess.run(["mcopy", "-i", path, f"::{RECOVER_DIR}/{name}", dst],
                            capture_output=True)
         same = same and r.returncode == 0 and _sha256(dst) == digest
-    kv["rec_host_orig"] = "same" if same else "changed"
+    kv[prefix + "_orig"] = "same" if same else "changed"
     shutil.rmtree(out, ignore_errors=True)
 
 
@@ -3229,7 +3274,16 @@ def run_recover_flow(vm: "VM", kv: dict[str, str], artifacts: str,
     shot("R5")
     step(f"{py} recfiles ui_rec_files {RECOVER_UUID}", "R6", 60)
     press("ret")
-    step(f"{py} uiwait ui_rec_reopened open 60 {RECOVER_UUID}", "R7", 90)
+    time.sleep(3)
+    press("ctrl", "k")
+    time.sleep(2)
+    type_text("phrase")
+    time.sleep(2)
+    press("ret")
+    time.sleep(3)
+    type_text(UI_SAVED_PHRASE)
+    press("ret")
+    step(f"{py} uiwait ui_rec_reopened saved 60 {RECOVER_UUID}", "R7", 90)
     shot("R7")
     press("ctrl", "alt", "esc")
     step(f"{py} uiwait ui_rec_panic panic 60 {RECOVER_UUID}", "R8", 90)
@@ -3240,6 +3294,93 @@ def run_recover_flow(vm: "VM", kv: dict[str, str], artifacts: str,
     except QmpError as e:
         log(f"  recover stick removal: {e}")
     check_recover_stick(stick, before, kv)
+    run_recover_b_flow(vm, kv, artifacts, step, press, type_text, shot, wait_drawn)
+
+
+RECOVER_B_UUID = "C4C4-0004"
+RECOVER_TARGET_UUID = "C4C4-0005"
+
+
+def run_recover_b_flow(vm: "VM", kv: dict[str, str], artifacts: str,
+                       step, press, type_text, shot, wait_drawn) -> None:
+    """F8 option B: a fresh degraded stick and an empty FAT stick, both
+    mounted read-only. Keys: Enter opens the vault, password, Enter; Enter on
+    "Recover this vault…"; Shift+Tab to "Recover onto", Enter, Down, Enter
+    picks the second stick; Tab, password, Enter; Enter on the summary.
+    Adds ui_recb_* and recb_host_* keys."""
+    py = "python3 /run/pxv-phrase.py"
+    src = os.path.join(artifacts, "recover-b-stick.img")
+    dst = os.path.join(artifacts, "recover-target.img")
+    before = make_recover_stick(src, RECOVER_B_UUID)
+    with open(dst, "wb") as f:
+        f.truncate(64 * 1024 * 1024)
+    subprocess.run(["mkfs.vfat", "-i", RECOVER_TARGET_UUID.replace("-", ""), "-n",
+                    "PXTARGET", dst], check=True, stdout=subprocess.DEVNULL)
+    for node, dev, serial, image in (("pxrecb", "pxrecbdev", "pxvrecb", src),
+                                     ("pxrect", "pxrectdev", "pxvrect", dst)):
+        vm.qmp.command("blockdev-add", **{
+            "node-name": node, "driver": "raw", "read-only": False,
+            "file": {"driver": "file", "filename": image, "read-only": False}})
+        vm.qmp.command("device_add", driver="usb-storage", bus="xhci.0",
+                       drive=node, id=dev, serial=serial, removable=True)
+    step(f"{py} preprecover ui_recb_prep {RECOVER_B_UUID} pxvrecb; "
+         f"{py} preprecover ui_recb_prept {RECOVER_TARGET_UUID} pxvrect; "
+         f"{py} cursor; systemctl restart pyxis-ui.service", "B0", 200)
+    wait_drawn()
+    step(f"{py} uiwait ui_recb_listed listed 60 {RECOVER_B_UUID}", "B1", 90)
+    time.sleep(3)
+    shot("B1")
+    press("ret")
+    step(f"{py} uiwait ui_recb_phrase phrase 60 {RECOVER_B_UUID}", "B2", 90)
+    time.sleep(3)
+    type_text(UI_VAULT_PASSWORD)
+    press("ret")
+    step(f"{py} uiwait ui_recb_open open 120 {RECOVER_B_UUID}", "B3", 150)
+    time.sleep(3)
+    shot("B3")
+    press("ret")
+    time.sleep(3)
+    shot("B4")
+    press("shift", "tab")
+    time.sleep(1)
+    press("ret")
+    time.sleep(2)
+    shot("B5")
+    press("down")
+    time.sleep(1)
+    press("ret")
+    time.sleep(2)
+    shot("B6")
+    press("tab")
+    time.sleep(1)
+    type_text(UI_VAULT_PASSWORD)
+    press("ret")
+    step(f"{py} uiwait ui_recb_done recovered_b 180 {RECOVER_TARGET_UUID}", "B7", 210)
+    time.sleep(3)
+    shot("B7")
+    step(f"{py} recfiles ui_recb_files {RECOVER_TARGET_UUID} {RECOVER_B_UUID}", "B8", 60)
+    press("ret")
+    time.sleep(3)
+    press("ctrl", "k")
+    time.sleep(2)
+    type_text("phrase")
+    time.sleep(2)
+    press("ret")
+    time.sleep(3)
+    type_text(UI_SAVED_PHRASE)
+    press("ret")
+    step(f"{py} uiwait ui_recb_reopened saved 60 {RECOVER_TARGET_UUID}", "B9", 90)
+    shot("B9")
+    press("ctrl", "alt", "esc")
+    step(f"{py} uiwait ui_recb_panic panic 60 {RECOVER_TARGET_UUID}", "B10", 90)
+    for node, dev in (("pxrecb", "pxrecbdev"), ("pxrect", "pxrectdev")):
+        try:
+            vm.qmp.command("device_del", id=dev)
+            time.sleep(2)
+            vm.qmp.command("blockdev-del", **{"node-name": node})
+        except QmpError as e:
+            log(f"  recover-B stick removal: {e}")
+    check_recover_stick(src, before, kv, target=dst, prefix="recb_host")
 
 
 def run_ui_flow(vm: "VM", kv: dict[str, str], artifacts: str = "") -> None:
@@ -3836,8 +3977,8 @@ def expose(uuid, directory, create):
     dev = device(uuid)
     if dev is None:
         return {"result": "not_listed"}
-    return call({"op": "vault_expose", "device": dev, "directory": directory,
-                 "create": create})
+    return call({"op": "vault_expose", "device": dev, "uuid": uuid,
+                 "directory": directory, "create": create})
 def mounts():
     out = {}
     for line in open("/proc/self/mountinfo"):
@@ -4063,7 +4204,8 @@ elif op == "after":
     kv(key + "_old_alive", "%d/%d" % (len(alive), len(snap["pids"])))
     kv(key + "_left", len(exposure_mounts()) + len(active_units()))
     kv(key + "_locked", res(call({"op": "vault_expose", "device": "/dev/pxv-none",
-                                  "directory": "Vault", "create": False})))
+                                  "uuid": "0000-0000", "directory": "Vault",
+                                  "create": False})))
     kv(key + "_other", usb_state(other_serial))
     kv(key + "_scratch", len(os.listdir("/run/pyxis/scratch")))
     kv(key + "_ui", subprocess.run(["systemctl", "is-active", "pyxis-ui.service"],
@@ -4797,11 +4939,18 @@ def eval_ui_flow(report: Report, kv: dict[str, str]) -> None:
                f"{kv.get('phrase_blkro_released', '?')}")
     report.add(group, "an empty folder sysd created is removed when the exposure "
                       "ends, so the name can be created again", "F7",
-               kv.get("phrase_emptydir") == "vault_exposed/+ok+vault_exposed/+ok"
+               kv.get("phrase_emptydir", "").endswith(
+                   "+vault_exposed/+ok+vault_exposed/+ok")
                and kv.get("phrase_emptydir_after") == "absent",
                f"expose/release twice: {kv.get('phrase_emptydir', '?')}, "
                f"mount={kv.get('phrase_mount_empty', '?')}, "
                f"after remount: {kv.get('phrase_emptydir_after', '?')}")
+    report.add(group, "vault_expose names the volume: sysd refuses a device that "
+                      "holds another one, before anything is written", "F8",
+               kv.get("phrase_emptydir", "").startswith("error/conflict+")
+               and kv.get("phrase_wrong_after") == "absent",
+               f"wrong uuid: {kv.get('phrase_emptydir', '?').split('+')[0]}, "
+               f"folder after remount: {kv.get('phrase_wrong_after', '?')}")
 
     # F7: import the vault to an empty second stick.
     report.add(group, "import: both sticks mounted read-only and the UI restarted "
@@ -4871,25 +5020,101 @@ def eval_ui_flow(report: Report, kv: dict[str, str]) -> None:
                and volume == {RECOVER_DIR, RECOVER_NEW_DIR.replace(" ", "_")},
                kv.get("ui_rec_files", "?"))
     host_names = set(kv.get("rec_host_names", "").split("+"))
-    report.add(group, "recover: the new vault passes `pyxis check` and holds every "
-                      "file; the original's ciphertext is byte-for-byte unchanged",
-               "F8",
+    report.add(group, "recover: the new vault (fresh header) passes `pyxis check` "
+                      "and every file exports byte for byte; the original folder is "
+                      "unchanged, with nothing added", "F8",
                {"vault.pxh", "vault.pxc"} <= host_names
-               <= {"vault.pxh", "vault.pxc", ".pyxis.lock"}
+               <= {"vault.pxh", "vault.pxc", ".pyxis.lock", "pyxisos-phrase"}
                and kv.get("rec_host_check") == "ok"
                and kv.get("rec_host_list") == "+".join(sorted(RECOVER_FILES))
-               and kv.get("rec_host_orig") == "same",
+               and kv.get("rec_host_content") == "same"
+               and kv.get("rec_host_fresh") == "yes"
+               and kv.get("rec_host_orig") == "same"
+               and set(kv.get("rec_host_orig_names", "").split("+"))
+               <= {"vault.pxh", "vault.pxc", ".pyxis.lock"},
                f"names={kv.get('rec_host_names', '?')}, "
                f"check={kv.get('rec_host_check', '?')}, "
                f"list={kv.get('rec_host_list', '?')}, "
-               f"original={kv.get('rec_host_orig', '?')}")
-    report.add(group, "recover: Enter on the summary opens the recovered vault",
+               f"content={kv.get('rec_host_content', '?')}, "
+               f"fresh header={kv.get('rec_host_fresh', '?')}, "
+               f"original={kv.get('rec_host_orig', '?')} "
+               f"({kv.get('rec_host_orig_names', '?')})")
+    report.add(group, "recover: Enter on the summary returns to the recovered "
+                      "vault (Ctrl+K saves a phrase for it through sysd)",
                "F8", _ui_step(kv, "ui_rec_reopened")[0].get("met") == "yes",
                kv.get("ui_rec_reopened", "?"))
     st, audit = _ui_step(kv, "ui_rec_panic")
     report.add(group, "recover: Ctrl+Alt+Escape ends the recovered vault's exposure",
                "LAW-05.3", st.get("met") == "yes" and st.get("exposed") == "no",
                kv.get("ui_rec_panic", "?"))
+
+    # F8 option B: recover onto a second stick.
+    report.add(group, "recover onto another stick: the degraded stick and an empty "
+                      "stick are mounted read-only and the vault opens (control)",
+               "F8",
+               kv.get("ui_recb_prep") == "ok+mounted"
+               and kv.get("ui_recb_prept") == "ok+mounted"
+               and _ui_step(kv, "ui_recb_listed")[0].get("met") == "yes"
+               and _ui_step(kv, "ui_recb_open")[0].get("met") == "yes",
+               f"prep={kv.get('ui_recb_prep', '?')}/{kv.get('ui_recb_prept', '?')}, "
+               f"listed={kv.get('ui_recb_listed', '?')}, "
+               f"open={kv.get('ui_recb_open', '?')}")
+    st, audit = _ui_step(kv, "ui_recb_done")
+    seq = [a for a in audit if a.split(":")[0] in (
+        "session_unlock", "session_lock", "vault_expose", "vault_release",
+        "device_mount", "panic_lock")]
+    # From the unlock on (the start screen's own device_mount calls come first).
+    seq = seq[seq.index("session_unlock:ok"):] if "session_unlock:ok" in seq else seq
+    report.add(group, "recover onto another stick: Shift+Tab, Enter, Down, Enter "
+                      "picks it; sysd releases the damaged stick and mounts it "
+                      "read-only again before exposing a new folder on the other "
+                      "stick, with no lock or panic", "F8",
+               st.get("met") == "yes"
+               and seq == ["session_unlock:ok", "vault_expose:ok",
+                           "vault_release:ok", "device_mount:ok",
+                           "vault_expose:ok"],
+               kv.get("ui_recb_done", "?"))
+    files = dict(e.split("=", 1) for e in kv.get("ui_recb_files", "").split(";")
+                 if "=" in e)
+    exposed = set(files.get("exposed", "").split("+"))
+    report.add(group, "recover onto another stick: only its new folder is exposed, "
+                      "holding only the vault files; the damaged stick is no longer "
+                      "exposed", "F8",
+               {"vault.pxh", "vault.pxc"} <= exposed
+               <= {"vault.pxh", "vault.pxc", ".pyxis.lock"}
+               and files.get("volume") == RECOVER_NEW_DIR.replace(" ", "_")
+               and files.get("source_exposed") == "no",
+               kv.get("ui_recb_files", "?"))
+    host_names = set(kv.get("recb_host_names", "").split("+"))
+    report.add(group, "recover onto another stick: the new vault passes `pyxis "
+                      "check` with every file; the damaged stick holds only its "
+                      "original folder, byte-for-byte unchanged", "F8",
+               {"vault.pxh", "vault.pxc"} <= host_names
+               <= {"vault.pxh", "vault.pxc", ".pyxis.lock", "pyxisos-phrase"}
+               and kv.get("recb_host_check") == "ok"
+               and kv.get("recb_host_list") == "+".join(sorted(RECOVER_FILES))
+               and kv.get("recb_host_content") == "same"
+               and kv.get("recb_host_fresh") == "yes"
+               and kv.get("recb_host_orig") == "same"
+               and set(kv.get("recb_host_orig_names", "").split("+"))
+               <= {"vault.pxh", "vault.pxc", ".pyxis.lock"}
+               and kv.get("recb_host_source_dirs") == RECOVER_DIR,
+               f"names={kv.get('recb_host_names', '?')}, "
+               f"check={kv.get('recb_host_check', '?')}, "
+               f"list={kv.get('recb_host_list', '?')}, "
+               f"content={kv.get('recb_host_content', '?')}, "
+               f"fresh header={kv.get('recb_host_fresh', '?')}, "
+               f"original={kv.get('recb_host_orig', '?')} "
+               f"({kv.get('recb_host_orig_names', '?')}), "
+               f"source stick={kv.get('recb_host_source_dirs', '?')}")
+    report.add(group, "recover onto another stick: Enter on the summary returns to "
+                      "it (Ctrl+K saves a phrase); Ctrl+Alt+Escape ends its exposure",
+               "F8",
+               _ui_step(kv, "ui_recb_reopened")[0].get("met") == "yes"
+               and _ui_step(kv, "ui_recb_panic")[0].get("met") == "yes"
+               and _ui_step(kv, "ui_recb_panic")[0].get("exposed") == "no",
+               f"reopened={kv.get('ui_recb_reopened', '?')}, "
+               f"panic={kv.get('ui_recb_panic', '?')}")
 
 
 def eval_phrase_tests(report: Report, kv: dict[str, str], expected_pcr11: bytes) -> None:

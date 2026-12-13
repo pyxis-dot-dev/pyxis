@@ -952,11 +952,18 @@ impl AppService {
         }
         for entry in std::fs::read_dir(&dest).map_err(AppError::of)? {
             let entry = entry.map_err(AppError::of)?;
-            if entry.file_name() != store::LOCK_FILE {
-                return Err(AppError::of(ContainerError::InvalidInput(
-                    "the recovery destination is not empty; a recovered container is only written to an empty folder and never overwrites an existing vault",
-                )));
+            if entry.file_name() == store::LOCK_FILE {
+                let lock_meta = std::fs::symlink_metadata(entry.path()).map_err(AppError::of)?;
+                if lock_meta.file_type().is_symlink() || !lock_meta.file_type().is_file() {
+                    return Err(AppError::of(ContainerError::InvalidInput(
+                        "the recovery destination contains an invalid .pyxis.lock entry",
+                    )));
+                }
+                continue;
             }
+            return Err(AppError::of(ContainerError::InvalidInput(
+                "the recovery destination is not empty; a recovered container is only written to an empty folder and never overwrites an existing vault",
+            )));
         }
 
         let header = store::read_header(&source).map_err(AppError::of)?;
@@ -1687,5 +1694,45 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code, "already-exists");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recover_container_into_dir_refuses_symlinked_lock_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let pw = "source-secret-pw";
+        {
+            let (_h, _k, lock, mut c) =
+                Container::create_for_tests(&src, pw.as_bytes(), Algorithm::DEFAULT, 1024, 16)
+                    .unwrap();
+            c.add(&lock, "kept.txt", b"hello").unwrap();
+        }
+        let outside = tmp.path().join("outside-file");
+        std::fs::write(&outside, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join(store::LOCK_FILE)).unwrap();
+
+        let svc = AppService::new(crate::HostProviders::default());
+        let err = svc
+            .recover_container_into_dir(
+                src.display().to_string(),
+                dest.display().to_string(),
+                Zeroizing::new(pw.into()),
+                Zeroizing::new(pw.into()),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "invalid-input", "{err:?}");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(dest.join(store::LOCK_FILE))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }

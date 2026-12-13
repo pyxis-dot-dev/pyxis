@@ -94,6 +94,7 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
         ? await widget.loadVolumes(wait: Duration.zero)
         : const <PyxisOsVolume>[];
     if (!mounted) return;
+    widget.controller.osVolumes = volumes;
     setState(() {
       _sticks = sticks;
       _volumes = volumes;
@@ -106,6 +107,7 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
     final volumes = await widget.loadVolumes(known: known);
     final sticks = await widget.loadSticks();
     if (!mounted) return;
+    widget.controller.osVolumes = volumes;
     setState(() {
       _sticks = sticks;
       _volumes = volumes;

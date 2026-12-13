@@ -71,6 +71,7 @@ class _VaultShellState extends State<VaultShell> {
   final FocusNode _rootFocus = FocusNode(debugLabel: 'VaultShell');
   final FocusNode _recoverFocus = FocusNode(debugLabel: 'Recover this vault');
   bool _recoverOffered = false;
+  bool _pendingRootFocus = false;
 
   /// Decided once, when the shell first builds: Flutter re-runs a Focus's
   /// autofocus when the flag later turns on, and that would pull the focus
@@ -351,6 +352,7 @@ class _VaultShellState extends State<VaultShell> {
     final readOnly = app.vaultInfo?.readOnly ?? false;
     final isDegraded =
         readOnly && (app.vaultInfo?.warning?.isNotEmpty ?? false);
+    final isCurrentRoute = ModalRoute.of(context)?.isCurrent ?? true;
     final offersRecover = _offersOsRecover;
     if (offersRecover != _recoverOffered) {
       _recoverOffered = offersRecover;
@@ -358,6 +360,7 @@ class _VaultShellState extends State<VaultShell> {
       // its root focus) was already showing another vault. Only while this
       // screen is on top: never pull the focus from a screen above it.
       if (offersRecover) {
+        _pendingRootFocus = false;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted &&
               (ModalRoute.of(context)?.isCurrent ?? true) &&
@@ -365,7 +368,20 @@ class _VaultShellState extends State<VaultShell> {
             _recoverFocus.requestFocus();
           }
         });
+      } else {
+        _pendingRootFocus = true;
       }
+    }
+    if (_pendingRootFocus && isCurrentRoute && !offersRecover) {
+      _pendingRootFocus = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            (ModalRoute.of(context)?.isCurrent ?? true) &&
+            !_rootFocus.hasFocus &&
+            !_offersOsRecover) {
+          _rootFocus.requestFocus();
+        }
+      });
     }
     final crumbs = breadcrumbsOf(browser.currentFolder);
     final rawVaultPath = app.pendingFolder?.path ?? 'Vault';
@@ -623,7 +639,12 @@ class _VaultShellState extends State<VaultShell> {
                                         ).then((_) {
                                           // The recovered vault has no
                                           // banner button to return to.
-                                          if (mounted && !_offersOsRecover) {
+                                          if (!mounted || !context.mounted) {
+                                            return;
+                                          }
+                                          if ((ModalRoute.of(context)?.isCurrent ??
+                                                  true) &&
+                                              !_offersOsRecover) {
                                             _rootFocus.requestFocus();
                                           }
                                         }),
