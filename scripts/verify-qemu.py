@@ -2594,7 +2594,18 @@ def call(req):
 def kv(key, value):
     print("PXV_KV " + key + "=" + str(value).replace(" ", "_"))
 op = sys.argv[1]
-if op == "status":
+if op == "eject":
+    try:
+        r = call({"op": "device_eject", "uuid": sys.argv[3]})
+    except OSError as e:
+        r = {"result": "oserror:" + type(e).__name__}
+    kv(sys.argv[2], str(r.get("result")) + ":" + str(r.get("code", r.get("unmounted", "")))
+       + ":" + str(r.get("usb_blocked", "")))
+elif op == "allowed":
+    devs = call({"op": "usb_storage_list"}).get("devices", [])
+    hit = [d for d in devs if d.get("serial") == "pxvfs"]
+    kv(sys.argv[2], ("allowed" if hit[0].get("allowed") else "blocked") if hit else "missing")
+elif op == "status":
     try:
         kv(sys.argv[2], call({"op": "boot_status"}).get("result", "missing"))
     except OSError as e:
@@ -2727,6 +2738,19 @@ __FSPY__PXVFS
 python3 /run/pxv-fs.py allow
 udevadm wait --timeout=30 /dev/disk/by-uuid/__EXT4__ >/dev/null 2>&1
 udevadm settle --timeout=30
+python3 /run/pxv-fs.py mount eject_mount __EXT4__
+EINV=$(systemctl show -p InvocationID --value pyxis-ui.service):$(systemctl show -p NRestarts --value pyxis-sysd.service)
+python3 /run/pxv-fs.py allowed eject_allowed_before
+python3 /run/pxv-fs.py eject eject_first __EXT4__
+echo PXV_KV eject_units=$(systemctl list-units --plain --no-legend --state=active 'run-pyxis-mounts-*.mount' | cut -d' ' -f1 | tr '\n' ',')
+echo PXV_KV eject_mounted=$(findmnt -rn -o TARGET /run/pyxis/mounts/__EXT4__ 2>/dev/null | wc -l)
+python3 /run/pxv-fs.py allowed eject_allowed_after
+python3 /run/pxv-fs.py eject eject_second __EXT4__
+python3 /run/pxv-fs.py eject eject_bad ../etc
+echo PXV_KV eject_same=$([ "$(systemctl show -p InvocationID --value pyxis-ui.service):$(systemctl show -p NRestarts --value pyxis-sysd.service)" = "$EINV" ] && echo yes || echo no)
+python3 /run/pxv-fs.py allow
+udevadm wait --timeout=30 /dev/disk/by-uuid/__EXT4__ >/dev/null 2>&1
+udevadm settle --timeout=30
 python3 /run/pxv-fs.py mount crash_mount __EXT4__
 echo PXV_KV crash_units_before=$(systemctl list-units --plain --no-legend --state=active 'run-pyxis-mounts-*.mount' | cut -d' ' -f1 | tr '\n' ',')
 INV=$(systemctl show -p InvocationID --value pyxis-ui.service)
@@ -2747,7 +2771,9 @@ python3 /run/pxv-fs.py status crash_status
 echo PXV_CRASH_DONE
 """
 CRASH_DONE = re.compile(rb"[\r\n]PXV_CRASH_DONE")
-CRASH_KV = ("crash_mount", "crash_units_before", "crash_before", "crash_after",
+CRASH_KV = ("eject_mount", "eject_allowed_before", "eject_first", "eject_units",
+            "eject_mounted", "eject_allowed_after", "eject_second", "eject_bad",
+            "eject_same", "crash_mount", "crash_units_before", "crash_before", "crash_after",
             "crash_units_after", "crash_recovered", "crash_status")
 
 
@@ -2774,6 +2800,24 @@ def eval_sysd_crash(report: Report, kv: dict[str, str], ran: bool) -> None:
         report.add(group, "sysd crash steps completed (harness check)", "M6", False,
                    "see logs/probe-serial.log for PXV_CRASH")
         return
+    report.add(group, "eject: a stick is mounted and allowed first (control)", "M8",
+               kv.get("eject_mount") == "mounted:ext4"
+               and kv.get("eject_allowed_before") == "allowed",
+               f"mount={kv.get('eject_mount', '?')}, usbguard={kv.get('eject_allowed_before', '?')}")
+    report.add(group, "eject unmounts the volume and blocks the stick again", "M8",
+               kv.get("eject_first") == "ejected:True:True"
+               and kv.get("eject_units", "x") == "" and kv.get("eject_mounted") == "0"
+               and kv.get("eject_allowed_after") == "blocked",
+               f"reply={kv.get('eject_first', '?')}, active mounts="
+               f"{kv.get('eject_units', '?') or 'none'}, findmnt={kv.get('eject_mounted', '?')}, "
+               f"usbguard={kv.get('eject_allowed_after', '?')}")
+    report.add(group, "a second eject is a no-op; a bad volume id is refused", "M8",
+               kv.get("eject_second") == "ejected:False:False"
+               and kv.get("eject_bad", "").startswith("error:invalid_request"),
+               f"second={kv.get('eject_second', '?')}, bad={kv.get('eject_bad', '?')}")
+    report.add(group, "eject is not a panic lock (UI and sysd untouched)", "M8",
+               kv.get("eject_same") == "yes", f"same InvocationID/NRestarts: "
+               f"{kv.get('eject_same', '?')}")
     before = [u for u in kv.get("crash_units_before", "").split(",") if u]
     report.add(group, "a stick is mounted through sysd before the crash (control)",
                "M6", kv.get("crash_mount") == "mounted:ext4" and len(before) == 1,

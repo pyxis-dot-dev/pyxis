@@ -15,6 +15,7 @@ const SYSTEMD_SERVICE: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER_INTERFACE: &str = "org.freedesktop.systemd1.Manager";
 const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
+const MOUNT_INTERFACE: &str = "org.freedesktop.systemd1.Mount";
 const JOB_INTERFACE: &str = "org.freedesktop.systemd1.Job";
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const LOGIND_SERVICE: &str = "org.freedesktop.login1";
@@ -143,6 +144,28 @@ impl Systemd {
             "failed" => UnitState::Failed,
             _ => UnitState::Other,
         })
+    }
+
+    /// The `What` property of a loaded `.mount` unit (`None` if unloaded or empty).
+    pub(crate) async fn mount_what(&self, unit: &str) -> Result<Option<String>> {
+        let manager = self.manager().await?;
+        let path: zbus::Result<OwnedObjectPath> = manager.call("GetUnit", &(unit,)).await;
+        let Ok(path) = path else {
+            return Ok(None);
+        };
+        let properties = self.properties(&path).await?;
+        let value: OwnedVariant = properties
+            .call("Get", &(MOUNT_INTERFACE, "What"))
+            .await
+            .map_err(|_| Error::dbus("cannot read mount source"))?;
+        let what: &str = (&*value)
+            .try_into()
+            .map_err(|_| Error::dbus("unexpected mount source type"))?;
+        if what.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(what.to_owned()))
+        }
     }
 
     async fn job_call(&self, method: &str, unit: &str, limit: Duration) -> Result<UnitState> {

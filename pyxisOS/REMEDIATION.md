@@ -781,13 +781,40 @@ and the QEMU gate stops masking them.
   **Gate (probe):** all of those units report `masked`; no `agetty` or
   `login` process runs; NAutoVTs is 0; the hostname is right; root's password
   is locked in the running root.
-- [ ] **M8. Mount handling gaps.** Unmount/eject API; no stale UUID directories
+- [~] **M8. Mount handling gaps.** Unmount/eject API; no stale UUID directories
   (`devices.rs:257-262`); a timeout on hostile slow devices; `BLKROSET` before a
   read-only mount; `norecovery` for ext4; identify devices by `diskseq`, not the
   attacker-chosen UUID. Mostly solved by C1's transient units.
   **Partly done with C1:** diskseq identity, 30 s timeout, ext4 `norecovery`,
   filesystem allowlist, stale mount-point directories are reused. Still open:
   unmount/eject IPC, `BLKROSET` before mounting.
+  **Eject done 2026-12-13** (delegate, Antigravity Gemini 4 Neon, reviewed
+  here). `{"op":"device_eject","uuid":...}`, allowed locked or unlocked:
+  - refused (`conflict`) while a LAW-03.4 exposure is active on the volume;
+  - the UUID only names the unit: the mount's `What=` (or, after a release,
+    the `by-diskseq` path sysd recorded itself) is re-validated against the
+    live device (removable, not an OS-image partition, diskseq and UUID
+    match) before anything is stopped. PID1 reports an active mount's
+    `What=` as the kernel node (`mount(8)` resolves the `by-diskseq` link),
+    so sysd maps a direct `/dev` block device back to its `by-diskseq` path
+    through sysfs; anything else is refused. The first gate run caught this
+    (every eject returned `conflict`); the sibling-mount check had the same
+    blind spot and uses the same mapping;
+  - stops the read-only mount through PID1, removes the empty mount point,
+    and blocks the stick in usbguard again, unless another mount on the
+    same disk or USB device is still active; a changed usbguard id is
+    refused;
+  - idempotent: a second eject returns `unmounted: false, usb_blocked: false`.
+  Added here: mount, eject, expose and release run one at a time (a `mounts`
+  lock; panic lock does not wait on it), so an eject cannot stop the
+  read-only mount an exposure of the same volume is being built on.
+  *Gate (lifecycle, second probe boot):* eject unmounts and re-blocks the
+  stick, a second eject is a no-op, `../etc` is refused, and UI and sysd
+  keep their InvocationID and restart count. Commit gate 217 passed, 0 failed.
+  *Still open:* `BLKROSET`. It needs an ioctl, which `#![forbid(unsafe_code)]`
+  rules out in sysd, and it must be cleared again for a LAW-03.4 read-write
+  exposure. The read-only mount options already keep vfat/exfat from
+  writing and ext4 is mounted `norecovery`.
 - [x] **F3. Scratch directory is `/run/pyxis/scratch` on pyxisOS** with no
   fallback (LAW-02.3): `crates/pyxis-service/src/archive/mod.rs:677-683`.
   **Done 2026-12-12.** The changes come from a delegate (Antigravity, Gemini 4
