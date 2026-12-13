@@ -506,7 +506,7 @@ and the QEMU gate stops masking them.
   fail everywhere else tried (the read-only rest of the volume with
   `EROFS`, staging, `/run/pyxis`, `/run/pyxis/vaults`, `/run`, `/var/lib`,
   `/etc`); the one file written lands in the vault directory on the stick.
-- [~] **F6. LAW-07.4 combined gate checks:** Vault Law 13 crash tests on a real
+- [x] **F6. LAW-07.4 combined gate checks:** Vault Law 13 crash tests on a real
   vault exposure for every allowlisted filesystem (power cut and device removal
   mid-write); panic-lock postconditions checked from the host namespace; UI-uid
   negative tests (no `AF_INET`, no writes outside scratch and vaults, no
@@ -528,6 +528,19 @@ and the QEMU gate stops masking them.
   committed file is present and byte-identical, every finished removal
   stuck, nothing appears that was never added. Panic-lock postconditions
   from the host namespace: see F4. Commit gate 136 passed, 0 failed.
+  **`AF_INET` and `/dev/rfkill` UI tests done 2026-12-12** (possible since M1
+  keeps the UI in its unit). A runtime drop-in adds
+  `ExecStartPost=-/usr/bin/python3 /run/pxv-sbx.py` to `pyxis-ui.service` for
+  one restart. Every `Exec*=` line runs under the unit's full sandbox:
+  seccomp, address families, device cgroup, namespaces. The drop-in also adds
+  `ExecPaths=/usr/bin` so python3 may run (H6), and changes nothing else; it
+  is removed and the UI restarted.
+
+  Inside the sandbox, as `pyxis` in `/system.slice/pyxis-ui.service`:
+  - `AF_INET` and `AF_INET6` give `EAFNOSUPPORT`;
+  - opening `/dev/rfkill` for reading gives `EPERM` from the device cgroup.
+
+  The same script as `pyxis` outside the unit opens all three (control).
 - [ ] **F7. Import a vault from another removable medium** (from F1, decided
   2026-12-12 with the shared stick): ciphertext copy into the exposed vault
   directory. Not from the PC's internal disks (owner, 2026-12-12).
@@ -755,8 +768,18 @@ and the QEMU gate stops masking them.
   strictest value; it now flags only the `~` forms. Caveat (M1): pam_systemd
   moves the UI processes out of the unit's cgroup, so its device filter does
   not follow them until M1 is fixed. Commit gate 142/0.
-- [ ] **B8.** QEMU gate: boot through firmware → UKI (C2); USB disk (C3); run
+- [x] **B8.** QEMU gate: boot through firmware → UKI (C2); USB disk (C3); run
   probes as the `pyxis` uid too (F6).
+  **Done 2026-12-12.**
+  - Firmware → signed UKI from disk: the Secure Boot boots (test 8).
+  - USB disk: the probe boots from a USB stick, then detaches it (test 9).
+  - As the `pyxis` uid:
+    - the UI namespace write probes (F6);
+    - the exec probes (H6);
+    - the probes inside the UI unit's own sandbox (F6: `AF_INET`,
+      `/dev/rfkill`);
+    - `/dev/rfkill` outside it (H3);
+    - the sysd peer check (H2).
 
 ## Later
 
