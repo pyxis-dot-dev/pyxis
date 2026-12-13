@@ -199,11 +199,31 @@ fn is_removable(device: &ValidatedDevice) -> bool {
         || device.properties.usb
 }
 
+/// True if sysfs shows any child directory with a `partition` file, matching
+/// `systemd/initrd/pyxis-toram` (fallback when udev's `ID_PART_TABLE_TYPE` is
+/// absent or not yet populated).
+fn sysfs_has_child_partition(sysfs_path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(sysfs_path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry.path().join("partition").is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// A whole disk with a partition table is used only through its partitions.
 /// A filesystem signature on it is a hybrid image header (the El Torito ISO
 /// that systemd-repart writes over the pyxisOS stick), not a medium.
 fn is_partitioned_whole_disk(device: &ValidatedDevice) -> bool {
-    device.properties.partition_table && !device.sysfs_path.join("partition").exists()
+    if device.sysfs_path.join("partition").exists() {
+        return false;
+    }
+    device.properties.partition_table || sysfs_has_child_partition(&device.sysfs_path)
 }
 
 fn is_os_image_partition(properties: &UdevProperties) -> bool {
@@ -358,9 +378,17 @@ fn parse_boot_medium_record(text: &str) -> Option<UsbIdentity> {
     })
 }
 
-/// Lowercase hex, non-empty, at most 126 bytes (the USB string limit).
+/// Maximum hex-encoded USB serial length: a USB string descriptor holds up to
+/// 126 UTF-16 code units, which encode to at most 378 UTF-8 bytes (756 hex
+/// characters).
+const MAX_USB_SERIAL_HEX_LEN: usize = 378 * 2;
+/// Maximum byte length of `/run/pyxis-toram/boot-medium` (port + id + 756 hex
+/// serial + whitespace/newline).
+const MAX_BOOT_MEDIUM_RECORD_BYTES: usize = 1024;
+
+/// Lowercase hex, non-empty, at most 378 bytes (756 hex characters).
 fn decode_lower_hex(text: &str) -> Option<Vec<u8>> {
-    if text.is_empty() || !text.len().is_multiple_of(2) || text.len() > 252 {
+    if text.is_empty() || !text.len().is_multiple_of(2) || text.len() > MAX_USB_SERIAL_HEX_LEN {
         return None;
     }
     let digit = |byte: u8| match byte {
@@ -382,7 +410,7 @@ fn decode_lower_hex(text: &str) -> Option<Vec<u8>> {
 /// starts, so its partitions can no longer be inspected here.
 fn recorded_boot_medium_blocking() -> Option<UsbIdentity> {
     let text = fs::read_to_string(BOOT_MEDIUM_RECORD).ok()?;
-    if text.len() > 512 {
+    if text.len() > MAX_BOOT_MEDIUM_RECORD_BYTES {
         return None;
     }
     let recorded = parse_boot_medium_record(&text)?;
@@ -430,10 +458,21 @@ fn detect_boot_media_blocking() -> HashSet<UsbIdentity> {
     media
 }
 
-fn writable_removable_volumes_blocking() -> Vec<String> {
-    let Ok(entries) = fs::read_dir(DEV_ROOT) else {
-        return Vec::new();
-    };
+/// Virtual or non-disk block device names excluded from `BLKROSET` recovery,
+/// matching `mkosi/mkosi.extra/etc/udev/rules.d/80-pyxisos-block-ro.rules`.
+fn is_excluded_block_name(name: &str) -> bool {
+    const PREFIXES: [&str; 7] = ["loop", "ram", "dm-", "zram", "sr", "fd", "nbd"];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// True when sysfs explicitly reports `size == 0` (e.g. an empty card-reader
+/// slot or unattached device).
+fn sysfs_device_has_zero_size(sysfs_path: &Path) -> bool {
+    read_sysfs_number(&sysfs_path.join("size")).is_ok_and(|sectors| sectors == 0)
+}
+
+fn writable_removable_volumes_blocking() -> Result<Vec<String>> {
+    let entries = fs::read_dir(DEV_ROOT).map_err(|_| Error::io("cannot list block devices"))?;
     let mut whats = Vec::new();
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|kind| kind.is_block_device()) {
@@ -442,7 +481,7 @@ fn writable_removable_volumes_blocking() -> Vec<String> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !valid_component(&name, 255) {
+        if !valid_component(&name, 255) || is_excluded_block_name(&name) {
             continue;
         }
         let Ok(requested) = entry.path().into_os_string().into_string() else {
@@ -454,6 +493,7 @@ fn writable_removable_volumes_blocking() -> Vec<String> {
         if !is_removable(&device)
             || is_partitioned_whole_disk(&device)
             || is_os_image_partition(&device.properties)
+            || sysfs_device_has_zero_size(&device.sysfs_path)
         {
             continue;
         }
@@ -471,16 +511,16 @@ fn writable_removable_volumes_blocking() -> Vec<String> {
             whats.push(what);
         }
     }
-    whats
+    Ok(whats)
 }
 
 /// M8 / M6: the removable volumes whose kernel read-only flag is clear. At
 /// startup no exposure exists, so every one of them is left over from a sysd
 /// that died between clearing the flag and setting it again.
-pub(crate) async fn writable_removable_volumes() -> Vec<String> {
+pub(crate) async fn writable_removable_volumes() -> Result<Vec<String>> {
     tokio::task::spawn_blocking(writable_removable_volumes_blocking)
         .await
-        .unwrap_or_default()
+        .map_err(|_| Error::io("writable block-device scan task failed"))?
 }
 
 /// F9: the USB identities of boot-only pyxisOS media: the one `pyxis-toram`
@@ -1095,14 +1135,37 @@ pub(crate) async fn set_volume_access(
         .await
 }
 
+fn diskseq_is_gone_blocking(what: &str) -> bool {
+    parse_diskseq_what(what).is_some()
+        && matches!(
+            fs::canonicalize(what),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+}
+
+async fn diskseq_is_gone(what: String) -> bool {
+    tokio::task::spawn_blocking(move || diskseq_is_gone_blocking(&what))
+        .await
+        .unwrap_or(false)
+}
+
 /// Restore `BLKROSET` read-only on a removable volume after a mount or
-/// exposure ends (M8). A vanished device (`NotFound` on the `by-diskseq` link)
-/// returns `Ok(())`; any failure on a live device returns `Err`.
+/// exposure ends (M8). A vanished device (`NotFound` on the `by-diskseq` link,
+/// either before or while `blockdev` runs, e.g. after `usb::block_all_storage`
+/// de-authorizes the stick) returns `Ok(())`; any failure on a live device
+/// returns `Err`.
 pub(crate) async fn restore_volume_read_only(systemd: &Systemd, what: &str) -> Result<()> {
-    let Some(target) = revalidate_diskseq_target(what.to_owned()).await? else {
-        return Ok(());
+    let target = match revalidate_diskseq_target(what.to_owned()).await {
+        Ok(Some(target)) => target,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            if diskseq_is_gone(what.to_owned()).await {
+                return Ok(());
+            }
+            return Err(error);
+        }
     };
-    systemd
+    match systemd
         .set_block_access(
             &BlockdevOp {
                 diskseq_what: &target.diskseq_what,
@@ -1112,6 +1175,15 @@ pub(crate) async fn restore_volume_read_only(systemd: &Systemd, what: &str) -> R
             BLOCKDEV_TIMEOUT,
         )
         .await
+    {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if diskseq_is_gone(what.to_owned()).await {
+                return Ok(());
+            }
+            Err(error)
+        }
+    }
 }
 
 fn mount_source_diskseq_blocking(what: &str) -> Option<String> {
@@ -1187,10 +1259,11 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        UdevProperties, UsbIdentity, ValidatedBlockTarget, classify_boot_media, filesystem_policy,
-        inspect_device, is_block_device, is_direct_dev_child, is_mount_point,
-        is_os_image_partition, is_usb_device_port, mount_options, mount_source_diskseq_blocking,
-        parse_boot_medium_record, parse_diskseq_what, remove_empty_dir_if_real,
+        UdevProperties, UsbIdentity, ValidatedBlockTarget, ValidatedDevice, classify_boot_media,
+        filesystem_policy, inspect_device, is_block_device, is_direct_dev_child,
+        is_excluded_block_name, is_mount_point, is_os_image_partition, is_partitioned_whole_disk,
+        is_usb_device_port, mount_options, mount_source_diskseq_blocking, parse_boot_medium_record,
+        parse_diskseq_what, remove_empty_dir_if_real, sysfs_device_has_zero_size,
         usb_identity_from_sysfs, valid_component,
     };
 
@@ -1509,6 +1582,28 @@ mod tests {
             parse_boot_medium_record("3-2.4 abcd:ef01 -\n"),
             Some(identity("3-2.4", "abcd:ef01", ""))
         );
+        // 378-byte ASCII serial (756 hex chars): maximum USB UTF-8 length.
+        let max_ascii = "a".repeat(378);
+        let max_ascii_hex = "61".repeat(378);
+        assert_eq!(
+            parse_boot_medium_record(&format!("1-1 46f4:0001 {max_ascii_hex}\n")),
+            Some(identity("1-1", "46f4:0001", &max_ascii))
+        );
+        // 126 x 3-byte UTF-8 chars = 378 bytes (756 hex chars).
+        let max_utf8 = "€".repeat(126);
+        let max_utf8_hex = "e282ac".repeat(126);
+        assert_eq!(max_utf8.len(), 378);
+        assert_eq!(max_utf8_hex.len(), 756);
+        assert_eq!(
+            parse_boot_medium_record(&format!("1-1 46f4:0001 {max_utf8_hex}\n")),
+            Some(identity("1-1", "46f4:0001", &max_utf8))
+        );
+        // 379-byte serial (758 hex chars) exceeds the cap and is rejected.
+        let over_hex = "61".repeat(379);
+        assert_eq!(
+            parse_boot_medium_record(&format!("1-1 46f4:0001 {over_hex}\n")),
+            None
+        );
         for bad in [
             "",
             "1-1 46f4:0001 -",
@@ -1600,5 +1695,95 @@ mod tests {
                 "{what} -> {dev}"
             );
         }
+    }
+
+    #[test]
+    fn excluded_block_names_match_udev_rule() {
+        for excluded in [
+            "loop0", "loop12", "ram0", "ram1", "dm-0", "dm-4", "zram0", "sr0", "fd0", "nbd0",
+            "nbd0p1",
+        ] {
+            assert!(is_excluded_block_name(excluded), "{excluded}");
+        }
+        for allowed in [
+            "sda",
+            "sda1",
+            "sdb",
+            "mmcblk0",
+            "mmcblk0p1",
+            "nvme0n1",
+            "vda1",
+            "dma0",
+        ] {
+            assert!(!is_excluded_block_name(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn zero_size_sysfs_devices_are_detected() -> Result<(), std::io::Error> {
+        let root = std::env::temp_dir().join(format!(
+            "pyxis-sysd-size-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let zero = root.join("zero");
+        let nonzero = root.join("nonzero");
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&zero)?;
+        std::fs::create_dir_all(&nonzero)?;
+        std::fs::create_dir_all(&missing)?;
+        std::fs::write(zero.join("size"), "0\n")?;
+        std::fs::write(nonzero.join("size"), "2048\n")?;
+
+        assert!(sysfs_device_has_zero_size(&zero));
+        assert!(!sysfs_device_has_zero_size(&nonzero));
+        assert!(!sysfs_device_has_zero_size(&missing));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_whole_disk_detects_sysfs_child_partitions() -> Result<(), std::io::Error> {
+        let root = std::env::temp_dir().join(format!(
+            "pyxis-sysd-part-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let disk = root.join("sda");
+        let part = disk.join("sda1");
+        let non_part_dir = disk.join("queue");
+        std::fs::create_dir_all(&part)?;
+        std::fs::create_dir_all(&non_part_dir)?;
+
+        let make_dev = |sysfs_path: &Path, partition_table: bool| ValidatedDevice {
+            path: std::path::PathBuf::from("/dev/sda"),
+            sysfs_path: sysfs_path.to_path_buf(),
+            properties: UdevProperties {
+                partition_table,
+                ..UdevProperties::default()
+            },
+        };
+
+        // Without ID_PART_TABLE_TYPE and without a child `partition` file: not partitioned.
+        assert!(!is_partitioned_whole_disk(&make_dev(&disk, false)));
+        // With ID_PART_TABLE_TYPE set: partitioned.
+        assert!(is_partitioned_whole_disk(&make_dev(&disk, true)));
+
+        // Adding a child `sda1/partition` marks the whole disk partitioned even
+        // when udev's `ID_PART_TABLE_TYPE` is not set.
+        std::fs::write(part.join("partition"), "1\n")?;
+        assert!(is_partitioned_whole_disk(&make_dev(&disk, false)));
+
+        // The partition itself is never treated as a partitioned whole disk.
+        assert!(!is_partitioned_whole_disk(&make_dev(&part, false)));
+        assert!(!is_partitioned_whole_disk(&make_dev(&part, true)));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }

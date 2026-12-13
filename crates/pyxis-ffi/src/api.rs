@@ -673,6 +673,32 @@ impl PyxisHandle {
             .map_err(Into::into)
     }
 
+    /// Recovers a (possibly read-only) container vault at `source` into an
+    /// existing, empty directory `dest` without writing outside `dest` or
+    /// taking `.pyxis.lock` on `source`. Does not carry over keyfile 2FA,
+    /// recovery key slots, or `pyxisos-phrase/`.
+    pub fn recover_container_into_dir(
+        &self,
+        source: String,
+        dest: String,
+        source_password: String,
+        dest_password: String,
+        include_partial: bool,
+    ) -> Result<FfiSalvageView, FfiError> {
+        let source_password = Zeroizing::new(source_password);
+        let dest_password = Zeroizing::new(dest_password);
+        self.service
+            .recover_container_into_dir(
+                source,
+                dest,
+                source_password,
+                dest_password,
+                include_partial,
+            )
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
     pub fn change_password(
         &self,
         current_password: String,

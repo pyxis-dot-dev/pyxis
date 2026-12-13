@@ -194,6 +194,7 @@ pub(crate) fn unit_name_from_path(path: &str, suffix: &str) -> Result<String> {
     Ok(name)
 }
 
+#[derive(Clone)]
 pub(crate) struct Systemd {
     connection: Connection,
 }

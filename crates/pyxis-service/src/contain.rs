@@ -887,6 +887,121 @@ impl AppService {
         })
     }
 
+    /// Copy every fully authenticated entry from a (possibly read-only) source
+    /// vault directory `source` into an **existing, empty** destination
+    /// directory `dest`, staging all files inside `dest` and never writing
+    /// outside `dest` or inside `source`.
+    ///
+    /// Unlike [`Self::recover_container`], this does not require an open
+    /// session, does not take `.pyxis.lock` on `source`, does not use a folder
+    /// picker, and never creates sibling temporary directories next to `dest`.
+    /// It is designed for pyxisOS where `source` lives on a read-only mount
+    /// (`/run/pyxis/mounts/<uuid>/<dir>`) and `dest` is an exposed empty vault
+    /// directory (`/run/pyxis/vaults/<uuid>`).
+    ///
+    /// If `source` requires keyfile 2FA, stage its digest beforehand via
+    /// [`Self::set_pending_keyfile_path`] (or keep an open session carrying the
+    /// keyfile digest).
+    ///
+    /// The recovered container uses `dest_password` with a fresh master key and
+    /// fresh vault id. **Not carried over:** any keyfile 2FA requirement, any
+    /// Recovery Key slot (Header v3 Key Slot Type 2), and any pyxisOS
+    /// TPM-sealed phrase files (`pyxisos-phrase/`).
+    pub fn recover_container_into_dir(
+        &self,
+        source: String,
+        dest: String,
+        source_password: Zeroizing<String>,
+        dest_password: Zeroizing<String>,
+        include_partial: bool,
+    ) -> Result<SalvageView, AppError> {
+        self.ensure_not_rekeying()?;
+        if !pyxis_core::new_password_ok(dest_password.as_bytes()) {
+            return Err(AppError::of(
+                pyxis_core::vault::VaultError::PasswordTooShort,
+            ));
+        }
+        let source = PathBuf::from(source);
+        let dest = PathBuf::from(dest);
+        self.check_vault_location(&source)?;
+        self.check_vault_location(&dest)?;
+        if dest == source {
+            return Err(AppError::from(
+                "The recovery destination must be a different folder from the source vault.",
+            ));
+        }
+        // Fail fast on an invalid/non-empty destination before running Argon2id.
+        let dest_meta = match std::fs::symlink_metadata(&dest) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AppError::of(ContainerError::InvalidInput(
+                    "the recovery destination directory does not exist",
+                )));
+            }
+            Err(e) => return Err(AppError::of(e)),
+        };
+        if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
+            return Err(AppError::of(ContainerError::InvalidInput(
+                "the recovery destination must be an existing directory",
+            )));
+        }
+        if std::fs::symlink_metadata(dest.join(store::HEADER_FILE)).is_ok()
+            || std::fs::symlink_metadata(dest.join(store::CONTAINER_FILE)).is_ok()
+        {
+            return Err(AppError::of(ContainerError::AlreadyExists));
+        }
+        for entry in std::fs::read_dir(&dest).map_err(AppError::of)? {
+            let entry = entry.map_err(AppError::of)?;
+            if entry.file_name() != store::LOCK_FILE {
+                return Err(AppError::of(ContainerError::InvalidInput(
+                    "the recovery destination is not empty; a recovered container is only written to an empty folder and never overwrites an existing vault",
+                )));
+            }
+        }
+
+        let header = store::read_header(&source).map_err(AppError::of)?;
+        if crate::Platform::CURRENT.checks_unlock_memory() {
+            crate::platform::check_unlock_memory(
+                header.kdf().map_err(AppError::of)?.mem_kib,
+                pyxis_core::kdf::available_memory_kib(),
+            )?;
+        }
+        let keyfile_digest = guard(&self.pending_keyfile)
+            .clone()
+            .map(|(_, d)| d)
+            .or_else(|| {
+                self.current_session()
+                    .and_then(|s| s.current_keyfile_digest())
+            });
+        let cancel = self.reset_cancel();
+        let key = pyxis_core::vault::unlock_with_keyfile(
+            &header,
+            source_password.as_bytes(),
+            keyfile_digest.as_deref(),
+        )
+        .map_err(AppError::of)?;
+
+        let mut progress = |done: u32, total: u32| {
+            self.emit_progress(
+                format!("Recovering… {done}/{total}"),
+                u64::from(done),
+                u64::from(total.max(1)),
+            );
+        };
+        let stop = || cancel.load(Ordering::SeqCst);
+        let report = container::salvage_into_empty_dir(
+            &source,
+            key,
+            &dest,
+            dest_password.as_bytes(),
+            container::SalvageOptions { include_partial },
+            &mut progress,
+            &stop,
+        )
+        .map_err(AppError::of)?;
+        Ok(salvage_view(report))
+    }
+
     /// Scans the open vault for exact byte-for-byte duplicate files using a
     /// streaming ephemeral-keyed HMAC-SHA256 digest (O(1) RAM per file, zero
     /// plaintext on disk, fresh random key per scan wiped on return).
@@ -1427,5 +1542,150 @@ mod tests {
         let ending = svc.begin_end_session();
         ending.finish(&svc, crate::DrainOps::Yes);
         assert_eq!(svc.find_duplicates().unwrap_err().code, "vault-locked");
+    }
+
+    #[test]
+    fn recover_container_into_dir_works_from_readonly_source_without_session() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("ro-source");
+        let vaults_parent = tmp.path().join("vaults-parent");
+        let dest = vaults_parent.join("exposed");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let src_pw = "source-secret-pw";
+        let dest_pw = "recovered-secret-pw";
+        {
+            let (_h, _k, lock, mut c) =
+                Container::create_for_tests(&src, src_pw.as_bytes(), Algorithm::DEFAULT, 1024, 16)
+                    .unwrap();
+            let id = c.add(&lock, "kept.txt", b"hello-from-degraded").unwrap();
+            c.set_thumbnail(&lock, &id, b"\xff\xd8thumb").unwrap();
+            c.add(&lock, "newer.txt", b"lost-in-slot0").unwrap();
+        }
+        // Remove `.pyxis.lock` and corrupt slot 1 (newest superblock after 3
+        // mutations: add -> slot 1, thumb -> slot 0, add -> slot 1) so `src`
+        // is degraded and falls back to slot 0 (which holds `kept.txt`).
+        let _ = std::fs::remove_file(src.join(store::LOCK_FILE));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(src.join(store::CONTAINER_FILE))
+                .unwrap();
+            f.seek(SeekFrom::Start(1024 + 50)).unwrap();
+            let mut b = [0u8; 1];
+            f.read_exact(&mut b).unwrap();
+            b[0] ^= 0xff;
+            f.seek(SeekFrom::Start(1024 + 50)).unwrap();
+            f.write_all(&b).unwrap();
+        }
+
+        // Make `src` and `dest`'s parent read-only on Unix.
+        #[cfg(unix)]
+        struct Guard(Vec<(PathBuf, u32)>);
+        #[cfg(unix)]
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                for (p, m) in self.0.iter().rev() {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(*m));
+                }
+            }
+        }
+        #[cfg(unix)]
+        let _guard = {
+            use std::os::unix::fs::PermissionsExt;
+            let entries = vec![
+                (src.join(store::HEADER_FILE), 0o600),
+                (src.join(store::CONTAINER_FILE), 0o600),
+                (src.clone(), 0o700),
+                (vaults_parent.clone(), 0o700),
+            ];
+            std::fs::set_permissions(
+                src.join(store::HEADER_FILE),
+                std::fs::Permissions::from_mode(0o444),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                src.join(store::CONTAINER_FILE),
+                std::fs::Permissions::from_mode(0o444),
+            )
+            .unwrap();
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o555)).unwrap();
+            std::fs::set_permissions(&vaults_parent, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            Guard(entries)
+        };
+
+        // No open session, no folder picker.
+        let svc = AppService::new(crate::HostProviders::default());
+        assert!(svc.current_session().is_none());
+
+        // Refuses wrong source password.
+        assert!(
+            svc.recover_container_into_dir(
+                src.display().to_string(),
+                dest.display().to_string(),
+                Zeroizing::new("wrong-password".into()),
+                Zeroizing::new(dest_pw.into()),
+                false,
+            )
+            .is_err()
+        );
+        assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
+
+        // Refuses non-empty destination without running salvage.
+        let non_empty = tmp.path().join("non-empty");
+        std::fs::create_dir(&non_empty).unwrap();
+        std::fs::write(non_empty.join("stray.txt"), b"x").unwrap();
+        assert!(
+            svc.recover_container_into_dir(
+                src.display().to_string(),
+                non_empty.display().to_string(),
+                Zeroizing::new(src_pw.into()),
+                Zeroizing::new(dest_pw.into()),
+                false,
+            )
+            .is_err()
+        );
+
+        // Succeeds into the empty directory.
+        let view = svc
+            .recover_container_into_dir(
+                src.display().to_string(),
+                dest.display().to_string(),
+                Zeroizing::new(src_pw.into()),
+                Zeroizing::new(dest_pw.into()),
+                false,
+            )
+            .unwrap();
+        assert_eq!(view.recovered.len(), 1);
+        assert_eq!(view.recovered[0].name, "kept.txt");
+        assert!(!src.join(store::LOCK_FILE).exists());
+
+        // Open the recovered vault via AppService and verify check passes cleanly.
+        svc.set_pending_folder(dest.clone()).unwrap();
+        svc.unlock(Zeroizing::new(dest_pw.into())).unwrap();
+        let check = svc.check_container().unwrap();
+        assert!(check.fully_ok, "{check:?}");
+        let list = svc.current_session().unwrap().entry_list().unwrap();
+        assert_eq!(list.entries.len(), 1);
+        assert_eq!(list.entries[0].name, "kept.txt");
+        svc.lock();
+
+        // Refuses reusing `dest` now that it holds a vault.
+        let err = svc
+            .recover_container_into_dir(
+                src.display().to_string(),
+                dest.display().to_string(),
+                Zeroizing::new(src_pw.into()),
+                Zeroizing::new(dest_pw.into()),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "already-exists");
     }
 }

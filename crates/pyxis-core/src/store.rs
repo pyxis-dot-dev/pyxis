@@ -395,7 +395,7 @@ impl Drop for UnlinkOnDrop {
 
 /// A fresh temp path for writing `final_name` inside `folder`:
 /// `<final_name>.<16 random hex>.pxtmp`.
-fn temp_path_for(folder: &Path, final_name: &str) -> PathBuf {
+pub(crate) fn temp_path_for(folder: &Path, final_name: &str) -> PathBuf {
     let mut random = [0u8; 8];
     OsRng.fill_bytes(&mut random);
     folder.join(format!("{final_name}.{}.pxtmp", to_hex(&random)))

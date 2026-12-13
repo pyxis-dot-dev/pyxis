@@ -21,14 +21,14 @@
 use super::{
     CONTAINER_FILE, Container, ContainerError, ContainerParams, EntryKind, HEADER_FILE, IndexEntry,
     KIND_DATA, KIND_INDEX, KIND_THUMB, LogicalIndex, PageRef, SuperParsed, SuperblockHealth,
-    check_lock, create_inner, data_offset, data_room, decode_index, expected_file_len, index_room,
-    open_page, pages_for_bytes, read_at,
+    check_lock, create_inner, create_staged_container, data_offset, data_room, decode_index,
+    expected_file_len, index_room, open_page, pages_for_bytes, read_at, vault_path_exists,
 };
 use crate::store::{self, VaultLock};
-use crate::vault::{EntryId, VaultKey};
-use crate::{KdfParams, container::capacity_buckets};
+use crate::vault::{EntryId, VaultError, VaultKey};
+use crate::{KdfParams, container::capacity_buckets, new_password_ok};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -141,6 +141,10 @@ pub fn check(
 /// `dest` must not already exist as a vault. The source is never written.
 /// The new container uses `password` (the same password as the source is
 /// fine) and a fresh master key and vault id.
+///
+/// **Not carried over:** any keyfile 2FA requirement, any Recovery Key slot
+/// (Header v3 Key Slot Type 2), and any pyxisOS TPM-sealed phrase files
+/// (`pyxisos-phrase/`). Re-enroll them on the recovered vault if wanted.
 #[allow(clippy::too_many_arguments)]
 pub fn salvage(
     dir: &Path,
@@ -155,6 +159,44 @@ pub fn salvage(
     finish_pending_rekey(dir, lock)?;
     let mut inspector = Inspector::open(dir, key, lock)?;
     inspector.salvage(dest, password, options, progress, should_stop)
+}
+
+/// Copy every fully authenticated entry from `source` into an **existing,
+/// empty** destination directory `dest`, staging all files inside `dest` and
+/// never writing outside `dest` or inside `source`.
+///
+/// Designed for environments such as pyxisOS where:
+/// - `source` lives on a read-only mount (`/run/pyxis/mounts/<uuid>/<dir>`),
+///   so `.pyxis.lock` cannot be created and in-place rekey recovery cannot run;
+/// - `dest` is an already-mounted empty directory (`/run/pyxis/vaults/<uuid>`)
+///   whose parent is not writable and which cannot be replaced by `rename(2)`.
+///
+/// Crash safety: temporary `vault.pxc` and `vault.pxh` files are staged inside
+/// `dest` and `sync_all`'d; `vault.pxc` is renamed into place first and `dest`
+/// is fsynced before `vault.pxh` is renamed into place and `dest` is fsynced
+/// again. A power cut therefore never leaves a `vault.pxh` next to an
+/// incomplete `vault.pxc`. On any error or cancellation, staged temp files are
+/// removed.
+///
+/// The new container uses `password` (the same password as the source is fine)
+/// with a fresh master key and fresh vault id. Plaintext stays strictly in
+/// `Zeroizing` RAM and never touches disk.
+///
+/// **Not carried over:** any keyfile 2FA requirement, any Recovery Key slot
+/// (Header v3 Key Slot Type 2), and any pyxisOS TPM-sealed phrase files
+/// (`pyxisos-phrase/`). Re-enroll them on the recovered vault if wanted.
+#[allow(clippy::too_many_arguments)]
+pub fn salvage_into_empty_dir(
+    source: &Path,
+    key: VaultKey,
+    dest: &Path,
+    password: &[u8],
+    options: SalvageOptions,
+    progress: &mut dyn FnMut(u32, u32),
+    should_stop: &dyn Fn() -> bool,
+) -> Result<SalvageReport, ContainerError> {
+    let mut inspector = Inspector::open_readonly(source, key)?;
+    inspector.salvage_into_empty_dir(dest, password, options, progress, should_stop)
 }
 
 /// If a container rekey crashed mid-way, finish or undo it under the
@@ -182,6 +224,9 @@ impl Container {
     /// Write a new container at `dest` with every fully authenticated
     /// entry from this (possibly degraded) container. The source is not
     /// modified.
+    ///
+    /// Uses `password` with a fresh master key and vault id. **Not carried
+    /// over:** keyfile 2FA, recovery key slot, and `pyxisos-phrase/`.
     pub fn salvage(
         &mut self,
         dest: &Path,
@@ -192,6 +237,25 @@ impl Container {
     ) -> Result<SalvageReport, ContainerError> {
         let mut inspector = Inspector::from_open(self)?;
         inspector.salvage(dest, password, options, progress, should_stop)
+    }
+
+    /// Write a new container into an **existing, empty** directory `dest` with
+    /// every fully authenticated entry from this (possibly degraded)
+    /// container, staging temporary files strictly inside `dest` (never outside
+    /// it). See [`salvage_into_empty_dir`] for the crash-safety guarantees.
+    ///
+    /// Uses `password` with a fresh master key and vault id. **Not carried
+    /// over:** keyfile 2FA, recovery key slot, and `pyxisos-phrase/`.
+    pub fn salvage_into_empty_dir(
+        &mut self,
+        dest: &Path,
+        password: &[u8],
+        options: SalvageOptions,
+        progress: &mut dyn FnMut(u32, u32),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<SalvageReport, ContainerError> {
+        let mut inspector = Inspector::from_open(self)?;
+        inspector.salvage_into_empty_dir(dest, password, options, progress, should_stop)
     }
 }
 
@@ -217,6 +281,13 @@ enum LoadedRoot {
 impl Inspector {
     fn open(dir: &Path, key: VaultKey, lock: &VaultLock) -> Result<Inspector, ContainerError> {
         check_lock(lock, dir)?;
+        Self::open_readonly(dir, key)
+    }
+
+    /// Open a source vault strictly read-only, with no `.pyxis.lock` and no
+    /// in-place rekey recovery. Authenticates the header MAC before touching
+    /// any page.
+    fn open_readonly(dir: &Path, key: VaultKey) -> Result<Inspector, ContainerError> {
         let header = store::read_header(dir)?;
         let params = header.container().clone();
         if key.algorithm() != header.algorithm {
@@ -224,6 +295,7 @@ impl Inspector {
                 "the key does not match this vault's algorithm",
             ));
         }
+        header.verify_mac(&key)?;
         let file = OpenOptions::new()
             .read(true)
             .write(false)
@@ -779,6 +851,184 @@ impl Inspector {
         })
     }
 
+    fn salvage_into_empty_dir(
+        &mut self,
+        dest: &Path,
+        password: &[u8],
+        options: SalvageOptions,
+        progress: &mut dyn FnMut(u32, u32),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<SalvageReport, ContainerError> {
+        self.salvage_into_empty_dir_inner(dest, password, options, progress, should_stop, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn salvage_into_empty_dir_inner(
+        &mut self,
+        dest: &Path,
+        password: &[u8],
+        options: SalvageOptions,
+        progress: &mut dyn FnMut(u32, u32),
+        should_stop: &dyn Fn() -> bool,
+        fail_at: Option<StageFail>,
+    ) -> Result<SalvageReport, ContainerError> {
+        let _ = fail_at;
+        check_existing_empty_dest(dest)?;
+        if !new_password_ok(password) {
+            return Err(VaultError::PasswordTooShort.into());
+        }
+        if should_stop() {
+            return Err(ContainerError::Cancelled);
+        }
+        let mut report = self.check(&mut |_, _| {}, should_stop)?;
+        if !report.index_ok {
+            return Err(ContainerError::Damaged(
+                report
+                    .index_reason
+                    .unwrap_or("the index could not be authenticated"),
+            ));
+        }
+        let slots = self.inspect_slots();
+        let LoadedRoot::Usable { parsed, index, .. } = self.load_root(&slots)? else {
+            return Err(ContainerError::Damaged(
+                "the index could not be authenticated",
+            ));
+        };
+        let live = self.live_params(parsed.page_count);
+        let plan = build_plan(&report, options);
+        let dest_pages = dest_page_count(live.page_size, &plan, &index)?;
+        if should_stop() {
+            return Err(ContainerError::Cancelled);
+        }
+
+        // Take the exclusive advisory lock inside `dest` (never outside it) so
+        // two callers cannot stage into the same empty directory concurrently.
+        let dest_lock = match store::VaultLock::try_exclusive(dest)? {
+            Some(lock) => lock,
+            None => return Err(ContainerError::Busy),
+        };
+        if let Err(e) = check_existing_empty_dest(dest) {
+            drop(dest_lock);
+            if !vault_path_exists(dest) {
+                let _ = fs::remove_file(dest.join(store::LOCK_FILE));
+            }
+            return Err(e);
+        }
+
+        let tmp_pxc = store::temp_path_for(dest, CONTAINER_FILE);
+        let tmp_pxh = store::temp_path_for(dest, HEADER_FILE);
+        let final_pxc = dest.join(CONTAINER_FILE);
+        let final_pxh = dest.join(HEADER_FILE);
+
+        let staging_res: Result<(), ContainerError> = (|| {
+            let mut pxc_guard = store::UnlinkOnDrop::new(&tmp_pxc);
+            let mut pxh_guard = store::UnlinkOnDrop::new(&tmp_pxh);
+
+            let create_progress = &mut |done: u32, total: u32| {
+                progress(done, total.saturating_mul(2).max(1));
+            };
+            let (header, mut dest_c) = create_staged_container(
+                dest,
+                &tmp_pxc,
+                &dest_lock,
+                password,
+                self.algorithm,
+                self.kdf,
+                live.page_size,
+                dest_pages,
+                create_progress,
+                should_stop,
+            )?;
+            dest_c.set_auto_grow(true);
+
+            let copy_res = self.copy_plan(
+                &live,
+                &index,
+                &plan,
+                &mut dest_c,
+                &dest_lock,
+                &mut report,
+                options,
+                progress,
+                should_stop,
+            );
+            if let Err(e) = copy_res {
+                drop(dest_c);
+                return Err(e);
+            }
+            if should_stop() {
+                drop(dest_c);
+                return Err(ContainerError::Cancelled);
+            }
+            if let Err(e) = dest_c.file.sync_all() {
+                drop(dest_c);
+                return Err(e.into());
+            }
+            drop(dest_c);
+
+            let mut hdr_file = store::create_new_file(&tmp_pxh)?;
+            if let Err(e) = hdr_file
+                .write_all(&header.to_bytes())
+                .and_then(|()| hdr_file.sync_all())
+            {
+                drop(hdr_file);
+                return Err(e.into());
+            }
+            drop(hdr_file);
+
+            #[cfg(test)]
+            if fail_at == Some(StageFail::BeforeRename) {
+                return Err(ContainerError::SimulatedCrash);
+            }
+
+            if should_stop() {
+                return Err(ContainerError::Cancelled);
+            }
+            if vault_path_exists(dest) {
+                return Err(ContainerError::AlreadyExists);
+            }
+
+            // Publish vault.pxc first and fsync `dest` so the complete
+            // container is durably linked before vault.pxh appears. Then
+            // publish vault.pxh last and fsync `dest` again.
+            fs::rename(&tmp_pxc, &final_pxc)?;
+            pxc_guard.disarm();
+            let mut final_pxc_guard = store::UnlinkOnDrop::new(&final_pxc);
+            store::sync_dir(dest);
+
+            #[cfg(test)]
+            if fail_at == Some(StageFail::AfterContainerRename) {
+                return Err(ContainerError::SimulatedCrash);
+            }
+
+            fs::rename(&tmp_pxh, &final_pxh)?;
+            pxh_guard.disarm();
+            final_pxc_guard.disarm();
+            store::sync_dir(dest);
+            Ok(())
+        })();
+
+        drop(dest_lock);
+        if let Err(e) = staging_res {
+            if !vault_path_exists(dest) {
+                let _ = fs::remove_file(dest.join(store::LOCK_FILE));
+            }
+            store::sync_dir(dest);
+            return Err(e);
+        }
+
+        let (partial_recovered, partial_skipped) = split_partial(&report.partial, options);
+        Ok(SalvageReport {
+            dest: dest.to_path_buf(),
+            used_older_generation: report.used_older_generation,
+            generation: report.generation,
+            recovered: report.healthy,
+            partial_recovered,
+            lost: report.damaged,
+            partial_skipped,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn copy_plan(
         &mut self,
@@ -901,13 +1151,13 @@ impl Inspector {
         &mut self,
         params: &ContainerParams,
         entry: &IndexEntry,
-    ) -> Result<Option<Vec<u8>>, ContainerError> {
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, ContainerError> {
         if entry.thumb_pages.is_empty() {
             return Ok(None);
         }
         let size = u64::from(entry.thumb_size);
         let room = data_room(params.page_size) as u64;
-        let mut out = Vec::with_capacity(size as usize);
+        let mut out = Zeroizing::new(Vec::with_capacity(size as usize));
         for (i, pref) in entry.thumb_pages.iter().enumerate() {
             let (id, offset, chunk) = self.read_data_page(params, pref, KIND_THUMB)?;
             if id != entry.id || offset != i as u64 * room {
@@ -920,6 +1170,16 @@ impl Inspector {
         out.truncate(size as usize);
         Ok(Some(out))
     }
+}
+
+/// Simulated failure points for [`Inspector::salvage_into_empty_dir_inner`] tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum StageFail {
+    /// Both temp files are staged and fsynced; neither has been renamed yet.
+    BeforeRename,
+    /// `vault.pxc` has been renamed into place and synced; `vault.pxh` has not.
+    AfterContainerRename,
 }
 
 enum Class {
@@ -1017,6 +1277,37 @@ fn ordered_roots(slots: &[Result<SuperParsed, ContainerError>; 2]) -> Vec<&Super
     roots.sort_by_key(|s| std::cmp::Reverse(s.generation));
     roots.dedup_by_key(|s| s.generation);
     roots
+}
+
+fn check_existing_empty_dest(dest: &Path) -> Result<(), ContainerError> {
+    let meta = match fs::symlink_metadata(dest) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(ContainerError::InvalidInput(
+                "the recovery destination directory does not exist",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(ContainerError::InvalidInput(
+            "the recovery destination must be an existing directory",
+        ));
+    }
+    if fs::symlink_metadata(dest.join(HEADER_FILE)).is_ok()
+        || fs::symlink_metadata(dest.join(CONTAINER_FILE)).is_ok()
+    {
+        return Err(ContainerError::AlreadyExists);
+    }
+    for entry in fs::read_dir(dest)? {
+        let entry = entry?;
+        if entry.file_name() != store::LOCK_FILE {
+            return Err(ContainerError::InvalidInput(
+                "the recovery destination is not empty; a recovered container is only written to an empty folder and never overwrites an existing vault",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn refuse_existing_dest(dest: &Path) -> Result<(), ContainerError> {
@@ -1793,5 +2084,438 @@ mod tests {
         assert!(!trunc_report.is_fully_ok());
         assert!(!trunc_report.index_ok);
         assert!(trunc_report.index_reason.is_some_and(|r| !r.is_empty()));
+    }
+
+    #[cfg(unix)]
+    struct RestoreMode(Vec<(PathBuf, u32)>);
+    #[cfg(unix)]
+    impl RestoreMode {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+        fn set(&mut self, path: &Path, mode: u32, restore_mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            self.0.push((path.to_path_buf(), restore_mode));
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for (path, mode) in self.0.iter().rev() {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+
+    #[test]
+    fn salvage_into_empty_dir_recovers_degraded_vault_and_passes_check() {
+        let tmp = Scratch::new();
+        let vault = tmp.vault();
+        let (old_header, old_key, lock, mut c) =
+            Container::create_for_tests(&vault, PW, Algorithm::XChaCha20Poly1305, PAGE, PAGES)
+                .unwrap();
+        c.mkdir(&lock, "Docs").unwrap();
+        let id1 = c
+            .add(&lock, "Docs/keep.txt", b"important-plaintext")
+            .unwrap();
+        c.set_thumbnail(&lock, &id1, b"\xff\xd8thumb-bytes")
+            .unwrap();
+        c.update_tags(&lock, |tags| tags.add(&[id1], "vital"))
+            .unwrap();
+        c.add(&lock, "Docs/torn.txt", b"in newer slot").unwrap();
+        drop(c);
+        drop(lock);
+
+        // 5 mutations after create (gen 1): mkdir -> slot 1 (gen 2),
+        // add(keep) -> slot 0 (gen 3), thumb -> slot 1 (gen 4),
+        // tags -> slot 0 (gen 5), add(torn) -> slot 1 (gen 6).
+        // Corrupt slot 1 (newest superblock) -> degraded vault falling back to slot 0.
+        patch(&vault.join(CONTAINER_FILE), u64::from(PAGE) + 50);
+        let before = pxc_bytes(&vault);
+
+        // Place `dest` inside a read-only parent (like `/run/pyxis/vaults` on
+        // pyxisOS) so any attempt to create a sibling temp folder fails.
+        let mount_parent = tmp.0.join("vaults-parent");
+        let dest = mount_parent.join("exposed-uuid");
+        fs::create_dir_all(&dest).unwrap();
+
+        #[cfg(unix)]
+        let mut modes = RestoreMode::new();
+        #[cfg(unix)]
+        modes.set(&mount_parent, 0o555, 0o700);
+
+        let dest_pw = b"recovered-pass";
+        let salvaged = salvage_into_empty_dir(
+            &vault,
+            old_key.duplicate(),
+            &dest,
+            dest_pw,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(salvaged.dest, dest);
+        assert_eq!(pxc_bytes(&vault), before, "source container was modified");
+        assert_eq!(
+            salvaged
+                .recovered
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<HashSet<_>>(),
+            names(&["Docs", "Docs/keep.txt"])
+        );
+
+        // No sibling created in parent; no leftover temp files inside `dest`.
+        let parent_entries: Vec<_> = fs::read_dir(&mount_parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(parent_entries, vec!["exposed-uuid"]);
+        let dest_entries: HashSet<String> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(dest_entries.contains(HEADER_FILE));
+        assert!(dest_entries.contains(CONTAINER_FILE));
+        assert!(
+            !dest_entries.iter().any(|n| n.ends_with(".pxtmp")),
+            "leftover temp file in dest: {dest_entries:?}"
+        );
+
+        // Plaintext never reached disk in `dest`.
+        for name in [HEADER_FILE, CONTAINER_FILE] {
+            let raw = fs::read(dest.join(name)).unwrap();
+            assert!(!raw.windows(19).any(|w| w == b"important-plaintext"));
+            assert!(!raw.windows(8).any(|w| w == b"keep.txt"));
+        }
+
+        // Reopen with new password: fresh key, fresh vault id, clean health, check passes.
+        let (dlock, new_header) = store::open_exclusive(&dest).unwrap();
+        assert_ne!(
+            new_header.container().vault_id,
+            old_header.container().vault_id
+        );
+        let new_key = crate::vault::unlock(&new_header, dest_pw).unwrap();
+        assert_ne!(new_key.master(), old_key.master());
+        assert!(crate::vault::unlock(&new_header, PW).is_err());
+
+        let mut dest_c = Container::open(&dest, new_key, &dlock).unwrap();
+        assert_eq!(dest_c.health(), SuperblockHealth::Clean);
+        let check_report = dest_c.check(&mut |_, _| {}, &|| false).unwrap();
+        assert!(check_report.is_fully_ok(), "{check_report:?}");
+        let entry = dest_c
+            .list()
+            .into_iter()
+            .find(|e| e.name == "Docs/keep.txt")
+            .unwrap();
+        assert_eq!(*dest_c.read(&entry.id).unwrap(), b"important-plaintext");
+        assert_eq!(
+            dest_c
+                .thumbnail(&entry.id)
+                .unwrap()
+                .as_ref()
+                .map(|v| v.as_slice()),
+            Some(&b"\xff\xd8thumb-bytes"[..])
+        );
+        assert!(dest_c.tags().has(&entry.id, "vital"));
+        drop(dest_c);
+        assert!(Container::open(&dest, old_key, &dlock).is_err());
+        drop(dlock);
+        #[cfg(unix)]
+        drop(modes);
+    }
+
+    #[test]
+    fn salvage_into_empty_dir_refuses_non_empty_or_invalid_destination() {
+        let tmp = Scratch::new();
+        let vault = tmp.vault();
+        let (_h, key, lock, mut c) =
+            Container::create_for_tests(&vault, PW, Algorithm::XChaCha20Poly1305, PAGE, PAGES)
+                .unwrap();
+        c.add(&lock, "a.txt", b"data").unwrap();
+        drop(c);
+        drop(lock);
+
+        // Missing directory.
+        let missing = tmp.0.join("does-not-exist");
+        let err = salvage_into_empty_dir(
+            &vault,
+            key.duplicate(),
+            &missing,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+
+        // Regular file.
+        let as_file = tmp.0.join("plain.txt");
+        fs::write(&as_file, b"keep").unwrap();
+        let err = salvage_into_empty_dir(
+            &vault,
+            key.duplicate(),
+            &as_file,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+        assert_eq!(fs::read(&as_file).unwrap(), b"keep");
+
+        // Directory with an unrelated file.
+        let non_empty = tmp.0.join("non-empty");
+        fs::create_dir(&non_empty).unwrap();
+        fs::write(non_empty.join("note.txt"), b"do not touch").unwrap();
+        let err = salvage_into_empty_dir(
+            &vault,
+            key.duplicate(),
+            &non_empty,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+        assert_eq!(
+            fs::read(non_empty.join("note.txt")).unwrap(),
+            b"do not touch"
+        );
+
+        // Directory already holding vault.pxh.
+        let has_pxh = tmp.0.join("has-pxh");
+        fs::create_dir(&has_pxh).unwrap();
+        fs::write(has_pxh.join(HEADER_FILE), b"existing-header").unwrap();
+        let err = salvage_into_empty_dir(
+            &vault,
+            key.duplicate(),
+            &has_pxh,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::AlreadyExists), "{err}");
+        assert_eq!(
+            fs::read(has_pxh.join(HEADER_FILE)).unwrap(),
+            b"existing-header"
+        );
+
+        // Directory already holding vault.pxc.
+        let has_pxc = tmp.0.join("has-pxc");
+        fs::create_dir(&has_pxc).unwrap();
+        fs::write(has_pxc.join(CONTAINER_FILE), b"existing-container").unwrap();
+        let err = salvage_into_empty_dir(
+            &vault,
+            key.duplicate(),
+            &has_pxc,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::AlreadyExists), "{err}");
+        assert_eq!(
+            fs::read(has_pxc.join(CONTAINER_FILE)).unwrap(),
+            b"existing-container"
+        );
+
+        // Symlink to an empty directory must be refused.
+        #[cfg(unix)]
+        {
+            let real_empty = tmp.0.join("real-empty");
+            fs::create_dir(&real_empty).unwrap();
+            let link = tmp.0.join("link-empty");
+            std::os::unix::fs::symlink(&real_empty, &link).unwrap();
+            let err = salvage_into_empty_dir(
+                &vault,
+                key.duplicate(),
+                &link,
+                PW,
+                SalvageOptions::default(),
+                &mut |_, _| {},
+                &|| false,
+            )
+            .unwrap_err();
+            assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+            assert!(fs::read_dir(&real_empty).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn salvage_into_empty_dir_reads_readonly_source_without_lock_file() {
+        let tmp = Scratch::new();
+        let vault = tmp.vault();
+        let (lock, mut c) = create_at(&vault);
+        c.add(&lock, "ro-file.txt", b"read only source payload")
+            .unwrap();
+        c.add(&lock, "ro-newer.txt", b"torn slot").unwrap();
+        drop(c);
+        drop(lock);
+
+        // Remove `.pyxis.lock` and degrade slot 0, then make `vault` read-only.
+        let _ = fs::remove_file(vault.join(store::LOCK_FILE));
+        patch(&vault.join(CONTAINER_FILE), 50);
+
+        #[cfg(unix)]
+        let mut modes = RestoreMode::new();
+        #[cfg(unix)]
+        {
+            modes.set(&vault.join(HEADER_FILE), 0o444, 0o600);
+            modes.set(&vault.join(CONTAINER_FILE), 0o444, 0o600);
+            modes.set(&vault, 0o555, 0o700);
+        }
+
+        let header = store::read_header(&vault).unwrap();
+        let key = crate::vault::unlock(&header, PW).unwrap();
+        let dest = tmp.dest();
+        fs::create_dir(&dest).unwrap();
+
+        let report = salvage_into_empty_dir(
+            &vault,
+            key,
+            &dest,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(report.recovered.len(), 1);
+        assert_eq!(report.recovered[0].name, "ro-file.txt");
+        assert!(
+            !vault.join(store::LOCK_FILE).exists(),
+            "read-only source must not have .pyxis.lock created"
+        );
+
+        let (_k, dlock, mut dest_c) = reopen(&dest);
+        assert_eq!(dest_c.health(), SuperblockHealth::Clean);
+        assert!(
+            dest_c
+                .check(&mut |_, _| {}, &|| false)
+                .unwrap()
+                .is_fully_ok()
+        );
+        let entry = dest_c.list().into_iter().next().unwrap();
+        assert_eq!(entry.name, "ro-file.txt");
+        assert_eq!(
+            *dest_c.read(&entry.id).unwrap(),
+            b"read only source payload"
+        );
+        drop(dest_c);
+        drop(dlock);
+        #[cfg(unix)]
+        drop(modes);
+    }
+
+    #[test]
+    fn salvage_into_empty_dir_cleans_up_temp_files_on_failure_and_cancel() {
+        let tmp = Scratch::new();
+        let vault = tmp.vault();
+        let (_h, key, lock, mut c) =
+            Container::create_for_tests(&vault, PW, Algorithm::XChaCha20Poly1305, PAGE, PAGES)
+                .unwrap();
+        c.add(&lock, "one.txt", b"first file").unwrap();
+        c.add(&lock, "two.txt", b"second file").unwrap();
+        drop(c);
+        drop(lock);
+
+        let dest = tmp.dest();
+        fs::create_dir(&dest).unwrap();
+
+        // 1) Simulated failure after both temp files are staged and fsynced,
+        //    before either rename.
+        let mut inspector = Inspector::open_readonly(&vault, key.duplicate()).unwrap();
+        let err = inspector
+            .salvage_into_empty_dir_inner(
+                &dest,
+                PW,
+                SalvageOptions::default(),
+                &mut |_, _| {},
+                &|| false,
+                Some(StageFail::BeforeRename),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ContainerError::SimulatedCrash), "{err}");
+        let leftover: Vec<_> = fs::read_dir(&dest).unwrap().flatten().collect();
+        assert!(
+            leftover.is_empty(),
+            "expected empty dest after BeforeRename failure, found: {leftover:?}"
+        );
+
+        // 2) Simulated failure after `vault.pxc` is renamed into place, before
+        //    `vault.pxh` is renamed.
+        let mut inspector = Inspector::open_readonly(&vault, key.duplicate()).unwrap();
+        let err = inspector
+            .salvage_into_empty_dir_inner(
+                &dest,
+                PW,
+                SalvageOptions::default(),
+                &mut |_, _| {},
+                &|| false,
+                Some(StageFail::AfterContainerRename),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ContainerError::SimulatedCrash), "{err}");
+        let leftover: Vec<_> = fs::read_dir(&dest).unwrap().flatten().collect();
+        assert!(
+            leftover.is_empty(),
+            "expected empty dest after AfterContainerRename failure, found: {leftover:?}"
+        );
+
+        // 3) Cancellation mid-write (after staged temp file has been created).
+        let stop_flag = std::sync::atomic::AtomicBool::new(false);
+        let err = salvage_into_empty_dir(
+            &vault,
+            key.duplicate(),
+            &dest,
+            PW,
+            SalvageOptions::default(),
+            &mut |done, _| {
+                if done >= 1 {
+                    stop_flag.store(true, Ordering::SeqCst);
+                }
+            },
+            &|| stop_flag.load(Ordering::SeqCst),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerError::Cancelled), "{err}");
+        let leftover: Vec<_> = fs::read_dir(&dest).unwrap().flatten().collect();
+        assert!(
+            leftover.is_empty(),
+            "expected empty dest after mid-write cancel, found: {leftover:?}"
+        );
+
+        // 4) Because cleanup left `dest` clean, a retry succeeds cleanly.
+        let ok = salvage_into_empty_dir(
+            &vault,
+            key,
+            &dest,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(ok.recovered.len(), 2);
+        let (_k, dlock, mut dest_c) = reopen(&dest);
+        assert!(
+            dest_c
+                .check(&mut |_, _| {}, &|| false)
+                .unwrap()
+                .is_fully_ok()
+        );
+        drop(dest_c);
+        drop(dlock);
     }
 }

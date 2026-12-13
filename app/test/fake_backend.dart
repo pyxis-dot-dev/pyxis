@@ -25,6 +25,17 @@ class FakePyxisBackend implements PyxisBackend {
   String? password = 'correct-horse-battery';
   bool unlocked = false;
   bool readOnly = false;
+  String? vaultWarning;
+  int recoverIntoDirCalls = 0;
+  String? lastRecoverSource;
+  String? lastRecoverDest;
+  bool? lastRecoverIncludePartial;
+  FfiError? recoverIntoDirError;
+  Future<FfiSalvageView> Function({
+    required String source,
+    required String dest,
+    required bool includePartial,
+  })? onRecoverContainerIntoDir;
   List<FfiEntryInfo> entries;
   List<String> folders;
   List<FfiVaultEntry> mobileVaultList = const [];
@@ -416,7 +427,7 @@ class FakePyxisBackend implements PyxisBackend {
     algorithm: 'XChaCha20-Poly1305',
     algorithmId: 1,
     readOnly: readOnly,
-    warning: null,
+    warning: vaultWarning,
     reservedBytes: BigInt.from(16 * 1024 * 1024),
     pageSize: 65536,
     pageCount: 256,
@@ -739,6 +750,78 @@ class FakePyxisBackend implements PyxisBackend {
     lost: const [],
     partialSkipped: const [],
   );
+
+  @override
+  Future<FfiSalvageView> recoverContainerIntoDir({
+    required String source,
+    required String dest,
+    required String sourcePassword,
+    required String destPassword,
+    required bool includePartial,
+  }) async {
+    recoverIntoDirCalls++;
+    lastRecoverSource = source;
+    lastRecoverDest = dest;
+    lastRecoverIncludePartial = includePartial;
+    if (recoverIntoDirError != null) {
+      final err = recoverIntoDirError!;
+      recoverIntoDirError = null;
+      throw err;
+    }
+    if (nextError != null) {
+      final err = nextError!;
+      nextError = null;
+      throw err;
+    }
+    if (destPassword.runes.length < 8) {
+      throw const FfiError(
+        code: 'invalid-input',
+        message: 'Use at least 8 characters for the vault password.',
+        hint: '',
+        detail: '',
+      );
+    }
+    if (sourcePassword != password) {
+      throw const FfiError(
+        code: 'wrong-password',
+        message: 'Wrong password.',
+        hint: 'Check Caps Lock and try again.',
+        detail: '',
+      );
+    }
+    final custom = onRecoverContainerIntoDir;
+    final view = custom != null
+        ? await custom(
+            source: source,
+            dest: dest,
+            includePartial: includePartial,
+          )
+        : FfiSalvageView(
+            dest: dest,
+            usedOlderGeneration: readOnly,
+            generation: BigInt.from(4),
+            recovered: [
+              for (final e in entries)
+                FfiHealthyView(
+                  name: e.name,
+                  kind: 'file',
+                  size: e.size,
+                  thumbnailOk: true,
+                ),
+            ],
+            partialRecovered: const [],
+            lost: const [],
+            partialSkipped: const [],
+          );
+    password = destPassword;
+    readOnly = false;
+    vaultWarning = null;
+    requiresKeyfile = false;
+    activeKeyfile = null;
+    hasRecoveryKey = false;
+    activeRecoveryKey = null;
+    return view;
+  }
 
   @override
   Future<void> changePassword({

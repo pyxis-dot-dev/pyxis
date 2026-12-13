@@ -7,6 +7,7 @@ import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/auth/pyxis_os_recover_screen.dart';
 import 'package:pyxis/features/auth/pyxis_os_screens.dart';
 import 'package:pyxis/features/browser/archive_dialogs.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
@@ -36,6 +37,7 @@ class VaultShell extends StatefulWidget {
     this.onOpenSettings,
     this.onOpenAppearance,
     this.onOpenContainerTools,
+    this.onRecoverOsVault,
     this.galleryBuilder,
   });
 
@@ -56,6 +58,7 @@ class VaultShell extends StatefulWidget {
   final VoidCallback? onOpenSettings;
   final VoidCallback? onOpenAppearance;
   final VoidCallback? onOpenContainerTools;
+  final VoidCallback? onRecoverOsVault;
   final Widget Function(BuildContext context, List<BrowserItem> items)? galleryBuilder;
 
   @override
@@ -65,6 +68,24 @@ class VaultShell extends StatefulWidget {
 class _VaultShellState extends State<VaultShell> {
   final TextEditingController _searchCtrl = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
+  final FocusNode _rootFocus = FocusNode(debugLabel: 'VaultShell');
+  final FocusNode _recoverFocus = FocusNode(debugLabel: 'Recover this vault');
+  bool _recoverOffered = false;
+
+  /// Decided once, when the shell first builds: Flutter re-runs a Focus's
+  /// autofocus when the flag later turns on, and that would pull the focus
+  /// back from a screen pushed on top (the F8 recover summary).
+  late final bool _rootAutofocus = !_offersOsRecover;
+
+  /// pyxisOS shows "Recover this vault…" on the degraded banner (F8).
+  bool get _offersOsRecover {
+    final app = widget.app;
+    final info = app.vaultInfo;
+    return isPyxisOs &&
+        app.osVault != null &&
+        (info?.readOnly ?? false) &&
+        (info?.warning?.isNotEmpty ?? false);
+  }
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   bool _backArmedToExit = false;
   Timer? _backExitTimer;
@@ -74,6 +95,8 @@ class _VaultShellState extends State<VaultShell> {
     _backExitTimer?.cancel();
     _searchCtrl.dispose();
     _searchFocus.dispose();
+    _rootFocus.dispose();
+    _recoverFocus.dispose();
     super.dispose();
   }
 
@@ -326,6 +349,24 @@ class _VaultShellState extends State<VaultShell> {
     final items = browser.visibleItems;
     final features = app.vaultInfo?.features;
     final readOnly = app.vaultInfo?.readOnly ?? false;
+    final isDegraded =
+        readOnly && (app.vaultInfo?.warning?.isNotEmpty ?? false);
+    final offersRecover = _offersOsRecover;
+    if (offersRecover != _recoverOffered) {
+      _recoverOffered = offersRecover;
+      // The button takes the focus when it appears, even if the shell (and
+      // its root focus) was already showing another vault. Only while this
+      // screen is on top: never pull the focus from a screen above it.
+      if (offersRecover) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              (ModalRoute.of(context)?.isCurrent ?? true) &&
+              _offersOsRecover) {
+            _recoverFocus.requestFocus();
+          }
+        });
+      }
+    }
     final crumbs = breadcrumbsOf(browser.currentFolder);
     final rawVaultPath = app.pendingFolder?.path ?? 'Vault';
     final vaultTitle = isMobile
@@ -365,8 +406,11 @@ class _VaultShellState extends State<VaultShell> {
       child: Focus(
         // Takes the focus when the vault opens and nothing else has it, so
         // the shortcuts (Ctrl+K) work from the keyboard alone (pyxisOS
-        // kiosk); Tab still moves straight to the first control.
-        autofocus: true,
+        // kiosk); Tab still moves straight to the first control. Not when
+        // the degraded banner offers "Recover this vault…": that button
+        // takes the focus instead (F8), and Ctrl+K still works from it.
+        focusNode: _rootFocus,
+        autofocus: _rootAutofocus,
         skipTraversal: true,
         onKeyEvent: _onBrowserKeyEvent,
         child: Listener(
@@ -530,6 +574,68 @@ class _VaultShellState extends State<VaultShell> {
                     );
                   },
                 ),
+                // Degraded vault warning banner (F8)
+                if (isDegraded)
+                  Container(
+                    key: const Key('degraded-vault-banner'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: p.warning.withValues(alpha: 0.14),
+                      border: Border(
+                        bottom: BorderSide(
+                          color: p.warning.withValues(alpha: 0.45),
+                        ),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        PyxisIcon('info', size: 18, color: p.warning),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'This vault stopped in the middle of saving and is read-only. Your files are safe to read.',
+                            style: TextStyle(color: p.text, fontSize: 13),
+                          ),
+                        ),
+                        if (isPyxisOs && app.osVault != null) ...[
+                          const SizedBox(width: 12),
+                          OutlinedButton(
+                            key: const Key('degraded-recover-button'),
+                            focusNode: _recoverFocus,
+                            autofocus: true,
+                            onPressed: app.busy
+                                ? null
+                                : () {
+                                    final vault = app.osVault;
+                                    if (vault == null) return;
+                                    if (widget.onRecoverOsVault != null) {
+                                      widget.onRecoverOsVault!();
+                                    } else {
+                                      unawaited(
+                                        openPyxisOsRecoverScreen(
+                                          context,
+                                          controller: app,
+                                          source: vault,
+                                        ).then((_) {
+                                          // The recovered vault has no
+                                          // banner button to return to.
+                                          if (mounted && !_offersOsRecover) {
+                                            _rootFocus.requestFocus();
+                                          }
+                                        }),
+                                      );
+                                    }
+                                  },
+                            child: const Text('Recover this vault…'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 // Progress bar
                 if (app.progress != null)
                   Container(
