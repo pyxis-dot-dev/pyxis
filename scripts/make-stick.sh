@@ -90,12 +90,18 @@ for kind in "${ESP_TYPE}" "${ROOT_TYPE}" "${VERITY_TYPE}"; do
         *) die "${image} is not a pyxisOS image (no ${kind} partition)" ;;
     esac
 done
-# The image's own partitions, to check they come out unchanged.
+# The image's own partitions, to check they come out unchanged. A partition
+# line is "<path><n> : start=..."; the path may be relative, so match on the
+# " : " separator (header lines are "key: value", without the space before).
 image_parts() { sfdisk --dump "$1" | while read -r line; do
-    case "${line}" in /*" : "*) printf '%s\n' "${line#* : }" ;; esac
+    case "${line}" in *" : "*) printf '%s\n' "${line#* : }" ;; esac
 done; }
 before="$(image_parts "${image}")"
 nparts=$(printf '%s\n' "${before}" | wc -l)
+# Never let the checks below compare nothing: every pyxisOS image has an
+# ESP, a root and a verity partition.
+[ "${nparts}" -ge 3 ] && [ "$(printf '%s\n' "${before}" | grep -c 'start=')" = "${nparts}" ] ||
+    die "cannot read the partitions of ${image}"
 
 # ---- the target --------------------------------------------------------
 if [ -b "${target}" ]; then
@@ -205,6 +211,8 @@ while read -r line; do
     [ -n "${first}" ] && [ "${first}" -le "${start}" ] || first="${start}"
     [ $((start + size)) -le "${last}" ] || last=$((start + size))
 done <<<"${before}"
+[ -n "${first}" ] && [ "${last}" -gt "${first}" ] ||
+    die "cannot tell where the pyxisOS partitions are; do not use this stick"
 cmp --ignore-initial=$((first * 512)) -n $(((last - first) * 512)) "${image}" "${target}" ||
     die "the pyxisOS partitions changed; do not use this stick"
 
