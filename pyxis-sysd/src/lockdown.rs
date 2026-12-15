@@ -460,13 +460,18 @@ mod tests {
             "/dev/disk/by-diskseq/1".to_owned(),
             "/dev/disk/by-diskseq/2".to_owned(),
         ];
-        let failed = restore_many_bounded(whats.clone(), 4, Duration::from_secs(1), |what| async move {
-            if what.ends_with("/2") {
-                Err(Error::io("failed"))
-            } else {
-                Ok(())
-            }
-        })
+        let failed = restore_many_bounded(
+            whats.clone(),
+            4,
+            Duration::from_secs(1),
+            |what| async move {
+                if what.ends_with("/2") {
+                    Err(Error::io("failed"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
         .await;
         assert_eq!(failed, RestoreOutcome::Failed);
 

@@ -119,13 +119,7 @@ impl Shared {
             .map(|(uuid, _)| uuid)
             .collect();
         let mut volumes = self.volumes.lock().await;
-        let in_flight: Vec<String> = self
-            .in_flight_whats
-            .lock()
-            .await
-            .iter()
-            .cloned()
-            .collect();
+        let in_flight: Vec<String> = self.in_flight_whats.lock().await.iter().cloned().collect();
         let exposed_whats =
             collect_exposed_whats(&exposed_uuids, &volumes, &in_flight, &extra_whats);
         volumes.clear();
@@ -352,7 +346,10 @@ impl Daemon {
             let Some(generation) = session.unlocked_generation() else {
                 return Err(locked());
             };
-            (generation, SessionGuard::new(generation, session.subscribe()))
+            (
+                generation,
+                SessionGuard::new(generation, session.subscribe()),
+            )
         };
         let (exposed, tracked, mut active) = match exposure::expose(
             device,
@@ -388,7 +385,11 @@ impl Daemon {
                 );
                 self.shared.escalate_cleanup_failure(tracked.what).await;
             } else {
-                self.shared.in_flight_whats.lock().await.remove(&tracked.what);
+                self.shared
+                    .in_flight_whats
+                    .lock()
+                    .await
+                    .remove(&tracked.what);
             }
             return Err(locked());
         }
@@ -405,7 +406,11 @@ impl Daemon {
             .await
             .insert(exposed.uuid.clone(), tracked.clone());
         drop(session);
-        self.shared.in_flight_whats.lock().await.remove(&tracked.what);
+        self.shared
+            .in_flight_whats
+            .lock()
+            .await
+            .remove(&tracked.what);
         tokio::spawn(watch_exposure(
             self.shared.clone(),
             exposed.uuid.clone(),
@@ -1610,7 +1615,10 @@ mod tests {
             return;
         };
         assert_eq!(released_active.watch_id, id);
-        assert_eq!(tracked_what.as_deref(), Some("/dev/disk/by-diskseq/9-part1"));
+        assert_eq!(
+            tracked_what.as_deref(),
+            Some("/dev/disk/by-diskseq/9-part1")
+        );
         assert!(daemon.shared.exposures.lock().await.contains_key("uuid-a"));
         assert_eq!(
             daemon.shared.watch_state("uuid-a", id).await,
@@ -1642,7 +1650,10 @@ mod tests {
         };
         daemon.shared.session.lock().await.lock();
         daemon.shared.session.lock().await.unlock();
-        daemon.shared.finish_release("uuid-a", id, gen2, false).await;
+        daemon
+            .shared
+            .finish_release("uuid-a", id, gen2, false)
+            .await;
         assert_eq!(
             daemon.shared.watch_state("uuid-a", id).await,
             WatchState::Releasing

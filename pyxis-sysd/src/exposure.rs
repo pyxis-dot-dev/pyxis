@@ -620,7 +620,14 @@ pub(crate) async fn expose(
         ExposeSteps {
             set_rw: || set_volume_access(&systemd, &plan.what, BlockAccess::ReadWrite),
             mount_staging_and_ro: || {
-                mount_staging_and_read_only(&systemd, &plan, &units, &directory, create, &created_dir)
+                mount_staging_and_read_only(
+                    &systemd,
+                    &plan,
+                    &units,
+                    &directory,
+                    create,
+                    &created_dir,
+                )
             },
             mount_vault_rw: || mount_vault_bind(&systemd, &plan, &units, &directory),
             teardown: || async {
