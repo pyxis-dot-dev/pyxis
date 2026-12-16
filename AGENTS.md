@@ -104,3 +104,11 @@ A finding is ticked in `pyxisOS/REMEDIATION.md` only when its **Done when** chec
 - The Secure Boot signing key and the PCR-policy signing key (C4, `LAW-00.5`) never enter the repository, the image, a log, or a chat (`LAW-04.1`).
 - Do not copy them, print them, or pass `--unsigned` to make a build work; ask the owner for the key paths.
 - Never commit personal media, real passwords, or real vaults; use fake test passwords (at least 8 characters, `MIN_PASSWORD_CHARS`).
+
+---
+
+## 7. Branching & PRs
+
+- Prefer a short-lived branch + PR (`git switch -c feat/<name>` or `fix/<name>`) instead of committing straight to `main` whenever a task is a multi-commit feature, touches Rust/Flutter/OS/CI workflows, or could fail a cross-platform CI check (such as `windows-latest`). That way GitHub CI runs all checks on the PR before anything merges into `main`.
+- If the user starts a non-trivial task while on `main`, proactively remind them or offer to create a branch before making the first commit.
+- Docs-only tweaks or trivial single-file edits are fine directly on `main`.
