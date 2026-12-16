@@ -585,9 +585,11 @@ impl AppService {
             let header = store::read_header(&session.dir).map_err(AppError::of)?;
             let kdf = header.kdf().map_err(AppError::of)?;
             let cap = session.capacity_status();
+            let (algorithm, master_key_locked) =
+                session.with_key(|k| Ok((k.algorithm().display_name(), k.is_memory_locked())))?;
             Ok(VaultDetails {
                 folder: session.dir.display().to_string(),
-                algorithm: session.key.algorithm().display_name(),
+                algorithm,
                 kdf_memory_kib: kdf.mem_kib,
                 kdf_iterations: kdf.iterations,
                 kdf_parallelism: kdf.parallelism,
@@ -600,7 +602,7 @@ impl AppService {
                 next_reserved_bytes: cap.as_ref().and_then(|c| c.next_reserved_bytes),
                 has_recovery_key: header.has_recovery_key(),
                 requires_keyfile: header.requires_keyfile(),
-                master_key_locked: session.key.is_memory_locked(),
+                master_key_locked,
             })
         })
     }

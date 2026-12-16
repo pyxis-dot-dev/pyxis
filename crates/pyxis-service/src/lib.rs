@@ -94,8 +94,8 @@ const THUMB_URL_VALID_FOR: Duration = Duration::from_secs(180);
 /// caches of thumbnails and of recently decrypted video chunks.
 pub struct Session {
     pub dir: PathBuf,
-    /// The master key + the vault's algorithm. Wiped when dropped.
-    pub key: VaultKey,
+    /// The master key + the vault's algorithm. Wiped on Lock (`wipe_key`) or drop.
+    key: Mutex<Option<VaultKey>>,
     pub thumbs: Mutex<media::ThumbCache>,
     /// Why a video last failed ("damaged" / "unsupported").
     pub video_problems: Mutex<HashMap<vault::EntryId, &'static str>>,
@@ -153,8 +153,30 @@ impl Session {
             active_pdf: Mutex::new(None),
             keyfile_digest: Mutex::new(keyfile_digest),
             dir,
-            key,
+            key: Mutex::new(Some(key)),
         }
+    }
+
+    /// Runs `f` with the session's master key, failing closed with
+    /// `AppError::locked()` if the session has been locked and wiped.
+    pub fn with_key<T>(
+        &self,
+        f: impl FnOnce(&VaultKey) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let locked = guard(&self.key);
+        let key = locked.as_ref().ok_or_else(AppError::locked)?;
+        f(key)
+    }
+
+    /// Drops and zeroizes the session's master key in place so lingering
+    /// `Arc<Session>` holders cannot retain key material after Lock.
+    pub fn wipe_key(&self) {
+        let _ = guard(&self.key).take();
+    }
+
+    /// Whether the session still holds its master key.
+    pub fn has_key(&self) -> bool {
+        guard(&self.key).is_some()
     }
 
     pub fn current_keyfile_digest(&self) -> Option<Zeroizing<[u8; 32]>> {
@@ -921,6 +943,8 @@ impl SessionEnd {
             DrainOps::No => None,
         };
         if let Some(session) = self.session {
+            session.release_container();
+            session.wipe_key();
             drop(session.take_lock());
         }
     }
@@ -1171,6 +1195,8 @@ impl AppService {
         let session = ending.session;
         std::thread::spawn(move || {
             if let Some(session) = session {
+                session.release_container();
+                session.wipe_key();
                 drop(session.take_lock());
             }
         });
@@ -1696,7 +1722,7 @@ impl AppService {
 
     pub fn vault_info(&self) -> Result<VaultInfo, AppError> {
         self.with_session(|session| {
-            let algorithm = session.key.algorithm();
+            let algorithm = session.with_key(|k| Ok(k.algorithm()))?;
             let cap = session.capacity_status();
             let warning = if session.is_read_only() {
                 Some(
@@ -2938,5 +2964,34 @@ mod tests {
         let url = desktop_svc.loopback_video_base_url().unwrap();
         assert!(url.starts_with("http://127.0.0.1:"));
         desktop_svc.stop_video_server();
+    }
+
+    #[test]
+    fn lock_wipes_key_and_container_even_with_lingering_session_arc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, _id) = unlocked_session_with(tmp.path());
+        let lingering = Arc::clone(&session);
+
+        let svc = AppService::new_with_pyxis_os(HostProviders::default(), false, None);
+        *guard(&svc.session) = Some(session);
+
+        assert!(lingering.has_key(), "unlocked session must hold master key");
+        assert!(
+            rw_read(&lingering.container).is_some(),
+            "unlocked session must hold open container"
+        );
+
+        svc.lock();
+
+        assert!(
+            !lingering.has_key(),
+            "lock() must wipe session key even when another Arc<Session> is alive"
+        );
+        assert!(
+            rw_read(&lingering.container).is_none(),
+            "lock() must release container (and its key) even when another Arc<Session> is alive"
+        );
+        let err = lingering.with_key(|_| Ok(())).unwrap_err();
+        assert_eq!(err.code, "vault-locked");
     }
 }
