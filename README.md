@@ -103,13 +103,13 @@ vault.pxh + vault.pxc (Encrypted Pages on Disk)
 
 Prebuilt binaries are published on the [GitHub Releases](https://github.com/pyxis-dot-dev/pyxis/releases) page along with a combined `SHA256SUMS.txt`.
 
-- **Linux (`x86_64` AppImage):** Download `pyxis-v0.1.0-linux-x86_64.AppImage`, make it executable, and run it:
+- **Linux (`x86_64` AppImage):** Download `pyxis-v0.1.1-linux-x86_64.AppImage`, make it executable, and run it:
   ```bash
-  chmod +x pyxis-v0.1.0-linux-x86_64.AppImage
-  ./pyxis-v0.1.0-linux-x86_64.AppImage
+  chmod +x pyxis-v0.1.1-linux-x86_64.AppImage
+  ./pyxis-v0.1.1-linux-x86_64.AppImage
   ```
-- **Windows (`x86_64`):** Download `pyxis-v0.1.0-windows-x86_64.zip`, extract the full folder (keeping `pyxis.exe`, the `.dll` files, and `data/` together), and launch `pyxis.exe` (or run `pyxis-v0.1.0-windows-x86_64-setup.exe` if an installer is attached). Desktop builds are unsigned, so Windows SmartScreen may prompt before first launch.
-- **Android (`arm64-v8a` APK):** Download and install `pyxis-v0.1.0-android.apk` directly, or track updates automatically with [Obtainium](https://github.com/ImranR98/Obtainium) by adding `https://github.com/pyxis-dot-dev/pyxis`.
+- **Windows (`x86_64`):** Download `pyxis-v0.1.1-windows-x86_64.zip`, extract the full folder (keeping `pyxis.exe`, the `.dll` files, and `data/` together), and launch `pyxis.exe` (or run `pyxis-v0.1.1-windows-x86_64-setup.exe` if an installer is attached). Desktop builds are unsigned, so Windows SmartScreen may prompt before first launch.
+- **Android (`arm64-v8a` APK):** Download and install `pyxis-v0.1.1-android.apk` directly, or track updates automatically with [Obtainium](https://github.com/ImranR98/Obtainium) by adding `https://github.com/pyxis-dot-dev/pyxis`.
 - **Verify checksums:** Download `SHA256SUMS.txt` alongside your release file and run:
   ```bash
   sha256sum -c --ignore-missing SHA256SUMS.txt
