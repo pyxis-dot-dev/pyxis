@@ -166,8 +166,8 @@ impl AppService {
                     }
                     other => AppError::of(other),
                 })?;
-            let (new_header, rec_key) =
-                vault::add_recovery_slot(&header, &session.key).map_err(AppError::of)?;
+            let (new_header, rec_key) = session
+                .with_key(|k| vault::add_recovery_slot(&header, k).map_err(AppError::of))?;
             session.container_write_updated_header(&new_header)?;
             session.header_rewritten(new_header.to_bytes());
             self.quick_on_password_changed(&session.dir);
@@ -189,8 +189,8 @@ impl AppService {
                     }
                     other => AppError::of(other),
                 })?;
-            let new_header =
-                vault::remove_recovery_slot(&header, &session.key).map_err(AppError::of)?;
+            let new_header = session
+                .with_key(|k| vault::remove_recovery_slot(&header, k).map_err(AppError::of))?;
             session.container_write_updated_header(&new_header)?;
             session.header_rewritten(new_header.to_bytes());
             self.quick_on_password_changed(&session.dir);
