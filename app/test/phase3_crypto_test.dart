@@ -92,6 +92,66 @@ void main() {
       expect(rows[0], 'PYXIS-0001-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF');
       expect(rows[1], 'GGGG-HHHH-JJJJ-KKKK-MMMM-NNNN-PPPP');
     });
+
+    testWidgets(
+      'showRecoveryKeyRevealDialog renders key non-selectably and copies via SecureClipboardController',
+      (tester) async {
+        const key =
+            'PYXIS-0001-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-JJJJ-KKKK-MMMM-NNNN-PPPP';
+        String? osClipboard;
+        final clip = SecureClipboardController(
+          reader: () async => osClipboard,
+          writer: (v) async => osClipboard = v,
+        );
+        final backend = FakePyxisBackend();
+        final app = PyxisAppController(backend, secureClipboard: clip);
+        addTearDown(() async {
+          app.dispose();
+          await backend.shutdown();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildPyxisTheme(),
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: TextButton(
+                  onPressed: () => showRecoveryKeyRevealDialog(
+                    ctx,
+                    app: app,
+                    recoveryKey: key,
+                  ),
+                  child: const Text('Open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+
+        // Must not expose SelectableText (which bypasses SecureClipboardController).
+        expect(find.byType(SelectableText), findsNothing);
+        expect(
+          find.text(formatRecoveryKeyRows(key).join('\n')),
+          findsOneWidget,
+        );
+
+        // Copying through the button uses SecureClipboardController with 30s TTL.
+        await tester.tap(find.text('Copy (auto-clears in 30s)'));
+        await tester.pump();
+        expect(osClipboard, key);
+        expect(app.secureClipboard.isActive, isTrue);
+
+        // Dismiss cleanly.
+        await tester.tap(
+          find.text('I have saved this recovery key somewhere safe'),
+        );
+        await tester.pump();
+        await tester.tap(find.text('Done'));
+        await tester.pumpAndSettle();
+      },
+    );
   });
 
   group('CreateVaultScreen & UnlockScreen Phase 3 flows', () {
