@@ -351,6 +351,7 @@ pub fn create_new_rw_file(path: &Path) -> io::Result<File> {
 /// contents are never group/world-accessible by accident. Existing
 /// user-created folders are never altered.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

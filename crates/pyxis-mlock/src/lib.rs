@@ -508,6 +508,7 @@ impl<T: Zeroize + Default + Copy> fmt::Debug for GuardedSlice<T> {
                 .field("len", len)
                 .field("locked", &pages.locked)
                 .field("dontdump", &pages.dontdump)
+                .field("wipeonfork", &pages.wipeonfork)
                 .finish_non_exhaustive(),
             SliceInner::Heap(buf) => f
                 .debug_struct("GuardedSlice")
