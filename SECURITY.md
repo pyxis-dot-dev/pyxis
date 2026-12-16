@@ -22,7 +22,7 @@ There is no bug bounty.
 
 ## Supported versions
 
-Only the latest commit on the default branch (`main`) is supported. There are no tagged releases yet.
+Only the latest tagged release and the default branch (`main`) are supported.
 The current on-disk format is header version 3 and index version 3 in the container layout
 (`vault.pxh` + `vault.pxc`; see [docs/FORMAT.md](docs/FORMAT.md)).
 
