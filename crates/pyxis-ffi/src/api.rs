@@ -653,10 +653,16 @@ impl PyxisHandle {
         self.service.pick_recover_dest().map_err(Into::into)
     }
 
-    #[frb(sync)]
-    pub fn recover_dest_from_name(&self, name: String) -> Result<String, FfiError> {
+    /// Android: the path for a recovered vault called `name`, kept where
+    /// `place` says (`app`, `default`, or `pick`, as for a new vault).
+    /// `None` when the folder picker was cancelled.
+    pub fn recover_dest_from_name(
+        &self,
+        name: String,
+        place: Option<String>,
+    ) -> Result<Option<String>, FfiError> {
         self.service
-            .recover_dest_from_name(&name)
+            .recover_dest_from_name(&name, place)
             .map_err(Into::into)
     }
 

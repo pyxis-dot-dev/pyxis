@@ -243,7 +243,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required bool includePartial,
   });
 
-  String recoverDestFromName({required String name});
+  /// Android: the path for a recovered vault called `name`, kept where
+  /// `place` says (`app`, `default`, or `pick`, as for a new vault).
+  /// `None` when the folder picker was cancelled.
+  Future<String?> recoverDestFromName({required String name, String? place});
 
   Future<FfiRekeyResult> rekeyVault({required String password});
 

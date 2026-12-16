@@ -794,7 +794,7 @@ impl AppService {
     pub fn check_container(&self) -> Result<CheckView, AppError> {
         self.ensure_not_rekeying()?;
         let cancel = self.reset_cancel();
-        self.with_session(|session| {
+        let result = self.with_session(|session| {
             let mut progress = |done: u32, total: u32| {
                 if !session.closed.load(Ordering::SeqCst) {
                     self.emit_progress(
@@ -810,7 +810,10 @@ impl AppService {
                 return Err(AppError::locked());
             }
             Ok(check_view(report))
-        })
+        });
+        // The last "Checking… n/n" update must not stay up as a progress bar.
+        self.emit_progress(String::new(), 0, 0);
+        result
     }
 
     /// Native "choose an empty folder" for a recovered container. Does not
@@ -830,15 +833,37 @@ impl AppService {
         Ok(Some(path.display().to_string()))
     }
 
-    /// Android: turn a new vault name into a path under the app's vaults folder.
-    pub fn recover_dest_from_name(&self, name: &str) -> Result<String, AppError> {
-        let Some(root) = self.vaults_root()? else {
+    /// Android: turn a new vault name and a "Where to keep it" choice
+    /// (`app`, `default`, or `pick`, as for a new vault) into the path of
+    /// the recovered vault. Creates the parent folder so the salvage can
+    /// stage next to it. `None` when the folder picker was cancelled.
+    pub fn recover_dest_from_name(
+        &self,
+        name: &str,
+        place: Option<String>,
+    ) -> Result<Option<String>, AppError> {
+        let Some(app_root) = self.vaults_root()? else {
             return Err(AppError::from(
                 "On a computer, pick an empty folder for the recovered container.",
             ));
         };
+        let Some((root, in_app)) = self.new_vault_root(app_root, place)? else {
+            return Ok(None);
+        };
         let dir = crate::platform::vault_dir(&root, name)?;
-        Ok(dir.display().to_string())
+        if in_app {
+            crate::Platform::CURRENT.check_vault_location(Some(&root), &dir)?;
+        } else {
+            self.check_vault_location(&dir)?;
+        }
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            return Err(AppError::with(
+                pyxis_core::problem::Problem::AlreadyExists,
+                format!("There is already a folder called \"{name}\" there. Choose another name."),
+            ));
+        }
+        std::fs::create_dir_all(&root).map_err(AppError::of)?;
+        Ok(Some(dir.display().to_string()))
     }
 
     /// Copy every fully authenticated entry into a new container at `dest`.
@@ -857,7 +882,7 @@ impl AppService {
         }
         let dest = PathBuf::from(dest);
         let cancel = self.reset_cancel();
-        self.with_session(|session| {
+        let result = self.with_session(|session| {
             if dest == session.dir {
                 return Err(AppError::from(
                     "The recovery destination must be a different folder from this vault.",
@@ -884,7 +909,30 @@ impl AppService {
                 return Err(AppError::locked());
             }
             Ok(salvage_view(report))
-        })
+        });
+        // The last "Recovering… n/n" update must not stay up as a progress bar.
+        self.emit_progress(String::new(), 0, 0);
+        let view = result?;
+        self.remember_recovered_vault(&dest);
+        Ok(view)
+    }
+
+    /// Android with vaults anywhere: list a recovered vault made outside the
+    /// app's own folder on the start screen, as a new vault there would be.
+    fn remember_recovered_vault(&self, dest: &std::path::Path) {
+        if crate::Platform::CURRENT != crate::Platform::Android
+            || !crate::Platform::CURRENT.vaults_anywhere()
+        {
+            return;
+        }
+        let in_app = self
+            .vaults_root()
+            .ok()
+            .flatten()
+            .is_some_and(|root| dest.parent() == Some(root.as_path()));
+        if !in_app && guard(&self.settings).remember_known(dest) {
+            self.save_settings_now();
+        }
     }
 
     /// Copy every fully authenticated entry from a (possibly read-only) source
@@ -1004,9 +1052,9 @@ impl AppService {
             container::SalvageOptions { include_partial },
             &mut progress,
             &stop,
-        )
-        .map_err(AppError::of)?;
-        Ok(salvage_view(report))
+        );
+        self.emit_progress(String::new(), 0, 0);
+        Ok(salvage_view(report.map_err(AppError::of)?))
     }
 
     /// Scans the open vault for exact byte-for-byte duplicate files using a

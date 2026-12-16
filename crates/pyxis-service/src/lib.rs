@@ -1412,19 +1412,16 @@ impl AppService {
         }))
     }
 
-    pub fn mobile_choose_vault(
+    /// Android: the folder a new vault goes in for the "Where to keep it"
+    /// choice `place` (`app`/`None`, `default`, or `pick`), and whether that
+    /// is the app's own vaults folder. `None` when the folder picker was
+    /// cancelled. Builds without all-files access always use the app folder.
+    pub(crate) fn new_vault_root(
         &self,
-        name: String,
-        create: bool,
+        app_root: PathBuf,
         place: Option<String>,
-    ) -> Result<FolderInfo, AppError> {
-        let Some(app_root) = self.vaults_root()? else {
-            return Err(AppError::with(
-                Problem::NotOnThisDevice,
-                "Choose the vault folder with \"Choose folder…\" on a computer.",
-            ));
-        };
-        let place = if create && Platform::CURRENT.vaults_anywhere() {
+    ) -> Result<Option<(PathBuf, bool)>, AppError> {
+        let place = if Platform::CURRENT.vaults_anywhere() {
             place.filter(|p| p != "app")
         } else {
             None
@@ -1439,7 +1436,7 @@ impl AppService {
                 .join(relocate::DEFAULT_PLACE),
             Some("pick") => match self.providers.picker.pick_real_folder()? {
                 Some(dir) => dir,
-                None => return Err("No folder chosen.".into()),
+                None => return Ok(None),
             },
             Some(_) => return Err("That place isn't one of the choices.".into()),
         };
@@ -1450,7 +1447,25 @@ impl AppService {
             }
             app_root
         };
-        let in_app = place.is_none();
+        Ok(Some((root, place.is_none())))
+    }
+
+    pub fn mobile_choose_vault(
+        &self,
+        name: String,
+        create: bool,
+        place: Option<String>,
+    ) -> Result<FolderInfo, AppError> {
+        let Some(app_root) = self.vaults_root()? else {
+            return Err(AppError::with(
+                Problem::NotOnThisDevice,
+                "Choose the vault folder with \"Choose folder…\" on a computer.",
+            ));
+        };
+        let place = if create { place } else { None };
+        let Some((root, in_app)) = self.new_vault_root(app_root, place)? else {
+            return Err("No folder chosen.".into());
+        };
         let dir = platform::vault_dir(&root, &name)?;
         if create {
             fs::create_dir_all(&root).map_err(AppError::of)?;

@@ -41,6 +41,9 @@ class _ContainerScreenState extends State<ContainerScreen> {
   bool _includePartial = false;
   final TextEditingController _recoverPassCtrl = TextEditingController();
   final TextEditingController _recoverNameCtrl = TextEditingController();
+  late String _recoverPlace = widget.app.platformInfo.vaultsAnywhere
+      ? 'default'
+      : 'app';
 
   @override
   void initState() {
@@ -222,8 +225,10 @@ class _ContainerScreenState extends State<ContainerScreen> {
     });
     try {
       final report = await widget.app.backend.checkContainer();
+      widget.app.clearProgress();
       if (mounted) setState(() => _checkReport = report);
     } catch (e) {
+      widget.app.clearProgress();
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
       if (mounted) setState(() => _loading = false);
@@ -256,7 +261,10 @@ class _ContainerScreenState extends State<ContainerScreen> {
             message: 'Enter a name for the recovered vault.',
           );
         }
-        dest = widget.app.backend.recoverDestFromName(name);
+        dest = await widget.app.backend.recoverDestFromName(
+          name,
+          place: _recoverPlace,
+        );
       } else {
         dest = await widget.app.backend.pickRecoverDest();
       }
@@ -267,6 +275,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
         includePartial: _includePartial,
       );
       _recoverPassCtrl.clear();
+      widget.app.clearProgress();
       if (mounted) {
         setState(() {
           _salvageReport = salvage;
@@ -275,6 +284,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
         });
       }
     } catch (e) {
+      widget.app.clearProgress();
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
       if (mounted) setState(() => _loading = false);
@@ -641,6 +651,47 @@ class _ContainerScreenState extends State<ContainerScreen> {
                       ),
                     ),
                     const SizedBox(height: 10),
+                    if (widget.app.platformInfo.vaultsAnywhere) ...[
+                      DropdownButtonFormField<String>(
+                        key: const Key('recover-place'),
+                        initialValue: _recoverPlace,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Where to keep it',
+                        ),
+                        items: const [
+                          DropdownMenuItem(
+                            value: 'default',
+                            child: Text(
+                              'Documents/Pyxis (default)',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          DropdownMenuItem(
+                            value: 'pick',
+                            child: Text(
+                              'Choose folder…',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          DropdownMenuItem(
+                            value: 'app',
+                            child: Text(
+                              'Inside Pyxis (app storage)',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                        onChanged: _loading
+                            ? null
+                            : (v) {
+                                if (v != null) {
+                                  setState(() => _recoverPlace = v);
+                                }
+                              },
+                      ),
+                      const SizedBox(height: 10),
+                    ],
                   ],
                   TextField(
                     controller: _recoverPassCtrl,
