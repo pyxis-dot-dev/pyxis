@@ -306,8 +306,9 @@ impl Session {
         guard(&self.thumbs).clear();
         guard(&self.video_problems).clear();
         guard(&self.pending_image_thumbs).clear();
-        if let Some(pdf) = guard(&self.active_pdf).take() {
-            pdf.cancel();
+        let pdf = guard(&self.active_pdf).take();
+        if let Some(pdf) = pdf {
+            pdf.cancel_and_drain();
         }
         *guard(&self.keyfile_digest) = None;
     }

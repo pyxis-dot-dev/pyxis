@@ -405,7 +405,11 @@ it can, but cannot guarantee it:
   thumbnails for unencrypted PDFs are stored encrypted inside `vault.pxc`'s sealed thumbnail pages.
   **Honest limits:** (1) `hayro` runs in-process (pure Rust, memory-safe, wrapped in `catch_unwind`,
   not OS-sandboxed); (2) Flutter/GPU decoded textures cannot be explicitly wiped until evicted or
-  process exit.
+  process exit; (3) `hayro::render` is synchronous and cannot be preempted mid-page, so `close_pdf`
+  and Lock wait up to 250 ms (`PDF_CLOSE_DRAIN_TIMEOUT`) for an in-flight render to finish and
+  zeroize its `ActivePdfSession` without stalling the UI thread — if a slow page render exceeds
+  250 ms, the decrypted PDF buffer is dropped and zeroized immediately when that render returns
+  (before PNG encoding).
 * **In-vault Text & Markdown editor & full-text search (`crates/pyxis-service/src/text.rs`)**: text
   and Markdown files (capped at **16 MiB**, UTF-8 validated, NUL-byte/binary files refused) are
   decrypted strictly into RAM, rendered offline in Markdown preview with **zero** network image

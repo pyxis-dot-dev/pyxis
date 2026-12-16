@@ -36,8 +36,9 @@ use serde::Serialize;
 use std::fmt;
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -66,6 +67,11 @@ const MAX_PAGE_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_SEARCH_HITS: usize = 500;
 /// Maximum query length in bytes for in-vault text search.
 const MAX_SEARCH_QUERY_BYTES: usize = 200;
+/// Maximum time `close_pdf` / `Session::close` waits for an in-flight
+/// `hayro::render` or `search_pdf` call to drop its `Arc<ActivePdfSession>`
+/// (and thus zeroize the decrypted PDF bytes) before returning. Bounded so
+/// closing or locking never stalls the UI thread indefinitely (F12).
+pub const PDF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Platform-appropriate byte limit for opening a PDF in the in-memory viewer.
 pub const fn max_pdf_bytes() -> u64 {
@@ -184,11 +190,67 @@ pub struct ActivePdfSession {
     pdf: Pdf,
     pages: Vec<PdfPageSize>,
     cancel: Arc<AtomicBool>,
+    /// Count of in-flight `render_pdf_page` / `search_pdf` operations holding
+    /// an `Arc<ActivePdfSession>`, paired with a condvar so `cancel_and_drain`
+    /// can wait briefly for them to finish and release the decrypted PDF bytes.
+    in_flight: Mutex<usize>,
+    in_flight_done: Condvar,
+}
+
+/// RAII guard decrementing [`ActivePdfSession::in_flight`] on drop (including
+/// panic unwinds) and waking any thread waiting in `cancel_and_drain`.
+struct InFlightPdfOp<'a> {
+    active: &'a ActivePdfSession,
+}
+
+impl Drop for InFlightPdfOp<'_> {
+    fn drop(&mut self) {
+        let mut count = crate::guard(&self.active.in_flight);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.active.in_flight_done.notify_all();
+        }
+    }
 }
 
 impl ActivePdfSession {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Registers an in-flight render/search op, failing closed if already cancelled.
+    fn enter_op(&self) -> Result<InFlightPdfOp<'_>, AppError> {
+        let mut count = crate::guard(&self.in_flight);
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        *count += 1;
+        Ok(InFlightPdfOp { active: self })
+    }
+
+    /// Signals cancellation and waits up to [`PDF_CLOSE_DRAIN_TIMEOUT`] for
+    /// in-flight renders/searches to drop their `Arc<ActivePdfSession>`.
+    pub fn cancel_and_drain(&self) {
+        self.cancel_and_drain_for(PDF_CLOSE_DRAIN_TIMEOUT);
+    }
+
+    fn cancel_and_drain_for(&self, timeout: Duration) {
+        self.cancel();
+        let deadline = Instant::now() + timeout;
+        let mut count = crate::guard(&self.in_flight);
+        while *count > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, wait_res) = self
+                .in_flight_done
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
     }
 }
 
@@ -570,16 +632,20 @@ impl AppService {
             pdf,
             pages: pages.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
+            in_flight: Mutex::new(0),
+            in_flight_done: Condvar::new(),
         });
 
-        let mut slot = crate::guard(&session.active_pdf);
-        if session.closed.load(Ordering::SeqCst) {
-            return Err(AppError::locked());
+        let prev = {
+            let mut slot = crate::guard(&session.active_pdf);
+            if session.closed.load(Ordering::SeqCst) {
+                return Err(AppError::locked());
+            }
+            slot.replace(active)
+        };
+        if let Some(prev) = prev {
+            prev.cancel_and_drain();
         }
-        if let Some(prev) = slot.replace(active) {
-            prev.cancel();
-        }
-        drop(slot);
 
         Ok(PdfOpenResult {
             doc_token: Some(doc_token),
@@ -607,42 +673,54 @@ impl AppService {
                 "PDF page index out of range.",
             ));
         }
-        if session.closed.load(Ordering::SeqCst) || active.cancel.load(Ordering::SeqCst) {
-            return Err(AppError::locked());
-        }
 
-        let page =
-            active.pdf.pages().get(idx).ok_or_else(|| {
+        // Render inside an explicit scope so `in_flight` and `active` (holding
+        // the decrypted PDF bytes) are dropped immediately once rasterization
+        // finishes or cancels — before RGB conversion and PNG encoding (F12).
+        let (pixmap, w, h) = {
+            let _in_flight = active.enter_op()?;
+            if session.closed.load(Ordering::SeqCst) || active.cancel.load(Ordering::SeqCst) {
+                return Err(AppError::locked());
+            }
+
+            let page = active.pdf.pages().get(idx).ok_or_else(|| {
                 AppError::with(Problem::InvalidInput, "PDF page index out of range.")
             })?;
-        let raw_dims = page.render_dimensions();
-        let (w, h, x_scale, y_scale) =
-            compute_render_size(raw_dims, target_width_px, MAX_RENDER_DIM);
+            let raw_dims = page.render_dimensions();
+            let (w, h, x_scale, y_scale) =
+                compute_render_size(raw_dims, target_width_px, MAX_RENDER_DIM);
 
-        let pixmap = catch_unwind(AssertUnwindSafe(|| {
-            let cache = RenderCache::new();
-            let interp = InterpreterSettings::default();
-            let render_cfg = RenderSettings::default();
-            render(
-                page,
-                &cache,
-                &interp,
-                &render_cfg,
-                &PixmapSettings {
-                    x_scale,
-                    y_scale,
-                    bg_color: WHITE,
-                },
-            )
-        }))
-        .map_err(|_| {
-            AppError::with(
-                Problem::Other,
-                "This PDF page could not be rendered safely.",
-            )
-        })?;
+            let pixmap = catch_unwind(AssertUnwindSafe(|| {
+                let cache = RenderCache::new();
+                let interp = InterpreterSettings::default();
+                let render_cfg = RenderSettings::default();
+                render(
+                    page,
+                    &cache,
+                    &interp,
+                    &render_cfg,
+                    &PixmapSettings {
+                        x_scale,
+                        y_scale,
+                        bg_color: WHITE,
+                    },
+                )
+            }))
+            .map_err(|_| {
+                AppError::with(
+                    Problem::Other,
+                    "This PDF page could not be rendered safely.",
+                )
+            })?;
 
-        if session.closed.load(Ordering::SeqCst) || active.cancel.load(Ordering::SeqCst) {
+            if session.closed.load(Ordering::SeqCst) || active.cancel.load(Ordering::SeqCst) {
+                return Err(AppError::locked());
+            }
+            (pixmap, w, h)
+        };
+        drop(active);
+
+        if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
 
@@ -677,6 +755,7 @@ impl AppService {
     pub fn search_pdf(&self, doc_token: &str, query: &str) -> Result<Vec<PdfSearchHit>, AppError> {
         let session = self.current_session().ok_or_else(AppError::locked)?;
         let active = get_active_pdf(&session, doc_token)?;
+        let _in_flight = active.enter_op()?;
 
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -743,21 +822,25 @@ impl AppService {
     }
 
     /// Closes the active PDF session, cancelling any in-flight work and
-    /// immediately dropping/zeroizing the decrypted PDF buffer.
+    /// waiting briefly (up to [`PDF_CLOSE_DRAIN_TIMEOUT`]) for in-flight
+    /// renders/searches to drop their references and zeroize the PDF buffer.
     pub fn close_pdf(&self, doc_token: Option<&str>) {
         let Some(session) = self.current_session() else {
             return;
         };
-        let mut slot = crate::guard(&session.active_pdf);
-        let should_clear = match (slot.as_ref(), doc_token) {
-            (Some(active), Some(tok)) => {
-                bool::from(active.doc_token.as_bytes().ct_eq(tok.as_bytes()))
-            }
-            (Some(_), None) => true,
-            (None, _) => false,
+        let prev = {
+            let mut slot = crate::guard(&session.active_pdf);
+            let should_clear = match (slot.as_ref(), doc_token) {
+                (Some(active), Some(tok)) => {
+                    bool::from(active.doc_token.as_bytes().ct_eq(tok.as_bytes()))
+                }
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if should_clear { slot.take() } else { None }
         };
-        if should_clear && let Some(prev) = slot.take() {
-            prev.cancel();
+        if let Some(prev) = prev {
+            prev.cancel_and_drain();
         }
     }
 }
@@ -1226,5 +1309,92 @@ mod tests {
         assert!(shown.contains("page_count: 5"));
         assert!(shown.contains("encrypted: true"));
         assert!(shown.contains(".."));
+    }
+
+    #[test]
+    fn close_pdf_drains_in_flight_op_and_respects_timeout_bound() {
+        let (_dir, svc) = setup_service();
+        let pdf_bytes = make_sample_pdf(&["Drain Test"], [0, 0, 612, 792]);
+        let session = svc.current_session().unwrap();
+        let id = session
+            .container_add_from_reader(
+                "docs/drain.pdf",
+                pdf_bytes.len() as u64,
+                &mut Cursor::new(pdf_bytes),
+            )
+            .unwrap();
+        let id_hex = store::to_hex(&id);
+
+        let opened = svc.open_pdf(&id_hex, None).unwrap();
+        let token = opened.doc_token.unwrap();
+        let active = get_active_pdf(&session, &token).unwrap();
+        let weak = Arc::downgrade(&active);
+
+        // 1. Short in-flight render: close_pdf waits for it to finish and drop
+        // its Arc<ActivePdfSession> before returning.
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_w = Arc::clone(&entered);
+        let worker_active = Arc::clone(&active);
+        let worker = std::thread::spawn(move || {
+            let _guard = worker_active.enter_op().unwrap();
+            entered_w.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            drop(_guard);
+            drop(worker_active);
+        });
+        drop(active);
+
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        svc.close_pdf(Some(&token));
+        worker.join().unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "ActivePdfSession must be dropped once in-flight op drains"
+        );
+
+        // 2. Slow in-flight op exceeding the bound: cancel_and_drain_for
+        // returns promptly instead of blocking indefinitely.
+        let opened2 = svc.open_pdf(&id_hex, None).unwrap();
+        let token2 = opened2.doc_token.unwrap();
+        let active2 = get_active_pdf(&session, &token2).unwrap();
+        let weak2 = Arc::downgrade(&active2);
+        let release = Arc::new(AtomicBool::new(false));
+        let release_w = Arc::clone(&release);
+        let entered2 = Arc::new(AtomicBool::new(false));
+        let entered2_w = Arc::clone(&entered2);
+        let worker_active2 = Arc::clone(&active2);
+        let worker2 = std::thread::spawn(move || {
+            let _guard = worker_active2.enter_op().unwrap();
+            entered2_w.store(true, Ordering::SeqCst);
+            while !release_w.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(_guard);
+            drop(worker_active2);
+        });
+
+        while !entered2.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let start = Instant::now();
+        active2.cancel_and_drain_for(Duration::from_millis(30));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "bounded drain took too long: {elapsed:?}"
+        );
+        assert!(
+            active2.enter_op().is_err(),
+            "cancelled session must refuse new ops"
+        );
+
+        // Release worker and drop remaining strong refs -> weak2 expires.
+        release.store(true, Ordering::SeqCst);
+        worker2.join().unwrap();
+        drop(active2);
+        svc.close_pdf(Some(&token2));
+        assert!(weak2.upgrade().is_none());
     }
 }
