@@ -112,3 +112,14 @@ A finding is ticked in `pyxisOS/REMEDIATION.md` only when its **Done when** chec
 - Prefer a short-lived branch + PR (`git switch -c feat/<name>` or `fix/<name>`) instead of committing straight to `main` whenever a task is a multi-commit feature, touches Rust/Flutter/OS/CI workflows, or could fail a cross-platform CI check (such as `windows-latest`). That way GitHub CI runs all checks on the PR before anything merges into `main`.
 - If the user starts a non-trivial task while on `main`, proactively remind them or offer to create a branch before making the first commit.
 - Docs-only tweaks or trivial single-file edits are fine directly on `main`.
+
+---
+
+## 8. Versioning
+
+- On commits or PRs with user-visible changes, evaluate whether the change warrants a SemVer bump and **suggest it to the user** (with the proposed new version and reason) rather than letting the version sit unchanged forever:
+  - **No bump:** docs, CI/tooling, tests, or internal refactors with no user-visible effect.
+  - **Patch (`0.1.x`):** bug fixes, security fixes, or small performance/UX improvements.
+  - **Minor (`0.x.0`):** new user-facing features, new CLI/UI capabilities, or notable pyxisOS milestones.
+  - **Major (`1.0.0`+):** explicit stable-release milestone or breaking changes (always require explicit user approval).
+- When a bump is approved, keep all version files in sync: `crates/pyxis-{mlock,core,cli,service,ffi}/Cargo.toml` (including intra-workspace `pyxis-core` version pins), `pyxis-sysd/Cargo.toml`, `Cargo.lock`, and `app/pubspec.yaml` (also increment the `+N` build number so signed Android APK upgrades install cleanly).
