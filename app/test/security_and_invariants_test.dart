@@ -365,6 +365,32 @@ void main() {
       expect(videoCtrl.contains('.open(Media('), isFalse);
     });
 
+    test('media_kit, the video plugin and pyxis:// share one libmpv', () {
+      // Two libmpv copies in one process abort in mpv's option code as soon
+      // as the video plugin creates its render context (AppImage crash).
+      final main = _stripCodeComments(File('lib/main.dart').readAsStringSync());
+      expect(main, contains('MediaKit.ensureInitialized(libmpv: LibmpvLibrary.path)'));
+      for (final path in [
+        'lib/media/video_controller.dart',
+        'lib/media/audio_controller.dart',
+      ]) {
+        final src = _stripCodeComments(File(path).readAsStringSync());
+        expect(src, contains('LibmpvLibrary.streamCbAddRoAddress()'), reason: path);
+        expect(src.contains('DynamicLibrary.open('), isFalse, reason: path);
+      }
+      final lib = _stripCodeComments(
+        File('lib/media/libmpv_library.dart').readAsStringSync(),
+      );
+      // Linux: the copy already linked by libmedia_kit_video_plugin.so.
+      expect(lib, contains("'dladdr'"));
+      expect(lib, contains("'mpv_create'"));
+      // Fallback order must match media_kit's own (libmpv.so first).
+      expect(lib, contains("['libmpv.so', 'libmpv.so.2', 'libmpv.so.1']"));
+
+      final cmake = File('linux/CMakeLists.txt').readAsStringSync();
+      expect(cmake, contains('BUILD_WITH_INSTALL_RPATH TRUE'));
+    });
+
     test('Android release R8/ProGuard keeps Rust JNI host classes and methods', () {
       final bridge = _stripCodeComments(
         File('android/app/src/main/kotlin/dev/pyxis/app/PyxisBridge.kt').readAsStringSync(),

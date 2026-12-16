@@ -1,11 +1,10 @@
 import 'dart:async';
-import 'dart:ffi' as ffi;
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:pyxis/bridge/api.dart';
+import 'package:pyxis/media/libmpv_library.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Encrypted video playback controller backed by `media_kit` (`libmpv`).
@@ -240,33 +239,8 @@ class PyxisVideoController extends ChangeNotifier {
     }
   }
 
-  static int _resolveMpvStreamCbAddRo() {
-    final envPath = Platform.environment['LIBMPV_LIBRARY_PATH'];
-    final candidates = <String>[
-      if (envPath != null && envPath.isNotEmpty) envPath,
-      if (Platform.isLinux) ...['libmpv.so.2', 'libmpv.so', 'libmpv.so.1'],
-      if (Platform.isAndroid) ...['libmpv.so', 'libmpv.so.2'],
-      if (Platform.isWindows) ...['libmpv-2.dll', 'mpv-2.dll', 'mpv-1.dll'],
-      if (Platform.isMacOS) ...[
-        'Mpv.framework/Mpv',
-        'libmpv.2.dylib',
-        'libmpv.dylib',
-      ],
-    ];
-    for (final name in candidates) {
-      try {
-        final lib = ffi.DynamicLibrary.open(name);
-        return lib.lookup<ffi.Void>('mpv_stream_cb_add_ro').address;
-      } catch (_) {}
-    }
-    try {
-      return ffi.DynamicLibrary.process()
-          .lookup<ffi.Void>('mpv_stream_cb_add_ro')
-          .address;
-    } catch (_) {
-      return 0;
-    }
-  }
+  static int _resolveMpvStreamCbAddRo() =>
+      LibmpvLibrary.streamCbAddRoAddress();
 
   /// Builds the loopback fallback video URL matching `loopback.rs`'s
   /// `/v/<token>/video/<id>` route, handling trailing slashes cleanly.

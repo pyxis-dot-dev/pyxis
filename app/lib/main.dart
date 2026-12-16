@@ -24,13 +24,15 @@ import 'package:pyxis/features/viewer/gallery_view.dart';
 import 'package:pyxis/features/viewer/pdf_viewer.dart';
 import 'package:pyxis/features/viewer/photo_viewer.dart';
 import 'package:pyxis/features/viewer/text_editor_screen.dart';
+import 'package:pyxis/media/libmpv_library.dart';
 import 'package:pyxis/platform/android_channel.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  MediaKit.ensureInitialized();
+  // One libmpv for media_kit and the video plugin (see LibmpvLibrary).
+  MediaKit.ensureInitialized(libmpv: LibmpvLibrary.path);
   await initPyxisBridge();
   final androidDir = Platform.isAndroid
       ? await PyxisAndroidChannel.getAppFilesDir()
