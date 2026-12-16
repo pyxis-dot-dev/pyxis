@@ -61,6 +61,14 @@ jobs:
         with:
           shared-key: release-build
 
+      - name: Ensure unzip is available (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install -y --no-progress unzip
+            echo 'C:\ProgramData\chocolatey\bin' >> "$GITHUB_PATH"
+          fi
+
       - name: Set up Flutter (stable)
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2.23.0
         with:
