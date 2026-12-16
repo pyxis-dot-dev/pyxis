@@ -1,5 +1,9 @@
 # Build output
 /target/
+/dist/
+AppDir/
+*.AppDir/
+.dart_tool/
 
 # OS image build output (mkosi writes image.raw + split artifacts into mkosi/)
 /mkosi/*.raw
@@ -37,6 +41,9 @@
 *.deb
 *.apk
 *.aab
+*.AppImage
+*.exe
+SHA256SUMS.txt
 /samples/
 # ...except the Flutter app icons and launcher assets.
 !/app/android/app/src/main/res/**/*.png
@@ -47,6 +54,7 @@
 /app/android/app/src/main/jniLibs/
 /app/android/local.properties
 /app/android/key.properties
+key.properties
 # Kotlin/Gradle daemon session data (recreated on every android build).
 /app/android/.kotlin/
 *.jks
