@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pyxis
+Comment=Encrypted zero-plaintext-on-disk local media & document vault
+Exec=pyxis
+Icon=dev.pyxis.app
+Categories=Utility;Security;
+Terminal=false
+StartupWMClass=dev.pyxis.app
