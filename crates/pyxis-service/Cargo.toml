@@ -1,6 +1,6 @@
 [package]
 name = "pyxis-service"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 license.workspace = true
@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-pyxis-core = { version = "0.1.0", path = "../pyxis-core" }
+pyxis-core = { version = "0.1.1", path = "../pyxis-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = "1.9.1"

@@ -1,6 +1,6 @@
 [package]
 name = "pyxis-ffi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Flutter FFI bridge (flutter_rust_bridge v2) over pyxis-service"
