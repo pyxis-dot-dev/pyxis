@@ -55,6 +55,8 @@ Never spawn shells (`sh`, `bash`, `dash`, `zsh`) or pass user/IPC strings to `st
 
 ## 5. Checks & verification
 
+**CI parity is mandatory:** local pre-push verification MUST run the **exact** commands and flags from `.github/workflows/ci.yml` and `.github/workflows/audit.yml` (via `./test.sh` plus the QEMU gate). Never substitute a hand-picked `-p` crate subset for a `--workspace` CI command — if a CI job or matrix target (e.g., `windows-latest` with `--workspace --exclude pyxis-sysd --all-targets`) cannot be executed verbatim locally, report that exact gap explicitly rather than claiming full parity.
+
 Run the checks matching what you changed:
 
 | Changed area | Required checks |
