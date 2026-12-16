@@ -20,7 +20,7 @@ use pyxis_core::store::{self, HEADER_FILE};
 use pyxis_core::vault::VaultKey;
 use serde::Serialize;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// Prefix of every quick-unlock Keystore alias ("pyxis-quick-<32 hex>").
@@ -76,7 +76,7 @@ mod legacy {
         if !present(vault) {
             return false;
         }
-        if let Ok(Some(bytes)) = read_optional(vault, QUICK_FILE)
+        if let Ok(Some(bytes)) = read_optional(vault, QUICK_FILE, quick::QUICK_LEN)
             && let Ok(blob) = QuickBlob::from_bytes(&bytes)
         {
             ks.delete(&alias_for(&blob.binding.enrollment));
@@ -164,12 +164,30 @@ impl Status {
     }
 }
 
-fn read_optional(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, AppError> {
-    match fs::read(dir.join(name)) {
-        Ok(b) => Ok(Some(b)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(AppError::of(e)),
+fn read_optional(dir: &Path, name: &str, max_len: usize) -> Result<Option<Vec<u8>>, AppError> {
+    let file = match fs::File::open(dir.join(name)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(AppError::of(e)),
+    };
+    let meta = file.metadata().map_err(AppError::of)?;
+    if meta.len() > max_len as u64 {
+        return Err(AppError::with(
+            Problem::QuickUnlockFailed,
+            "Quick unlock file is oversize.",
+        ));
     }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_len));
+    file.take((max_len as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(AppError::of)?;
+    if buf.len() > max_len {
+        return Err(AppError::with(
+            Problem::QuickUnlockFailed,
+            "Quick unlock file is oversize.",
+        ));
+    }
+    Ok(Some(buf))
 }
 
 fn header_bytes(dir: &Path) -> Result<Vec<u8>, AppError> {
@@ -182,12 +200,12 @@ fn load(p: &Place, ks: &dyn Keystore) -> Result<Option<(QuickBlob, QuickState)>,
     if legacy::remove_all(&p.vault, ks) {
         return Err(TurnedOff::Updated);
     }
-    let blob = match read_optional(&p.files, QUICK_FILE) {
+    let blob = match read_optional(&p.files, QUICK_FILE, quick::QUICK_LEN) {
         Ok(None) => return Ok(None),
         Ok(Some(b)) => QuickBlob::from_bytes(&b).map_err(|_| TurnedOff::Damaged)?,
         Err(_) => return Err(TurnedOff::Damaged),
     };
-    let state = match read_optional(&p.files, QUICK_STATE_FILE) {
+    let state = match read_optional(&p.files, QUICK_STATE_FILE, state::MAX_STATE_LEN) {
         Ok(Some(b)) => state::decode(&b, ks).map_err(|e| match e {
             // The MAC key itself is gone: the Keystore was reset.
             StateError::Keystore(KsError::Invalidated) => TurnedOff::Invalidated,
@@ -229,7 +247,7 @@ fn remove(dir: &Path, name: &str) {
 /// blob's enrollment id, if readable) and both files go.
 pub fn disable(p: &Place, ks: &dyn Keystore) {
     legacy::remove_all(&p.vault, ks);
-    if let Ok(Some(bytes)) = read_optional(&p.files, QUICK_FILE)
+    if let Ok(Some(bytes)) = read_optional(&p.files, QUICK_FILE, quick::QUICK_LEN)
         && let Ok(blob) = QuickBlob::from_bytes(&bytes)
     {
         ks.delete(&alias_for(&blob.binding.enrollment));
@@ -242,7 +260,7 @@ pub fn disable(p: &Place, ks: &dyn Keystore) {
 /// The Keystore alias in one app-private quick-unlock folder (for
 /// `Keystore::purge`).
 pub fn alias_in(files: &Path) -> Option<String> {
-    let bytes = read_optional(files, QUICK_FILE).ok()??;
+    let bytes = read_optional(files, QUICK_FILE, quick::QUICK_LEN).ok()??;
     QuickBlob::from_bytes(&bytes)
         .ok()
         .map(|b| alias_for(&b.binding.enrollment))

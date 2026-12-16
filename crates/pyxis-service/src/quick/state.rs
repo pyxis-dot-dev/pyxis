@@ -29,6 +29,9 @@ use serde::{Deserialize, Serialize};
 const MAGIC: &[u8; 4] = b"GVQS";
 const VERSION: u8 = 1;
 const MAX_JSON: usize = 4096;
+/// Maximum valid size of `quick.gvs`: 4-byte magic + 1-byte version +
+/// 2-byte length + `MAX_JSON` + 32-byte HMAC-SHA256 tag.
+pub(super) const MAX_STATE_LEN: usize = 7 + MAX_JSON + 32;
 const MAC_LABEL: &[u8] = b"pyxis/v1/quick-state";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

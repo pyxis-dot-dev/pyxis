@@ -532,3 +532,39 @@ fn unlock_fails_closed_when_state_cannot_be_saved() {
         "unlock must not succeed if counter cannot be persisted"
     );
 }
+
+#[test]
+fn oversize_quick_files_are_rejected_and_removed() {
+    let v = vault();
+    let ks = FakeKeystore::new();
+
+    // 1. Oversize quick.gvq in app-private storage (1 byte over QUICK_LEN).
+    on(&v, &ks, Policy::BALANCED, 0);
+    let blob_path = v.place.files.join(QUICK_FILE);
+    fs::write(&blob_path, vec![0x41u8; quick::QUICK_LEN + 1]).unwrap();
+    assert!(alias_in(&v.place.files).is_none());
+    let s = status(&v.place, &ks, &at(1000), false);
+    assert!(!s.enabled);
+    assert_eq!(s.turned_off, Some(TurnedOff::Damaged.message()));
+    assert!(!blob_path.exists());
+    assert!(!v.place.files.join(QUICK_STATE_FILE).exists());
+
+    // 2. Oversize quick.gvs in app-private storage (1 byte over MAX_STATE_LEN).
+    on(&v, &ks, Policy::BALANCED, 2000);
+    let state_path = v.place.files.join(QUICK_STATE_FILE);
+    fs::write(&state_path, vec![0x42u8; state::MAX_STATE_LEN + 1]).unwrap();
+    let s = status(&v.place, &ks, &at(3000), false);
+    assert!(!s.enabled);
+    assert_eq!(s.turned_off, Some(TurnedOff::Damaged.message()));
+    assert!(!blob_path.exists());
+    assert!(!state_path.exists());
+
+    // 3. Oversize legacy quick.gvq planted in the shared vault folder.
+    let legacy_blob = v.dir.join(QUICK_FILE);
+    fs::write(&legacy_blob, vec![0x43u8; 64 * 1024]).unwrap();
+    assert!(alias_in(&v.dir).is_none());
+    let s = status(&v.place, &ks, &at(4000), false);
+    assert!(!s.enabled);
+    assert_eq!(s.turned_off, Some(TurnedOff::Updated.message()));
+    assert!(!legacy_blob.exists());
+}
