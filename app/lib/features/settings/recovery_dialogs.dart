@@ -78,7 +78,7 @@ Future<void> showRecoveryKeyRevealDialog(
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(color: p.accent.withValues(alpha: 0.5)),
                       ),
-                      child: SelectableText(
+                      child: Text(
                         rows.join('\n'),
                         textAlign: TextAlign.center,
                         style: TextStyle(
