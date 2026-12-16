@@ -335,14 +335,11 @@ pub fn create(
     out: &mut ArchiveScratch,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(), AppError> {
-    let pw_vec = password
-        .filter(|p| !p.is_empty())
-        .map(|p| p.as_bytes().to_vec());
-    let has_pw = pw_vec.is_some();
+    let non_empty_pw = password.filter(|p| !p.is_empty());
+    let has_pw = non_empty_pw.is_some();
 
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .solid(false)
-        .password(pw_vec)
         .header_encryption(has_pw && encrypt_headers);
 
     match level {
@@ -404,6 +401,22 @@ pub fn create(
             }
         }
         on_progress(idx + 1, total);
+    }
+
+    if session.closed.load(Ordering::SeqCst) {
+        return Err(AppError::locked());
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(AppError::from("Cancelled."));
+    }
+
+    // Residual (F10): `rars` 0.13.2 `Builder::password` takes an owned
+    // `Option<Vec<u8>>` into a private field with no zeroize-on-drop or
+    // borrowing/extraction API. Defer handing the copy to `rars` until right
+    // before `write_to` so early lock/cancel/source errors never allocate an
+    // unwiped copy. Documented in `docs/THREAT_MODEL.md`.
+    if let Some(pw) = non_empty_pw {
+        builder = builder.password(Some(pw.as_bytes().to_vec()));
     }
 
     let write_cancel = WriteCancellation::new();

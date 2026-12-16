@@ -377,7 +377,13 @@ it can, but cannot guarantee it:
   vault, its entry list is readable without the archive password (use `.7z` or `.rar` when exported
   filename secrecy matters); (2) archive parsers (`zip`, `sevenz-rust2`, `rars`) are third-party
   pure-Rust crates that run in-process (wrapped in `catch_unwind` and resource limits, but not
-  OS-sandboxed).
+  OS-sandboxed); (3) while Pyxis holds archive passwords in `Zeroizing<String>` and passes borrowed
+  slices wherever the upstream API allows (`zip`, `rars` read/extract), `rars` (`Builder::password`
+  on RAR5 creation) and `sevenz-rust2` (`Password` on 7z inspect/extract/create) take owned `Vec<u8>`
+  buffers without zeroize-on-drop or buffer-retrieval APIs, so a transient heap copy of an archive
+  password (not the vault master key) can remain unwiped inside those crates until the allocator
+  reuses the memory (on pyxisOS, panic lock `SIGKILL`s the UI process and `init_on_free=1` zeroes
+  all pages).
 * **In-vault PDF viewing (`.pdf`)**: PDFs are decrypted, parsed, rasterized, and searched entirely
   in pure Rust (`#![forbid(unsafe_code)]`, `crates/pyxis-service/src/pdf.rs` backed by `hayro` —
   zero C/C++ PDFium/JBIG2/JPEG2000 parsers). Raw decrypted PDF bytes never touch disk and never
