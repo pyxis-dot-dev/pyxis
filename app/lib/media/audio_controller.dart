@@ -291,10 +291,25 @@ class PyxisAudioController extends ChangeNotifier {
         return;
       }
 
-      await player.open(Media(uri), play: true);
+      // Load directly via `stop` + `pause` + `add` (`loadfile`) + `jump(0)`
+      // rather than `player.open`, because media_kit's `open()` writes a
+      // temporary playlist file and invokes `loadlist`, which both touches disk
+      // (leaking loopback URIs/tokens) AND causes libmpv to reject custom
+      // `mpv_stream_cb_add_ro` (`pyxis://`) URLs with `--load-unsafe-playlists`.
+      // `player.add()` appends without selecting index 0 after `player.stop()`,
+      // so `jump(0)` is required to start loading and playing the track.
+      await player.stop();
+      if (_disposed || gen != _opGen) return;
+      await player.pause();
+      if (_disposed || gen != _opGen) return;
+      await player.add(Media(uri));
+      if (_disposed || gen != _opGen) return;
+      await player.jump(0);
       if (_disposed || gen != _opGen) return;
       await player.setRate(_speed);
+      if (_disposed || gen != _opGen) return;
       await player.setVolume(_volume);
+      if (_disposed || gen != _opGen) return;
       onPlaybackActivity?.call();
     });
   }

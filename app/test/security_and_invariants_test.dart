@@ -152,6 +152,7 @@ void main() {
         'createTemp',
         'getTemporaryDirectory',
         'RandomAccessFile',
+        '.open(Media(',
       ];
       final libDir = Directory('lib');
       for (final entity in libDir.listSync(recursive: true)) {
@@ -363,6 +364,17 @@ void main() {
       expect(videoCtrl.contains("'demuxer-lavf-format', ''"), isFalse);
       expect(videoCtrl, contains('await p.add(Media(uri))'));
       expect(videoCtrl.contains('.open(Media('), isFalse);
+    });
+
+    test('PyxisAudioController loads tracks without media_kit temp playlist files', () {
+      final audioCtrl = _stripCodeComments(
+        File('lib/media/audio_controller.dart').readAsStringSync(),
+      );
+      expect(audioCtrl, contains('await player.stop()'));
+      expect(audioCtrl, contains('await player.pause()'));
+      expect(audioCtrl, contains('await player.add(Media(uri))'));
+      expect(audioCtrl, contains('await player.jump(0)'));
+      expect(audioCtrl.contains('.open(Media('), isFalse);
     });
 
     test('media_kit, the video plugin and pyxis:// share one libmpv', () {
