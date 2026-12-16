@@ -22,7 +22,8 @@ use super::{
     CONTAINER_FILE, Container, ContainerError, ContainerParams, EntryKind, HEADER_FILE, IndexEntry,
     KIND_DATA, KIND_INDEX, KIND_THUMB, LogicalIndex, PageRef, SuperParsed, SuperblockHealth,
     check_lock, create_inner, create_staged_container, data_offset, data_room, decode_index,
-    expected_file_len, index_room, open_page, pages_for_bytes, read_at, vault_path_exists,
+    expected_file_len, index_room, open_page, pages_for_bytes, read_at, validate_superblock_pair,
+    vault_path_exists,
 };
 use crate::store::{self, VaultLock};
 use crate::vault::{EntryId, VaultError, VaultKey};
@@ -389,6 +390,12 @@ impl Inspector {
         if newer_first.is_empty() {
             return Ok(LoadedRoot::None);
         }
+        // Only a slot pair that passes the same pairing rules as Container::open
+        // (initial create state or linked consecutive generations) can be Clean.
+        let pair_ok = match (&slots[0], &slots[1]) {
+            (Ok(a), Ok(b)) => validate_superblock_pair(a, b).is_ok(),
+            _ => false,
+        };
         // Try the newest authentic root first; fall back to the older one
         // when its index and pages still authenticate.
         let mut last_index_err: Option<&'static str> = None;
@@ -401,7 +408,7 @@ impl Inspector {
             match self.load_index(&live, root) {
                 Ok(index) => {
                     let used_older = i > 0;
-                    let health = if used_older || slots[0].is_err() || slots[1].is_err() {
+                    let health = if used_older || !pair_ok {
                         SuperblockHealth::Degraded
                     } else {
                         SuperblockHealth::Clean
@@ -1296,7 +1303,7 @@ fn split_partial(
 fn ordered_roots(slots: &[Result<SuperParsed, ContainerError>; 2]) -> Vec<&SuperParsed> {
     let mut roots: Vec<&SuperParsed> = slots.iter().filter_map(|s| s.as_ref().ok()).collect();
     roots.sort_by_key(|s| std::cmp::Reverse(s.generation));
-    roots.dedup_by_key(|s| s.generation);
+    roots.dedup();
     roots
 }
 
@@ -2722,5 +2729,83 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+    }
+
+    #[test]
+    fn check_marks_non_consecutive_superblock_pair_degraded_and_salvages() {
+        let tmp = Scratch::new();
+        let vault = tmp.vault();
+        let dest = tmp.dest();
+        let (lock, mut c) = create_at(&vault);
+        // gen 2 lands in slot 1 (slot 0 = gen 1, slot 1 = gen 2).
+        c.add(&lock, "f1.txt", b"one").unwrap();
+        let pxc_path = vault.join(CONTAINER_FILE);
+        let mut gen2_slot1 = vec![0u8; PAGE as usize];
+        {
+            let mut f = File::open(&pxc_path).unwrap();
+            f.seek(SeekFrom::Start(super::super::slot_offset(PAGE, 1)))
+                .unwrap();
+            f.read_exact(&mut gen2_slot1).unwrap();
+        }
+        // Advance to gen 5: gen 3 (slot 0), gen 4 (slot 1), gen 5 (slot 0).
+        c.add(&lock, "f2.txt", b"two").unwrap();
+        c.add(&lock, "f3.txt", b"three").unwrap();
+        c.add(&lock, "f4.txt", b"four").unwrap();
+        drop(c);
+        drop(lock);
+
+        // Overwrite slot 1 with the older authentic gen 2 page: now slot 0 = gen 5
+        // and slot 1 = gen 2 (both authentic, but not consecutive).
+        {
+            let mut f = OpenOptions::new().write(true).open(&pxc_path).unwrap();
+            f.seek(SeekFrom::Start(super::super::slot_offset(PAGE, 1)))
+                .unwrap();
+            f.write_all(&gen2_slot1).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let (lock, header) = store::open_exclusive(&vault).unwrap();
+        let key = crate::vault::unlock(&header, PW).unwrap();
+        let open_err = match Container::open(&vault, key.duplicate(), &lock) {
+            Ok(_) => panic!("non-consecutive superblock pair must fail Container::open"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(open_err, ContainerError::Damaged(why) if why.contains("not consecutive")),
+            "{open_err}"
+        );
+
+        let report = check(&vault, key.duplicate(), &lock, &mut |_, _| {}, &|| false).unwrap();
+        assert!(report.slots[0].authentic);
+        assert!(report.slots[1].authentic);
+        assert_eq!(report.slots[0].generation, Some(5));
+        assert_eq!(report.slots[1].generation, Some(2));
+        assert_eq!(report.health, Some(SuperblockHealth::Degraded));
+        assert!(!report.is_fully_ok());
+        assert!(report.index_ok);
+        assert_eq!(report.generation, Some(5));
+        assert_eq!(
+            healthy_names(&report),
+            names(&["f1.txt", "f2.txt", "f3.txt", "f4.txt"])
+        );
+
+        // Salvage still recovers all files from the newest usable root (gen 5).
+        let salvaged = salvage(
+            &vault,
+            key,
+            &lock,
+            &dest,
+            PW,
+            SalvageOptions::default(),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(salvaged.generation, Some(5));
+        assert_eq!(salvaged.recovered.len(), 4);
+        let (_dk, _dl, dest_c) = reopen(&dest);
+        assert_eq!(dest_c.health(), SuperblockHealth::Clean);
+        let got_names: HashSet<String> = dest_c.list().into_iter().map(|e| e.name).collect();
+        assert_eq!(got_names, names(&["f1.txt", "f2.txt", "f3.txt", "f4.txt"]));
     }
 }
