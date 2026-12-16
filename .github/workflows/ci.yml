@@ -62,10 +62,20 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: cargo clippy (warnings are errors)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cargo clippy --workspace --exclude pyxis-sysd --all-targets -- -D warnings
+          else
+            cargo clippy --workspace --all-targets -- -D warnings
+          fi
 
       - name: cargo test --workspace
-        run: cargo test --workspace
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cargo test --workspace --exclude pyxis-sysd
+          else
+            cargo test --workspace
+          fi
 
   flutter:
     name: Flutter + Live FFI (Linux)

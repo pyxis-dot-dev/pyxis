@@ -18,13 +18,33 @@ windows=0
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
 
 [ $windows -eq 0 ] && step "fmt" cargo fmt --all -- --check
-step "clippy" cargo clippy --workspace --all-targets -- -D warnings
-step "tests" cargo test --workspace
+if [ $windows -eq 1 ]; then
+  step "clippy" cargo clippy --workspace --exclude pyxis-sysd --all-targets -- -D warnings
+  step "tests" cargo test --workspace --exclude pyxis-sysd
+else
+  step "clippy" cargo clippy --workspace --all-targets -- -D warnings
+  step "tests" cargo test --workspace
+fi
 
 if command -v semgrep >/dev/null 2>&1; then
-  step "semgrep" semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off
+  step "semgrep crypto" semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off
+  if [ $windows -eq 0 ]; then
+    step "semgrep pyxisOS" scripts/semgrep-pyxis-os.sh
+    if [ $quick -eq 0 ]; then
+      step "semgrep fixtures" semgrep/tests/run.sh
+      step "gate self-test" scripts/check-gates-selftest.sh
+    fi
+  fi
 else
   echo -e "\n==> semgrep: skipped (semgrep not on PATH)"
+fi
+
+if [ $quick -eq 0 ]; then
+  if command -v cargo-audit >/dev/null 2>&1; then
+    step "cargo audit" cargo audit --deny warnings
+  else
+    echo -e "\n==> cargo audit: skipped (cargo-audit not on PATH)"
+  fi
 fi
 
 if command -v flutter >/dev/null 2>&1; then
@@ -39,14 +59,17 @@ if command -v flutter >/dev/null 2>&1; then
   fi
   step "flutter analyze" bash -c 'cd app && flutter analyze'
   step "flutter test" bash -c "cd app && PYXIS_FFI_LIB=\"$ffi_lib\" flutter test"
+  if [ $quick -eq 0 ] && [ $windows -eq 0 ] && [ "$(uname -s)" = "Linux" ]; then
+    step "flutter build linux (debug)" bash -c 'cd app && flutter build linux --debug'
+  fi
 else
   echo -e "\n==> flutter: skipped (flutter not on PATH)"
 fi
 
 if [ $quick -eq 0 ] && [ $windows -eq 0 ]; then
+  ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${NDK_HOME:-}}}"
   if rustup target list --installed 2>/dev/null | grep -q aarch64-linux-android \
-     && [ -n "${ANDROID_NDK_HOME:-${NDK_HOME:-}}" ]; then
-    ndk="${ANDROID_NDK_HOME:-$NDK_HOME}"
+     && [ -n "$ndk" ] && [ -d "$ndk" ]; then
     bin="$(echo "$ndk"/toolchains/llvm/prebuilt/*/bin)"
     export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
     export CXX_aarch64_linux_android="$bin/aarch64-linux-android24-clang++"
