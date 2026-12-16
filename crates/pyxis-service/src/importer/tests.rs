@@ -69,11 +69,36 @@ struct Fake {
     added: usize,
     stop: Cell<bool>,
     wipe_labels: Vec<String>,
+    /// (reading, saving) label pairs passed to `wrap`, in order.
+    read_labels: Vec<(String, String)>,
+    /// (label, size) of every check before a wipe or delete.
+    check_labels: Vec<(String, u64)>,
     /// Android: `content://` address -> file (what ContentResolver opens).
     origins: std::collections::HashMap<String, PathBuf>,
 }
 
 impl Hooks for Fake {
+    fn wrap<'a>(
+        &mut self,
+        input: Box<dyn Read + 'a>,
+        label: &str,
+        saving_label: &str,
+        _base: u64,
+        _total: u64,
+    ) -> Box<dyn Read + 'a> {
+        self.read_labels
+            .push((label.to_owned(), saving_label.to_owned()));
+        input
+    }
+    fn check<'a>(
+        &mut self,
+        output: Box<dyn Write + 'a>,
+        label: &str,
+        size: u64,
+    ) -> Box<dyn Write + 'a> {
+        self.check_labels.push((label.to_owned(), size));
+        output
+    }
     fn stopped(&self) -> bool {
         self.stop.get()
     }
@@ -142,6 +167,28 @@ fn verified_imports_are_wiped_and_empty_folders_removed() {
         [
             "Deleting originals [1/2] Trip/b.txt",
             "Deleting originals [2/2] Trip/day1/a.txt"
+        ]
+    );
+    // Each file says when it is being written to disk, and is checked with
+    // its own label and size before anything is wiped.
+    assert_eq!(
+        hooks.read_labels,
+        [
+            (
+                "Encrypting [1/2] Trip/b.txt".to_owned(),
+                "Writing [1/2] Trip/b.txt to disk\u{2026}".to_owned()
+            ),
+            (
+                "Encrypting [2/2] Trip/day1/a.txt".to_owned(),
+                "Writing [2/2] Trip/day1/a.txt to disk\u{2026}".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        hooks.check_labels,
+        [
+            ("Checking [1/2] Trip/b.txt".to_owned(), 5),
+            ("Checking [2/2] Trip/day1/a.txt".to_owned(), 5)
         ]
     );
 }
@@ -665,6 +712,7 @@ fn keep_batch_imports_multiple_files_handles_mid_batch_error_and_cancel() {
             &mut self,
             input: Box<dyn Read + 'a>,
             _label: &str,
+            _saving_label: &str,
             _base: u64,
             _total: u64,
         ) -> Box<dyn Read + 'a> {

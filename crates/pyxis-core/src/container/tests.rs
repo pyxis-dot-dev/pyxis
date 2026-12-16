@@ -1911,6 +1911,57 @@ fn grow_reports_progress_then_sync_and_still_reopens() {
 }
 
 #[test]
+fn large_grow_seals_every_page_in_place_on_several_threads() {
+    // Big enough that a batch holds several pages, so several threads seal
+    // each batch, and neither the batches nor the threads divide evenly.
+    for alg in algs() {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (header, _key, lock, mut c) = create_at(&dir, alg, 8);
+        let id = c.add(&lock, "before.bin", b"kept across the grow").unwrap();
+        let before = c.written_r.len();
+        c.grow_to(&lock, 2048).unwrap();
+        assert_eq!(c.page_count(), 2048);
+        assert_eq!(
+            fs::metadata(pxc(&dir)).unwrap().len(),
+            expected_file_len(PAGE, 2048)
+        );
+        assert_unique_randoms(&c.written_r);
+        // The dummy pages were sealed first, in page order: each grown page
+        // on disk starts with the R sealed for it, unless the grow's own
+        // index was written over it afterwards.
+        let dummies = &c.written_r[before..before + (2048 - 8)];
+        let index: HashSet<u32> = c.index_pages.iter().map(|p| p.index).collect();
+        let bytes = fs::read(pxc(&dir)).unwrap();
+        let mut checked = 0;
+        for page in 8..2048u32 {
+            if index.contains(&page) {
+                continue;
+            }
+            let off = data_offset(PAGE, page) as usize;
+            assert_eq!(
+                &bytes[off..off + FILE_RANDOM_LEN],
+                &dummies[(page - 8) as usize][..],
+                "page {page} holds another page's dummy"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 2000);
+        // The grown space is usable and the old file survives a reopen.
+        let room = data_payload_bytes(PAGE) as usize;
+        let big = vec![7u8; room * 1500];
+        let id2 = c.add(&lock, "after.bin", &big).unwrap();
+        drop(c);
+        let key = unlock(&header, PW).unwrap();
+        let opened = Container::open(&dir, key, &lock).unwrap();
+        assert_eq!(opened.page_count(), 2048);
+        assert_eq!(opened.health(), SuperblockHealth::Clean);
+        assert_eq!(&opened.read(&id).unwrap()[..], b"kept across the grow");
+        assert_eq!(*opened.read(&id2).unwrap(), big);
+    }
+}
+
+#[test]
 fn auto_grow_during_add_reports_progress() {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;

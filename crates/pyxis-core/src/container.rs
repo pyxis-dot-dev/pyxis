@@ -29,7 +29,7 @@
 //!
 //! See `docs/FORMAT.md` §14 and `docs/METADATA-PRIVACY.md`.
 
-use crate::cipher::{FILE_RANDOM_LEN, derive_record_key, open_once, seal_once};
+use crate::cipher::{FILE_RANDOM_LEN, derive_record_key, open_once, seal_once_in_place};
 use crate::store::{self, CONTAINER_FILE, HEADER_FILE, VaultLock};
 use crate::vault::{
     self, ContainerParams, EntryId, Header, VaultError, VaultKey, clean_entry_path,
@@ -356,6 +356,9 @@ pub struct Container {
     /// Told how a grow is going (see [`GrowProgress`]). Only reports; it
     /// cannot change or stop the grow, so crash safety is untouched.
     grow_progress: Option<GrowProgressFn>,
+    /// Keeps a long write from piling up in the OS cache (see
+    /// [`WRITEBACK_SYNC_BYTES`]).
+    writeback: Writeback,
     #[cfg(test)]
     written_r: Vec<[u8; FILE_RANDOM_LEN]>,
     /// Test hook: the n-th `add_batch` commit (0-based) fails as if the
@@ -544,11 +547,34 @@ fn seal_page(
     plaintext: &[u8],
     written_r: &mut Option<&mut Vec<[u8; FILE_RANDOM_LEN]>>,
 ) -> Result<Vec<u8>, ContainerError> {
+    let mut out = vec![0u8; params.page_size as usize];
+    let r = seal_page_into(key, params, kind, loc, instance, plaintext, &mut out)?;
+    if let Some(log) = written_r {
+        log.push(r);
+    }
+    Ok(out)
+}
+
+/// Seals one page straight into `out` (exactly `page_size` bytes): the
+/// fresh random `R`, then the ciphertext, then the tag. Returns `R`.
+/// Same bytes as sealing into a new buffer, without the extra copies.
+fn seal_page_into(
+    key: &VaultKey,
+    params: &ContainerParams,
+    kind: u8,
+    loc: u32,
+    instance: &[u8; 16],
+    plaintext: &[u8],
+    out: &mut [u8],
+) -> Result<[u8; FILE_RANDOM_LEN], ContainerError> {
     let payload = payload_size(params.page_size) as usize;
     if plaintext.len() != payload {
         return Err(ContainerError::InvalidInput(
             "internal: bad page plaintext length",
         ));
+    }
+    if out.len() != params.page_size as usize {
+        return Err(ContainerError::Damaged("encrypted page has the wrong size"));
     }
     // Same length and entropy source as other container records (index,
     // thumbnails): 16 bytes from OsRng, stored in the clear as
@@ -557,9 +583,6 @@ fn seal_page(
     // not from hiding R. Not independently reviewed.
     let mut r = [0u8; FILE_RANDOM_LEN];
     OsRng.fill_bytes(&mut r);
-    if let Some(log) = written_r {
-        log.push(r);
-    }
     // Same fields for context and AAD, so the key is bound to one location and one write.
     let aad = page_aad(&params.vault_id, kind, loc, instance);
     // The record-key derivation cannot fail for a 32-byte output (see
@@ -568,16 +591,130 @@ fn seal_page(
     let sub = derive_record_key(key.master(), PAGE_INFO_LABEL, key.algorithm(), &r, &aad)
         .map_err(|_| ContainerError::InvalidInput("internal: record key derivation failed"))?;
     let nonce = &ZERO_NONCE[..key.algorithm().nonce_len()];
-    let sealed = seal_once(key.algorithm(), &sub, nonce, &aad, plaintext)
-        .map_err(|_| ContainerError::Damaged("could not encrypt a page"))?;
-    let mut out = Vec::with_capacity(params.page_size as usize);
-    out.extend_from_slice(&r);
-    out.extend_from_slice(&sealed);
-    if out.len() != params.page_size as usize {
-        return Err(ContainerError::Damaged("encrypted page has the wrong size"));
+    let (head, rest) = out.split_at_mut(FILE_RANDOM_LEN);
+    let (body, tail) = rest.split_at_mut(payload);
+    head.copy_from_slice(&r);
+    body.copy_from_slice(plaintext);
+    match seal_once_in_place(key.algorithm(), &sub, nonce, &aad, body) {
+        Ok(tag) => tail.copy_from_slice(&tag),
+        Err(()) => {
+            // Never leave the plaintext behind in an output buffer.
+            body.fill(0);
+            return Err(ContainerError::Damaged("could not encrypt a page"));
+        }
     }
-    Ok(out)
+    Ok(r)
 }
+
+/// Fills `buf` (a whole number of pages) with dummy pages for the
+/// consecutive page numbers starting at `first`, on several threads.
+/// Each page gets its own fresh `R` and instance, exactly as
+/// [`Container::write_dummy`] would. Returns the `R`s in page order.
+fn seal_dummy_pages(
+    key: &VaultKey,
+    params: &ContainerParams,
+    first: u32,
+    buf: &mut [u8],
+) -> Result<Vec<[u8; FILE_RANDOM_LEN]>, ContainerError> {
+    let page_size = params.page_size as usize;
+    if page_size == 0 || !buf.len().is_multiple_of(page_size) {
+        return Err(ContainerError::InvalidInput("internal: bad dummy batch"));
+    }
+    let n_pages = buf.len() / page_size;
+    let mut plain = vec![0u8; payload_size(params.page_size) as usize];
+    plain[0] = KIND_DUMMY;
+    let plain = plain.as_slice();
+    let seal_run = |start: usize, part: &mut [u8]| {
+        let mut rs = Vec::with_capacity(part.len() / page_size);
+        for (i, out) in part.chunks_exact_mut(page_size).enumerate() {
+            let loc = u32::try_from(start + i)
+                .ok()
+                .and_then(|n| first.checked_add(n))
+                .ok_or(ContainerError::InvalidInput(
+                    "internal: page number overflow",
+                ))?;
+            let instance = fresh_id();
+            rs.push(seal_page_into(
+                key, params, KIND_DUMMY, loc, &instance, plain, out,
+            )?);
+        }
+        Ok::<_, ContainerError>(rs)
+    };
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, MAX_SEAL_THREADS)
+        .min(n_pages.max(1));
+    if workers <= 1 {
+        return seal_run(0, buf);
+    }
+    let per = n_pages.div_ceil(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = buf
+            .chunks_mut(per * page_size)
+            .enumerate()
+            .map(|(w, part)| {
+                let seal_run = &seal_run;
+                s.spawn(move || seal_run(w * per, part))
+            })
+            .collect();
+        let mut all = Vec::with_capacity(n_pages);
+        for h in handles {
+            let rs = h
+                .join()
+                .map_err(|_| ContainerError::Damaged("could not encrypt a page"))??;
+            all.extend(rs);
+        }
+        Ok(all)
+    })
+}
+
+/// At most this many threads seal pages at once during a grow.
+const MAX_SEAL_THREADS: usize = 8;
+
+/// During a long write (a grow, a large import), ask the OS to start
+/// writing to disk after this many bytes...
+const WRITEBACK_KICK_BYTES: u64 = 32 * 1024 * 1024;
+/// ...and wait until it is on disk after this many. Without this the OS can
+/// hold gigabytes in RAM, so progress races ahead and then the final
+/// fsync sits for minutes on a USB stick looking frozen. Only adds syncs;
+/// the commit order (Vault Law 13) is unchanged.
+const WRITEBACK_SYNC_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Bytes written to `vault.pxc` since the last writeback kick / sync.
+#[derive(Default)]
+struct Writeback {
+    since_kick: u64,
+    since_sync: u64,
+}
+
+impl Writeback {
+    fn note(&mut self, file: &File, bytes: u64) -> io::Result<()> {
+        self.since_kick = self.since_kick.saturating_add(bytes);
+        self.since_sync = self.since_sync.saturating_add(bytes);
+        if self.since_sync >= WRITEBACK_SYNC_BYTES {
+            file.sync_data()?;
+            *self = Writeback::default();
+            // Everything is on disk now: this only drops it from the cache.
+            start_writeback(file);
+        } else if self.since_kick >= WRITEBACK_KICK_BYTES {
+            self.since_kick = 0;
+            start_writeback(file);
+        }
+        Ok(())
+    }
+}
+
+/// Start writing the file's dirty pages to disk without waiting, and drop
+/// pages already on disk from the cache. Only advice: errors are ignored
+/// (a real write error still surfaces at the next sync).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn start_writeback(file: &File) {
+    let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn start_writeback(_file: &File) {}
 
 fn open_page(
     key: &VaultKey,
@@ -1320,7 +1457,14 @@ impl Container {
             &mut log,
         )?;
         write_at(&mut self.file, offset, &env)?;
+        self.note_written(env.len() as u64)?;
         Ok(())
+    }
+
+    /// Counts bytes written to `vault.pxc` and keeps the OS from holding
+    /// too many of them unwritten (see [`WRITEBACK_SYNC_BYTES`]).
+    fn note_written(&mut self, bytes: u64) -> io::Result<()> {
+        self.writeback.note(&self.file, bytes)
     }
 
     pub(crate) fn write_dummy(&mut self, page: u32) -> Result<PageRef, ContainerError> {
@@ -1740,6 +1884,7 @@ impl Container {
             pinned: BTreeSet::new(),
             auto_grow: false,
             grow_progress: None,
+            writeback: Writeback::default(),
             #[cfg(test)]
             written_r: Vec::new(),
             #[cfg(test)]
@@ -2965,6 +3110,7 @@ impl Container {
         let slot = inactive_slot(self.slot_gen, self.generation);
         self.write_super_slot(slot, new_gen, self.generation, &new_index_pages, &new_free)?;
         self.file.sync_all()?;
+        self.writeback = Writeback::default();
         self.generation = new_gen;
         self.slot_gen[slot as usize] = Some(new_gen);
         self.health = if self.slot_gen[0].is_some() && self.slot_gen[1].is_some() {
@@ -3346,6 +3492,7 @@ fn create_inner(
         pinned: BTreeSet::new(),
         auto_grow: false,
         grow_progress: None,
+        writeback: Writeback::default(),
         #[cfg(test)]
         written_r: Vec::new(),
         #[cfg(test)]
@@ -3463,6 +3610,7 @@ pub(crate) fn create_staged_container(
         pinned: BTreeSet::new(),
         auto_grow: false,
         grow_progress: None,
+        writeback: Writeback::default(),
         #[cfg(test)]
         written_r: Vec::new(),
         #[cfg(test)]

@@ -653,6 +653,9 @@ pub struct Tracked<T> {
     last_sent: u64,
     cancel: Arc<AtomicBool>,
     closed: Option<Arc<AtomicBool>>,
+    /// Shown once the reader hits its end, while the caller saves what it
+    /// read (e.g. an import's commit, which can take a while on a stick).
+    eof_label: Option<String>,
 }
 
 impl<T> Tracked<T> {
@@ -674,9 +677,17 @@ impl<T> Tracked<T> {
             last_sent: base,
             cancel,
             closed: session.map(|s| s.closed.clone()),
+            eof_label: None,
         };
         tracked.send();
         tracked
+    }
+
+    /// When the wrapped reader ends, say `label` (no Cancel) instead of
+    /// leaving the last "reading" line up while the caller finishes.
+    pub fn with_eof_label(mut self, label: String) -> Self {
+        self.eof_label = Some(label);
+        self
     }
 
     fn send(&self) {
@@ -689,6 +700,11 @@ impl<T> Tracked<T> {
     }
 
     fn advance(&mut self, bytes: usize) {
+        // An empty read or write is no progress (and must not put the
+        // reading label back over the end-of-file one).
+        if bytes == 0 {
+            return;
+        }
         self.done += bytes as u64;
         if self.done - self.last_sent >= 256 * 1024 || self.done >= self.total {
             self.last_sent = self.done;
@@ -716,6 +732,25 @@ impl<R: Read> Read for Tracked<R> {
         self.check_cancel()?;
         let n = self.inner.read(buf)?;
         self.advance(n);
+        if n == 0
+            && !buf.is_empty()
+            && let Some(label) = self.eof_label.take()
+        {
+            // Everything is read: what is left (writing to disk) has no
+            // size here, so show a moving bar rather than a full one that
+            // looks stuck.
+            let (done, total) = if self.done >= self.total {
+                (0, 0)
+            } else {
+                (self.done, self.total)
+            };
+            self.events.progress(Progress {
+                label,
+                done,
+                total,
+                cancellable: false,
+            });
+        }
         Ok(n)
     }
 }
@@ -2321,17 +2356,41 @@ impl importer::Hooks for ServiceHooks<'_> {
         &mut self,
         input: Box<dyn Read + 'a>,
         label: &str,
+        saving_label: &str,
         base: u64,
         total: u64,
     ) -> Box<dyn Read + 'a> {
+        Box::new(
+            Tracked::new(
+                input,
+                self.service.providers.events.clone(),
+                label,
+                base,
+                total,
+                self.cancel.clone(),
+                Some(self.session),
+            )
+            .with_eof_label(saving_label.to_owned()),
+        )
+    }
+
+    fn check<'a>(
+        &mut self,
+        output: Box<dyn Write + 'a>,
+        label: &str,
+        size: u64,
+    ) -> Box<dyn Write + 'a> {
+        // Its own bar (0..size). Cancel is not wired in: a half-done check
+        // would throw away an entry that is fine. Cancel stops the import
+        // before the next file, as it does between files.
         Box::new(Tracked::new(
-            input,
+            output,
             self.service.providers.events.clone(),
             label,
-            base,
-            total,
-            self.cancel.clone(),
-            Some(self.session),
+            0,
+            size.max(1),
+            Arc::new(AtomicBool::new(false)),
+            None,
         ))
     }
 
@@ -2412,6 +2471,62 @@ impl importer::Originals for ServiceOriginals<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<Progress>>);
+
+    impl EventSink for Recorder {
+        fn progress(&self, progress: Progress) {
+            self.0.lock().unwrap().push(progress);
+        }
+    }
+
+    #[test]
+    fn tracked_says_its_eof_label_once_when_the_reader_ends() {
+        let events = Arc::new(Recorder::default());
+        let mut reader = Tracked::new(
+            io::Cursor::new(vec![5u8; 10]),
+            events.clone(),
+            "Encrypting [2/2] b.bin",
+            90,
+            100,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .with_eof_label("Writing [2/2] b.bin to disk\u{2026}".into());
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(reader.read(&mut [0u8; 4]).unwrap(), 0);
+        let seen = events.0.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert_eq!(
+            (last.label.as_str(), last.done, last.total, last.cancellable),
+            ("Writing [2/2] b.bin to disk\u{2026}", 0, 0, false)
+        );
+        let eof = seen
+            .iter()
+            .filter(|p| p.label.starts_with("Writing"))
+            .count();
+        assert_eq!(eof, 1, "said once: {seen:?}");
+        assert!(seen[..seen.len() - 1].iter().all(|p| p.cancellable));
+        drop(seen);
+
+        // A file that is not the last one keeps the import's numbers.
+        let events = Arc::new(Recorder::default());
+        let mut reader = Tracked::new(
+            io::Cursor::new(vec![5u8; 10]),
+            events.clone(),
+            "Encrypting [1/2] a.bin",
+            0,
+            100,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .with_eof_label("Writing [1/2] a.bin to disk\u{2026}".into());
+        reader.read_to_end(&mut Vec::new()).unwrap();
+        let last = events.0.lock().unwrap().last().unwrap().clone();
+        assert_eq!((last.done, last.total, last.cancellable), (10, 100, false));
+    }
 
     #[test]
     fn grow_progress_becomes_a_percent_then_an_open_bar() {

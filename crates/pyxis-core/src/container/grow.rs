@@ -16,6 +16,18 @@ use super::{
 use crate::store::VaultLock;
 use crate::vault::{self, ContainerParams, new_entry_id};
 use std::path::Path;
+use std::sync::mpsc;
+
+/// Dummy pages sealed for one grow batch, waiting to be written.
+struct SealedBatch {
+    first: u32,
+    n: u32,
+    buf: Vec<u8>,
+    rs: Vec<[u8; crate::cipher::FILE_RANDOM_LEN]>,
+}
+
+/// A grow seals and writes at most this many bytes of dummy pages at once.
+const GROW_BATCH_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Fixed page-count buckets. Each octave of a power of two also includes
 /// the 1.25× and 1.5× steps, so growth is about a quarter more reserved
@@ -468,28 +480,79 @@ impl Container {
 
         let old_count = self.params.page_count;
         let page_bytes = u64::from(self.params.page_size);
-        let total = u64::from(new_count - old_count) * page_bytes;
-        // About 200 updates per grow at most, and at least one per 8 MiB.
-        let report_every = (u64::from(new_count - old_count) / 200)
-            .clamp(1, (8 * 1024 * 1024 / page_bytes).max(1));
+        let new_pages = u64::from(new_count - old_count);
+        let total = new_pages * page_bytes;
+        // Pages are sealed in batches on several threads and each batch is
+        // one sequential write. A batch is at most GROW_BATCH_BYTES, and
+        // small enough for about 200 progress updates on a small grow.
+        let batch_pages = (GROW_BATCH_BYTES / page_bytes)
+            .min(new_pages.div_ceil(200))
+            .clamp(1, new_pages) as u32;
         self.report_grow(0, total, false);
-        // Fill first, then publish. write_dummy uses params.page_count
-        // only via data_offset (page number) and page_size — bump the
-        // in-memory count only after the dummy pages succeed so a
-        // failure leaves params at the committed value.
-        for page in old_count..new_count {
-            match self.write_dummy(page) {
-                Ok(_) => {}
-                Err(ContainerError::Io(e)) if is_disk_full(&e) => {
-                    return Err(ContainerError::NoDiskSpace);
+        // Fill first, then publish. The dummy pages use the page number
+        // and page_size only: bump the in-memory count only after they
+        // succeed, so a failure leaves params at the committed value.
+        // One thread seals the next batch while this one writes the last.
+        let key = &self.key;
+        let params = self.params.clone();
+        let page_size = self.params.page_size;
+        let file = &mut self.file;
+        let writeback = &mut self.writeback;
+        let progress = self.grow_progress.as_ref();
+        #[cfg(test)]
+        let written_r = &mut self.written_r;
+        std::thread::scope(|s| -> Result<(), ContainerError> {
+            let (tx, rx) = mpsc::sync_channel::<Result<SealedBatch, ContainerError>>(1);
+            let (spare_tx, spare_rx) = mpsc::channel::<Vec<u8>>();
+            s.spawn(move || {
+                let mut page = old_count;
+                while page < new_count {
+                    let n = batch_pages.min(new_count - page);
+                    let mut buf = spare_rx.try_recv().unwrap_or_default();
+                    buf.resize(n as usize * params.page_size as usize, 0);
+                    let sealed = super::seal_dummy_pages(key, &params, page, &mut buf).map(|rs| {
+                        SealedBatch {
+                            first: page,
+                            n,
+                            buf,
+                            rs,
+                        }
+                    });
+                    let failed = sealed.is_err();
+                    // The receiver is gone when the writer stopped early.
+                    if tx.send(sealed).is_err() || failed {
+                        return;
+                    }
+                    page += n;
                 }
-                Err(e) => return Err(e),
+            });
+            for batch in rx {
+                let SealedBatch { first, n, buf, rs } = batch?;
+                #[cfg(test)]
+                written_r.extend(rs);
+                #[cfg(not(test))]
+                let _ = rs;
+                let offset = super::data_offset(page_size, first);
+                let written = super::write_at(file, offset, &buf)
+                    .and_then(|()| writeback.note(file, buf.len() as u64));
+                if let Err(e) = written {
+                    return Err(if is_disk_full(&e) {
+                        ContainerError::NoDiskSpace
+                    } else {
+                        e.into()
+                    });
+                }
+                if let Some(f) = progress {
+                    f(GrowProgress {
+                        written: u64::from(first + n - old_count) * page_bytes,
+                        total,
+                        syncing: false,
+                    });
+                }
+                let _ = spare_tx.send(buf);
             }
-            let done = u64::from(page - old_count + 1);
-            if done % report_every == 0 {
-                self.report_grow(done * page_bytes, total, false);
-            }
-        }
+            Ok(())
+        })?;
         self.report_grow(total, total, true);
         if let Err(e) = self.file.sync_all() {
             return Err(if is_disk_full(&e) {
