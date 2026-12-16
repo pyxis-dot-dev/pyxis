@@ -1,7 +1,7 @@
 name: pyxis
 description: "Pyxis encrypted local photo and video vault."
 publish_to: 'none'
-version: 0.1.1+2
+version: 0.1.2+3
 
 environment:
   sdk: ^3.14.2
