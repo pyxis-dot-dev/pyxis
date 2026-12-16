@@ -3556,15 +3556,16 @@ fn wire__crate__api__PyxisHandle_recover_container_into_dir_impl(
     )
 }
 fn wire__crate__api__PyxisHandle_recover_dest_from_name_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
     data_len_: i32,
-) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
             debug_name: "PyxisHandle_recover_dest_from_name",
-            port: None,
-            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
         },
         move || {
             let message = unsafe {
@@ -3580,26 +3581,32 @@ fn wire__crate__api__PyxisHandle_recover_dest_from_name_impl(
                 flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>,
             >>::sse_decode(&mut deserializer);
             let api_name = <String>::sse_decode(&mut deserializer);
+            let api_place = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
-            transform_result_sse::<_, crate::dto::FfiError>((move || {
-                let mut api_that_guard = None;
-                let decode_indices_ =
-                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
-                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
-                            &api_that, 0, false,
-                        ),
-                    ]);
-                for i in decode_indices_ {
-                    match i {
-                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
-                        _ => unreachable!(),
+            move |context| {
+                transform_result_sse::<_, crate::dto::FfiError>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
                     }
-                }
-                let api_that_guard = api_that_guard.unwrap();
-                let output_ok =
-                    crate::api::PyxisHandle::recover_dest_from_name(&*api_that_guard, api_name)?;
-                std::result::Result::Ok(output_ok)
-            })())
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = crate::api::PyxisHandle::recover_dest_from_name(
+                        &*api_that_guard,
+                        api_name,
+                        api_place,
+                    )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
         },
     )
 }
@@ -7132,6 +7139,12 @@ fn pde_ffi_dispatcher_primary_impl(
             rust_vec_len,
             data_len,
         ),
+        69 => wire__crate__api__PyxisHandle_recover_dest_from_name_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
         70 => wire__crate__api__PyxisHandle_rekey_vault_impl(port, ptr, rust_vec_len, data_len),
         71 => wire__crate__api__PyxisHandle_remove_recovery_key_impl(
             port,
@@ -7215,9 +7228,6 @@ fn pde_ffi_dispatcher_sync_impl(
         50 => wire__crate__api__PyxisHandle_on_window_hidden_impl(ptr, rust_vec_len, data_len),
         58 => wire__crate__api__PyxisHandle_platform_info_impl(ptr, rust_vec_len, data_len),
         66 => wire__crate__api__PyxisHandle_record_watchdog_probe_impl(ptr, rust_vec_len, data_len),
-        69 => {
-            wire__crate__api__PyxisHandle_recover_dest_from_name_impl(ptr, rust_vec_len, data_len)
-        }
         98 => wire__crate__api__create_app_impl(ptr, rust_vec_len, data_len),
         99 => wire__crate__api__kdf_presets_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),

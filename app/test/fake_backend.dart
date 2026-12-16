@@ -734,14 +734,33 @@ class FakePyxisBackend implements PyxisBackend {
   Future<String?> pickRecoverDest() async => '/tmp/recovered';
 
   @override
-  String recoverDestFromName(String name) => '/data/vaults/$name';
+  Future<String?> recoverDestFromName(String name, {String? place}) async {
+    lastRecoverPlace = place;
+    return '/data/vaults/$name';
+  }
+
+  String? lastRecoverPlace;
 
   @override
   Future<FfiSalvageView> recoverContainer({
     required String dest,
     required String password,
     required bool includePartial,
-  }) async => FfiSalvageView(
+  }) async {
+    // Like the backend: progress updates while copying.
+    events.add(
+      PyxisEvent.progress(
+        label: 'Recovering… 3/3',
+        done: BigInt.from(3),
+        total: BigInt.from(3),
+        cancellable: true,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    return _salvage(dest);
+  }
+
+  FfiSalvageView _salvage(String dest) => FfiSalvageView(
     dest: dest,
     usedOlderGeneration: false,
     generation: BigInt.from(4),

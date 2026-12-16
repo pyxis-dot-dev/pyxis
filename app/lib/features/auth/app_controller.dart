@@ -385,11 +385,24 @@ class PyxisAppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Hides the progress bar of an operation that has finished.
+  void clearProgress() {
+    if (progress == null) return;
+    progress = null;
+    notifyListeners();
+  }
+
   void _onEvent(PyxisEvent event) {
     event.when(
       progress: (label, done, total, cancellable) {
         final d = done.toInt();
         final t = total.toInt();
+        // The backend ends an operation with an empty 0/0 update: hide the
+        // bar instead of leaving an empty one on screen.
+        if (label.isEmpty && t == 0) {
+          clearProgress();
+          return;
+        }
         progress = ProgressState(
           label: label,
           done: d,

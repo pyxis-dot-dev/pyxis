@@ -169,6 +169,25 @@ pub fn copy_bounded<R: Read + ?Sized, W: Write + ?Sized>(
     Ok(member_written)
 }
 
+/// A byte count for a user-facing message: `512 KiB`, `300 MiB`, `2.0 GiB`.
+pub fn fmt_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 10.0 && value.fract() != 0.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
+}
+
 /// True if a Unix `st_mode` bitfield marks a symbolic link.
 pub fn is_unix_symlink(mode: u32) -> bool {
     (mode & 0o170000) == 0o120000
@@ -303,6 +322,15 @@ mod tests {
             .collect::<Vec<_>>()
             .join("/");
         assert!(sanitize_member_path(&deep, 32).is_err());
+    }
+
+    #[test]
+    fn fmt_size_is_readable() {
+        assert_eq!(fmt_size(512), "512 bytes");
+        assert_eq!(fmt_size(600 * 1024), "600 KiB");
+        assert_eq!(fmt_size(256 * 1024 * 1024), "256 MiB");
+        assert_eq!(fmt_size(3 * 1024 * 1024 / 2), "1.5 MiB");
+        assert_eq!(fmt_size(2 * 1024 * 1024 * 1024), "2 GiB");
     }
 
     #[test]

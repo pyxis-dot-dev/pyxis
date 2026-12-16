@@ -141,6 +141,144 @@ void main() {
       expect(find.text('Healthy (all authentic)'), findsOneWidget);
     });
 
+    testWidgets('Recover into a new vault hides the progress bar when done', (
+      tester,
+    ) async {
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend);
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: ContainerScreen(app: app),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final btn = find.text('Choose destination & recover…');
+      await tester.scrollUntilVisible(
+        btn,
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Password for the new recovered vault'),
+        'recovered-pass-123',
+      );
+      await tester.ensureVisible(btn);
+      await tester.tap(btn);
+      await tester.pumpAndSettle();
+
+      expect(find.text('/tmp/recovered'), findsOneWidget);
+      expect(app.progress, isNull);
+    });
+
+    testWidgets('Android recovery asks where to keep the new vault', (
+      tester,
+    ) async {
+      final backend = FakePyxisBackend(platform: 'android');
+      final app = PyxisAppController(backend);
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: ContainerScreen(app: app),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final btn = find.text('Recover into new vault');
+      await tester.scrollUntilVisible(
+        btn,
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      final place = find.byKey(const Key('recover-place'));
+      await tester.ensureVisible(place);
+      expect(find.text('Documents/Pyxis (default)'), findsOneWidget);
+      // Pick "Inside Pyxis (app storage)" (the menu overlay is not
+      // reliably hit-testable inside the scrolled ListView in tests).
+      final dropdown = tester.widget<DropdownButton<String>>(
+        find.descendant(
+          of: place,
+          matching: find.byType(DropdownButton<String>),
+        ),
+      );
+      expect(dropdown.items!.map((i) => i.value), ['default', 'pick', 'app']);
+      dropdown.onChanged!('app');
+      await tester.pumpAndSettle();
+      expect(find.text('Inside Pyxis (app storage)'), findsOneWidget);
+
+      await tester.enterText(
+        find.widgetWithText(TextField, 'New recovered vault name'),
+        'Rescued',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Password for the new recovered vault'),
+        'recovered-pass-123',
+      );
+      await tester.ensureVisible(btn);
+      await tester.tap(btn);
+      await tester.pumpAndSettle();
+
+      expect(backend.lastRecoverPlace, 'app');
+      expect(find.text('/data/vaults/Rescued'), findsOneWidget);
+      expect(app.progress, isNull);
+    });
+
+    testWidgets('An empty 0/0 progress update hides the progress bar', (
+      tester,
+    ) async {
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+      backend.events.add(
+        PyxisEvent.progress(
+          label: 'Extracting… 1/2',
+          done: BigInt.one,
+          total: BigInt.two,
+          cancellable: true,
+        ),
+      );
+      await tester.pump();
+      expect(app.progress, isNotNull);
+      backend.events.add(
+        PyxisEvent.progress(
+          label: '',
+          done: BigInt.zero,
+          total: BigInt.zero,
+          cancellable: true,
+        ),
+      );
+      await tester.pump();
+      expect(app.progress, isNull);
+    });
+
     testWidgets('SettingsScreen saves settings and renders Android QuickUnlock section', (
       tester,
     ) async {

@@ -1099,7 +1099,7 @@ mod tests {
                 .unwrap();
         }
         let mut out = Cursor::new(Vec::new());
-        b.write_to(&mut out, &rars::WriterResources::new(64 << 20), None)
+        b.write_to(&mut out, &rars::WriterResources::new(256 << 20), None)
             .unwrap();
         out.into_inner()
     }
@@ -1523,6 +1523,43 @@ mod tests {
                 .iter()
                 .all(|e| e.name != "bomb.bin")
         );
+    }
+
+    #[test]
+    fn oversized_rar_member_is_reported_with_sizes_not_as_a_bomb() {
+        let (_cfg, _vault, svc) = unlocked_service();
+        // Incompressible bytes: an honest big file, not a bomb.
+        let mut data = vec![0u8; 150 * 1024];
+        let mut x: u32 = 0x1234_5678;
+        for b in data.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        let big = rar_bytes(vec![("movie.mp4", data, None)]);
+        let id = add_bytes(&svc, "big.rar", &big);
+        let limits = ArchiveLimits {
+            max_member_bytes: 64 * 1024,
+            ..ArchiveLimits::default()
+        };
+        let err = svc
+            .extract_archive_with_limits(
+                ExtractRequest {
+                    entry_id: id,
+                    dest_folder: "Out".into(),
+                    create_subfolder: true,
+                    password: None,
+                    conflict_mode: ConflictMode::KeepBoth,
+                    delete_archive: false,
+                },
+                limits,
+            )
+            .unwrap_err();
+        let lower = err.message.to_ascii_lowercase();
+        assert!(!lower.contains("bomb"), "{}", err.message);
+        assert!(err.message.contains("150 KiB"), "{}", err.message);
+        assert!(err.message.contains("64 KiB"), "{}", err.message);
     }
 
     #[test]

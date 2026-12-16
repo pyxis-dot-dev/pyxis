@@ -398,9 +398,10 @@ abstract class RustLibApi extends BaseApi {
     required bool includePartial,
   });
 
-  String crateApiPyxisHandleRecoverDestFromName({
+  Future<String?> crateApiPyxisHandleRecoverDestFromName({
     required PyxisHandle that,
     required String name,
+    String? place,
   });
 
   Future<FfiRekeyResult> crateApiPyxisHandleRekeyVault({
@@ -3094,27 +3095,34 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  String crateApiPyxisHandleRecoverDestFromName({
+  Future<String?> crateApiPyxisHandleRecoverDestFromName({
     required PyxisHandle that,
     required String name,
+    String? place,
   }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
             that,
             serializer,
           );
           sse_encode_String(name, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 69)!;
+          sse_encode_opt_String(place, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 69,
+            port: port_,
+          );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_String,
+          decodeSuccessData: sse_decode_opt_String,
           decodeErrorData: sse_decode_ffi_error,
         ),
         constMeta: kCrateApiPyxisHandleRecoverDestFromNameConstMeta,
-        argValues: [that, name],
+        argValues: [that, name, place],
         apiImpl: this,
       ),
     );
@@ -3123,7 +3131,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiPyxisHandleRecoverDestFromNameConstMeta =>
       const TaskConstMeta(
         debugName: "PyxisHandle_recover_dest_from_name",
-        argNames: ["that", "name"],
+        argNames: ["that", "name", "place"],
       );
 
   @override
@@ -9781,8 +9789,15 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
     includePartial: includePartial,
   );
 
-  String recoverDestFromName({required String name}) => RustLib.instance.api
-      .crateApiPyxisHandleRecoverDestFromName(that: this, name: name);
+  /// Android: the path for a recovered vault called `name`, kept where
+  /// `place` says (`app`, `default`, or `pick`, as for a new vault).
+  /// `None` when the folder picker was cancelled.
+  Future<String?> recoverDestFromName({required String name, String? place}) =>
+      RustLib.instance.api.crateApiPyxisHandleRecoverDestFromName(
+        that: this,
+        name: name,
+        place: place,
+      );
 
   Future<FfiRekeyResult> rekeyVault({required String password}) => RustLib
       .instance

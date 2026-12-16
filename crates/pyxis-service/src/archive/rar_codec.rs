@@ -1,7 +1,7 @@
 //! Pure-Rust RAR codec (`rars`: RAR5 AES-256 creation + RAR1.3/4/5/7 extraction).
 
 use super::guard::{
-    ArchiveLimits, CopyAbort, MAX_HEADER_BYTES, is_unix_special, is_unix_symlink,
+    ArchiveLimits, CopyAbort, MAX_HEADER_BYTES, fmt_size, is_unix_special, is_unix_symlink,
     sanitize_member_path,
 };
 use super::reader::VaultEntryReader;
@@ -35,9 +35,7 @@ fn map_rar_error(err: RarError, had_password: bool) -> AppError {
             }
         }
         RarErrorKind::Cancelled => AppError::from("Cancelled."),
-        RarErrorKind::ResourceLimit => {
-            AppError::from("Archive exceeded a safety resource limit (possible archive bomb).")
-        }
+        RarErrorKind::ResourceLimit => resource_limit_error(&err),
         _ => {
             let msg = err.to_string();
             if msg.contains("Vault was locked") {
@@ -48,6 +46,52 @@ fn map_rar_error(err: RarError, had_password: bool) -> AppError {
                 AppError::from(format!("RAR error: {msg}"))
             }
         }
+    }
+}
+
+/// A `rars` resource limit is almost always an honest archive that is just
+/// too big for this device (a large video, a big RAR5 dictionary), not a
+/// bomb: say which limit, with sizes, instead of crying "archive bomb".
+fn resource_limit_error(err: &RarError) -> AppError {
+    let member = err
+        .entry_context()
+        .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
+        .filter(|n| !n.is_empty());
+    let file = member.as_deref().map_or_else(
+        || "A file inside this archive".to_owned(),
+        |n| format!("\"{n}\""),
+    );
+    match err.root_cause() {
+        RarError::MemberOutputLimitExceeded { limit, required } => AppError::from(format!(
+            "{file} is {}, larger than the {} limit for one extracted file on this device.",
+            fmt_size(*required),
+            fmt_size(*limit)
+        )),
+        RarError::TotalOutputLimitExceeded {
+            limit, required, ..
+        } => AppError::from(format!(
+            "Extracting this archive needs at least {}, more than the {} limit for one extraction on this device.",
+            fmt_size(*required),
+            fmt_size(*limit)
+        )),
+        RarError::Rar50DictionaryLimitExceeded { limit, required } => AppError::from(format!(
+            "This archive was packed with a {} dictionary; this device can unpack at most {}. \
+             Re-pack it with a smaller dictionary to extract it here.",
+            fmt_size(*required),
+            fmt_size(*limit)
+        )),
+        RarError::SolidSkipBudgetExceeded { limit, required } => AppError::from(format!(
+            "Skipping unsafe files in this solid archive needs decoding {}, more than the {} limit.",
+            fmt_size(*required),
+            fmt_size(*limit)
+        )),
+        RarError::HeaderCountLimitExceeded { .. } | RarError::HeaderBytesLimitExceeded { .. } => {
+            AppError::from("This archive's file list is too large to read safely.")
+        }
+        _ => AppError::from(format!(
+            "This archive needs more memory or space than Pyxis allows on this device ({}).",
+            err.root_cause()
+        )),
     }
 }
 
