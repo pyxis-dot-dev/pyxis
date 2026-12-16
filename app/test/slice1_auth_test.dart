@@ -155,6 +155,42 @@ void main() {
       expect(app.screen, AppScreen.start);
       expect(backend.quickLockCalls, 1);
     });
+
+    test('lock clears vault-derived error so decrypted filenames never leak to StartScreen', () async {
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      expect(app.screen, AppScreen.vault);
+
+      // Simulate an in-vault error containing a decrypted filename (e.g. NameTaken).
+      app.error = PyxisUiError(
+        message: 'Name already exists: secret-passport-scan.pdf',
+      );
+      expect(app.error, isNotNull);
+
+      await app.lockVault(reason: 'Vault locked.');
+      expect(app.screen, AppScreen.start);
+      expect(app.error, isNull);
+      expect(app.statusBanner, 'Vault locked.');
+
+      // Also verify background-lock event clears any active error.
+      await app.pickExistingVault();
+      await app.unlockWithPassword('correct-horse-battery');
+      app.error = PyxisUiError(
+        message: 'Name already exists: confidential-tax-return.pdf',
+      );
+      backend.events.add(const PyxisEvent.lockedInBackground());
+      await pumpEventQueue();
+      expect(app.screen, AppScreen.start);
+      expect(app.error, isNull);
+      expect(app.statusBanner, contains('background'));
+    });
   });
 
   group('Slice 1 widget tests (Start, Unlock, CreateVault)', () {

@@ -3229,6 +3229,49 @@ type PickedSuperblocks = (
     [Option<u64>; 2],
 );
 
+/// Validates that two authenticated superblock slots form a valid committed pair:
+/// either the identical initial create state (generation 1, `other_gen` 1, empty
+/// index), or two consecutive generations linked by `newer.other_gen == older.generation`.
+fn validate_superblock_pair(a: &SuperParsed, b: &SuperParsed) -> Result<(), ContainerError> {
+    if a.generation == b.generation {
+        if a.generation == 0 {
+            return Err(ContainerError::Damaged("superblock generation is zero"));
+        }
+        if a != b {
+            return Err(ContainerError::Damaged(
+                "the two superblock copies have the same generation but do not match",
+            ));
+        }
+        // Clean equal is only the initial create state: both slots
+        // written identically with generation 1, other_gen 1, and
+        // an empty index. Any later same-generation pair is
+        // inconsistent (we never rewrite both slots with one gen).
+        if a.generation != 1 || a.other_gen != 1 || !a.index_pages.is_empty() {
+            return Err(ContainerError::Damaged(
+                "both superblock copies have the same generation after the initial create state",
+            ));
+        }
+        Ok(())
+    } else {
+        let (newer, older) = if a.generation > b.generation {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        if newer.generation == 0 || older.generation == 0 {
+            return Err(ContainerError::Damaged("superblock generation is zero"));
+        }
+        if newer.generation != older.generation.saturating_add(1)
+            || newer.other_gen != older.generation
+        {
+            return Err(ContainerError::Damaged(
+                "the two superblock copies disagree and are not consecutive generations",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn pick_superblock(
     slot0: Result<SuperParsed, ContainerError>,
     slot1: Result<SuperParsed, ContainerError>,
@@ -3241,50 +3284,25 @@ fn pick_superblock(
         }
     }
     match (slot0, slot1) {
-        (Ok(a), Ok(b)) if a.generation == b.generation => {
-            if a.generation == 0 {
-                return Err(ContainerError::Damaged("superblock generation is zero"));
-            }
-            if a != b {
-                return Err(ContainerError::Damaged(
-                    "the two superblock copies have the same generation but do not match",
-                ));
-            }
-            // Clean equal is only the initial create state: both slots
-            // written identically with generation 1, other_gen 1, and
-            // an empty index. Any later same-generation pair is
-            // inconsistent (we never rewrite both slots with one gen).
-            if a.generation != 1 || a.other_gen != 1 || !a.index_pages.is_empty() {
-                return Err(ContainerError::Damaged(
-                    "both superblock copies have the same generation after the initial create state",
-                ));
-            }
-            let g = a.generation;
-            Ok((a, None, SuperblockHealth::Clean, [Some(g), Some(g)]))
-        }
         (Ok(a), Ok(b)) => {
-            let gens = [Some(a.generation), Some(b.generation)];
-            let (newer, older, older_slot) = if a.generation > b.generation {
-                (a, b, 1)
+            validate_superblock_pair(&a, &b)?;
+            if a.generation == b.generation {
+                let g = a.generation;
+                Ok((a, None, SuperblockHealth::Clean, [Some(g), Some(g)]))
             } else {
-                (b, a, 0)
-            };
-            if newer.generation == 0 {
-                return Err(ContainerError::Damaged("superblock generation is zero"));
+                let gens = [Some(a.generation), Some(b.generation)];
+                let (newer, older, older_slot) = if a.generation > b.generation {
+                    (a, b, 1)
+                } else {
+                    (b, a, 0)
+                };
+                Ok((
+                    newer,
+                    Some((older_slot, older)),
+                    SuperblockHealth::Clean,
+                    gens,
+                ))
             }
-            if newer.generation != older.generation.saturating_add(1)
-                || newer.other_gen != older.generation
-            {
-                return Err(ContainerError::Damaged(
-                    "the two superblock copies disagree and are not consecutive generations",
-                ));
-            }
-            Ok((
-                newer,
-                Some((older_slot, older)),
-                SuperblockHealth::Clean,
-                gens,
-            ))
         }
         (Ok(a), Err(_)) => {
             if a.generation == 0 {

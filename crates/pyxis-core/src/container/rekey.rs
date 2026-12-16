@@ -48,8 +48,8 @@
 
 use super::{
     CONTAINER_FILE, Container, ContainerError, EntryKind, HEADER_FILE, INDEX_VERSION, IndexEntry,
-    KIND_DATA, KIND_THUMB, LogicalIndex, SuperblockHealth, bit_set, check_lock, empty_index,
-    encode_index, expected_file_len, free_map_len, index_room, pages_for_bytes,
+    KIND_DATA, KIND_THUMB, LogicalIndex, SuperblockHealth, bit_set, check_lock, data_room,
+    empty_index, encode_index, expected_file_len, free_map_len, index_room, pages_for_bytes,
 };
 use crate::rekey::{RekeyError, RekeyObserver, RekeyOptions, RekeyReport};
 use crate::store::{self, VaultLock};
@@ -515,6 +515,10 @@ fn copy_entry_pages(
     Ok(refs)
 }
 
+/// Upper bound on the per-read plaintext window during `verify_temp_pair`,
+/// so verifying a large rekeyed file never allocates the full file in RAM.
+const VERIFY_WINDOW_BYTES: u64 = 1024 * 1024;
+
 fn verify_temp_pair(dir: &Path, key: VaultKey, lock: &VaultLock) -> Result<(), RekeyError> {
     let opened = Container::open_at(
         dir,
@@ -529,15 +533,31 @@ fn verify_temp_pair(dir: &Path, key: VaultKey, lock: &VaultLock) -> Result<(), R
             "the rekeyed container did not open cleanly",
         )));
     }
-    // Authenticate every data and thumbnail page, and check the bytes
-    // we get back match the lengths in the index.
+    // Authenticate every data and thumbnail page in bounded, page-aligned
+    // windows (whole pages, about VERIFY_WINDOW_BYTES, at least one page) so
+    // large files never allocate their full size in RAM and no page is
+    // decrypted twice, and check that the bytes we get back match the index.
+    let room = (data_room(opened.params.page_size) as u64).max(1);
+    let window = room * (VERIFY_WINDOW_BYTES / room).max(1);
     let entries = opened.list();
     for listed in &entries {
         if listed.kind == EntryKind::Folder {
             continue;
         }
-        let data = opened.read(&listed.id).map_err(RekeyError::from)?;
-        if data.len() as u64 != listed.size {
+        let mut verified = 0u64;
+        while verified < listed.size {
+            let want = window.min(listed.size - verified);
+            let chunk = opened
+                .read_range(&listed.id, verified, want)
+                .map_err(RekeyError::from)?;
+            if chunk.len() as u64 != want {
+                return Err(RekeyError::from(ContainerError::Damaged(
+                    "a rekeyed file's length does not match the index",
+                )));
+            }
+            verified += chunk.len() as u64;
+        }
+        if verified != listed.size {
             return Err(RekeyError::from(ContainerError::Damaged(
                 "a rekeyed file's length does not match the index",
             )));

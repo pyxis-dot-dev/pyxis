@@ -135,7 +135,7 @@ Pyxis authenticates every container page. There is **no external rollback protec
 | --- | --- |
 | Modify, truncate, extend or corrupt pages of `vault.pxc` | **Yes**, reported as damaged (integrity check fails) |
 | Edit the header `vault.pxh` (settings, salt, algorithm, add/remove/swap key slots or extensions) | **Yes**, unlock fails (each slot's wrap authenticates the fixed part and that slot; a MAC keyed from the master key covers the whole header and is checked before the key is used) |
-| **Roll back** `vault.pxc` to an older copy | **No** (whole-container rollback is not detected) |
+| **Roll back** `vault.pxc` (the whole file or only the superblock pages) to an older copy | **No** (rollback is not detected without external state; replacing either the whole file or only the newest superblock slot with its previous authentic page — just one saved page — restores the prior committed state cleanly) |
 | Put back an **old `vault.pxh`** after a password change | **No**, and the **old password unlocks it**: the password only locks the master key and `passwd` changes the lock, not the key, so an old header copy + old password still gets the key and decrypts the container. **Mitigated by `rekey`** (below), for everything in the vault from then on |
 | Delete or corrupt quick unlock files | Harmless: quick unlock falls back to requiring the password |
 
@@ -174,8 +174,11 @@ The logical index (`PXCI`) lives encrypted inside `vault.pxc`, authenticated und
 and bound via `vault_id` and the superblock `generation` number (`FORMAT.md` §4.2–§4.3). Every
 mutation writes updated index pages with fresh `R` salts and commits the next superblock generation
 copy-on-write, so an attacker cannot forge index entries or mix an older index blob with a newer
-superblock. As noted above, replacing the **entire** `vault.pxc` with an older genuine copy
-(whole-container rollback) is not detected.
+superblock. As noted above, rollback is not detected without external state — whether an attacker replaces
+the **entire** `vault.pxc` with an older genuine copy or restores only the superblock pages
+(replacing just the newest superblock slot with its previous authentic page requires keeping only
+one page and reverts one commit cleanly, because the prior generation's pages remain pinned until
+the next commit).
 
 ### Single files (`pyxis encrypt` / `decrypt`)
 
@@ -374,7 +377,13 @@ it can, but cannot guarantee it:
   vault, its entry list is readable without the archive password (use `.7z` or `.rar` when exported
   filename secrecy matters); (2) archive parsers (`zip`, `sevenz-rust2`, `rars`) are third-party
   pure-Rust crates that run in-process (wrapped in `catch_unwind` and resource limits, but not
-  OS-sandboxed).
+  OS-sandboxed); (3) while Pyxis holds archive passwords in `Zeroizing<String>` and passes borrowed
+  slices wherever the upstream API allows (`zip`, `rars` read/extract), `rars` (`Builder::password`
+  on RAR5 creation) and `sevenz-rust2` (`Password` on 7z inspect/extract/create) take owned `Vec<u8>`
+  buffers without zeroize-on-drop or buffer-retrieval APIs, so a transient heap copy of an archive
+  password (not the vault master key) can remain unwiped inside those crates until the allocator
+  reuses the memory (on pyxisOS, panic lock `SIGKILL`s the UI process and `init_on_free=1` zeroes
+  all pages).
 * **In-vault PDF viewing (`.pdf`)**: PDFs are decrypted, parsed, rasterized, and searched entirely
   in pure Rust (`#![forbid(unsafe_code)]`, `crates/pyxis-service/src/pdf.rs` backed by `hayro` —
   zero C/C++ PDFium/JBIG2/JPEG2000 parsers). Raw decrypted PDF bytes never touch disk and never
@@ -396,7 +405,11 @@ it can, but cannot guarantee it:
   thumbnails for unencrypted PDFs are stored encrypted inside `vault.pxc`'s sealed thumbnail pages.
   **Honest limits:** (1) `hayro` runs in-process (pure Rust, memory-safe, wrapped in `catch_unwind`,
   not OS-sandboxed); (2) Flutter/GPU decoded textures cannot be explicitly wiped until evicted or
-  process exit.
+  process exit; (3) `hayro::render` is synchronous and cannot be preempted mid-page, so `close_pdf`
+  and Lock wait up to 250 ms (`PDF_CLOSE_DRAIN_TIMEOUT`) for an in-flight render to finish and
+  zeroize its `ActivePdfSession` without stalling the UI thread — if a slow page render exceeds
+  250 ms, the decrypted PDF buffer is dropped and zeroized immediately when that render returns
+  (before PNG encoding).
 * **In-vault Text & Markdown editor & full-text search (`crates/pyxis-service/src/text.rs`)**: text
   and Markdown files (capped at **16 MiB**, UTF-8 validated, NUL-byte/binary files refused) are
   decrypted strictly into RAM, rendered offline in Markdown preview with **zero** network image

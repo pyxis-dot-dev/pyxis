@@ -7,8 +7,8 @@
 //!   random 256-bit key held only in `Zeroizing<[u8; 32]>` RAM. Plaintext
 //!   never touches disk, and the spill file + key are destroyed on `Drop`.
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -192,21 +192,30 @@ impl EncryptedSpill {
 
         let cipher = XChaCha20Poly1305::new((&*self.key).into());
         let aad = self.aad(page_idx);
-        let pt = cipher
-            .decrypt(
-                XNonce::from_slice(&raw[..NONCE_LEN]),
-                Payload {
-                    msg: &raw[NONCE_LEN..],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| io::Error::other("Scratch page authentication failed"))?;
-        if pt.len() != PAGE_PLAIN {
+        // Decrypt directly into the `Zeroizing` page buffer so no unwiped
+        // plaintext `Vec` is ever allocated on the heap (F11).
+        self.cached_idx = None;
+        self.dirty = false;
+        if self.cached_page.len() != PAGE_PLAIN {
+            self.cached_page.fill(0);
             return Err(io::Error::other("Scratch page size mismatch"));
         }
-        self.cached_page.copy_from_slice(&pt);
+        self.cached_page
+            .copy_from_slice(&raw[NONCE_LEN..NONCE_LEN + PAGE_PLAIN]);
+        let tag = Tag::from_slice(&raw[NONCE_LEN + PAGE_PLAIN..]);
+        if cipher
+            .decrypt_in_place_detached(
+                XNonce::from_slice(&raw[..NONCE_LEN]),
+                &aad,
+                &mut self.cached_page,
+                tag,
+            )
+            .is_err()
+        {
+            self.cached_page.fill(0);
+            return Err(io::Error::other("Scratch page authentication failed"));
+        }
         self.cached_idx = Some(page_idx);
-        self.dirty = false;
         Ok(())
     }
 
@@ -621,5 +630,34 @@ mod tests {
         }
         // A missing folder is not an error.
         cleanup_stale_scratch_files(&tmp.path().join("missing"));
+    }
+
+    #[test]
+    fn failed_load_page_wipes_cached_page_and_clears_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = ArchiveScratch::with_threshold(tmp.path().to_path_buf(), 1 << 20, 1024);
+        // Write 2 pages so page 0 is flushed to disk while page 1 stays cached.
+        s.write_all(&vec![0xAAu8; PAGE_PLAIN]).unwrap();
+        s.write_all(&vec![0xBBu8; PAGE_PLAIN]).unwrap();
+        s.flush().unwrap();
+
+        let path = s.spill_path().unwrap().to_path_buf();
+        let mut disk = fs::read(&path).unwrap();
+        disk[NONCE_LEN + 10] ^= 0xFF; // tamper page 0
+        fs::write(&path, &disk).unwrap();
+
+        s.seek(SeekFrom::Start(0)).unwrap();
+        let mut out = [0u8; 16];
+        let err = s.read(&mut out).unwrap_err();
+        assert!(err.to_string().contains("authentication"), "{err}");
+
+        let ScratchInner::Spilled(spill) = &s.inner else {
+            panic!("expected spilled scratch");
+        };
+        assert_eq!(spill.cached_idx, None);
+        assert!(
+            spill.cached_page.iter().all(|&b| b == 0),
+            "cached_page must be zeroed after a failed decrypt"
+        );
     }
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/core/secure_clipboard.dart';
@@ -81,6 +83,90 @@ void main() {
       expect(osClipboard, '');
       expect(app.secureClipboard.isActive, isFalse);
     });
+
+    testWidgets(
+      'clearNow during in-flight copySensitive wipes clipboard and does not arm timer',
+      (tester) async {
+        String? osClipboard;
+        final writeGate = Completer<void>();
+        final clip = SecureClipboardController(
+          reader: () async => osClipboard,
+          writer: (v) async {
+            if (v == 'in-flight-secret') {
+              await writeGate.future;
+            }
+            osClipboard = v;
+          },
+        );
+        addTearDown(clip.dispose);
+
+        // Start copySensitive; write is suspended on writeGate.
+        final copyFuture = clip.copySensitive(
+          'in-flight-secret',
+          ttl: const Duration(seconds: 5),
+        );
+
+        // Vault locks while the clipboard write is still pending.
+        await clip.clearNow();
+
+        // Now the OS clipboard write finishes after lock.
+        writeGate.complete();
+        await copyFuture;
+
+        expect(osClipboard, '');
+        expect(clip.isActive, isFalse);
+        expect(clip.remainingSeconds, isNull);
+
+        // Ensure no stale timer was armed after lock.
+        osClipboard = 'user-copied-after-lock';
+        await tester.pump(const Duration(seconds: 10));
+        expect(osClipboard, 'user-copied-after-lock');
+      },
+    );
+
+    test('dispose best-effort clears sensitive clipboard without touching unrelated content', () async {
+      String? osClipboard;
+      final clip = SecureClipboardController(
+        reader: () async => osClipboard,
+        writer: (v) async => osClipboard = v,
+      );
+
+      await clip.copySensitive('secret-before-dispose');
+      expect(osClipboard, 'secret-before-dispose');
+
+      clip.dispose();
+      await Future<void>.delayed(Duration.zero);
+      expect(osClipboard, '');
+
+      // Unrelated clipboard content must be preserved on dispose.
+      final clip2 = SecureClipboardController(
+        reader: () async => osClipboard,
+        writer: (v) async => osClipboard = v,
+      );
+      await clip2.copySensitive('another-secret');
+      osClipboard = 'unrelated-text';
+      clip2.dispose();
+      await Future<void>.delayed(Duration.zero);
+      expect(osClipboard, 'unrelated-text');
+    });
+
+    test('PyxisAppController.dispose clears sensitive clipboard before disposing', () async {
+      String? osClipboard;
+      final clip = SecureClipboardController(
+        reader: () async => osClipboard,
+        writer: (v) async => osClipboard = v,
+      );
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend, secureClipboard: clip);
+      addTearDown(backend.shutdown);
+
+      await app.secureClipboard.copySensitive('secret-on-app-dispose');
+      expect(osClipboard, 'secret-on-app-dispose');
+
+      app.dispose();
+      await Future<void>.delayed(Duration.zero);
+      expect(osClipboard, '');
+    });
   });
 
   group('Recovery key formatting', () {
@@ -92,6 +178,66 @@ void main() {
       expect(rows[0], 'PYXIS-0001-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF');
       expect(rows[1], 'GGGG-HHHH-JJJJ-KKKK-MMMM-NNNN-PPPP');
     });
+
+    testWidgets(
+      'showRecoveryKeyRevealDialog renders key non-selectably and copies via SecureClipboardController',
+      (tester) async {
+        const key =
+            'PYXIS-0001-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-JJJJ-KKKK-MMMM-NNNN-PPPP';
+        String? osClipboard;
+        final clip = SecureClipboardController(
+          reader: () async => osClipboard,
+          writer: (v) async => osClipboard = v,
+        );
+        final backend = FakePyxisBackend();
+        final app = PyxisAppController(backend, secureClipboard: clip);
+        addTearDown(() async {
+          app.dispose();
+          await backend.shutdown();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildPyxisTheme(),
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: TextButton(
+                  onPressed: () => showRecoveryKeyRevealDialog(
+                    ctx,
+                    app: app,
+                    recoveryKey: key,
+                  ),
+                  child: const Text('Open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+
+        // Must not expose SelectableText (which bypasses SecureClipboardController).
+        expect(find.byType(SelectableText), findsNothing);
+        expect(
+          find.text(formatRecoveryKeyRows(key).join('\n')),
+          findsOneWidget,
+        );
+
+        // Copying through the button uses SecureClipboardController with 30s TTL.
+        await tester.tap(find.text('Copy (auto-clears in 30s)'));
+        await tester.pump();
+        expect(osClipboard, key);
+        expect(app.secureClipboard.isActive, isTrue);
+
+        // Dismiss cleanly.
+        await tester.tap(
+          find.text('I have saved this recovery key somewhere safe'),
+        );
+        await tester.pump();
+        await tester.tap(find.text('Done'));
+        await tester.pumpAndSettle();
+      },
+    );
   });
 
   group('CreateVaultScreen & UnlockScreen Phase 3 flows', () {

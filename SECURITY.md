@@ -54,7 +54,9 @@ These are known and described in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md):
 
 - Metadata visible without the password: the reserved capacity of the container file (`vault.pxc`),
   the algorithm, and the Argon2 parameters (including which strength preset) in `vault.pxh`.
-- Whole-container rollback: replacing `vault.pxc` with an older copy is not detected.
+- Container rollback: replacing `vault.pxc` with an older copy — or restoring only the superblock
+  pages (keeping as little as one previous superblock page for a one-commit rollback) — is not
+  detected without external state.
 - A vault created with the "Low" Argon2 preset being cheaper to guess-test (it is documented and
   warned about).
 - An old `vault.pxh` copy still opening with the old password after `passwd`, and still holding the
