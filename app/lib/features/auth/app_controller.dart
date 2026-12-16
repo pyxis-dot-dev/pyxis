@@ -992,6 +992,7 @@ class PyxisAppController extends ChangeNotifier {
         pendingKeyfileName = null;
         vaultInfo = null;
         entryList = null;
+        error = null;
         sharedWaitingCount = 0;
         dropOverlayVisible = false;
         _thumbVersions.clear();
@@ -1454,6 +1455,7 @@ class PyxisAppController extends ChangeNotifier {
     pendingKeyfileName = null;
     vaultInfo = null;
     entryList = null;
+    error = null;
     progress = null;
     sharedWaitingCount = 0;
     dropOverlayVisible = false;
