@@ -34,8 +34,8 @@
 
 View photos (with on-demand EXIF/GPS scrubbing), stream video & audio (`libmpv`), edit & full-text-search Markdown notes, read and search PDFs (`hayro`), find encrypted duplicates, and compress or extract `.zip`/`.7z`/`.rar` archives **entirely in memory** without ever writing decrypted plaintext to disk unless you explicitly export.
 
-> [!WARNING]
-> **Solo hobby project — pre-release, provided as-is, not independently audited.** Pyxis is a solo hobby project provided as-is with **no warranty and no support guarantees**. It composes well-known RustCrypto primitives (`XChaCha20-Poly1305`, `AES-256-GCM`, `Argon2id`, `HKDF-SHA256`, `HMAC-SHA256`), but its own format and application design have had **no independent security review**. Do not rely on it for data you cannot afford to lose or expose, and **always keep backups**: a forgotten password or unrecoverable container damage means the data cannot be recovered.
+> [!NOTE]
+> Pyxis is an open-source solo hobby project provided as-is, with no warranty or formal support guarantees. It builds on standard RustCrypto primitives (`XChaCha20-Poly1305`, `AES-256-GCM`, `Argon2id`, `HKDF-SHA256`, `HMAC-SHA256`), though the app and container format have not undergone an independent third-party audit. As with any local encryption tool, **keep backups** — if you forget your password (and did not set up a recovery key), your files cannot be recovered.
 
 ---
 
@@ -55,18 +55,20 @@ View photos (with on-demand EXIF/GPS scrubbing), stream video & audio (`libmpv`)
 
 Pyxis isolates all cryptography, storage, and parsing inside pure Rust (`unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, and `pyxis-service`). Master keys and file keys never cross the FFI boundary into Dart.
 
-```mermaid
-flowchart LR
-    UI["Flutter UI<br/>(Desktop & Android)"]
-    FFI["pyxis-ffi<br/>(FRB v2 · libmpv pyxis:// · Android JNI)"]
-    SVC["pyxis-service<br/>(Sessions · PDF · Text · EXIF · Archives · Dedup)"]
-    CORE["pyxis-core<br/>(XChaCha20 / AES-GCM · Argon2id · vault.pxc)"]
-    DISK[("vault.pxh + vault.pxc<br/>Encrypted Pages")]
-
-    UI <-->|FFI bytes & DTOs| FFI
-    FFI <-->|In-memory streams & Rust API| SVC
-    SVC <-->|Authenticated page I/O| CORE
-    CORE <-->|Atomic writes & locks| DISK
+```text
+Flutter UI (Desktop & Android)
+        │  FFI bytes & DTOs
+        ▼
+pyxis-ffi (FRB v2 · libmpv pyxis:// · Android JNI)
+        │  In-memory streams & Rust API
+        ▼
+pyxis-service (Sessions · PDF · Text · EXIF · Archives · Dedup)
+        │  Authenticated page I/O
+        ▼
+pyxis-core (XChaCha20-Poly1305 / AES-256-GCM · Argon2id · vault.pxc)
+        │  Atomic writes & locks
+        ▼
+vault.pxh + vault.pxc (Encrypted Pages on Disk)
 ```
 
 <details>
