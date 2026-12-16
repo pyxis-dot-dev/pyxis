@@ -54,6 +54,11 @@ pub fn inspect(
     password: Option<&str>,
     limits: ArchiveLimits,
 ) -> Result<ArchiveInspection, AppError> {
+    // Residual (F10): `sevenz-rust2` 0.27.0 `Password` stores an owned private
+    // `Vec<u8>` (UTF-16LE) with no zeroize-on-drop, borrowing, or extraction
+    // API, and `ArchiveReader::new_with_memory_limit` takes it by value.
+    // Our caller keeps the source password in `Zeroizing<String>`; the crate's
+    // internal copy is documented in `docs/THREAT_MODEL.md`.
     let pw = match password {
         Some(s) if !s.is_empty() => Password::from(s),
         _ => Password::empty(),
@@ -123,6 +128,8 @@ pub fn extract(
     ctx: &mut ExtractContext<'_>,
 ) -> Result<(), AppError> {
     let had_password = password.is_some_and(|s| !s.is_empty());
+    // Residual (F10): `sevenz-rust2` 0.27.0 `Password` stores an owned private
+    // `Vec<u8>` without zeroize-on-drop; see `docs/THREAT_MODEL.md`.
     let pw = match password {
         Some(s) if !s.is_empty() => Password::from(s),
         _ => Password::empty(),
@@ -196,11 +203,21 @@ pub fn create(
     out: &mut ArchiveScratch,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(), AppError> {
+    if session.closed.load(Ordering::SeqCst) {
+        return Err(AppError::locked());
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(AppError::from("Cancelled."));
+    }
+
     let mut writer = ArchiveWriter::new(out).map_err(|e| map_sz_error(e, false))?;
 
     let mut methods: Vec<EncoderConfiguration> = Vec::new();
     let has_pw = password.is_some_and(|p| !p.is_empty());
     if let Some(pw) = password.filter(|p| !p.is_empty()) {
+        // Residual (F10): `sevenz-rust2` 0.27.0 `AesEncoderOptions::new` takes
+        // `Password` (owned `Vec<u8>`, no zeroize-on-drop) by value. Our source
+        // buffer stays in `Zeroizing<String>`; see `docs/THREAT_MODEL.md`.
         methods.push(AesEncoderOptions::new(Password::from(pw.as_str())).into());
     }
 
