@@ -934,19 +934,22 @@ mod tests {
         ];
         let result = svc.fm_export(items).unwrap().unwrap();
 
-        // good.txt and inner.txt were written; taken.txt (existing file),
+        // good.txt and inner.txt were written (plus gone.txt on non-Unix where
+        // no dangling symlink was pre-created); taken.txt (existing file),
         // gone.txt (dangling symlink, Unix) and the folder entry "sub"
-        // (not a file: fails mid-stream) were not.
+        // (not a file: fails mid-stream) were skipped.
         #[cfg(unix)]
-        let expected_skips = 3;
+        let (expected_files, expected_skips) = (2, 3);
         #[cfg(not(unix))]
-        let expected_skips = 2;
-        assert_eq!(result.files, 2);
+        let (expected_files, expected_skips) = (3, 2);
+        assert_eq!(result.files, expected_files);
         assert_eq!(result.skipped.len(), expected_skips);
         assert!(!result.cancelled);
 
         assert_eq!(std::fs::read(dest.join("good.txt")).unwrap(), b"AAA");
         assert_eq!(std::fs::read(dest.join("inner.txt")).unwrap(), b"BBB");
+        #[cfg(not(unix))]
+        assert_eq!(std::fs::read(dest.join("gone.txt")).unwrap(), b"new");
         // The taken file was never touched.
         assert_eq!(std::fs::read(dest.join("taken.txt")).unwrap(), b"keep me");
         // The failed folder job left no partial file.
@@ -957,10 +960,7 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        #[cfg(unix)]
         let mut expected = vec!["gone.txt", "good.txt", "inner.txt", "taken.txt"];
-        #[cfg(not(unix))]
-        let mut expected = vec!["good.txt", "inner.txt", "taken.txt"];
         expected.sort_unstable();
         assert_eq!(
             names,
