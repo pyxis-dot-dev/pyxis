@@ -8,8 +8,17 @@
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Rust build artifacts (regenerated; contain compiled copies of committed test vectors)"
 paths = [
     '''(^|/)target/''',
+]
+
+[[allowlists]]
+description = "Fake QEMU UI gate test password in scripts/verify-qemu.py"
+paths = [
+    '''^scripts/verify-qemu\.py$''',
+]
+regexes = [
+    '''pxvuigate2026''',
 ]

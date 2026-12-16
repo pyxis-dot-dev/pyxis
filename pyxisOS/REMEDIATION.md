@@ -276,7 +276,7 @@ and the QEMU gate stops masking them.
   works on PCs with Secure Boot off.
   **Groundwork done 2026-12-12** (owner: PCR 11 signed + PCR 7, groundwork
   before F1). Separate PCR-policy key outside the repo
-  (`/home/code/host-share/pyxisos-pcr-signing/`, `PYXIS_PCR_KEY` /
+  (`/path/outside/repo/pyxisos-pcr-signing/`, `PYXIS_PCR_KEY` /
   `PYXIS_PCR_CERT`; `build-image.sh` refuses the SB key or a key in the
   repo); the UKI carries `.pcrsig` (signed PCR 11 per boot phase) and
   `.pcrpkey`. `tpm2-tss` in the image; `systemd-tpm2-setup{,-early}` and

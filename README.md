@@ -35,7 +35,7 @@
 View photos (with on-demand EXIF/GPS scrubbing), stream video & audio (`libmpv`), edit & full-text-search Markdown notes, read and search PDFs (`hayro`), find encrypted duplicates, and compress or extract `.zip`/`.7z`/`.rar` archives **entirely in memory** without ever writing decrypted plaintext to disk unless you explicitly export.
 
 > [!WARNING]
-> **Pre-release, not independently audited.** Pyxis composes well-known RustCrypto primitives, but its own format and application design have had **no independent security review**. Do not rely on it for data you cannot afford to lose or expose, and **always keep backups**: a forgotten password or unrecoverable container damage means the data cannot be recovered.
+> **Solo hobby project — pre-release, provided as-is, not independently audited.** Pyxis is a solo hobby project provided as-is with **no warranty and no support guarantees**. It composes well-known RustCrypto primitives (`XChaCha20-Poly1305`, `AES-256-GCM`, `Argon2id`, `HKDF-SHA256`, `HMAC-SHA256`), but its own format and application design have had **no independent security review**. Do not rely on it for data you cannot afford to lose or expose, and **always keep backups**: a forgotten password or unrecoverable container damage means the data cannot be recovered.
 
 ---
 
@@ -97,10 +97,25 @@ flowchart LR
 
 ## Getting and Building Pyxis
 
-> [!NOTE]
-> There are no tagged binary releases yet. Obtain unsigned CI test builds from GitHub Actions (`release-build.yml` for Linux/Windows bundles, `android-apk.yml` for Android ARM64 APKs—requires GitHub sign-in and repository access) or build from source below.
+### Download a Release
 
-### Prerequisites
+Prebuilt binaries are published on the [GitHub Releases](https://github.com/pyxis-dot-dev/pyxis/releases) page along with a combined `SHA256SUMS.txt`.
+
+- **Linux (`x86_64` AppImage):** Download `pyxis-v0.1.0-linux-x86_64.AppImage`, make it executable, and run it:
+  ```bash
+  chmod +x pyxis-v0.1.0-linux-x86_64.AppImage
+  ./pyxis-v0.1.0-linux-x86_64.AppImage
+  ```
+- **Windows (`x86_64`):** Download `pyxis-v0.1.0-windows-x86_64.zip`, extract the full folder (keeping `pyxis.exe`, the `.dll` files, and `data/` together), and launch `pyxis.exe` (or run `pyxis-v0.1.0-windows-x86_64-setup.exe` if an installer is attached). Desktop builds are unsigned, so Windows SmartScreen may prompt before first launch.
+- **Android (`arm64-v8a` APK):** Download and install `pyxis-v0.1.0-android.apk` directly, or track updates automatically with [Obtainium](https://github.com/ImranR98/Obtainium) by adding `https://github.com/pyxis-dot-dev/pyxis`.
+- **Verify checksums:** Download `SHA256SUMS.txt` alongside your release file and run:
+  ```bash
+  sha256sum -c --ignore-missing SHA256SUMS.txt
+  ```
+
+### Build from Source
+
+#### Prerequisites
 
 - **Rust** stable (2024 edition; see <https://rustup.rs>)
 - **Flutter SDK** stable with **Dart 3.14.2+** (see <https://docs.flutter.dev/get-started/install>)
@@ -128,7 +143,7 @@ Requires Android SDK (`compileSdk 36`, `targetSdk 35`, `minSdk 24`), NDK `28.2.1
 
 </details>
 
-### Build, Run, and Test
+#### Build, Run, and Test
 
 ```bash
 # Install the CLI tool (`pyxis`)
