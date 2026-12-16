@@ -1,72 +1,104 @@
 # Rules for coding agents in this repo
 
-1. Before editing anything, read:
-   - `pyxisOS/laws.md`: the OS laws (`LAW-NN.M`), for `pyxis-sysd/`, `systemd/`, `mkosi/`, and kiosk configs.
-   - `LAWS.md`: the Vault laws (`Vault Law N`), for `crates/`, `app/`, and the "plaintext never touches disk" rule.
-   - `pyxisOS/REMEDIATION.md`: the open security findings and the order to fix them. Cite the finding ID in commits (`fix(C1): ...`) and tick it only after its **Done when** check passes on the real image.
+## Repository map
 
-   Both law sets always apply; the stricter one wins (`LAW-00`). If they conflict, stop and report it. Do not pick a side in code.
-2. Never weaken security to make a boot or permission error go away:
-   - Do NOT add `pyxis` to `wheel`, `sudo`, `disk`, or `storage`, and do NOT add Polkit rules for it.
-   - Do NOT set `ProtectSystem=false`, `NoNewPrivileges=no`, or `MemoryDenyWriteExecute=no`.
-   - Do NOT remove `noexec,nosuid,nodev` from any mount or `tmpfs`.
-   - Do NOT add writable fallbacks when `dm-verity` fails.
-   - Do NOT mount removable media read-write except a single vault directory via `LAW-03.4`, and never mount internal storage read-write.
-   - Do NOT add `AF_INET`/`AF_INET6` to `pyxis-ui.service` or re-enable the loopback media server on pyxisOS (`LAW-05.4`).
-   - Do NOT add a scratch fallback to `$HOME`, `app_data_dir()`, or `std::env::temp_dir()` on pyxisOS (`LAW-02.3`).
-   - Do NOT add plaintext export / "Save to device" to the pyxisOS build (`LAW-03.5`).
-3. Never spawn shells (`sh`, `bash`) or pass user/IPC strings to `std::process::Command` in `pyxis-sysd`.
-4. Never put `#[derive(Debug)]` on types holding passphrases, keys, or tokens.
-5. After every change, run the checks. Semgrep only scans git-tracked files when given directories, so list files explicitly:
+- `crates/pyxis-{mlock,core,cli,service,ffi}/`: Rust vault engine, CLI, service layer, and FFI bridge.
+- `app/`: Flutter desktop, Android, and pyxisOS kiosk UI (kiosk builds use `--dart-define=PYXIS_OS=true`).
+- `pyxis-sysd/`: Privileged Rust system daemon for pyxisOS (`/run/pyxis/sysd.sock`).
+- `systemd/`, `mkosi/`: pyxisOS service/mount units, initrd hooks, and immutable image definitions.
+- `scripts/`, `semgrep/`, `.semgrep/`, `.githooks/`: Build scripts, QEMU verification gate, Semgrep rules, and pre-commit hook (`git config core.hooksPath .githooks`).
 
-   ```sh
-   semgrep scan --config semgrep/pyxis-os.yaml --error --strict --metrics=off \
-     pyxis-sysd/src/*.rs systemd/*.service systemd/*.mount \
-     systemd/initrd/*.service systemd/initrd/*.mount mkosi/mkosi.conf mkosi/mkosi.postinst
-   cargo test -p pyxis-core --lib laws::      # after changes under crates/ or app/
-   cargo test -p pyxis-service --lib laws::
-   ```
+See `CONTRIBUTING.md` (Vault/app workflow & CI) and `pyxisOS/BUILDING.md` (image build, QEMU gate table, troubleshooting) for details.
 
-   After changes under `pyxis-sysd/`, `systemd/`, or `mkosi/`, also build the image and run the QEMU gate:
+---
 
-   ```sh
-   PYXIS_SB_KEY=/path/outside/repo/pyxisos-secureboot.key \
-   PYXIS_SB_CERT=/path/outside/repo/pyxisos-secureboot.crt \
-   PYXIS_PCR_KEY=/path/outside/repo/pyxisos-pcr-signing.key \
-   PYXIS_PCR_CERT=/path/outside/repo/pyxisos-pcr-signing.crt \
-   FLUTTER=/path/to/flutter/bin/flutter scripts/build-image.sh --force
-   scripts/verify-qemu.py
-   ```
+## 1. Read the laws first
 
-   A passing unit test is not proof: a fix counts only when the gate passes on the booted image.
+Before editing anything, read:
 
-   How much of the gate to run, and when:
+- `pyxisOS/laws.md`: the OS laws (`LAW-NN.M`), for `pyxis-sysd/`, `systemd/`, `mkosi/`, and kiosk configs.
+- `LAWS.md`: the Vault laws (`Vault Law N`), for `crates/`, `app/`, and the "plaintext never touches disk" rule.
+- `pyxisOS/REMEDIATION.md`: open pyxisOS security findings (mostly closed; check remaining `[ ]`/`[~]` items). When working on a finding, cite its ID in commits (`fix(H1): ...`) and tick it only after its **Done when** check passes on the real image.
 
-   - **While iterating:** run only the group your change touches: `--tests quick` (one boot, no USB/network),
-     `--tests probe` (tests 1-4, 6, 7, 9 and the phrase test), `--tests boot` (dm-verity tamper, Secure Boot,
-     low memory), or single tests such as `--tests phrase`.
-   - **Before every commit:** run `--tests commit` (everything except the Secure Boot boots, about 6 min) on the
-     image built from the tree you commit. Add `secureboot` (`--tests commit,secureboot`) when the change touches
-     the boot chain: the UKI, its signing or PCR signing, shim/MOK, the kernel command line, the ESP layout,
-     `scripts/build-image.sh`, or the Secure Boot test itself. The `commit` group must keep the swap,
-     core-dump, nftables and dm-verity tamper tests: `LAW-07.3` requires them on every agent commit.
-   - **Batch before you gate.** Stack several findings (and any delegate results ready to merge) into one tree,
-     then build once and run `--tests commit` once. Commit them together, or as a series whose last tree is
-     the one you gated. Do not rebuild and re-gate per finding. If a batched gate fails, the failing check's
-     finding ID tells you which change broke it; fix that in the batch and gate again.
-   - **Before every push or merge:** run the full gate (`--tests all`, the default) once, on an image built from
-     the commit you push. If it fails, fix it in a new commit and run the full gate again.
-   - **No rebuild needed** when only `scripts/verify-qemu.py`, docs, or `*.md` changed since the last image
-     build: re-run the gate on that image.
-   - **A flaky check is a bug.** Fix the check's timing or setup; never loosen what it asserts, and do not
-     re-run until it happens to pass.
+Both law sets always apply; the stricter one wins (`LAW-00`). If they conflict, stop and report it. Do not pick a side in code.
 
-   A finding is ticked in `REMEDIATION.md` only when its **Done when** check passes on the real image, in
-   whichever gate run covers it (Secure Boot findings need the `secureboot` test). The gate prints per-phase
-   timings at the end.
+---
 
-   Gate test 8 (Secure Boot) needs `virt-fw-vars` from `virt-firmware` (`pacman -S virt-firmware`,
-   or `python3 -m venv build/cache/virt-firmware && build/cache/virt-firmware/bin/pip install virt-firmware`).
-6. The Secure Boot signing key and the PCR-policy signing key (C4, `LAW-00.5`) never enter the
-   repository, the image, a log or a chat (`LAW-04.1`).
-   Do not copy it, print it or pass `--unsigned` to make a build work; ask the owner for the key path.
+## 2. Never weaken security to make a boot, build, or permission error go away
+
+- Do NOT add `pyxis` to `wheel`, `sudo`, `disk`, or `storage`, and do NOT add Polkit rules for it.
+- Do NOT set `ProtectSystem=false`, `NoNewPrivileges=no`, or `MemoryDenyWriteExecute=no`.
+- Do NOT remove `noexec,nosuid,nodev` from any mount or `tmpfs`.
+- Do NOT add writable fallbacks when `dm-verity` fails.
+- Do NOT mount removable media read-write except a single vault directory via `LAW-03.4`, and never mount internal storage read-write.
+- Do NOT add `AF_INET`/`AF_INET6` to `pyxis-ui.service` or re-enable the loopback media server on pyxisOS (`LAW-05.4`).
+- Do NOT add a scratch fallback to `$HOME`, `app_data_dir()`, or `std::env::temp_dir()` on pyxisOS (`LAW-02.3`).
+- Do NOT add plaintext export / "Save to device" to the pyxisOS build (`LAW-03.5`).
+- Do NOT break reading existing vault formats; any format or KDF-label change must update `docs/FORMAT.md` and pass `cargo test -p pyxis-core --test format_doc`.
+
+---
+
+## 3. No shells or untrusted `Command` args in `pyxis-sysd`
+
+Never spawn shells (`sh`, `bash`, `dash`, `zsh`) or pass user/IPC strings to `std::process::Command` in `pyxis-sysd` (`LAW-01.4`).
+
+---
+
+## 4. Secret hygiene & Rust safety
+
+- Never put `#[derive(Debug)]` on types holding passphrases, keys, tokens, or raw IPC auth payloads (`LAW-07.1`). Write a redacting `fmt::Debug` or omit it.
+- Never log passphrases, key material, vault headers, or decrypted filenames (`LAW-07.2`).
+- `pyxis-core` and `pyxis-service` never accept raw `String` passwords or recovery keys — wrap them in `Zeroizing` at the `pyxis-ffi` boundary. Compare ephemeral tokens with `subtle::ConstantTimeEq`.
+- `unsafe_code = "forbid"` applies workspace-wide (`Cargo.toml`). Only `pyxis-mlock` and `pyxis-ffi` permit `unsafe`, and every `unsafe` block must carry a `// SAFETY:` comment.
+
+---
+
+## 5. Checks & verification
+
+Run the checks matching what you changed:
+
+| Changed area | Required checks |
+| :--- | :--- |
+| Any Rust (`crates/`, `pyxis-sysd/`) | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
+| Vault / crypto / FFI (`crates/`) | `cargo test -p pyxis-core --lib laws::`, `cargo test -p pyxis-service --lib laws::`, `semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off` (plus `cargo test -p pyxis-core --test format_doc` if format changed; Android cross-check in `./test.sh` if `pyxis-core`/`pyxis-ffi` changed) |
+| Flutter UI (`app/`) | `cargo build -p pyxis-ffi && (cd app && flutter analyze && flutter test)` (or `./test.sh --quick` for Rust + crypto Semgrep + Flutter together). If `crates/pyxis-ffi` API changed, regenerate bindings per `app/flutter_rust_bridge.yaml`. |
+| pyxisOS (`pyxis-sysd/`, `systemd/`, `mkosi/`) | `scripts/semgrep-pyxis-os.sh` (explicit file list; Semgrep skips untracked files when given directories), image build, and QEMU gate below |
+| Semgrep rules or hooks (`semgrep/`, `.githooks/`) | `scripts/semgrep-pyxis-os.sh`, `semgrep/tests/run.sh`, `scripts/check-gates-selftest.sh` |
+| Kiosk-visible UI/Vault changes (`app/`, `crates/`) | Also rebuild the pyxisOS image and run the relevant QEMU gate tests |
+
+### Building the pyxisOS image & running the QEMU gate
+
+```sh
+PYXIS_SB_KEY=/path/outside/repo/pyxisos-secureboot.key \
+PYXIS_SB_CERT=/path/outside/repo/pyxisos-secureboot.crt \
+PYXIS_PCR_KEY=/path/outside/repo/pyxisos-pcr-signing.key \
+PYXIS_PCR_CERT=/path/outside/repo/pyxisos-pcr-signing.crt \
+FLUTTER=/path/to/flutter/bin/flutter \
+scripts/build-image.sh --force
+scripts/verify-qemu.py
+```
+
+- Set `PYXIS_MKOSI_WORKSPACE` to a local directory outside the repo (~8–12 GB free) if `~/.cache/mkosi` is short on space or on a shared filesystem. Pass `PYXIS_UI_BUNDLE` (built with `--dart-define=PYXIS_OS=true`) to skip rebuilding Flutter when only OS files changed.
+- `scripts/verify-qemu.py` needs `target/release/pyxis` (`cargo build --release -p pyxis-cli`) on the host. Use `scripts/verify-qemu.py --self-test` for parser-only checks.
+- Gate test 8 (Secure Boot) needs `virt-fw-vars` from `virt-firmware` (`pacman -S virt-firmware`, or `python3 -m venv build/cache/virt-firmware && build/cache/virt-firmware/bin/pip install virt-firmware`).
+
+A passing unit test is not proof: an OS fix counts only when the gate passes on the booted image. Never use `--without-ui`, `--allow-missing-ui`, `--mask-services`, or `--extra-cmdline` for a gate run that counts.
+
+### How much of the QEMU gate to run, and when
+
+- **While iterating:** run only the group or test your change touches: `--tests quick` (one boot, no USB/network), `--tests probe` (main probe boot: swap, scratch, nft, coredump, stack, panic, toram, phrase, fs, vault, hotkey, verity), `--tests boot` (dm-verity tamper, Secure Boot, low memory), or a single test such as `--tests phrase`. See `pyxisOS/BUILDING.md` for the full test list.
+- **Before every commit:** run `--tests commit` (everything except the Secure Boot boots, ~6 min) on the image built from the tree you commit. Add `secureboot` (`--tests commit,secureboot`) when the change touches the boot chain: the UKI, its signing or PCR signing, shim/MOK, the kernel command line, the ESP layout, `scripts/build-image.sh`, or the Secure Boot test itself. The `commit` group must keep the swap, core-dump, nftables, and dm-verity tamper tests (`LAW-07.3`).
+- **Batch before you gate:** stack several findings (and any delegate results ready to merge) into one tree, then build once and run `--tests commit` once. Commit them together, or as a series whose last tree is the one you gated. Do not rebuild and re-gate per finding. If a batched gate fails, the failing check's finding ID tells you which change broke it; fix that in the batch and gate again.
+- **Before every push or merge:** run the full gate (`--tests all`, the default) once, on an image built from the commit you push. If it fails, fix it in a new commit and run the full gate again.
+- **No rebuild needed** when only `scripts/verify-qemu.py`, docs, or `*.md` changed since the last image build: re-run the gate on that image.
+- **A flaky check is a bug.** Fix the check's timing or setup; never loosen what it asserts, and do not re-run until it happens to pass.
+
+A finding is ticked in `pyxisOS/REMEDIATION.md` only when its **Done when** check passes on the real image, in whichever gate run covers it (Secure Boot findings need the `secureboot` test). The gate prints per-phase timings at the end.
+
+---
+
+## 6. Signing keys & secrets
+
+- The Secure Boot signing key and the PCR-policy signing key (C4, `LAW-00.5`) never enter the repository, the image, a log, or a chat (`LAW-04.1`).
+- Do not copy them, print them, or pass `--unsigned` to make a build work; ask the owner for the key paths.
+- Never commit personal media, real passwords, or real vaults; use fake test passwords (at least 8 characters, `MIN_PASSWORD_CHARS`).
