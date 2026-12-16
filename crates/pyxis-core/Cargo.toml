@@ -27,7 +27,7 @@ chacha20poly1305 = "0.10"
 hkdf = "0.12"
 # HMAC-SHA256 for the vault.pxh header MAC. Already in the tree (hkdf uses it).
 hmac = "0.12"
-sha2 = "0.10"
+sha2 = "0.11"
 zeroize = "1.9.1"
 # Best-effort OS memory locking (`mlock` / `VirtualLock`) for VaultKey, isolated
 # in its own tiny crate so pyxis-core keeps `unsafe_code = "forbid"`.

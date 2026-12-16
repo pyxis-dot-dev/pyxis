@@ -1687,7 +1687,7 @@ dependencies = [
  "md-5 0.11.0",
  "nom",
  "rangemap",
- "sha2 0.11.3",
+ "sha2",
  "stringprep",
  "thiserror 2.0.21",
  "weezl 0.2.1",
@@ -2166,7 +2166,7 @@ dependencies = [
  "proptest",
  "pyxis-mlock",
  "rustix",
- "sha2 0.10.9",
+ "sha2",
  "subtle",
  "unicode-normalization",
  "zeroize",
@@ -2215,7 +2215,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust2",
- "sha2 0.10.9",
+ "sha2",
  "subtle",
  "tempfile",
  "zeroize",
@@ -2319,7 +2319,7 @@ dependencies = [
  "memmap2",
  "rustix",
  "sha1",
- "sha2 0.11.3",
+ "sha2",
  "zeroize",
 ]
 
@@ -2568,7 +2568,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "lzma-rust2",
- "sha2 0.11.3",
+ "sha2",
  "wasm-bindgen",
 ]
 
@@ -2581,17 +2581,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "digest 0.11.3",
-]
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
 ]
 
 [[package]]
