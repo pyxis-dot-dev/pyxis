@@ -301,8 +301,8 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 - ✅ **GitHub Actions:** `ci.yml` runs Rust fmt/clippy/tests on Ubuntu and Windows, Flutter +
   Live FFI on Linux, and a blocking **Android Rust FFI check** (`aarch64-linux-android`). Weekly
   `cargo audit`, Dependabot, commit-pinned actions, read-only tokens, plus manual `release-build.yml`
-  (Linux & Windows) and `android-apk.yml` workflows. *(macOS CI jobs are currently disabled to
-  conserve private-repo Actions minutes; macOS can still be built locally.)*
+  (Linux & Windows) and `android-apk.yml` workflows. *(macOS CI jobs are not currently enabled;
+  macOS can still be built locally.)*
 
 ### Performance
 

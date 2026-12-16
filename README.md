@@ -91,7 +91,7 @@ vault.pxh + vault.pxc (Encrypted Pages on Disk)
 | :--- | :--- | :--- |
 | **Linux (desktop)** | Tested | Native Flutter Linux bundle + `pyxis-ffi`; video & audio stream in-memory via `media_kit` (`libmpv` + `mpv_stream_cb_add_ro`) |
 | **Windows (desktop)** | CI-built, runtime untested | Rust & Flutter release bundle compiled in CI; desktop runtime, video, and wipe paths not yet verified on hardware |
-| **macOS (desktop)** | Buildable locally, runtime untested | Flutter macOS runner & Rust crates build locally; macOS CI jobs are currently paused to conserve private-repo Actions minutes |
+| **macOS (desktop)** | Buildable locally, runtime untested | Flutter macOS runner & Rust crates build locally; macOS CI jobs are not currently enabled |
 | **Android** | Experimental | Adaptive Flutter UI, Storage Access Framework, share sheet, Save to device, optional Android 9+ biometric quick unlock, `FLAG_SECURE`, zero `INTERNET` permission |
 | **CLI (`pyxis`)** | Tested | Tested in CI on Linux and Windows (buildable on macOS); full vault and standalone single-file operations |
 

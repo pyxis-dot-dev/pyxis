@@ -48,7 +48,7 @@ The workflows live in `.github/workflows/`:
 - **`ci.yml`** runs on every push to `main` and every pull request (except docs-only changes):
   - **Rust workspace** on **Ubuntu and Windows**: `cargo fmt` (Linux), `cargo clippy
     --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. *(macOS CI jobs are
-    currently disabled to conserve private-repo Actions minutes.)*
+    not currently enabled; macOS can be built locally.)*
   - **Flutter + Live FFI (Linux):** builds `pyxis-ffi`, runs `flutter pub get`, `flutter analyze`,
     `flutter test` with `PYXIS_FFI_LIB` pointing to the live shared library, and `flutter build linux
     --debug`.
@@ -78,7 +78,7 @@ token (`ci.yml` and `release-build.yml` use no secrets; `android-apk.yml` option
 On GitHub: **Actions** tab → **Release build** → **Run workflow**, then pick the branch. The run
 builds **unsigned** Flutter desktop release bundles (`pyxis-linux-unsigned`, `pyxis-windows-unsigned`)
 and the `pyxis` CLI for Linux and Windows. Download them from the run's **Artifacts** section within
-7 days (requires repository access and GitHub sign-in). *(macOS bundles can be built locally on a
+7 days (requires GitHub sign-in). *(macOS bundles can be built locally on a
 Mac using the command below.)*
 
 - Windows SmartScreen and macOS Gatekeeper warn about unsigned bundles.
