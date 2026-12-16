@@ -44,7 +44,7 @@ use pyxis_core::wipe::{self, FileStamp, HashingReader, HashingWriter, WipeOption
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// What happens to the originals after an import.
@@ -62,14 +62,26 @@ pub enum After {
 /// What the import loop needs from its surroundings.
 pub trait Hooks {
     /// Wraps the source reader (the app adds progress + Cancel here).
+    /// `saving_label` is for once the file is read and is being saved.
     fn wrap<'a>(
         &mut self,
         input: Box<dyn Read + 'a>,
         _label: &str,
+        _saving_label: &str,
         _base: u64,
         _total: u64,
     ) -> Box<dyn Read + 'a> {
         input
+    }
+    /// Wraps the writer that the check before a wipe or delete decrypts the
+    /// new entry into (the app adds progress here).
+    fn check<'a>(
+        &mut self,
+        output: Box<dyn Write + 'a>,
+        _label: &str,
+        _size: u64,
+    ) -> Box<dyn Write + 'a> {
+        output
     }
     /// Cancel pressed (or the vault locked)?
     fn stopped(&self) -> bool {
@@ -163,8 +175,8 @@ pub fn import_into_session(
             out.cancelled = true;
             break;
         }
-        let label = format!("Encrypting [{}/{}] {}", n + 1, items.len(), item.name);
-        match import_one(session, item, &label, base, total, after, hooks) {
+        let labels = FileLabels::new(n, items.len(), &item.name);
+        match import_one(session, item, &labels, base, total, after, hooks) {
             Ok((_id, checked)) => {
                 out.added += 1;
                 #[cfg(test)]
@@ -198,7 +210,28 @@ struct ChunkItem<'a> {
     index: usize,
     item: &'a ImportItem,
     base: u64,
-    label: String,
+    labels: FileLabels,
+}
+
+/// What the progress bar says for one file of an import.
+struct FileLabels {
+    /// While it is read and encrypted.
+    encrypting: String,
+    /// Once it is read, while it is written to disk and committed.
+    saving: String,
+    /// While the new entry is decrypted and compared (wipe / delete only).
+    checking: String,
+}
+
+impl FileLabels {
+    fn new(n: usize, of: usize, name: &str) -> FileLabels {
+        let n = n + 1;
+        FileLabels {
+            encrypting: format!("Encrypting [{n}/{of}] {name}"),
+            saving: format!("Writing [{n}/{of}] {name} to disk\u{2026}"),
+            checking: format!("Checking [{n}/{of}] {name}"),
+        }
+    }
 }
 
 struct KeepBatchSource<'a, 'h> {
@@ -227,9 +260,13 @@ impl BatchAddSource for KeepBatchSource<'_, '_> {
     fn open_reader(&mut self, i: usize) -> Result<Box<dyn Read + '_>, String> {
         let entry = &self.chunk[i];
         let file = open_import_file(entry.item, self.hooks)?;
-        Ok(self
-            .hooks
-            .wrap(Box::new(file), &entry.label, entry.base, self.total))
+        Ok(self.hooks.wrap(
+            Box::new(file),
+            &entry.labels.encrypting,
+            &entry.labels.saving,
+            entry.base,
+            self.total,
+        ))
     }
 }
 
@@ -377,7 +414,7 @@ fn import_keep_batched(
             index: n,
             item,
             base,
-            label: format!("Encrypting [{}/{}] {}", n + 1, items.len(), item.name),
+            labels: FileLabels::new(n, items.len(), &item.name),
         });
         chunk_bytes = chunk_bytes.saturating_add(item.size);
         base += item.size;
@@ -428,7 +465,7 @@ type Checked = (FileStamp, [u8; 32]);
 fn import_one(
     session: &Session,
     item: &ImportItem,
-    label: &str,
+    labels: &FileLabels,
     base: u64,
     total: u64,
     after: After,
@@ -483,7 +520,13 @@ fn import_one(
         Source::Plain(file)
     };
     let id = {
-        let mut reader = hooks.wrap(Box::new(&mut source), label, base, total);
+        let mut reader = hooks.wrap(
+            Box::new(&mut source),
+            &labels.encrypting,
+            &labels.saving,
+            base,
+            total,
+        );
         session
             .container_add_from_reader(name, item.size, &mut reader)
             .map_err(|e| {
@@ -504,17 +547,18 @@ fn import_one(
     #[cfg(test)]
     hooks.written(session, &id);
     let mut hasher = HashingWriter::new();
-    let checked = session
-        .container_export(&id, &mut hasher)
-        .map_err(|e| format!("{e}"))
-        .and_then(|_| {
-            let (got_len, got_hash) = hasher.finish();
-            if got_len == len && got_hash == hash {
-                Ok(())
-            } else {
-                Err("the decrypted copy did not match what was read".to_string())
-            }
-        });
+    let exported = {
+        let mut out = hooks.check(Box::new(&mut hasher), &labels.checking, len);
+        session.container_export(&id, &mut out)
+    };
+    let checked = exported.map_err(|e| format!("{e}")).and_then(|_| {
+        let (got_len, got_hash) = hasher.finish();
+        if got_len == len && got_hash == hash {
+            Ok(())
+        } else {
+            Err("the decrypted copy did not match what was read".to_string())
+        }
+    });
     if let Err(e) = checked {
         let _ = session.container_delete(&id);
         return Err(format!(

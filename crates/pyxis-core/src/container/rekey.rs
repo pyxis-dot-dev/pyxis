@@ -318,6 +318,7 @@ fn writer_for(dir: PathBuf, file: File, key: VaultKey, source: &Container) -> Co
         pinned: Default::default(),
         auto_grow: false,
         grow_progress: None,
+        writeback: Default::default(),
         #[cfg(test)]
         written_r: Vec::new(),
         #[cfg(test)]

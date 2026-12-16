@@ -76,7 +76,7 @@
 use crate::TAG_LEN;
 use aes_gcm::Aes256Gcm;
 use chacha20poly1305::XChaCha20Poly1305;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use std::fmt;
@@ -242,6 +242,34 @@ pub(crate) fn seal_once(
         Algorithm::Aes256Gcm => Aes256Gcm::new(key.into()).encrypt(nonce.into(), payload),
     };
     result.map_err(|_| ())
+}
+
+/// [`seal_once`] without allocating: `buf` holds the plaintext on entry and
+/// the ciphertext on return, and the 16-byte tag is returned. The bytes are
+/// exactly what `seal_once` gives (ciphertext then tag), so callers that
+/// lay out `buf || tag` produce the same format.
+///
+/// PITFALL: same as `seal_once`; the caller must never reuse `nonce` with
+/// `key`.
+pub(crate) fn seal_once_in_place(
+    algorithm: Algorithm,
+    key: &[u8; 32],
+    nonce: &[u8],
+    aad: &[u8],
+    buf: &mut [u8],
+) -> Result<[u8; TAG_LEN], ()> {
+    if nonce.len() != algorithm.nonce_len() {
+        return Err(());
+    }
+    let tag = match algorithm {
+        Algorithm::XChaCha20Poly1305 => XChaCha20Poly1305::new(key.into())
+            .encrypt_in_place_detached(nonce.into(), aad, buf)
+            .map(|t| t.into()),
+        Algorithm::Aes256Gcm => Aes256Gcm::new(key.into())
+            .encrypt_in_place_detached(nonce.into(), aad, buf)
+            .map(|t| t.into()),
+    };
+    tag.map_err(|_| ())
 }
 
 /// The inverse of `seal_once`. Fails (without saying why) if the key, nonce,
@@ -459,6 +487,27 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn seal_in_place_matches_seal_once_and_opens() {
+        for alg in Algorithm::ALL {
+            let key = [0x42u8; 32];
+            let nonce = vec![0u8; alg.nonce_len()];
+            for len in [0usize, 1, 15, 16, 17, 4096] {
+                let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let whole = seal_once(alg, &key, &nonce, b"aad", &msg).unwrap();
+                let mut buf = msg.clone();
+                let tag = seal_once_in_place(alg, &key, &nonce, b"aad", &mut buf).unwrap();
+                buf.extend_from_slice(&tag);
+                assert_eq!(buf, whole, "{alg:?} len {len}");
+                let opened = open_once(alg, &key, &nonce, b"aad", &buf).unwrap();
+                assert_eq!(&opened[..], &msg[..]);
+            }
+            let mut buf = [0u8; 8];
+            let short = vec![0u8; alg.nonce_len() - 1];
+            assert!(seal_once_in_place(alg, &key, &short, b"", &mut buf).is_err());
+        }
     }
 
     #[test]

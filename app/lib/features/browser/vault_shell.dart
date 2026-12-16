@@ -15,6 +15,7 @@ import 'package:pyxis/features/browser/browser_dialogs.dart';
 import 'package:pyxis/features/browser/browser_sidebar.dart';
 import 'package:pyxis/features/browser/command_palette.dart';
 import 'package:pyxis/features/browser/context_menu.dart';
+import 'package:pyxis/features/browser/progress_panel.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/player/audio_mini_player.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
@@ -659,36 +660,9 @@ class _VaultShellState extends State<VaultShell> {
                   ),
                 // Progress bar
                 if (app.progress != null)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 8,
-                    ),
-                    color: p.panel,
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                app.progress!.label,
-                                style: const TextStyle(fontSize: 13),
-                              ),
-                              const SizedBox(height: 4),
-                              LinearProgressIndicator(value: app.progress!.fraction),
-                            ],
-                          ),
-                        ),
-                        if (app.progress!.cancellable) ...[
-                          const SizedBox(width: 12),
-                          OutlinedButton(
-                            onPressed: app.cancelOperation,
-                            child: const Text('Cancel'),
-                          ),
-                        ],
-                      ],
-                    ),
+                  ProgressPanel(
+                    progress: app.progress!,
+                    onCancel: app.cancelOperation,
                   ),
                 // Android shared inbox waiting banner
                 if (app.sharedWaitingCount > 0)

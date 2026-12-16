@@ -7,6 +7,7 @@ import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/browser/progress_panel.dart';
 
 /// Vault container details, reserved-capacity growth, compaction, integrity
 /// check, and damaged-container recovery/salvage wizard.
@@ -34,6 +35,9 @@ class _ContainerScreenState extends State<ContainerScreen> {
   PyxisUiError? _error;
   String? _status;
   bool _loading = false;
+
+  /// A grow is running: show its progress (it can take many minutes).
+  bool _growing = false;
   bool _includePartial = false;
   final TextEditingController _recoverPassCtrl = TextEditingController();
   final TextEditingController _recoverNameCtrl = TextEditingController();
@@ -76,13 +80,17 @@ class _ContainerScreenState extends State<ContainerScreen> {
   }
 
   Future<void> _growContainer() async {
+    widget.app.progress = null;
     setState(() {
       _loading = true;
+      _growing = true;
       _error = null;
       _status = null;
     });
     try {
       final cap = await widget.app.backend.growContainer();
+      // The grow's last update must not stay up on the vault screen.
+      widget.app.progress = null;
       await widget.app.refreshVault();
       await _loadDetails();
       if (mounted) {
@@ -92,9 +100,15 @@ class _ContainerScreenState extends State<ContainerScreen> {
         );
       }
     } catch (e) {
+      widget.app.progress = null;
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _growing = false;
+        });
+      }
     }
   }
 
@@ -286,7 +300,20 @@ class _ContainerScreenState extends State<ContainerScreen> {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
-          if (_loading) const LinearProgressIndicator(),
+          if (_growing)
+            ListenableBuilder(
+              listenable: widget.app,
+              builder: (context, _) {
+                final progress = widget.app.progress;
+                if (progress == null) return const LinearProgressIndicator();
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 14),
+                  child: ProgressPanel(progress: progress),
+                );
+              },
+            )
+          else if (_loading)
+            const LinearProgressIndicator(),
           if (_error != null) ...[
             PyxisErrorBanner(
               error: _error!,

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart' show ThemeMode;
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/errors.dart';
+import 'package:pyxis/core/progress.dart';
 import 'package:pyxis/core/secure_clipboard.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/media/audio_controller.dart';
@@ -23,6 +24,7 @@ class ProgressState {
     required this.done,
     required this.total,
     required this.cancellable,
+    this.bytesPerSecond,
   });
 
   final String label;
@@ -30,7 +32,14 @@ class ProgressState {
   final int total;
   final bool cancellable;
 
+  /// Recent speed, when there is enough history to tell.
+  final double? bytesPerSecond;
+
   double? get fraction => total > 0 ? (done / total).clamp(0.0, 1.0) : null;
+
+  /// "1.20 GB of 100 GB (1%) · 95.0 MB/s · about 17 min left", or null for
+  /// an open bar.
+  String? get detail => describeProgress(done, total, bytesPerSecond);
 }
 
 /// Top-level application state coordinator shared across all 4 UI slices.
@@ -117,6 +126,7 @@ class PyxisAppController extends ChangeNotifier {
   PyxisUiError? error;
   String? statusBanner;
   ProgressState? progress;
+  final ProgressRateTracker _progressRate = ProgressRateTracker();
   int sharedWaitingCount = 0;
   bool busy = false;
   bool dropOverlayVisible = false;
@@ -378,11 +388,14 @@ class PyxisAppController extends ChangeNotifier {
   void _onEvent(PyxisEvent event) {
     event.when(
       progress: (label, done, total, cancellable) {
+        final d = done.toInt();
+        final t = total.toInt();
         progress = ProgressState(
           label: label,
-          done: done.toInt(),
-          total: total.toInt(),
+          done: d,
+          total: t,
           cancellable: cancellable,
+          bytesPerSecond: _progressRate.update(d, t),
         );
         notifyListeners();
       },
