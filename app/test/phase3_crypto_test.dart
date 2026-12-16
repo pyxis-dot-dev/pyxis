@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/core/secure_clipboard.dart';
@@ -80,6 +82,90 @@ void main() {
       await app.lockVault();
       expect(osClipboard, '');
       expect(app.secureClipboard.isActive, isFalse);
+    });
+
+    testWidgets(
+      'clearNow during in-flight copySensitive wipes clipboard and does not arm timer',
+      (tester) async {
+        String? osClipboard;
+        final writeGate = Completer<void>();
+        final clip = SecureClipboardController(
+          reader: () async => osClipboard,
+          writer: (v) async {
+            if (v == 'in-flight-secret') {
+              await writeGate.future;
+            }
+            osClipboard = v;
+          },
+        );
+        addTearDown(clip.dispose);
+
+        // Start copySensitive; write is suspended on writeGate.
+        final copyFuture = clip.copySensitive(
+          'in-flight-secret',
+          ttl: const Duration(seconds: 5),
+        );
+
+        // Vault locks while the clipboard write is still pending.
+        await clip.clearNow();
+
+        // Now the OS clipboard write finishes after lock.
+        writeGate.complete();
+        await copyFuture;
+
+        expect(osClipboard, '');
+        expect(clip.isActive, isFalse);
+        expect(clip.remainingSeconds, isNull);
+
+        // Ensure no stale timer was armed after lock.
+        osClipboard = 'user-copied-after-lock';
+        await tester.pump(const Duration(seconds: 10));
+        expect(osClipboard, 'user-copied-after-lock');
+      },
+    );
+
+    test('dispose best-effort clears sensitive clipboard without touching unrelated content', () async {
+      String? osClipboard;
+      final clip = SecureClipboardController(
+        reader: () async => osClipboard,
+        writer: (v) async => osClipboard = v,
+      );
+
+      await clip.copySensitive('secret-before-dispose');
+      expect(osClipboard, 'secret-before-dispose');
+
+      clip.dispose();
+      await Future<void>.delayed(Duration.zero);
+      expect(osClipboard, '');
+
+      // Unrelated clipboard content must be preserved on dispose.
+      final clip2 = SecureClipboardController(
+        reader: () async => osClipboard,
+        writer: (v) async => osClipboard = v,
+      );
+      await clip2.copySensitive('another-secret');
+      osClipboard = 'unrelated-text';
+      clip2.dispose();
+      await Future<void>.delayed(Duration.zero);
+      expect(osClipboard, 'unrelated-text');
+    });
+
+    test('PyxisAppController.dispose clears sensitive clipboard before disposing', () async {
+      String? osClipboard;
+      final clip = SecureClipboardController(
+        reader: () async => osClipboard,
+        writer: (v) async => osClipboard = v,
+      );
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend, secureClipboard: clip);
+      addTearDown(backend.shutdown);
+
+      await app.secureClipboard.copySensitive('secret-on-app-dispose');
+      expect(osClipboard, 'secret-on-app-dispose');
+
+      app.dispose();
+      await Future<void>.delayed(Duration.zero);
+      expect(osClipboard, '');
     });
   });
 

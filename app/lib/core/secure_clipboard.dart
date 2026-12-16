@@ -46,19 +46,34 @@ class SecureClipboardController extends ChangeNotifier {
   String? _sensitiveText;
   int? _remainingSeconds;
   Timer? _tickTimer;
+  int _generation = 0;
+  bool _disposed = false;
 
   /// Remaining seconds until auto-clear, or `null` when idle.
   int? get remainingSeconds => _remainingSeconds;
 
   bool get isActive => _remainingSeconds != null;
 
+  Future<void> _clearIfMatching(String expected) async {
+    try {
+      final current = await _read();
+      if (current == expected) {
+        await _write('');
+      }
+    } catch (_) {
+      // Best-effort clipboard wipe.
+    }
+  }
+
   /// Copies [text] to the OS clipboard and schedules an automatic wipe after [ttl].
   Future<void> copySensitive(
     String text, {
     Duration ttl = defaultTtl,
   }) async {
+    if (_disposed) return;
     _tickTimer?.cancel();
     _tickTimer = null;
+    final gen = ++_generation;
 
     if (text.isEmpty) {
       _sensitiveText = null;
@@ -67,17 +82,39 @@ class SecureClipboardController extends ChangeNotifier {
       return;
     }
 
-    await _write(text);
+    // Track sensitive text before awaiting the OS clipboard write so a
+    // concurrent clearNow() (e.g. Lock) or dispose() knows what to wipe.
     _sensitiveText = text;
+    await _write(text);
+
+    // If clearNow(), dispose(), or a newer copySensitive() ran while the write
+    // was in flight, do not arm a timer; best-effort clear the clipboard if
+    // our just-written text landed after the clear ran.
+    if (_disposed || gen != _generation) {
+      if (_sensitiveText != text) {
+        await _clearIfMatching(text);
+      }
+      return;
+    }
+
     final secs = ttl.inSeconds < 1 ? 1 : ttl.inSeconds;
     _remainingSeconds = secs;
     notifyListeners();
 
     _tickTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (_disposed || gen != _generation) {
+        timer.cancel();
+        if (identical(_tickTimer, timer)) {
+          _tickTimer = null;
+        }
+        return;
+      }
       final rem = (_remainingSeconds ?? 1) - 1;
       if (rem <= 0) {
         timer.cancel();
-        _tickTimer = null;
+        if (identical(_tickTimer, timer)) {
+          _tickTimer = null;
+        }
         unawaited(clearNow());
       } else {
         _remainingSeconds = rem;
@@ -89,28 +126,32 @@ class SecureClipboardController extends ChangeNotifier {
   /// Immediately clears the OS clipboard if it still holds Pyxis's copied
   /// sensitive text, and resets the countdown state.
   Future<void> clearNow() async {
+    _generation++;
     _tickTimer?.cancel();
     _tickTimer = null;
     final expected = _sensitiveText;
     _sensitiveText = null;
     final wasActive = _remainingSeconds != null;
     _remainingSeconds = null;
-    if (wasActive) {
+    if (wasActive && !_disposed) {
       notifyListeners();
     }
     if (expected == null) return;
-    final current = await _read();
-    if (current == expected) {
-      await _write('');
-    }
+    await _clearIfMatching(expected);
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    _generation++;
     _tickTimer?.cancel();
     _tickTimer = null;
+    final expected = _sensitiveText;
     _sensitiveText = null;
     _remainingSeconds = null;
+    if (expected != null) {
+      unawaited(_clearIfMatching(expected));
+    }
     super.dispose();
   }
 }
