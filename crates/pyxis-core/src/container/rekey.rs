@@ -533,10 +533,12 @@ fn verify_temp_pair(dir: &Path, key: VaultKey, lock: &VaultLock) -> Result<(), R
             "the rekeyed container did not open cleanly",
         )));
     }
-    // Authenticate every data and thumbnail page in bounded windows (page-aligned
-    // up to VERIFY_WINDOW_BYTES) so large files never allocate their full size in
-    // RAM, and check that the bytes we get back match the lengths in the index.
-    let window = (data_room(opened.params.page_size) as u64).clamp(1, VERIFY_WINDOW_BYTES);
+    // Authenticate every data and thumbnail page in bounded, page-aligned
+    // windows (whole pages, about VERIFY_WINDOW_BYTES, at least one page) so
+    // large files never allocate their full size in RAM and no page is
+    // decrypted twice, and check that the bytes we get back match the index.
+    let room = (data_room(opened.params.page_size) as u64).max(1);
+    let window = room * (VERIFY_WINDOW_BYTES / room).max(1);
     let entries = opened.list();
     for listed in &entries {
         if listed.kind == EntryKind::Folder {
