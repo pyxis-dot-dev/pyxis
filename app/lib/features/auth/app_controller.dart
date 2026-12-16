@@ -1508,6 +1508,7 @@ class PyxisAppController extends ChangeNotifier {
     // notifier if they finish after dispose (teardown, app shutdown).
     _appearanceDisposed = true;
     unawaited(_eventSub?.cancel());
+    unawaited(secureClipboard.clearNow());
     secureClipboard.dispose();
     autoLock.dispose();
     audio.dispose();
