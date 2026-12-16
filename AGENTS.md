@@ -92,7 +92,7 @@ A passing unit test is not proof: an OS fix counts only when the gate passes on 
 - **Before every commit:** run `--tests commit` (everything except the Secure Boot boots, ~6 min) on the image built from the tree you commit. Add `secureboot` (`--tests commit,secureboot`) when the change touches the boot chain: the UKI, its signing or PCR signing, shim/MOK, the kernel command line, the ESP layout, `scripts/build-image.sh`, or the Secure Boot test itself. The `commit` group must keep the swap, core-dump, nftables, and dm-verity tamper tests (`LAW-07.3`).
 - **Batch before you gate:** stack several findings (and any delegate results ready to merge) into one tree, then build once and run `--tests commit` once. Commit them together, or as a series whose last tree is the one you gated. Do not rebuild and re-gate per finding. If a batched gate fails, the failing check's finding ID tells you which change broke it; fix that in the batch and gate again.
 - **Before every push or merge:** run the full gate (`--tests all`, the default) once, on an image built from the commit you push. If it fails, fix it in a new commit and run the full gate again.
-- **No rebuild needed** when only `scripts/verify-qemu.py`, docs, or `*.md` changed since the last image build: re-run the gate on that image.
+- **No rebuild needed** when only `scripts/verify-qemu.py`, `.github/`, `test.sh`, docs, or `*.md` changed since the last image build: re-run the gate on that image (or skip the QEMU gate if only CI/docs changed).
 - **A flaky check is a bug.** Fix the check's timing or setup; never loosen what it asserts, and do not re-run until it happens to pass.
 
 A finding is ticked in `pyxisOS/REMEDIATION.md` only when its **Done when** check passes on the real image, in whichever gate run covers it (Secure Boot findings need the `secureboot` test). The gate prints per-phase timings at the end.
@@ -101,8 +101,8 @@ A finding is ticked in `pyxisOS/REMEDIATION.md` only when its **Done when** chec
 
 ## 6. Signing keys & secrets
 
-- The Secure Boot signing key and the PCR-policy signing key (C4, `LAW-00.5`) never enter the repository, the image, a log, or a chat (`LAW-04.1`).
-- Do not copy them, print them, or pass `--unsigned` to make a build work; ask the owner for the key paths.
+- The Secure Boot signing key, the PCR-policy signing key (C4, `LAW-00.5`), and Android/release signing material (`.jks`, `.keystore`, `key.properties`, `.env`) never enter the repository, the image, a log, or a chat (`LAW-04.1`).
+- Do not copy them, read/print them, or pass `--unsigned` to make a build work; ask the owner for the key paths.
 - Never commit personal media, real passwords, or real vaults; use fake test passwords (at least 8 characters, `MIN_PASSWORD_CHARS`).
 
 ---
