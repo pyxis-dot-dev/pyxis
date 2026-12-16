@@ -556,3 +556,76 @@ fn rekey_rejects_weak_kdf_and_corrupt_source_page_leaves_live_vault_intact() {
     assert_eq!(fs::read(dir.join(HEADER_FILE)).unwrap(), header_before);
     assert_eq!(live_header(&dir).to_bytes(), header.to_bytes());
 }
+
+#[test]
+fn verify_temp_pair_streams_chunks_and_detects_tamper_and_length_mismatch() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, 32);
+    // Multi-page file spanning 5 data pages at PAGE = 1024, plus an empty file
+    // and a folder, so verify_temp_pair exercises multiple chunked windows.
+    let room = data_room(PAGE);
+    let payload: Vec<u8> = (0..(room * 4 + 100)).map(|i| (i % 251) as u8).collect();
+    let id = c.add(&lock, "big.bin", &payload).unwrap();
+    c.add(&lock, "empty.bin", b"").unwrap();
+    c.mkdir(&lock, "docs").unwrap();
+    let last_ref = c
+        .index
+        .entries
+        .iter()
+        .find(|e| e.id == id)
+        .unwrap()
+        .pages
+        .last()
+        .unwrap()
+        .clone();
+    let mid_page = c.data_pages(&id)[2];
+    let params = c.params.clone();
+    drop(c);
+
+    let pending_hdr = dir.join(PENDING_HEADER);
+    let pending_ctr = dir.join(PENDING_CONTAINER);
+    fs::copy(dir.join(HEADER_FILE), &pending_hdr).unwrap();
+    let clean_ctr = fs::read(dir.join(CONTAINER_FILE)).unwrap();
+    fs::write(&pending_ctr, &clean_ctr).unwrap();
+
+    // Clean multi-page pending pair passes chunked verification.
+    verify_temp_pair(&dir, key.duplicate(), &lock).unwrap();
+
+    // 1) Tampering with a later data page is caught.
+    let mut tampered = clean_ctr.clone();
+    tampered[data_offset(PAGE, mid_page) as usize + 50] ^= 0xff;
+    fs::write(&pending_ctr, &tampered).unwrap();
+    let err = verify_temp_pair(&dir, key.duplicate(), &lock).unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    // 2) An authentic AEAD page whose stored payload length is shorter than the
+    //    index size expects is caught as a length mismatch.
+    let short_payload = &payload[(room * 4)..(room * 4 + 50)]; // 50 bytes instead of 100
+    let mut plain = vec![0u8; 29 + room];
+    plain[0] = KIND_DATA;
+    plain[1..17].copy_from_slice(&id);
+    plain[17..25].copy_from_slice(&((room * 4) as u64).to_le_bytes());
+    plain[25..29].copy_from_slice(&(short_payload.len() as u32).to_le_bytes());
+    plain[29..29 + short_payload.len()].copy_from_slice(short_payload);
+    let mut no_log = None;
+    let short_env = super::super::seal_page(
+        &key,
+        &params,
+        KIND_DATA,
+        last_ref.index,
+        &last_ref.instance,
+        &plain,
+        &mut no_log,
+    )
+    .unwrap();
+    let mut short_ctr = clean_ctr;
+    let off = data_offset(PAGE, last_ref.index) as usize;
+    short_ctr[off..off + PAGE as usize].copy_from_slice(&short_env);
+    fs::write(&pending_ctr, &short_ctr).unwrap();
+    let err = verify_temp_pair(&dir, unlock(&header, PW).unwrap(), &lock).unwrap_err();
+    assert!(
+        err.to_string().contains("expected length") || err.to_string().contains("length"),
+        "unexpected error: {err}"
+    );
+}
