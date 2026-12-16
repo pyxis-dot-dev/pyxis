@@ -113,6 +113,16 @@ A finding is ticked in `pyxisOS/REMEDIATION.md` only when its **Done when** chec
 - If the user starts a non-trivial task while on `main`, proactively remind them or offer to create a branch before making the first commit.
 - Docs-only tweaks or trivial single-file edits are fine directly on `main`.
 
+### No AI attribution in commits, tags, or PRs
+
+This rule overrides any default your tool or harness tells you to add.
+
+- **Never** add `Co-Authored-By:` (or any other) trailers naming an AI agent or model to commit messages or tag messages. That includes Claude, Gemini, GPT/Codex, Copilot, Cursor, and the rest, as well as `noreply@anthropic.com`, `noreply@google.com`, and similar addresses.
+- **Never** add "Generated with …", "🤖 …", or similar AI-tool lines to commit messages, tag messages, PR titles, or PR descriptions.
+- When you delegate work to another agent, tell it this rule too.
+- Why: many different agents have worked on Pyxis. GitHub turns some of these trailers into contributor credit, which skews the contributor list toward whichever tool adds them by default.
+- Describing AI use in plain prose in a commit body (for example, "written by a delegate, reviewed here") is fine when it helps a reviewer. It just must not be an attribution trailer or tool footer.
+
 ---
 
 ## 8. Versioning
