@@ -135,7 +135,7 @@ Pyxis authenticates every container page. There is **no external rollback protec
 | --- | --- |
 | Modify, truncate, extend or corrupt pages of `vault.pxc` | **Yes**, reported as damaged (integrity check fails) |
 | Edit the header `vault.pxh` (settings, salt, algorithm, add/remove/swap key slots or extensions) | **Yes**, unlock fails (each slot's wrap authenticates the fixed part and that slot; a MAC keyed from the master key covers the whole header and is checked before the key is used) |
-| **Roll back** `vault.pxc` to an older copy | **No** (whole-container rollback is not detected) |
+| **Roll back** `vault.pxc` (the whole file or only the superblock pages) to an older copy | **No** (rollback is not detected without external state; replacing either the whole file or only the newest superblock slot with its previous authentic page — just one saved page — restores the prior committed state cleanly) |
 | Put back an **old `vault.pxh`** after a password change | **No**, and the **old password unlocks it**: the password only locks the master key and `passwd` changes the lock, not the key, so an old header copy + old password still gets the key and decrypts the container. **Mitigated by `rekey`** (below), for everything in the vault from then on |
 | Delete or corrupt quick unlock files | Harmless: quick unlock falls back to requiring the password |
 
@@ -174,8 +174,11 @@ The logical index (`PXCI`) lives encrypted inside `vault.pxc`, authenticated und
 and bound via `vault_id` and the superblock `generation` number (`FORMAT.md` §4.2–§4.3). Every
 mutation writes updated index pages with fresh `R` salts and commits the next superblock generation
 copy-on-write, so an attacker cannot forge index entries or mix an older index blob with a newer
-superblock. As noted above, replacing the **entire** `vault.pxc` with an older genuine copy
-(whole-container rollback) is not detected.
+superblock. As noted above, rollback is not detected without external state — whether an attacker replaces
+the **entire** `vault.pxc` with an older genuine copy or restores only the superblock pages
+(replacing just the newest superblock slot with its previous authentic page requires keeping only
+one page and reverts one commit cleanly, because the prior generation's pages remain pinned until
+the next commit).
 
 ### Single files (`pyxis encrypt` / `decrypt`)
 

@@ -644,6 +644,35 @@ fn whole_container_rollback_is_not_detected() {
 }
 
 #[test]
+fn superblock_only_rollback_is_not_detected() {
+    // Documented limitation (F1): replacing only the newest superblock slot
+    // with that slot's previous authentic page (just one saved page) yields
+    // an exact earlier committed pair (gen N-2 + gen N-1, whose pages remain
+    // pinned), which is internally indistinguishable from a one-commit
+    // whole-container rollback and opens Clean with the older listing.
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::XChaCha20Poly1305, PAGES);
+    // gen 2 lands in slot 1 (slot 0 = gen 1, slot 1 = gen 2).
+    let keep_id = c.add(&lock, "keep.txt", b"stay").unwrap();
+    let path = pxc(&dir);
+    let saved_slot0 = read_abs(&path, slot_offset(PAGE, 0), PAGE);
+    // gen 3 lands in slot 0 (slot 0 = gen 3, slot 1 = gen 2; gen 2's pages are pinned).
+    c.add(&lock, "gone.txt", b"reverted").unwrap();
+    drop(c);
+
+    // Restore only slot 0 to its previous authentic page (gen 1).
+    write_abs(&path, slot_offset(PAGE, 0), &saved_slot0);
+
+    let key = unlock(&header, PW).unwrap();
+    let opened = Container::open(&dir, key, &lock).unwrap();
+    assert_eq!(opened.health(), SuperblockHealth::Clean);
+    let names: Vec<String> = opened.list().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, vec!["keep.txt"]);
+    assert_eq!(*opened.read(&keep_id).unwrap(), b"stay");
+}
+
+#[test]
 fn equal_generation_roots_must_match() {
     let scratch = Scratch::new();
     let dir = scratch.vault();

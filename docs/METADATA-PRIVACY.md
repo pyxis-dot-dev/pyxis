@@ -310,15 +310,19 @@ as pre-release.
 A container uses the two-slot superblock above. Limitations to state
 honestly:
 
-* There is still **no external trusted clock or counter**. Rolling the
-  *whole* container (both superblock slots and the data pages) back to
-  last week's copy is not detectable, just as rolling back today's
-  vault folder is not ([THREAT_MODEL.md](THREAT_MODEL.md) §2, "Roll back
-  the whole folder"). Generation numbers only choose the newer of two
-  slots *inside* one file.
-* Names live in the encrypted index inside the container. Rolling the
-  whole container back restores older names too. There is no separate
-  counter outside the vault that would detect that.
+* There is still **no external trusted clock or counter**. Rollback is
+  not detectable whether an attacker restores the *whole* container (both
+  superblock slots and the data pages) or only the **superblock pages**:
+  for a one-commit rollback, keeping just **one** previous authentic
+  superblock page and writing it back over the newest slot yields an
+  exact earlier committed pair (generation *N*−2 and *N*−1, whose pages
+  remain pinned until the next commit) that opens clean and writable
+  ([THREAT_MODEL.md](THREAT_MODEL.md) §2, "Tampering, deletion and
+  rollback"). Generation numbers only choose the newer of two slots
+  *inside* one file.
+* Names live in the encrypted index inside the container. Rolling back
+  the whole container or its superblock pages restores older names too.
+  There is no separate counter outside the vault that would detect that.
 * Authenticity of each page is detected (tamper, truncate, swap from
   another vault). Deletion of a page or of the whole file is not.
 
