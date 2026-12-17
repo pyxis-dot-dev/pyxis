@@ -125,22 +125,20 @@ pushed.
 5. **Review and publish** the draft on GitHub: rewrite the notes for users, try the downloads,
    then press *Publish release*.
 
-**One-time setup: the Android signing key.** `release.yml` reads the keystore from a GitHub
-environment named `release` that only `v*` tags can use, so no other workflow or branch can read it.
-The repository owner runs this once, on their own machine, from the repository folder (the
-passwords are typed at `gh`'s prompt and never shown):
+**One-time setup: the Android signing key.** `release.yml` reads the keystore from the GitHub
+environment `release`, which only `v*` tags can use, so no other workflow or branch can read it.
+The environment already exists; the repository owner adds the four secrets once, on their own
+machine, from the repository folder (passwords are typed at `gh`'s prompt and never shown):
 
 ```bash
-gh api -X PUT repos/{owner}/{repo}/environments/release \
-  -F 'deployment_branch_policy[protected_branches]=false' \
-  -F 'deployment_branch_policy[custom_branch_policies]=true'
-gh api -X POST repos/{owner}/{repo}/environments/release/deployment-branch-policies \
-  -f name='v*' -f type=tag
 base64 -w0 /path/to/pyxis-release.jks | gh secret set ANDROID_KEYSTORE_BASE64 --env release
 gh secret set ANDROID_KEYSTORE_PASSWORD --env release
 gh secret set ANDROID_KEY_ALIAS --env release
 gh secret set ANDROID_KEY_PASSWORD --env release
 ```
+
+Published releases are immutable (repository setting): their files and tag can't be changed or
+reused afterwards, so check the draft before publishing.
 
 To redo a failed or wrong release before publishing, delete the draft and the tag
 (`git push --delete origin v0.1.2 && git tag -d v0.1.2`), fix `main`, and tag again.
