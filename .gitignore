@@ -28,6 +28,8 @@ AppDir/
 
 # Media, archives, packages, and other personal files
 *.png
+# ...except the app's own icon, which scripts/build-appimage.sh packages.
+!app/linux/packaging/dev.pyxis.app.png
 *.jpg
 *.jpeg
 *.mp4
