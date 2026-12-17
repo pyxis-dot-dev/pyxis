@@ -67,10 +67,14 @@ The workflows live in `.github/workflows/`:
 - **`android-apk.yml`** builds an aligned and signed Android ARM64 APK on demand
   (`workflow_dispatch`), with an optional `play_store` boolean input (using `ANDROID_KEYSTORE_*`
   secrets if configured, or a throwaway debug key otherwise).
+- **`release.yml`** runs when a `vX.Y.Z` tag is pushed: it builds the Linux AppImage, Windows zip,
+  and signed Android APK and puts them, with `SHA256SUMS.txt`, on a **draft** GitHub Release
+  ([Publishing a release](#publishing-a-release), below).
 
 Actions are pinned to commit hashes (Dependabot proposes updates), and workflows receive a read-only
 token (`ci.yml` and `release-build.yml` use no secrets; `android-apk.yml` optionally uses
-`ANDROID_KEYSTORE_*` signing secrets). Check workflow changes with
+`ANDROID_KEYSTORE_*` signing secrets; `release.yml` requires them, and only its final job gets
+`contents: write` to create the draft release). Check workflow changes with
 [actionlint](https://github.com/rhysd/actionlint) before pushing.
 
 ## Release builds (manual)
@@ -94,6 +98,50 @@ flutter build linux --release     # or: windows / macos
 ```
 
 For Android APK builds (sideload and Play Store flavors), see [docs/ANDROID.md](docs/ANDROID.md).
+
+## Publishing a release
+
+Merged fixes and features can pile up on `main`; a release happens only when a version tag is
+pushed.
+
+1. **Bump the version** (AGENTS.md section 8) in a PR and merge it: every crate `Cargo.toml` and
+   `pyxis-core` pin, `Cargo.lock`, and `app/pubspec.yaml` (raise the `+N` build number too).
+2. **Gate pyxisOS locally** on the commit you will tag: build the image and run the full
+   `scripts/verify-qemu.py` (see `pyxisOS/BUILDING.md`). This stays on the maintainer's machine,
+   because it needs the Secure Boot and PCR signing keys.
+3. **Check and tag** that commit on `main`:
+
+   ```bash
+   git switch main && git pull --ff-only
+   scripts/check-release-version.sh v0.1.2
+   git tag -a v0.1.2 -m "Pyxis v0.1.2"
+   git push origin v0.1.2
+   ```
+
+4. **`release.yml` runs.** It refuses a tag that doesn't match the version files or isn't on
+   `main`, and an APK that isn't signed with the release certificate (so it always installs as an
+   update). It then creates a **draft** release with the AppImage, Windows zip, APK, and
+   `SHA256SUMS.txt`, and auto-generated notes.
+5. **Review and publish** the draft on GitHub: rewrite the notes for users, try the downloads,
+   then press *Publish release*.
+
+**One-time setup: the Android signing key.** `release.yml` reads the keystore from the GitHub
+environment `release`, which only `v*` tags can use, so no other workflow or branch can read it.
+The environment already exists; the repository owner adds the four secrets once, on their own
+machine, from the repository folder (passwords are typed at `gh`'s prompt and never shown):
+
+```bash
+base64 -w0 /path/to/pyxis-release.jks | gh secret set ANDROID_KEYSTORE_BASE64 --env release
+gh secret set ANDROID_KEYSTORE_PASSWORD --env release
+gh secret set ANDROID_KEY_ALIAS --env release
+gh secret set ANDROID_KEY_PASSWORD --env release
+```
+
+Published releases are immutable (repository setting): their files and tag can't be changed or
+reused afterwards, so check the draft before publishing.
+
+To redo a failed or wrong release before publishing, delete the draft and the tag
+(`git push --delete origin v0.1.2 && git tag -d v0.1.2`), fix `main`, and tag again.
 
 ## Rules
 
