@@ -45,43 +45,39 @@ Most "encrypted folders" protect your files only until you open one. Then the ap
 
 ## Take a tour
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/desktop-command-palette.png" alt="The Ctrl+K command palette searching the vault for 'fjord', with matches in a song, a video, a photo, and inside a note" />
-      <p align="center"><strong>Find anything with <code>Ctrl+K</code></strong><br /><sub>Search file names, tags, actions, and the text inside your notes. Your music keeps playing in the mini-player.</sub></p>
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/desktop-photo-viewer.jpg" alt="The photo viewer showing a landscape, with the file info panel and a Strip EXIF metadata button" />
-      <p align="center"><strong>Photo viewer &amp; slideshow</strong><br /><sub>Zoom, rotate, run a slideshow, and strip EXIF/GPS location data from a photo with one click.</sub></p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/desktop-markdown-editor.png" alt="The Markdown editor in split view: source on the left, rendered preview with headings, a numbered list, and a checklist on the right" />
-      <p align="center"><strong>Encrypted notes</strong><br /><sub>A Markdown and text editor with live preview, find &amp; replace, and full-text search.</sub></p>
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/desktop-pdf-reader.png" alt="The built-in PDF reader showing page 1 of a two-page document" />
-      <p align="center"><strong>Built-in PDF reader</strong><br /><sub>Read and search PDFs offline, with no scripts and no external links.</sub></p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/desktop-light-theme.png" alt="The photo grid in the light theme with a violet accent color" />
-      <p align="center"><strong>Make it yours</strong><br /><sub>Dark, light, or follow the system. Choose from several palettes and accent colors, or set your own.</sub></p>
-    </td>
-    <td width="50%" valign="top">
-      <table>
-        <tr>
-          <td><img src="docs/screenshots/mobile-gallery.png" alt="Pyxis on a phone-sized screen showing a two-column photo grid" /></td>
-          <td><img src="docs/screenshots/mobile-note.png" alt="Pyxis on a phone-sized screen showing a rendered Markdown note" /></td>
-        </tr>
-      </table>
-      <p align="center"><strong>On your phone, too</strong><br /><sub>The same app on Android, with folder import, the share sheet, and optional biometric unlock.</sub></p>
-    </td>
-  </tr>
-</table>
+### 🔍 Find anything with `Ctrl+K`
+
+Search file names, tags, and actions, plus the text inside your notes. Your music keeps playing in the docked mini-player.
+
+<img src="docs/screenshots/desktop-command-palette.png" alt="The Ctrl+K command palette searching the vault for 'fjord', with matches in a song, a video, a photo, and inside a note" width="100%" />
+
+### 🖼️ Photos and notes
+
+**Left:** the photo viewer has zoom, rotate, and a slideshow, and it can strip EXIF/GPS location data from a photo with one click. **Right:** an encrypted Markdown and text editor with live preview, find & replace, and full-text search.
+
+<p>
+  <img src="docs/screenshots/desktop-photo-viewer.jpg" alt="The photo viewer showing a landscape, with the file info panel and a Strip EXIF metadata button" width="49%" />
+  <img src="docs/screenshots/desktop-markdown-editor.png" alt="The Markdown editor in split view: source on the left, rendered preview with headings, a numbered list, and a checklist on the right" width="49%" />
+</p>
+
+### 📄 PDFs and themes
+
+**Left:** read and search PDFs offline, with no scripts and no external links. **Right:** choose dark, light, or follow the system, then pick a palette and an accent color or set your own.
+
+<p>
+  <img src="docs/screenshots/desktop-pdf-reader.png" alt="The built-in PDF reader showing page 1 of a two-page document" width="49%" />
+  <img src="docs/screenshots/desktop-light-theme.png" alt="The photo grid in the light theme with a violet accent color" width="49%" />
+</p>
+
+### 📱 On your phone, too
+
+The same app runs on Android, with folder import, the share sheet, and optional biometric unlock.
+
+<p align="center">
+  <img src="docs/screenshots/mobile-gallery.png" alt="Pyxis on a phone-sized screen showing a two-column photo grid" width="32%" />
+  &nbsp;
+  <img src="docs/screenshots/mobile-note.png" alt="Pyxis on a phone-sized screen showing a rendered Markdown note" width="32%" />
+</p>
 
 <sub>Screenshots use a demo vault with generated sample content.</sub>
 
