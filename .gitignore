@@ -51,6 +51,9 @@ SHA256SUMS.txt
 !/app/android/app/src/main/res/**/*.png
 !/app/macos/Runner/Assets.xcassets/**/*.png
 !/app/windows/runner/resources/*.ico
+# ...and the README screenshots (taken from a demo vault with generated content).
+!/docs/screenshots/*.png
+!/docs/screenshots/*.jpg
 
 # Flutter native build outputs (rebuilt by CMake / Gradle cargo-ndk hooks)
 /app/android/app/src/main/jniLibs/
