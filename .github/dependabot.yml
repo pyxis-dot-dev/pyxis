@@ -1,6 +1,7 @@
 # Weekly pull requests for outdated dependencies. Each one runs CI like any
 # other pull request; merge only what passes and makes sense.
-# (No npm entry: the UI has no package.json and no npm dependencies.)
+# Cargo covers the Rust workspace, pub the Flutter app, github-actions the
+# pinned workflow actions.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -8,13 +9,19 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-    groups:
-      # Tauri's crates move together; one PR instead of five.
-      tauri:
-        patterns:
-          - "tauri*"
+    ignore:
+      # Must match the Dart package and the codegen; upgrade all three by hand.
+      - dependency-name: flutter_rust_bridge
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+  - package-ecosystem: pub
+    directory: /app
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      # Must match the Rust crate and the codegen; upgrade all three by hand.
+      - dependency-name: flutter_rust_bridge
