@@ -104,6 +104,9 @@ For Android APK builds (sideload and Play Store flavors), see [docs/ANDROID.md](
 Merged fixes and features can pile up on `main`; a release happens only when a version tag is
 pushed.
 
+`scripts/release.sh` does the version bump and the tagging for you (`status`, `bump X.Y.Z`, `tag`);
+[docs/RELEASING.md](docs/RELEASING.md) is the one-page cheat sheet. The steps it automates:
+
 1. **Bump the version** (AGENTS.md section 8) in a PR and merge it: every crate `Cargo.toml` and
    `pyxis-core` pin, `Cargo.lock`, and `app/pubspec.yaml` (raise the `+N` build number too).
 2. **Gate pyxisOS locally** on the commit you will tag: build the image and run the full
