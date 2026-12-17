@@ -362,16 +362,24 @@ it can, but cannot guarantee it:
 * **In-vault archives (`.zip`, `.7z`, `.rar`)**: archives are inspected, created, and extracted
   entirely in pure Rust (`unsafe_code = "forbid"`, `crates/pyxis-service/src/archive/`) directly
   against encrypted `vault.pxc` pages via a seekable 64 KiB `Zeroizing` stream reader (`VaultEntryReader`).
-  Payloads up to 32 MiB stay strictly in `Zeroizing` RAM; larger scratch buffers spill only to
-  app-private temporary pages encrypted with XChaCha20-Poly1305 under a fresh per-operation random
-  256-bit in-RAM key (`ArchiveScratch`), unlinked and wiped immediately on finish, cancel, error, or
-  Lock — **zero plaintext ever touches disk**. Password-protected archives created by Pyxis use
+  Extracted members stream straight into new vault entries (`VaultEntryWriter` over
+  `Container::stream_begin`/`stream_write`/`stream_finish`): each page is sealed as it fills, the
+  unsealed tail of the current page stays in `Zeroizing` RAM, and the entry becomes visible only in
+  the single copy-on-write commit after the member (and, for RAR, its checksum) is complete; a
+  "Replace" conflict swaps the old file in that same commit. Until then the member's pages are saved
+  as free in every superblock, so cancel, error, Lock, or a crash leaves them as unreferenced page
+  ciphertext and the old file untouched. Archives being created still stage their output: up to
+  32 MiB in `Zeroizing` RAM, beyond that in app-private temporary pages encrypted with
+  XChaCha20-Poly1305 under a fresh per-operation random 256-bit in-RAM key (`ArchiveScratch`),
+  unlinked and wiped immediately on finish, cancel, error, or Lock — **zero plaintext ever touches
+  disk**. Password-protected archives created by Pyxis use
   WinZip **AES-256** for `.zip` (legacy ZipCrypto creation is never used; legacy ZipCrypto is read-only
   for existing archives), **LZMA2 + AES-256 with encrypted headers** for `.7z`, and **RAR5 + AES-256
   with encrypted headers** for `.rar`. Extraction enforces strict zip-slip/traversal rejection, skips
   symlinks and special nodes, disables RAR3 arbitrary VM programs, caps entry count (10,000), nesting
   depth (32), decoder dictionary RAM (64 MiB Android / 256 MiB desktop), member/total decompressed
-  bytes, and expansion ratio (100× past 16 MiB), and stops immediately on Cancel or Lock.
+  bytes (16/32 GiB Android, 64/128 GiB desktop), and expansion ratio (100× past 16 MiB), and stops
+  immediately on Cancel or Lock.
   **Honest limits:** (1) standard `.zip` files do not encrypt entry filenames in their central
   directory — filenames stay encrypted inside `vault.pxc`, but if you export a `.zip` out of the
   vault, its entry list is readable without the archive password (use `.7z` or `.rar` when exported

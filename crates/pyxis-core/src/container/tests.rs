@@ -2856,3 +2856,277 @@ fn replace_content_updates_atomically_preserves_id_and_tags_and_survives_crash()
     assert_eq!(*c.read(&id).unwrap(), b"# Updated\nhello");
     assert_eq!(c.tags().get(&id), &["work".to_string()]);
 }
+
+// ---- Streaming adds (`stream_begin` / `stream_write` / `stream_finish`) ----
+
+fn stream_bytes(
+    c: &mut Container,
+    lock: &store::VaultLock,
+    name: &str,
+    data: &[u8],
+    step: usize,
+) -> EntryId {
+    let sid = c.stream_begin(lock, name, None).unwrap();
+    for piece in data.chunks(step.max(1)) {
+        c.stream_write(lock, sid, piece).unwrap();
+    }
+    c.stream_finish(lock, sid).unwrap()
+}
+
+fn patterned(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+#[test]
+fn stream_round_trips_every_boundary_size() {
+    for alg in algs() {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (header, _key, lock, mut c) = create_at(&dir, alg, 64);
+        let room = data_payload_bytes(PAGE) as usize;
+        let sizes = [0, 1, room - 1, room, room + 1, 3 * room + 5];
+        let mut ids = Vec::new();
+        for (i, &size) in sizes.iter().enumerate() {
+            let data = patterned(size, i as u8);
+            // Piece sizes that straddle page boundaries in different ways.
+            for (j, step) in [7usize, room, room + 3].into_iter().enumerate() {
+                let name = format!("s{i}-{j}.bin");
+                let id = stream_bytes(&mut c, &lock, &name, &data, step);
+                assert_eq!(c.meta(&id).unwrap(), (name.clone(), size as u64));
+                assert_eq!(*c.read(&id).unwrap(), data);
+                ids.push((id, data.clone()));
+            }
+        }
+        assert!(!c.has_open_streams());
+        assert_unique_randoms(c.written_randoms());
+        drop(c);
+        let c = reopen(&dir, &header, &lock);
+        for (id, data) in &ids {
+            assert_eq!(*c.read(id).unwrap(), *data);
+        }
+        assert!(c.ensure_can_commit().is_ok());
+    }
+}
+
+#[test]
+fn stream_abort_leaves_the_vault_unchanged() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, PAGES);
+    let room = data_payload_bytes(PAGE) as usize;
+    let free_before = c.free_pages();
+    let generation = c.generation();
+    let sid = c.stream_begin(&lock, "gone.bin", None).unwrap();
+    c.stream_write(&lock, sid, &patterned(room * 3 + 9, 1))
+        .unwrap();
+    assert_eq!(c.free_pages(), free_before - 3, "sealed pages are held");
+    c.stream_abort(sid);
+    assert!(!c.has_open_streams());
+    assert_eq!(c.free_pages(), free_before);
+    assert_eq!(c.generation(), generation, "an abort commits nothing");
+    assert!(c.list().is_empty());
+    // A finished or aborted id names nothing.
+    let err = expect_err(c.stream_write(&lock, sid, b"x"));
+    assert!(matches!(err, ContainerError::NotFound), "{err}");
+    drop(c);
+    let c = reopen(&dir, &header, &lock);
+    assert!(c.list().is_empty());
+    assert_eq!(c.free_pages(), free_before);
+}
+
+#[test]
+fn open_stream_pages_are_saved_as_free_so_a_crash_frees_them() {
+    for alg in algs() {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (header, _key, lock, mut c) = create_at(&dir, alg, 32);
+        let room = data_payload_bytes(PAGE) as usize;
+        // The same commits without the stream, for the expected free count.
+        let control_scratch = Scratch::new();
+        let (_h, _k, control_lock, mut control) = create_at(&control_scratch.vault(), alg, 32);
+        control.add(&control_lock, "other.txt", b"hello").unwrap();
+        control.mkdir(&control_lock, "Folder").unwrap();
+        let expected_free = control.free_pages();
+        let sid = c.stream_begin(&lock, "half.bin", None).unwrap();
+        c.stream_write(&lock, sid, &patterned(room * 4, 2)).unwrap();
+        // Other commits while the stream is open must not take its pages
+        // and must not save them as used.
+        let other = c.add(&lock, "other.txt", b"hello").unwrap();
+        c.mkdir(&lock, "Folder").unwrap();
+        c.stream_write(&lock, sid, &patterned(room * 2, 3)).unwrap();
+        assert_eq!(*c.read(&other).unwrap(), b"hello");
+        // Crash / lock: the container goes away with the stream open.
+        drop(c);
+        let c = reopen(&dir, &header, &lock);
+        assert!(!c.has_open_streams());
+        let names: Vec<String> = c.list().into_iter().map(|e| e.name).collect();
+        assert!(names.contains(&"other.txt".to_string()));
+        assert!(!names.iter().any(|n| n == "half.bin"));
+        assert_eq!(
+            c.free_pages(),
+            expected_free,
+            "the stream's pages are free again"
+        );
+        assert!(c.ensure_can_commit().is_ok());
+        let key = unlock(&header, PW).unwrap();
+        drop(c);
+        let report = check(&dir, key, &lock, &mut |_, _| {}, &|| false).unwrap();
+        assert!(report.is_fully_ok(), "{report:?}");
+        let mut c = reopen(&dir, &header, &lock);
+        // The freed pages are usable again.
+        let id = stream_bytes(&mut c, &lock, "half.bin", &patterned(room * 6, 4), 100);
+        assert_eq!(*c.read(&id).unwrap(), patterned(room * 6, 4));
+    }
+}
+
+#[test]
+fn stream_crash_before_its_superblock_rolls_back() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, PAGES);
+    let room = data_payload_bytes(PAGE) as usize;
+    let free_before = c.free_pages();
+    let sid = c.stream_begin(&lock, "x.bin", None).unwrap();
+    c.stream_write(&lock, sid, &patterned(room * 2 + 1, 5))
+        .unwrap();
+    c.stream_crash_at_commit = true;
+    let err = expect_err(c.stream_finish(&lock, sid));
+    assert!(matches!(err, ContainerError::SimulatedCrash), "{err}");
+    assert!(!c.has_open_streams());
+    drop(c);
+    let c = reopen(&dir, &header, &lock);
+    assert!(c.list().is_empty());
+    assert_eq!(c.free_pages(), free_before);
+}
+
+#[test]
+fn stream_replace_swaps_the_old_file_in_one_commit() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, 32);
+    let room = data_payload_bytes(PAGE) as usize;
+    let old = c.add(&lock, "a/doc.txt", b"old contents").unwrap();
+    c.update_tags(&lock, |tags| tags.add(&[old], "keep"))
+        .unwrap();
+
+    // A plain stream to a taken name is refused up front.
+    let err = expect_err(c.stream_begin(&lock, "a/doc.txt", None));
+    assert!(matches!(err, ContainerError::NameTaken(_)), "{err}");
+
+    // An aborted replace keeps the old file.
+    let sid = c.stream_begin(&lock, "a/doc.txt", Some(&old)).unwrap();
+    c.stream_write(&lock, sid, &patterned(room * 2, 6)).unwrap();
+    assert_eq!(*c.read(&old).unwrap(), b"old contents");
+    c.stream_abort(sid);
+    assert_eq!(*c.read(&old).unwrap(), b"old contents");
+
+    let free_before = c.free_pages();
+    let sid = c.stream_begin(&lock, "a/doc.txt", Some(&old)).unwrap();
+    c.stream_write(&lock, sid, &patterned(room * 2, 7)).unwrap();
+    let new = c.stream_finish(&lock, sid).unwrap();
+    assert_ne!(new, old);
+    assert!(matches!(c.meta(&old), Err(ContainerError::NotFound)));
+    assert!(c.tags().get(&old).is_empty());
+    assert_eq!(c.list().len(), 1);
+    assert_eq!(*c.read(&new).unwrap(), patterned(room * 2, 7));
+    // Two new data pages in, the old file's one page out.
+    assert_eq!(c.free_pages(), free_before - 1);
+    drop(c);
+    let c = reopen(&dir, &header, &lock);
+    assert_eq!(c.id_by_name("a/doc.txt"), Some(new));
+    assert_eq!(*c.read(&new).unwrap(), patterned(room * 2, 7));
+}
+
+#[test]
+fn stream_finish_rechecks_the_name() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (_header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, PAGES);
+    let sid = c.stream_begin(&lock, "race.txt", None).unwrap();
+    c.stream_write(&lock, sid, b"streamed").unwrap();
+    // Two streams cannot claim one name.
+    let err = expect_err(c.stream_begin(&lock, "race.txt", None));
+    assert!(matches!(err, ContainerError::NameTaken(_)), "{err}");
+    let winner = c.add(&lock, "race.txt", b"added").unwrap();
+    let free_before = c.free_pages();
+    let err = expect_err(c.stream_finish(&lock, sid));
+    assert!(matches!(err, ContainerError::NameTaken(_)), "{err}");
+    assert!(!c.has_open_streams());
+    assert_eq!(*c.read(&winner).unwrap(), b"added");
+    assert_eq!(
+        c.free_pages(),
+        free_before,
+        "the sealed last page was released"
+    );
+}
+
+#[test]
+fn streams_interleave_and_compaction_waits_for_them() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (_header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, 64);
+    let room = data_payload_bytes(PAGE) as usize;
+    let a_data = patterned(room * 3 + 2, 8);
+    let b_data = patterned(room * 2 + 7, 9);
+    let a = c.stream_begin(&lock, "a.bin", None).unwrap();
+    let b = c.stream_begin(&lock, "b.bin", None).unwrap();
+    for (pa, pb) in a_data.chunks(room / 2).zip(b_data.chunks(room / 3)) {
+        c.stream_write(&lock, a, pa).unwrap();
+        c.stream_write(&lock, b, pb).unwrap();
+    }
+    let a_len = a_data.chunks(room / 2).count();
+    let b_len = b_data.chunks(room / 3).count();
+    for p in a_data.chunks(room / 2).skip(b_len.min(a_len)) {
+        c.stream_write(&lock, a, p).unwrap();
+    }
+    for p in b_data.chunks(room / 3).skip(a_len.min(b_len)) {
+        c.stream_write(&lock, b, p).unwrap();
+    }
+    let err = expect_err(c.compact_to(&lock, 8));
+    assert!(matches!(err, ContainerError::InvalidInput(_)), "{err}");
+    let b_id = c.stream_finish(&lock, b).unwrap();
+    let a_id = c.stream_finish(&lock, a).unwrap();
+    assert_eq!(*c.read(&a_id).unwrap(), a_data);
+    assert_eq!(*c.read(&b_id).unwrap(), b_data);
+    assert_unique_randoms(c.written_randoms());
+    c.compact(&lock).unwrap();
+    assert_eq!(*c.read(&a_id).unwrap(), a_data);
+    assert_eq!(*c.read(&b_id).unwrap(), b_data);
+}
+
+#[test]
+fn stream_grows_the_container_when_allowed() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, 8);
+    let room = data_payload_bytes(PAGE) as usize;
+    let data = patterned(room * 40 + 11, 10);
+
+    // Auto-grow off: refused part-way with a growth plan, nothing kept.
+    assert!(!c.auto_grow());
+    let free_before = c.free_pages();
+    let sid = c.stream_begin(&lock, "big.bin", None).unwrap();
+    let mut failed = None;
+    for piece in data.chunks(room) {
+        if let Err(e) = c.stream_write(&lock, sid, piece) {
+            failed = Some(e);
+            break;
+        }
+    }
+    let err = failed.expect("an 8-page container cannot hold 41 pages");
+    assert!(matches!(err, ContainerError::NeedsGrowth(_)), "{err}");
+    assert!(!c.has_open_streams());
+    assert_eq!(c.free_pages(), free_before);
+    assert_eq!(c.page_count(), 8);
+
+    // Auto-grow on: grows (several commits) while the stream stays open.
+    c.set_auto_grow(true);
+    let id = stream_bytes(&mut c, &lock, "big.bin", &data, room / 2 + 1);
+    assert!(c.page_count() > 41);
+    assert_eq!(*c.read(&id).unwrap(), data);
+    drop(c);
+    let c = reopen(&dir, &header, &lock);
+    assert_eq!(*c.read(&id).unwrap(), data);
+}
