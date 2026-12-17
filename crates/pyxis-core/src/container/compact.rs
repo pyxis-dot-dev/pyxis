@@ -140,6 +140,13 @@ impl Container {
     ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
         self.ensure_can_commit()?;
+        // A stream's pages are in no index yet, so relocation would not
+        // move them and shrinking could cut them off.
+        if self.has_open_streams() {
+            return Err(ContainerError::InvalidInput(
+                "a file is still being written into the vault; compact when it has finished",
+            ));
+        }
 
         if !capacity_buckets().contains(&target_pages) {
             return Err(ContainerError::InvalidInput(

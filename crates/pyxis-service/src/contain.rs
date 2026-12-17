@@ -12,7 +12,8 @@ use crate::{AppService, Session, guard};
 use hmac::{Hmac, Mac};
 use pyxis_core::container::{
     self, CheckReport, CompactionPlan, Container, ContainerError, EntryKind, GrowthPlan,
-    PartialEntry, SalvageReport, SuperblockHealth, next_capacity_pages, reserved_file_len,
+    PartialEntry, SalvageReport, StreamId, SuperblockHealth, next_capacity_pages,
+    reserved_file_len,
 };
 use pyxis_core::store;
 use pyxis_core::vault::EntryId;
@@ -427,6 +428,61 @@ impl Session {
         self.with_held_lock(|lock| {
             self.with_container_mut_res(|c| c.add_from_reader(lock, name, size, reader))
         })
+    }
+
+    /// Starts streaming a new file of unknown length into the container
+    /// (see [`Container::stream_begin`]). Each stream call takes the
+    /// container lock only for itself, so the caller may read the container
+    /// (for example the archive it is extracting) between pieces.
+    pub fn container_stream_begin(
+        &self,
+        name: &str,
+        replace: Option<&EntryId>,
+    ) -> Result<StreamId, AppError> {
+        self.require_mutable()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        self.with_held_lock(|lock| {
+            self.with_container_mut_res(|c| c.stream_begin(lock, name, replace))
+        })
+    }
+
+    /// Appends to an open stream. On error the stream is already aborted.
+    pub fn container_stream_write(&self, sid: StreamId, data: &[u8]) -> Result<(), AppError> {
+        if self.closed.load(Ordering::SeqCst) {
+            self.container_stream_abort(sid);
+            return Err(AppError::locked());
+        }
+        self.with_held_lock(|lock| self.with_container_mut_res(|c| c.stream_write(lock, sid, data)))
+    }
+
+    /// Publishes an open stream as a file. On error the stream is already
+    /// aborted and the vault is unchanged.
+    pub fn container_stream_finish(&self, sid: StreamId) -> Result<EntryId, AppError> {
+        if self.closed.load(Ordering::SeqCst) {
+            self.container_stream_abort(sid);
+            return Err(AppError::locked());
+        }
+        self.with_held_lock(|lock| self.with_container_mut_res(|c| c.stream_finish(lock, sid)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn container_has_open_streams(&self) -> bool {
+        self.with_container(|c| c.has_open_streams())
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn container_used_pages(&self) -> u32 {
+        self.with_container(|c| c.page_count() - c.free_pages())
+            .unwrap_or(0)
+    }
+
+    /// Drops an open stream, releasing its pages. Unknown ids, and a vault
+    /// whose container is gone (locked), are a no-op.
+    pub fn container_stream_abort(&self, sid: StreamId) {
+        let _ = self.with_container_mut(|c| c.stream_abort(sid));
     }
 
     pub fn container_replace_content(&self, id: &EntryId, data: &[u8]) -> Result<(), AppError> {

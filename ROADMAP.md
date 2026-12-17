@@ -253,7 +253,8 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   search via `Ctrl+K` jumping straight to the matching line and query.
 - ✅ **Pure-Rust in-vault archive manager (`.zip`, `.7z`, `.rar`):** inspect, compress, and extract
   password-protected ZIP (WinZip AES-256), 7z (LZMA2 + AES-256, encrypted headers), and RAR5
-  (AES-256, encrypted headers) inside the vault. Hybrid `Zeroizing` RAM (≤ 32 MiB) + ephemeral
+  (AES-256, encrypted headers) inside the vault. Extraction streams each member straight into vault
+  pages (no staging copy); creation uses hybrid `Zeroizing` RAM (≤ 32 MiB) + ephemeral
   XChaCha20-Poly1305 encrypted scratch spillover (`0o600`, unlinked on drop), Zip-Slip/symlink/special-node
   skipping, entry-count/depth/size/ratio/decoder-memory caps, and post-commit cleanup.
 - ✅ **File manager & tags:** new folder, rename, move, copy, delete with affected-item summary,

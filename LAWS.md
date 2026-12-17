@@ -81,7 +81,9 @@ for any size, including 0 bytes, sizes right at a chunk or page boundary
 (one byte under, exactly, one byte over), and files of many chunks or pages,
 under both ciphers. Reading any random-access slice (`read_range`) from a
 chunked stream or a container gives the exact matching slice of the original.
-A container gives the same bytes again after it is closed and reopened.
+A container gives the same bytes again after it is closed and reopened, whether
+a file was added whole or streamed in pieces without its length known first
+(`stream_begin`/`stream_write`/`stream_finish`).
 
 **Why:** a vault that loses or changes a single byte of a photo or video stream
 is broken, however good its crypto is. Boundary sizes are where off-by-one bugs
@@ -125,7 +127,8 @@ plaintext), every `(key, nonce)` pair used for a chunk is new. For a
 container: every page ever written (data, index, superblock, thumbnail, dummy
 filler) gets a fresh 16-byte random value `R` that makes its page key used for
 exactly one message, checked across adds, renames, copies, tag changes,
-thumbnails, deletes, `grow_to`, and `compact`, and for all pages left on disk.
+thumbnails, deletes, `grow_to`, and `compact`, streamed adds and replaces
+(including an aborted stream), and for all pages left on disk.
 
 **Why:** reusing a nonce with the same key leaks the XOR of two plaintexts,
 and for AES-GCM lets an attacker forge messages. It is the classic way
@@ -262,8 +265,8 @@ free-map reconstruction, or crash ordering could permanently destroy user data.
 **Rule:** untrusted or adversarial bytes fed to the pure-Rust AVI RIFF
 validator (`avi::validate_avi_header`) or PDF sanitizer/opener
 (`pdf::sanitize_page_points`, `pdf::open_pdf`) never panic and enforce hard
-bounds. When in-vault archive creation or extraction spills past the RAM
-threshold into `ArchiveScratch`, the encrypted spill file on disk never
+bounds. When in-vault archive creation spills past the RAM threshold into
+`ArchiveScratch`, the encrypted spill file on disk never
 contains the plaintext payload, detects any bit flip or page swap via AEAD,
 and deletes itself on drop.
 
@@ -323,9 +326,11 @@ When reviewing a change, check that it:
   no `player.open(Media(...))` temp playlist files); desktop `ffmpeg` video
   thumbnailing uses only the `127.0.0.1` loopback server with a single-video
   grant, `Cache-Control: no-store`, and strict `Origin` rejection (`403`);
-* keeps in-vault archive scratch in `Zeroizing` RAM (≤ 32 MiB) or
+* keeps in-vault archive creation scratch in `Zeroizing` RAM (≤ 32 MiB) or
   XChaCha20-Poly1305 encrypted scratch files (`ArchiveScratch`), unlinked on
-  finish, cancel, error, or Lock;
+  finish, cancel, error, or Lock, and streams extracted archive members
+  straight into vault pages (a page's unwritten tail stays in `Zeroizing`
+  RAM; nothing is staged in a file);
 * writes desktop exports only through the export path (unpredictable
   `.<random>.gvtmp` temporary name, `O_EXCL` create-new, atomic rename, deleted
   on error) and Android saves directly through `ContentResolver` file

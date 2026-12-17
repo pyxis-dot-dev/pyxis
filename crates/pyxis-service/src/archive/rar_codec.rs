@@ -2,13 +2,12 @@
 
 use super::guard::{
     ArchiveLimits, CopyAbort, MAX_HEADER_BYTES, fmt_size, is_unix_special, is_unix_symlink,
-    sanitize_member_path,
 };
 use super::reader::VaultEntryReader;
 use super::scratch::ArchiveScratch;
 use super::{
-    ArchiveFormat, ArchiveInspection, CompressionLevel, ExtractContext, SAMPLE_NAME_LIMIT,
-    SourceItem,
+    ArchiveFormat, ArchiveInspection, CompressionLevel, ExtractContext, MemberSink,
+    SAMPLE_NAME_LIMIT, SourceItem,
 };
 use crate::{AppError, Session};
 use rars::{
@@ -18,7 +17,6 @@ use rars::{
 };
 use std::cell::RefCell;
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -175,19 +173,23 @@ pub fn inspect(
     })
 }
 
-/// Captures one RAR member into `ArchiveScratch` while enforcing Pyxis's
-/// expansion-ratio, size, lock, and cancel budgets. Commits into the vault only
-/// when `rars` calls `flush()` after checksum verification succeeds.
+/// Streams one RAR member straight into a pending vault entry while
+/// enforcing Pyxis's expansion-ratio, size, lock, and cancel budgets. The
+/// entry is committed only once `rars` calls `flush()` after checksum
+/// verification succeeds; a member that fails verification is dropped
+/// unflushed, which discards it.
 struct VerifiedRarMemberWriter {
-    rel_path: String,
-    scratch: ArchiveScratch,
+    sink: Option<MemberSink>,
     member_written: u64,
     total_extracted: Arc<AtomicU64>,
     compressed_read: Arc<AtomicU64>,
     limits: ArchiveLimits,
     cancel: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
-    ready_slot: Rc<RefCell<Option<(String, ArchiveScratch)>>>,
+    ready_slot: Rc<RefCell<Option<MemberSink>>>,
+    /// A vault error (full, locked, …) behind a failed write, so it is
+    /// reported as itself rather than as a RAR error.
+    vault_error: Rc<RefCell<Option<AppError>>>,
 }
 
 impl Write for VerifiedRarMemberWriter {
@@ -225,16 +227,23 @@ impl Write for VerifiedRarMemberWriter {
             }
         }
 
-        self.scratch.write_all(buf)?;
+        let sink = self
+            .sink
+            .as_mut()
+            .ok_or_else(|| io::Error::other("This file was already closed."))?;
+        if let Err(e) = sink.writer.write_all(buf) {
+            if let Some(err) = sink.writer.take_error() {
+                *self.vault_error.borrow_mut() = Some(err);
+            }
+            return Err(e);
+        }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.scratch.flush()?;
-        let empty =
-            ArchiveScratch::with_threshold(PathBuf::new(), 0, self.limits.spill_threshold_bytes);
-        let completed = std::mem::replace(&mut self.scratch, empty);
-        *self.ready_slot.borrow_mut() = Some((self.rel_path.clone(), completed));
+        if let Some(sink) = self.sink.take() {
+            *self.ready_slot.borrow_mut() = Some(sink);
+        }
         Ok(())
     }
 }
@@ -261,13 +270,12 @@ pub fn extract(
     }
     ctx.set_total_items(count);
 
-    let ready_slot: Rc<RefCell<Option<(String, ArchiveScratch)>>> = Rc::new(RefCell::new(None));
+    let ready_slot: Rc<RefCell<Option<MemberSink>>> = Rc::new(RefCell::new(None));
+    let vault_error: Rc<RefCell<Option<AppError>>> = Rc::new(RefCell::new(None));
     let total_extracted = Arc::new(AtomicU64::new(0));
     let compressed_read = ctx.compressed_read();
     let cancel = ctx.cancel_flag();
     let closed = ctx.closed_flag();
-    let spill_dir = ctx.spill_dir().to_path_buf();
-    let allow_create_spill_dir = ctx.allow_create_spill_dir();
 
     let mut extract_opts =
         build_read_options(password.filter(|p| !p.is_empty()), &cancel_token, limits);
@@ -277,10 +285,11 @@ pub fn extract(
     let mut fatal: Option<AppError> = None;
 
     let flush_pending = |ctx: &mut ExtractContext<'_>,
-                         slot: &Rc<RefCell<Option<(String, ArchiveScratch)>>>|
+                         slot: &Rc<RefCell<Option<MemberSink>>>|
      -> Result<(), AppError> {
-        if let Some((rel_path, mut scratch)) = slot.borrow_mut().take() {
-            ctx.commit_scratch(&rel_path, &mut scratch)?;
+        let ready = slot.borrow_mut().take();
+        if let Some(sink) = ready {
+            ctx.finish_file(sink)?;
             ctx.advance_progress();
         }
         Ok(())
@@ -331,24 +340,19 @@ pub fn extract(
             return Ok(ExtractionDecision::Stop);
         }
 
-        let rel_path = match sanitize_member_path(&raw_name, limits.max_depth) {
-            Ok(p) => p,
-            Err(reason) => {
-                ctx.note_skipped(&raw_name, reason);
+        let sink = match ctx.begin_file(&raw_name) {
+            Ok(Some(sink)) => sink,
+            Ok(None) => {
                 ctx.advance_progress();
                 return Ok(ExtractionDecision::Skip);
             }
+            Err(err) => {
+                fatal = Some(err);
+                return Ok(ExtractionDecision::Stop);
+            }
         };
-
-        let scratch = ArchiveScratch::with_threshold(
-            spill_dir.clone(),
-            limits.max_member_bytes,
-            limits.spill_threshold_bytes,
-        )
-        .with_create_dir(allow_create_spill_dir);
         let writer = VerifiedRarMemberWriter {
-            rel_path,
-            scratch,
+            sink: Some(sink),
             member_written: 0,
             total_extracted: Arc::clone(&total_extracted),
             compressed_read: Arc::clone(&compressed_read),
@@ -356,11 +360,15 @@ pub fn extract(
             cancel: Arc::clone(&cancel),
             closed: Arc::clone(&closed),
             ready_slot: Rc::clone(&ready_slot),
+            vault_error: Rc::clone(&vault_error),
         };
         Ok(ExtractionDecision::Extract(Box::new(writer)))
     });
 
     if let Some(err) = fatal {
+        return Err(err);
+    }
+    if let Some(err) = vault_error.borrow_mut().take() {
         return Err(err);
     }
     outcome.map_err(|e| map_rar_error(e, had_password))?;
