@@ -319,10 +319,13 @@ fn writer_for(dir: PathBuf, file: File, key: VaultKey, source: &Container) -> Co
         auto_grow: false,
         grow_progress: None,
         writeback: Default::default(),
+        streams: Default::default(),
         #[cfg(test)]
         written_r: Vec::new(),
         #[cfg(test)]
         batch_crash_at_commit: None,
+        #[cfg(test)]
+        stream_crash_at_commit: false,
     }
 }
 

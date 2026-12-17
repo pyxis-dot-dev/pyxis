@@ -4,9 +4,11 @@
 //! Security invariants:
 //! - Pure Rust (`unsafe_code = "forbid"`).
 //! - Zero plaintext temporary files on disk: vault entries stream directly via
-//!   [`VaultEntryReader`], and archive output / extracted members use
-//!   [`ArchiveScratch`] (`Zeroizing` RAM <= 32 MiB, ephemeral-key
-//!   XChaCha20-Poly1305 encrypted scratch pages > 32 MiB).
+//!   [`VaultEntryReader`]; extracted members stream straight into new vault
+//!   entries via [`VaultEntryWriter`] (no staging copy, committed only once
+//!   complete); archive output being created uses [`ArchiveScratch`]
+//!   (`Zeroizing` RAM <= 32 MiB, ephemeral-key XChaCha20-Poly1305 encrypted
+//!   scratch pages > 32 MiB).
 //! - Passwords are held in `Zeroizing<String>`, never logged or stored.
 //! - Hostile archive defenses: zip-slip / traversal rejection, symlink &
 //!   special-node skipping, entry-count/depth/size/ratio/decoder-memory caps,
@@ -17,6 +19,7 @@ pub mod rar_codec;
 pub mod reader;
 pub mod scratch;
 pub mod sevenz_codec;
+pub mod sink;
 pub mod zip_codec;
 
 use self::guard::{
@@ -25,6 +28,7 @@ use self::guard::{
 };
 use self::reader::VaultEntryReader;
 use self::scratch::ArchiveScratch;
+use self::sink::VaultEntryWriter;
 use crate::errors::AppError;
 use crate::files::{ItemRef, sources};
 use crate::{AppService, Session, import, media, parse_id};
@@ -36,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use zeroize::Zeroizing;
@@ -206,7 +210,6 @@ pub struct ExtractContext<'a> {
     session: Arc<Session>,
     dest_root: String,
     conflict_mode: ConflictMode,
-    spill_dir: PathBuf,
     budget: ExtractBudget,
     existing_files: HashMap<String, EntryId>,
     existing_folders: HashSet<String>,
@@ -226,7 +229,6 @@ impl<'a> ExtractContext<'a> {
         session: Arc<Session>,
         dest_root: String,
         conflict_mode: ConflictMode,
-        spill_dir: PathBuf,
         limits: ArchiveLimits,
         compressed_read: Arc<AtomicU64>,
         cancel: Arc<AtomicBool>,
@@ -253,7 +255,6 @@ impl<'a> ExtractContext<'a> {
             session,
             dest_root,
             conflict_mode,
-            spill_dir,
             budget: ExtractBudget {
                 limits,
                 total_extracted: 0,
@@ -287,14 +288,6 @@ impl<'a> ExtractContext<'a> {
 
     pub fn closed_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.budget.closed)
-    }
-
-    pub fn spill_dir(&self) -> &Path {
-        &self.spill_dir
-    }
-
-    pub fn allow_create_spill_dir(&self) -> bool {
-        !self.service.is_pyxis_os()
     }
 
     pub fn set_total_items(&mut self, total: usize) {
@@ -370,22 +363,16 @@ impl<'a> ExtractContext<'a> {
     }
 
     pub fn commit_reader(&mut self, raw_name: &str, reader: &mut dyn Read) -> Result<(), AppError> {
-        self.check_active()?;
-        let rel = match sanitize_member_path(raw_name, self.budget.limits.max_depth) {
-            Ok(p) => p,
-            Err(reason) => {
-                self.note_skipped(raw_name, reason);
-                return Ok(());
-            }
+        let Some(mut sink) = self.begin_file(raw_name)? else {
+            return Ok(());
         };
-
-        let mut scratch = ArchiveScratch::with_threshold(
-            self.spill_dir.clone(),
-            self.budget.limits.max_member_bytes,
-            self.budget.limits.spill_threshold_bytes,
-        )
-        .with_create_dir(self.allow_create_spill_dir());
-        match copy_bounded(reader, &mut scratch, &mut self.budget) {
+        let copied = copy_bounded(reader, &mut sink.writer, &mut self.budget);
+        // A vault error while writing (full, locked, …) wins over how the
+        // copy saw the failed write.
+        if let Some(err) = sink.writer.take_error() {
+            return Err(err);
+        }
+        match copied {
             Ok(_) => {}
             Err(CopyAbort::Locked) => return Err(AppError::locked()),
             Err(CopyAbort::Cancelled) => return Err(AppError::from("Cancelled.")),
@@ -406,66 +393,132 @@ impl<'a> ExtractContext<'a> {
                 return Err(AppError::from(format!("Archive read failed: {msg}")));
             }
         }
-
-        self.commit_scratch(&rel, &mut scratch)
+        self.finish_file(sink)
     }
 
-    pub fn commit_scratch(
-        &mut self,
-        rel_path: &str,
-        scratch: &mut ArchiveScratch,
-    ) -> Result<(), AppError> {
+    /// Decides where a member goes and opens a pending vault entry for it.
+    /// `None` when the member is skipped (unsafe path, name conflict): the
+    /// reason is recorded. Nothing is visible in the vault until
+    /// [`finish_file`](Self::finish_file); dropping the sink discards it.
+    pub fn begin_file(&mut self, raw_name: &str) -> Result<Option<MemberSink>, AppError> {
         self.check_active()?;
+        let rel = match sanitize_member_path(raw_name, self.budget.limits.max_depth) {
+            Ok(p) => p,
+            Err(reason) => {
+                self.note_skipped(raw_name, reason);
+                return Ok(None);
+            }
+        };
+        let Some(target) = self.plan_file(raw_name, &rel)? else {
+            return Ok(None);
+        };
+        match VaultEntryWriter::begin(
+            Arc::clone(&self.session),
+            &target.name,
+            target.replace.as_ref(),
+        ) {
+            Ok(writer) => Ok(Some(MemberSink {
+                raw_name: raw_name.to_string(),
+                target,
+                writer,
+            })),
+            Err(err) => self.soft_fail(raw_name, err).map(|()| None),
+        }
+    }
+
+    /// Commits a member written through [`begin_file`](Self::begin_file).
+    pub fn finish_file(&mut self, sink: MemberSink) -> Result<(), AppError> {
+        self.check_active()?;
+        let MemberSink {
+            raw_name,
+            target,
+            writer,
+        } = sink;
+        let new_id = match writer.finish() {
+            Ok(id) => id,
+            Err(err) => return self.soft_fail(&raw_name, err),
+        };
+        let parent = ops::parent(&target.name);
+        if !parent.is_empty() {
+            record_folder_ancestors(parent, &mut self.existing_folders);
+        }
+        self.existing_files.insert(target.name, new_id);
+        self.extracted_files += 1;
+        Ok(())
+    }
+
+    /// A name taken by another write since the plan was made fails only
+    /// this member; any other vault error stops the extraction.
+    fn soft_fail(&mut self, raw_name: &str, err: AppError) -> Result<(), AppError> {
+        if err.code == "already-exists" {
+            self.failed.push(ArchiveIssue {
+                name: raw_name.to_string(),
+                reason: err.message,
+            });
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
+    /// The vault name for member `rel_path` under the conflict mode, or
+    /// `None` (recorded as skipped). "Replace" removes the old file only in
+    /// the commit that adds the new one, so a failed member never loses it.
+    fn plan_file(
+        &mut self,
+        raw_name: &str,
+        rel_path: &str,
+    ) -> Result<Option<FileTarget>, AppError> {
         let desired = ops::join(&self.dest_root, rel_path);
         let desired =
             clean_entry_path(&desired).ok_or_else(|| AppError::from("Unsafe file path."))?;
 
         // Refuse if a folder sits at the exact file path or a file blocks a parent folder.
         if self.existing_folders.contains(&desired) {
-            self.note_skipped(rel_path, "a folder with that name already exists");
-            return Ok(());
+            self.note_skipped(raw_name, "a folder with that name already exists");
+            return Ok(None);
         }
         let parent = ops::parent(&desired);
         if !parent.is_empty() && self.existing_files.contains_key(parent) {
-            self.note_skipped(rel_path, "a file blocks this folder path");
-            return Ok(());
+            self.note_skipped(raw_name, "a file blocks this folder path");
+            return Ok(None);
         }
 
-        let final_name = if let Some(&existing_id) = self.existing_files.get(&desired) {
-            match self.conflict_mode {
-                ConflictMode::Skip => {
-                    self.note_skipped(rel_path, "already exists");
-                    return Ok(());
-                }
-                ConflictMode::Replace => {
-                    self.session.container_delete(&existing_id)?;
-                    self.existing_files.remove(&desired);
-                    desired
-                }
-                ConflictMode::KeepBoth => {
-                    find_free_entry_name(&desired, &self.existing_files, &self.existing_folders)
-                }
-            }
-        } else {
-            desired
+        let Some(&existing_id) = self.existing_files.get(&desired) else {
+            return Ok(Some(FileTarget {
+                name: desired,
+                replace: None,
+            }));
         };
-
-        let size = scratch.len();
-        scratch
-            .rewind_for_read()
-            .map_err(|e| AppError::from(e.to_string()))?;
-        let new_id = self
-            .session
-            .container_add_from_reader(&final_name, size, scratch)?;
-
-        let final_parent = ops::parent(&final_name);
-        if !final_parent.is_empty() {
-            record_folder_ancestors(final_parent, &mut self.existing_folders);
-        }
-        self.existing_files.insert(final_name, new_id);
-        self.extracted_files += 1;
-        Ok(())
+        Ok(match self.conflict_mode {
+            ConflictMode::Skip => {
+                self.note_skipped(raw_name, "already exists");
+                None
+            }
+            ConflictMode::Replace => Some(FileTarget {
+                name: desired,
+                replace: Some(existing_id),
+            }),
+            ConflictMode::KeepBoth => Some(FileTarget {
+                name: find_free_entry_name(&desired, &self.existing_files, &self.existing_folders),
+                replace: None,
+            }),
+        })
     }
+}
+
+/// Where an extracted file goes, decided before any byte is written.
+struct FileTarget {
+    name: String,
+    replace: Option<EntryId>,
+}
+
+/// One member being streamed into the vault. Dropping it unfinished
+/// discards the member.
+pub struct MemberSink {
+    raw_name: String,
+    target: FileTarget,
+    pub writer: VaultEntryWriter,
 }
 
 fn folder_entry_path(e: &ListedEntry) -> Option<&str> {
@@ -749,7 +802,6 @@ impl AppService {
 
         let cancel = self.reset_cancel();
         let compressed_read = Arc::new(AtomicU64::new(0));
-        let spill_dir = self.archive_scratch_dir()?;
 
         // Compute extraction root folder (optionally creating an auto-numbered subfolder).
         let dest_root = if req.create_subfolder {
@@ -785,7 +837,6 @@ impl AppService {
             Arc::clone(&session),
             dest_root.clone(),
             req.conflict_mode,
-            spill_dir,
             limits,
             compressed_read,
             Arc::clone(&cancel),
@@ -1715,5 +1766,230 @@ mod tests {
             .with_create_dir(false);
         assert!(scratch.write_all(&[0xAB; 128]).is_err());
         assert!(!vanished.exists());
+    }
+
+    fn zip_bytes(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (name, data) in members {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn archive_of(format: ArchiveFormat, name: &str, data: &[u8]) -> Vec<u8> {
+        match format {
+            ArchiveFormat::Zip => zip_bytes(&[(name, data)]),
+            ArchiveFormat::SevenZ => sevenz_bytes(vec![(
+                sevenz_rust2::ArchiveEntry::new_file(name),
+                data.to_vec(),
+            )]),
+            ArchiveFormat::Rar => rar_bytes(vec![(name, data.to_vec(), None)]),
+        }
+    }
+
+    fn patterned(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed) ^ (i >> 9) as u8)
+            .collect()
+    }
+
+    fn names(svc: &AppService) -> Vec<String> {
+        let s = svc.current_session().unwrap();
+        let mut v: Vec<String> = s
+            .container_list()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn extract_into(
+        svc: &AppService,
+        entry_id: &str,
+        dest: &str,
+        mode: ConflictMode,
+        limits: ArchiveLimits,
+    ) -> Result<ExtractResult, AppError> {
+        svc.extract_archive_with_limits(
+            ExtractRequest {
+                entry_id: entry_id.to_string(),
+                dest_folder: dest.into(),
+                create_subfolder: false,
+                password: None,
+                conflict_mode: mode,
+                delete_archive: false,
+            },
+            limits,
+        )
+    }
+
+    /// Members many pages long stream into the vault (4 KiB pages here)
+    /// and "Replace" swaps the old file only when the new one is complete:
+    /// a member that fails part-way leaves the old file, no partial entry,
+    /// no open stream and no held pages.
+    #[test]
+    fn members_stream_into_the_vault_and_replace_is_all_or_nothing() {
+        for format in [
+            ArchiveFormat::Zip,
+            ArchiveFormat::SevenZ,
+            ArchiveFormat::Rar,
+        ] {
+            let (_cfg, _vault, svc) = unlocked_service();
+            let session = svc.current_session().unwrap();
+            session.set_auto_grow(true);
+            let new_data = patterned(300 * 1024 + 17, 3);
+            let old_data = b"old contents".to_vec();
+            add_bytes(&svc, "Dest/doc.txt", &old_data);
+            let archive = add_bytes(&svc, "a.arc", &archive_of(format, "doc.txt", &new_data));
+            let before = names(&svc);
+
+            // Too large for the member cap: fails mid-member.
+            let small = ArchiveLimits {
+                max_member_bytes: 64 * 1024,
+                ..ArchiveLimits::default()
+            };
+            let used_before = session.container_used_pages();
+            let err = extract_into(&svc, &archive, "Dest", ConflictMode::Replace, small)
+                .expect_err("member over the cap must fail");
+            assert!(
+                err.message.contains("limit") || err.message.contains("size"),
+                "{format:?}: {}",
+                err.message
+            );
+            assert_eq!(names(&svc), before, "{format:?}: a partial entry was kept");
+            assert_eq!(read_by_name(&svc, "Dest/doc.txt"), old_data, "{format:?}");
+            assert!(!session.container_has_open_streams(), "{format:?}");
+            assert_eq!(session.container_used_pages(), used_before, "{format:?}");
+
+            // Within the cap: replaced in one commit.
+            let res = extract_into(
+                &svc,
+                &archive,
+                "Dest",
+                ConflictMode::Replace,
+                ArchiveLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(res.extracted_files, 1, "{format:?}");
+            assert!(
+                res.failed.is_empty() && res.skipped.is_empty(),
+                "{format:?}"
+            );
+            assert_eq!(
+                names(&svc),
+                before,
+                "{format:?}: replace must not add a name"
+            );
+            assert_eq!(read_by_name(&svc, "Dest/doc.txt"), new_data, "{format:?}");
+
+            // Keep both: a numbered copy next to it.
+            let res = extract_into(
+                &svc,
+                &archive,
+                "Dest",
+                ConflictMode::KeepBoth,
+                ArchiveLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(res.extracted_files, 1, "{format:?}");
+            assert_eq!(names(&svc).len(), before.len() + 1, "{format:?}");
+            assert!(!session.container_has_open_streams(), "{format:?}");
+        }
+    }
+
+    /// A full vault that may not grow stops the extraction with the
+    /// growth prompt's error, not as an "archive read" failure, and keeps
+    /// nothing of the member it was writing.
+    #[test]
+    fn a_full_vault_stops_extraction_with_its_own_error() {
+        for format in [
+            ArchiveFormat::Zip,
+            ArchiveFormat::SevenZ,
+            ArchiveFormat::Rar,
+        ] {
+            let (_cfg, _vault, svc) = unlocked_service();
+            let session = svc.current_session().unwrap();
+            session.set_auto_grow(true);
+            let data = patterned(512 * 1024, 5);
+            let archive = add_bytes(&svc, "big.arc", &archive_of(format, "big.bin", &data));
+            session.disable_auto_grow();
+            let before = names(&svc);
+            let used_before = session.container_used_pages();
+            let err = extract_into(
+                &svc,
+                &archive,
+                "",
+                ConflictMode::KeepBoth,
+                ArchiveLimits::default(),
+            )
+            .expect_err("the member does not fit");
+            assert_eq!(err.code, "container-needs-growth", "{format:?}: {err:?}");
+            assert_eq!(names(&svc), before, "{format:?}");
+            assert!(!session.container_has_open_streams(), "{format:?}");
+            assert_eq!(session.container_used_pages(), used_before, "{format:?}");
+        }
+    }
+
+    /// Extraction no longer stages members in scratch: on pyxisOS it works
+    /// with no scratch directory at all and never creates one.
+    #[test]
+    fn extraction_needs_no_scratch_even_on_pyxis_os() {
+        let cfg = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let providers = HostProviders {
+            paths: Arc::new(StaticPathsProvider {
+                config_dir: Some(cfg.path().to_path_buf()),
+                data_dir: Some(cfg.path().to_path_buf()),
+            }),
+            ..HostProviders::default()
+        };
+        let missing = cfg.path().join("missing-pyxis-scratch");
+        let svc = AppService::new_with_pyxis_os(providers, true, Some(missing.clone()));
+        let (_h, key, lock, container) = pyxis_core::container::Container::create_for_tests(
+            vault.path(),
+            b"archive-pyxisos-pass",
+            pyxis_core::vault::Algorithm::DEFAULT,
+            4096,
+            64,
+        )
+        .unwrap();
+        let session = Arc::new(Session::new(
+            vault.path().to_path_buf(),
+            key,
+            lock,
+            container,
+        ));
+        session.set_auto_grow(true);
+        *crate::guard(&svc.session) = Some(session);
+        let data = patterned(200 * 1024, 7);
+        for format in [
+            ArchiveFormat::Zip,
+            ArchiveFormat::SevenZ,
+            ArchiveFormat::Rar,
+        ] {
+            let archive = add_bytes(
+                &svc,
+                &format!("a.{}", format.ext()),
+                &archive_of(format, "member.bin", &data),
+            );
+            let limits = ArchiveLimits {
+                spill_threshold_bytes: 64,
+                ..ArchiveLimits::default()
+            };
+            let dest = format!("Out{}", format.ext());
+            let res = extract_into(&svc, &archive, &dest, ConflictMode::KeepBoth, limits).unwrap();
+            assert_eq!(res.extracted_files, 1, "{format:?}");
+            assert_eq!(read_by_name(&svc, &format!("{dest}/member.bin")), data);
+        }
+        assert!(!missing.exists());
+        assert!(!cfg.path().join("scratch").exists());
     }
 }

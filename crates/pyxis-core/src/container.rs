@@ -49,6 +49,7 @@ mod mutate;
 mod plan;
 mod recover;
 pub(crate) mod rekey;
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -70,6 +71,7 @@ pub use recover::{
 pub use rekey::{
     COMMIT_MARKER, OLD_CONTAINER, OLD_HEADER, PENDING_CONTAINER, PENDING_HEADER, needs_recover,
 };
+pub use stream::StreamId;
 
 /// Domain-separation label for every container page and superblock slot.
 /// FORMAT: part of the on-disk format; never change it.
@@ -359,12 +361,21 @@ pub struct Container {
     /// Keeps a long write from piling up in the OS cache (see
     /// [`WRITEBACK_SYNC_BYTES`]).
     writeback: Writeback,
+    /// Files being written a piece at a time ([`Container::stream_begin`]).
+    /// Their pages are marked used in `free` (so nothing else allocates
+    /// them) but are saved as free in every superblock until the stream's
+    /// own commit, so a crash or a lock leaves them as ordinary free pages.
+    streams: stream::Streams,
     #[cfg(test)]
     written_r: Vec<[u8; FILE_RANDOM_LEN]>,
     /// Test hook: the n-th `add_batch` commit (0-based) fails as if the
     /// app crashed before the superblock write.
     #[cfg(test)]
     batch_crash_at_commit: Option<usize>,
+    /// Test hook: the next stream commit fails as if the app crashed
+    /// before the superblock write.
+    #[cfg(test)]
+    stream_crash_at_commit: bool,
 }
 
 /// How far a grow has got. A grow first writes dummy pages (`written` of
@@ -1885,10 +1896,13 @@ impl Container {
             auto_grow: false,
             grow_progress: None,
             writeback: Writeback::default(),
+            streams: stream::Streams::default(),
             #[cfg(test)]
             written_r: Vec::new(),
             #[cfg(test)]
             batch_crash_at_commit: None,
+            #[cfg(test)]
+            stream_crash_at_commit: false,
         };
         if container.free.len() != free_map_len(container.params.page_count) {
             return Err(ContainerError::Damaged("free-map size mismatch"));
@@ -3096,19 +3110,28 @@ impl Container {
             .ok_or(ContainerError::InvalidInput(
                 "this container has used every generation number",
             ))?;
+        // Pages of unfinished streams are not part of this root: save them
+        // as free, so a crash or lock before their commit just frees them.
+        let saved_free = self.streams.saved_free_map(&new_free);
         encode_superblock(
             &self.params,
             new_gen,
             self.generation,
             &new_index_pages,
-            &new_free,
+            &saved_free,
         )?;
         self.file.sync_all()?;
         if crash == Some(CrashAt::BeforeSuperblock) {
             return Err(ContainerError::SimulatedCrash);
         }
         let slot = inactive_slot(self.slot_gen, self.generation);
-        self.write_super_slot(slot, new_gen, self.generation, &new_index_pages, &new_free)?;
+        self.write_super_slot(
+            slot,
+            new_gen,
+            self.generation,
+            &new_index_pages,
+            &saved_free,
+        )?;
         self.file.sync_all()?;
         self.writeback = Writeback::default();
         self.generation = new_gen;
@@ -3511,10 +3534,13 @@ fn create_inner(
         auto_grow: false,
         grow_progress: None,
         writeback: Writeback::default(),
+        streams: stream::Streams::default(),
         #[cfg(test)]
         written_r: Vec::new(),
         #[cfg(test)]
         batch_crash_at_commit: None,
+        #[cfg(test)]
+        stream_crash_at_commit: false,
     };
 
     if let Err(e) = fill_new_container(&mut container, progress, should_stop) {
@@ -3629,10 +3655,13 @@ pub(crate) fn create_staged_container(
         auto_grow: false,
         grow_progress: None,
         writeback: Writeback::default(),
+        streams: stream::Streams::default(),
         #[cfg(test)]
         written_r: Vec::new(),
         #[cfg(test)]
         batch_crash_at_commit: None,
+        #[cfg(test)]
+        stream_crash_at_commit: false,
     };
 
     fill_new_container(&mut container, progress, should_stop)?;

@@ -18,15 +18,24 @@ pub const RATIO_CHECK_MIN_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum archive header bytes parsed by RAR / 7z readers.
 pub const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Largest single extracted file (16 GiB Android / 64 GiB desktop).
+///
+/// Members stream straight into vault pages (`sink::VaultEntryWriter`), so
+/// RAM and scratch use do not grow with this. It and
+/// [`MAX_TOTAL_EXTRACT_BYTES`] only bound how much vault space one untrusted
+/// archive can claim, together with [`MAX_EXPANSION_RATIO`]; growing the
+/// vault still checks free disk space first.
 #[cfg(any(target_os = "android", target_os = "ios"))]
-pub const MAX_MEMBER_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_MEMBER_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub const MAX_MEMBER_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
+/// Most bytes one extraction may write (32 GiB Android, like one import
+/// there / 128 GiB desktop).
 #[cfg(any(target_os = "android", target_os = "ios"))]
-pub const MAX_TOTAL_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_TOTAL_EXTRACT_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub const MAX_TOTAL_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_TOTAL_EXTRACT_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub const MAX_CREATE_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;

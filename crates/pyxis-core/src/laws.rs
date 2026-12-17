@@ -289,13 +289,26 @@ proptest! {
         files in page_sized_files(3),
         from in any::<Index>(),
         take in 0usize..1500,
+        streamed in proptest::collection::vec(any::<bool>(), 3),
+        step in 1usize..1500,
     ) {
         let scratch = Scratch::new();
         let dir = scratch.vault();
         let (_h, _k, lock, mut c) = create(&dir, alg);
+        c.set_auto_grow(true);
         let mut ids = Vec::new();
         for (i, data) in files.iter().enumerate() {
-            ids.push(c.add(&lock, &format!("f{i}.bin"), data).unwrap());
+            let name = format!("f{i}.bin");
+            if streamed[i % streamed.len()] {
+                // Length not known up front: written in `step`-byte pieces.
+                let sid = c.stream_begin(&lock, &name, None).unwrap();
+                for piece in data.chunks(step) {
+                    c.stream_write(&lock, sid, piece).unwrap();
+                }
+                ids.push(c.stream_finish(&lock, sid).unwrap());
+            } else {
+                ids.push(c.add(&lock, &name, data).unwrap());
+            }
         }
         for (id, data) in ids.iter().zip(&files) {
             prop_assert_eq!(&*c.read(id).unwrap(), data);
@@ -704,6 +717,16 @@ proptest! {
         let copy_id = c.copy(&lock, &ids[0], "copied.bin").unwrap();
         c.update_tags(&lock, |t: &mut Tags| t.add(&ids, "trip")).unwrap();
         c.grow_to(&lock, 48).unwrap();
+        // A streamed add, a streamed replace, and an aborted stream.
+        let streamed = c.stream_begin(&lock, "streamed.bin", None).unwrap();
+        c.stream_write(&lock, streamed, &files[1 % files.len()]).unwrap();
+        let streamed = c.stream_finish(&lock, streamed).unwrap();
+        let sid = c.stream_begin(&lock, "streamed.bin", Some(&streamed)).unwrap();
+        c.stream_write(&lock, sid, &files[2 % files.len()]).unwrap();
+        c.stream_finish(&lock, sid).unwrap();
+        let sid = c.stream_begin(&lock, "aborted.bin", None).unwrap();
+        c.stream_write(&lock, sid, &files[0]).unwrap();
+        c.stream_abort(sid);
         if delete_first {
             c.delete(&lock, &ids[0]).unwrap();
         }

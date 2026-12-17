@@ -50,7 +50,7 @@ Temporary files that may appear in the vault folder:
 - `<name>.<16 random hex>.pxtmp` (atomic writes)
 - `vault.pxc.rekey`, `vault.pxh.rekey`, `vault.pxc.old`, `vault.pxh.old`, `vault.rekey-commit` (during rekey)
 
-*(Note: when in-vault archive creation or extraction spills past 32 MiB of RAM, `ArchiveScratch`
+*(Note: when in-vault archive creation spills past 32 MiB of RAM, `ArchiveScratch`
 writes ephemeral XChaCha20-Poly1305 encrypted `.pyxis-arch-<hex>.tmp` pages inside app-private temp
 storage—never in the vault folder and never in plaintext; see [THREAT_MODEL.md](THREAT_MODEL.md).)*
 
