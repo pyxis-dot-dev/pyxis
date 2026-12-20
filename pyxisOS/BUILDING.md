@@ -214,10 +214,10 @@ Useful options:
 
 From [AGENTS.md](../AGENTS.md):
 
+- **Only for changes that can alter the booted OS:** `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, kiosk-only app code (`isPyxisOs` / `PYXIS_OS`, `is_pyxis_os()`) and the sysd IPC. Other vault and app changes rely on `./test.sh` and CI.
 - **While iterating:** run only the group your change touches (`quick`, `probe`, `boot`, or a single test).
-- **Before every commit:** `--tests commit` on an image built from the tree you commit. Add `secureboot` when the change touches the boot chain: the UKI, its signing or PCR signing, shim or MOK, the kernel command line, the ESP layout, `scripts/build-image.sh`, or the Secure Boot test.
+- **Once per push or merge, not per commit:** `--tests commit` on an image built from the commit you push. Add `secureboot` (`--tests commit,secureboot`, the same as `--tests all`) when the push touches the boot chain: the UKI, its signing or PCR signing, shim or MOK, the kernel command line, the ESP layout, `scripts/build-image.sh`, or the Secure Boot test.
 - **Batch before you gate:** stack several fixes into one tree, build once, gate once.
-- **Before every push or merge:** the full gate (`--tests all`) on an image built from the commit you push.
 - **No rebuild needed** when only `scripts/verify-qemu.py` or documentation changed since the last build.
 - **A flaky check is a bug.** Fix its timing or setup. Never loosen what it asserts, and do not re-run until it happens to pass.
 
@@ -227,7 +227,7 @@ A finding in [REMEDIATION.md](REMEDIATION.md) is ticked only when its **Done whe
 
 `.github/workflows/ci.yml` runs the semgrep job: `scripts/semgrep-pyxis-os.sh` (explicit file list, fails if it finds no files), the rule fixtures, and `scripts/check-gates-selftest.sh`, next to the app's own build and test jobs.
 
-Not in CI yet (H7): building the image and running the QEMU gate. That needs the two signing key pairs as CI secrets and a self-hosted runner with KVM (or approval to run under TCG, which is much slower). Until then, the gate runs on a developer machine before every push.
+Not in CI yet (H7): building the image and running the QEMU gate. That needs the two signing key pairs as CI secrets and a self-hosted runner with KVM (or approval to run under TCG, which is much slower). Until then, the gate runs on a developer machine before every push that can alter the booted OS (section 7).
 
 ## 9. Common problems
 

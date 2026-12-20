@@ -7108,8 +7108,8 @@ ALL_TESTS = ("swap", "scratch", "nft", "coredump", "tamper", "stack", "panic",
              "secureboot", "toram", "lowmem", "phrase", "fs", "vault",
              "hotkey", "verity")
 # Named groups for --tests (AGENTS.md rule 5). While iterating, run the
-# group the change touches; before a commit, "commit" (plus "secureboot" when
-# the boot chain changed); before a push or merge, "all".
+# group the change touches; once per push or merge that can alter the booted
+# OS, "commit" (plus "secureboot", i.e. "all", when the boot chain changed).
 TEST_GROUPS = {
     "all": ALL_TESTS,
     # everything except the Secure Boot boots (~6 min instead of ~12)

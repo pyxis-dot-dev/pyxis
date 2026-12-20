@@ -55,7 +55,7 @@ Never spawn shells (`sh`, `bash`, `dash`, `zsh`) or pass user/IPC strings to `st
 
 ## 5. Checks & verification
 
-**CI parity is mandatory:** local pre-push verification MUST run the **exact** commands and flags from `.github/workflows/ci.yml` and `.github/workflows/audit.yml` (via `./test.sh` plus the QEMU gate). Never substitute a hand-picked `-p` crate subset for a `--workspace` CI command — if a CI job or matrix target (e.g., `windows-latest` with `--workspace --exclude pyxis-sysd --all-targets`) cannot be executed verbatim locally, report that exact gap explicitly rather than claiming full parity.
+**CI parity is mandatory:** local pre-push verification MUST run the **exact** commands and flags from `.github/workflows/ci.yml` and `.github/workflows/audit.yml` (via `./test.sh`, plus the QEMU gate when the change needs it, see below). Never substitute a hand-picked `-p` crate subset for a `--workspace` CI command — if a CI job or matrix target (e.g., `windows-latest` with `--workspace --exclude pyxis-sysd --all-targets`) cannot be executed verbatim locally, report that exact gap explicitly rather than claiming full parity.
 
 Run the checks matching what you changed:
 
@@ -66,7 +66,7 @@ Run the checks matching what you changed:
 | Flutter UI (`app/`) | `cargo build -p pyxis-ffi && (cd app && flutter analyze && flutter test)` (or `./test.sh --quick` for Rust + crypto Semgrep + Flutter together). If `crates/pyxis-ffi` API changed, regenerate bindings per `app/flutter_rust_bridge.yaml`. |
 | pyxisOS (`pyxis-sysd/`, `systemd/`, `mkosi/`) | `scripts/semgrep-pyxis-os.sh` (explicit file list; Semgrep skips untracked files when given directories), image build, and QEMU gate below |
 | Semgrep rules or hooks (`semgrep/`, `.githooks/`) | `scripts/semgrep-pyxis-os.sh`, `semgrep/tests/run.sh`, `scripts/check-gates-selftest.sh` |
-| Kiosk-visible UI/Vault changes (`app/`, `crates/`) | Also rebuild the pyxisOS image and run the relevant QEMU gate tests |
+| Kiosk-only code: `isPyxisOs` / `PYXIS_OS` paths in `app/` (including `app/lib/platform/pyxis_os*.dart`), `is_pyxis_os()` paths in `crates/`, either side of the sysd IPC | Also rebuild the pyxisOS image and run the QEMU gate (see below) |
 
 ### Building the pyxisOS image & running the QEMU gate
 
@@ -88,10 +88,10 @@ A passing unit test is not proof: an OS fix counts only when the gate passes on 
 
 ### How much of the QEMU gate to run, and when
 
+- **Only when the change can alter the booted OS:** `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, or the kiosk-only code in the table above. Other `crates/` and `app/` changes (vault, archives, ordinary UI) need `./test.sh` and CI, not an image rebuild or gate: the gate tests boot and sandbox behaviour, not app features.
 - **While iterating:** run only the group or test your change touches: `--tests quick` (one boot, no USB/network), `--tests probe` (main probe boot: swap, scratch, nft, coredump, stack, panic, toram, phrase, fs, vault, hotkey, verity), `--tests boot` (dm-verity tamper, Secure Boot, low memory), or a single test such as `--tests phrase`. See `pyxisOS/BUILDING.md` for the full test list.
-- **Before every commit:** run `--tests commit` (everything except the Secure Boot boots, ~6 min) on the image built from the tree you commit. Add `secureboot` (`--tests commit,secureboot`) when the change touches the boot chain: the UKI, its signing or PCR signing, shim/MOK, the kernel command line, the ESP layout, `scripts/build-image.sh`, or the Secure Boot test itself. The `commit` group must keep the swap, core-dump, nftables, and dm-verity tamper tests (`LAW-07.3`).
-- **Batch before you gate:** stack several findings (and any delegate results ready to merge) into one tree, then build once and run `--tests commit` once. Commit them together, or as a series whose last tree is the one you gated. Do not rebuild and re-gate per finding. If a batched gate fails, the failing check's finding ID tells you which change broke it; fix that in the batch and gate again.
-- **Before every push or merge:** run the full gate (`--tests all`, the default) once, on an image built from the commit you push. If it fails, fix it in a new commit and run the full gate again.
+- **Once per push or merge, not per commit:** run `--tests commit` (everything except the Secure Boot boots, ~6 min) once, on an image built from the commit you push. Commits in between need no gate of their own. Add `secureboot` (`--tests commit,secureboot`, the same as `--tests all`) when the push touches the boot chain: the UKI, its signing or PCR signing, shim/MOK, the kernel command line, the ESP layout, `scripts/build-image.sh`, or the Secure Boot test itself. The `commit` group must keep the swap, core-dump, nftables, and dm-verity tamper tests (`LAW-07.3`). If it fails, fix it in a new commit and gate again.
+- **Batch before you gate:** stack several findings (and any delegate results ready to merge) into one tree, then build once and gate once. Do not rebuild and re-gate per finding. If a batched gate fails, the failing check's finding ID tells you which change broke it; fix that in the batch and gate again.
 - **No rebuild needed** when only `scripts/verify-qemu.py`, `.github/`, `test.sh`, docs, or `*.md` changed since the last image build: re-run the gate on that image (or skip the QEMU gate if only CI/docs changed).
 - **A flaky check is a bug.** Fix the check's timing or setup; never loosen what it asserts, and do not re-run until it happens to pass.
 
