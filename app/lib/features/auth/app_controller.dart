@@ -24,7 +24,8 @@ class ProgressState {
     required this.done,
     required this.total,
     required this.cancellable,
-    this.bytesPerSecond,
+    this.bytes = true,
+    this.perSecond,
   });
 
   final String label;
@@ -32,14 +33,19 @@ class ProgressState {
   final int total;
   final bool cancellable;
 
-  /// Recent speed, when there is enough history to tell.
-  final double? bytesPerSecond;
+  /// Whether [done] and [total] count bytes (else items: files, pages).
+  final bool bytes;
+
+  /// Recent speed in [done] units per second, when there is enough history
+  /// to tell.
+  final double? perSecond;
 
   double? get fraction => total > 0 ? (done / total).clamp(0.0, 1.0) : null;
 
   /// "1.20 GB of 100 GB (1%) · 95.0 MB/s · about 17 min left", or null for
   /// an open bar.
-  String? get detail => describeProgress(done, total, bytesPerSecond);
+  String? get detail =>
+      describeProgress(done, total, perSecond, bytes: bytes);
 }
 
 /// Top-level application state coordinator shared across all 4 UI slices.
@@ -394,7 +400,7 @@ class PyxisAppController extends ChangeNotifier {
 
   void _onEvent(PyxisEvent event) {
     event.when(
-      progress: (label, done, total, cancellable) {
+      progress: (label, done, total, cancellable, bytes) {
         final d = done.toInt();
         final t = total.toInt();
         // The backend ends an operation with an empty 0/0 update: hide the
@@ -408,7 +414,8 @@ class PyxisAppController extends ChangeNotifier {
           done: d,
           total: t,
           cancellable: cancellable,
-          bytesPerSecond: _progressRate.update(d, t),
+          bytes: bytes,
+          perSecond: _progressRate.update(d, t),
         );
         notifyListeners();
       },

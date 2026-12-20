@@ -72,6 +72,17 @@ void main() {
     );
   });
 
+  test('counts of files or pages are never shown as bytes or a speed', () {
+    // The label already says "Extracting (2/3)…": no "2 B of 3 B · 1 B/s".
+    expect(describeProgress(2, 3, null, bytes: false), '66%');
+    expect(
+      describeProgress(30, 120, 0.5, bytes: false),
+      '25% · about 3 min left',
+    );
+    expect(describeProgress(3, 3, 1.0, bytes: false), '100%');
+    expect(describeProgress(0, 0, null, bytes: false), isNull);
+  });
+
   testWidgets('ProgressPanel shows the label, the numbers and Cancel', (
     tester,
   ) async {
@@ -85,7 +96,7 @@ void main() {
               done: 512 * _mb,
               total: 1024 * _mb,
               cancellable: true,
-              bytesPerSecond: 64.0 * _mb,
+              perSecond: 64.0 * _mb,
             ),
             onCancel: () => cancelled = true,
           ),

@@ -91,6 +91,9 @@ pub enum PyxisEvent {
         done: u64,
         total: u64,
         cancellable: bool,
+        /// True when `done`/`total` count bytes (the UI then shows sizes
+        /// and a speed); false for counts of files or pages.
+        bytes: bool,
     },
     WindowHidden,
     LockedInBackground,

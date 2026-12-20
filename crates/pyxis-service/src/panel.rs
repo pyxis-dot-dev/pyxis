@@ -221,6 +221,7 @@ impl SinkObserver<'_> {
             done,
             total,
             cancellable: !self.committed,
+            unit: crate::ProgressUnit::Bytes,
         });
     }
 }

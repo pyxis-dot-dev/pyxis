@@ -1,5 +1,6 @@
 //! Seekable, zero-disk-temp reader streaming directly from encrypted `vault.pxc` pages.
 
+use super::progress::ByteProgress;
 use crate::Session;
 use pyxis_core::vault::EntryId;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -25,6 +26,7 @@ pub struct VaultEntryReader {
     buf_start: u64,
     buf_len: usize,
     bytes_read: Arc<AtomicU64>,
+    progress: Option<Arc<ByteProgress>>,
 }
 
 impl VaultEntryReader {
@@ -45,7 +47,15 @@ impl VaultEntryReader {
             buf_start: 0,
             buf_len: 0,
             bytes_read,
+            progress: None,
         }
+    }
+
+    /// Reports progress after every refill. `progress` should count the
+    /// same bytes as this reader's `bytes_read` counter.
+    pub fn with_progress(mut self, progress: Arc<ByteProgress>) -> Self {
+        self.progress = Some(progress);
+        self
     }
 
     pub fn len(&self) -> u64 {
@@ -88,6 +98,9 @@ impl VaultEntryReader {
         // only its now-empty replacement): no plaintext copy.
         *self.buf = std::mem::take(&mut *chunk);
         self.bytes_read.fetch_add(got as u64, Ordering::Relaxed);
+        if let Some(progress) = &self.progress {
+            progress.tick();
+        }
         Ok(got)
     }
 }

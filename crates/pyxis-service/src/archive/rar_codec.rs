@@ -3,6 +3,7 @@
 use super::guard::{
     ArchiveLimits, CopyAbort, MAX_HEADER_BYTES, fmt_size, is_unix_special, is_unix_symlink,
 };
+use super::progress::ByteProgress;
 use super::reader::VaultEntryReader;
 use super::scratch::ArchiveScratch;
 use super::{
@@ -93,6 +94,28 @@ fn resource_limit_error(err: &RarError) -> AppError {
     }
 }
 
+/// The largest RAR5 dictionary this device unpacks.
+fn rar_dictionary_bytes(limits: ArchiveLimits) -> u64 {
+    (limits.max_decoder_mem_kib as u64).saturating_mul(1024)
+}
+
+/// Decoder memory beyond the two dictionary windows: Huffman tables, filter
+/// buffers and the like.
+const RAR_WORKSPACE_HEADROOM: u64 = 32 * 1024 * 1024;
+
+/// The RAR decoder's memory cap. It keeps a member's dictionary window for
+/// the next one and, when the window grows, admits the new window before it
+/// frees the old one, so an archive that uses its whole dictionary peaks at
+/// just over twice the dictionary (measured with rars 0.13: a 32 MiB
+/// dictionary needs 64.1 MiB, a 64 MiB one 128.1 MiB). Capping the decoder at
+/// the dictionary size itself refused WinRAR's default 32 MiB dictionary on
+/// Android with "codec workspace limit exceeded".
+fn rar_workspace_bytes(limits: ArchiveLimits) -> u64 {
+    rar_dictionary_bytes(limits)
+        .saturating_mul(2)
+        .saturating_add(RAR_WORKSPACE_HEADROOM)
+}
+
 fn build_read_options<'a>(
     password: Option<&'a [u8]>,
     cancel_token: &'a ReadCancellation,
@@ -102,8 +125,8 @@ fn build_read_options<'a>(
         .with_cancellation(cancel_token)
         .with_max_header_count((limits.max_entries as u64).saturating_add(64))
         .with_max_header_bytes(MAX_HEADER_BYTES)
-        .with_max_reader_workspace_bytes((limits.max_decoder_mem_kib as u64) * 1024);
-    opts.rar50_dictionary_size_limit = Some((limits.max_decoder_mem_kib as u64) * 1024);
+        .with_max_reader_workspace_bytes(rar_workspace_bytes(limits));
+    opts.rar50_dictionary_size_limit = Some(rar_dictionary_bytes(limits));
     opts.max_member_output_bytes = Some(limits.max_member_bytes);
     opts.max_total_output_bytes = Some(limits.max_total_extract_bytes);
     // Keep RAR3 arbitrary VM programs disabled (defense in depth).
@@ -251,7 +274,7 @@ impl Write for VerifiedRarMemberWriter {
 pub fn extract(
     reader: VaultEntryReader,
     password: Option<&[u8]>,
-    ctx: &mut ExtractContext<'_>,
+    ctx: &mut ExtractContext,
 ) -> Result<(), AppError> {
     let cancel_token = ReadCancellation::new();
     let had_password = password.is_some_and(|p| !p.is_empty());
@@ -284,7 +307,7 @@ pub fn extract(
 
     let mut fatal: Option<AppError> = None;
 
-    let flush_pending = |ctx: &mut ExtractContext<'_>,
+    let flush_pending = |ctx: &mut ExtractContext,
                          slot: &Rc<RefCell<Option<MemberSink>>>|
      -> Result<(), AppError> {
         let ready = slot.borrow_mut().take();
@@ -385,7 +408,7 @@ pub fn create(
     encrypt_headers: bool,
     cancel: &Arc<AtomicBool>,
     out: &mut ArchiveScratch,
-    on_progress: &mut dyn FnMut(usize, usize),
+    progress: &Arc<ByteProgress>,
 ) -> Result<(), AppError> {
     let non_empty_pw = password.filter(|p| !p.is_empty());
     let has_pw = non_empty_pw.is_some();
@@ -415,10 +438,9 @@ pub fn create(
         }
     }
 
-    let bytes_read = Arc::new(AtomicU64::new(0));
-    let total = sources.len();
+    let bytes_read = progress.counter();
 
-    for (idx, item) in sources.iter().enumerate() {
+    for item in sources {
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -437,14 +459,18 @@ pub fn create(
                 let s = Arc::clone(session);
                 let c = Arc::clone(cancel);
                 let br = Arc::clone(&bytes_read);
+                let p = Arc::clone(progress);
                 let source = EntrySource::from_opener(size, move || {
-                    let reader: Box<dyn EntryReader> = Box::new(VaultEntryReader::new(
-                        Arc::clone(&s),
-                        id,
-                        size,
-                        Arc::clone(&c),
-                        Arc::clone(&br),
-                    ));
+                    let reader: Box<dyn EntryReader> = Box::new(
+                        VaultEntryReader::new(
+                            Arc::clone(&s),
+                            id,
+                            size,
+                            Arc::clone(&c),
+                            Arc::clone(&br),
+                        )
+                        .with_progress(Arc::clone(&p)),
+                    );
                     Ok(reader)
                 });
                 builder
@@ -452,7 +478,6 @@ pub fn create(
                     .map_err(|e| map_rar_error(e, has_pw))?;
             }
         }
-        on_progress(idx + 1, total);
     }
 
     if session.closed.load(Ordering::SeqCst) {

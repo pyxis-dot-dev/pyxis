@@ -1,6 +1,7 @@
 //! Pure-Rust ZIP codec (WinZip AES-256 creation; AES-256 + legacy ZipCrypto extraction).
 
 use super::guard::{ArchiveLimits, is_unix_special, is_unix_symlink};
+use super::progress::ByteProgress;
 use super::reader::VaultEntryReader;
 use super::scratch::ArchiveScratch;
 use super::{
@@ -11,7 +12,7 @@ use crate::AppError;
 use crate::Session;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
@@ -74,7 +75,7 @@ pub fn inspect(
 pub fn extract(
     reader: VaultEntryReader,
     password: Option<&[u8]>,
-    ctx: &mut ExtractContext<'_>,
+    ctx: &mut ExtractContext,
 ) -> Result<(), AppError> {
     let mut archive = ZipArchive::new(reader).map_err(map_zip_error)?;
     let count = archive.len();
@@ -141,7 +142,7 @@ pub fn create(
     password: Option<&Zeroizing<String>>,
     cancel: &Arc<AtomicBool>,
     out: &mut ArchiveScratch,
-    on_progress: &mut dyn FnMut(usize, usize),
+    progress: &Arc<ByteProgress>,
 ) -> Result<(), AppError> {
     let mut writer = ZipWriter::new(out);
     let (method, zip_level) = match level {
@@ -152,11 +153,10 @@ pub fn create(
     };
 
     let pw_bytes = password.filter(|p| !p.is_empty()).map(|p| p.as_bytes());
-    let total = sources.len();
-    let bytes_read = Arc::new(AtomicU64::new(0));
+    let bytes_read = progress.counter();
     let mut chunk = Zeroizing::new(vec![0u8; 64 * 1024]);
 
-    for (idx, item) in sources.iter().enumerate() {
+    for item in sources {
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -195,7 +195,8 @@ pub fn create(
                     size,
                     Arc::clone(cancel),
                     Arc::clone(&bytes_read),
-                );
+                )
+                .with_progress(Arc::clone(progress));
                 loop {
                     let n = reader.read(&mut chunk).map_err(map_io_err)?;
                     if n == 0 {
@@ -205,8 +206,6 @@ pub fn create(
                 }
             }
         }
-
-        on_progress(idx + 1, total);
     }
 
     writer.finish().map_err(map_zip_error)?;

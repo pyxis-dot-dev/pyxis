@@ -5714,6 +5714,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           done: dco_decode_u_64(raw[2]),
           total: dco_decode_u_64(raw[3]),
           cancellable: dco_decode_bool(raw[4]),
+          bytes: dco_decode_bool(raw[5]),
         );
       case 1:
         return PyxisEvent_WindowHidden();
@@ -7664,11 +7665,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         var var_done = sse_decode_u_64(deserializer);
         var var_total = sse_decode_u_64(deserializer);
         var var_cancellable = sse_decode_bool(deserializer);
+        var var_bytes = sse_decode_bool(deserializer);
         return PyxisEvent_Progress(
           label: var_label,
           done: var_done,
           total: var_total,
           cancellable: var_cancellable,
+          bytes: var_bytes,
         );
       case 1:
         return PyxisEvent_WindowHidden();
@@ -9319,12 +9322,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         done: final done,
         total: final total,
         cancellable: final cancellable,
+        bytes: final bytes,
       ):
         sse_encode_i_32(0, serializer);
         sse_encode_String(label, serializer);
         sse_encode_u_64(done, serializer);
         sse_encode_u_64(total, serializer);
         sse_encode_bool(cancellable, serializer);
+        sse_encode_bool(bytes, serializer);
       case PyxisEvent_WindowHidden():
         sse_encode_i_32(1, serializer);
       case PyxisEvent_LockedInBackground():

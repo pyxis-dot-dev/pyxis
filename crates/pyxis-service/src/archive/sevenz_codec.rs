@@ -1,6 +1,7 @@
 //! Pure-Rust 7z codec (`sevenz-rust2`: LZMA2 + AES-256 with encrypted headers).
 
 use super::guard::{ArchiveLimits, is_unix_special, is_unix_symlink};
+use super::progress::ByteProgress;
 use super::reader::VaultEntryReader;
 use super::scratch::ArchiveScratch;
 use super::{
@@ -14,7 +15,7 @@ use sevenz_rust2::{
     Error as SzError, Password,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
 
 fn is_password_error(err: &SzError) -> bool {
@@ -125,7 +126,7 @@ pub fn inspect(
 pub fn extract(
     reader: VaultEntryReader,
     password: Option<&str>,
-    ctx: &mut ExtractContext<'_>,
+    ctx: &mut ExtractContext,
 ) -> Result<(), AppError> {
     let had_password = password.is_some_and(|s| !s.is_empty());
     // Residual (F10): `sevenz-rust2` 0.27.0 `Password` stores an owned private
@@ -201,7 +202,7 @@ pub fn create(
     encrypt_headers: bool,
     cancel: &Arc<AtomicBool>,
     out: &mut ArchiveScratch,
-    on_progress: &mut dyn FnMut(usize, usize),
+    progress: &Arc<ByteProgress>,
 ) -> Result<(), AppError> {
     if session.closed.load(Ordering::SeqCst) {
         return Err(AppError::locked());
@@ -250,10 +251,9 @@ pub fn create(
     writer.set_content_methods(methods);
     writer.set_encrypt_header(has_pw && encrypt_headers);
 
-    let total = sources.len();
-    let bytes_read = Arc::new(AtomicU64::new(0));
+    let bytes_read = progress.counter();
 
-    for (idx, item) in sources.iter().enumerate() {
+    for item in sources {
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -276,13 +276,13 @@ pub fn create(
                     size,
                     Arc::clone(cancel),
                     Arc::clone(&bytes_read),
-                );
+                )
+                .with_progress(Arc::clone(progress));
                 writer
                     .push_archive_entry(entry, Some(reader))
                     .map_err(|e| map_sz_error(e, has_pw))?;
             }
         }
-        on_progress(idx + 1, total);
     }
 
     writer.finish().map_err(|e| AppError::from(e.to_string()))?;
