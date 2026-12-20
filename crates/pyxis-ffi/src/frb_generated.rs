@@ -6941,11 +6941,13 @@ impl SseDecode for crate::dto::PyxisEvent {
                 let mut var_done = <u64>::sse_decode(deserializer);
                 let mut var_total = <u64>::sse_decode(deserializer);
                 let mut var_cancellable = <bool>::sse_decode(deserializer);
+                let mut var_bytes = <bool>::sse_decode(deserializer);
                 return crate::dto::PyxisEvent::Progress {
                     label: var_label,
                     done: var_done,
                     total: var_total,
                     cancellable: var_cancellable,
+                    bytes: var_bytes,
                 };
             }
             1 => {
@@ -8618,12 +8620,14 @@ impl flutter_rust_bridge::IntoDart for crate::dto::PyxisEvent {
                 done,
                 total,
                 cancellable,
+                bytes,
             } => [
                 0.into_dart(),
                 label.into_into_dart().into_dart(),
                 done.into_into_dart().into_dart(),
                 total.into_into_dart().into_dart(),
                 cancellable.into_into_dart().into_dart(),
+                bytes.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::dto::PyxisEvent::WindowHidden => [1.into_dart()].into_dart(),
@@ -9940,12 +9944,14 @@ impl SseEncode for crate::dto::PyxisEvent {
                 done,
                 total,
                 cancellable,
+                bytes,
             } => {
                 <i32>::sse_encode(0, serializer);
                 <String>::sse_encode(label, serializer);
                 <u64>::sse_encode(done, serializer);
                 <u64>::sse_encode(total, serializer);
                 <bool>::sse_encode(cancellable, serializer);
+                <bool>::sse_encode(bytes, serializer);
             }
             crate::dto::PyxisEvent::WindowHidden => {
                 <i32>::sse_encode(1, serializer);

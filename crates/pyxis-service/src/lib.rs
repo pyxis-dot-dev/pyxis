@@ -606,6 +606,17 @@ pub struct Progress {
     pub total: u64,
     /// Can the Cancel button stop this right now?
     pub cancellable: bool,
+    /// What `done` and `total` count. Only bytes get a size and a speed
+    /// in the UI; items (files, pages) show a percentage.
+    pub unit: ProgressUnit,
+}
+
+/// What a [`Progress`] update counts.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgressUnit {
+    Bytes,
+    Items,
 }
 
 /// One vault on the Android start screen.
@@ -634,6 +645,7 @@ pub fn grow_progress_event(p: pyxis_core::container::GrowProgress) -> Progress {
             done: 0,
             total: 0,
             cancellable: false,
+            unit: ProgressUnit::Bytes,
         }
     } else {
         Progress {
@@ -641,6 +653,7 @@ pub fn grow_progress_event(p: pyxis_core::container::GrowProgress) -> Progress {
             done: p.written.min(p.total),
             total: p.total,
             cancellable: false,
+            unit: ProgressUnit::Bytes,
         }
     }
 }
@@ -719,6 +732,7 @@ impl<T> Tracked<T> {
             done: self.done,
             total: self.total,
             cancellable: true,
+            unit: ProgressUnit::Bytes,
         });
     }
 
@@ -772,6 +786,7 @@ impl<R: Read> Read for Tracked<R> {
                 done,
                 total,
                 cancellable: false,
+                unit: ProgressUnit::Bytes,
             });
         }
         Ok(n)
@@ -1013,12 +1028,26 @@ fn seal_video_thumb(
 // ---- AppService core methods -----------------------------------------------
 
 impl AppService {
+    /// A progress update whose `done` and `total` count bytes (also used
+    /// for the empty 0/0 update that hides the bar).
     pub fn emit_progress(&self, label: String, done: u64, total: u64) {
         self.providers.events.progress(Progress {
             label,
             done,
             total,
             cancellable: true,
+            unit: ProgressUnit::Bytes,
+        });
+    }
+
+    /// A progress update that counts items (files, pages, …), not bytes.
+    pub fn emit_progress_items(&self, label: String, done: u64, total: u64) {
+        self.providers.events.progress(Progress {
+            label,
+            done,
+            total,
+            cancellable: true,
+            unit: ProgressUnit::Items,
         });
     }
 
@@ -1554,6 +1583,7 @@ impl AppService {
                             done: done as u64,
                             total: total as u64,
                             cancellable: true,
+                            unit: ProgressUnit::Items,
                         });
                     }
                 },
@@ -1864,7 +1894,11 @@ impl AppService {
                 tree::Limits::default(),
                 &mut |n| {
                     if n % 50 == 1 {
-                        self.emit_progress(format!("Looking through the folder… ({n})"), 0, 1);
+                        self.emit_progress_items(
+                            format!("Looking through the folder… ({n})"),
+                            0,
+                            0,
+                        );
                     }
                 },
             )?
@@ -1944,7 +1978,7 @@ impl AppService {
         );
         for (n, uri) in uris.into_iter().enumerate() {
             let number = n + 1;
-            self.emit_progress("Opening picked files…".into(), n as u64, total);
+            self.emit_progress_items("Opening picked files…".into(), n as u64, total);
             let mut file = match self.providers.picker.open_content_read(&uri) {
                 Ok(file) => file,
                 Err(mut error) => {
@@ -2020,7 +2054,7 @@ impl AppService {
                 origin: Some(uri),
             });
         }
-        self.emit_progress("Opening picked files…".into(), total, total);
+        self.emit_progress_items("Opening picked files…".into(), total, total);
         plan
     }
 
@@ -2462,6 +2496,7 @@ impl importer::Hooks for ServiceHooks<'_> {
                 done,
                 total,
                 cancellable: true,
+                unit: ProgressUnit::Bytes,
             });
         }
     }

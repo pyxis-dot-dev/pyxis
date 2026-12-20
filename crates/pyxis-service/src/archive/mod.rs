@@ -15,6 +15,7 @@
 //!   and immediate cancellation on Cancel or vault Lock.
 
 pub mod guard;
+pub mod progress;
 pub mod rar_codec;
 pub mod reader;
 pub mod scratch;
@@ -26,6 +27,7 @@ use self::guard::{
     ArchiveLimits, CopyAbort, ExtractBudget, clean_archive_filename, copy_bounded,
     sanitize_member_path,
 };
+use self::progress::ByteProgress;
 use self::reader::VaultEntryReader;
 use self::scratch::ArchiveScratch;
 use self::sink::VaultEntryWriter;
@@ -205,8 +207,7 @@ pub struct SourceItem {
 }
 
 /// Shared extraction sink used by all three codecs.
-pub struct ExtractContext<'a> {
-    service: &'a AppService,
+pub struct ExtractContext {
     session: Arc<Session>,
     dest_root: String,
     conflict_mode: ConflictMode,
@@ -220,17 +221,17 @@ pub struct ExtractContext<'a> {
     pub failed: Vec<ArchiveIssue>,
     total_items: usize,
     done_items: usize,
+    progress: Arc<ByteProgress>,
 }
 
-impl<'a> ExtractContext<'a> {
+impl ExtractContext {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        service: &'a AppService,
         session: Arc<Session>,
         dest_root: String,
         conflict_mode: ConflictMode,
         limits: ArchiveLimits,
-        compressed_read: Arc<AtomicU64>,
+        progress: Arc<ByteProgress>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, AppError> {
         let listed = session.container_list()?;
@@ -251,14 +252,13 @@ impl<'a> ExtractContext<'a> {
         }
         let closed = Arc::clone(&session.closed);
         Ok(Self {
-            service,
             session,
             dest_root,
             conflict_mode,
             budget: ExtractBudget {
                 limits,
                 total_extracted: 0,
-                compressed_read,
+                compressed_read: progress.counter(),
                 cancel,
                 closed,
             },
@@ -271,6 +271,7 @@ impl<'a> ExtractContext<'a> {
             failed: Vec::new(),
             total_items: 0,
             done_items: 0,
+            progress,
         })
     }
 
@@ -290,20 +291,19 @@ impl<'a> ExtractContext<'a> {
         Arc::clone(&self.budget.closed)
     }
 
+    /// Progress itself is the archive bytes read (see [`ByteProgress`]);
+    /// the label counts members.
     pub fn set_total_items(&mut self, total: usize) {
         self.total_items = total;
-        self.service
-            .emit_progress(format!("Extracting (0/{total})…"), 0, total.max(1) as u64);
+        self.progress.set_label(format!("Extracting (0/{total})…"));
     }
 
     pub fn advance_progress(&mut self) {
         self.done_items += 1;
-        let total = self.total_items.max(self.done_items).max(1);
-        self.service.emit_progress(
-            format!("Extracting ({}/{total})…", self.done_items),
-            self.done_items as u64,
-            total as u64,
-        );
+        let total = self.total_items.max(self.done_items);
+        self.progress
+            .set_label_quietly(format!("Extracting ({}/{total})…", self.done_items));
+        self.progress.tick();
     }
 
     pub fn check_active(&self) -> Result<(), AppError> {
@@ -504,6 +504,14 @@ impl<'a> ExtractContext<'a> {
                 replace: None,
             }),
         })
+    }
+}
+
+fn plural_files(n: usize) -> String {
+    if n == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{n} files")
     }
 }
 
@@ -801,7 +809,12 @@ impl AppService {
         let format = detect_entry_format(&session, &id, &name)?;
 
         let cancel = self.reset_cancel();
-        let compressed_read = Arc::new(AtomicU64::new(0));
+        let progress = ByteProgress::new(
+            Arc::clone(&self.providers.events),
+            "Extracting…".into(),
+            Arc::new(AtomicU64::new(0)),
+            size,
+        );
 
         // Compute extraction root folder (optionally creating an auto-numbered subfolder).
         let dest_root = if req.create_subfolder {
@@ -829,16 +842,16 @@ impl AppService {
             id,
             size,
             Arc::clone(&cancel),
-            Arc::clone(&compressed_read),
-        );
+            progress.counter(),
+        )
+        .with_progress(Arc::clone(&progress));
 
         let mut ctx = ExtractContext::new(
-            self,
             Arc::clone(&session),
             dest_root.clone(),
             req.conflict_mode,
             limits,
-            compressed_read,
+            Arc::clone(&progress),
             Arc::clone(&cancel),
         )?;
 
@@ -856,6 +869,7 @@ impl AppService {
         }));
 
         // Clear progress bar on finish/cancel/error.
+        progress.finish();
         self.emit_progress(String::new(), 0, 0);
 
         let outcome = match run {
@@ -949,53 +963,55 @@ impl AppService {
         )
         .with_create_dir(!self.is_pyxis_os());
 
-        self.emit_progress(
-            format!("Compressing (0/{})…", source_items.len()),
-            0,
-            source_items.len().max(1) as u64,
+        // Progress is the bytes read from the files being compressed (the
+        // RAR writer reads them only after every file is listed, so a file
+        // count would be full before any work is done).
+        let source_bytes = source_items
+            .iter()
+            .filter_map(|item| item.entry.map(|(_, size)| size))
+            .fold(0u64, u64::saturating_add);
+        let label = format!("Compressing {}…", plural_files(source_items.len()));
+        let progress = ByteProgress::new(
+            Arc::clone(&self.providers.events),
+            label.clone(),
+            Arc::new(AtomicU64::new(0)),
+            source_bytes,
         );
+        progress.set_label(label);
 
         let pw = req.password;
-        let run = catch_unwind(AssertUnwindSafe(|| {
-            let mut on_progress = |done: usize, total: usize| {
-                self.emit_progress(
-                    format!("Compressing ({done}/{total})…"),
-                    done as u64,
-                    total.max(1) as u64,
-                );
-            };
-            match req.format {
-                ArchiveFormat::Zip => zip_codec::create(
-                    &session,
-                    &source_items,
-                    req.level,
-                    pw.as_ref(),
-                    &cancel,
-                    &mut scratch,
-                    &mut on_progress,
-                ),
-                ArchiveFormat::SevenZ => sevenz_codec::create(
-                    &session,
-                    &source_items,
-                    req.level,
-                    pw.as_ref(),
-                    req.encrypt_headers,
-                    &cancel,
-                    &mut scratch,
-                    &mut on_progress,
-                ),
-                ArchiveFormat::Rar => rar_codec::create(
-                    &session,
-                    &source_items,
-                    req.level,
-                    pw.as_ref(),
-                    req.encrypt_headers,
-                    &cancel,
-                    &mut scratch,
-                    &mut on_progress,
-                ),
-            }
+        let run = catch_unwind(AssertUnwindSafe(|| match req.format {
+            ArchiveFormat::Zip => zip_codec::create(
+                &session,
+                &source_items,
+                req.level,
+                pw.as_ref(),
+                &cancel,
+                &mut scratch,
+                &progress,
+            ),
+            ArchiveFormat::SevenZ => sevenz_codec::create(
+                &session,
+                &source_items,
+                req.level,
+                pw.as_ref(),
+                req.encrypt_headers,
+                &cancel,
+                &mut scratch,
+                &progress,
+            ),
+            ArchiveFormat::Rar => rar_codec::create(
+                &session,
+                &source_items,
+                req.level,
+                pw.as_ref(),
+                req.encrypt_headers,
+                &cancel,
+                &mut scratch,
+                &progress,
+            ),
         }));
+        progress.finish();
 
         let outcome = match run {
             Ok(res) => res,
@@ -1044,7 +1060,8 @@ impl AppService {
             });
         }
 
-        self.emit_progress("Saving archive to vault…".into(), 1, 1);
+        // No byte count for this step: an open (moving) bar.
+        self.emit_progress("Saving archive to vault…".into(), 0, 0);
         let archive_size = scratch.len();
         scratch
             .rewind_for_read()
@@ -1153,6 +1170,128 @@ mod tests {
         b.write_to(&mut out, &rars::WriterResources::new(256 << 20), None)
             .unwrap();
         out.into_inner()
+    }
+
+    #[derive(Default)]
+    struct RecordProgress(std::sync::Mutex<Vec<crate::Progress>>);
+
+    impl crate::providers::EventSink for RecordProgress {
+        fn progress(&self, progress: crate::Progress) {
+            self.0.lock().unwrap().push(progress);
+        }
+    }
+
+    /// Extraction progress counts bytes of the archive read, never members:
+    /// the UI shows sizes and a speed for it ("2 B of 3 B · 1 B/s" when it
+    /// counted members).
+    #[test]
+    fn extraction_progress_is_archive_bytes() {
+        let cfg = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let events = Arc::new(RecordProgress::default());
+        let providers = HostProviders {
+            paths: Arc::new(StaticPathsProvider {
+                config_dir: Some(cfg.path().to_path_buf()),
+                data_dir: Some(cfg.path().to_path_buf()),
+            }),
+            events: events.clone(),
+            ..HostProviders::default()
+        };
+        let svc = AppService::new(providers);
+        let (_h, key, lock, container) = pyxis_core::container::Container::create_for_tests(
+            vault.path(),
+            b"archive-test-pass",
+            pyxis_core::vault::Algorithm::DEFAULT,
+            4096,
+            64,
+        )
+        .unwrap();
+        let session = Arc::new(Session::new(
+            vault.path().to_path_buf(),
+            key,
+            lock,
+            container,
+        ));
+        session.set_auto_grow(true);
+        *crate::guard(&svc.session) = Some(session);
+        let zip = zip_bytes(&[
+            ("a.bin", &patterned(200 * 1024, 1)),
+            ("b.bin", &patterned(200 * 1024, 2)),
+        ]);
+        let archive_len = zip.len() as u64;
+        let id = add_bytes(&svc, "two.zip", &zip);
+        events.0.lock().unwrap().clear();
+
+        let res = extract(&svc, id, "Out").unwrap();
+        assert_eq!(res.extracted_files, 2);
+
+        let sent = events.0.lock().unwrap().clone();
+        let (last, updates) = sent.split_last().expect("progress was reported");
+        assert!(
+            last.label.is_empty() && last.total == 0,
+            "ends by hiding the bar"
+        );
+        assert!(!updates.is_empty());
+        for p in updates {
+            assert_eq!(p.unit, crate::ProgressUnit::Bytes, "{}", p.label);
+            assert_eq!(p.total, archive_len, "{}", p.label);
+            assert!(p.done <= p.total);
+            assert!(p.label.starts_with("Extracting ("), "{}", p.label);
+        }
+    }
+
+    /// A solid RAR5 that uses its whole dictionary needs the decoder to
+    /// hold about two windows at once. With the decoder capped at the
+    /// dictionary limit itself, WinRAR's default 32 MiB dictionary failed on
+    /// Android ("codec workspace limit exceeded"); a dictionary up to the
+    /// limit must extract.
+    #[test]
+    fn rar_with_a_dictionary_at_the_limit_extracts() {
+        let (_cfg, _vault, svc) = unlocked_service();
+        svc.current_session().unwrap().set_auto_grow(true);
+        let dict: u64 = 8 * 1024 * 1024;
+        let mut seed: u64 = 11;
+        let member: Vec<u8> = (0..(dict as usize) * 5 / 4)
+            .map(|i| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                if i % 1024 < 256 {
+                    (seed >> 56) as u8
+                } else {
+                    b'a' + ((i / 1024) % 7) as u8
+                }
+            })
+            .collect();
+        let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50)
+            .dictionary_size(Some(dict))
+            .solid(true)
+            .compression_level(Some(1));
+        for name in ["one.bin", "two.bin"] {
+            b.add_bytes(name.as_bytes().to_vec(), member.clone(), None, None)
+                .unwrap();
+        }
+        let mut out = Cursor::new(Vec::new());
+        b.write_to(&mut out, &rars::WriterResources::new(256 << 20), None)
+            .unwrap();
+        let archive = add_bytes(&svc, "solid.rar", &out.into_inner());
+        let limits = ArchiveLimits {
+            max_decoder_mem_kib: (dict / 1024) as usize,
+            ..ArchiveLimits::default()
+        };
+        let res = svc
+            .extract_archive_with_limits(
+                ExtractRequest {
+                    entry_id: archive,
+                    dest_folder: "Out".into(),
+                    create_subfolder: false,
+                    password: None,
+                    conflict_mode: ConflictMode::KeepBoth,
+                    delete_archive: false,
+                },
+                limits,
+            )
+            .unwrap();
+        assert_eq!(res.extracted_files, 2);
+        assert_eq!(read_by_name(&svc, "Out/two.bin"), member);
     }
 
     fn add_bytes(svc: &AppService, name: &str, data: &[u8]) -> String {

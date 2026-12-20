@@ -2151,6 +2151,10 @@ sealed class PyxisEvent with _$PyxisEvent {
     required BigInt done,
     required BigInt total,
     required bool cancellable,
+
+    /// True when `done`/`total` count bytes (the UI then shows sizes
+    /// and a speed); false for counts of files or pages.
+    required bool bytes,
   }) = PyxisEvent_Progress;
   const factory PyxisEvent.windowHidden() = PyxisEvent_WindowHidden;
   const factory PyxisEvent.lockedInBackground() = PyxisEvent_LockedInBackground;

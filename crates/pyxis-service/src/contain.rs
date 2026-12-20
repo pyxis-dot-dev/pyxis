@@ -853,7 +853,7 @@ impl AppService {
         let result = self.with_session(|session| {
             let mut progress = |done: u32, total: u32| {
                 if !session.closed.load(Ordering::SeqCst) {
-                    self.emit_progress(
+                    self.emit_progress_items(
                         format!("Checking… {done}/{total}"),
                         u64::from(done),
                         u64::from(total.max(1)),
@@ -946,7 +946,7 @@ impl AppService {
             }
             let mut progress = |done: u32, total: u32| {
                 if !session.closed.load(Ordering::SeqCst) {
-                    self.emit_progress(
+                    self.emit_progress_items(
                         format!("Recovering… {done}/{total}"),
                         u64::from(done),
                         u64::from(total.max(1)),
@@ -1093,7 +1093,7 @@ impl AppService {
         .map_err(AppError::of)?;
 
         let mut progress = |done: u32, total: u32| {
-            self.emit_progress(
+            self.emit_progress_items(
                 format!("Recovering… {done}/{total}"),
                 u64::from(done),
                 u64::from(total.max(1)),

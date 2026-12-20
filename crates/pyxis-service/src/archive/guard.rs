@@ -42,7 +42,9 @@ pub const MAX_CREATE_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub const MAX_CREATE_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Decoder dictionary memory cap in KiB (64 MiB Android / 256 MiB desktop).
+/// Decoder dictionary memory cap in KiB (64 MiB Android / 256 MiB desktop):
+/// the largest RAR5 dictionary and 7z decoder memory allowed. The RAR
+/// decoder itself may use about twice this (see `rar_codec`).
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub const MAX_DECODER_MEM_KIB: usize = 64 * 1024;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

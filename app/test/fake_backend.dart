@@ -754,6 +754,7 @@ class FakePyxisBackend implements PyxisBackend {
         done: BigInt.from(3),
         total: BigInt.from(3),
         cancellable: true,
+        bytes: false,
       ),
     );
     await Future<void>.delayed(Duration.zero);

@@ -263,6 +263,7 @@ void main() {
           done: BigInt.one,
           total: BigInt.two,
           cancellable: true,
+          bytes: false,
         ),
       );
       await tester.pump();
@@ -273,6 +274,7 @@ void main() {
           done: BigInt.zero,
           total: BigInt.zero,
           cancellable: true,
+          bytes: true,
         ),
       );
       await tester.pump();

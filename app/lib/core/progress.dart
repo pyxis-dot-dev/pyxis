@@ -77,12 +77,29 @@ String formatTimeLeft(Duration d) {
 
 /// The line under a progress bar: "1.20 GB of 100 GB (1%) · 95.0 MB/s ·
 /// about 17 min left". Null when the operation has no size (an open bar).
-String? describeProgress(int done, int total, double? bytesPerSecond) {
+///
+/// With [bytes] false, `done`/`total` count items (files, pages) that the
+/// label already names ("Checking… 3/120"), so the line is only the
+/// percentage and the time left: "2% · about 2 min left".
+String? describeProgress(
+  int done,
+  int total,
+  double? perSecond, {
+  bool bytes = true,
+}) {
   if (total <= 0) return null;
   final d = done.clamp(0, total);
   final percent = (d * 100 ~/ total);
+  final rate = perSecond;
+  if (!bytes) {
+    final parts = ['$percent%'];
+    if (rate != null && rate > 0 && d < total) {
+      final left = (total - d) / rate;
+      parts.add(formatTimeLeft(Duration(seconds: left.ceil())));
+    }
+    return parts.join(' · ');
+  }
   final parts = ['${formatSize(d)} of ${formatSize(total)} ($percent%)'];
-  final rate = bytesPerSecond;
   if (rate != null) {
     if (rate >= 1) {
       parts.add('${formatSize(rate.round())}/s');

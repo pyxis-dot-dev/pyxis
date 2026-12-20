@@ -2,7 +2,6 @@
 
 use crate::dto::PyxisEvent;
 use crate::frb_generated::StreamSink;
-use pyxis_service::Progress;
 use pyxis_service::errors::AppError;
 use pyxis_service::panel::DropNotice;
 use pyxis_service::providers::{EventSink, HostProviders, PlatformPathsProvider};
@@ -10,6 +9,7 @@ use pyxis_service::providers::{EventSink, HostProviders, PlatformPathsProvider};
 use pyxis_service::providers::{FilePickerProvider, NoopShareProvider, PickedEntry};
 #[cfg(target_os = "ios")]
 use pyxis_service::providers::{NoopFilePicker, NoopShareProvider};
+use pyxis_service::{Progress, ProgressUnit};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -48,6 +48,7 @@ impl EventSink for FfiEventSink {
             done: progress.done,
             total: progress.total,
             cancellable: progress.cancellable,
+            bytes: progress.unit == ProgressUnit::Bytes,
         });
     }
 

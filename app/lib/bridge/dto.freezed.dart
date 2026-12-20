@@ -420,10 +420,10 @@ return sharedWaiting(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable)?  progress,TResult Function()?  windowHidden,TResult Function()?  lockedInBackground,TResult Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult Function( BigInt count)?  sharedWaiting,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)?  progress,TResult Function()?  windowHidden,TResult Function()?  lockedInBackground,TResult Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult Function( BigInt count)?  sharedWaiting,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case PyxisEvent_Progress() when progress != null:
-return progress(_that.label,_that.done,_that.total,_that.cancellable);case PyxisEvent_WindowHidden() when windowHidden != null:
+return progress(_that.label,_that.done,_that.total,_that.cancellable,_that.bytes);case PyxisEvent_WindowHidden() when windowHidden != null:
 return windowHidden();case PyxisEvent_LockedInBackground() when lockedInBackground != null:
 return lockedInBackground();case PyxisEvent_FileDrop() when fileDrop != null:
 return fileDrop(_that.phase,_that.count,_that.accepted);case PyxisEvent_SharedWaiting() when sharedWaiting != null:
@@ -445,10 +445,10 @@ return sharedWaiting(_that.count);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable)  progress,required TResult Function()  windowHidden,required TResult Function()  lockedInBackground,required TResult Function( String phase,  BigInt count,  bool accepted)  fileDrop,required TResult Function( BigInt count)  sharedWaiting,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)  progress,required TResult Function()  windowHidden,required TResult Function()  lockedInBackground,required TResult Function( String phase,  BigInt count,  bool accepted)  fileDrop,required TResult Function( BigInt count)  sharedWaiting,}) {final _that = this;
 switch (_that) {
 case PyxisEvent_Progress():
-return progress(_that.label,_that.done,_that.total,_that.cancellable);case PyxisEvent_WindowHidden():
+return progress(_that.label,_that.done,_that.total,_that.cancellable,_that.bytes);case PyxisEvent_WindowHidden():
 return windowHidden();case PyxisEvent_LockedInBackground():
 return lockedInBackground();case PyxisEvent_FileDrop():
 return fileDrop(_that.phase,_that.count,_that.accepted);case PyxisEvent_SharedWaiting():
@@ -466,10 +466,10 @@ return sharedWaiting(_that.count);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String label,  BigInt done,  BigInt total,  bool cancellable)?  progress,TResult? Function()?  windowHidden,TResult? Function()?  lockedInBackground,TResult? Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult? Function( BigInt count)?  sharedWaiting,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)?  progress,TResult? Function()?  windowHidden,TResult? Function()?  lockedInBackground,TResult? Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult? Function( BigInt count)?  sharedWaiting,}) {final _that = this;
 switch (_that) {
 case PyxisEvent_Progress() when progress != null:
-return progress(_that.label,_that.done,_that.total,_that.cancellable);case PyxisEvent_WindowHidden() when windowHidden != null:
+return progress(_that.label,_that.done,_that.total,_that.cancellable,_that.bytes);case PyxisEvent_WindowHidden() when windowHidden != null:
 return windowHidden();case PyxisEvent_LockedInBackground() when lockedInBackground != null:
 return lockedInBackground();case PyxisEvent_FileDrop() when fileDrop != null:
 return fileDrop(_that.phase,_that.count,_that.accepted);case PyxisEvent_SharedWaiting() when sharedWaiting != null:
@@ -485,13 +485,16 @@ return sharedWaiting(_that.count);case _:
 
 
 class PyxisEvent_Progress extends PyxisEvent {
-  const PyxisEvent_Progress({required this.label, required this.done, required this.total, required this.cancellable}): super._();
+  const PyxisEvent_Progress({required this.label, required this.done, required this.total, required this.cancellable, required this.bytes}): super._();
   
 
  final  String label;
  final  BigInt done;
  final  BigInt total;
  final  bool cancellable;
+/// True when `done`/`total` count bytes (the UI then shows sizes
+/// and a speed); false for counts of files or pages.
+ final  bool bytes;
 
 /// Create a copy of PyxisEvent
 /// with the given fields replaced by the non-null parameter values.
@@ -503,16 +506,16 @@ $PyxisEvent_ProgressCopyWith<PyxisEvent_Progress> get copyWith => _$PyxisEvent_P
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_Progress&&(identical(other.label, label) || other.label == label)&&(identical(other.done, done) || other.done == done)&&(identical(other.total, total) || other.total == total)&&(identical(other.cancellable, cancellable) || other.cancellable == cancellable));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_Progress&&(identical(other.label, label) || other.label == label)&&(identical(other.done, done) || other.done == done)&&(identical(other.total, total) || other.total == total)&&(identical(other.cancellable, cancellable) || other.cancellable == cancellable)&&(identical(other.bytes, bytes) || other.bytes == bytes));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,label,done,total,cancellable);
+int get hashCode => Object.hash(runtimeType,label,done,total,cancellable,bytes);
 
 @override
 String toString() {
-  return 'PyxisEvent.progress(label: $label, done: $done, total: $total, cancellable: $cancellable)';
+  return 'PyxisEvent.progress(label: $label, done: $done, total: $total, cancellable: $cancellable, bytes: $bytes)';
 }
 
 
@@ -523,7 +526,7 @@ abstract mixin class $PyxisEvent_ProgressCopyWith<$Res> implements $PyxisEventCo
   factory $PyxisEvent_ProgressCopyWith(PyxisEvent_Progress value, $Res Function(PyxisEvent_Progress) _then) = _$PyxisEvent_ProgressCopyWithImpl;
 @useResult
 $Res call({
- String label, BigInt done, BigInt total, bool cancellable
+ String label, BigInt done, BigInt total, bool cancellable, bool bytes
 });
 
 
@@ -540,12 +543,13 @@ class _$PyxisEvent_ProgressCopyWithImpl<$Res>
 
 /// Create a copy of PyxisEvent
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? label = null,Object? done = null,Object? total = null,Object? cancellable = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? label = null,Object? done = null,Object? total = null,Object? cancellable = null,Object? bytes = null,}) {
   return _then(PyxisEvent_Progress(
 label: null == label ? _self.label : label // ignore: cast_nullable_to_non_nullable
 as String,done: null == done ? _self.done : done // ignore: cast_nullable_to_non_nullable
 as BigInt,total: null == total ? _self.total : total // ignore: cast_nullable_to_non_nullable
 as BigInt,cancellable: null == cancellable ? _self.cancellable : cancellable // ignore: cast_nullable_to_non_nullable
+as bool,bytes: null == bytes ? _self.bytes : bytes // ignore: cast_nullable_to_non_nullable
 as bool,
   ));
 }
