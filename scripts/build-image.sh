@@ -3,7 +3,9 @@
 #
 # 1. Build pyxis-sysd (release, locked dependencies).
 # 2. Get the Flutter UI bundle: PYXIS_UI_BUNDLE=<dir>, else `flutter build
-#    linux --release`, else fail (unless --without-ui).
+#    linux --release --dart-define=PYXIS_OS=true` into build/pyxisos-ui/bundle
+#    (the desktop bundle in app/build/ is left as it was), else fail (unless
+#    --without-ui).
 # 3. Stage both into build/pyxisos-root/, which mkosi.conf copies into the image
 #    through ExtraTrees=. A plain `mkosi build` without this script fails,
 #    because the staging tree does not exist: an image without the stack is
@@ -77,15 +79,44 @@ if [ "${with_ui}" -eq 1 ]; then
         if ! command -v "${flutter}" >/dev/null 2>&1; then
             log "flutter (${flutter}) is not found and PYXIS_UI_BUNDLE is not set."
             log "Set FLUTTER=<path to flutter/bin/flutter>,"
-            log "Set PYXIS_UI_BUNDLE=<path to build/linux/x64/release/bundle>,"
+            log "Set PYXIS_UI_BUNDLE=<a kiosk bundle, such as build/pyxisos-ui/bundle>,"
             log "or pass --without-ui for a sysd-only development image."
             exit 1
         fi
-        log "building the Flutter UI (release)"
+        # Flutter always writes to app/build/linux/x64/release/bundle, which is
+        # also the desktop app's bundle (README, build-appimage.sh). Park the
+        # desktop bundle while the kiosk one is built, move the kiosk bundle
+        # to build/pyxisos-ui/bundle, and put the desktop bundle back, so a
+        # desktop run or AppImage never picks up the kiosk build.
+        flutter_out="${repo}/app/build/linux/x64/release/bundle"
+        parked="${repo}/build/.desktop-bundle-parked"
+        bundle="${repo}/build/pyxisos-ui/bundle"
+        unpark_desktop_bundle() {
+            if [ -e "${parked}" ]; then
+                rm -rf -- "${flutter_out}"
+                mv -- "${parked}" "${flutter_out}"
+            fi
+        }
+        # A parked bundle left by a killed run is the desktop one: restore it
+        # (whatever sits in its place is a partial kiosk build).
+        if [ -e "${parked}" ]; then
+            log "restoring the desktop bundle parked by an interrupted run"
+            unpark_desktop_bundle
+        fi
+        if [ -e "${flutter_out}" ]; then
+            mv -- "${flutter_out}" "${parked}"
+        fi
+        trap unpark_desktop_bundle EXIT
+        log "building the Flutter UI (release, pyxisOS kiosk)"
         # PYXIS_OS=true: the kiosk build (talks to pyxis-sysd, shows the
         # LAW-04.5 not-verified notice; F5 removes plaintext export there).
         (cd -- "${repo}/app" && "${flutter}" build linux --release --dart-define=PYXIS_OS=true)
-        bundle="${repo}/app/build/linux/x64/release/bundle"
+        rm -rf -- "${bundle}"
+        install -d -m 0755 "$(dirname -- "${bundle}")"
+        mv -- "${flutter_out}" "${bundle}"
+        unpark_desktop_bundle
+        trap - EXIT
+        log "kiosk UI bundle: ${bundle}"
     fi
     if [ ! -x "${bundle}/pyxis" ] || [ ! -d "${bundle}/lib" ] || [ ! -d "${bundle}/data" ]; then
         log "${bundle} is not a Flutter Linux bundle (needs pyxis, lib/, data/)"

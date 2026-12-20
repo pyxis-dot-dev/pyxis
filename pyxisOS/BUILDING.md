@@ -87,7 +87,7 @@ scripts/build-image.sh --force
 What the script does:
 
 1. Builds `pyxis-sysd` (release, `--locked`).
-2. Builds the Flutter UI with `--dart-define=PYXIS_OS=true`, or takes a ready bundle from `PYXIS_UI_BUNDLE`, which must have been built with that flag.
+2. Builds the Flutter UI with `--dart-define=PYXIS_OS=true` into `build/pyxisos-ui/bundle`, or takes a ready bundle from `PYXIS_UI_BUNDLE`, which must have been built with that flag. Flutter itself writes to `app/build/linux/x64/release/bundle`, so the script parks the desktop bundle there during the build and puts it back afterwards: building the image never turns your desktop app into the kiosk.
 3. Stages both into `build/pyxisos-root/`, which `mkosi.conf` copies into the image. A bare `mkosi build` fails without this tree, so an image without the kiosk stack is never built by accident.
 4. Downloads the Microsoft-signed shim 16.1 and MokManager (a Fedora build) into `build/cache/`, checks them against pinned SHA-256 sums, and stages them with the DER certificate `ENROLL-pyxisOS-key.cer`.
 5. Runs mkosi, which builds the root, the verity tree and the UKI, signs the UKI, signs the PCR 11 policy, and writes `mkosi/image.raw`.
@@ -102,7 +102,7 @@ What the script does:
 | Variable | Meaning |
 | :--- | :--- |
 | `FLUTTER` | Path to the `flutter` binary (default: `flutter` on `PATH`) |
-| `PYXIS_UI_BUNDLE` | A prebuilt Flutter Linux bundle (`build/linux/x64/release/bundle`) |
+| `PYXIS_UI_BUNDLE` | A prebuilt kiosk Flutter Linux bundle, such as `build/pyxisos-ui/bundle` from an earlier run |
 | `PYXIS_MKOSI_WORKSPACE` | mkosi's workspace directory, on a local disk with room for the full root tree |
 
 Outputs in `mkosi/`: `image.raw` (the disk image), `image.efi` (the UKI), `image.vmlinuz`, `image.initrd`.

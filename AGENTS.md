@@ -80,7 +80,7 @@ scripts/build-image.sh --force
 scripts/verify-qemu.py
 ```
 
-- Set `PYXIS_MKOSI_WORKSPACE` to a local directory outside the repo (~8–12 GB free) if `~/.cache/mkosi` is short on space or on a shared filesystem. Pass `PYXIS_UI_BUNDLE` (built with `--dart-define=PYXIS_OS=true`) to skip rebuilding Flutter when only OS files changed.
+- Set `PYXIS_MKOSI_WORKSPACE` to a local directory outside the repo (~8–12 GB free) if `~/.cache/mkosi` is short on space or on a shared filesystem. Pass `PYXIS_UI_BUNDLE` (built with `--dart-define=PYXIS_OS=true`; the script leaves its own at `build/pyxisos-ui/bundle`) to skip rebuilding Flutter when only OS files changed.
 - `scripts/verify-qemu.py` needs `target/release/pyxis` (`cargo build --release -p pyxis-cli`) on the host. Use `scripts/verify-qemu.py --self-test` for parser-only checks.
 - Gate test 8 (Secure Boot) needs `virt-fw-vars` from `virt-firmware` (`pacman -S virt-firmware`, or `python3 -m venv build/cache/virt-firmware && build/cache/virt-firmware/bin/pip install virt-firmware`).
 
