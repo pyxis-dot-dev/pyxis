@@ -205,10 +205,10 @@ its purpose, one that others can read: the sync service, and whoever gets into t
   stays. With `vault.pxc`, one copy of the folder shows only the last one. (A sync service sees the
   history of both.)
 * **About how large each save was.** A save adds packs of 1, 2, 4, 8 or 16 MiB. A small change is always
-  1 MiB: an edited note, a rename, a tag and a deletion look the same. A new photo of 3 MB is 4 MiB, and a
-  video of 1 GiB is about 65 packs. So the statement above that the size of single files is hidden **does not
-  hold here**: someone who sees that a save added about 700 MiB can conclude that one large file, or many
-  at once, went in.
+  1 MiB: an edited note, a rename, a tag and a deletion look the same. A new photo of 3 MB is 4 MiB, then 1 MiB
+  for its preview, and a video of 1 GiB is about 65 packs. So the statement above that the size of single files
+  is hidden **does not hold here**: someone who sees that a save added about 700 MiB can conclude that one
+  large file, or many at once, went in.
 * **What was read.** A sync app that downloads files on demand tells its service which packs were opened.
 
 **Hidden by the padding** (on by default, off with `--no-padding`): how much of the vault is in use. All
@@ -231,8 +231,10 @@ Without padding, the size shows about how much was ever added.
 encrypted, until a later version of Pyxis cleans up; a sync service may keep it longer still. Someone with the
 password and such a copy can read it.
 
-**No `rekey` yet.** If an old password leaked together with a copy of `vault.pxh`, recover the vault into a new
-one (`pyxis recover`), which gets a master key of its own, and delete the old one.
+**A new master key means a new vault.** If an old password leaked together with a copy of `vault.pxh`, copy the
+vault into a new one (`pyxis convert <vault> <new-vault> --to synced`, or **With a new master key…** in the app)
+and delete the old one. There is no `rekey` in place. It would upload everything again just the same, and the
+folder would have files with both keys until all devices are done.
 
 A conflict copy of `vault.pxh`, which is the only file that changes, comes from a password change on two
 devices. Both open the vault, each with its own password.
@@ -562,7 +564,8 @@ Code: `crates/pyxis-core/src/wipe.rs`, `crates/pyxis-service/src/importer.rs`.
 * *Only if the vault still has them.* Before each original goes (on Android: once, just before the other
   app is asked to delete them), `vault.pxc` on the disk must still be the version the files went into. If
   a sync app replaced it meanwhile, the remaining originals are kept. In a vault for a synced folder, the
-  files in `packs/` that hold the copy must still be there.
+  files in `packs/` that hold the copy must still be there, and so must the saved state that lists it
+  (its root, and the packs with its index).
 * *Nothing on Cancel.* Cancel (or Lock) during the import wipes nothing. Cancel during the wipe phase
   stops between two files; a file being wiped is always finished, never left half-overwritten.
 * *Per file* (`wipe_file`): `lstat`; refuse symlinks, folders, devices/pipes, files whose size,

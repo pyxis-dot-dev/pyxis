@@ -296,7 +296,9 @@ Open the `.iso` from the vault. Nothing is extracted; the video is decrypted in 
 - **Degraded vaults & recovery (`recover`):** If one of the two superblock copies is damaged, Pyxis
   opens the vault **read-only** ("Degraded"). Export your files or run `pyxis recover <vault>
   <new-vault>` (add `--include-partial` on the CLI to salvage intact prefixes of partially damaged
-  files) or **Recover to new container…** in **Vault Info & Maintenance** / the Unlock screen.
+  files) or **Recover to new container…** in **Vault Info & Maintenance** / the Unlock screen. The new
+  vault opens with the password alone. If the old one needs a keyfile, turn that on again in the
+  new vault's settings.
 - A [vault for a synced folder](#vaults-for-a-synced-folder) has no reserved capacity, so there is
   nothing to grow or compact. **Check** and **Recover** work as above.
 
@@ -316,10 +318,11 @@ Open the `.iso` from the vault. Nothing is extracted; the video is decrypted in 
     **Change password** with **Also replace master key (Rekey)** checked (or run **Rekey vault…** /
     `pyxis passwd` followed by `pyxis rekey`). Snapshots copied *before* the rekey remain readable
     with their old header and password.
-  - A [vault for a synced folder](#vaults-for-a-synced-folder) cannot be rekeyed yet. Recover it into
-    a new vault instead (`pyxis recover <vault> <new-vault>`, or **Recover into a new vault** in **Vault Info
-    & Maintenance**; that works for an intact vault too). The new one gets a master key of its own.
-    Then delete the old one.
+  - A [vault for a synced folder](#vaults-for-a-synced-folder) gets a new master key as a copy: choose
+    **With a new master key…** in **Vault Info & Maintenance**, or run
+    `pyxis convert <vault> <new-vault> --to synced`. Password and keyfile stay the same. Check the new
+    vault, then delete the old one. (All of it would have to be uploaded again anyway, and this way no
+    device mixes files with the old and the new key.)
 
 ### Optional Keyfile Second Factor (2FA) & Printable Recovery Key
 
@@ -351,7 +354,7 @@ the global `--keyfile <PATH>` flag for vaults using Keyfile 2FA:
 | :--- | :--- |
 | `pyxis create <dir> [--keyfile <path>] [--algorithm xchacha20poly1305\|aes256gcm] [--strength low\|balanced\|high\|paranoid] [--pages N] [--page-size B]` | Create a new container vault (optionally with Keyfile 2FA) |
 | `pyxis create <dir> --synced [--no-padding] ...` | Create a vault for a synced folder; without padding, its size shows how much is in it |
-| `pyxis convert <vault> <new-vault> --to synced\|single [--no-padding]` | Copy everything into a new vault with the other layout; `<vault>` is not changed |
+| `pyxis convert <vault> <new-vault> --to synced\|single [--no-padding]` | Copy everything into a new vault with a new master key, for a synced folder or with a single file; `<vault>` is not changed |
 | `pyxis info <vault>` | Show public header metadata, Keyfile 2FA & Recovery Key status, and capacity (no password, no lock) |
 | `pyxis keyfile generate <out>` | Generate a fresh 64-byte random keyfile (mode `0600` on Unix) |
 | `pyxis recovery create <vault>` | Add or rotate an optional 256-bit Printable Recovery Key (Header v3 Slot `2`) |
@@ -367,7 +370,7 @@ the global `--keyfile <PATH>` flag for vaults using Keyfile 2FA:
 | `pyxis rm <vault> <path> [-r]` | Delete a file or folder (`-r` required for folders; no undo) |
 | `pyxis tag <add\|remove\|list\|rename\|delete> <vault> ...` | Manage encrypted vault tags |
 | `pyxis passwd <vault> [--strength ...]` | Fast header-only password / Argon2 strength change |
-| `pyxis rekey <vault>` | Rotate master key and re-encrypt all pages |
+| `pyxis rekey <vault>` | Rotate master key and re-encrypt all pages (for a synced folder: `convert … --to synced`) |
 | `pyxis grow <vault> (--by SIZE \| --to SIZE \| --to-pages N)` | Grow reserved container capacity |
 | `pyxis compact <vault>` | Pack live pages forward and shrink container |
 | `pyxis merge <vault> [--dry-run]` | In a vault for a synced folder: bring together what several devices saved at the same time |
@@ -424,13 +427,17 @@ Yes, a vault is an ordinary folder. If you do so regularly, use a
 
 In an ordinary vault, everything is in one large file. Each change makes a sync app upload much or all of
 it again. A vault for a synced folder is many files that never change once they are written, so a sync app
-uploads only what is new: 1 MiB for an edited note or a new name, 4 MiB for a photo of 3 MB.
+uploads only what is new: 1 MiB for an edited note or a new name, about 5 MiB for a photo of 3 MB with
+its preview.
 
 - **Make one:** tick **For a synced folder** when you create a vault (`pyxis create <dir> --synced`). For
   a vault you have, choose **Copy into a new vault…** in **Vault Info & Maintenance**
   (`pyxis convert <vault> <new-vault> --to synced`). The new vault has the same password, keyfile and
-  files, but no recovery key. The old one stays as it is: check the new one, then delete the old one
-  yourself. The same way leads back to an ordinary vault.
+  files, but a new master key and no recovery key. The old one stays as it is: check the new one, then
+  delete the old one yourself. The same way leads back to an ordinary vault. Pyxis makes no copy while
+  something is still missing or not merged, because you would delete it with the old vault.
+- **If another device saves in the old folder after that**, choose **Merge another copy…** in the new vault
+  and pick the old folder. Its changes are taken over.
 - **Two devices can save at the same time.** The sync app has no conflict to solve, and nothing is lost.
   Pyxis says so when you unlock the vault. Choose **Merge…** (or run `pyxis merge <vault>`) to bring the
   changes together, by the same rules as for a conflict copy (below). Until then you see the changes of
@@ -440,12 +447,14 @@ uploads only what is new: 1 MiB for an edited note or a new name, 4 MiB for a ph
   again. Pyxis sees what arrives only when it unlocks the vault. If the sync app is done and something is
   still missing, look in its trash or version history for files in `packs/` and `roots/`.
 - **It only grows for now.** Every save adds at least 1 MiB, and old and deleted data stays in the folder.
-  A later version will clean up. Until then, `pyxis recover <vault> <new-vault>` makes a new vault with
+  A later version will clean up. Until then, a copy (`pyxis convert <vault> <new-vault> --to synced`) has
   only what is in use.
 - **Hide how full it is** (on by default) adds random data, so that the size of the folder says little
   about how much is in it. That takes up to a third more space, and at least 8 MiB. Now and then one save
   uploads more, when the vault reaches its next size. What others can see anyway is in
   [THREAT_MODEL.md](THREAT_MODEL.md) §2.
+- **To move the vault to another folder**, let the sync finish on all devices first. What arrives later
+  stays in the old folder.
 - **Never delete or rename files in `packs/` and `roots/`**, and let the sync app sync all of the folder. An
   app that keeps files "online only" must download them before Pyxis can read them.
 - **To go back to a backup**, restore it into a new folder. In the old folder, the newer files win.
@@ -468,7 +477,9 @@ button). Pyxis first shows what would change, and changes nothing until you choo
 - **A copy saved by an older Pyxis**, one that cannot merge yet, does not say which files were
   deleted. Files that only one copy has are then kept and listed; the app lets you delete them right
   there. So update Pyxis on all devices first.
-- **Another vault folder** can be merged too. If it has another password, Pyxis asks for it. A folder
+- **Another vault folder** can be merged too. If it has another password, Pyxis asks for it. If it is one for
+  a synced folder where several devices saved at the same time, Pyxis takes the state that would open there
+  and says that it is not complete: unlock that vault and merge there first. A folder
   that is this vault from before a rekey merges like a conflict copy. Files from a vault that has
   nothing to do with this one are only added, and nothing is deleted. On Android, the app offers only
   copies in or next to the vault's folder that have the same key.

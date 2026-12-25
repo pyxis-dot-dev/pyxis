@@ -551,7 +551,14 @@ fn plain_delete_keeps_everything_if_the_vault_file_was_replaced() {
 }
 
 #[test]
-fn originals_are_kept_if_the_data_was_removed_from_a_synced_vault() {
+fn originals_are_kept_if_a_synced_vault_is_not_all_there() {
+    use pyxis_core::container::{PACKS_DIR, ROOTS_DIR};
+    for gone in [PACKS_DIR, ROOTS_DIR] {
+        originals_are_kept_without(gone);
+    }
+}
+
+fn originals_are_kept_without(folder: &str) {
     let s = setup_in(&[("a.jpg", b"aaa")], |vault| {
         let alg = Algorithm::DEFAULT;
         Container::create_packs_for_tests(vault, b"testpass1", alg, 1024, true).unwrap()
@@ -560,7 +567,7 @@ fn originals_are_kept_if_the_data_was_removed_from_a_synced_vault() {
     let items = origin_items(&s, &mut hooks);
     let imported = import_into_session(&s.session, &items, After::Delete, &mut hooks);
     assert_eq!((imported.added, imported.candidates.len()), (1, 1));
-    fs::remove_dir_all(s.vault.join(pyxis_core::container::PACKS_DIR)).unwrap();
+    fs::remove_dir_all(s.vault.join(folder)).unwrap();
     let (mut p, left_before) = (provider(&hooks), left(&s));
     let candidates = &imported.candidates;
     let report = delete_originals(&s.session, candidates, 1, false, &mut p, &mut hooks);

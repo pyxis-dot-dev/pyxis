@@ -114,25 +114,29 @@ impl AppService {
         })
     }
 
-    /// Copies everything in the open vault into a new one at `dest` with the
-    /// other layout: for a synced folder, or with a single file. The open
-    /// vault is not changed. The new one opens with the same `password` and
-    /// keyfile, but has a new master key and no recovery key. Nothing is made
-    /// if anything in the vault can't be read.
+    /// Copies everything in the open vault into a new one at `dest` with this
+    /// layout. The open vault is not changed. The new one opens with the same
+    /// `password` and keyfile, but has a new master key and no recovery key.
+    /// That is also how a vault for a synced folder gets a new master key.
+    ///
+    /// Nothing is made if anything in the vault can't be read, is still being
+    /// synced, or was saved by another device and not merged yet.
     pub fn convert_vault(
         &self,
         dest: String,
         password: Zeroizing<String>,
-        hide_used: bool,
+        layout: Layout,
     ) -> Result<(), AppError> {
         self.ensure_not_rekeying()?;
         let session = self.current_session().ok_or_else(AppError::locked)?;
-        let layout = if session.is_synced() {
-            Layout::SingleFile
-        } else {
+        if layout != Layout::SingleFile {
             self.check_synced_allowed()?;
-            Layout::Packs { hide_used }
-        };
+        } else if !session.is_synced() {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "This vault has a single file already. For a new master key, use Rekey.",
+            ));
+        }
         let dest = PathBuf::from(dest);
         self.check_vault_location(&dest)?;
         let digest = session.current_keyfile_digest();

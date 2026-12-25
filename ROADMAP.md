@@ -412,17 +412,19 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   - Each save adds new files and never changes an old one ([docs/FORMAT.md](docs/FORMAT.md) §4.5). So a
     sync app uploads only what is new, and two devices never get a conflict over the same file.
   - Measured on a vault with 750 MiB of files: a sync app uploads **1 MiB** for an edited note, a rename or
-    a deleted photo, and 4 MiB for a new photo of 3 MB. The same changes to a `vault.pxc` of 1 GiB
-    upload 12 to 23 MiB if the app sends only changed blocks of 4 MiB, and 1 GiB if it sends whole files.
+    a deleted photo, and about 5 MiB for a new photo of 3 MB with its preview. The same changes to a
+    `vault.pxc` of 1 GiB upload 12 to 23 MiB if the app sends only changed blocks of 4 MiB, and 1 GiB if
+    it sends whole files.
   - A folder that is only partly synced opens at a state that was saved, or not at all (Vault Law 17 in
     [LAWS.md](LAWS.md)), and Pyxis says that something is still missing.
   - Padding hides how full the vault is. That is on by default, and adds one larger upload now and then.
   - What several devices saved at the same time is merged by the rule above, with `pyxis merge` or in the
     app, without copying any data.
-  - `pyxis convert` and **Copy into a new vault…** in the app copy a vault from one layout to the other.
+  - `pyxis convert` and **Copy into a new vault…** in the app copy a vault from one layout to the other, or
+    into one of the same kind with a new master key.
   - Rewritable shards of 16–32 MiB, which were planned here first, did not pass a simulation: most
     vaults that were half synced or changed on two devices could not be read any more.
-  - Not yet: rekey, and pyxisOS, which refuses these vaults with a message.
+  - Not yet on pyxisOS, which refuses these vaults with a message.
 - ⬜ **Automatic merge and cleanup:** merge on opening what several devices saved, put small packs
   together, and delete old ones after a grace period. Until then, a vault for a synced folder only grows.
 
@@ -498,9 +500,9 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   (`pyxis merge`); nothing is merged by itself. Not tested with real sync clients, on Windows, or on
   Android.
 - **Vaults for a synced folder are new and experimental.** Nothing in them is deleted yet, so they grow
-  with every save (by 1 MiB or more) and keep the data of deleted files. They cannot be rekeyed; copying
-  into a new vault gives a new master key. Whoever sees the folder sees when each save was made and
-  about how much it added ([docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) §2).
+  with every save (by 1 MiB or more) and keep the data of deleted files. They get a new
+  master key only by copying them into a new vault. Whoever sees the folder sees when each save was made
+  and about how much it added ([docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) §2).
 - **Minimum password length is 8 characters** (no strength meter or dictionary check). Existing
   vaults with shorter passwords still open.
 - **"Delete originals" is best effort** on SSDs, CoW/journaling filesystems, snapshots, backups,

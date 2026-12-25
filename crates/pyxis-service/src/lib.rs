@@ -7,7 +7,7 @@
 //! keys never leave Rust memory: they live inside [`Session`] behind
 //! `Zeroizing` buffers and are wiped on Lock or drop.
 
-use pyxis_core::container::{Container, ContainerError};
+use pyxis_core::container::{Container, ContainerError, PACKS_DIR};
 use pyxis_core::problem::Problem;
 use pyxis_core::store::{self, HEADER_FILE};
 use pyxis_core::tags::{self, Tags};
@@ -923,9 +923,14 @@ pub fn vault_dir_of_header(file: &Path) -> Result<PathBuf, AppError> {
         .filter(|d| !d.as_os_str().is_empty())
         .ok_or_else(|| AppError::kind(Problem::NotAVault))?
         .to_path_buf();
-    // A vault for a synced folder has packs instead.
-    let is_synced = store::read_header(&dir).is_ok_and(|h| synced::is_synced(&h));
-    if !is_synced && !dir.join(store::CONTAINER_FILE).is_file() {
+    if !dir.join(store::CONTAINER_FILE).is_file() {
+        // A vault for a synced folder has packs instead.
+        let has_packs = dir.join(PACKS_DIR).is_dir();
+        match store::read_header(&dir) {
+            Ok(header) if synced::is_synced(&header) => return Ok(dir),
+            Err(e) if has_packs => return Err(AppError::of(e)),
+            _ => {}
+        }
         return Err(AppError::with(
             Problem::NotAVault,
             format!(

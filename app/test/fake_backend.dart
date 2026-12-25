@@ -349,8 +349,9 @@ class FakePyxisBackend implements PyxisBackend {
   /// What [createSyncedVault] was asked for: `hideUsed`.
   final List<bool> createSyncedCalls = [];
 
-  /// What [convertVault] was asked for: destination, password, `hideUsed`.
-  final List<(String, String, bool)> convertCalls = [];
+  /// What [convertVault] was asked for: destination, password, `toSynced`,
+  /// `hideUsed`.
+  final List<(String, String, bool, bool)> convertCalls = [];
 
   @override
   Future<void> createSyncedVault({
@@ -379,6 +380,7 @@ class FakePyxisBackend implements PyxisBackend {
   Future<void> convertVault({
     required String dest,
     required String password,
+    required bool toSynced,
     required bool hideUsed,
   }) async {
     if (nextError != null) {
@@ -386,7 +388,7 @@ class FakePyxisBackend implements PyxisBackend {
       nextError = null;
       throw err;
     }
-    convertCalls.add((dest, password, hideUsed));
+    convertCalls.add((dest, password, toSynced, hideUsed));
   }
 
   @override
@@ -882,6 +884,7 @@ class FakePyxisBackend implements PyxisBackend {
     partialRecovered: const [],
     lost: const [],
     partialSkipped: const [],
+    droppedKeyfile: false,
   );
 
   @override
@@ -945,6 +948,7 @@ class FakePyxisBackend implements PyxisBackend {
             partialRecovered: const [],
             lost: const [],
             partialSkipped: const [],
+            droppedKeyfile: false,
           );
     password = destPassword;
     readOnly = false;

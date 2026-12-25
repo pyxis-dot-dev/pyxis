@@ -520,6 +520,16 @@ impl Disk {
             Disk::Packs(packs) => packs.read_page(page_size, page),
         }
     }
+
+    /// Whether the file with this page is one that is opened anew next time.
+    /// A sync app may have put the complete one in the place of the one that
+    /// is open.
+    fn forget_handle(&self, page: &PageRef) -> bool {
+        match self {
+            Disk::File(_) => false,
+            Disk::Packs(packs) => packs.forget_handle(&page.instance),
+        }
+    }
 }
 
 const NO_SINGLE_FILE: ContainerError =
@@ -2779,6 +2789,8 @@ impl Container {
                     *status = BatchAddStatus::Added(id);
                     uncommitted.push(i);
                 }
+                // The files before it are gone as well.
+                Err(e) if self.has_lost_draft() => return Err(e),
                 Err(e) => {
                     give_back(&mut work_free, &data_pages);
                     if source.stopped() {
@@ -2896,7 +2908,7 @@ impl Container {
     /// [`ensure_capacity`](Self::ensure_capacity)), and returns the size to
     /// save it with.
     ///
-    /// If the vault is full and cannot grow, that is one without the stamps,
+    /// If `vault.pxc` is full and cannot grow, that is one without the stamps,
     /// if this is enough. A full vault must stay usable, above all for
     /// deleting files.
     fn reserve_size(
@@ -2912,7 +2924,7 @@ impl Container {
                 e @ (ContainerError::Full
                 | ContainerError::NeedsGrowth(_)
                 | ContainerError::NoDiskSpace),
-            ) => e,
+            ) if matches!(self.disk, Disk::File(_)) => e,
             // Nothing that less space would help with. Above all, nothing may
             // be written after another program replaced the file.
             Err(e) => return Err(e),
@@ -2971,7 +2983,7 @@ impl Container {
         new_index_pages: u32,
     ) -> bool {
         if let Disk::Packs(_) = self.disk {
-            return false;
+            return self.check_pack_room(n_alloc, new_index_pages).is_err();
         }
         let free_now = count_free(free_map, self.params.page_count);
         let pinned_free = self
@@ -3510,6 +3522,12 @@ impl Container {
         }
     }
 
+    /// Whether pages that were written for the change that is being made are
+    /// gone. It can't be saved then.
+    fn has_lost_draft(&self) -> bool {
+        matches!(&self.disk, Disk::Packs(packs) if packs.has_lost_draft())
+    }
+
     /// Every change starts here, before it writes anything.
     pub(crate) fn ensure_can_commit(&mut self) -> Result<(), ContainerError> {
         self.check_can_commit()?;
@@ -3560,9 +3578,8 @@ impl Container {
         new_index_pages: u32,
         extra_free: u32,
     ) -> bool {
-        // There is always room for another pack.
         if let Disk::Packs(_) = self.disk {
-            return false;
+            return self.check_pack_room(n_alloc, new_index_pages).is_err();
         }
         let free_now = count_free(&self.free, self.params.page_count);
         let allocable = free_now.saturating_sub(self.pinned_free_count());

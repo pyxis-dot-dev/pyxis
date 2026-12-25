@@ -1,9 +1,9 @@
 use super::*;
 use crate::merge::MergeDecision;
-use crate::providers::HostProviders;
+use crate::providers::{FilePickerProvider, HostProviders};
 use pyxis_core::container::{PACKS_DIR, pack_files};
 use pyxis_core::store::{CONTAINER_FILE, HEADER_FILE};
-use pyxis_core::vault::Algorithm;
+use pyxis_core::vault::{Algorithm, Layout};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -17,6 +17,31 @@ fn password() -> Zeroizing<String> {
 
 fn service() -> Arc<AppService> {
     AppService::new(HostProviders::default())
+}
+
+/// Picks this folder.
+struct Picks(PathBuf);
+
+impl FilePickerProvider for Picks {
+    fn pick_folder(&self, _title: Option<&str>) -> Result<Option<PathBuf>, AppError> {
+        Ok(Some(self.0.clone()))
+    }
+
+    fn pick_file(
+        &self,
+        _title: Option<&str>,
+        _filter_name: &str,
+        _extensions: &[&str],
+    ) -> Result<Option<PathBuf>, AppError> {
+        Ok(None)
+    }
+}
+
+fn that_picks(dir: &Path) -> HostProviders {
+    HostProviders {
+        picker: Arc::new(Picks(dir.to_path_buf())),
+        ..HostProviders::default()
+    }
 }
 
 /// A vault with small pages and a cheap password, unlocked.
@@ -97,10 +122,10 @@ fn a_synced_vault_is_made_and_unlocked_and_says_what_it_can() {
     assert_eq!(names(&svc), ["note.txt"], "still open after the refusals");
 }
 
-#[test]
-fn what_another_device_saved_is_offered_and_merged() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (dir, laptop) = (tmp.path().join("Photos"), tmp.path().join("laptop"));
+/// A vault in the folder "Photos" to which "mine.txt" was added here and
+/// "theirs.txt" on the laptop.
+fn saved_on_two_devices(tmp: &Path) -> PathBuf {
+    let (dir, laptop) = (tmp.join("Photos"), tmp.join("laptop"));
     let svc = unlocked(&dir);
     add(&svc, "old.txt", b"on both");
     fs::create_dir(&laptop).unwrap();
@@ -111,7 +136,13 @@ fn what_another_device_saved_is_offered_and_merged() {
     add(&theirs, "theirs.txt", b"from there");
     theirs.lock();
     sync(&laptop, &dir);
+    dir
+}
 
+#[test]
+fn what_another_device_saved_is_offered_and_merged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = saved_on_two_devices(tmp.path());
     let svc = open(&dir);
     let status = svc.sync_status().unwrap().unwrap();
     assert_eq!((status.unread, status.others), (0, 1));
@@ -178,8 +209,13 @@ fn missing_data_is_reported_as_not_synced() {
     // Nothing is copied into a vault of the other kind and then missing.
     let dest = tmp.path().join("copy");
     let to = dest.display().to_string();
-    let refused = svc.convert_vault(to, password(), true).unwrap_err();
-    assert!(refused.message.contains("check it first"), "{refused:?}");
+    let refused = svc
+        .convert_vault(to, password(), Layout::SingleFile)
+        .unwrap_err();
+    assert!(
+        refused.message.contains("let the sync finish"),
+        "{refused:?}"
+    );
     assert!(!dest.exists());
 }
 
@@ -189,20 +225,103 @@ fn a_vault_is_copied_into_the_other_layout_and_back() {
     let dirs = ["synced", "single", "again"].map(|name| tmp.path().join(name));
     let mut svc = unlocked(&dirs[0]);
     add(&svc, "note.txt", b"text");
-    for (n, dest) in dirs[1..].iter().enumerate() {
+    let shown = Layout::Packs { hide_used: false };
+    for (dest, layout) in dirs[1..].iter().zip([Layout::SingleFile, shown]) {
         let to = dest.display().to_string();
         let typo = Zeroizing::new("synced-test-pasa".into());
-        let refused = svc.convert_vault(to.clone(), typo, true).unwrap_err();
+        let refused = svc.convert_vault(to.clone(), typo, layout).unwrap_err();
         assert_eq!(refused.code, "wrong-password");
         assert!(!dest.exists());
-        svc.convert_vault(to, password(), false).unwrap();
+        svc.convert_vault(to, password(), layout).unwrap();
         assert_eq!(names(&svc), ["note.txt"], "the open vault stays open");
         svc.lock();
         svc = open(dest);
         assert_eq!(names(&svc), ["note.txt"]);
         let synced = svc.vault_details().unwrap().synced;
-        assert_eq!(synced.map(|s| s.hide_used), [None, Some(false)][n]);
+        let hide_used = synced.map(|s| Layout::Packs {
+            hide_used: s.hide_used,
+        });
+        assert_eq!(hide_used.unwrap_or(Layout::SingleFile), layout);
     }
+}
+
+/// A copy with a new master key, for when the old one may be known to others.
+#[test]
+fn a_synced_vault_gets_a_new_master_key_as_a_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = saved_on_two_devices(tmp.path());
+    let new = tmp.path().join("new");
+    let to = new.display().to_string();
+    let layout = Layout::Packs { hide_used: true };
+    let svc = open(&dir);
+    let refused = svc.convert_vault(to.clone(), password(), layout);
+    let refused = refused.unwrap_err();
+    assert!(refused.message.contains("merge what other devices saved"));
+    let other = svc.merge_copies().unwrap().remove(0);
+    svc.open_merge(&other.path, None).unwrap();
+    svc.run_merge(&MergeDecision::default(), false).unwrap();
+    svc.convert_vault(to, password(), layout).unwrap();
+    svc.lock();
+
+    // A device saves in the old folder later on.
+    let late = open(&dir);
+    add(&late, "late.txt", b"late");
+    late.lock();
+    let svc = AppService::new(that_picks(&dir));
+    svc.set_pending_folder(new).unwrap();
+    svc.unlock(password()).unwrap();
+    assert_eq!(names(&svc), ["mine.txt", "old.txt", "theirs.txt"]);
+    let copy = svc.pick_merge_folder().unwrap().unwrap();
+    assert!(copy.needs_password, "it has another key");
+    let preview = svc.open_merge(&copy.path, Some(password())).unwrap();
+    assert!(preview.same_vault && preview.complete);
+    assert_eq!(preview.added, ["late.txt"]);
+
+    // A single file has a rekey of its own.
+    let single = tmp.path().join("single").display().to_string();
+    let to = tmp.path().join("other").display().to_string();
+    svc.convert_vault(single.clone(), password(), Layout::SingleFile)
+        .unwrap();
+    svc.lock();
+    let svc = open(Path::new(&single));
+    let refused = svc.convert_vault(to, password(), Layout::SingleFile);
+    assert!(refused.unwrap_err().message.contains("use Rekey"));
+}
+
+#[test]
+fn a_recovered_vault_says_what_it_does_not_have() {
+    let tmp = tempfile::tempdir().unwrap();
+    let recover = |svc: &AppService, dir: &Path, to: &str| {
+        let to = tmp.path().join(to);
+        fs::create_dir(&to).unwrap();
+        let (from, to) = (dir.display().to_string(), to.display().to_string());
+        svc.recover_container_into_dir(from, to, password(), password(), false)
+            .unwrap()
+    };
+    let dir = saved_on_two_devices(tmp.path());
+    let report = recover(&service(), &dir, "recovered");
+    assert_eq!(report.recovered.len(), 2);
+    assert_eq!(report.sync.unwrap().others, 1);
+    assert!(!report.dropped_keyfile);
+
+    let (dir, keyfile) = (tmp.path().join("two factors"), tmp.path().join("my.key"));
+    fs::create_dir(&dir).unwrap();
+    fs::write(&keyfile, [7; 64]).unwrap();
+    let svc = service();
+    svc.set_pending_folder(dir.clone()).unwrap();
+    svc.set_pending_keyfile_path(keyfile.clone()).unwrap();
+    svc.create_synced_vault(password(), None, Some("low".into()), true)
+        .unwrap();
+    svc.lock();
+    assert!(store::read_header(&dir).unwrap().requires_keyfile());
+    let svc = service();
+    svc.set_pending_keyfile_path(keyfile).unwrap();
+    let report = recover(&svc, &dir, "one factor");
+    assert!(report.dropped_keyfile);
+    let sync = report.sync.unwrap();
+    assert_eq!((sync.unread, sync.others, sync.missing.len()), (0, 0, 0));
+    let new = store::read_header(&tmp.path().join("one factor")).unwrap();
+    assert!(!new.requires_keyfile());
 }
 
 #[test]
@@ -210,7 +329,7 @@ fn pyxis_os_refuses_the_layout_and_says_why() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("Photos");
     unlocked(&dir).lock();
-    let os = AppService::new_with_pyxis_os(HostProviders::default(), true, None);
+    let os = AppService::new_with_pyxis_os(that_picks(&dir), true, None);
     let is_refusal = |result: Result<(), AppError>| {
         let e = result.unwrap_err();
         assert_eq!(e.code, "not-on-this-device");
@@ -236,5 +355,8 @@ fn pyxis_os_refuses_the_layout_and_says_why() {
     os.create_vault(password(), None, Some("low".into()), Some(1024), Some(16))
         .unwrap();
     let to = tmp.path().join("copy").display().to_string();
-    is_refusal(os.convert_vault(to, password(), true));
+    let layout = Layout::Packs { hide_used: true };
+    is_refusal(os.convert_vault(to, password(), layout));
+    // Nor can one be merged into it.
+    is_refusal(os.pick_merge_folder().map(drop));
 }

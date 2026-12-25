@@ -244,11 +244,13 @@ abstract class PyxisBackend {
   /// one for a synced folder.
   Future<FfiSyncStatus?> syncStatus();
 
-  /// Copies everything into a new vault at [dest] with the other layout: for
-  /// a synced folder, or with a single file. The open vault stays as it is.
+  /// Copies everything into a new vault at [dest]: for a synced folder, or
+  /// with a single file. The open vault stays as it is, and the new one has
+  /// another master key.
   Future<void> convertVault({
     required String dest,
     required String password,
+    required bool toSynced,
     required bool hideUsed,
   });
 
@@ -610,10 +612,12 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<void> convertVault({
     required String dest,
     required String password,
+    required bool toSynced,
     required bool hideUsed,
   }) => _handle.convertVault(
     dest: dest,
     password: password,
+    toSynced: toSynced,
     hideUsed: hideUsed,
   );
   @override

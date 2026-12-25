@@ -832,6 +832,14 @@ fn synced_vault_merges_what_two_devices_saved() {
     assert!(!report.contains("slot"), "{report}");
     assert!(report.contains("not completely"), "{report}");
 
+    let recovered = tmp.join("recovered");
+    let out = ok(&["recover", s(&vault), s(&recovered)], PW);
+    assert!(out.contains("1 state(s) that other devices"), "{out}");
+    let new = tmp.join("new");
+    let new_key = ["convert", s(&vault), s(&new), "--to", "synced"];
+    let refused = stderr_of(&new_key);
+    assert!(refused.contains("merge what other devices"), "{refused}");
+
     let out = ok(&["merge", s(&vault), "--dry-run"], PW);
     assert!(out.contains("New (1):"), "{out}");
     assert!(ok(&["list", s(&vault)], PW).contains("2 file(s)"));
@@ -839,6 +847,9 @@ fn synced_vault_merges_what_two_devices_saved() {
     assert!(ok(&["merge", s(&vault)], PW).contains("nothing to merge"));
     assert!(ok(&["list", s(&vault)], PW).contains("3 file(s)"));
     assert!(ok(&["check", s(&vault)], PW).contains("completely"));
+    ok(&new_key, PW);
+    assert!(ok(&["list", s(&new)], PW).contains("3 file(s)"));
+    assert!(stderr_of(&["rekey", s(&vault)]).contains("Copy it into a new vault"));
 
     // The laptop gets the merged state, but not all of the data.
     sync_folder(&vault, &laptop);
@@ -897,6 +908,7 @@ fn convert_makes_a_new_vault_with_the_other_layout() {
     let to_single = ["convert", s(&back), s(&no), "--to", "single"];
     let same = stderr_of(&to_single);
     assert!(same.contains("has that layout already"), "{same}");
+    assert!(same.contains("pyxis rekey"), "{same}");
     let wrong = [&to_single[..], &["--no-padding"]].concat();
     assert!(stderr_of(&wrong).contains("only goes with"));
     let _ = fs::remove_dir_all(&tmp);

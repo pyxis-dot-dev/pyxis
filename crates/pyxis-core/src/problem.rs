@@ -609,6 +609,12 @@ pub fn explain(err: &(dyn Error + 'static)) -> Explained {
                  rekey, so the vault was not rekeyed.",
                 e.to_string(),
             ),
+            RekeyError::SyncedVault => Explained::with_message(
+                Problem::InvalidInput,
+                "A vault for a synced folder can't get a new master key in place. Copy it into a \
+                 new vault instead: the copy has a new master key.",
+                e.to_string(),
+            ),
             #[cfg(test)]
             RekeyError::SimulatedCrash => Explained::new(Problem::Other, e.to_string()),
         };
@@ -791,6 +797,7 @@ mod tests {
         assert_eq!(code_of(ContainerError::Cancelled), "cancelled");
         assert_eq!(code_of(RekeyError::NoDiskSpace), "disk-full");
         assert_eq!(code_of(RekeyError::UncertainState), "damaged");
+        assert_eq!(code_of(RekeyError::SyncedVault), "invalid-input");
     }
 
     #[test]

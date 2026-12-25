@@ -2140,6 +2140,13 @@ class FfiSalvageView {
   final List<FfiIssueView> lost;
   final List<FfiPartialView> partialSkipped;
 
+  /// What the source did not have in one state, if it is a vault for a
+  /// synced folder. The new vault has nothing of the rest.
+  final FfiSyncStatus? syncStatus;
+
+  /// The source needs a keyfile. The new vault does not.
+  final bool droppedKeyfile;
+
   const FfiSalvageView({
     required this.dest,
     required this.usedOlderGeneration,
@@ -2148,6 +2155,8 @@ class FfiSalvageView {
     required this.partialRecovered,
     required this.lost,
     required this.partialSkipped,
+    this.syncStatus,
+    required this.droppedKeyfile,
   });
 
   @override
@@ -2158,7 +2167,9 @@ class FfiSalvageView {
       recovered.hashCode ^
       partialRecovered.hashCode ^
       lost.hashCode ^
-      partialSkipped.hashCode;
+      partialSkipped.hashCode ^
+      syncStatus.hashCode ^
+      droppedKeyfile.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2171,7 +2182,9 @@ class FfiSalvageView {
           recovered == other.recovered &&
           partialRecovered == other.partialRecovered &&
           lost == other.lost &&
-          partialSkipped == other.partialSkipped;
+          partialSkipped == other.partialSkipped &&
+          syncStatus == other.syncStatus &&
+          droppedKeyfile == other.droppedKeyfile;
 }
 
 class FfiSaveProblem {

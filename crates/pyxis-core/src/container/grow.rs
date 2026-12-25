@@ -415,8 +415,7 @@ impl Container {
         extra_free: u32,
     ) -> Result<(), ContainerError> {
         if let Disk::Packs(_) = self.disk {
-            let bytes = u64::from(n_alloc) * u64::from(self.params.page_size);
-            return check_disk_space(&self.dir, bytes);
+            return self.check_pack_room(n_alloc, new_index_pages);
         }
         let Some(plan) = self.growth_needed(n_alloc, new_index_pages, extra_free)? else {
             return Ok(());

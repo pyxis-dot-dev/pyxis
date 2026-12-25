@@ -145,7 +145,64 @@ void main() {
     );
     await tap(tester, find.byKey(const Key('convert-run')));
     expect(find.byKey(const Key('convert-done')), findsOneWidget);
-    expect(backend.convertCalls.single, ('/tmp/recovered', _password, true));
+    final call = backend.convertCalls.single;
+    expect(call, ('/tmp/recovered', _password, false, true));
+  });
+
+  testWidgets('a synced vault gets a new master key as a copy', (tester) async {
+    final (backend, app) = await unlocked(tester, sync: _status());
+    await show(tester, ContainerScreen(app: app));
+    await tap(tester, find.byKey(const Key('open-new-key')));
+    expect(find.text('Copy With a New Master Key'), findsOneWidget);
+    expect(find.byKey(const Key('hide-used')), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('convert-password')),
+      _password,
+    );
+    await tap(tester, find.byKey(const Key('convert-run')));
+    final call = backend.convertCalls.single;
+    expect(call, ('/tmp/recovered', _password, true, true));
+    expect(find.textContaining('new master key and no'), findsOneWidget);
+  });
+
+  testWidgets('a move is only made after a word about the sync app', (
+    tester,
+  ) async {
+    final (backend, app) = await start(tester, platform: 'android');
+    backend.mobileVaultList = const [
+      FfiVaultEntry(name: 'Photos', place: 'Device storage'),
+    ];
+    await app.refreshMobileVaults();
+    await show(tester, StartScreen(controller: app));
+    for (final choice in ['Cancel', 'Choose folder…']) {
+      await tap(tester, find.byTooltip('Move vault…'));
+      expect(find.textContaining('stays in the old folder'), findsOneWidget);
+      await tap(tester, find.text(choice));
+      expect(app.statusBanner != null, choice != 'Cancel');
+    }
+  });
+
+  test('a recovery says what the new vault does not have', () {
+    FfiSalvageView report({FfiSyncStatus? sync, bool keyfile = false}) =>
+        FfiSalvageView(
+          dest: '/new',
+          usedOlderGeneration: false,
+          recovered: const [],
+          partialRecovered: const [],
+          lost: const [],
+          partialSkipped: const [],
+          syncStatus: sync,
+          droppedKeyfile: keyfile,
+        );
+    expect(notRecovered(report()), isEmpty);
+    expect(notRecovered(report(sync: _status())), isEmpty);
+    final notes = notRecovered(
+      report(sync: _status(others: 1, unread: 2), keyfile: true),
+    );
+    expect(notes, hasLength(3));
+    expect(notes[0], contains('what other devices saved'));
+    expect(notes[1], contains('2 saved changes'));
+    expect(notes[2], contains('without the keyfile'));
   });
 
   testWidgets('a copy for a synced folder on Android has a name', (
@@ -166,8 +223,9 @@ void main() {
       'Synced',
     );
     await tap(tester, find.byKey(const Key('convert-run')));
-    final (dest, _, hideUsed) = backend.convertCalls.single;
+    final (dest, _, toSynced, hideUsed) = backend.convertCalls.single;
     expect(dest, contains('Synced'));
+    expect(toSynced, isTrue);
     expect(hideUsed, isFalse);
   });
 
@@ -197,7 +255,7 @@ void main() {
       expect(find.text('Also replace master key (Rekey)'), rekey);
       expect(find.text('Rekey vault…'), rekey);
       expect(
-        find.textContaining("can't get a new master key yet"),
+        find.textContaining('an old copy of this vault, copy the vault'),
         sync == null ? findsNothing : findsOneWidget,
       );
     }
@@ -298,6 +356,7 @@ void main() {
         await app.convertVault(
           dest: single,
           password: _password,
+          toSynced: false,
           hideUsed: true,
         );
         await app.lock();

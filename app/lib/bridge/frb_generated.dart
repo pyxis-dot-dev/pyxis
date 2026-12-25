@@ -155,6 +155,7 @@ abstract class RustLibApi extends BaseApi {
     required PyxisHandle that,
     required String dest,
     required String password,
+    required bool toSynced,
     required bool hideUsed,
   });
 
@@ -1211,6 +1212,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required PyxisHandle that,
     required String dest,
     required String password,
+    required bool toSynced,
     required bool hideUsed,
   }) {
     return handler.executeNormal(
@@ -1223,6 +1225,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_String(dest, serializer);
           sse_encode_String(password, serializer);
+          sse_encode_bool(toSynced, serializer);
           sse_encode_bool(hideUsed, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
@@ -1236,7 +1239,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_ffi_error,
         ),
         constMeta: kCrateApiPyxisHandleConvertVaultConstMeta,
-        argValues: [that, dest, password, hideUsed],
+        argValues: [that, dest, password, toSynced, hideUsed],
         apiImpl: this,
       ),
     );
@@ -1245,7 +1248,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiPyxisHandleConvertVaultConstMeta =>
       const TaskConstMeta(
         debugName: "PyxisHandle_convert_vault",
-        argNames: ["that", "dest", "password", "hideUsed"],
+        argNames: ["that", "dest", "password", "toSynced", "hideUsed"],
       );
 
   @override
@@ -6215,8 +6218,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiSalvageView dco_decode_ffi_salvage_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return FfiSalvageView(
       dest: dco_decode_String(arr[0]),
       usedOlderGeneration: dco_decode_bool(arr[1]),
@@ -6225,6 +6228,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       partialRecovered: dco_decode_list_ffi_partial_view(arr[4]),
       lost: dco_decode_list_ffi_issue_view(arr[5]),
       partialSkipped: dco_decode_list_ffi_partial_view(arr[6]),
+      syncStatus: dco_decode_opt_box_autoadd_ffi_sync_status(arr[7]),
+      droppedKeyfile: dco_decode_bool(arr[8]),
     );
   }
 
@@ -8303,6 +8308,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_partialRecovered = sse_decode_list_ffi_partial_view(deserializer);
     var var_lost = sse_decode_list_ffi_issue_view(deserializer);
     var var_partialSkipped = sse_decode_list_ffi_partial_view(deserializer);
+    var var_syncStatus = sse_decode_opt_box_autoadd_ffi_sync_status(
+      deserializer,
+    );
+    var var_droppedKeyfile = sse_decode_bool(deserializer);
     return FfiSalvageView(
       dest: var_dest,
       usedOlderGeneration: var_usedOlderGeneration,
@@ -8311,6 +8320,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       partialRecovered: var_partialRecovered,
       lost: var_lost,
       partialSkipped: var_partialSkipped,
+      syncStatus: var_syncStatus,
+      droppedKeyfile: var_droppedKeyfile,
     );
   }
 
@@ -10569,6 +10580,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_list_ffi_partial_view(self.partialRecovered, serializer);
     sse_encode_list_ffi_issue_view(self.lost, serializer);
     sse_encode_list_ffi_partial_view(self.partialSkipped, serializer);
+    sse_encode_opt_box_autoadd_ffi_sync_status(self.syncStatus, serializer);
+    sse_encode_bool(self.droppedKeyfile, serializer);
   }
 
   @protected
@@ -11665,18 +11678,20 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
   Future<FfiCompactionPlan?> containerCompactionPlan() => RustLib.instance.api
       .crateApiPyxisHandleContainerCompactionPlan(that: this);
 
-  /// Copies everything in the open vault into a new one at `dest` with the
-  /// other layout: for a synced folder (`hide_used`: padded), or with a
-  /// single file. Same password and keyfile, no recovery key. The open vault
-  /// is not changed.
+  /// Copies everything in the open vault into a new one at `dest`: for a
+  /// synced folder (`hide_used`: padded), or with a single file. Same
+  /// password and keyfile, a new master key, no recovery key. The open
+  /// vault is not changed.
   Future<void> convertVault({
     required String dest,
     required String password,
+    required bool toSynced,
     required bool hideUsed,
   }) => RustLib.instance.api.crateApiPyxisHandleConvertVault(
     that: this,
     dest: dest,
     password: password,
+    toSynced: toSynced,
     hideUsed: hideUsed,
   );
 

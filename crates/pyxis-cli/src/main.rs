@@ -855,11 +855,23 @@ fn change_password(pw: &mut Passwords, dir: &Path, strength: Option<Strength>) -
         "Note: your files are encrypted with the vault's master key; the password only \
          locks that key. Copies of vault.pxh made before this change (backups, sync \
          history) still open with the old password, as expected. If your old password \
-         may have been exposed, also run `pyxis rekey {}`: it makes a new master \
+         may have been exposed, {}: that makes a new master \
          key, so an old vault.pxh + old password can't open the vault's files any more.",
-        dir.display()
+        new_key_advice(dir, &header)
     );
     Ok(())
+}
+
+/// How to give this vault a new master key.
+fn new_key_advice(dir: &Path, header: &vault::Header) -> String {
+    let dir = dir.display();
+    match header.container().layout {
+        Layout::SingleFile => format!("run `pyxis rekey {dir}`"),
+        Layout::Packs { .. } => format!(
+            "copy it into a new vault with `pyxis convert {dir} <new-folder> --to synced` and \
+             delete the old one"
+        ),
+    }
 }
 
 fn rekey_vault(pw: &mut Passwords, dir: &Path) -> CliResult {
@@ -939,8 +951,9 @@ fn recovery_create(pw: &mut Passwords, dir: &Path) -> CliResult {
     println!("{}", *formatted);
     eprintln!(
         "Warning: shown ONCE only. Write or print this recovery key and store it physically \
-         (safe / deposit box). Never store it inside or next to the vault. Running `pyxis rekey` \
-         revokes this recovery key."
+         (safe / deposit box). Never store it inside or next to the vault. A new master key \
+         revokes it: {}.",
+        new_key_advice(dir, &unlocked.header)
     );
     Ok(())
 }
@@ -954,8 +967,8 @@ fn recovery_remove(pw: &mut Passwords, dir: &Path) -> CliResult {
     let new_header = vault::remove_recovery_slot(&unlocked.header, &unlocked.key)?;
     store::replace_header(dir, &unlocked.header, &new_header)?;
     println!(
-        "Recovery key removed from vault.pxh. Run `pyxis rekey {}` if an older header copy may exist.",
-        dir.display()
+        "Recovery key removed from vault.pxh. If an older copy of that file may exist, {}.",
+        new_key_advice(dir, &unlocked.header)
     );
     Ok(())
 }

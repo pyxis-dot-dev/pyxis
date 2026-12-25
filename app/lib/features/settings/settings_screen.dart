@@ -334,7 +334,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           }
         }
       } else if (mounted) {
-        setState(() => _message = kPasswordChanged.join('\n\n'));
+        setState(
+          () => _message = passwordChanged(_newMasterKey).join('\n\n'),
+        );
       }
       _curPassCtrl.clear();
       _newPassCtrl.clear();
@@ -346,13 +348,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  /// A vault for a synced folder can't get a new master key yet.
+  /// A vault for a synced folder gets a new master key as a copy.
   bool get _canRekey => widget.app.vaultInfo?.features.rekey ?? true;
 
   /// What makes old copies of the vault header useless.
   String get _newMasterKey => _canRekey
       ? 'run Rekey'
-      : 'recover the vault into a new one (Vault Info & Maintenance)';
+      : 'copy the vault into a new one with a new master key (Vault Info & '
+            'Maintenance) and delete the old one';
 
   Future<void> _runStandaloneRekey() async {
     final ctrl = TextEditingController();
@@ -919,9 +922,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       )
                     else
                       Text(
-                        "A vault for a synced folder can't get a new master "
-                        'key yet. If someone may have the old password and '
-                        'an old copy of this vault, $_newMasterKey.',
+                        'If someone may have the old password and an old '
+                        'copy of this vault, $_newMasterKey.',
                         style: TextStyle(color: p.muted, fontSize: 13),
                       ),
                     const SizedBox(height: 10),

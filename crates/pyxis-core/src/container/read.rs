@@ -18,9 +18,15 @@ pub(crate) struct PageSource<'a> {
 
 impl<'a> PageSource<'a> {
     fn open(&self, page: &PageRef, kind: u8) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
-        let env = self.disk.read_page(self.params.page_size, page)?;
-        let (loc, instance) = (page.index, &page.instance);
-        open_page(self.key, self.params, kind, loc, instance, &env)
+        let open = || {
+            let env = self.disk.read_page(self.params.page_size, page)?;
+            let (loc, instance) = (page.index, &page.instance);
+            open_page(self.key, self.params, kind, loc, instance, &env)
+        };
+        match open() {
+            Err(_) if self.disk.forget_handle(page) => open(),
+            result => result,
+        }
     }
 
     /// The bytes of the index on these pages.

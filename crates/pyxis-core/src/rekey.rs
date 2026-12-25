@@ -38,6 +38,9 @@ pub enum RekeyError {
     /// (see `container/guard.rs`). Its version was left in place; nothing
     /// was rekeyed.
     ChangedOnDisk,
+    /// A vault for a synced folder gets a new key as a copy
+    /// ([`Container::convert`](crate::container::Container::convert)).
+    SyncedVault,
     /// Only from tests: "the power went out here" (no cleanup runs).
     #[cfg(test)]
     SimulatedCrash,
@@ -61,6 +64,10 @@ impl fmt::Display for RekeyError {
             RekeyError::ChangedOnDisk => write!(
                 f,
                 "another program replaced the vault's files during the rekey; the vault was not rekeyed"
+            ),
+            RekeyError::SyncedVault => write!(
+                f,
+                "a vault for a synced folder cannot get a new encryption key in place; copy it into a new vault instead, the copy has a new key"
             ),
             #[cfg(test)]
             RekeyError::SimulatedCrash => write!(f, "simulated crash"),

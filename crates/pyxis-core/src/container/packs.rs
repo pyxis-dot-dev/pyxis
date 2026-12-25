@@ -100,6 +100,9 @@ struct Draft {
     filling: Option<Filling>,
     /// Those that are complete: (id, pages).
     written: Vec<(PackId, u32)>,
+    /// One could not be written. There may be files of which some pages were
+    /// in it, so nothing of all this may be saved.
+    is_lost: bool,
 }
 
 impl Draft {
@@ -153,13 +156,16 @@ impl Packs {
     /// well: it has the same files, and has seen the same changes. The next
     /// save replaces both.
     pub(super) fn absorb(&mut self, index: &mut LogicalIndex, other: &LogicalIndex) {
-        let known: HashSet<PackId> = index.packs.list.iter().map(|p| p.id).collect();
-        let new = (other.packs.list.iter()).filter(|p| {
-            // Padding that is not here may be deleted already.
-            let is_gone = p.state == PackState::Padding && !self.pack_path(&p.id).exists();
-            !known.contains(&p.id) && !is_gone
-        });
-        index.packs.list.extend(new.cloned());
+        let known = index.packs.numbers();
+        for pack in &other.packs.list {
+            if let Some(&at) = known.get(&pack.id) {
+                let state = &mut index.packs.list[at as usize].state;
+                *state = state.join(pack.state);
+            } else if pack.state != PackState::Padding || self.pack_path(&pack.id).exists() {
+                // Padding that is not here may be deleted already.
+                index.packs.list.push(pack.clone());
+            }
+        }
         index.packs.padded = index.packs.padded.max(other.packs.padded);
         (self.others).retain(|other| !other.is_replaced_by(&index.stamps.writers));
     }
@@ -194,6 +200,14 @@ impl Packs {
             ErrorKind::UnexpectedEof => ContainerError::NotHere,
             _ => e.into(),
         })
+    }
+
+    /// Whether the pack was open. The next read opens it anew.
+    pub(super) fn forget_handle(&self, id: &PackId) -> bool {
+        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = handles.len();
+        handles.retain(|(open, _)| open != id);
+        handles.len() < before
     }
 
     fn open_pack(&self, id: &PackId) -> Result<Arc<File>, ContainerError> {
@@ -271,9 +285,20 @@ impl Packs {
         key: &VaultKey,
         params: &ContainerParams,
     ) -> Result<(), ContainerError> {
-        let Some(mut pack) = self.draft.filling.take() else {
+        let Some(pack) = self.draft.filling.take() else {
             return Ok(());
         };
+        let written = self.fill_up_and_write(key, params, pack);
+        self.draft.is_lost |= written.is_err();
+        written
+    }
+
+    fn fill_up_and_write(
+        &mut self,
+        key: &VaultKey,
+        params: &ContainerParams,
+        mut pack: Filling,
+    ) -> Result<(), ContainerError> {
         let pages = pack_size_for(pack.pages);
         let start = pack.bytes.len();
         pack.bytes
@@ -313,7 +338,10 @@ impl Packs {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
-        store::write_file_atomic(&folder, name, bytes).map_err(super::grow::write_error)
+        store::write_file_atomic(&folder, name, bytes).map_err(super::grow::write_error)?;
+        #[cfg(test)]
+        tests::disk::fault::after_writing(&folder.join(name))?;
+        Ok(())
     }
 
     /// The id for a new pack. No file has it, and no other pack ever gets it:
@@ -333,6 +361,10 @@ impl Packs {
         for (id, _) in draft.written {
             self.delete_pack(&id);
         }
+    }
+
+    pub(super) fn has_lost_draft(&self) -> bool {
+        self.draft.is_lost
     }
 
     /// Leaves the packs that were written where they are: a root that lists
@@ -364,8 +396,7 @@ impl Packs {
     /// Whether the file is gone. If not, it is in nobody's way: without a
     /// root that lists it, it is not part of the vault.
     fn delete_pack(&self, id: &PackId) -> bool {
-        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
-        handles.retain(|(open, _)| open != id);
+        self.forget_handle(id);
         delete(&self.pack_path(id))
     }
 
@@ -471,6 +502,10 @@ impl Filling {
 
 /// Whether the file is gone.
 fn delete(path: &Path) -> bool {
+    #[cfg(test)]
+    if !tests::disk::fault::can_delete() {
+        return !path.exists();
+    }
     match fs::remove_file(path) {
         Ok(()) => true,
         Err(e) => e.kind() == ErrorKind::NotFound,

@@ -122,6 +122,34 @@ class _StartScreenState extends State<StartScreen> {
     }
   }
 
+  Future<void> _moveVault(FfiVaultEntry vault) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Move "${vault.name}"?'),
+        content: const Text(
+          'Pyxis copies the vault to the folder you choose next, then deletes '
+          'it here.\n\nIf a sync app keeps this folder, let it finish first, on '
+          'your other devices too: what arrives after the move stays in the '
+          'old folder.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Choose folder…'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await widget.controller.moveMobileVault(vault.path ?? vault.name);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
@@ -279,7 +307,7 @@ class _StartScreenState extends State<StartScreen> {
                                       tooltip: 'Move vault…',
                                       onPressed: c.busy
                                           ? null
-                                          : () => c.moveMobileVault(v.path ?? v.name),
+                                          : () => _moveVault(v),
                                     )
                                   : null,
                               onTap: c.busy

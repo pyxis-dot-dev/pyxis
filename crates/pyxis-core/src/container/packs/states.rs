@@ -242,7 +242,7 @@ pub(crate) fn read_states(
             Err(_) => states.unread += 1,
         }
     }
-    // A state always has a greater generation than those it replaced.
+    // A state mostly has a greater generation than those it replaced.
     roots.sort_by_key(|root| std::cmp::Reverse(root.rank()));
     for root in roots {
         let is_replaced = (states.current.iter())
@@ -251,7 +251,12 @@ pub(crate) fn read_states(
             continue;
         }
         match root.read_index(disk, key, params) {
-            Ok(index) => states.current.push(State { root, index }),
+            Ok(index) => {
+                // Not if they got into it through a copy of the vault with
+                // another layout.
+                (states.current).retain(|state| !state.root.is_replaced_by(&index.stamps.writers));
+                states.current.push(State { root, index });
+            }
             Err(e @ ContainerError::UnsupportedFormat(_)) => return Err(e),
             Err(_) => states.unread += 1,
         }
@@ -397,13 +402,15 @@ impl Packs {
         let needed: HashSet<PackId> = pages.iter().map(|p| p.instance).collect();
         for pack in index.packs.list.iter().filter(|p| needed.contains(&p.id)) {
             let len = u64::from(pack.pages) * u64::from(page_size);
-            match fs::symlink_metadata(self.pack_path(&pack.id)) {
-                Ok(meta) if meta.is_file() && meta.len() == len => {}
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                _ => return Err(ContainerError::NotHere),
-            }
+            check_file_here(&self.pack_path(&pack.id), len)?;
         }
         Ok(())
+    }
+
+    /// [`ContainerError::NotHere`] unless the root of the state that is open
+    /// is here.
+    pub(crate) fn check_root_here(&self) -> Result<(), ContainerError> {
+        check_file_here(&self.root_path(&self.root), u64::from(ROOT_LEN))
     }
 
     pub(super) fn write_root(
@@ -414,5 +421,13 @@ impl Packs {
     ) -> Result<(), ContainerError> {
         let bytes = root.seal(key, params)?;
         self.write_new(ROOTS_DIR, &file_name(&root.id, ROOT_ENDING), &bytes)
+    }
+}
+
+fn check_file_here(path: &Path, len: u64) -> Result<(), ContainerError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() == len => Ok(()),
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+        _ => Err(ContainerError::NotHere),
     }
 }

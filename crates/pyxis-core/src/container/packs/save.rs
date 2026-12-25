@@ -1,10 +1,11 @@
 //! Saving a state of a pack vault: its packs, then its root.
 
 use super::states::Root;
-use super::table::{ROW_LEN, TABLE_FIXED_LEN, extents};
+use super::table::{MAX_PAGES, ROW_LEN, TABLE_FIXED_LEN, extents};
 use super::{
     MAX_PACK_PAGES, MIN_PACK_PAGES, PackId, PackInfo, PackState, PackTable, Packs, pack_size_for,
 };
+use crate::container::grow::check_disk_space;
 use crate::container::stamps::{Dot, now};
 use crate::container::{
     Container, ContainerError, CrashAt, Disk, KIND_DATA, KIND_THUMB, LogicalIndex, MAX_INDEX_BYTES,
@@ -14,10 +15,19 @@ use crate::container::{
 use crate::store::{self, StoreError, VaultLock};
 use crate::vault::Layout;
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 
 /// Sizes of the whole vault are counted in these many pages.
 const UNIT: u32 = MIN_PACK_PAGES;
+/// The most that a reader accepts.
+const MAX_UNITS: u32 = MAX_PAGES as u32 / UNIT;
+/// No data and no padding is added to a vault with more than this. The rest
+/// is for saving other changes, above all deleted files.
+const MAX_UNITS_TO_FILL: u32 = MAX_UNITS - MAX_UNITS / 64;
+
+const TOO_LARGE: ContainerError = ContainerError::InvalidInput(
+    "a vault for a synced folder cannot get this large (1 TiB with all it hides and has replaced)",
+);
 
 /// What a save writes after the data.
 struct Plan {
@@ -40,7 +50,11 @@ impl Container {
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
-        let result = self.save_packs_inner(next, crash);
+        let result = if self.disk.packs()?.has_lost_draft() {
+            Err(io::Error::other("not everything that is to be saved could be written").into())
+        } else {
+            self.save_packs_inner(next, crash)
+        };
         self.disk.packs_mut()?.discard_draft();
         result
     }
@@ -144,9 +158,14 @@ impl Container {
             let entry = entry.clone();
             let mut new = entry.clone();
             new.pages_id = None;
+            // A thumbnail can be made again, so an unreadable one is left out.
+            let mut thumb_pages = entry.thumb_pages.as_slice();
+            if self.pages().thumbnail(&entry).is_err() {
+                (new.thumb_size, thumb_pages) = (0, &[]);
+            }
             let lists = [
-                (KIND_DATA, &entry.pages, &mut new.pages),
-                (KIND_THUMB, &entry.thumb_pages, &mut new.thumb_pages),
+                (KIND_DATA, entry.pages.as_slice(), &mut new.pages),
+                (KIND_THUMB, thumb_pages, &mut new.thumb_pages),
             ];
             for (kind, from, to) in lists {
                 to.clear();
@@ -163,6 +182,53 @@ impl Container {
         Ok(())
     }
 
+    /// Refuses a change before anything of it is written, if there is not
+    /// enough space for `n_alloc` more pages, `n_index` of them for the index:
+    /// [`ContainerError::NoDiskSpace`], or an error about the size of the
+    /// vault. What the change has written already counts as written.
+    pub(in crate::container) fn check_pack_room(
+        &self,
+        n_alloc: u32,
+        n_index: u32,
+    ) -> Result<(), ContainerError> {
+        let packs = self.disk.packs()?;
+        let units = |is_padding| -> u64 {
+            (self.index.packs.list.iter())
+                .filter(|p| (p.state == PackState::Padding) == is_padding)
+                .map(|p| u64::from(p.pages / UNIT))
+                .sum()
+        };
+        let drafts = packs.streams.values().chain([&packs.draft]);
+        let written: u64 = (drafts.flat_map(|draft| &draft.written))
+            .map(|(_, pages)| u64::from(pages / UNIT))
+            .sum();
+        let filled = packs.draft.filling.as_ref().map_or(0, |pack| pack.pages);
+        let new = u64::from(filled) + u64::from(n_alloc);
+        let last = match (new % u64::from(MAX_PACK_PAGES)) as u32 {
+            0 => 0,
+            pages => pack_size_for(pages),
+        };
+        let new = (new / u64::from(MAX_PACK_PAGES) * u64::from(MAX_PACK_PAGES) + u64::from(last))
+            / u64::from(UNIT);
+        let used = units(false) + written + new;
+        let limit = if n_alloc > n_index {
+            MAX_UNITS_TO_FILL
+        } else {
+            MAX_UNITS
+        };
+        if used > u64::from(limit) {
+            return Err(TOO_LARGE);
+        }
+        let padding = if self.params.layout == (Layout::Packs { hide_used: true }) {
+            let padded = capacity_pages_at_least(used as u32)?.max(self.index.packs.padded);
+            u64::from(padded).saturating_sub(used + units(true))
+        } else {
+            0
+        };
+        let bytes = (new + padding) * u64::from(UNIT) * u64::from(self.params.page_size);
+        check_disk_space(&self.dir, bytes)
+    }
+
     /// Works out where the index goes and which packs the vault has then.
     ///
     /// The index lists all packs, also those it is in itself and the padding.
@@ -170,6 +236,10 @@ impl Container {
     /// round. Both only go up here until they fit.
     fn plan_save(&mut self, next: &LogicalIndex, generation: u64) -> Result<Plan, ContainerError> {
         let hide_used = self.params.layout == Layout::Packs { hide_used: true };
+        let lists = (next.entries.iter()).flat_map(|e| [&e.pages, &e.thumb_pages]);
+        if lists.map(Vec::len).sum::<usize>() > MAX_PAGES {
+            return Err(TOO_LARGE);
+        }
         let packs = self.disk.packs_mut()?;
         let (first_pack, filled) = match &packs.draft.filling {
             Some(pack) => (pack.id, pack.pages),
@@ -186,15 +256,11 @@ impl Container {
 
         let mut table = PackTable::default();
         let mut padding: Vec<PackInfo> = Vec::new();
-        let mut known = HashMap::new();
+        let mut known: HashMap<PackId, usize> = HashMap::new();
         for pack in self.index.packs.list.iter().chain(&next.packs.list) {
             if let Some(&at) = known.get(&pack.id) {
-                let PackInfo { state, .. } = &mut table.list[at];
-                if let (PackState::Retired { since }, PackState::Retired { since: other }) =
-                    (state, pack.state)
-                {
-                    *since = other.max(*since);
-                }
+                let state = &mut table.list[at].state;
+                *state = state.join(pack.state);
                 continue;
             }
             if pack.state == PackState::Padding {
@@ -257,6 +323,9 @@ impl Container {
         let (sizes, padded, fitted) = loop {
             let sizes = index_pack_sizes(filled, index_pages);
             let used = used + sizes.iter().map(|pages| pages / UNIT).sum::<u32>();
+            if used > MAX_UNITS {
+                return Err(TOO_LARGE);
+            }
             let padded = if hide_used {
                 capacity_pages_at_least(used)?.max(old_padded)
             } else {
@@ -392,7 +461,7 @@ fn fit_padding(old: &[PackInfo], padded: u32, used: u32) -> Padding {
     // The greatest id first, so that two devices delete the same ones.
     for at in (0..kept.len()).rev() {
         let units = kept[at].pages / UNIT;
-        if total - units >= padded {
+        if total - units >= padded || total > MAX_UNITS_TO_FILL {
             total -= units;
             kept.remove(at);
         }
@@ -400,9 +469,10 @@ fn fit_padding(old: &[PackInfo], padded: u32, used: u32) -> Padding {
     // The largest pack that is at most 1/32 of the vault.
     let units = (padded / 32).clamp(1, MAX_PACK_PAGES / UNIT);
     let units = 1 << units.ilog2();
+    let missing = padded.saturating_sub(total).div_ceil(units);
     Padding {
         kept,
-        new: padded.saturating_sub(total).div_ceil(units) as usize,
+        new: missing.min(MAX_UNITS_TO_FILL.saturating_sub(total) / units) as usize,
         pack_size: units * UNIT,
     }
 }

@@ -1070,14 +1070,21 @@ pub(crate) fn recover(
     .map_err(write_err)?;
     bar.finish_and_clear();
     print_salvage(&report);
+    if header.requires_keyfile() {
+        println!(
+            "  The new vault opens with the password alone, without the keyfile. You can turn the keyfile on again in the app's settings."
+        );
+    }
     Ok(())
 }
 
 pub(crate) fn convert(pw: &mut Passwords, dir: &Path, dest: &Path, layout: Layout) -> CliResult {
     // The password unlocks the vault and locks the new one.
     let (lock, header) = store::open_exclusive(dir)?;
-    if header.container().layout == layout {
-        return Err("the vault has that layout already".into());
+    if header.container().layout == Layout::SingleFile && layout == Layout::SingleFile {
+        return Err(
+            "the vault has that layout already; for a new master key, use `pyxis rekey`".into(),
+        );
     }
     if let Layout::Packs { .. } = layout {
         eprintln!("Warning: {SYNCED_WARNING}");
@@ -1118,7 +1125,7 @@ pub(crate) fn convert(pw: &mut Passwords, dir: &Path, dest: &Path, layout: Layou
     );
     println!("Layout:     {}", describe_layout(layout));
     println!(
-        "It opens with the same password{}. {} was not changed: check the new vault before you delete the old one.",
+        "It opens with the same password{} and has a new master key. {} was not changed: check the new vault before you delete the old one.",
         if digest.is_some() { " and keyfile" } else { "" },
         dir.display()
     );
@@ -1221,6 +1228,23 @@ fn print_check(report: &CheckReport) {
     }
 }
 
+/// What the source of a recovery had that is not in the new vault, because it
+/// could not be read or belongs to another state.
+fn print_left_behind(sync: &SyncState) {
+    if sync.others > 0 {
+        println!(
+            "  NOT in the new vault: {} state(s) that other devices saved at the same time. Run `pyxis merge` on the old folder and recover it again, or keep that folder and merge it into the new vault.",
+            sync.others
+        );
+    }
+    if sync.unread > 0 {
+        println!(
+            "  NOT in the new vault: {} saved change(s) that cannot be read. They are still being synced, or were lost. Keep the old folder.",
+            sync.unread
+        );
+    }
+}
+
 fn print_salvage(report: &SalvageReport) {
     let n = report.recovered.len() + report.partial_recovered.len();
     println!(
@@ -1228,6 +1252,9 @@ fn print_salvage(report: &SalvageReport) {
         if n == 1 { "y" } else { "ies" },
         report.dest.display()
     );
+    if let Some(sync) = &report.sync {
+        print_left_behind(sync);
+    }
     if report.used_older_generation {
         if let Some(g) = report.generation {
             println!("  Used the older superblock (generation {g}).");

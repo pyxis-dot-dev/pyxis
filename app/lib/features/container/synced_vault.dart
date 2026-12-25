@@ -104,14 +104,44 @@ class NewVaultPlaceFields extends StatelessWidget {
   }
 }
 
-/// Copies the open vault into a new one with the other layout.
+/// Copies the open vault into a new one, which gets a new master key.
 class ConvertScreen extends StatefulWidget {
-  const ConvertScreen({super.key, required this.app, required this.toSynced});
+  const ConvertScreen({
+    super.key,
+    required this.app,
+    required this.toSynced,
+    this.from,
+  });
 
   final PyxisAppController app;
 
   /// For a synced folder, and not with a single file.
   final bool toSynced;
+
+  /// About the open vault, if it is one for a synced folder.
+  final FfiSyncedDetails? from;
+
+  /// The copy is of the same kind, only with a new master key.
+  bool get isForNewKey => toSynced && from != null;
+
+  String get title {
+    if (isForNewKey) return 'Copy With a New Master Key';
+    return toSynced ? 'Copy for a Synced Folder' : 'Copy Into a Single-File Vault';
+  }
+
+  String get help {
+    if (isForNewKey) {
+      return 'Copies everything into a new vault for a synced folder, with a '
+          'new master key. An old copy of this vault\'s header and an old '
+          'password can\'t open the new one. Delete this vault afterwards, on '
+          'your other devices too.';
+    }
+    return toSynced
+        ? 'Copies everything into a new vault made for a synced folder. '
+              '$kSyncedVaultHelp'
+        : 'Copies everything into a new vault with a single file of a fixed '
+              'size, which every Pyxis version can open.';
+  }
 
   @override
   State<ConvertScreen> createState() => _ConvertScreenState();
@@ -121,7 +151,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
   final TextEditingController _password = TextEditingController();
   final TextEditingController _name = TextEditingController();
   late String _place = _app.platformInfo.vaultsAnywhere ? 'default' : 'app';
-  bool _hideUsed = true;
+  late bool _hideUsed = widget.from?.hideUsed ?? true;
   bool _busy = false;
   PyxisUiError? _error;
   String? _doneAt;
@@ -163,10 +193,12 @@ class _ConvertScreenState extends State<ConvertScreen> {
       await _app.backend.convertVault(
         dest: dest,
         password: _password.text,
+        toSynced: widget.toSynced,
         hideUsed: _hideUsed,
       );
+      if (!mounted) return;
       _password.clear();
-      if (mounted) setState(() => _doneAt = dest);
+      setState(() => _doneAt = dest);
     } catch (e) {
       final error = PyxisUiError.from(e);
       if (error.code != 'cancelled' && mounted) setState(() => _error = error);
@@ -181,14 +213,8 @@ class _ConvertScreenState extends State<ConvertScreen> {
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
     final doneAt = _doneAt;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          widget.toSynced
-              ? 'Copy for a Synced Folder'
-              : 'Copy Into a Single-File Vault',
-        ),
-      ),
+    final screen = Scaffold(
+      appBar: AppBar(title: Text(widget.title)),
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
@@ -226,20 +252,13 @@ class _ConvertScreenState extends State<ConvertScreen> {
               ),
               child: SelectableText(
                 'The new vault is at $doneAt. It has everything that is in '
-                'this one and opens the same way, but has no recovery key. '
-                'This vault is unchanged and still open: check the new one '
-                'before you delete it.',
+                'this one and opens the same way, but has a new master key '
+                'and no recovery key. This vault is unchanged and still open: '
+                'check the new one before you delete it.',
                 style: const TextStyle(fontSize: 13),
               ),
             ),
-          Text(
-            widget.toSynced
-                ? 'Copies everything into a new vault made for a synced '
-                      'folder. $kSyncedVaultHelp'
-                : 'Copies everything into a new vault with a single file of a '
-                      'fixed size, which every Pyxis version can open.',
-            style: TextStyle(color: p.muted, fontSize: 13),
-          ),
+          Text(widget.help, style: TextStyle(color: p.muted, fontSize: 13)),
           const SizedBox(height: 14),
           if (_isAndroid)
             NewVaultPlaceFields(
@@ -280,6 +299,8 @@ class _ConvertScreenState extends State<ConvertScreen> {
         ],
       ),
     );
+    // Whether it worked is only shown here. It can be cancelled.
+    return PopScope(canPop: !_busy, child: screen);
   }
 }
 
@@ -294,4 +315,23 @@ String? describeSync(FfiSyncStatus status) {
   if (lines.isEmpty) return null;
   return 'This vault is not completely synced. ${lines.join(' ')} Wait until '
       'your sync app has finished, then lock the vault and unlock it again.';
+}
+
+/// What the old vault has that the recovered one has not, besides files that
+/// are lost.
+List<String> notRecovered(FfiSalvageView report) {
+  final sync = report.syncStatus;
+  return [
+    if (sync != null && sync.others > BigInt.zero)
+      'The new vault does not have what other devices saved at the same time. '
+          'Merge those changes into this vault and recover it again, or merge '
+          'this vault into the new one, before you delete it.',
+    if (sync != null && sync.unread > BigInt.zero)
+      '${plural(sync.unread.toInt(), 'saved change')} could not be read and '
+          'can\'t be in the new vault. They may still be on their way: do not '
+          'delete this vault yet.',
+    if (report.droppedKeyfile)
+      'The new vault opens with the password alone, without the keyfile. You '
+          'can turn the keyfile on again in its settings.',
+  ];
 }

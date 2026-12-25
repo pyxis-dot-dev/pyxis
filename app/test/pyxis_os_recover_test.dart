@@ -1057,6 +1057,7 @@ void main() {
           partialRecovered: const [],
           lost: const [],
           partialSkipped: const [],
+          droppedKeyfile: false,
         );
       };
 

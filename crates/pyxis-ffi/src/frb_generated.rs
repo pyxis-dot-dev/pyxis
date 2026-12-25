@@ -856,6 +856,7 @@ fn wire__crate__api__PyxisHandle_convert_vault_impl(
             >>::sse_decode(&mut deserializer);
             let api_dest = <String>::sse_decode(&mut deserializer);
             let api_password = <String>::sse_decode(&mut deserializer);
+            let api_to_synced = <bool>::sse_decode(&mut deserializer);
             let api_hide_used = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
@@ -878,6 +879,7 @@ fn wire__crate__api__PyxisHandle_convert_vault_impl(
                         &*api_that_guard,
                         api_dest,
                         api_password,
+                        api_to_synced,
                         api_hide_used,
                     )?;
                     std::result::Result::Ok(output_ok)
@@ -7313,6 +7315,8 @@ impl SseDecode for crate::dto::FfiSalvageView {
         let mut var_partialRecovered = <Vec<crate::dto::FfiPartialView>>::sse_decode(deserializer);
         let mut var_lost = <Vec<crate::dto::FfiIssueView>>::sse_decode(deserializer);
         let mut var_partialSkipped = <Vec<crate::dto::FfiPartialView>>::sse_decode(deserializer);
+        let mut var_syncStatus = <Option<crate::dto::FfiSyncStatus>>::sse_decode(deserializer);
+        let mut var_droppedKeyfile = <bool>::sse_decode(deserializer);
         return crate::dto::FfiSalvageView {
             dest: var_dest,
             used_older_generation: var_usedOlderGeneration,
@@ -7321,6 +7325,8 @@ impl SseDecode for crate::dto::FfiSalvageView {
             partial_recovered: var_partialRecovered,
             lost: var_lost,
             partial_skipped: var_partialSkipped,
+            sync_status: var_syncStatus,
+            dropped_keyfile: var_droppedKeyfile,
         };
     }
 }
@@ -10035,6 +10041,8 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FfiSalvageView {
             self.partial_recovered.into_into_dart().into_dart(),
             self.lost.into_into_dart().into_dart(),
             self.partial_skipped.into_into_dart().into_dart(),
+            self.sync_status.into_into_dart().into_dart(),
+            self.dropped_keyfile.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -11311,6 +11319,8 @@ impl SseEncode for crate::dto::FfiSalvageView {
         <Vec<crate::dto::FfiPartialView>>::sse_encode(self.partial_recovered, serializer);
         <Vec<crate::dto::FfiIssueView>>::sse_encode(self.lost, serializer);
         <Vec<crate::dto::FfiPartialView>>::sse_encode(self.partial_skipped, serializer);
+        <Option<crate::dto::FfiSyncStatus>>::sse_encode(self.sync_status, serializer);
+        <bool>::sse_encode(self.dropped_keyfile, serializer);
     }
 }
 

@@ -79,13 +79,14 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiCompactionPlan?> containerCompactionPlan();
 
-  /// Copies everything in the open vault into a new one at `dest` with the
-  /// other layout: for a synced folder (`hide_used`: padded), or with a
-  /// single file. Same password and keyfile, no recovery key. The open vault
-  /// is not changed.
+  /// Copies everything in the open vault into a new one at `dest`: for a
+  /// synced folder (`hide_used`: padded), or with a single file. Same
+  /// password and keyfile, a new master key, no recovery key. The open
+  /// vault is not changed.
   Future<void> convertVault({
     required String dest,
     required String password,
+    required bool toSynced,
     required bool hideUsed,
   });
 

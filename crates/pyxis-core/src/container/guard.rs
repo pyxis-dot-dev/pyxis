@@ -165,14 +165,19 @@ impl Container {
         }
     }
 
-    /// [`check_file`](Self::check_file), and that the packs with the data of
-    /// this file are in the folder: a sync app may have removed one.
+    /// [`check_file`](Self::check_file), and that everything is in the folder
+    /// that it takes to open the vault and read this file: a sync app may
+    /// have removed some of it.
     pub fn check_saved(&self, id: &EntryId) -> Result<(), ContainerError> {
         self.check_file()?;
         let Disk::Packs(packs) = &self.disk else {
             return Ok(());
         };
-        packs.check_here(self.params.page_size, &self.index, &self.lookup(id)?.pages)
+        packs.check_root_here()?;
+        for pages in [&self.index_pages, &self.lookup(id)?.pages] {
+            packs.check_here(self.params.page_size, &self.index, pages)?;
+        }
+        Ok(())
     }
 
     /// [`open_current`] for a file that must hold every page. One that is

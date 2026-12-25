@@ -1357,6 +1357,11 @@ pub struct FfiSalvageView {
     pub partial_recovered: Vec<FfiPartialView>,
     pub lost: Vec<FfiIssueView>,
     pub partial_skipped: Vec<FfiPartialView>,
+    /// What the source did not have in one state, if it is a vault for a
+    /// synced folder. The new vault has nothing of the rest.
+    pub sync_status: Option<FfiSyncStatus>,
+    /// The source needs a keyfile. The new vault does not.
+    pub dropped_keyfile: bool,
 }
 
 impl From<SalvageView> for FfiSalvageView {
@@ -1369,6 +1374,8 @@ impl From<SalvageView> for FfiSalvageView {
             partial_recovered: v.partial_recovered.into_iter().map(Into::into).collect(),
             lost: v.lost.into_iter().map(Into::into).collect(),
             partial_skipped: v.partial_skipped.into_iter().map(Into::into).collect(),
+            sync_status: v.sync.map(Into::into),
+            dropped_keyfile: v.dropped_keyfile,
         }
     }
 }

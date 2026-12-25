@@ -17,6 +17,8 @@ use rand_like::Dice;
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub(super) mod disk;
+
 const PW: &[u8] = b"testpass";
 const PAGE: u32 = 1024;
 
@@ -562,6 +564,101 @@ fn an_index_of_many_packs_is_split_over_packs() {
     assert!(v.sync().is_complete());
 }
 
+/// Another folder may have two states of its own.
+#[test]
+fn a_folder_with_states_to_merge_is_not_complete() {
+    let scratch = Scratch::new();
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    v.add("base.txt", b"base");
+    let mut devices = Devices::new(&scratch, v);
+    let [mut a, mut b] = devices.open();
+    let copy = scratch.dir("copy");
+    for (name, bytes) in on_disk(&a.dir) {
+        put(&copy, &name, &bytes);
+    }
+    a.add("from a.txt", b"a");
+    b.add("from b.txt", b"b");
+    drop((a, b));
+    devices.sync();
+    let mut v = Vault::open(&copy);
+    let other = OtherCopy::open_folder(&v.c, &devices.dirs[0]);
+    let report = v.merge(&other.unwrap().unwrap()).unwrap();
+    assert!(!report.complete && report.added.len() == 1);
+    let [mut a, _b] = devices.open();
+    a.merge_states();
+    a.add("last.txt", b"last");
+    let other = OtherCopy::open_folder(&v.c, &a.dir).unwrap().unwrap();
+    let report = v.merge(&other).unwrap();
+    assert!(report.complete);
+    assert_same(&v.files(), &a.files());
+}
+
+/// What was replaced stays replaced, also if it got into this vault through a
+/// copy with another layout, whose generations are lower.
+#[test]
+fn a_replaced_state_is_not_opened_again() {
+    let scratch = Scratch::new();
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    let id = v.add("note.txt", b"first");
+    let single = scratch.dir("single");
+    let layout = Layout::SingleFile;
+    v.c.convert(&single, PW, None, layout, &mut |_, _| {}, &|| false)
+        .unwrap();
+    let copy = scratch.dir("copy");
+    for (name, bytes) in on_disk(&v.dir) {
+        put(&copy, &name, &bytes);
+    }
+    let mut there = Vault::open(&copy);
+    for i in 0..10 {
+        there.edit(&id, &[i; 10]);
+    }
+    let read = |v: &Vault| OtherCopy::open_vault(&v.dir, v.c.key_ref_clone()).unwrap();
+    let mut single = Vault::open(&single);
+    single.c.set_auto_grow(true);
+    single.merge(&read(&there)).unwrap();
+    v.merge(&read(&single)).unwrap();
+    v.edit(&id, b"the last word");
+    assert!(v.c.generation() < there.c.generation());
+    for (name, bytes) in on_disk(&copy) {
+        put(&v.dir, &name, &bytes);
+    }
+    let v = v.reopen();
+    assert!(v.sync().is_complete(), "{:?}", v.sync());
+    assert_eq!(**v.c.read(&id).unwrap(), b"the last word"[..]);
+}
+
+/// A pack is retired since the last state that had it in use was replaced.
+#[test]
+fn a_merge_retires_what_the_other_state_used_until_now() {
+    let scratch = Scratch::new();
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    let old = v.add("old.txt", b"old");
+    let other = v.add("other.txt", b"other");
+    let pack = v.c.lookup(&old).unwrap().pages[0].instance;
+    let mut devices = Devices::new(&scratch, v);
+    let [mut a, mut b] = devices.open();
+    a.delete(&old);
+    // That was long ago.
+    for pack in &mut a.c.index.packs.list {
+        if let PackState::Retired { since } = &mut pack.state {
+            *since = 1000;
+        }
+    }
+    a.add("new.txt", b"new");
+    b.c.rename(&b.lock, &other, "renamed.txt").unwrap();
+    drop((a, b));
+    devices.sync();
+    for v in &mut devices.open() {
+        v.merge_states();
+        let state = (v.table().list.iter()).find(|p| p.id == pack);
+        let state = state.unwrap().state;
+        assert!(
+            matches!(state, PackState::Retired { since } if since > 1000),
+            "{state:?}"
+        );
+    }
+}
+
 /// Two devices with a synced folder.
 struct Devices {
     cloud: Cloud,
@@ -685,6 +782,31 @@ fn deciding_for_one_version_writes_it_again() {
     assert_eq!(a.c.read(&kept).unwrap(), content);
     let a = a.reopen();
     assert_eq!(a.c.read(&kept).unwrap(), content);
+}
+
+#[test]
+fn a_thumbnail_that_is_not_here_is_no_reason_to_keep_two_versions() {
+    let scratch = Scratch::new();
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    let note = v.add("note.txt", b"note");
+    let mut devices = Devices::new(&scratch, v);
+    let mut both = devices.open();
+    for (v, data) in both.iter_mut().zip([b"note of a", b"note of b"]) {
+        v.edit(&note, data);
+        v.c.set_thumbnail(&v.lock, &note, data).unwrap();
+    }
+    drop(both);
+    devices.sync();
+    let [mut a, _b] = devices.open();
+    a.merge_states();
+    let ids: Vec<_> = a.c.list().iter().map(|e| e.id).collect();
+    let thumb = a.c.lookup(&ids[1]).unwrap().thumb_pages[0].instance;
+    fs::remove_file(a.c.disk.packs().unwrap().pack_path(&thumb)).unwrap();
+    let mut a = a.reopen();
+    let content = a.c.read(&ids[1]).unwrap();
+    a.delete(&ids[0]);
+    assert_eq!(a.c.read(&ids[1]).unwrap(), content);
+    assert!(a.c.thumbnail(&ids[1]).unwrap().is_none());
 }
 
 proptest! {
@@ -962,16 +1084,7 @@ fn a_vault_with_missing_data_is_checked_and_salvaged_but_not_converted() {
     assert_eq!((report.healthy.len(), report.damaged.len()), (1, 1));
     assert_eq!(report.sync.unwrap().missing, [lost]);
     let quiet = &mut |_, _| {};
-    let refused = v.c.convert(
-        &scratch.dir("converted"),
-        PW,
-        None,
-        Layout::SingleFile,
-        quiet,
-        &|| false,
-    );
-    assert!(matches!(refused, Err(ContainerError::InvalidInput(_))));
-    assert!(!scratch.dir("converted").exists());
+    refuses_to_convert(&mut v, &scratch.dir("converted"));
 
     let options = SalvageOptions::default();
     let dest = scratch.dir("salvaged");
@@ -983,6 +1096,59 @@ fn a_vault_with_missing_data_is_checked_and_salvaged_but_not_converted() {
         ["kept.txt"]
     );
     assert!(salvaged.sync().is_complete());
+}
+
+fn refuses_to_convert(v: &mut Vault, dest: &Path) {
+    for layout in [Layout::SingleFile, Layout::Packs { hide_used: true }] {
+        let refused =
+            v.c.convert(dest, PW, None, layout, &mut |_, _| {}, &|| false);
+        assert!(matches!(refused, Err(ContainerError::InvalidInput(why)) if why.contains("sync")));
+        assert!(!dest.exists());
+    }
+}
+
+/// Whoever converts a vault deletes the old one, and with it what other
+/// devices saved.
+#[test]
+fn a_vault_with_other_or_unread_states_is_not_converted() {
+    let scratch = Scratch::new();
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    v.add("base.txt", b"base");
+    let mut devices = Devices::new(&scratch, v);
+    let [mut a, mut b] = devices.open();
+    a.add("from a.txt", b"a");
+    b.add("from b.txt", b"b");
+    let index_pack =
+        b.c.disk
+            .packs()
+            .unwrap()
+            .pack_path(&b.c.index_pages[0].instance);
+    drop((a, b));
+    devices.sync();
+    let dest = scratch.dir("converted");
+    let [mut a, b] = devices.open();
+    refuses_to_convert(&mut a, &dest);
+    let options = SalvageOptions::default();
+    let salvaged = scratch.dir("salvaged");
+    let report =
+        (a.c.salvage(&salvaged, PW, options, &mut |_, _| {}, &|| false)).unwrap();
+    assert_eq!(report.sync.unwrap().others, 1);
+
+    let here = a.dir.join(PACKS_DIR).join(index_pack.file_name().unwrap());
+    let bytes = fs::read(&here).unwrap();
+    fs::remove_file(&here).unwrap();
+    let mut a = a.reopen();
+    assert_eq!((a.sync().others, a.sync().unread), (0, 1));
+    refuses_to_convert(&mut a, &dest);
+    fs::write(&here, bytes).unwrap();
+    let mut a = a.reopen();
+    a.merge_states();
+    a.c.convert(&dest, PW, None, Layout::SingleFile, &mut |_, _| {}, &|| {
+        false
+    })
+    .unwrap();
+    assert_same(&Vault::open(&dest).files(), &a.files());
+    drop(b);
 }
 
 #[test]

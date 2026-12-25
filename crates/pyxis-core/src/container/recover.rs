@@ -131,6 +131,10 @@ pub struct SalvageReport {
     pub partial_recovered: Vec<PartialEntry>,
     pub lost: Vec<EntryIssue>,
     pub partial_skipped: Vec<PartialEntry>,
+    /// What the source did not have in one state, if it is a pack vault. The
+    /// new vault has nothing of the other states ([`SyncState::others`]), nor
+    /// of those that could not be read.
+    pub sync: Option<SyncState>,
 }
 
 /// Inspect a container that may or may not open as a session. The source
@@ -461,7 +465,7 @@ impl Inspector {
         } else {
             let loaded = self.load()?;
             let sync = loaded.sync.unwrap_or_default();
-            (loaded.usable, sync.unread == 0 && sync.missing.is_empty())
+            (loaded.usable, sync.is_complete())
         };
         Ok(usable.map(|live| Snapshot {
             disk: self.disk,
@@ -897,10 +901,17 @@ impl Inspector {
                 .index_reason
                 .unwrap_or("the index could not be authenticated"),
         ))?;
-        if options.complete && !(report.damaged.is_empty() && report.partial.is_empty()) {
-            return Err(ContainerError::InvalidInput(
-                "some files in this vault cannot be read, so it was not copied; check it first",
-            ));
+        if options.complete {
+            if (report.sync.as_ref()).is_some_and(|sync| !sync.is_complete()) {
+                return Err(ContainerError::InvalidInput(
+                    "not everything that was saved in this vault is here and merged, so it was not copied; let the sync finish, merge what other devices saved, and try again",
+                ));
+            }
+            if !(report.damaged.is_empty() && report.partial.is_empty()) {
+                return Err(ContainerError::InvalidInput(
+                    "some files in this vault cannot be read, so it was not copied; check it first",
+                ));
+            }
         }
         let plan = build_plan(&report, options);
         let (old, layout) = (&live.params, options.layout.unwrap_or(live.params.layout));
@@ -1025,6 +1036,7 @@ impl Inspector {
             partial_recovered,
             lost: report.damaged,
             partial_skipped,
+            sync: report.sync,
         })
     }
 
@@ -1198,6 +1210,7 @@ impl Inspector {
             partial_recovered,
             lost: report.damaged,
             partial_skipped,
+            sync: report.sync,
         })
     }
 

@@ -27,6 +27,7 @@ use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
 use crate::providers::{FfiEventSink, build_providers};
 use flutter_rust_bridge::frb;
+use pyxis_core::vault::Layout;
 use pyxis_service::panel::DragDropKind;
 use pyxis_service::{AppService, DrainOps};
 use std::collections::HashMap;
@@ -675,19 +676,25 @@ impl PyxisHandle {
             .map_err(Into::into)
     }
 
-    /// Copies everything in the open vault into a new one at `dest` with the
-    /// other layout: for a synced folder (`hide_used`: padded), or with a
-    /// single file. Same password and keyfile, no recovery key. The open vault
-    /// is not changed.
+    /// Copies everything in the open vault into a new one at `dest`: for a
+    /// synced folder (`hide_used`: padded), or with a single file. Same
+    /// password and keyfile, a new master key, no recovery key. The open
+    /// vault is not changed.
     pub fn convert_vault(
         &self,
         dest: String,
         password: String,
+        to_synced: bool,
         hide_used: bool,
     ) -> Result<(), FfiError> {
         let password = Zeroizing::new(password);
+        let layout = if to_synced {
+            Layout::Packs { hide_used }
+        } else {
+            Layout::SingleFile
+        };
         self.service
-            .convert_vault(dest, password, hide_used)
+            .convert_vault(dest, password, layout)
             .map_err(Into::into)
     }
 

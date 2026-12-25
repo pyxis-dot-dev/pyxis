@@ -125,14 +125,16 @@ class _ContainerScreenState extends State<ContainerScreen> {
     if (mounted) await _loadDetails();
   }
 
-  Future<void> _openConvert() => Navigator.of(context).push(
-    MaterialPageRoute<void>(
-      builder: (_) => ConvertScreen(
-        app: widget.app,
-        toSynced: _details?.synced == null,
-      ),
-    ),
-  );
+  Future<void> _openConvert({required bool toSynced}) =>
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ConvertScreen(
+            app: widget.app,
+            toSynced: toSynced,
+            from: _details?.synced,
+          ),
+        ),
+      );
 
   Future<void> _compactContainer() async {
     setState(() {
@@ -492,7 +494,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
                       Text(
                         details.synced == null
                             ? 'Use it in a synced folder'
-                            : 'Use a single file again',
+                            : 'Copy into a new vault',
                         style: const TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w600,
@@ -502,14 +504,36 @@ class _ContainerScreenState extends State<ContainerScreen> {
                       Text(
                         details.synced == null
                             ? 'Every change to this vault makes a sync app upload much of one large file again. A vault made for a synced folder uploads only what is new.'
-                            : 'Copy this vault into one with a single file of a fixed size, which every Pyxis version can open.',
+                            : 'With a new master key, if someone may have an old copy of this vault and its old password. Or with a single file of a fixed size, which every Pyxis version can open.',
                         style: TextStyle(color: p.muted, fontSize: 13),
                       ),
                       const SizedBox(height: 12),
-                      OutlinedButton(
-                        key: const Key('open-convert'),
-                        onPressed: _loading ? null : _openConvert,
-                        child: const Text('Copy into a new vault…'),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: [
+                          if (details.synced != null)
+                            OutlinedButton(
+                              key: const Key('open-new-key'),
+                              onPressed: _loading
+                                  ? null
+                                  : () => _openConvert(toSynced: true),
+                              child: const Text('With a new master key…'),
+                            ),
+                          OutlinedButton(
+                            key: const Key('open-convert'),
+                            onPressed: _loading
+                                ? null
+                                : () => _openConvert(
+                                    toSynced: details.synced == null,
+                                  ),
+                            child: Text(
+                              details.synced == null
+                                  ? 'Copy into a new vault…'
+                                  : 'With a single file…',
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -796,6 +820,14 @@ class _ContainerScreenState extends State<ContainerScreen> {
                       '${_salvageReport!.partialRecovered.length}',
                     ),
                     _InfoRow('Lost', '${_salvageReport!.lost.length}'),
+                    for (final note in notRecovered(_salvageReport!))
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(
+                          note,
+                          style: TextStyle(color: p.warning, fontSize: 13),
+                        ),
+                      ),
                   ],
                 ],
               ),

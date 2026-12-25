@@ -27,6 +27,23 @@ pub(crate) enum PackState {
     Retired { since: i64 },
 }
 
+impl PackState {
+    /// The state of a pack after a merge of two states that list it, if
+    /// nothing of the merged one is in it: it is retired since the later time.
+    /// [`PackState::InUse`] stands for now.
+    pub(super) fn join(self, other: PackState) -> PackState {
+        match (self, other) {
+            (PackState::Retired { since }, PackState::Retired { since: other }) => {
+                PackState::Retired {
+                    since: since.max(other),
+                }
+            }
+            (PackState::Padding, PackState::Padding) => PackState::Padding,
+            _ => PackState::InUse,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct PackInfo {
     pub(crate) id: PackId,

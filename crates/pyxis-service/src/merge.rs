@@ -316,6 +316,7 @@ impl AppService {
             return refuse("That is the vault that is open here.");
         }
         let header = store::read_header(&dir).map_err(AppError::of)?;
+        self.check_layout(&header)?;
         let copy = session.copy_in_folder(&dir, &header)?;
         let mut state = guard(&session.merge);
         state.start_over();
@@ -404,10 +405,11 @@ impl AppService {
         if !path.is_dir() {
             return session.with_container_res(|c| OtherCopy::open_file(c, path));
         }
+        let header = store::read_header(path).map_err(AppError::of)?;
+        self.check_layout(&header)?;
         if let Some(other) = session.with_container_res(|c| OtherCopy::open_folder(c, path))? {
             return Ok(other);
         }
-        let header = store::read_header(path).map_err(AppError::of)?;
         let password = password.ok_or_else(|| {
             AppError::with(Problem::InvalidInput, "Enter the password of that vault.")
         })?;

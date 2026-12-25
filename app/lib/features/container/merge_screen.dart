@@ -176,11 +176,10 @@ class _MergeScreenState extends State<MergeScreen> {
         _copy = null;
         _preview = null;
       });
-      // It is one state less now, and perhaps others went with it.
-      if (copy.isOtherDevice) {
-        final left = await _app.backend.mergeCopies();
-        if (mounted) setState(() => _copies = left);
-      }
+      // What other devices saved may be merged now, with any copy that had
+      // seen it.
+      final left = await _app.backend.mergeCopies();
+      if (mounted) setState(() => _copies = left);
     });
 
     await attempt(grow: false);

@@ -802,6 +802,11 @@ pub struct SalvageView {
     pub partial_recovered: Vec<PartialView>,
     pub lost: Vec<IssueView>,
     pub partial_skipped: Vec<PartialView>,
+    /// What the source did not have in one state, if it is a vault for a
+    /// synced folder. The new vault has nothing of the rest.
+    pub sync: Option<SyncStatus>,
+    /// The source needs a keyfile. The new vault does not.
+    pub dropped_keyfile: bool,
 }
 
 fn kind_name(kind: EntryKind) -> &'static str {
@@ -875,7 +880,7 @@ fn partial_view(e: &PartialEntry) -> PartialView {
     }
 }
 
-fn salvage_view(report: SalvageReport) -> SalvageView {
+fn salvage_view(report: SalvageReport, dropped_keyfile: bool) -> SalvageView {
     SalvageView {
         dest: report.dest.display().to_string(),
         used_older_generation: report.used_older_generation,
@@ -902,6 +907,8 @@ fn salvage_view(report: SalvageReport) -> SalvageView {
             })
             .collect(),
         partial_skipped: report.partial_skipped.iter().map(partial_view).collect(),
+        sync: report.sync.as_ref().map(SyncStatus::from),
+        dropped_keyfile,
     }
 }
 
@@ -1015,6 +1022,7 @@ impl AppService {
                 }
             };
             let stop = || cancel.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst);
+            let header = store::read_header(&session.dir).map_err(AppError::of)?;
             let report = session.container_salvage(
                 &dest,
                 password.as_bytes(),
@@ -1025,7 +1033,7 @@ impl AppService {
             if session.closed.load(Ordering::SeqCst) {
                 return Err(AppError::locked());
             }
-            Ok(salvage_view(report))
+            Ok(salvage_view(report, header.requires_keyfile()))
         });
         // The last "Recovering… n/n" update must not stay up as a progress bar.
         self.emit_progress(String::new(), 0, 0);
@@ -1175,7 +1183,8 @@ impl AppService {
             &stop,
         );
         self.emit_progress(String::new(), 0, 0);
-        Ok(salvage_view(report.map_err(AppError::of)?))
+        let report = report.map_err(AppError::of)?;
+        Ok(salvage_view(report, header.requires_keyfile()))
     }
 
     /// Scans the open vault for exact byte-for-byte duplicate files using a

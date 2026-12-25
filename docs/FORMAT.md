@@ -356,24 +356,28 @@ writer removes those it wrote; after a crash they stay. Before each save the wri
 still belongs to its key. A pack that an earlier root lists gets no new references: what a save adds is in packs
 that no root knows yet.
 
-**Open.** A root **counts** as soon as its index can be read. Of those, the greatest by (generation, writer id,
-count) is opened. A file whose packs are not there is listed, and reading it fails: its data is still being
-synced, or lost. Roots of another size, that cannot be opened with the key, or whose index cannot be read, are
-reported as a vault that is not completely synced. If no root counts, nothing is opened. If a root or an index has a higher
-version than the reader knows, the vault is refused as "newer version of Pyxis".
+**Open.** A root **counts** as soon as its index can be read. It has been **replaced** if the list of writers of
+another root that counts includes its stamp. The roots that are left when all replaced ones are taken away are
+the **current states** of the vault: one, or several if devices saved without knowing of each other. Of those,
+the greatest by (generation, writer id, count) is opened. If no root counts, nothing is opened.
 
-A root has been **replaced** if the list of writers of another root that counts includes its stamp. The roots
-that are left when all replaced ones are taken away are the current states of the vault: one, or several if
-devices saved without knowing of each other. They are merged like conflict copies (§4.4), except that data is
-not copied: it is in the folder already. If both hold the same content stamp with different pages, the data and
-the thumbnail of one side stay together: of the side whose first data page is in the pack with the greater id,
-or, if that is the same, whose first thumbnail page is. So all devices choose alike, whichever side merges. The
-generation of a new root is one more than the greatest one of the states it is made from. A merge that changes
-no file may be left unsaved; the next save then replaces both states.
+A file whose packs are not there is listed, and reading it fails: its data is still being synced, or lost. Roots
+of another size, that cannot be opened with the key, or whose index cannot be read, are reported as a vault that
+is not completely synced. If a root or an index has a higher version than the reader knows, the vault is refused
+as "newer version of Pyxis".
+
+The current states are merged like conflict copies (§4.4), except that data is not copied: it is in the folder
+already. If both hold a version of a file, but on different pages, all devices have to choose alike, whichever
+side merges. If one of the two has that version set aside and the other does not, the pages of the one that has
+it set aside stay. Else the data and the thumbnail of one side stay together: of the side whose first data page
+is in the pack with the greater id, or, if that is the same, whose first thumbnail page is. The generation of a
+new root is one more than the greatest one of the states it is made from. A merge that changes no file may be
+left unsaved; the next save then replaces both states.
 
 Two states may give a pack different states in their lists. In the merged list, a pack with a live page is in
-use, whatever the lists say, a padding pack stays one, and all others are retired, since the later one if
-both lists have a time. A padding pack that only one side lists and that is not there is left out.
+use, whatever the lists say, and a padding pack stays one. All others are retired: since the later time if both
+lists have one, and since now if one of the two still had the pack in use. A padding pack that only one side
+lists and that is not there is left out.
 
 **Padding.** The second byte of the header extension says if used space is hidden (`1`) or not (`0`). If so, all
 packs in the list together are at least the *padded size*: a step of the ladder in §6.2, in units of 16 pages.
@@ -382,6 +386,10 @@ otherwise a vault at the edge of a step would write and delete a fifth of its si
 packs make up the difference. Each has the largest pack size that is at most 1/32 of the padded size (at least
 16 pages). One is deleted when the others reach the padded size without it, the greatest id first. So the total
 is between a step and one padding pack more. A padding pack that is missing is no damage.
+
+**Size.** A reader refuses more than 2^24 pages in all packs of the list together, and as many page references
+in all entries. That is 1 TiB with pages of 64 KiB. A writer adds no data or padding beyond 63/64 of it, so that
+files can still be deleted.
 
 **Deleting files.** A retired pack may still be needed by a device that has not seen the newer state, so it
 stays for a while. *(Cleanup is not written yet: nothing but padding is deleted.)* A pack that is not in the

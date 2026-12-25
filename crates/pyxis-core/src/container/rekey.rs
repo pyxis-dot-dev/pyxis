@@ -169,10 +169,7 @@ pub(crate) fn rekey_container(
 
     let header = store::read_header(dir)?;
     if header.container().layout != Layout::SingleFile {
-        return Err(ContainerError::InvalidInput(
-            "a vault for a synced folder cannot get a new encryption key yet",
-        )
-        .into());
+        return Err(RekeyError::SyncedVault);
     }
     let keys = vault::rekey_header_with_keyfile(
         &header,
