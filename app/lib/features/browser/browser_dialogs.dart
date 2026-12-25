@@ -58,6 +58,44 @@ Future<FfiEntryInfo?> showNewTextNoteDialog(
   return browser.createTextNote(fileName);
 }
 
+/// Known text-file extensions matching `crates/pyxis-service/src/media.rs`
+/// plus common plain-text/markup extensions.
+const Set<String> kKnownTextExtensions = {
+  'txt', 'md', 'markdown', 'json', 'yaml', 'yml', 'toml', 'csv', 'tsv',
+  'log', 'ini', 'cfg', 'conf', 'env', 'xml', 'html', 'htm', 'css', 'js',
+  'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'rs', 'py', 'dart', 'go', 'java',
+  'kt', 'c', 'h', 'cpp', 'hpp', 'cc', 'sh', 'bash', 'zsh', 'sql',
+  'properties', 'rtf', 'tex', 'org', 'rst', 'gitignore',
+};
+
+/// Resolves the filename for a new text note: preserves [rawName] as-is only
+/// when it ends with a recognized text extension; otherwise appends
+/// [defaultExt] (so `"Meeting v1.2"` becomes `"Meeting v1.2.md"`).
+String resolveNewTextNoteName(String rawName, String defaultExt) {
+  final trimmed = rawName.trim();
+  if (trimmed.isEmpty) return '';
+  final dot = trimmed.lastIndexOf('.');
+  if (dot > 0 && dot < trimmed.length - 1) {
+    final ext = trimmed.substring(dot + 1).toLowerCase();
+    if (kKnownTextExtensions.contains(ext)) {
+      return trimmed;
+    }
+  }
+  return '$trimmed$defaultExt';
+}
+
+/// Returns the initial [TextSelection] for renaming [name]: selects the stem
+/// up to the last `.` for files, or the full name for folders and dot-only
+/// names.
+TextSelection renameSelectionFor(String name, {required bool isFolder}) {
+  if (isFolder || name.isEmpty) {
+    return TextSelection(baseOffset: 0, extentOffset: name.length);
+  }
+  final dot = name.lastIndexOf('.');
+  final stemEnd = (dot > 0 && dot < name.length - 1) ? dot : name.length;
+  return TextSelection(baseOffset: 0, extentOffset: stemEnd);
+}
+
 class _NewTextNoteDialog extends StatefulWidget {
   const _NewTextNoteDialog();
 
@@ -76,20 +114,18 @@ class _NewTextNoteDialogState extends State<_NewTextNoteDialog> {
   }
 
   void _submit() {
-    final rawName = _ctrl.text.trim();
-    if (rawName.isEmpty) {
+    final resolved = resolveNewTextNoteName(_ctrl.text, _defaultExt);
+    if (resolved.isEmpty) {
       Navigator.of(context).pop();
       return;
     }
-    final hasExtension =
-        rawName.contains('.') &&
-        !rawName.startsWith('.') &&
-        !rawName.endsWith('.');
-    Navigator.of(context).pop(hasExtension ? rawName : '$rawName$_defaultExt');
+    Navigator.of(context).pop(resolved);
   }
 
   @override
   Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    final preview = resolveNewTextNoteName(_ctrl.text, _defaultExt);
     return AlertDialog(
       title: const Text('New text note'),
       content: SizedBox(
@@ -105,8 +141,16 @@ class _NewTextNoteDialogState extends State<_NewTextNoteDialog> {
                 labelText: 'File name',
                 hintText: 'notes$_defaultExt',
               ),
+              onChanged: (_) => setState(() {}),
               onSubmitted: (_) => _submit(),
             ),
+            if (preview.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                'Will save as: $preview',
+                style: TextStyle(fontSize: 12, color: p.muted),
+              ),
+            ],
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
@@ -117,7 +161,7 @@ class _NewTextNoteDialogState extends State<_NewTextNoteDialog> {
                   'Default format:',
                   style: TextStyle(
                     fontSize: 12,
-                    color: PyxisPalette.of(context).muted,
+                    color: p.muted,
                   ),
                 ),
                 ChoiceChip(
@@ -155,7 +199,8 @@ Future<void> showRenameDialog(
   BrowserController browser,
   BrowserItem item,
 ) async {
-  final ctrl = TextEditingController(text: item.name);
+  final ctrl = TextEditingController(text: item.name)
+    ..selection = renameSelectionFor(item.name, isFolder: item.isFolder);
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
@@ -431,63 +476,187 @@ Future<void> showDeleteConfirmDialog(
   }
 }
 
-/// Tag management dialog for adding a tag to the selection.
+/// Tag management dialog for viewing/removing existing tags on the selection
+/// and adding new or suggested tags.
 Future<void> showAddTagDialog(
   BuildContext context,
   BrowserController browser,
 ) async {
-  final ctrl = TextEditingController();
-  final ok = await showDialog<bool>(
+  await showDialog<void>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('Add tag to selection'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          TextField(
-            controller: ctrl,
-            autofocus: true,
-            decoration: const InputDecoration(
-              labelText: 'Tag name',
-              hintText: 'Vacation',
-            ),
-            onSubmitted: (_) => Navigator.of(ctx).pop(true),
-          ),
-          if (browser.entryList.tags.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final t in browser.entryList.tags.take(12))
-                  ActionChip(
-                    label: Text(t.name),
-                    onPressed: () {
-                      ctrl.text = t.name;
-                    },
-                  ),
+    builder: (_) => _ManageTagsDialog(browser: browser),
+  );
+}
+
+class _ManageTagsDialog extends StatefulWidget {
+  const _ManageTagsDialog({required this.browser});
+
+  final BrowserController browser;
+
+  @override
+  State<_ManageTagsDialog> createState() => _ManageTagsDialogState();
+}
+
+class _ManageTagsDialogState extends State<_ManageTagsDialog> {
+  final TextEditingController _ctrl = TextEditingController();
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.browser.addListener(_onChanged);
+    widget.browser.app.addListener(_onChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.browser.removeListener(_onChanged);
+    widget.browser.app.removeListener(_onChanged);
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _onChanged() {
+    if (mounted) setState(() {});
+  }
+
+  List<String> _presentTags() {
+    final tags = <String>{};
+    final entries = widget.browser.entryList.entries;
+    for (final key in widget.browser.selectedKeys) {
+      if (key.startsWith('e:')) {
+        final id = key.substring(2);
+        final idx = entries.indexWhere((e) => e.id == id);
+        if (idx >= 0) tags.addAll(entries[idx].tags);
+      } else if (key.startsWith('f:')) {
+        final prefix = '${key.substring(2)}/';
+        for (final e in entries) {
+          if (e.name.startsWith(prefix)) {
+            tags.addAll(e.tags);
+          }
+        }
+      }
+    }
+    return tags.toList()..sort(naturalCompare);
+  }
+
+  Future<void> _removeTag(String tag) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await widget.browser.removeTagFromSelection(tag);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _submitAdd() async {
+    if (_busy) return;
+    final tag = _ctrl.text.trim();
+    if (tag.isEmpty) {
+      Navigator.of(context).pop();
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await widget.browser.addTagToSelection(tag);
+      if (mounted) Navigator.of(context).pop();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    final presentTags = _presentTags();
+    final presentLower = presentTags.map((t) => t.toLowerCase()).toSet();
+    final suggestions = widget.browser.entryList.tags
+        .where((t) => !presentLower.contains(t.name.toLowerCase()))
+        .take(12)
+        .toList();
+
+    return AlertDialog(
+      title: const Text('Manage tags'),
+      content: SizedBox(
+        width: 380,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (presentTags.isNotEmpty) ...[
+                Text(
+                  'Current tags on selection',
+                  style: TextStyle(fontSize: 12, color: p.muted),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final tag in presentTags)
+                      InputChip(
+                        label: Text(tag),
+                        onDeleted: _busy ? null : () => _removeTag(tag),
+                        deleteButtonTooltipMessage: 'Remove tag "$tag"',
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 14),
               ],
-            ),
-          ],
-        ],
+              TextField(
+                controller: _ctrl,
+                autofocus: true,
+                enabled: !_busy,
+                decoration: const InputDecoration(
+                  labelText: 'Tag name',
+                  hintText: 'Vacation',
+                ),
+                onSubmitted: (_) => _submitAdd(),
+              ),
+              if (suggestions.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  'Suggested tags',
+                  style: TextStyle(fontSize: 12, color: p.muted),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final t in suggestions)
+                      ActionChip(
+                        label: Text(t.name),
+                        onPressed: _busy
+                            ? null
+                            : () {
+                                _ctrl.text = t.name;
+                                _ctrl.selection = TextSelection.collapsed(
+                                  offset: t.name.length,
+                                );
+                              },
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(ctx).pop(false),
+          onPressed: _busy ? null : () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: () => Navigator.of(ctx).pop(true),
+          onPressed: _busy ? null : _submitAdd,
           child: const Text('Add tag'),
         ),
       ],
-    ),
-  );
-  if (ok == true) {
-    await browser.addTagToSelection(ctrl.text);
+    );
   }
-  ctrl.dispose();
 }
 
 /// Handles `pendingGrow` and `pending` (wipe / plain-delete) prompts returned

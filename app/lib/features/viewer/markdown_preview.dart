@@ -220,6 +220,71 @@ class PyxisMarkdownPreview extends StatelessWidget {
           ],
         ],
       ),
+      _MdTable(:final headers, :final alignments, :final rows) => Container(
+        decoration: BoxDecoration(
+          color: p.panel,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: p.line),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Table(
+          border: TableBorder.symmetric(
+            inside: BorderSide(color: p.line),
+          ),
+          defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+          children: [
+            TableRow(
+              decoration: BoxDecoration(color: p.panel2),
+              children: [
+                for (var c = 0; c < headers.length; c++)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: Text.rich(
+                      _parseInline(
+                        p,
+                        headers[c],
+                        baseStyle.copyWith(
+                          fontWeight: FontWeight.w700,
+                          fontSize: (fontSize - 1).clamp(11.0, 24.0),
+                        ),
+                      ),
+                      textAlign: c < alignments.length
+                          ? alignments[c]
+                          : TextAlign.left,
+                    ),
+                  ),
+              ],
+            ),
+            for (final row in rows)
+              TableRow(
+                children: [
+                  for (var c = 0; c < headers.length; c++)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      child: Text.rich(
+                        _parseInline(
+                          p,
+                          c < row.length ? row[c] : '',
+                          baseStyle.copyWith(
+                            fontSize: (fontSize - 1).clamp(11.0, 24.0),
+                          ),
+                        ),
+                        textAlign: c < alignments.length
+                            ? alignments[c]
+                            : TextAlign.left,
+                      ),
+                    ),
+                ],
+              ),
+          ],
+        ),
+      ),
       _MdParagraph(:final text) => Text.rich(_parseInline(p, text, baseStyle)),
     };
   }
@@ -275,11 +340,60 @@ final class _MdList extends _MdBlock {
   final List<_MdListItem> items;
 }
 
+final class _MdTable extends _MdBlock {
+  const _MdTable({
+    required this.headers,
+    required this.alignments,
+    required this.rows,
+  });
+  final List<String> headers;
+  final List<TextAlign> alignments;
+  final List<List<String>> rows;
+}
+
 final RegExp _headingRe = RegExp(r'^(#{1,6})\s+(.*)$');
 final RegExp _ruleRe = RegExp(r'^\s*([-*_])(?:\s*\1){2,}\s*$');
 final RegExp _taskRe = RegExp(r'^\s*[-*+]\s+\[([ xX])\]\s+(.*)$');
 final RegExp _bulletRe = RegExp(r'^\s*[-*+]\s+(.*)$');
 final RegExp _orderedRe = RegExp(r'^\s*(\d+\.)\s+(.*)$');
+final RegExp _tableAlignCellRe = RegExp(r'^:?-{1,}:?$');
+
+List<String> _splitTableRow(String line) {
+  var trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.substring(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.substring(0, trimmed.length - 1);
+  return [for (final cell in trimmed.split('|')) cell.trim()];
+}
+
+List<TextAlign>? _parseTableAlignments(String line) {
+  if (!line.contains('|')) return null;
+  final cells = _splitTableRow(line);
+  if (cells.isEmpty) return null;
+  final alignments = <TextAlign>[];
+  for (final cell in cells) {
+    if (!_tableAlignCellRe.hasMatch(cell)) return null;
+    final left = cell.startsWith(':');
+    final right = cell.endsWith(':');
+    if (left && right) {
+      alignments.add(TextAlign.center);
+    } else if (right) {
+      alignments.add(TextAlign.right);
+    } else {
+      alignments.add(TextAlign.left);
+    }
+  }
+  return alignments;
+}
+
+bool _isTableStart(List<String> lines, int index) {
+  if (index + 1 >= lines.length) return false;
+  final headerLine = lines[index];
+  if (!headerLine.contains('|')) return false;
+  final alignments = _parseTableAlignments(lines[index + 1]);
+  if (alignments == null) return false;
+  final headers = _splitTableRow(headerLine);
+  return headers.isNotEmpty && headers.length == alignments.length;
+}
 
 List<_MdBlock> _parseBlocks(String src) {
   final lines = src.replaceAll('\r\n', '\n').split('\n');
@@ -373,6 +487,30 @@ List<_MdBlock> _parseBlocks(String src) {
       continue;
     }
 
+    // GFM pipe table.
+    if (_isTableStart(lines, i)) {
+      final headers = _splitTableRow(lines[i]);
+      final alignments = _parseTableAlignments(lines[i + 1])!;
+      i += 2;
+      final rows = <List<String>>[];
+      while (i < lines.length) {
+        final l = lines[i];
+        final t = l.trim();
+        if (t.isEmpty ||
+            !t.contains('|') ||
+            t.startsWith('```') ||
+            t.startsWith('>') ||
+            _headingRe.hasMatch(l) ||
+            _ruleRe.hasMatch(l)) {
+          break;
+        }
+        rows.add(_splitTableRow(l));
+        i++;
+      }
+      blocks.add(_MdTable(headers: headers, alignments: alignments, rows: rows));
+      continue;
+    }
+
     // Paragraph (join contiguous plain lines).
     final para = <String>[];
     while (i < lines.length) {
@@ -385,7 +523,8 @@ List<_MdBlock> _parseBlocks(String src) {
           _ruleRe.hasMatch(l) ||
           _taskRe.hasMatch(l) ||
           _bulletRe.hasMatch(l) ||
-          _orderedRe.hasMatch(l)) {
+          _orderedRe.hasMatch(l) ||
+          _isTableStart(lines, i)) {
         break;
       }
       para.add(l);
@@ -398,7 +537,7 @@ List<_MdBlock> _parseBlocks(String src) {
 }
 
 final RegExp _inlineRe = RegExp(
-  r'(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)\n]+\))',
+  r'(`[^`\n]+`|!\[[^\]\n]*\]\([^)\n]*\)|\*\*[^*\n]+\*\*|(?<![A-Za-z0-9_])__[^_\n]+__(?![A-Za-z0-9_])|~~[^~\n]+~~|\*[^*\n]+\*|(?<![A-Za-z0-9_])_[^_\n]+_(?![A-Za-z0-9_])|\[[^\]\n]+\]\([^)\n]+\))',
 );
 
 TextSpan _parseInline(PyxisPalette p, String text, TextStyle base) {
@@ -433,6 +572,36 @@ TextSpan _parseInline(PyxisPalette p, String text, TextStyle base) {
           ),
         ),
       );
+    } else if (tok.startsWith('![')) {
+      final sep = tok.indexOf('](');
+      if (sep >= 2 && tok.endsWith(')')) {
+        final alt = tok.substring(2, sep).trim();
+        final label = alt.isNotEmpty ? '[Image: $alt]' : '[Image]';
+        spans.add(
+          WidgetSpan(
+            alignment: PlaceholderAlignment.baseline,
+            baseline: TextBaseline.alphabetic,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+              decoration: BoxDecoration(
+                color: p.panel2,
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: p.line),
+              ),
+              child: Text(
+                label,
+                style: base.copyWith(
+                  fontSize: (base.fontSize ?? 15) - 1.5,
+                  color: p.muted,
+                  fontStyle: FontStyle.italic,
+                ),
+              ),
+            ),
+          ),
+        );
+      } else {
+        spans.add(TextSpan(text: tok));
+      }
     } else if ((tok.startsWith('**') && tok.endsWith('**')) ||
         (tok.startsWith('__') && tok.endsWith('__'))) {
       spans.add(

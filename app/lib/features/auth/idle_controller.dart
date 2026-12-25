@@ -61,6 +61,7 @@ class AutoLockController extends ChangeNotifier {
   int _minutes = 15;
   bool _busy = false;
   bool _playing = false;
+  final Set<String> _playingSources = {};
   bool _playbackKeepsUnlocked = true;
   int _lastActivityMs = 0;
   int _holds = 0;
@@ -69,6 +70,7 @@ class AutoLockController extends ChangeNotifier {
 
   IdleSnapshot get snapshot => _snapshot;
   bool get isWarning => _snapshot.phase == IdlePhase.warn;
+  bool get isPlaying => _playing;
 
   /// A long operation (disc or archive extraction) is holding the lock off.
   bool get isHolding => _holds > 0;
@@ -98,6 +100,8 @@ class AutoLockController extends ChangeNotifier {
       _snapshot = idlePhase(_lastActivityMs, _lastActivityMs, _minutes);
       _timer = Timer.periodic(const Duration(seconds: 1), (_) => tick());
     } else {
+      _playingSources.clear();
+      _playing = false;
       _snapshot = const IdleSnapshot(IdlePhase.off, -1);
     }
     notifyListeners();
@@ -111,9 +115,16 @@ class AutoLockController extends ChangeNotifier {
   /// Keeps the vault unlocked while a long operation runs, without
   /// counting the operation as activity (unlike [setBusy]). If the idle
   /// time runs out meanwhile, the lock waits for the last [endHold]. Pair
-  /// every call with [endHold] in a `finally`.
-  void beginHold() {
+  /// every call with [endHold] (or the returned release callback) in a
+  /// `finally`.
+  VoidCallback beginHold() {
     _holds++;
+    var released = false;
+    return () {
+      if (released) return;
+      released = true;
+      endHold();
+    };
   }
 
   void endHold() {
@@ -122,10 +133,19 @@ class AutoLockController extends ChangeNotifier {
     if (_holds == 0 && _lockOwed && _unlocked) _lockNow();
   }
 
-  void setPlaying(bool playing) {
-    _playing = playing;
+  /// Tracks playback state per named source (`'video'`, `'audio'`,
+  /// `'slideshow'`, etc.) so overlapping sources do not clobber each other.
+  void setPlayingSource(String source, bool playing) {
+    if (playing) {
+      _playingSources.add(source);
+    } else {
+      _playingSources.remove(source);
+    }
+    _playing = _playingSources.isNotEmpty;
     if (playing && _playbackKeepsUnlocked) recordActivity();
   }
+
+  void setPlaying(bool playing) => setPlayingSource('default', playing);
 
   void recordActivity() {
     if (!_unlocked) return;

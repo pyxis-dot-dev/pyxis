@@ -144,6 +144,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   final TextEditingController _passCtrl = TextEditingController();
   final TextEditingController _searchCtrl = TextEditingController();
   final FocusNode _focusNode = FocusNode();
+  final FocusNode _searchFocus = FocusNode();
   final TransformationController _zoomCtrl = TransformationController();
   final PageController _pageCtrl = PageController();
 
@@ -154,11 +155,15 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   String? _error;
 
   int _currentPage = 0;
+  int? _scrubPage;
   int _quarterTurns = 0;
   bool _invertColors = false;
-  double _zoomScale = 1.0;
+  bool _isZoomed = false;
+  double _displayZoom = 1.0;
+  double _renderZoom = 1.0;
 
   bool _searchVisible = false;
+  bool _searchExecuted = false;
   bool _searching = false;
   bool _popped = false;
   List<FfiPdfSearchHit> _searchHits = const [];
@@ -188,6 +193,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     _passCtrl.dispose();
     _searchCtrl.dispose();
     _focusNode.dispose();
+    _searchFocus.dispose();
     _zoomCtrl.dispose();
     _pageCtrl.dispose();
     super.dispose();
@@ -212,10 +218,31 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   }
 
   void _onZoomChanged() {
-    final s = _zoomCtrl.value.getMaxScaleOnAxis();
-    if ((s - _zoomScale).abs() >= 0.35) {
-      setState(() => _zoomScale = s.clamp(1.0, 4.0));
+    final s = _zoomCtrl.value.getMaxScaleOnAxis().clamp(1.0, 4.0);
+    final zoomed = s > 1.02;
+    final nextRenderZoom =
+        (s - _renderZoom).abs() >= 0.35 || (!zoomed && _renderZoom != 1.0)
+            ? (zoomed ? s : 1.0)
+            : _renderZoom;
+    final pctChanged = (s * 100).round() != (_displayZoom * 100).round();
+    if (zoomed != _isZoomed || nextRenderZoom != _renderZoom || pctChanged) {
+      setState(() {
+        _isZoomed = zoomed;
+        _displayZoom = s;
+        _renderZoom = nextRenderZoom;
+      });
     }
+  }
+
+  void _setZoomScale(double target) {
+    final clamped = target.clamp(1.0, 4.0);
+    widget.app.autoLock.recordActivity();
+    if (clamped <= 1.01) {
+      _zoomCtrl.value = Matrix4.identity();
+    } else {
+      _zoomCtrl.value = Matrix4.diagonal3Values(clamped, clamped, 1.0);
+    }
+    _onZoomChanged();
   }
 
   Future<void> _openDocument({String? password}) async {
@@ -267,7 +294,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   }
 
   int _bucketWidthPx(double logicalWidth, double dpr) {
-    final boost = _zoomScale >= 2.2 ? 2.5 : (_zoomScale >= 1.4 ? 1.75 : 1.0);
+    final boost = _renderZoom >= 2.2 ? 2.5 : (_renderZoom >= 1.4 ? 1.75 : 1.0);
     final raw = (logicalWidth * dpr * boost).round();
     // Bucket to 160 px increments so slight layout jitters hit the cache.
     final bucket = ((raw + 159) ~/ 160) * 160;
@@ -318,7 +345,10 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     _zoomCtrl.value = Matrix4.identity();
     setState(() {
       _currentPage = clamped;
-      _zoomScale = 1.0;
+      _scrubPage = null;
+      _isZoomed = false;
+      _displayZoom = 1.0;
+      _renderZoom = 1.0;
     });
     if (_pageCtrl.hasClients) {
       _pageCtrl.jumpToPage(clamped);
@@ -328,46 +358,33 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   Future<void> _showJumpToPageDialog() async {
     final count = _doc?.pageCount ?? 0;
     if (count <= 1) return;
-    final ctrl = TextEditingController(text: '${_currentPage + 1}');
     final chosen = await showDialog<int>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Go to page'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          decoration: InputDecoration(
-            labelText: 'Page number (1–$count)',
-          ),
-          onSubmitted: (v) {
-            final parsed = int.tryParse(v.trim());
-            if (parsed != null && parsed >= 1 && parsed <= count) {
-              Navigator.of(ctx).pop(parsed - 1);
-            }
-          },
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final parsed = int.tryParse(ctrl.text.trim());
-              if (parsed != null && parsed >= 1 && parsed <= count) {
-                Navigator.of(ctx).pop(parsed - 1);
-              }
-            },
-            child: const Text('Go'),
-          ),
-        ],
+      builder: (_) => _JumpToPageDialog(
+        currentPage: _currentPage,
+        pageCount: count,
       ),
     );
-    ctrl.dispose();
     if (chosen != null && mounted) {
       _goToPage(chosen);
     }
+  }
+
+  void _openSearch() {
+    setState(() => _searchVisible = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _searchFocus.requestFocus();
+    });
+  }
+
+  void _closeSearch() {
+    setState(() {
+      _searchVisible = false;
+      _searchExecuted = false;
+      _searchHits = const [];
+      _searchError = null;
+    });
+    _focusNode.requestFocus();
   }
 
   Future<void> _runSearch() async {
@@ -376,6 +393,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     if (tok == null) return;
     if (query.isEmpty) {
       setState(() {
+        _searchExecuted = false;
         _searchHits = const [];
         _searchError = null;
       });
@@ -394,6 +412,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       if (!mounted || _doc?.docToken != tok) return;
       setState(() {
         _searching = false;
+        _searchExecuted = true;
         _searchHits = hits;
       });
       if (hits.isNotEmpty) {
@@ -403,9 +422,17 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       if (!mounted) return;
       setState(() {
         _searching = false;
+        _searchExecuted = true;
         _searchError = PyxisUiError.from(e).message;
       });
     }
+  }
+
+  bool _isTextInputFocused() {
+    final ctx = FocusManager.instance.primaryFocus?.context;
+    if (ctx == null) return false;
+    if (ctx.widget is EditableText) return true;
+    return ctx.findAncestorWidgetOfExactType<EditableText>() != null;
   }
 
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
@@ -413,17 +440,23 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.escape) {
       if (_searchVisible) {
-        setState(() {
-          _searchVisible = false;
-          _searchHits = const [];
-          _searchError = null;
-        });
+        _closeSearch();
       } else {
         Navigator.of(context).pop();
       }
       return KeyEventResult.handled;
     }
     if (_doc?.docToken == null) return KeyEventResult.ignored;
+
+    final hw = HardwareKeyboard.instance;
+    if ((hw.isControlPressed || hw.isMetaPressed) &&
+        key == LogicalKeyboardKey.keyF) {
+      _openSearch();
+      return KeyEventResult.handled;
+    }
+
+    if (_isTextInputFocused()) return KeyEventResult.ignored;
+
     if (key == LogicalKeyboardKey.arrowRight ||
         key == LogicalKeyboardKey.pageDown) {
       _goToPage(_currentPage + 1);
@@ -440,6 +473,24 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     }
     if (key == LogicalKeyboardKey.end) {
       _goToPage((_doc?.pageCount ?? 1) - 1);
+      return KeyEventResult.handled;
+    }
+    if (event.character == '+' ||
+        key == LogicalKeyboardKey.add ||
+        key == LogicalKeyboardKey.equal ||
+        key == LogicalKeyboardKey.numpadAdd) {
+      _setZoomScale(_displayZoom * 1.25);
+      return KeyEventResult.handled;
+    }
+    if (event.character == '-' ||
+        key == LogicalKeyboardKey.minus ||
+        key == LogicalKeyboardKey.numpadSubtract) {
+      _setZoomScale(_displayZoom / 1.25);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.digit0 ||
+        key == LogicalKeyboardKey.numpad0) {
+      _setZoomScale(1.0);
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -492,10 +543,47 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             ),
             actions: [
               if (hasDoc) ...[
+                if (MediaQuery.sizeOf(context).width >= 640) ...[
+                  IconButton(
+                    icon: const PyxisIcon('zoom-out', size: 18),
+                    tooltip: 'Zoom out (−)',
+                    onPressed: _displayZoom > 1.02
+                        ? () => _setZoomScale(_displayZoom / 1.25)
+                        : null,
+                  ),
+                  TextButton(
+                    onPressed: _displayZoom > 1.02
+                        ? () => _setZoomScale(1.0)
+                        : null,
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: const Size(44, 34),
+                    ),
+                    child: Tooltip(
+                      message: 'Reset zoom (0)',
+                      child: Text(
+                        '${(_displayZoom * 100).round()}%',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: p.text,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const PyxisIcon('zoom-in', size: 18),
+                    tooltip: 'Zoom in (+)',
+                    onPressed: _displayZoom < 3.98
+                        ? () => _setZoomScale(_displayZoom * 1.25)
+                        : null,
+                  ),
+                ],
                 TextButton(
                   onPressed: pageCount > 1 ? _showJumpToPageDialog : null,
                   child: Text(
-                    '${_currentPage + 1} / $pageCount',
+                    '${(_scrubPage ?? _currentPage) + 1} / $pageCount',
                     style: TextStyle(
                       fontWeight: FontWeight.w600,
                       color: p.text,
@@ -506,7 +594,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                   icon: const PyxisIcon('search', size: 19),
                   tooltip: 'Search inside PDF',
                   onPressed: () {
-                    setState(() => _searchVisible = !_searchVisible);
+                    if (_searchVisible) {
+                      _closeSearch();
+                    } else {
+                      _openSearch();
+                    }
                   },
                 ),
                 IconButton(
@@ -570,6 +662,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
               Expanded(
                 child: TextField(
                   controller: _searchCtrl,
+                  focusNode: _searchFocus,
                   autofocus: true,
                   decoration: InputDecoration(
                     isDense: true,
@@ -583,6 +676,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                       ),
                     ),
                   ),
+                  onChanged: (_) {
+                    if (_searchExecuted) {
+                      setState(() => _searchExecuted = false);
+                    }
+                  },
                   onSubmitted: (_) => unawaited(_runSearch()),
                 ),
               ),
@@ -594,13 +692,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
               IconButton(
                 icon: const PyxisIcon('x', size: 16),
                 tooltip: 'Close search',
-                onPressed: () {
-                  setState(() {
-                    _searchVisible = false;
-                    _searchHits = const [];
-                    _searchError = null;
-                  });
-                },
+                onPressed: _closeSearch,
               ),
             ],
           ),
@@ -610,7 +702,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
               _searchError!,
               style: TextStyle(color: p.danger, fontSize: 12),
             ),
-          ] else if (!_searching && _searchCtrl.text.trim().isNotEmpty) ...[
+          ] else if (!_searching &&
+              _searchExecuted &&
+              _searchCtrl.text.trim().isNotEmpty) ...[
             const SizedBox(height: 6),
             if (_searchHits.isEmpty)
               Text(
@@ -711,13 +805,16 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     return PageView.builder(
       controller: _pageCtrl,
       itemCount: doc.pageCount,
-      physics: _zoomScale > 1.05 ? const NeverScrollableScrollPhysics() : null,
+      physics: _isZoomed ? const NeverScrollableScrollPhysics() : null,
       onPageChanged: (idx) {
         widget.app.autoLock.recordActivity();
         _zoomCtrl.value = Matrix4.identity();
         setState(() {
           _currentPage = idx;
-          _zoomScale = 1.0;
+          _scrubPage = null;
+          _isZoomed = false;
+          _displayZoom = 1.0;
+          _renderZoom = 1.0;
         });
       },
       itemBuilder: (context, idx) {
@@ -737,7 +834,8 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                 child: Padding(
                   padding: const EdgeInsets.all(12),
                   child: _PdfPageCanvas(
-                    key: ValueKey('${doc.docToken}:$idx:$targetPx'),
+                    key: ValueKey('${doc.docToken}:$idx'),
+                    targetWidthPx: targetPx,
                     pageSize: pageSize,
                     quarterTurns: _quarterTurns,
                     invertColors: _invertColors,
@@ -881,9 +979,18 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             child: Slider(
               min: 0,
               max: (pageCount - 1).toDouble(),
-              divisions: pageCount > 1 ? pageCount - 1 : 1,
-              value: _currentPage.clamp(0, pageCount - 1).toDouble(),
-              onChanged: (v) => _goToPage(v.round()),
+              divisions: pageCount > 1 && pageCount <= 100
+                  ? pageCount - 1
+                  : null,
+              value: (_scrubPage ?? _currentPage)
+                  .clamp(0, pageCount - 1)
+                  .toDouble(),
+              onChanged: (v) => setState(() => _scrubPage = v.round()),
+              onChangeEnd: (v) {
+                final target = v.round();
+                setState(() => _scrubPage = null);
+                _goToPage(target);
+              },
             ),
           ),
           IconButton(
@@ -899,15 +1006,96 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   }
 }
 
+class _JumpToPageDialog extends StatefulWidget {
+  const _JumpToPageDialog({
+    required this.currentPage,
+    required this.pageCount,
+  });
+
+  final int currentPage;
+  final int pageCount;
+
+  @override
+  State<_JumpToPageDialog> createState() => _JumpToPageDialogState();
+}
+
+class _JumpToPageDialogState extends State<_JumpToPageDialog> {
+  late final TextEditingController _ctrl;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    final initialText = '${widget.currentPage + 1}';
+    _ctrl = TextEditingController(text: initialText)
+      ..selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: initialText.length,
+      );
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _trySubmit(String raw) {
+    final parsed = int.tryParse(raw.trim());
+    if (parsed != null && parsed >= 1 && parsed <= widget.pageCount) {
+      Navigator.of(context).pop(parsed - 1);
+    } else {
+      setState(
+        () => _errorText =
+            'Enter a page number between 1 and ${widget.pageCount}.',
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Go to page'),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        keyboardType: TextInputType.number,
+        decoration: InputDecoration(
+          labelText: 'Page number (1–${widget.pageCount})',
+          errorText: _errorText,
+        ),
+        onChanged: (_) {
+          if (_errorText != null) {
+            setState(() => _errorText = null);
+          }
+        },
+        onSubmitted: _trySubmit,
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => _trySubmit(_ctrl.text),
+          child: const Text('Go'),
+        ),
+      ],
+    );
+  }
+}
+
 class _PdfPageCanvas extends StatefulWidget {
   const _PdfPageCanvas({
     super.key,
+    required this.targetWidthPx,
     required this.pageSize,
     required this.quarterTurns,
     required this.invertColors,
     required this.loader,
   });
 
+  final int targetWidthPx;
   final FfiPdfPageSize pageSize;
   final int quarterTurns;
   final bool invertColors;
@@ -921,6 +1109,7 @@ class _PdfPageCanvasState extends State<_PdfPageCanvas> {
   Uint8List? _bytes;
   String? _error;
   bool _loading = true;
+  int _requestSeq = 0;
 
   @override
   void initState() {
@@ -928,20 +1117,60 @@ class _PdfPageCanvasState extends State<_PdfPageCanvas> {
     unawaited(_load());
   }
 
+  @override
+  void didUpdateWidget(covariant _PdfPageCanvas oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.targetWidthPx != widget.targetWidthPx) {
+      unawaited(_load());
+    }
+  }
+
+  @override
+  void dispose() {
+    _requestSeq++;
+    final old = _bytes;
+    _bytes = null;
+    _wipeOwnedBytes(old);
+    super.dispose();
+  }
+
+  static void _wipeOwnedBytes(Uint8List? bytes) {
+    if (bytes == null) return;
+    try {
+      PaintingBinding.instance.imageCache.evict(MemoryImage(bytes));
+    } catch (_) {}
+    try {
+      bytes.fillRange(0, bytes.length, 0);
+    } catch (_) {}
+  }
+
   Future<void> _load() async {
+    final seq = ++_requestSeq;
     try {
       final bytes = await widget.loader();
-      if (!mounted) return;
+      if (!mounted || seq != _requestSeq) return;
+      if (bytes == null) {
+        if (_bytes == null) {
+          setState(() => _loading = false);
+        }
+        return;
+      }
+      final owned = Uint8List.fromList(bytes);
+      final old = _bytes;
       setState(() {
-        _bytes = bytes;
+        _bytes = owned;
+        _error = null;
         _loading = false;
       });
+      _wipeOwnedBytes(old);
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _error = PyxisUiError.from(e).message;
-        _loading = false;
-      });
+      if (!mounted || seq != _requestSeq) return;
+      if (_bytes == null) {
+        setState(() {
+          _error = PyxisUiError.from(e).message;
+          _loading = false;
+        });
+      }
     }
   }
 

@@ -58,6 +58,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   bool _syncingFromPageView = false;
   bool _popped = false;
   bool _strippingExif = false;
+  bool _detailsSheetOpen = false;
   final Map<String, int> _updatedSizes = {};
 
   // Swipe-down-to-dismiss state (only active at 1.0x zoom with single pointer).
@@ -156,11 +157,15 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     for (final i in candidates) {
       if (i < 0 || i >= widget.images.length) continue;
       final id = widget.images[i].id;
-      final genKey = '${media.cache.generation}:$id';
+      final ver = media.fullImageVersion(id);
+      final genKey = '${media.cache.generation}:$ver:$id';
       if (_prefetchedIds.contains(genKey)) continue;
       _prefetchedIds.add(genKey);
       unawaited(
-        precacheImage(media.fullImageProvider(id), context).catchError((_) {
+        precacheImage(
+          media.fullImageProvider(id, cacheVersion: ver),
+          context,
+        ).catchError((_) {
           _prefetchedIds.remove(genKey);
         }),
       );
@@ -209,6 +214,11 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     }
   }
 
+  bool _isTouchLayout(BuildContext context) =>
+      Platform.isAndroid ||
+      Platform.isIOS ||
+      PyxisBreakpoints.isMobile(context);
+
   KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     widget.app.autoLock.recordActivity();
@@ -234,16 +244,30 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.keyI) {
-      setState(() => _showInfo = !_showInfo);
+      if (_isTouchLayout(context)) {
+        if (widget.images.isNotEmpty) {
+          unawaited(
+            _showMobileDetailsSheet(
+              context,
+              widget.images[_slideshow.currentIndex],
+            ),
+          );
+        }
+      } else {
+        setState(() => _showInfo = !_showInfo);
+      }
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.equal ||
-        key == LogicalKeyboardKey.numpadAdd) {
+        key == LogicalKeyboardKey.add ||
+        key == LogicalKeyboardKey.numpadAdd ||
+        event.character == '+') {
       _zoomBy(1.25);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.minus ||
-        key == LogicalKeyboardKey.numpadSubtract) {
+        key == LogicalKeyboardKey.numpadSubtract ||
+        event.character == '-') {
       _zoomBy(0.8);
       return KeyEventResult.handled;
     }
@@ -274,6 +298,19 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
       if (!mounted) return;
       if (res.hadMetadata) {
         _updatedSizes[entry.id] = res.newSize;
+        final media = widget.app.mediaSession;
+        if (media != null) {
+          final thumbVer = widget.app.thumbVersion(entry.id);
+          final oldThumb = media.thumbnailProvider(
+            entry.id,
+            cacheBuster: thumbVer,
+          );
+          final oldFull = media.fullImageProvider(entry.id);
+          unawaited(oldThumb.evict());
+          unawaited(oldFull.evict());
+          media.bumpFullImageVersion(entry.id, thumbCacheBuster: thumbVer);
+        }
+        _prefetchedIds.removeWhere((k) => k.endsWith(':${entry.id}'));
         widget.app.notifyMediaReplaced(entry.id);
         unawaited(widget.app.refreshVault());
         ScaffoldMessenger.of(context)
@@ -316,83 +353,89 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     BuildContext context,
     FfiEntryInfo entry,
   ) async {
+    if (_detailsSheetOpen) return;
+    _detailsSheetOpen = true;
     final p = PyxisPalette.of(context);
     final readOnly = widget.app.vaultInfo?.readOnly ?? false;
     final canStrip = !readOnly && canStripExifMetadata(entry.name);
     final displaySize = _updatedSizes[entry.id] ?? entry.size.toInt();
-    await showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                entry.name.split('/').last,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        builder: (ctx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  entry.name.split('/').last,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                'Path: ${entry.name}',
-                style: TextStyle(fontSize: 13, color: p.muted),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Size: ${formatSize(displaySize)} · Zoom: $_zoomPct%',
-                style: TextStyle(fontSize: 13, color: p.muted),
-              ),
-              if (entry.tags.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final tag in entry.tags)
-                      Chip(
-                        label: Text(tag, style: const TextStyle(fontSize: 12)),
-                        visualDensity: VisualDensity.compact,
-                      ),
-                  ],
+                const SizedBox(height: 10),
+                Text(
+                  'Path: ${entry.name}',
+                  style: TextStyle(fontSize: 13, color: p.muted),
                 ),
+                const SizedBox(height: 4),
+                Text(
+                  'Size: ${formatSize(displaySize)} · Zoom: $_zoomPct%',
+                  style: TextStyle(fontSize: 13, color: p.muted),
+                ),
+                if (entry.tags.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final tag in entry.tags)
+                        Chip(
+                          label: Text(tag, style: const TextStyle(fontSize: 12)),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                    ],
+                  ),
+                ],
+                if (canStrip || _zoomPct != 100) ...[
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (canStrip)
+                        OutlinedButton.icon(
+                          icon: const PyxisIcon('shield-check', size: 15),
+                          onPressed: _strippingExif
+                              ? null
+                              : () {
+                                  Navigator.of(ctx).pop();
+                                  unawaited(_stripMetadata(entry));
+                                },
+                          label: const Text('Strip EXIF metadata'),
+                        ),
+                      if (_zoomPct != 100)
+                        OutlinedButton(
+                          onPressed: () {
+                            Navigator.of(ctx).pop();
+                            _resetViewTransform();
+                          },
+                          child: const Text('Reset zoom to 100%'),
+                        ),
+                    ],
+                  ),
+                ],
               ],
-              if (canStrip || _zoomPct != 100) ...[
-                const SizedBox(height: 14),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    if (canStrip)
-                      OutlinedButton.icon(
-                        icon: const PyxisIcon('shield-check', size: 15),
-                        onPressed: _strippingExif
-                            ? null
-                            : () {
-                                Navigator.of(ctx).pop();
-                                unawaited(_stripMetadata(entry));
-                              },
-                        label: const Text('Strip EXIF metadata'),
-                      ),
-                    if (_zoomPct != 100)
-                      OutlinedButton(
-                        onPressed: () {
-                          Navigator.of(ctx).pop();
-                          _resetViewTransform();
-                        },
-                        child: const Text('Reset zoom to 100%'),
-                      ),
-                  ],
-                ),
-              ],
-            ],
+            ),
           ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _detailsSheetOpen = false;
+    }
   }
 
   @override
@@ -416,10 +459,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     final bgOpacity = (1.0 - dismissFraction * 0.78).clamp(0.15, 1.0);
     final dragScale = 1.0 - dismissFraction * 0.14;
     final showHud = _hudVisible && _dismissDragY < 8.0;
-    final isTouchLayout =
-        Platform.isAndroid ||
-        Platform.isIOS ||
-        PyxisBreakpoints.isMobile(context);
+    final isTouchLayout = _isTouchLayout(context);
 
     return PyxisMediaDarkTheme(
       app: widget.app,
@@ -557,7 +597,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                   ),
                                 ),
                                 Text(
-                                  '${currentIndex + 1} / ${widget.images.length} · ${formatSize(entry.size.toInt())} · $_zoomPct%',
+                                  '${currentIndex + 1} / ${widget.images.length} · ${formatSize(_updatedSizes[entry.id] ?? entry.size.toInt())} · $_zoomPct%',
                                   style: TextStyle(
                                     color: p.muted,
                                     fontSize: 12,
@@ -693,7 +733,9 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                     children: [
                                       IconButton(
                                         icon: PyxisIcon(
-                                          _slideshow.isPlaying ? 'x' : 'play',
+                                          _slideshow.isPlaying
+                                              ? 'pause'
+                                              : 'play',
                                           size: 18,
                                           color: _slideshow.isPlaying
                                               ? p.accent
@@ -754,7 +796,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                                     FilledButton.icon(
                                       onPressed: _slideshow.togglePlay,
                                       icon: PyxisIcon(
-                                        _slideshow.isPlaying ? 'x' : 'play',
+                                        _slideshow.isPlaying ? 'pause' : 'play',
                                         size: 15,
                                         color: p.onAccent,
                                       ),
@@ -1147,7 +1189,11 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
       entry.id,
       cacheBuster: widget.app.thumbVersion(entry.id),
     );
-    final fullProvider = media.fullImageProvider(entry.id);
+    final fullVersion = media.fullImageVersion(entry.id);
+    final fullProvider = media.fullImageProvider(
+      entry.id,
+      cacheVersion: fullVersion,
+    );
 
     return _wrapZoomable(
       Hero(
@@ -1171,7 +1217,7 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
 
                 // Layer 2: Full-resolution image smoothly cross-fading in
                 Image(
-                  key: ValueKey('full:${entry.id}'),
+                  key: ValueKey('full:${entry.id}:$fullVersion'),
                   image: fullProvider,
                   fit: BoxFit.contain,
                   filterQuality: FilterQuality.medium,

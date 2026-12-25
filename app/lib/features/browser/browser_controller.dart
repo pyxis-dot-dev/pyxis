@@ -9,6 +9,57 @@ import 'package:pyxis/platform/pyxis_os.dart';
 
 enum SidebarTab { folders, tags }
 
+/// Formats a desktop export summary including cancelled state and skipped items.
+String describeExport(FfiExportResult exported) {
+  final files = exported.files.toInt();
+  final parts = <String>[];
+  if (exported.cancelled) {
+    parts.add(
+      files > 0
+          ? 'Export cancelled (${plural(files, 'file')} exported to ${exported.dest}).'
+          : 'Export cancelled.',
+    );
+  } else {
+    parts.add('Exported ${plural(files, 'file')} to ${exported.dest}.');
+  }
+  if (exported.skipped.isNotEmpty) {
+    final preview = exported.skipped
+        .take(3)
+        .map((p) => p.reason.isEmpty ? p.from : '${p.from} (${p.reason})')
+        .join('; ');
+    final more = exported.skipped.length > 3 ? '…' : '';
+    parts.add('Skipped ${exported.skipped.length}: $preview$more.');
+  }
+  return parts.join(' ');
+}
+
+/// Formats an Android "Save to device" summary including cancelled/failed items.
+String describeSaveToDevice(FfiSaveResult saved) {
+  final count = saved.saved.toInt();
+  final bytes = saved.bytes.toInt();
+  final parts = <String>[];
+  if (saved.cancelled) {
+    parts.add(
+      count > 0
+          ? 'Save cancelled (${plural(count, 'file')}, ${formatSize(bytes)} saved).'
+          : 'Save cancelled.',
+    );
+  } else {
+    parts.add('Saved ${plural(count, 'file')} (${formatSize(bytes)}).');
+  }
+  final failedCount = saved.failedCount.toInt();
+  if (failedCount > 0) {
+    final preview = saved.failed
+        .take(3)
+        .map((p) => p.reason.isEmpty ? p.file : '${p.file} (${p.reason})')
+        .join('; ');
+    final more = saved.failed.length > 3 ? '…' : '';
+    final detail = preview.isEmpty ? '' : ': $preview$more';
+    parts.add('${plural(failedCount, 'file')} failed$detail.');
+  }
+  return parts.join(' ');
+}
+
 /// Manages browser navigation, filtering, sorting, multi-selection, and all
 /// file-manager/import/tag mutations inside an unlocked vault.
 class BrowserController extends ChangeNotifier {
@@ -30,6 +81,7 @@ class BrowserController extends ChangeNotifier {
   final Set<String> selectedKeys = {};
   String? _lastAnchorKey;
   List<FfiUndoItem>? lastUndo;
+  bool toastUndoable = false;
   String? toast;
 
   FfiEntryList get entryList =>
@@ -72,9 +124,17 @@ class BrowserController extends ChangeNotifier {
     return refs;
   }
 
-  void setToast(String? msg) {
+  void setToast(String? msg, {bool undoable = false}) {
     toast = msg;
+    toastUndoable =
+        msg != null && undoable && lastUndo != null && lastUndo!.isNotEmpty;
     notifyListeners();
+  }
+
+  /// Drops any pending move/rename undo state after a non-undoable mutation.
+  void invalidateUndo() {
+    lastUndo = null;
+    toastUndoable = false;
   }
 
   void setGridColumns(int columns) {
@@ -86,8 +146,14 @@ class BrowserController extends ChangeNotifier {
   }
 
   void navigateTo(String folder) {
-    if (currentFolder == folder) return;
+    final clearingFilters =
+        searchWholeVault && (searchQuery.isNotEmpty || activeTags.isNotEmpty);
+    if (currentFolder == folder && !clearingFilters) return;
     currentFolder = folder;
+    if (clearingFilters) {
+      searchQuery = '';
+      activeTags.clear();
+    }
     clearSelection();
     app.autoLock.recordActivity();
     notifyListeners();
@@ -107,6 +173,7 @@ class BrowserController extends ChangeNotifier {
 
   void toggleSearchScope() {
     searchWholeVault = !searchWholeVault;
+    app.autoLock.recordActivity();
     notifyListeners();
   }
 
@@ -121,6 +188,14 @@ class BrowserController extends ChangeNotifier {
   void clearTagFilters() {
     if (activeTags.isEmpty) return;
     activeTags.clear();
+    notifyListeners();
+  }
+
+  void clearFilters() {
+    if (searchQuery.isEmpty && activeTags.isEmpty) return;
+    searchQuery = '';
+    activeTags.clear();
+    app.autoLock.recordActivity();
     notifyListeners();
   }
 
@@ -217,6 +292,7 @@ class BrowserController extends ChangeNotifier {
     selectedKeys.clear();
     _lastAnchorKey = null;
     lastUndo = null;
+    toastUndoable = false;
     toast = null;
     notifyListeners();
   }
@@ -230,6 +306,7 @@ class BrowserController extends ChangeNotifier {
     app.clearError();
     try {
       await app.backend.fmMkdir(fullPath);
+      invalidateUndo();
       await app.refreshVault();
       setToast('Created folder "$trimmed".');
       return true;
@@ -252,6 +329,7 @@ class BrowserController extends ChangeNotifier {
         fileName: trimmed,
         content: content,
       );
+      invalidateUndo();
       await app.refreshVault();
       setToast('Created "$trimmed".');
       return created;
@@ -278,8 +356,11 @@ class BrowserController extends ChangeNotifier {
     app.clearError();
     try {
       final result = await app.backend.fmApply(request, decisions);
-      if (result.undo != null && result.undo!.isNotEmpty) {
+      final hasUndo = result.undo != null && result.undo!.isNotEmpty;
+      if (hasUndo) {
         lastUndo = result.undo;
+      } else {
+        invalidateUndo();
       }
       clearSelection();
       await app.refreshVault();
@@ -288,7 +369,7 @@ class BrowserController extends ChangeNotifier {
         FfiOpKind.copy => 'Copied',
         FfiOpKind.rename => 'Renamed',
       };
-      setToast('$verb ${plural(result.done.length, 'item')}.');
+      setToast('$verb ${plural(result.done.length, 'item')}.', undoable: hasUndo);
       return result;
     } catch (e) {
       app.setError(e);
@@ -302,7 +383,7 @@ class BrowserController extends ChangeNotifier {
     app.clearError();
     try {
       await app.backend.fmUndo(undo);
-      lastUndo = null;
+      invalidateUndo();
       await app.refreshVault();
       setToast('Undid last move/rename.');
     } catch (e) {
@@ -314,19 +395,51 @@ class BrowserController extends ChangeNotifier {
     final refs = selectedItemRefs();
     if (refs.isEmpty) return;
     app.clearError();
+    final deletedFolderPaths = <String>{};
+    final deletedIds = <String>{};
+    for (final ref in refs) {
+      ref.when(
+        entry: (id) => deletedIds.add(id),
+        folder: (path) => deletedFolderPaths.add(path),
+      );
+    }
+    if (deletedFolderPaths.isNotEmpty) {
+      for (final entry in entryList.entries) {
+        for (final folder in deletedFolderPaths) {
+          if (entry.name.startsWith('$folder/')) {
+            deletedIds.add(entry.id);
+            break;
+          }
+        }
+      }
+    }
+    final release = app.autoLock.beginHold();
     try {
       final res = await app.backend.fmDelete(refs);
-      for (final ref in refs) {
-        ref.when(
-          entry: (id) => app.mediaCache.evict(id),
-          folder: (_) {},
-        );
+      for (final id in deletedIds) {
+        app.mediaCache.evict(id);
       }
+      if (deletedIds.isNotEmpty) {
+        await app.audio.removeDeletedEntries(deletedIds);
+      }
+      invalidateUndo();
       clearSelection();
       await app.refreshVault();
-      setToast('Deleted ${plural(res.deleted.toInt(), 'file')}.');
+      final deletedFiles = res.deleted.toInt();
+      final deletedFolders = deletedFolderPaths.length;
+      if (deletedFiles == 0 && deletedFolders > 0) {
+        setToast('Deleted ${plural(deletedFolders, 'folder')}.');
+      } else if (deletedFiles > 0 && deletedFolders > 0) {
+        setToast(
+          'Deleted ${plural(deletedFiles, 'file')} and ${plural(deletedFolders, 'folder')}.',
+        );
+      } else {
+        setToast('Deleted ${plural(deletedFiles, 'file')}.');
+      }
     } catch (e) {
       app.setError(e);
+    } finally {
+      release();
     }
   }
 
@@ -343,24 +456,24 @@ class BrowserController extends ChangeNotifier {
     final refs = selectedItemRefs();
     if (refs.isEmpty) return;
     app.clearError();
+    final release = app.autoLock.beginHold();
     try {
       if (app.platformInfo.saveToDevice) {
         final saved = await app.backend.saveToDevice(refs);
         if (saved != null) {
-          setToast(
-            'Saved ${plural(saved.saved.toInt(), 'file')} (${formatSize(saved.bytes.toInt())}).',
-          );
+          setToast(describeSaveToDevice(saved));
         }
       } else {
         final exported = await app.backend.fmExport(refs);
         if (exported != null) {
-          setToast(
-            'Exported ${plural(exported.files.toInt(), 'file')} to ${exported.dest}.',
-          );
+          setToast(describeExport(exported));
         }
       }
     } catch (e) {
       app.setError(e);
+    } finally {
+      app.clearProgress();
+      release();
     }
   }
 
@@ -373,6 +486,7 @@ class BrowserController extends ChangeNotifier {
     app.clearError();
     try {
       final res = await app.backend.tagsAdd(refs, cleaned);
+      invalidateUndo();
       await app.refreshVault();
       setToast('Added tag "${res.tag}" to ${plural(res.changed.toInt(), 'file')}.');
     } catch (e) {
@@ -386,6 +500,7 @@ class BrowserController extends ChangeNotifier {
     app.clearError();
     try {
       final res = await app.backend.tagsRemove(refs, tag);
+      invalidateUndo();
       await app.refreshVault();
       setToast('Removed tag "${res.tag}" from ${plural(res.changed.toInt(), 'file')}.');
     } catch (e) {
@@ -399,6 +514,7 @@ class BrowserController extends ChangeNotifier {
     app.clearError();
     try {
       final res = await app.backend.tagsRename(from, cleaned);
+      invalidateUndo();
       if (activeTags.remove(from)) activeTags.add(res.tag);
       await app.refreshVault();
       setToast('Renamed tag "$from" to "${res.tag}".');
@@ -411,6 +527,7 @@ class BrowserController extends ChangeNotifier {
     app.clearError();
     try {
       await app.backend.tagsDelete(tag);
+      invalidateUndo();
       activeTags.remove(tag);
       await app.refreshVault();
       setToast('Deleted tag "$tag".');
@@ -423,6 +540,7 @@ class BrowserController extends ChangeNotifier {
 
   Future<FfiAddResult?> startAddFiles({bool? wipe, bool? delete}) async {
     app.clearError();
+    final release = app.autoLock.beginHold();
     try {
       final res = await app.backend.addFiles(
         prefix: currentFolder,
@@ -432,13 +550,17 @@ class BrowserController extends ChangeNotifier {
       await _afterAdd(res);
       return res;
     } catch (e) {
+      app.clearProgress();
       app.setError(e);
       return null;
+    } finally {
+      release();
     }
   }
 
   Future<FfiAddResult?> startAddFolder({bool? wipe, bool? delete}) async {
     app.clearError();
+    final release = app.autoLock.beginHold();
     try {
       final res = await app.backend.addFolder(
         prefix: currentFolder,
@@ -448,13 +570,37 @@ class BrowserController extends ChangeNotifier {
       await _afterAdd(res);
       return res;
     } catch (e) {
+      app.clearProgress();
       app.setError(e);
       return null;
+    } finally {
+      release();
+    }
+  }
+
+  Future<FfiAddResult?> importDropped({bool? wipe, bool? delete}) async {
+    app.clearError();
+    final release = app.autoLock.beginHold();
+    try {
+      final res = await app.backend.importDropped(
+        prefix: currentFolder,
+        wipe: wipe ?? app.settings.wipeAfterImport,
+        delete: delete ?? app.settings.deleteAfterImport,
+      );
+      await _afterAdd(res);
+      return res;
+    } catch (e) {
+      app.clearProgress();
+      app.setError(e);
+      return null;
+    } finally {
+      release();
     }
   }
 
   Future<FfiAddResult?> startImportShared({bool? delete}) async {
     app.clearError();
+    final release = app.autoLock.beginHold();
     try {
       final res = await app.backend.importShared(
         prefix: currentFolder,
@@ -464,8 +610,11 @@ class BrowserController extends ChangeNotifier {
       await _afterAdd(res);
       return res;
     } catch (e) {
+      app.clearProgress();
       app.setError(e);
       return null;
+    } finally {
+      release();
     }
   }
 
@@ -475,6 +624,7 @@ class BrowserController extends ChangeNotifier {
     bool? delete,
   }) async {
     app.clearError();
+    final release = app.autoLock.beginHold();
     try {
       final res = await app.backend.confirmImport(
         token: token,
@@ -484,26 +634,34 @@ class BrowserController extends ChangeNotifier {
       await _afterAdd(res);
       return res;
     } catch (e) {
+      app.clearProgress();
       app.setError(e);
       return null;
+    } finally {
+      release();
     }
   }
 
   Future<FfiAddResult?> confirmPendingGrow(String token) async {
     app.clearError();
+    final release = app.autoLock.beginHold();
     try {
       final res = await app.backend.confirmContainerGrow(token);
       await _afterAdd(res);
       return res;
     } catch (e) {
+      app.clearProgress();
       app.setError(e);
       return null;
+    } finally {
+      release();
     }
   }
 
   Future<void> _afterAdd(FfiAddResult res) async {
-    app.progress = null;
+    app.clearProgress();
     if (res.pending == null && res.pendingGrow == null) {
+      invalidateUndo();
       await app.refreshVault();
       final msg = describeAdd(res);
       if (msg.isNotEmpty) setToast(msg);
@@ -523,10 +681,12 @@ class BrowserController extends ChangeNotifier {
   Future<FfiCreateArchiveResult> createArchive(FfiCreateArchiveRequest request) async {
     app.clearError();
     app.autoLock.recordActivity();
+    final release = app.autoLock.beginHold();
     try {
       final res = await app.backend.createArchive(request);
-      app.progress = null;
+      app.clearProgress();
       if (!res.cancelled) {
+        invalidateUndo();
         clearSelection();
         await app.refreshVault();
         final deletedSuffix = res.originalsDeleted > BigInt.zero
@@ -541,8 +701,10 @@ class BrowserController extends ChangeNotifier {
       }
       return res;
     } catch (e) {
-      app.progress = null;
+      app.clearProgress();
       rethrow;
+    } finally {
+      release();
     }
   }
 
@@ -551,10 +713,13 @@ class BrowserController extends ChangeNotifier {
     app.autoLock.recordActivity();
     // Keep the vault open until the extraction ends; lock then if the
     // idle time ran out meanwhile.
-    app.autoLock.beginHold();
+    final release = app.autoLock.beginHold();
     try {
       final res = await app.backend.extractArchive(request);
-      app.progress = null;
+      app.clearProgress();
+      if (res.extractedFiles > BigInt.zero || res.archiveDeleted) {
+        invalidateUndo();
+      }
       clearSelection();
       await app.refreshVault();
       if (res.cancelled) {
@@ -574,10 +739,10 @@ class BrowserController extends ChangeNotifier {
       }
       return res;
     } catch (e) {
-      app.progress = null;
+      app.clearProgress();
       rethrow;
     } finally {
-      app.autoLock.endHold();
+      release();
     }
   }
 
@@ -588,10 +753,13 @@ class BrowserController extends ChangeNotifier {
   ) async {
     app.clearError();
     app.autoLock.recordActivity();
-    app.autoLock.beginHold();
+    final release = app.autoLock.beginHold();
     try {
       final res = await app.backend.extractDisc(request);
-      app.progress = null;
+      app.clearProgress();
+      if (res.extractedFiles > BigInt.zero) {
+        invalidateUndo();
+      }
       await app.refreshVault();
       if (res.cancelled) {
         setToast(
@@ -610,10 +778,10 @@ class BrowserController extends ChangeNotifier {
       }
       return res;
     } catch (e) {
-      app.progress = null;
+      app.clearProgress();
       rethrow;
     } finally {
-      app.autoLock.endHold();
+      release();
     }
   }
 }

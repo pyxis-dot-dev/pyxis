@@ -491,9 +491,13 @@ class VideoSettingsPanel extends StatelessWidget {
             _Section(
               title: 'Audio track',
               child: _Chips<String>(
-                values: [for (final t in audioTracks) t.$1],
-                selected: audioTrackId,
-                label: (id) => audioTracks.firstWhere((t) => t.$1 == id).$2,
+                values: ['auto', for (final t in audioTracks) t.$1],
+                selected: audioTracks.any((t) => t.$1 == audioTrackId)
+                    ? audioTrackId
+                    : 'auto',
+                label: (id) => id == 'auto'
+                    ? 'Auto'
+                    : audioTracks.firstWhere((t) => t.$1 == id).$2,
                 onSelected: onAudioTrack,
               ),
             ),
@@ -501,11 +505,17 @@ class VideoSettingsPanel extends StatelessWidget {
             _Section(
               title: 'Subtitles',
               child: _Chips<String>(
-                values: ['no', for (final t in subtitleTracks) t.$1],
-                selected: subtitleTrackId,
-                label: (id) => id == 'no'
-                    ? 'Off'
-                    : subtitleTracks.firstWhere((t) => t.$1 == id).$2,
+                values: ['no', 'auto', for (final t in subtitleTracks) t.$1],
+                selected:
+                    subtitleTrackId == 'no' ||
+                        subtitleTracks.any((t) => t.$1 == subtitleTrackId)
+                    ? subtitleTrackId
+                    : 'auto',
+                label: (id) => switch (id) {
+                  'no' => 'Off',
+                  'auto' => 'Auto',
+                  _ => subtitleTracks.firstWhere((t) => t.$1 == id).$2,
+                },
                 onSelected: onSubtitleTrack,
               ),
             ),
