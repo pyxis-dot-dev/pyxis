@@ -549,6 +549,9 @@ class BrowserController extends ChangeNotifier {
   Future<FfiExtractResult> extractArchive(FfiExtractRequest request) async {
     app.clearError();
     app.autoLock.recordActivity();
+    // Keep the vault open until the extraction ends; lock then if the
+    // idle time ran out meanwhile.
+    app.autoLock.beginHold();
     try {
       final res = await app.backend.extractArchive(request);
       app.progress = null;
@@ -573,6 +576,8 @@ class BrowserController extends ChangeNotifier {
     } catch (e) {
       app.progress = null;
       rethrow;
+    } finally {
+      app.autoLock.endHold();
     }
   }
 
@@ -583,6 +588,7 @@ class BrowserController extends ChangeNotifier {
   ) async {
     app.clearError();
     app.autoLock.recordActivity();
+    app.autoLock.beginHold();
     try {
       final res = await app.backend.extractDisc(request);
       app.progress = null;
@@ -606,6 +612,8 @@ class BrowserController extends ChangeNotifier {
     } catch (e) {
       app.progress = null;
       rethrow;
+    } finally {
+      app.autoLock.endHold();
     }
   }
 }

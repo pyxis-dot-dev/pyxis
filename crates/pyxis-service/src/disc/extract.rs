@@ -171,7 +171,13 @@ impl AppService {
                 } else if entry.zisofs {
                     ctx.note_skipped(&shown(), "compressed (zisofs) file");
                 } else {
-                    let src = disc_source(&session, &disc, ctx.cancel_flag(), progress.counter());
+                    let src = disc_source(
+                        &session,
+                        &disc,
+                        ctx.cancel_flag(),
+                        progress.counter(),
+                        Some(Arc::clone(&progress)),
+                    );
                     let mut reader = MemberReader::new(src, entry).map_err(disc_error)?;
                     ctx.commit_reader(&rel, &mut reader)?;
                 }

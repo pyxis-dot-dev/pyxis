@@ -8,9 +8,16 @@ use std::io::{Cursor, Seek, SeekFrom};
 
 /// An unlocked service on a small test container (cheap KDF).
 fn unlocked_service() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppService>) {
+    unlocked_service_with_events(Arc::new(crate::providers::NoopEventSink))
+}
+
+fn unlocked_service_with_events(
+    events: Arc<dyn crate::providers::EventSink>,
+) -> (tempfile::TempDir, tempfile::TempDir, Arc<AppService>) {
     let cfg = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let providers = HostProviders {
+        events,
         paths: Arc::new(StaticPathsProvider {
             config_dir: Some(cfg.path().to_path_buf()),
             data_dir: Some(cfg.path().to_path_buf()),
@@ -240,6 +247,55 @@ fn extract_whole_disc_into_a_new_folder() {
         .filter_map(|e| crate::archive::folder_entry_path(e).map(str::to_owned))
         .collect();
     assert!(folders.contains(&"Backups/holiday/Empty".to_owned()));
+}
+
+/// Records progress and holds each update a little past the 100 ms
+/// throttle, so the next read is always allowed to send one.
+#[derive(Default)]
+struct SlowRecorder(std::sync::Mutex<Vec<crate::Progress>>);
+
+impl crate::providers::EventSink for SlowRecorder {
+    fn progress(&self, progress: crate::Progress) {
+        self.0.lock().unwrap().push(progress);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+}
+
+#[test]
+fn extract_progress_moves_inside_one_large_file() {
+    let events = Arc::new(SlowRecorder::default());
+    let (_c, _v, svc) = unlocked_service_with_events(events.clone());
+    let big = pattern(4 * 64 * 1024, 7);
+    let mut b = IsoBuilder::new("Big");
+    b.file("big.bin", &big);
+    let id = add_bytes(&svc, "big.iso", &b.build().bytes);
+    let info = svc.inspect_disc(id).unwrap();
+    events.0.lock().unwrap().clear();
+    let res = svc
+        .extract_disc(DiscExtractRequest {
+            token: info.token,
+            items: Vec::new(),
+            dest_folder: String::new(),
+            create_subfolder: false,
+            conflict_mode: ConflictMode::KeepBoth,
+        })
+        .unwrap();
+    assert_eq!(res.extracted_files, 1);
+    let total = big.len() as u64;
+    let sent = events.0.lock().unwrap().clone();
+    // Before the one file is done (label still 0/1), the byte count
+    // must already be moving: the bar is not stuck until the file ends.
+    let mid_file: Vec<u64> = sent
+        .iter()
+        .filter(|p| p.label == "Extracting (0/1)…" && p.total == total)
+        .map(|p| p.done)
+        .collect();
+    assert!(
+        mid_file.iter().any(|&d| d > 0 && d < total),
+        "no progress inside the file: {mid_file:?}"
+    );
+    assert!(mid_file.windows(2).all(|w| w[0] <= w[1]));
+    assert_eq!(vault_files(&svc)["big.bin"], big);
 }
 
 #[test]

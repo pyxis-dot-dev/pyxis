@@ -324,7 +324,10 @@ it can, but cannot guarantee it:
   everything Lock does, including stopping a video or slideshow and popping all pushed Flutter
   routes/dialogs (`NavigatorState.popUntil((r) => r.isFirst)`) so viewers, settings, and open
   dialogs cannot remain visible over the lock screen. A playing video or slideshow does **not** keep
-  the vault open unless you turn that on; imports and rekeys do (they'd otherwise be cut off). "Lock
+  the vault open unless you turn that on; imports and rekeys do (they'd otherwise be cut off).
+  Archive and disc-image extractions hold the lock off without counting as activity: if the idle
+  time runs out while one runs, the extraction finishes and the vault then locks at once (input in
+  the meantime does not cancel that), so a password is needed again. "Lock
   when the window is minimized or hidden" is off by default. Limits: auto-lock is an in-app timer,
   so it only runs while the app runs (a suspended computer locks on the first tick after it wakes,
   not while asleep), and it can't help if someone uses the computer while you're still at it.

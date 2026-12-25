@@ -571,7 +571,24 @@ class _VaultShellState extends State<VaultShell> {
                 ListenableBuilder(
                   listenable: app.autoLock,
                   builder: (_, _) {
-                    if (!app.autoLock.isWarning) return const SizedBox.shrink();
+                    final lock = app.autoLock;
+                    if (!lock.isWarning && !lock.lockOwed) {
+                      return const SizedBox.shrink();
+                    }
+                    final String message;
+                    if (lock.lockOwed) {
+                      message =
+                          'Inactivity timeout passed. The vault locks when '
+                          'the extraction finishes.';
+                    } else if (lock.isHolding) {
+                      message =
+                          'Inactivity timeout in ${lock.countdownText}. The '
+                          'extraction keeps going; the vault locks when it '
+                          'finishes.';
+                    } else {
+                      message =
+                          'Locking in ${lock.countdownText} due to inactivity.';
+                    }
                     return Material(
                       color: p.warning.withValues(alpha: 0.16),
                       child: Padding(
@@ -583,14 +600,15 @@ class _VaultShellState extends State<VaultShell> {
                           children: [
                             Expanded(
                               child: Text(
-                                'Locking in ${app.autoLock.countdownText} due to inactivity.',
+                                message,
                                 style: TextStyle(color: p.warning),
                               ),
                             ),
-                            TextButton(
-                              onPressed: app.autoLock.recordActivity,
-                              child: const Text('Stay unlocked'),
-                            ),
+                            if (!lock.lockOwed)
+                              TextButton(
+                                onPressed: lock.recordActivity,
+                                child: const Text('Stay unlocked'),
+                              ),
                           ],
                         ),
                       ),

@@ -19,6 +19,7 @@ pub use self::extract::{DiscExtractRequest, DiscExtractResult};
 pub use self::source::VaultSectorSource;
 
 use crate::archive::guard::{MAX_ARCHIVE_DEPTH, display_name, sanitize_member_path};
+use crate::archive::progress::ByteProgress;
 use crate::archive::reader::VaultEntryReader;
 use crate::errors::AppError;
 use crate::{AppService, Session, cmp_ignore_case, media, parse_id};
@@ -287,20 +288,27 @@ pub(crate) fn get_active_disc(session: &Session, token: &str) -> Result<Arc<Acti
     }
 }
 
-/// A sector source over the disc's vault entry.
+/// A sector source over the disc's vault entry. With `progress`, every
+/// 64 KiB read sends a (throttled) update, so the bar moves inside a large
+/// member instead of only between members; it must count into `bytes_read`.
 pub(crate) fn disc_source(
     session: &Arc<Session>,
     disc: &ActiveDisc,
     cancel: Arc<AtomicBool>,
     bytes_read: Arc<AtomicU64>,
+    progress: Option<Arc<ByteProgress>>,
 ) -> VaultSectorSource {
-    VaultSectorSource::new(VaultEntryReader::new(
+    let reader = VaultEntryReader::new(
         Arc::clone(session),
         disc.entry_id,
         disc.size,
         cancel,
         bytes_read,
-    ))
+    );
+    VaultSectorSource::new(match progress {
+        Some(p) => reader.with_progress(p),
+        None => reader,
+    })
 }
 
 fn emulation_name(e: u8) -> &'static str {
@@ -384,6 +392,7 @@ impl AppService {
             &disc,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
+            None,
         );
         MemberReader::new(src, entry).map_err(disc_error)
     }
