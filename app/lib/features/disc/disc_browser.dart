@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/errors.dart';
@@ -388,10 +389,33 @@ class _DiscBrowserScreenState extends State<DiscBrowserScreen>
     });
   }
 
+  void _selectAllInFolder() {
+    if (_stack.isEmpty) return;
+    setState(() {
+      for (final m in _stack.last.children) {
+        if (m.problem == null) _selected.add(m.index);
+      }
+    });
+  }
+
+  void _clearSelection() {
+    if (_selected.isEmpty) return;
+    setState(_selected.clear);
+  }
+
+  void _handleEscapeOrUp({required bool allowClose}) {
+    if (_stack.length > 1) {
+      _goTo(_stack.length - 2);
+    } else if (allowClose && Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
+  }
+
   Future<void> _extract() async {
     final info = _info;
     if (info == null) return;
-    await showDialog<void>(
+    final priorToast = widget.browser.toast;
+    final extracted = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (_) => _DiscExtractDialog(
@@ -402,7 +426,14 @@ class _DiscBrowserScreenState extends State<DiscBrowserScreen>
         items: _selected.toList()..sort(),
       ),
     );
-    if (mounted) setState(_selected.clear);
+    if (!mounted) return;
+    if (extracted == true) {
+      setState(_selected.clear);
+      final latestToast = widget.browser.toast;
+      if (latestToast != null && latestToast != priorToast) {
+        _snack(latestToast);
+      }
+    }
   }
 
   @override
@@ -410,6 +441,7 @@ class _DiscBrowserScreenState extends State<DiscBrowserScreen>
     final p = PyxisPalette.of(context);
     final info = _info;
     final readOnly = app.vaultInfo?.readOnly ?? false;
+    final compact = MediaQuery.sizeOf(context).width < 540;
     final label = info == null || info.volumeLabel.isEmpty
         ? _leafOf(widget.entry.name)
         : info.volumeLabel;
@@ -419,55 +451,77 @@ class _DiscBrowserScreenState extends State<DiscBrowserScreen>
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _goTo(_stack.length - 2);
       },
-      child: Listener(
-        onPointerDown: (_) => app.autoLock.recordActivity(),
-        child: Scaffold(
-          appBar: AppBar(
-            titleSpacing: 4,
-            title: Row(
-              children: [
-                PyxisIcon('disc', size: 18, color: p.accent),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    label,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
+      child: CallbackShortcuts(
+        bindings: <ShortcutActivator, VoidCallback>{
+          const SingleActivator(LogicalKeyboardKey.escape): () =>
+              _handleEscapeOrUp(allowClose: true),
+          const SingleActivator(LogicalKeyboardKey.backspace): () =>
+              _handleEscapeOrUp(allowClose: false),
+        },
+        child: Focus(
+          autofocus: true,
+          child: Listener(
+            onPointerDown: (_) => app.autoLock.recordActivity(),
+            child: Scaffold(
+              appBar: AppBar(
+                titleSpacing: 4,
+                title: Row(
+                  children: [
+                    PyxisIcon('disc', size: 18, color: p.accent),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        label,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     ),
-                  ),
+                  ],
                 ),
-              ],
+                actions: [
+                  if (info != null)
+                    IconButton(
+                      icon: const PyxisIcon('info', size: 19),
+                      tooltip: 'Disc details',
+                      onPressed: () => unawaited(_showDetails(info)),
+                    ),
+                  if (info != null && !readOnly)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: FilledButton.icon(
+                        key: const Key('disc-extract'),
+                        style: compact
+                            ? FilledButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
+                              )
+                            : null,
+                        icon: PyxisIcon(
+                          'folder-input',
+                          size: 16,
+                          color: p.onAccent,
+                        ),
+                        label: Text(
+                          compact
+                              ? (_selected.isEmpty
+                                    ? 'Extract…'
+                                    : 'Extract (${_selected.length})')
+                              : (_selected.isEmpty
+                                    ? 'Extract all to vault…'
+                                    : 'Extract ${_selected.length} to vault…'),
+                        ),
+                        onPressed: () => unawaited(_extract()),
+                      ),
+                    ),
+                ],
+              ),
+              body: _buildBody(p, info),
             ),
-            actions: [
-              if (info != null)
-                IconButton(
-                  icon: const PyxisIcon('info', size: 19),
-                  tooltip: 'Disc details',
-                  onPressed: () => unawaited(_showDetails(info)),
-                ),
-              if (info != null && !readOnly)
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: FilledButton.icon(
-                    key: const Key('disc-extract'),
-                    icon: PyxisIcon(
-                      'folder-input',
-                      size: 16,
-                      color: p.onAccent,
-                    ),
-                    label: Text(
-                      _selected.isEmpty
-                          ? 'Extract all to vault…'
-                          : 'Extract ${_selected.length} to vault…',
-                    ),
-                    onPressed: () => unawaited(_extract()),
-                  ),
-                ),
-            ],
           ),
-          body: _buildBody(p, info),
         ),
       ),
     );
@@ -521,24 +575,49 @@ class _DiscBrowserScreenState extends State<DiscBrowserScreen>
         ),
         SizedBox(
           height: 40,
-          child: ListView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Row(
             children: [
-              for (var i = 0; i < _stack.length; i++) ...[
-                if (i > 0)
-                  Center(
-                    child: PyxisIcon('chevron-right', size: 14, color: p.muted),
-                  ),
-                TextButton(
-                  onPressed: i == _stack.length - 1 ? null : () => _goTo(i),
-                  child: Text(
-                    i == 0 ? 'Disc' : _leafOf(_stack[i].path),
-                    style: TextStyle(
-                      color: i == _stack.length - 1 ? p.text : p.accent,
-                    ),
-                  ),
+              Expanded(
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  children: [
+                    for (var i = 0; i < _stack.length; i++) ...[
+                      if (i > 0)
+                        Center(
+                          child: PyxisIcon(
+                            'chevron-right',
+                            size: 14,
+                            color: p.muted,
+                          ),
+                        ),
+                      TextButton(
+                        onPressed: i == _stack.length - 1
+                            ? null
+                            : () => _goTo(i),
+                        child: Text(
+                          i == 0 ? 'Disc' : _leafOf(_stack[i].path),
+                          style: TextStyle(
+                            color: i == _stack.length - 1 ? p.text : p.accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
+              ),
+              if (!readOnly && folder.children.isNotEmpty) ...[
+                TextButton(
+                  key: const Key('disc-select-all'),
+                  onPressed: _selectAllInFolder,
+                  child: const Text('Select all'),
+                ),
+                if (_selected.isNotEmpty)
+                  TextButton(
+                    key: const Key('disc-clear-selection'),
+                    onPressed: _clearSelection,
+                    child: Text('Clear (${_selected.length})'),
+                  ),
               ],
             ],
           ),
@@ -777,7 +856,7 @@ class _DiscExtractDialogState extends State<_DiscExtractDialog> {
           conflictMode: _conflictMode,
         ),
       );
-      if (mounted) Navigator.of(context).pop();
+      if (mounted) Navigator.of(context).pop(true);
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -799,8 +878,10 @@ class _DiscExtractDialogState extends State<_DiscExtractDialog> {
         ? 'the vault root'
         : '"${widget.destFolder}/"';
     final progress = _app.progress;
-    return AlertDialog(
-      title: Row(
+    return PopScope(
+      canPop: !_extracting,
+      child: AlertDialog(
+        title: Row(
         children: [
           PyxisIcon('disc', size: 20, color: p.accent),
           const SizedBox(width: 8),
@@ -840,13 +921,15 @@ class _DiscExtractDialogState extends State<_DiscExtractDialog> {
                     ? null
                     : (v) => setState(() => _createSubfolder = v ?? true),
               ),
-              Row(
+              Wrap(
+                spacing: 10,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Text(
                     'If a file exists:',
                     style: TextStyle(fontSize: 13, color: p.muted),
                   ),
-                  const SizedBox(width: 10),
                   DropdownButton<FfiConflictMode>(
                     value: _conflictMode,
                     onChanged: _extracting
@@ -890,7 +973,7 @@ class _DiscExtractDialogState extends State<_DiscExtractDialog> {
         TextButton(
           onPressed: _extracting
               ? _app.cancelOperation
-              : () => Navigator.of(context).pop(),
+              : () => Navigator.of(context).pop(false),
           child: Text(_extracting ? 'Cancel extraction' : 'Close'),
         ),
         FilledButton(
@@ -899,6 +982,7 @@ class _DiscExtractDialogState extends State<_DiscExtractDialog> {
           child: const Text('Extract'),
         ),
       ],
+    ),
     );
   }
 }
@@ -971,31 +1055,41 @@ class _DiscImagePreviewState extends State<DiscImagePreview>
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
     final bytes = _bytes;
-    return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 4,
-        title: Text(widget.member.name, overflow: TextOverflow.ellipsis),
-      ),
-      body: Center(
-        child: bytes != null
-            ? InteractiveViewer(
-                maxScale: 6,
-                child: Image.memory(
-                  bytes,
-                  fit: BoxFit.contain,
-                  gaplessPlayback: true,
-                  errorBuilder: (_, _, _) => Text(
-                    'This picture could not be shown.',
-                    style: TextStyle(color: p.danger),
-                  ),
-                ),
-              )
-            : _error != null
-            ? Padding(
-                padding: const EdgeInsets.all(24),
-                child: Text(_error!, style: TextStyle(color: p.danger)),
-              )
-            : const CircularProgressIndicator(),
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (Navigator.of(context).canPop()) Navigator.of(context).pop();
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          appBar: AppBar(
+            titleSpacing: 4,
+            title: Text(widget.member.name, overflow: TextOverflow.ellipsis),
+          ),
+          body: Center(
+            child: bytes != null
+                ? InteractiveViewer(
+                    maxScale: 6,
+                    child: Image.memory(
+                      bytes,
+                      fit: BoxFit.contain,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, _, _) => Text(
+                        'This picture could not be shown.',
+                        style: TextStyle(color: p.danger),
+                      ),
+                    ),
+                  )
+                : _error != null
+                ? Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(_error!, style: TextStyle(color: p.danger)),
+                  )
+                : const CircularProgressIndicator(),
+          ),
+        ),
       ),
     );
   }
@@ -1063,33 +1157,46 @@ class _DiscTextPreviewState extends State<DiscTextPreview>
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
     final text = _text;
-    return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 4,
-        title: Text(widget.member.name, overflow: TextOverflow.ellipsis),
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (Navigator.of(context).canPop()) Navigator.of(context).pop();
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          appBar: AppBar(
+            titleSpacing: 4,
+            title: Text(widget.member.name, overflow: TextOverflow.ellipsis),
+          ),
+          body: text != null
+              ? _isMarkdown
+                    ? PyxisMarkdownPreview(markdown: text)
+                    : SingleChildScrollView(
+                        padding: const EdgeInsets.all(20),
+                        child: SelectionArea(
+                          child: Text(
+                            text,
+                            style: const TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 13,
+                              height: 1.4,
+                            ),
+                          ),
+                        ),
+                      )
+              : Center(
+                  child: _error != null
+                      ? Padding(
+                          padding: const EdgeInsets.all(24),
+                          child:
+                              Text(_error!, style: TextStyle(color: p.danger)),
+                        )
+                      : const CircularProgressIndicator(),
+                ),
+        ),
       ),
-      body: text != null
-          ? _isMarkdown
-                ? PyxisMarkdownPreview(markdown: text)
-                : SingleChildScrollView(
-                    padding: const EdgeInsets.all(20),
-                    child: Text(
-                      text,
-                      style: const TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 13,
-                        height: 1.4,
-                      ),
-                    ),
-                  )
-          : Center(
-              child: _error != null
-                  ? Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Text(_error!, style: TextStyle(color: p.danger)),
-                    )
-                  : const CircularProgressIndicator(),
-            ),
     );
   }
 }

@@ -24,133 +24,174 @@ List<String> formatRecoveryKeyRows(String key) {
 
 /// One-time display of a newly generated 256-bit Printable Recovery Key.
 ///
-/// Forces explicit acknowledgement before dismissal and copies via
-/// `app.secureClipboard` (30-second auto-clear + immediate wipe on Lock).
+/// Forces explicit acknowledgement before dismissal, holds auto-lock so the
+/// key cannot vanish mid-transcription, and copies via `app.secureClipboard`
+/// (30-second auto-clear + immediate wipe on Lock).
 Future<void> showRecoveryKeyRevealDialog(
   BuildContext context, {
   required PyxisAppController app,
   required String recoveryKey,
 }) async {
   final rows = formatRecoveryKeyRows(recoveryKey);
+  final groups = recoveryKey
+      .trim()
+      .split('-')
+      .where((g) => g.isNotEmpty)
+      .toList();
   var confirmedSaved = false;
+  final releaseHold = app.autoLock.beginHold();
 
-  await showDialog<void>(
-    context: context,
-    barrierDismissible: false,
-    builder: (ctx) {
-      return StatefulBuilder(
-        builder: (ctx, setState) {
-          final p = PyxisPalette.of(ctx);
-          return AlertDialog(
-            title: const Text('Save your Recovery Key'),
-            content: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 460),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: p.warning.withValues(alpha: 0.12),
-                        border: Border.all(
-                          color: p.warning.withValues(alpha: 0.45),
-                        ),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        'Shown ONCE only — Pyxis never stores this key in plaintext. '
-                        'Write or print it and keep it in a secure physical place '
-                        '(fireproof safe or deposit box). Never take a photo of it '
-                        'or store it next to your vault.',
-                        style: TextStyle(color: p.warning, fontSize: 12.5),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 14,
-                      ),
-                      decoration: BoxDecoration(
-                        color: p.panel2,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: p.accent.withValues(alpha: 0.5)),
-                      ),
-                      child: Text(
-                        rows.join('\n'),
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 0.4,
-                          height: 1.55,
-                          color: p.text,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    ListenableBuilder(
-                      listenable: app.secureClipboard,
-                      builder: (_, _) {
-                        final rem = app.secureClipboard.remainingSeconds;
-                        return Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            OutlinedButton.icon(
-                              onPressed: () => unawaited(
-                                app.secureClipboard.copySensitive(recoveryKey),
-                              ),
-                              icon: const PyxisIcon('copy', size: 16),
-                              label: Text(
-                                rem != null
-                                    ? 'Copied — clears in ${rem}s'
-                                    : 'Copy (auto-clears in 30s)',
-                              ),
+  try {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setState) {
+            final p = PyxisPalette.of(ctx);
+            final narrow = MediaQuery.sizeOf(ctx).width < 460;
+            return PopScope(
+              canPop: confirmedSaved,
+              child: AlertDialog(
+                title: const Text('Save your Recovery Key'),
+                content: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 460),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: p.warning.withValues(alpha: 0.12),
+                            border: Border.all(
+                              color: p.warning.withValues(alpha: 0.45),
                             ),
-                            if (rem != null)
-                              TextButton(
-                                onPressed: () =>
-                                    unawaited(app.secureClipboard.clearNow()),
-                                child: const Text('Clear now'),
-                              ),
-                          ],
-                        );
-                      },
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            'Shown ONCE only — Pyxis never stores this key in plaintext. '
+                            'Write it down (or copy it to print offline) and keep it in a '
+                            'secure physical place (fireproof safe or deposit box). Never '
+                            'take a photo of it or store it next to your vault.',
+                            style: TextStyle(color: p.warning, fontSize: 12.5),
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 14,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.panel2,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: p.accent.withValues(alpha: 0.5),
+                            ),
+                          ),
+                          child: narrow && groups.length > 2
+                              ? Wrap(
+                                  alignment: WrapAlignment.center,
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (var i = 0; i < groups.length; i++)
+                                      Text(
+                                        i == groups.length - 1
+                                            ? groups[i]
+                                            : '${groups[i]}-',
+                                        style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                          letterSpacing: 0.4,
+                                          color: p.text,
+                                        ),
+                                      ),
+                                  ],
+                                )
+                              : Text(
+                                  rows.join('\n'),
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                    letterSpacing: 0.4,
+                                    height: 1.55,
+                                    color: p.text,
+                                  ),
+                                ),
+                        ),
+                        const SizedBox(height: 10),
+                        ListenableBuilder(
+                          listenable: app.secureClipboard,
+                          builder: (_, _) {
+                            final rem = app.secureClipboard.remainingSeconds;
+                            return Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                OutlinedButton.icon(
+                                  onPressed: () => unawaited(
+                                    app.secureClipboard.copySensitive(
+                                      recoveryKey,
+                                    ),
+                                  ),
+                                  icon: const PyxisIcon('copy', size: 16),
+                                  label: Text(
+                                    rem != null
+                                        ? 'Copied — clears in ${rem}s'
+                                        : 'Copy (auto-clears in 30s)',
+                                  ),
+                                ),
+                                if (rem != null)
+                                  TextButton(
+                                    onPressed: () => unawaited(
+                                      app.secureClipboard.clearNow(),
+                                    ),
+                                    child: const Text('Clear now'),
+                                  ),
+                              ],
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        CheckboxListTile(
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          value: confirmedSaved,
+                          onChanged: (v) =>
+                              setState(() => confirmedSaved = v ?? false),
+                          title: const Text(
+                            'I have saved this recovery key somewhere safe',
+                            style: TextStyle(fontSize: 13.5),
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 12),
-                    CheckboxListTile(
-                      contentPadding: EdgeInsets.zero,
-                      controlAffinity: ListTileControlAffinity.leading,
-                      value: confirmedSaved,
-                      onChanged: (v) =>
-                          setState(() => confirmedSaved = v ?? false),
-                      title: const Text(
-                        'I have saved this recovery key somewhere safe',
-                        style: TextStyle(fontSize: 13.5),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
+                actions: [
+                  FilledButton(
+                    onPressed: confirmedSaved
+                        ? () => Navigator.of(ctx).pop()
+                        : null,
+                    child: const Text('Done'),
+                  ),
+                ],
               ),
-            ),
-            actions: [
-              FilledButton(
-                onPressed: confirmedSaved
-                    ? () => Navigator.of(ctx).pop()
-                    : null,
-                child: const Text('Done'),
-              ),
-            ],
-          );
-        },
-      );
-    },
-  );
+            );
+          },
+        );
+      },
+    );
+  } finally {
+    releaseHold();
+  }
 }
 
 /// Emergency unlock & password reset dialog using a 256-bit Recovery Key
@@ -166,6 +207,11 @@ Future<bool> showRecoveryKeyUnlockDialog(
     context: context,
     builder: (_) => _RecoveryKeyUnlockDialog(app: app),
   );
+  if (ok != true) {
+    // Do not leave a failed recovery-key error lingering on UnlockScreen
+    // after the user cancels or dismisses the dialog.
+    app.clearError();
+  }
   return ok == true;
 }
 

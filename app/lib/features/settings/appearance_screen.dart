@@ -39,8 +39,17 @@ class _AppearanceScreenState extends State<AppearanceScreen> {
     };
   }
 
+  static String _normalizeHexInput(String raw) {
+    final trimmed = raw.trim();
+    if (RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(trimmed)) {
+      return '#$trimmed';
+    }
+    return trimmed;
+  }
+
   void _applyHex() {
-    final ok = app.setCustomAccentHex(_hexCtrl.text);
+    final normalized = _normalizeHexInput(_hexCtrl.text);
+    final ok = app.setCustomAccentHex(normalized);
     setState(() {
       if (!ok) {
         _hexError = const PyxisUiErrorLike(
@@ -116,6 +125,17 @@ class _AppearanceScreenState extends State<AppearanceScreen> {
                 ),
               const SizedBox(height: 20),
               const _SectionTitle('Dark Surface Palette'),
+              if (brightness == Brightness.light)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    'Applies when Pyxis is in Dark mode (currently previewing Light mode).',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: PyxisPalette.of(context).muted,
+                    ),
+                  ),
+                ),
               _SurfaceGrid(
                 children: [
                   for (final surface in PyxisDarkSurface.values)
@@ -135,6 +155,17 @@ class _AppearanceScreenState extends State<AppearanceScreen> {
               ),
               const SizedBox(height: 20),
               const _SectionTitle('Light Surface Palette'),
+              if (brightness == Brightness.dark)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    'Applies when Pyxis is in Light mode (currently previewing Dark mode).',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: PyxisPalette.of(context).muted,
+                    ),
+                  ),
+                ),
               _SurfaceGrid(
                 children: [
                   for (final surface in PyxisLightSurface.values)
@@ -416,12 +447,26 @@ class _CustomHexRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
-    final typed = PyxisPalette.colorFromHex(controller.text);
+    final raw = controller.text.trim();
+    final candidate = RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(raw) ? '#$raw' : raw;
+    final typed = PyxisPalette.colorFromHex(candidate);
     final active = typed ?? PyxisPalette.colorFromHex(currentHex);
     final onAccent = active == null ? null : PyxisPalette.bestOnAccent(active);
-    final ratio = active == null || onAccent == null
+    final buttonRatio = active == null || onAccent == null
         ? null
         : PyxisPalette.contrastRatio(onAccent, active);
+    final bgRatio = active == null
+        ? null
+        : PyxisPalette.contrastRatio(active, p.bg);
+    final panelRatio = active == null
+        ? null
+        : PyxisPalette.contrastRatio(active, p.panel);
+    final surfaceRatio = bgRatio == null || panelRatio == null
+        ? null
+        : (bgRatio < panelRatio ? bgRatio : panelRatio);
+    final ratio = buttonRatio == null || surfaceRatio == null
+        ? null
+        : (buttonRatio < surfaceRatio ? buttonRatio : surfaceRatio);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -451,8 +496,11 @@ class _CustomHexRow extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 8),
-        if (ratio != null)
-          Row(
+        if (ratio != null && buttonRatio != null && surfaceRatio != null)
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -469,13 +517,14 @@ class _CustomHexRow extends StatelessWidget {
                   style: TextStyle(fontSize: 12, color: _badgeColor(ratio, p)),
                 ),
               ),
+              Text(
+                'On surface ${surfaceRatio.toStringAsFixed(1)}:1 · Button text ${buttonRatio.toStringAsFixed(1)}:1',
+                style: TextStyle(fontSize: 11.5, color: p.muted),
+              ),
               if (currentHex == null)
-                Padding(
-                  padding: const EdgeInsets.only(left: 8),
-                  child: Text(
-                    'Preset color active',
-                    style: TextStyle(fontSize: 12, color: p.muted),
-                  ),
+                Text(
+                  'Preset color active',
+                  style: TextStyle(fontSize: 12, color: p.muted),
                 ),
             ],
           ),
