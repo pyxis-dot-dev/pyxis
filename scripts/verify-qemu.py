@@ -2652,6 +2652,12 @@ def ui_state(uuid="__UUID__"):
             "audit": "+".join(a) or "none"}, a
 CONDS = {
     "listed": lambda st, a: "usb_storage_list:ok" in a,
+    "listed_ready": lambda st, a: (
+        "usb_storage_list:ok" in a
+        and all(os.path.ismount("/run/pyxis/mounts/" + u)
+                for u in (open("/run/pxv-ui-others").read().split()
+                          if os.path.exists("/run/pxv-ui-others") else []))
+    ),
     "allowed": lambda st, a: "device_mount:ok" in a and st["mounted"] == "yes",
     "phrase": lambda st, a: any(x.startswith("phrase_show:") for x in a),
     "open": lambda st, a: st["exposed"] == "yes" and st["lock"] == "held",
@@ -2682,7 +2688,9 @@ elif op == "allowothers":
     # A panic lock blocks every stick, the (toram) boot stick included.
     # Allow all but the vault stick again, so it is the only one the start
     # screen offers, as for a user with one stick to choose.
+    import subprocess, time
     done = []
+    allowed_serials = set()
     for d in call({"op": "usb_storage_list"}).get("devices", []):
         if d.get("serial") == "pxvboot":
             kv("ui_boot_medium", str(d.get("boot_medium")))
@@ -2690,7 +2698,36 @@ elif op == "allowothers":
         if d.get("serial") == "pxvphrase" or d.get("allowed") or d.get("boot_medium"):
             continue
         r = call({"op": "usb_storage_allow", "id": d["id"]})
-        done.append(str(d.get("serial") or d.get("id")) + ":" + str(r.get("result", "missing")))
+        serial = str(d.get("serial") or d.get("id"))
+        done.append(serial + ":" + str(r.get("result", "missing")))
+        if r.get("result") == "ok":
+            allowed_serials.add(serial)
+    # Wait for every stick allowed here to settle in udev and appear in
+    # sysd's devices_list before the UI restarts; otherwise a late arrival
+    # races the UI's _allow(pxvphrase) call and satisfies findVolumes()
+    # before pxvphrase itself has settled.
+    wait_paths = []
+    if "pxvstick" in allowed_serials:
+        wait_paths.append("/dev/disk/by-uuid/__STICK_UUID__")
+    if "pxvboot" in allowed_serials:
+        wait_paths.append("/dev/disk/by-label/PYXISVAULT")
+    if wait_paths:
+        subprocess.run(["udevadm", "wait", "--timeout=30"] + wait_paths,
+                       capture_output=True)
+        subprocess.run(["udevadm", "settle", "--timeout=30"],
+                       capture_output=True)
+    expected_devs = {os.path.realpath(p) for p in wait_paths if os.path.exists(p)}
+    other_uuids = []
+    if expected_devs:
+        for _ in range(20):
+            devs = call({"op": "devices_list"}).get("devices", [])
+            by_dev = {os.path.realpath(d["device"]): d.get("uuid")
+                      for d in devs if d.get("device") and d.get("uuid")}
+            if expected_devs.issubset(by_dev):
+                other_uuids = sorted(by_dev[p] for p in expected_devs)
+                break
+            time.sleep(0.5)
+    open("/run/pxv-ui-others", "w").write(" ".join(other_uuids))
     kv(sys.argv[2], "+".join(done) or "none")
 elif op == "prepimport":
     # F7: both sticks allowed and mounted read-only by root, so the start
@@ -3014,7 +3051,8 @@ def phrase_scripts(events: list[bytes]) -> tuple[str, str, str]:
     sysd_py = (PHRASE_SYSD_PY.replace("__PHRASE__", PHRASE_TEXT)
                .replace("__NEWPHRASE__", PHRASE_NEW_TEXT)
                .replace("__FOREIGN__", PHRASE_FOREIGN)
-               .replace("__UUID__", PHRASE_UUID))
+               .replace("__UUID__", PHRASE_UUID)
+               .replace("__STICK_UUID__", STICK_UUID))
     first = (PHRASE1_SCRIPT.replace("__TPMPY__", tpm_py)
              .replace("__SYSDPY__", sysd_py)
              .replace("__EVENTS__", ",".join(e.hex() for e in events)))
@@ -3423,12 +3461,12 @@ def run_ui_flow(vm: "VM", kv: dict[str, str], artifacts: str = "") -> None:
             time.sleep(1)
         log("  UI flow: the restarted UI never appeared on screen")
 
-    step(f"{py} allowothers ui_other_sticks; {py} cursor; "
+    step(f"{UI_STOP}; {py} allowothers ui_other_sticks; {py} cursor; "
          "systemctl restart pyxis-ui.service", "U0")
     wait_drawn()
-    # The start screen has listed the sticks; one frame later the first
-    # "Use" button is focused.
-    step(f"{py} uiwait ui_listed listed 60", "U1", 90)
+    # The start screen has listed the sticks and mounted every stick allowed
+    # by allowothers; one frame later the first "Use" button is focused.
+    step(f"{py} uiwait ui_listed listed_ready 60", "U1", 90)
     time.sleep(2)
     shot("U1")
     try:
