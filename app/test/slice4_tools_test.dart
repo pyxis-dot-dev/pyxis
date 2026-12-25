@@ -73,7 +73,7 @@ void main() {
 
         expect(find.text('vacation.mp4'), findsWidgets);
         expect(find.textContaining('1 / 2'), findsOneWidget);
-        expect(find.text('Play'), findsOneWidget);
+        expect(find.byTooltip('Play (K)'), findsWidgets);
         expect(find.byTooltip('Fullscreen (F)'), findsWidgets);
 
         // Toggle fullscreen on and back off via button.
@@ -86,7 +86,8 @@ void main() {
         expect(find.byTooltip('Fullscreen (F)'), findsWidgets);
 
         // Swipe left to advance to the second video.
-        await tester.drag(find.byType(PageView), const Offset(-500, 0));
+        // Start beside the centre play button, which sits over the page.
+        await tester.dragFrom(const Offset(620, 300), const Offset(-500, 0));
         await tester.pumpAndSettle();
         expect(find.text('sunset_clip.mp4'), findsWidgets);
         expect(find.textContaining('2 / 2'), findsOneWidget);
