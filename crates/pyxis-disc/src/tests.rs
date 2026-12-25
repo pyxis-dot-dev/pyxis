@@ -378,8 +378,7 @@ fn broken_multi_extent_chains_are_skipped() {
     let img = open(&iso.bytes).unwrap();
     assert!(img.skipped.malformed >= 1);
     assert!(paths(&img).contains(&"NEXT".to_owned()));
-    for i in 1..img.entries.len() {
-        let e = &img.entries[i];
+    for e in &img.entries[1..] {
         if e.kind == EntryKind::File {
             assert_eq!(read_all(&iso.bytes, e).len() as u64, e.size);
         }

@@ -1577,99 +1577,6 @@ impl From<PdfSearchHit> for FfiPdfSearchHit {
     }
 }
 
-#[cfg(test)]
-mod debug_redaction_tests {
-    use super::*;
-
-    #[test]
-    fn pending_view_debug_never_prints_token() {
-        let secret = "pending-token-must-not-print";
-        let view = FfiPendingView {
-            token: secret.into(),
-            files: 3,
-            bytes: 4096,
-            mode: Some("delete".into()),
-        };
-        let shown = format!("{view:?}");
-        assert!(!shown.contains(secret), "token leaked: {shown}");
-        assert!(shown.contains("files: 3"));
-        assert!(shown.contains("4096"));
-        assert!(shown.contains(".."));
-    }
-
-    #[test]
-    fn grow_pending_view_debug_never_prints_token() {
-        let secret = "grow-token-must-not-print";
-        let view = FfiGrowPendingView {
-            token: secret.into(),
-            current_pages: 16,
-            proposed_pages: 32,
-            current_bytes: 1024,
-            proposed_bytes: 2048,
-            extra_bytes: 1024,
-            available_bytes: Some(9999),
-        };
-        let shown = format!("{view:?}");
-        assert!(!shown.contains(secret), "token leaked: {shown}");
-        assert!(shown.contains("proposed_pages: 32"));
-        assert!(shown.contains(".."));
-    }
-
-    #[test]
-    fn add_result_debug_never_prints_nested_tokens() {
-        let s1 = "nested-pending-tok-aaa";
-        let s2 = "nested-grow-tok-bbb";
-        let res = FfiAddResult {
-            added: 1,
-            errors: vec![],
-            cancelled: false,
-            wipe: None,
-            pending: Some(FfiPendingView {
-                token: s1.into(),
-                files: 1,
-                bytes: 10,
-                mode: None,
-            }),
-            pending_grow: Some(FfiGrowPendingView {
-                token: s2.into(),
-                current_pages: 4,
-                proposed_pages: 8,
-                current_bytes: 40,
-                proposed_bytes: 80,
-                extra_bytes: 40,
-                available_bytes: None,
-            }),
-            deleted: None,
-            problems: vec![],
-            needs_growth: true,
-        };
-        let shown = format!("{res:?}");
-        assert!(!shown.contains(s1), "pending token leaked: {shown}");
-        assert!(!shown.contains(s2), "grow token leaked: {shown}");
-        assert!(shown.contains("needs_growth: true"));
-    }
-
-    #[test]
-    fn pdf_open_result_debug_never_prints_doc_token() {
-        let secret = "pdf-doc-token-secret-xyz";
-        let res = FfiPdfOpenResult {
-            doc_token: Some(secret.into()),
-            page_count: 12,
-            pages: vec![FfiPdfPageSize {
-                width_pt: 612.0,
-                height_pt: 792.0,
-            }],
-            encrypted: true,
-            password_required: false,
-        };
-        let shown = format!("{res:?}");
-        assert!(!shown.contains(secret), "doc_token leaked: {shown}");
-        assert!(shown.contains("page_count: 12"));
-        assert!(shown.contains("encrypted: true"));
-        assert!(shown.contains(".."));
-    }
-}
-
 // ---- Disc images (.iso) in the vault ----------------------------------------
 
 /// One file or folder of the open disc.
@@ -1879,5 +1786,98 @@ impl From<DiscExtractResult> for FfiDiscExtractResult {
             cancelled: v.cancelled,
             disc_skipped: v.disc_skipped.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn pending_view_debug_never_prints_token() {
+        let secret = "pending-token-must-not-print";
+        let view = FfiPendingView {
+            token: secret.into(),
+            files: 3,
+            bytes: 4096,
+            mode: Some("delete".into()),
+        };
+        let shown = format!("{view:?}");
+        assert!(!shown.contains(secret), "token leaked: {shown}");
+        assert!(shown.contains("files: 3"));
+        assert!(shown.contains("4096"));
+        assert!(shown.contains(".."));
+    }
+
+    #[test]
+    fn grow_pending_view_debug_never_prints_token() {
+        let secret = "grow-token-must-not-print";
+        let view = FfiGrowPendingView {
+            token: secret.into(),
+            current_pages: 16,
+            proposed_pages: 32,
+            current_bytes: 1024,
+            proposed_bytes: 2048,
+            extra_bytes: 1024,
+            available_bytes: Some(9999),
+        };
+        let shown = format!("{view:?}");
+        assert!(!shown.contains(secret), "token leaked: {shown}");
+        assert!(shown.contains("proposed_pages: 32"));
+        assert!(shown.contains(".."));
+    }
+
+    #[test]
+    fn add_result_debug_never_prints_nested_tokens() {
+        let s1 = "nested-pending-tok-aaa";
+        let s2 = "nested-grow-tok-bbb";
+        let res = FfiAddResult {
+            added: 1,
+            errors: vec![],
+            cancelled: false,
+            wipe: None,
+            pending: Some(FfiPendingView {
+                token: s1.into(),
+                files: 1,
+                bytes: 10,
+                mode: None,
+            }),
+            pending_grow: Some(FfiGrowPendingView {
+                token: s2.into(),
+                current_pages: 4,
+                proposed_pages: 8,
+                current_bytes: 40,
+                proposed_bytes: 80,
+                extra_bytes: 40,
+                available_bytes: None,
+            }),
+            deleted: None,
+            problems: vec![],
+            needs_growth: true,
+        };
+        let shown = format!("{res:?}");
+        assert!(!shown.contains(s1), "pending token leaked: {shown}");
+        assert!(!shown.contains(s2), "grow token leaked: {shown}");
+        assert!(shown.contains("needs_growth: true"));
+    }
+
+    #[test]
+    fn pdf_open_result_debug_never_prints_doc_token() {
+        let secret = "pdf-doc-token-secret-xyz";
+        let res = FfiPdfOpenResult {
+            doc_token: Some(secret.into()),
+            page_count: 12,
+            pages: vec![FfiPdfPageSize {
+                width_pt: 612.0,
+                height_pt: 792.0,
+            }],
+            encrypted: true,
+            password_required: false,
+        };
+        let shown = format!("{res:?}");
+        assert!(!shown.contains(secret), "doc_token leaked: {shown}");
+        assert!(shown.contains("page_count: 12"));
+        assert!(shown.contains("encrypted: true"));
+        assert!(shown.contains(".."));
     }
 }
