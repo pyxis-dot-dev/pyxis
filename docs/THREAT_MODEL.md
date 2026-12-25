@@ -72,7 +72,9 @@ password **will** be found. Use a long passphrase (for example several random wo
   `page_size` and `page_count` in `vault.pxh`. Unused pages are filled with real dummy ciphertext so
   the file count, individual file sizes, names, and tags are hidden.
 * **Timestamps**: file-system times of `vault.pxh` (creation, last password change or rekey) and
-  `vault.pxc` (last write/mutation).
+  `vault.pxc` (last write/mutation). When each file was saved is stored too, but inside the encrypted
+  index: only someone with the password can read it (see
+  [METADATA-PRIVACY.md](METADATA-PRIVACY.md) §5).
 * **Header fields**: header version (3), flags, algorithm id, the number and types of key slots
   (including whether an optional Recovery Key Slot `2` is present), each password slot's Argon2
   parameters and salt, and any extensions (including the 0-byte `require_keyfile` TLV flag `0x8001`

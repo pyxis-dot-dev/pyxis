@@ -212,15 +212,56 @@ or empty segments, no control chars, no Unicode BiDi overrides or invisible/BOM 
 page count (u32) ‖ `(page index u32, instance 16)` each, thumbnail size (u32), thumbnail page count
 (u32) ‖ `(page index, instance)` each.
 
-No entry field type is defined yet. Section type `1` is the tags table. A type with the top bit set
-(`0x8000`) is critical: an unknown one is refused as "newer version of Pyxis". Other unknown fields
-and sections are skipped (and not kept when the index is rewritten). A higher index version is
-refused the same way.
+No entry field type is defined yet. Section type `1` is the tags table, `2` the change stamps (§4.4).
+A type with the top bit set (`0x8000`) is critical: an unknown one is refused as "newer version of
+Pyxis". Other unknown fields and sections are skipped (and not kept when the index is rewritten). A
+higher index version is refused the same way.
 
 Versions 1 (entries without record lengths, no tags) and 2 (the same, then the raw tags table) are
 still read; the next commit writes version 3.
 
 Readers return exactly the logical size. Padding inside a page is never returned.
+
+### 4.4 Change stamps (index section `2`, optional)
+
+Two copies of a vault that were changed separately can only be merged if it is known whether a file
+that one copy lacks was deleted there or never arrived. So each change has a stamp,
+`(writer id, count)`, and the index lists every writer whose changes it includes.
+
+* A **writer** is one opening of the container that changed something. Its id is 16 bytes from
+  `OsRng`, picked anew each time and never stored outside the vault: an id kept on the device would
+  come back with a restored backup or a cloned phone, and two devices would then give one stamp to
+  two different changes.
+* **Count** goes up by one with each commit that changes something, from 1. All that a commit changes
+  has the same stamp.
+* After a commit that failed, a new writer takes over. The failed one may be on the disk all the same
+  and get to another device, and this copy must not claim to have seen it.
+* A copy that lists a writer with last count *n* has **seen** all its changes up to *n*. A stamp that
+  a copy has seen but no entry there holds was replaced or deleted.
+
+```text
+section format 1 (u8)
+writer count (u32) ‖ per writer:  id (16) ‖ baseline (u8: 0 or 1) ‖ last count (u32, at least 1)
+entry count (u32)  ‖ per entry, in index order:
+    content saved at (i64, seconds since 1970, 0 if unknown)
+    content stamp ‖ name stamp ‖ tag count (u8) ‖ one stamp per tag, in the order of the tags table
+stamp = writer number (u16, its place in the list above, from 0) ‖ count (u32)
+```
+
+The saved time is for people to read: it never decides what a merge keeps. A new thumbnail, growing
+and compacting are not changes. A rekey and a complete `recover` copy keep the stamps.
+
+**Without the section.** An older Pyxis drops it when it saves. Pyxis itself leaves it out if the index
+would be too large with it (16 MiB, or more index pages than the superblock can list), or if the vault
+is full, cannot grow, and has room for the change only without it. A section that is damaged,
+does not fit the entries, or has another format number counts as missing too; the vault stays
+readable. All entries then get the stamp `(R, 1)`, where `R` is the first 16 bytes of the superblock
+the index was read from (§4.1), and that one writer is marked as a **baseline**. Two devices that start
+from the same commit arrive at the same stamps that way.
+
+**Forgetting.** At most 4,096 writers are kept that no stamp in the index names; beyond that, those
+that changed something longest ago are dropped. A file they deleted then looks new if a very old copy
+is merged: it can come back, but nothing is lost.
 
 ---
 

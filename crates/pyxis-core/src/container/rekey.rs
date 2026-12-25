@@ -47,13 +47,13 @@
 //! never touches the disk.
 
 use super::{
-    CONTAINER_FILE, Container, ContainerError, EntryKind, HEADER_FILE, INDEX_VERSION, IndexEntry,
-    KIND_DATA, KIND_THUMB, LogicalIndex, SuperblockHealth, bit_set, check_lock, data_room,
-    empty_index, encode_index, expected_file_len, free_map_len, index_room, pages_for_bytes,
+    CONTAINER_FILE, Container, ContainerError, EntryKind, HEADER_FILE, IndexEntry, IndexSize,
+    KIND_DATA, KIND_THUMB, LogicalIndex, SuperblockHealth, bit_set, check_lock, count_free,
+    data_room, empty_index, encode_index, expected_file_len, free_map_len,
 };
 use crate::rekey::{RekeyError, RekeyObserver, RekeyOptions, RekeyReport};
 use crate::store::{self, VaultLock};
-use crate::vault::{self, VaultKey};
+use crate::vault::{self, ContainerParams, VaultKey};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -319,6 +319,7 @@ fn writer_for(dir: PathBuf, file: File, key: VaultKey, source: &Container) -> Co
         slot_gen: [Some(1), Some(1)],
         health: SuperblockHealth::Clean,
         index: empty_index(),
+        writer: super::stamps::Writer::new(),
         index_pages: Vec::new(),
         free,
         pinned: Default::default(),
@@ -393,14 +394,19 @@ fn write_rekeyed_pages(
         new_entries.push(new_entry);
     }
 
-    let tags = source.index.tags.clone();
-    let empty = new_entries.is_empty() && tags.iter().next().is_none();
+    let mut next = source
+        .index
+        .moved(&dest.params, new_entries)
+        .map_err(RekeyError::from)?;
+    // A vault that had files and lost them all is not a new one: the stamps
+    // tell a merge that they were deleted.
+    let empty = next.entries.is_empty() && next.stamps.is_empty();
     let (index_pages, generation, other_gen) = if empty {
         (Vec::new(), 1, 1)
     } else {
-        let blob = encode_index(&dest.params, 2, &new_entries, &tags).map_err(RekeyError::from)?;
-        let n_index = pages_for_bytes(index_room(page_size) as u32, blob.len() as u64)
+        let n_index = index_pages_after_rekey(&mut next, &work_free, &dest.params)
             .map_err(RekeyError::from)?;
+        let blob = encode_index(&dest.params, 2, &next).map_err(RekeyError::from)?;
         // Prefer the source's index page numbers if they are still free.
         let mut allocated = Vec::new();
         for pref in &source.index_pages {
@@ -440,8 +446,9 @@ fn write_rekeyed_pages(
     }
 
     dest.free = work_free;
-    dest.index = LogicalIndex::new(INDEX_VERSION, new_entries, tags);
-    dest.index.tags.mark_clean();
+    next.tags.mark_clean();
+    next.stamps_section = None;
+    dest.index = next;
     dest.index_pages = index_pages.clone();
     dest.generation = generation;
     dest.slot_gen = if generation == 1 {
@@ -473,6 +480,23 @@ fn write_rekeyed_pages(
     dest.health = SuperblockHealth::Clean;
     dest.file.sync_all()?;
     Ok(())
+}
+
+/// Pages the index takes. Its stamps are left out if they would use up the
+/// free pages that the next change needs: a rekey cannot grow the vault.
+fn index_pages_after_rekey(
+    next: &mut LogicalIndex,
+    free: &[u8],
+    params: &ContainerParams,
+) -> Result<u32, ContainerError> {
+    let size = IndexSize::of(next)?;
+    let with_stamps = size.pages(params)?;
+    let without = size.without_stamps();
+    let enough = with_stamps.saturating_mul(2) <= count_free(free, params.page_count);
+    if enough || without.pages(params)? == with_stamps {
+        return Ok(with_stamps);
+    }
+    without.settle(next, params)
 }
 
 fn bit_get_free(map: &[u8], page: u32, page_count: u32) -> bool {

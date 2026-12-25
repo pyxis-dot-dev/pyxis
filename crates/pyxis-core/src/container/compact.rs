@@ -15,8 +15,8 @@
 //! - After truncate: file is exactly at the bucket size.
 
 use super::{
-    Container, ContainerError, CrashAt, KIND_DATA, KIND_THUMB, LogicalIndex, MIN_PAGE_COUNT,
-    bit_get, bit_set, capacity_buckets, capacity_pages_at_least, check_lock, encode_index,
+    Container, ContainerError, CrashAt, IndexSize, KIND_DATA, KIND_THUMB, MIN_PAGE_COUNT, bit_get,
+    bit_set, capacity_buckets, capacity_pages_at_least, check_lock, encode_index,
     expected_file_len, format_byte_size, free_map_len, index_room, pages_for_bytes,
 };
 use crate::store::VaultLock;
@@ -56,7 +56,6 @@ impl Container {
     /// entries and tags plus copy-on-write index headroom. Returns `None` if
     /// the container is already at or below that bucket.
     pub fn compaction_target_pages(&self) -> Result<Option<u32>, ContainerError> {
-        let page_size = self.params.page_size;
         let mut n_data = 0u32;
         let mut n_thumb = 0u32;
         for e in &self.index.entries {
@@ -65,18 +64,12 @@ impl Container {
         }
         let total_content = n_data.saturating_add(n_thumb);
 
-        let test_params = ContainerParams {
-            vault_id: self.params.vault_id,
-            page_size,
+        let smallest = ContainerParams {
             page_count: MIN_PAGE_COUNT,
+            ..self.params.clone()
         };
-        let blob = encode_index(
-            &test_params,
-            self.generation.saturating_add(1),
-            &self.index.entries,
-            &self.index.tags,
-        )?;
-        let n_index = pages_for_bytes(index_room(page_size) as u32, blob.len() as u64)?;
+        let index = self.index.moved(&smallest, self.index.entries.clone())?;
+        let n_index = IndexSize::of(&index)?.pages(&smallest)?;
         let needed = total_content.saturating_add(n_index.saturating_mul(2));
         let proposed = capacity_pages_at_least(needed)?;
         if proposed < self.params.page_count {
@@ -173,11 +166,11 @@ impl Container {
         let mut new_params = self.params.clone();
         new_params.page_count = target_pages;
 
-        let mut new_entries = self.index.entries.clone();
+        let mut next = self.index.moved(&new_params, self.index.entries.clone())?;
 
         // Pages in 0..target_pages that are currently occupied by live data or thumbnails:
         let mut used_in_target = BTreeSet::new();
-        for e in &new_entries {
+        for e in &next.entries {
             for p in &e.pages {
                 if p.index < target_pages {
                     used_in_target.insert(p.index);
@@ -201,7 +194,7 @@ impl Container {
         // Check that target_pages has enough room for all pages that must be relocated
         // plus the new index.
         let mut pages_to_relocate = 0u32;
-        for e in &new_entries {
+        for e in &next.entries {
             for p in &e.pages {
                 if p.index >= target_pages {
                     pages_to_relocate = pages_to_relocate.saturating_add(1);
@@ -214,11 +207,7 @@ impl Container {
             }
         }
 
-        let preview_blob = encode_index(&new_params, new_gen, &new_entries, &self.index.tags)?;
-        let n_index = pages_for_bytes(
-            index_room(new_params.page_size) as u32,
-            preview_blob.len() as u64,
-        )?;
+        let n_index = IndexSize::of(&next)?.pages(&new_params)?;
         if (available_slots.len() as u32) < pages_to_relocate.saturating_add(n_index) {
             return Err(ContainerError::InvalidInput(
                 "not enough free room in target capacity bucket",
@@ -228,7 +217,7 @@ impl Container {
         let mut retired = Vec::new();
 
         // Relocate data and thumbnail pages that sit outside target_pages:
-        for entry in &mut new_entries {
+        for entry in &mut next.entries {
             for pref in &mut entry.pages {
                 if pref.index >= target_pages {
                     let new_slot = available_slots.pop_front().ok_or(ContainerError::Full)?;
@@ -258,7 +247,7 @@ impl Container {
         }
 
         // Write new index pages:
-        let blob = encode_index(&new_params, new_gen, &new_entries, &self.index.tags)?;
+        let blob = encode_index(&new_params, new_gen, &next)?;
         let actual_index_count =
             pages_for_bytes(index_room(new_params.page_size) as u32, blob.len() as u64)? as usize;
         if available_slots.len() < actual_index_count {
@@ -277,7 +266,7 @@ impl Container {
         for i in target_pages..((free_map_len(target_pages) as u32) * 8) {
             bit_set(&mut new_free, i, false);
         }
-        for e in &new_entries {
+        for e in &next.entries {
             for p in &e.pages {
                 bit_set(&mut new_free, p.index, false);
             }
@@ -296,7 +285,7 @@ impl Container {
 
         let commit_res = self.commit(
             lock,
-            LogicalIndex::new(self.index.version, new_entries, self.index.tags.clone()),
+            next,
             new_index_pages,
             new_free,
             retired,

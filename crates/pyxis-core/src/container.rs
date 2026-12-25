@@ -36,6 +36,7 @@ use crate::vault::{
 };
 use crate::{KdfParams, TAG_LEN, new_password_ok};
 use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
+use stamps::Stamps;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -52,6 +53,9 @@ mod mutate;
 mod plan;
 mod recover;
 pub(crate) mod rekey;
+mod stamps;
+#[cfg(test)]
+mod stamps_tests;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -104,6 +108,16 @@ const INDEX_VERSION_V2: u8 = 2;
 const INDEX_CRITICAL: u16 = 0x8000;
 /// Index section: the tags table.
 const INDEX_SECTION_TAGS: u16 = 1;
+/// Index section: the change stamps (see `container/stamps.rs`).
+const INDEX_SECTION_STAMPS: u16 = 2;
+/// Type and length in front of a TLV value.
+const TLV_HEADER_LEN: usize = 2 + 4;
+/// An entry record without its name and page references: length(4) + id(16)
+/// + kind(1) + size(8) + name_len(2) + pages_len(4) + thumb_size(4)
+/// + thumb_pages_len(4).
+const ENTRY_FIXED_LEN: usize = 43;
+/// One page number and instance, in an entry record or a superblock.
+const PAGE_REF_LEN: usize = 20;
 
 const KIND_DUMMY: u8 = 0;
 const KIND_DATA: u8 = 1;
@@ -319,6 +333,17 @@ pub(crate) struct IndexEntry {
     pub(crate) thumb_pages: Vec<PageRef>,
 }
 
+impl IndexEntry {
+    /// The numbers of its data and thumbnail pages.
+    fn all_pages(&self) -> Vec<u32> {
+        self.pages
+            .iter()
+            .chain(&self.thumb_pages)
+            .map(|p| p.index)
+            .collect()
+    }
+}
+
 impl Drop for IndexEntry {
     /// Overwrite the decrypted name in RAM (best effort).
     fn drop(&mut self) {
@@ -335,22 +360,61 @@ pub(crate) struct LogicalIndex {
     /// Maps entry id to its position in `entries` for O(1) lookups.
     pub(crate) by_id: HashMap<EntryId, usize>,
     pub(crate) tags: crate::tags::Tags,
+    pub(crate) stamps: Stamps,
+    /// `stamps` as they will be saved, in an index that is about to be.
+    /// `None` if this save leaves them out, and always in the live index.
+    stamps_section: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl LogicalIndex {
-    pub(crate) fn new(version: u8, entries: Vec<IndexEntry>, tags: crate::tags::Tags) -> Self {
+    fn new(version: u8, entries: Vec<IndexEntry>, tags: crate::tags::Tags, stamps: Stamps) -> Self {
         let by_id = entries.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
         Self {
             version,
             entries,
             by_id,
             tags,
+            stamps,
+            stamps_section: None,
         }
+    }
+
+    /// An index to save in a container like `params`. Its stamps are left out
+    /// if no such container could hold it with them: a merge then has to ask
+    /// more, but the vault can list as many files as before there were
+    /// stamps.
+    pub(crate) fn to_save(
+        params: &ContainerParams,
+        entries: Vec<IndexEntry>,
+        tags: crate::tags::Tags,
+        stamps: Stamps,
+    ) -> Result<LogicalIndex, ContainerError> {
+        let mut index = LogicalIndex::new(INDEX_VERSION, entries, tags, stamps);
+        index.stamps_section = index.stamps.encode(&index.entries, &index.tags);
+        if !IndexSize::of(&index)?.keeps_stamps(params) {
+            index.stamps_section = None;
+        }
+        Ok(index)
+    }
+
+    /// This index with the same contents on other pages, or for a container
+    /// of another size.
+    pub(crate) fn moved(
+        &self,
+        params: &ContainerParams,
+        entries: Vec<IndexEntry>,
+    ) -> Result<LogicalIndex, ContainerError> {
+        LogicalIndex::to_save(params, entries, self.tags.clone(), self.stamps.clone())
     }
 }
 
 fn empty_index() -> LogicalIndex {
-    LogicalIndex::new(INDEX_VERSION_V1, Vec::new(), crate::tags::Tags::new())
+    LogicalIndex::new(
+        INDEX_VERSION_V1,
+        Vec::new(),
+        crate::tags::Tags::new(),
+        Stamps::default(),
+    )
 }
 
 /// An unlocked container. The caller must keep the `VaultLock` they opened
@@ -370,6 +434,8 @@ pub struct Container {
     slot_gen: [Option<u64>; 2],
     health: SuperblockHealth,
     index: LogicalIndex,
+    /// Stamps the changes made through this container.
+    writer: stamps::Writer,
     index_pages: Vec<PageRef>,
     /// Bit i is 1 when data page i is free (filled with dummy ciphertext).
     free: Vec<u8>,
@@ -831,6 +897,19 @@ pub(crate) fn read_at(file: &File, offset: u64, len: u32) -> io::Result<Vec<u8>>
 
 // ---- Superblock and index encoding -----------------------------------------
 
+/// Length of a superblock without its lists: magic(4) + version(1) +
+/// vault_id(16) + two generations(8 each) + page size, page count and number
+/// of index pages(4 each).
+const SUPER_FIXED_LEN: usize = 49;
+
+/// How many index pages a superblock can list next to the free map.
+fn max_index_pages(params: &ContainerParams) -> usize {
+    (payload_size(params.page_size) as usize)
+        .saturating_sub(SUPER_FIXED_LEN)
+        .saturating_sub(free_map_len(params.page_count))
+        / PAGE_REF_LEN
+}
+
 fn encode_superblock(
     params: &ContainerParams,
     generation: u64,
@@ -864,8 +943,10 @@ fn encode_superblock(
     padded(payload, &body)
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct SuperParsed {
+    /// The `R` this slot was sealed with. No other superblock has it.
+    pub(crate) commit: [u8; FILE_RANDOM_LEN],
     pub(crate) generation: u64,
     pub(crate) other_gen: u64,
     pub(crate) page_count: u32,
@@ -873,8 +954,20 @@ pub(crate) struct SuperParsed {
     pub(crate) free: Vec<u8>,
 }
 
+impl SuperParsed {
+    /// The two slots of a new container hold the same root, sealed twice.
+    fn same_root(&self, other: &SuperParsed) -> bool {
+        self.generation == other.generation
+            && self.other_gen == other.other_gen
+            && self.page_count == other.page_count
+            && self.index_pages == other.index_pages
+            && self.free == other.free
+    }
+}
+
 pub(crate) fn decode_superblock(
     params: &ContainerParams,
+    commit: [u8; FILE_RANDOM_LEN],
     plain: &[u8],
 ) -> Result<SuperParsed, ContainerError> {
     let mut i = 0;
@@ -939,6 +1032,7 @@ pub(crate) fn decode_superblock(
     let map_len = free_map_len(page_count);
     let free = take(&mut i, map_len)?.to_vec();
     Ok(SuperParsed {
+        commit,
         generation,
         other_gen,
         page_count,
@@ -950,23 +1044,12 @@ pub(crate) fn decode_superblock(
 fn encode_index(
     params: &ContainerParams,
     generation: u64,
-    entries: &[IndexEntry],
-    tags: &crate::tags::Tags,
+    index: &LogicalIndex,
 ) -> Result<Vec<u8>, ContainerError> {
-    encode_index_version(params, generation, entries, tags, INDEX_VERSION)
-}
-
-fn encode_index_version(
-    params: &ContainerParams,
-    generation: u64,
-    entries: &[IndexEntry],
-    tags: &crate::tags::Tags,
-    version: u8,
-) -> Result<Vec<u8>, ContainerError> {
+    let version = index.version;
+    let entries = &index.entries;
     if entries.len() > MAX_ENTRIES as usize {
-        return Err(ContainerError::InvalidInput(
-            "too many files for this container",
-        ));
+        return Err(TOO_MANY_FILES);
     }
     let mut body = Vec::new();
     body.extend_from_slice(INDEX_MAGIC);
@@ -986,53 +1069,148 @@ fn encode_index_version(
         }
     }
     if version >= INDEX_VERSION {
-        let table = tags.encode_plain().map_err(ContainerError::Tag)?;
-        body.extend_from_slice(&INDEX_SECTION_TAGS.to_le_bytes());
-        body.extend_from_slice(&(table.len() as u32).to_le_bytes());
-        body.extend_from_slice(&table);
+        let mut section = |kind: u16, value: &[u8]| {
+            body.extend_from_slice(&kind.to_le_bytes());
+            body.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            body.extend_from_slice(value);
+        };
+        section(INDEX_SECTION_TAGS, &index.tags.encode_plain()?);
+        if let Some(stamps) = &index.stamps_section {
+            section(INDEX_SECTION_STAMPS, stamps);
+        }
     } else if version == INDEX_VERSION_V2 {
-        let table = tags.encode_plain().map_err(ContainerError::Tag)?;
-        body.extend_from_slice(&table);
+        body.extend_from_slice(&index.tags.encode_plain()?);
     }
     if body.len() > MAX_INDEX_BYTES {
-        return Err(ContainerError::InvalidInput(
-            "the container directory is too large",
-        ));
+        return Err(DIRECTORY_TOO_LARGE);
     }
     Ok(body)
 }
 
-fn encoded_index_byte_len(
-    entries: &[IndexEntry],
-    tags_byte_len: usize,
-) -> Result<usize, ContainerError> {
-    if entries.len() > MAX_ENTRIES as usize {
-        return Err(ContainerError::InvalidInput(
-            "too many files for this container",
-        ));
+const TOO_MANY_FILES: ContainerError =
+    ContainerError::InvalidInput("too many files for this container");
+const DIRECTORY_TOO_LARGE: ContainerError =
+    ContainerError::InvalidInput("the container directory is too large");
+
+/// The length [`encode_index`] gives, known before the pages that the index
+/// will point to are written.
+#[derive(Clone, Copy)]
+struct IndexSize {
+    /// Without the stamps section.
+    plain: usize,
+    /// The stamps section, unless it is left out.
+    stamps: Option<usize>,
+}
+
+impl IndexSize {
+    fn of(index: &LogicalIndex) -> Result<IndexSize, ContainerError> {
+        let stamps = index.stamps_section.as_ref().map(|s| s.len());
+        IndexSize::with_stamps(index, stamps)
     }
-    // v3 index header: magic(4) + version(1) + vault_id(16) + generation(8) + count(4) = 33
-    // + tags TLV header: kind(2) + len(4) = 6
-    let mut total = 33usize.saturating_add(6).saturating_add(tags_byte_len);
-    for e in entries {
-        let name_len = e.name.len();
-        if name_len > vault::MAX_NAME_LEN {
-            return Err(ContainerError::Vault(VaultError::NameTooLong));
+
+    /// The live index, saved again with a change by `writer`.
+    fn after_change_by(
+        index: &LogicalIndex,
+        writer: &stamps::Writer,
+    ) -> Result<IndexSize, ContainerError> {
+        let stamps = index
+            .stamps
+            .len_after_change_by(writer, &index.entries, &index.tags);
+        IndexSize::with_stamps(index, stamps)
+    }
+
+    fn with_stamps(
+        index: &LogicalIndex,
+        stamps: Option<usize>,
+    ) -> Result<IndexSize, ContainerError> {
+        if index.entries.len() > MAX_ENTRIES as usize {
+            return Err(TOO_MANY_FILES);
         }
-        // Record prefix(4) + id(16) + kind(1) + size(8) + name_len(2) + pages_len(4)
-        // + thumb_size(4) + thumb_pages_len(4) = 43 bytes + name + 20 * page_count
-        let page_refs = e.pages.len().saturating_add(e.thumb_pages.len());
-        total = total
-            .saturating_add(43)
-            .saturating_add(name_len)
-            .saturating_add(page_refs.saturating_mul(20));
-        if total > MAX_INDEX_BYTES {
-            return Err(ContainerError::InvalidInput(
-                "the container directory is too large",
-            ));
+        // Index header: magic(4) + version(1) + vault_id(16) + generation(8)
+        // + count(4).
+        let mut size = IndexSize {
+            plain: 33 + TLV_HEADER_LEN + index.tags.encode_plain()?.len(),
+            stamps: stamps.map(|len| TLV_HEADER_LEN + len),
+        };
+        for e in &index.entries {
+            if e.name.len() > vault::MAX_NAME_LEN {
+                return Err(ContainerError::Vault(VaultError::NameTooLong));
+            }
+            let pages = e.pages.len().saturating_add(e.thumb_pages.len());
+            size = size.plus_record(e.name.len(), pages);
+            if size.plain > MAX_INDEX_BYTES {
+                return Err(DIRECTORY_TOO_LARGE);
+            }
+        }
+        Ok(size)
+    }
+
+    fn plus_record(self, name_len: usize, pages: usize) -> IndexSize {
+        IndexSize {
+            plain: self
+                .plain
+                .saturating_add(ENTRY_FIXED_LEN)
+                .saturating_add(name_len)
+                .saturating_add(pages.saturating_mul(PAGE_REF_LEN)),
+            ..self
         }
     }
-    Ok(total)
+
+    /// With one more file, added by the writer whose change this is.
+    fn plus_new_file(self, name_len: usize, pages: u32) -> IndexSize {
+        IndexSize {
+            stamps: self.stamps.map(|len| len.saturating_add(stamps::ENTRY_LEN)),
+            ..self.plus_record(name_len, pages as usize)
+        }
+    }
+
+    fn plus_page_refs(self, pages: u32) -> IndexSize {
+        let refs = (pages as usize).saturating_mul(PAGE_REF_LEN);
+        IndexSize {
+            plain: self.plain.saturating_add(refs),
+            ..self
+        }
+    }
+
+    fn without_stamps(self) -> IndexSize {
+        IndexSize {
+            stamps: None,
+            ..self
+        }
+    }
+
+    /// If the index is saved with its stamps: it has some, and a container
+    /// like `params` can hold it with them, however much free space there is.
+    fn keeps_stamps(&self, params: &ContainerParams) -> bool {
+        // The superblock, which is one page, has to list the index pages.
+        let listed = max_index_pages(params).saturating_mul(index_room(params.page_size));
+        self.stamps
+            .is_some_and(|len| self.plain.saturating_add(len) <= listed.min(MAX_INDEX_BYTES))
+    }
+
+    /// Index pages the index takes in a container like `params`, or an error
+    /// if it is too large for any.
+    fn pages(&self, params: &ContainerParams) -> Result<u32, ContainerError> {
+        if self.plain > MAX_INDEX_BYTES {
+            return Err(DIRECTORY_TOO_LARGE);
+        }
+        let stamps = self.stamps.filter(|_| self.keeps_stamps(params));
+        let len = self.plain.saturating_add(stamps.unwrap_or(0));
+        pages_for_bytes(index_room(params.page_size) as u32, len as u64)
+    }
+
+    /// Leaves the stamps out of `next` if this size does, and returns how
+    /// many pages it then takes.
+    fn settle(
+        &self,
+        next: &mut LogicalIndex,
+        params: &ContainerParams,
+    ) -> Result<u32, ContainerError> {
+        if !self.keeps_stamps(params) {
+            next.stamps_section = None;
+        }
+        self.pages(params)
+    }
 }
 
 fn encode_entry_fixed(e: &IndexEntry, body: &mut Vec<u8>) -> Result<(), ContainerError> {
@@ -1099,9 +1277,12 @@ impl<'a> IndexReader<'a> {
     }
 }
 
+/// `commit` is the `R` of the superblock that leads to this index: it names
+/// the stamps of an index that has none.
 pub(crate) fn decode_index(
     params: &ContainerParams,
     generation: u64,
+    commit: &[u8; FILE_RANDOM_LEN],
     plain: &[u8],
 ) -> Result<LogicalIndex, ContainerError> {
     let mut r = IndexReader {
@@ -1165,6 +1346,7 @@ pub(crate) fn decode_index(
         entries.push(entry);
     }
     let rest = &plain[r.pos..];
+    let mut stamps_section = None;
     let mut tags = match version {
         INDEX_VERSION_V1 => {
             if !rest.is_empty() {
@@ -1188,6 +1370,7 @@ pub(crate) fn decode_index(
                     INDEX_SECTION_TAGS => {
                         return Err(ContainerError::Damaged("index has two tags tables"));
                     }
+                    INDEX_SECTION_STAMPS => stamps_section = Some(value),
                     k if k & INDEX_CRITICAL != 0 => {
                         return Err(ContainerError::UnsupportedFormat("index"));
                     }
@@ -1200,7 +1383,10 @@ pub(crate) fn decode_index(
     let known: std::collections::BTreeSet<_> = entries.iter().map(|e| e.id).collect();
     tags.prune(|id| known.contains(id));
     tags.mark_clean();
-    Ok(LogicalIndex::new(version, entries, tags))
+    let stamps = stamps_section
+        .and_then(|section| Stamps::decode(section, &entries, &tags))
+        .unwrap_or_else(|| Stamps::baseline(commit, &entries, &tags));
+    Ok(LogicalIndex::new(version, entries, tags, stamps))
 }
 
 /// Fast scanner for [`Container::pin_surviving_older_root`]: verifies index
@@ -1729,7 +1915,9 @@ impl Container {
     ) -> Result<SuperParsed, ContainerError> {
         let instance = [0u8; 16];
         let plain = open_page(key, params, KIND_SUPER, slot, &instance, env)?;
-        decode_superblock(params, &plain)
+        let mut commit = [0u8; FILE_RANDOM_LEN];
+        commit.copy_from_slice(&env[..FILE_RANDOM_LEN]);
+        decode_superblock(params, commit, &plain)
     }
 }
 
@@ -1958,6 +2146,7 @@ impl Container {
             slot_gen,
             health,
             index: empty_index(),
+            writer: stamps::Writer::new(),
             index_pages: chosen.index_pages,
             free: chosen.free,
             pinned: BTreeSet::new(),
@@ -1976,7 +2165,7 @@ impl Container {
         if container.free.len() != free_map_len(container.params.page_count) {
             return Err(ContainerError::Damaged("free-map size mismatch"));
         }
-        if let Err(first) = container.load_live_index() {
+        if let Err(first) = container.load_live_index(&chosen.commit) {
             // The chosen (usually newer) root authenticated but its pages
             // did not. Prefer a still-readable older root as Degraded
             // rather than claiming the vault is gone.
@@ -1989,6 +2178,7 @@ impl Container {
             }
             return Err(first);
         }
+        container.index.stamps.forget_old_writers();
         check_allocation(&container)?;
         container.pin_surviving_older_root(health, older.as_ref().map(|(_, r)| r))?;
         Ok(container)
@@ -2078,7 +2268,22 @@ impl Container {
         size: u64,
         reader: &mut R,
     ) -> Result<EntryId, ContainerError> {
-        self.add_inner(lock, name, size, reader, None)
+        let id = alloc_unique_id(&self.index.by_id, &HashSet::new())?;
+        self.add_inner(lock, id, name, size, reader, None)?;
+        Ok(id)
+    }
+
+    /// [`add_from_reader`](Self::add_from_reader) for a file that keeps its
+    /// id from another container.
+    pub(crate) fn add_as<R: Read>(
+        &mut self,
+        lock: &VaultLock,
+        id: EntryId,
+        name: &str,
+        size: u64,
+        reader: &mut R,
+    ) -> Result<(), ContainerError> {
+        self.add_inner(lock, id, name, size, reader, None)
     }
 
     #[cfg(test)]
@@ -2090,17 +2295,20 @@ impl Container {
         reader: &mut R,
         crash: CrashAt,
     ) -> Result<EntryId, ContainerError> {
-        self.add_inner(lock, name, size, reader, Some(crash))
+        let id = alloc_unique_id(&self.index.by_id, &HashSet::new())?;
+        self.add_inner(lock, id, name, size, reader, Some(crash))?;
+        Ok(id)
     }
 
     fn add_inner<R: Read>(
         &mut self,
         lock: &VaultLock,
+        id: EntryId,
         name: &str,
         size: u64,
         reader: &mut R,
         crash: Option<CrashAt>,
-    ) -> Result<EntryId, ContainerError> {
+    ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
         self.ensure_can_commit()?;
         let name = clean_entry_path(name)
@@ -2117,51 +2325,29 @@ impl Container {
             }
             parent = crate::ops::parent(&parent).to_owned();
         }
-        let id = alloc_unique_id(&self.index.by_id, &HashSet::new())?;
         let room = data_room(self.params.page_size);
         if room == 0 {
             return Err(ContainerError::InvalidInput("page size is too small"));
         }
         let n_data = pages_for_bytes(room as u32, size)?;
-        let tags_len = self
-            .index
-            .tags
-            .encode_plain()
-            .map_err(ContainerError::Tag)?
-            .len();
-        let base_bytes = encoded_index_byte_len(&self.index.entries, tags_len)?;
-        let total_index_bytes = base_bytes
-            .saturating_add(43)
-            .saturating_add(name.len())
-            .saturating_add((n_data as usize).saturating_mul(20));
-        if total_index_bytes > MAX_INDEX_BYTES {
-            return Err(ContainerError::InvalidInput(
-                "the container directory is too large",
-            ));
-        }
-        let n_index = pages_for_bytes(
-            index_room(self.params.page_size) as u32,
-            total_index_bytes as u64,
-        )?;
-        self.ensure_capacity(lock, n_data + n_index, n_index, 0)?;
-        let new_gen = self.next_generation()?;
-
-        let mut work_free = self.free.clone();
-        let data_pages = alloc_pages(&mut work_free, self.params.page_count, n_data, &self.pinned)?;
-        let refs = self.stream_entry_pages(&id, size, reader, &data_pages, room)?;
-
         let mut new_entries = self.index.entries.clone();
+        let pos = new_entries.len();
         new_entries.push(IndexEntry {
             id,
             kind: EntryKind::File,
             name,
             size,
-            pages: refs,
+            pages: placeholder_pages(n_data),
             thumb_size: 0,
             thumb_pages: Vec::new(),
         });
-        self.finish_add_commit(lock, new_gen, new_entries, work_free, n_index, crash)?;
-        Ok(id)
+        let mut next = self.next_index(new_entries, self.index.tags.clone())?;
+        let n_index = self.reserve(lock, &mut next, n_data)?;
+
+        let mut work_free = self.free.clone();
+        let data_pages = alloc_pages(&mut work_free, self.params.page_count, n_data, &self.pinned)?;
+        next.entries[pos].pages = self.stream_entry_pages(&id, size, reader, &data_pages, room)?;
+        self.commit_index(lock, next, work_free, n_index, Vec::new(), crash)
     }
 
     /// Streams multiple files into data pages and commits them in one
@@ -2213,14 +2399,6 @@ impl Container {
         if statuses.is_empty() {
             return Ok(());
         }
-        let idx_room = index_room(self.params.page_size) as u32;
-        let tags_len = self
-            .index
-            .tags
-            .encode_plain()
-            .map_err(ContainerError::Tag)?
-            .len();
-
         // Built once; every staged name is added as it is staged (a staged
         // entry is always a file), so later items see earlier ones.
         let mut all_names: HashSet<String> =
@@ -2236,7 +2414,7 @@ impl Container {
         let mut work_free = self.free.clone();
         let mut staged: Vec<IndexEntry> = Vec::new();
         let mut used_ids: HashSet<EntryId> = HashSet::new();
-        let mut staged_bytes = encoded_index_byte_len(&self.index.entries, tags_len)?;
+        let mut staged_size = IndexSize::after_change_by(&self.index, &self.writer)?;
         let mut commits = 0usize;
 
         for (i, status) in statuses.iter_mut().enumerate() {
@@ -2260,47 +2438,32 @@ impl Container {
                     continue;
                 }
             };
-            let next_bytes = staged_bytes
-                .saturating_add(43)
-                .saturating_add(name.len())
-                .saturating_add((n_data as usize).saturating_mul(20));
-            if self.index.entries.len() + staged.len() >= MAX_ENTRIES as usize
-                || next_bytes > MAX_INDEX_BYTES
-            {
-                *status = BatchAddStatus::Failed(ContainerError::InvalidInput(
-                    "the container directory is too large",
-                ));
-                continue;
-            }
-            let n_index = pages_for_bytes(idx_room, next_bytes as u64)?;
+            let mut next_size = staged_size.plus_new_file(name.len(), n_data);
+            let n_index = match next_size.pages(&self.params) {
+                Ok(n) if self.index.entries.len() + staged.len() < MAX_ENTRIES as usize => n,
+                _ => {
+                    *status = BatchAddStatus::Failed(DIRECTORY_TOO_LARGE);
+                    continue;
+                }
+            };
             let need = n_data.saturating_add(n_index);
             if self.free_would_exhaust_slack(&work_free, need, n_index) {
                 if !staged.is_empty() {
-                    let cur_n_index = pages_for_bytes(idx_room, staged_bytes as u64)?;
-                    self.commit_staged(lock, &mut staged, work_free, cur_n_index, commits)?;
+                    self.commit_staged(lock, &mut staged, work_free, staged_size, commits)?;
                     commits += 1;
                     uncommitted.clear();
                     work_free = self.free.clone();
                     used_ids.clear();
-                    staged_bytes = encoded_index_byte_len(&self.index.entries, tags_len)?;
+                    staged_size = IndexSize::after_change_by(&self.index, &self.writer)?;
                 }
-                let solo_bytes = staged_bytes
-                    .saturating_add(43)
-                    .saturating_add(name.len())
-                    .saturating_add((n_data as usize).saturating_mul(20));
-                if solo_bytes > MAX_INDEX_BYTES {
-                    *status = BatchAddStatus::Failed(ContainerError::InvalidInput(
-                        "the container directory is too large",
-                    ));
-                    continue;
-                }
-                let solo_n_index = pages_for_bytes(idx_room, solo_bytes as u64)?;
-                if let Err(e) =
-                    self.ensure_capacity(lock, n_data.saturating_add(solo_n_index), solo_n_index, 0)
-                {
-                    *status = BatchAddStatus::Failed(e);
-                    break;
-                }
+                let solo = staged_size.plus_new_file(name.len(), n_data);
+                next_size = match self.reserve_size(lock, solo, n_data) {
+                    Ok(size) => size,
+                    Err(e) => {
+                        *status = BatchAddStatus::Failed(e);
+                        break;
+                    }
+                };
                 work_free = self.free.clone();
             }
 
@@ -2324,7 +2487,7 @@ impl Container {
                     used_ids.insert(id);
                     all_names.insert(name.clone());
                     file_names.insert(name.clone());
-                    staged_bytes = next_bytes;
+                    staged_size = next_size;
                     staged.push(IndexEntry {
                         id,
                         kind: EntryKind::File,
@@ -2352,20 +2515,20 @@ impl Container {
         }
 
         if !staged.is_empty() {
-            let n_index = pages_for_bytes(idx_room, staged_bytes as u64)?;
-            self.commit_staged(lock, &mut staged, work_free, n_index, commits)?;
+            self.commit_staged(lock, &mut staged, work_free, staged_size, commits)?;
             uncommitted.clear();
         }
         Ok(())
     }
 
     /// Commits the staged entries of an `add_batch` (one superblock write).
+    /// `size` is what the index was reserved with.
     fn commit_staged(
         &mut self,
         lock: &VaultLock,
         staged: &mut Vec<IndexEntry>,
         work_free: Vec<u8>,
-        n_index: u32,
+        size: IndexSize,
         nth: usize,
     ) -> Result<(), ContainerError> {
         #[cfg(test)]
@@ -2375,10 +2538,11 @@ impl Container {
             let _ = nth;
             None
         };
-        let new_gen = self.next_generation()?;
         let mut new_entries = self.index.entries.clone();
         new_entries.append(staged);
-        self.finish_add_commit(lock, new_gen, new_entries, work_free, n_index, crash)
+        let mut next = self.next_index(new_entries, self.index.tags.clone())?;
+        let n_index = size.settle(&mut next, &self.params)?;
+        self.commit_index(lock, next, work_free, n_index, Vec::new(), crash)
     }
 
     #[cfg(test)]
@@ -2428,19 +2592,78 @@ impl Container {
         Ok(refs)
     }
 
-    fn finish_add_commit(
+    /// The index that a change makes of the live one: `entries` and `tags`,
+    /// with this change's stamp on whatever is different.
+    pub(crate) fn next_index(
+        &self,
+        entries: Vec<IndexEntry>,
+        tags: crate::tags::Tags,
+    ) -> Result<LogicalIndex, ContainerError> {
+        let stamps = Stamps::after_change(&self.index, &entries, &tags, self.writer.next());
+        LogicalIndex::to_save(&self.params, entries, tags, stamps)
+    }
+
+    /// Makes sure `n_data` new pages and the pages of `next` fit, and returns
+    /// how many pages `next` takes.
+    pub(crate) fn reserve(
         &mut self,
         lock: &VaultLock,
-        new_gen: u64,
-        new_entries: Vec<IndexEntry>,
+        next: &mut LogicalIndex,
+        n_data: u32,
+    ) -> Result<u32, ContainerError> {
+        self.reserve_size(lock, IndexSize::of(next)?, n_data)?
+            .settle(next, &self.params)
+    }
+
+    /// Makes sure `n_data` new pages and an index of this size fit (see
+    /// [`ensure_capacity`](Self::ensure_capacity)), and returns the size to
+    /// save it with.
+    ///
+    /// If the vault is full and cannot grow, that is one without the stamps,
+    /// if this is enough. A full vault must stay usable, above all for
+    /// deleting files.
+    fn reserve_size(
+        &mut self,
+        lock: &VaultLock,
+        size: IndexSize,
+        n_data: u32,
+    ) -> Result<IndexSize, ContainerError> {
+        let n_index = size.pages(&self.params)?;
+        let refused = match self.ensure_capacity(lock, n_data.saturating_add(n_index), n_index, 0) {
+            Ok(()) => return Ok(size),
+            Err(
+                e @ (ContainerError::Full
+                | ContainerError::NeedsGrowth(_)
+                | ContainerError::NoDiskSpace),
+            ) => e,
+            // Nothing that less space would help with. Above all, nothing may
+            // be written after another program replaced the file.
+            Err(e) => return Err(e),
+        };
+        let size = size.without_stamps();
+        let n_index = size.pages(&self.params)?;
+        if self.would_exhaust_slack(n_data.saturating_add(n_index), n_index, 0) {
+            return Err(refused);
+        }
+        Ok(size)
+    }
+
+    /// Saves `next` as the live index. The data pages it lists are written
+    /// and marked used in `work_free`; `freed` are the ones it no longer
+    /// lists. `n_index` is what [`reserve`](Self::reserve) returned.
+    pub(crate) fn commit_index(
+        &mut self,
+        lock: &VaultLock,
+        next: LogicalIndex,
         mut work_free: Vec<u8>,
         n_index: u32,
+        freed: Vec<u32>,
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
-        let blob = encode_index(&self.params, new_gen, &new_entries, &self.index.tags)?;
-        let n_index_real =
+        let blob = encode_index(&self.params, self.next_generation()?, &next)?;
+        let index_pages =
             pages_for_bytes(index_room(self.params.page_size) as u32, blob.len() as u64)?;
-        if n_index_real != n_index {
+        if index_pages != n_index {
             return Err(ContainerError::Damaged("index size changed while writing"));
         }
         let index_page_nums = alloc_pages(
@@ -2449,19 +2672,16 @@ impl Container {
             n_index,
             &self.pinned,
         )?;
+        // What was written since the last check may have taken a while. A free
+        // page of ours can be a used one in a version put in place meanwhile.
+        self.check_file()?;
         let new_index_pages = self.write_index_pages(&index_page_nums, &blob)?;
-        let retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
+        let mut retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
+        retired.extend(freed);
         for page in &retired {
             bit_set(&mut work_free, *page, true);
         }
-        self.commit(
-            lock,
-            LogicalIndex::new(INDEX_VERSION, new_entries, self.index.tags.clone()),
-            new_index_pages,
-            work_free,
-            retired,
-            crash,
-        )
+        self.commit(lock, next, new_index_pages, work_free, retired, crash)
     }
 
     fn free_would_exhaust_slack(
@@ -2619,45 +2839,11 @@ impl Container {
             .get(id)
             .copied()
             .ok_or(ContainerError::NotFound)?;
-        let removed = self.index.entries[pos].clone();
         let mut new_entries = self.index.entries.clone();
-        new_entries.remove(pos);
+        let removed = new_entries.remove(pos);
         let mut new_tags = self.index.tags.clone();
         new_tags.prune(|id| *id != removed.id);
-        let new_gen = self
-            .generation
-            .checked_add(1)
-            .ok_or(ContainerError::InvalidInput(
-                "this container has used every generation number",
-            ))?;
-        let blob = encode_index(&self.params, new_gen, &new_entries, &new_tags)?;
-        let n_index = pages_for_bytes(index_room(self.params.page_size) as u32, blob.len() as u64)?;
-        let extra_free = removed.pages.len() as u32 + removed.thumb_pages.len() as u32;
-        self.ensure_capacity(lock, n_index, n_index, extra_free)?;
-        let new_gen = self.next_generation()?;
-        let blob = encode_index(&self.params, new_gen, &new_entries, &new_tags)?;
-        let mut work_free = self.free.clone();
-        let index_page_nums = alloc_pages(
-            &mut work_free,
-            self.params.page_count,
-            n_index,
-            &self.pinned,
-        )?;
-        let new_index_pages = self.write_index_pages(&index_page_nums, &blob)?;
-        let mut retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
-        retired.extend(removed.pages.iter().map(|p| p.index));
-        retired.extend(removed.thumb_pages.iter().map(|p| p.index));
-        for page in &retired {
-            bit_set(&mut work_free, *page, true);
-        }
-        self.commit(
-            lock,
-            LogicalIndex::new(INDEX_VERSION, new_entries, new_tags),
-            new_index_pages,
-            work_free,
-            retired,
-            crash,
-        )
+        self.replace_index(lock, new_entries, new_tags, removed.all_pages(), crash)
     }
 
     /// Stores (or replaces) a thumbnail inside the container. An empty slice
@@ -2700,26 +2886,14 @@ impl Container {
             .get(id)
             .copied()
             .ok_or(ContainerError::NotFound)?;
-        let old_thumbs = self.index.entries[pos].thumb_pages.clone();
         let room = data_room(self.params.page_size);
         let n_thumb = pages_for_bytes(room as u32, image.len() as u64)?;
-        let mut preview = self.index.entries.clone();
-        preview[pos].thumb_size = image.len() as u32;
-        preview[pos].thumb_pages = placeholder_pages(n_thumb);
-        let new_gen = self
-            .generation
-            .checked_add(1)
-            .ok_or(ContainerError::InvalidInput(
-                "this container has used every generation number",
-            ))?;
-        let preview_blob = encode_index(&self.params, new_gen, &preview, &self.index.tags)?;
-        let n_index = pages_for_bytes(
-            index_room(self.params.page_size) as u32,
-            preview_blob.len() as u64,
-        )?;
-        let extra_free = old_thumbs.len() as u32;
-        self.ensure_capacity(lock, n_thumb + n_index, n_index, extra_free)?;
-        let new_gen = self.next_generation()?;
+        let mut new_entries = self.index.entries.clone();
+        let entry = &mut new_entries[pos];
+        entry.thumb_size = image.len() as u32;
+        let old_thumbs = std::mem::replace(&mut entry.thumb_pages, placeholder_pages(n_thumb));
+        let mut next = self.next_index(new_entries, self.index.tags.clone())?;
+        let n_index = self.reserve(lock, &mut next, n_thumb)?;
 
         let mut work_free = self.free.clone();
         let thumb_pages = alloc_pages(
@@ -2728,40 +2902,25 @@ impl Container {
             n_thumb,
             &self.pinned,
         )?;
-        let mut refs = Vec::new();
-        let mut remaining = image;
-        let mut offset = 0u64;
-        for page in thumb_pages {
-            let take = remaining.len().min(room);
-            let chunk = &remaining[..take];
+        next.entries[pos].thumb_pages = self.write_thumb_pages(id, image, &thumb_pages, room)?;
+        let freed = old_thumbs.iter().map(|p| p.index).collect();
+        self.commit_index(lock, next, work_free, n_index, freed, crash)
+    }
+
+    fn write_thumb_pages(
+        &mut self,
+        id: &EntryId,
+        image: &[u8],
+        pages: &[u32],
+        room: usize,
+    ) -> Result<Vec<PageRef>, ContainerError> {
+        let mut refs = Vec::with_capacity(pages.len());
+        let mut offset = 0;
+        for (&page, chunk) in pages.iter().zip(image.chunks(room)) {
             refs.push(self.write_data_page(KIND_THUMB, page, id, offset, chunk)?);
-            offset += take as u64;
-            remaining = &remaining[take..];
+            offset += chunk.len() as u64;
         }
-        let mut new_entries = self.index.entries.clone();
-        new_entries[pos].thumb_size = image.len() as u32;
-        new_entries[pos].thumb_pages = refs;
-        let blob = encode_index(&self.params, new_gen, &new_entries, &self.index.tags)?;
-        let index_page_nums = alloc_pages(
-            &mut work_free,
-            self.params.page_count,
-            n_index,
-            &self.pinned,
-        )?;
-        let new_index_pages = self.write_index_pages(&index_page_nums, &blob)?;
-        let mut retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
-        retired.extend(old_thumbs.iter().map(|p| p.index));
-        for page in &retired {
-            bit_set(&mut work_free, *page, true);
-        }
-        self.commit(
-            lock,
-            LogicalIndex::new(INDEX_VERSION, new_entries, self.index.tags.clone()),
-            new_index_pages,
-            work_free,
-            retired,
-            crash,
-        )
+        Ok(refs)
     }
 
     /// Atomically replaces the file contents of an existing file entry while
@@ -2808,71 +2967,27 @@ impl Container {
                 "cannot replace the content of a folder",
             ));
         }
-        let old_pages = self.index.entries[pos].pages.clone();
-        let old_thumbs = self.index.entries[pos].thumb_pages.clone();
         let size = data.len() as u64;
         let room = data_room(self.params.page_size);
         if room == 0 {
             return Err(ContainerError::InvalidInput("page size is too small"));
         }
         let n_data = pages_for_bytes(room as u32, size)?;
-        let mut preview = self.index.entries.clone();
-        preview[pos].size = size;
-        preview[pos].pages = placeholder_pages(n_data);
-        preview[pos].thumb_size = 0;
-        preview[pos].thumb_pages = Vec::new();
-        let new_gen = self
-            .generation
-            .checked_add(1)
-            .ok_or(ContainerError::InvalidInput(
-                "this container has used every generation number",
-            ))?;
-        let preview_blob = encode_index(&self.params, new_gen, &preview, &self.index.tags)?;
-        if preview_blob.len() > MAX_INDEX_BYTES {
-            return Err(ContainerError::InvalidInput(
-                "the container directory is too large",
-            ));
-        }
-        let n_index = pages_for_bytes(
-            index_room(self.params.page_size) as u32,
-            preview_blob.len() as u64,
-        )?;
-        let extra_free = (old_pages.len() + old_thumbs.len()) as u32;
-        self.ensure_capacity(lock, n_data + n_index, n_index, extra_free)?;
-        let new_gen = self.next_generation()?;
+        let mut new_entries = self.index.entries.clone();
+        let entry = &mut new_entries[pos];
+        let freed = entry.all_pages();
+        entry.size = size;
+        entry.pages = placeholder_pages(n_data);
+        entry.thumb_size = 0;
+        entry.thumb_pages = Vec::new();
+        let mut next = self.next_index(new_entries, self.index.tags.clone())?;
+        let n_index = self.reserve(lock, &mut next, n_data)?;
 
         let mut work_free = self.free.clone();
         let data_pages = alloc_pages(&mut work_free, self.params.page_count, n_data, &self.pinned)?;
-        let refs =
+        next.entries[pos].pages =
             self.stream_entry_pages(id, size, &mut std::io::Cursor::new(data), &data_pages, room)?;
-
-        let mut new_entries = self.index.entries.clone();
-        new_entries[pos].size = size;
-        new_entries[pos].pages = refs;
-        new_entries[pos].thumb_size = 0;
-        new_entries[pos].thumb_pages = Vec::new();
-        let blob = encode_index(&self.params, new_gen, &new_entries, &self.index.tags)?;
-        let index_page_nums = alloc_pages(
-            &mut work_free,
-            self.params.page_count,
-            n_index,
-            &self.pinned,
-        )?;
-        let new_index_pages = self.write_index_pages(&index_page_nums, &blob)?;
-        let mut retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
-        retired.extend(old_pages.iter().map(|p| p.index));
-        retired.extend(old_thumbs.iter().map(|p| p.index));
-        for page in &retired {
-            bit_set(&mut work_free, *page, true);
-        }
-        self.commit(
-            lock,
-            LogicalIndex::new(INDEX_VERSION, new_entries, self.index.tags.clone()),
-            new_index_pages,
-            work_free,
-            retired,
-            crash,
-        )
+        self.commit_index(lock, next, work_free, n_index, freed, crash)
     }
 
     /// Returns the stored thumbnail bytes (no padding), or `None`. The
@@ -2969,14 +3084,9 @@ impl Container {
             return Ok(0);
         }
 
-        let tags_len = self
-            .index
-            .tags
-            .encode_plain()
-            .map_err(ContainerError::Tag)?
-            .len();
-        let base_index_bytes = encoded_index_byte_len(&self.index.entries, tags_len)?;
-        let idx_room = index_room(self.params.page_size) as u32;
+        // Built with the new thumbnails' pages still missing.
+        let mut next = self.next_index(self.index.entries.clone(), self.index.tags.clone())?;
+        let base_size = IndexSize::of(&next)?;
         let mut prefix_pages: Vec<u32> = Vec::with_capacity(chosen.len() + 1);
         prefix_pages.push(0);
         for (_, _, _, n) in &chosen {
@@ -2988,12 +3098,11 @@ impl Container {
 
         let fits = |k: usize| -> Result<(bool, u32), ContainerError> {
             let n_thumb = prefix_pages[k];
-            let index_bytes =
-                base_index_bytes.saturating_add((n_thumb as usize).saturating_mul(20));
-            if index_bytes > MAX_INDEX_BYTES {
+            let size = base_size.plus_page_refs(n_thumb);
+            if size.plain > MAX_INDEX_BYTES {
                 return Ok((false, 0));
             }
-            let n_index = pages_for_bytes(idx_room, index_bytes as u64)?;
+            let n_index = size.pages(&self.params)?;
             let ok = !self.would_exhaust_slack(n_thumb.saturating_add(n_index), n_index, 0);
             Ok((ok, n_index))
         };
@@ -3021,50 +3130,19 @@ impl Container {
             return Ok(0);
         }
         let chosen = &chosen[..take];
-        let new_gen = self.next_generation()?;
+        base_size
+            .plus_page_refs(prefix_pages[take])
+            .settle(&mut next, &self.params)?;
 
         let mut work_free = self.free.clone();
-        let mut new_entries = self.index.entries.clone();
         for (pos, id, image, n) in chosen {
             let thumb_pages =
                 alloc_pages(&mut work_free, self.params.page_count, *n, &self.pinned)?;
-            let mut refs = Vec::new();
-            let mut remaining = *image;
-            let mut offset = 0u64;
-            for page in thumb_pages {
-                let take_bytes = remaining.len().min(room);
-                let chunk = &remaining[..take_bytes];
-                refs.push(self.write_data_page(KIND_THUMB, page, id, offset, chunk)?);
-                offset += take_bytes as u64;
-                remaining = &remaining[take_bytes..];
-            }
-            new_entries[*pos].thumb_size = image.len() as u32;
-            new_entries[*pos].thumb_pages = refs;
+            let entry = &mut next.entries[*pos];
+            entry.thumb_size = image.len() as u32;
+            entry.thumb_pages = self.write_thumb_pages(id, image, &thumb_pages, room)?;
         }
-        let blob = encode_index(&self.params, new_gen, &new_entries, &self.index.tags)?;
-        let n_index_real = pages_for_bytes(idx_room, blob.len() as u64)?;
-        if n_index_real != n_index {
-            return Err(ContainerError::Damaged("index size changed while writing"));
-        }
-        let index_page_nums = alloc_pages(
-            &mut work_free,
-            self.params.page_count,
-            n_index,
-            &self.pinned,
-        )?;
-        let new_index_pages = self.write_index_pages(&index_page_nums, &blob)?;
-        let retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
-        for page in &retired {
-            bit_set(&mut work_free, *page, true);
-        }
-        self.commit(
-            lock,
-            LogicalIndex::new(INDEX_VERSION, new_entries, self.index.tags.clone()),
-            new_index_pages,
-            work_free,
-            retired,
-            None,
-        )?;
+        self.commit_index(lock, next, work_free, n_index, Vec::new(), None)?;
         Ok(take)
     }
 
@@ -3207,11 +3285,14 @@ impl Container {
         }
         self.check_file()?;
         let slot = inactive_slot(self.slot_gen, self.generation);
-        // Until this has worked, nothing in memory says the change was saved.
+        // Until this has worked, nothing in memory says the change was saved,
+        // and whatever comes next is by another writer.
+        let writer = std::mem::replace(&mut self.writer, stamps::Writer::new());
         if let Err(e) = self.publish_root(slot, new_gen, &new_index_pages, &saved_free, crash) {
             self.pin_unconfirmed_root(&new_index, &new_index_pages);
             return Err(e);
         }
+        self.writer = writer.after_saving(&new_index.stamps);
         self.writeback = Writeback::default();
         self.generation = new_gen;
         self.slot_gen[slot as usize] = Some(new_gen);
@@ -3221,6 +3302,12 @@ impl Container {
             SuperblockHealth::Degraded
         };
         new_index.tags.mark_clean();
+        if new_index.stamps_section.take().is_none() {
+            // Saved without stamps: from here on it is what the next start
+            // will read.
+            let commit = self.mark.slot(slot);
+            new_index.stamps = Stamps::baseline(&commit, &new_index.entries, &new_index.tags);
+        }
         self.index = new_index;
         self.index_pages = new_index_pages;
         self.free = new_free;
@@ -3277,13 +3364,13 @@ impl Container {
         self.pinned.extend(unconfirmed.difference(&live));
     }
 
-    fn load_live_index(&mut self) -> Result<(), ContainerError> {
+    fn load_live_index(&mut self, commit: &[u8; FILE_RANDOM_LEN]) -> Result<(), ContainerError> {
         if self.index_pages.is_empty() {
             return Ok(());
         }
         let pages = self.index_pages.clone();
         let blob = self.read_index_blob(&pages)?;
-        self.index = decode_index(&self.params, self.generation, &blob)?;
+        self.index = decode_index(&self.params, self.generation, commit, &blob)?;
         Ok(())
     }
 
@@ -3303,7 +3390,7 @@ impl Container {
         gens[older_slot as usize] = Some(older.generation);
         self.slot_gen = gens;
         self.pinned.clear();
-        match self.load_live_index() {
+        match self.load_live_index(&older.commit) {
             Ok(()) => Ok(true),
             Err(_) => Ok(false),
         }
@@ -3378,7 +3465,7 @@ fn validate_superblock_pair(a: &SuperParsed, b: &SuperParsed) -> Result<(), Cont
         if a.generation == 0 {
             return Err(ContainerError::Damaged("superblock generation is zero"));
         }
-        if a != b {
+        if !a.same_root(b) {
             return Err(ContainerError::Damaged(
                 "the two superblock copies have the same generation but do not match",
             ));
@@ -3648,6 +3735,7 @@ fn create_inner(
         slot_gen: [Some(1), Some(1)],
         health: SuperblockHealth::Clean,
         index: empty_index(),
+        writer: stamps::Writer::new(),
         index_pages: Vec::new(),
         free,
         pinned: BTreeSet::new(),
@@ -3772,6 +3860,7 @@ pub(crate) fn create_staged_container(
         slot_gen: [Some(1), Some(1)],
         health: SuperblockHealth::Clean,
         index: empty_index(),
+        writer: stamps::Writer::new(),
         index_pages: Vec::new(),
         free,
         pinned: BTreeSet::new(),

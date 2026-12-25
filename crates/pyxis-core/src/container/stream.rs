@@ -18,9 +18,8 @@
 //! `Zeroizing` buffer in RAM.
 
 use super::{
-    Container, ContainerError, EntryKind, INDEX_VERSION, IndexEntry, KIND_DATA, LogicalIndex,
-    MAX_INDEX_BYTES, PageRef, alloc_pages, alloc_unique_id, bit_set, check_lock, data_room,
-    encode_index, encoded_index_byte_len, index_room, pages_for_bytes,
+    Container, ContainerError, EntryKind, IndexEntry, IndexSize, KIND_DATA, PageRef, alloc_pages,
+    alloc_unique_id, bit_set, check_lock, data_room,
 };
 use crate::store::VaultLock;
 use crate::vault::{EntryId, clean_entry_path};
@@ -46,9 +45,9 @@ pub(crate) struct PendingStream {
     sealed: u64,
     /// Bytes not yet sealed: always shorter than one page's room.
     buf: Zeroizing<Vec<u8>>,
-    /// Encoded index length without this file, and the generation it was
+    /// Size of the index without this file, and the generation it was
     /// measured at (so a long stream does not re-measure every page).
-    base_index: Option<(u64, usize)>,
+    base_index: Option<(u64, IndexSize)>,
 }
 
 #[derive(Default)]
@@ -251,24 +250,18 @@ impl Container {
         Ok(())
     }
 
-    /// Encoded index length without the stream's own entry, re-measured
-    /// only when another commit has changed the index.
-    fn stream_base_index(&mut self, sid: StreamId) -> Result<usize, ContainerError> {
+    /// Size of the index without the stream's own entry, re-measured only
+    /// when another commit has changed the index.
+    fn stream_base_index(&mut self, sid: StreamId) -> Result<IndexSize, ContainerError> {
         let generation = self.generation;
-        if let Some((g, bytes)) = self.stream_mut(sid)?.base_index
+        if let Some((g, size)) = self.stream_mut(sid)?.base_index
             && g == generation
         {
-            return Ok(bytes);
+            return Ok(size);
         }
-        let tags_len = self
-            .index
-            .tags
-            .encode_plain()
-            .map_err(ContainerError::Tag)?
-            .len();
-        let bytes = encoded_index_byte_len(&self.index.entries, tags_len)?;
-        self.stream_mut(sid)?.base_index = Some((generation, bytes));
-        Ok(bytes)
+        let size = IndexSize::after_change_by(&self.index, &self.writer)?;
+        self.stream_mut(sid)?.base_index = Some((generation, size));
+        Ok(size)
     }
 
     /// Seals the stream's buffered bytes (one page's room, or less for the
@@ -278,18 +271,9 @@ impl Container {
         let base = self.stream_base_index(sid)?;
         let stream = self.stream_mut(sid)?;
         let pages_after = stream.pages.len().saturating_add(1);
-        let index_bytes = base
-            .saturating_add(43)
-            .saturating_add(stream.name.len())
-            .saturating_add(pages_after.saturating_mul(20));
-        if index_bytes > MAX_INDEX_BYTES {
-            return Err(ContainerError::InvalidInput(
-                "the container directory is too large",
-            ));
-        }
-        let n_index =
-            pages_for_bytes(index_room(self.params.page_size) as u32, index_bytes as u64)?;
-        self.ensure_capacity(lock, n_index.saturating_add(1), n_index, 0)?;
+        let pages_after = u32::try_from(pages_after).map_err(|_| ContainerError::Full)?;
+        let size = base.plus_new_file(stream.name.len(), pages_after);
+        self.reserve_size(lock, size, 1)?;
         self.check_file()?;
 
         let page = alloc_pages(&mut self.free, self.params.page_count, 1, &self.pinned)?[0];
@@ -334,47 +318,32 @@ impl Container {
         let replace = replace.filter(|rid| self.index.by_id.contains_key(rid));
         let name = self.check_stream_name(&name, replace.as_ref())?;
 
-        let build = |c: &Container, stream: &PendingStream| {
-            let mut entries = c.index.entries.clone();
-            let mut tags = c.index.tags.clone();
-            let mut freed: Vec<u32> = Vec::new();
-            if let Some(rid) = &stream.replace
-                && let Some(&pos) = c.index.by_id.get(rid)
-            {
-                let old = entries.remove(pos);
-                tags.prune(|id| *id != old.id);
-                freed.extend(old.pages.iter().map(|p| p.index));
-                freed.extend(old.thumb_pages.iter().map(|p| p.index));
-            }
-            entries.push(IndexEntry {
-                id: stream.id,
-                kind: EntryKind::File,
-                name: name.clone(),
-                size: stream.sealed,
-                pages: stream.pages.clone(),
-                thumb_size: 0,
-                thumb_pages: Vec::new(),
-            });
-            (entries, tags, freed)
-        };
-
         let stream = self
             .streams
             .open
             .get(&sid.0)
             .ok_or(ContainerError::NotFound)?;
-        let (entries, tags, freed) = build(self, stream);
-        let preview_gen = self.next_generation()?;
-        let blob = encode_index(&self.params, preview_gen, &entries, &tags)?;
-        if blob.len() > MAX_INDEX_BYTES {
-            return Err(ContainerError::InvalidInput(
-                "the container directory is too large",
-            ));
+        let mut entries = self.index.entries.clone();
+        let mut tags = self.index.tags.clone();
+        let mut freed = Vec::new();
+        if let Some(pos) = replace.and_then(|rid| self.index.by_id.get(&rid)) {
+            let old = entries.remove(*pos);
+            tags.prune(|id| *id != old.id);
+            freed = old.all_pages();
         }
-        let n_index = pages_for_bytes(index_room(self.params.page_size) as u32, blob.len() as u64)?;
+        entries.push(IndexEntry {
+            id: stream.id,
+            kind: EntryKind::File,
+            name,
+            size: stream.sealed,
+            pages: stream.pages.clone(),
+            thumb_size: 0,
+            thumb_pages: Vec::new(),
+        });
+        let mut next = self.next_index(entries, tags)?;
         // May grow (one commit of its own; this stream stays open and its
         // pages are saved as free by it).
-        self.ensure_capacity(lock, n_index, n_index, freed.len() as u32)?;
+        let n_index = self.reserve(lock, &mut next, 0)?;
 
         // From here the stream's pages belong to this commit.
         let stream = self
@@ -382,52 +351,17 @@ impl Container {
             .open
             .remove(&sid.0)
             .ok_or(ContainerError::NotFound)?;
-        let (entries, tags, freed) = build(self, &stream);
-        let id = stream.id;
-        match self.commit_stream(lock, entries, tags, freed) {
-            Ok(()) => Ok(id),
-            Err(e) => {
-                self.release_pages(&stream.pages);
-                Err(e)
-            }
-        }
-    }
-
-    fn commit_stream(
-        &mut self,
-        lock: &VaultLock,
-        entries: Vec<IndexEntry>,
-        tags: crate::tags::Tags,
-        freed: Vec<u32>,
-    ) -> Result<(), ContainerError> {
-        let new_gen = self.next_generation()?;
-        let blob = encode_index(&self.params, new_gen, &entries, &tags)?;
-        let n_index = pages_for_bytes(index_room(self.params.page_size) as u32, blob.len() as u64)?;
-        let mut work_free = self.free.clone();
-        let index_page_nums = alloc_pages(
-            &mut work_free,
-            self.params.page_count,
-            n_index,
-            &self.pinned,
-        )?;
-        let new_index_pages = self.write_index_pages(&index_page_nums, &blob)?;
-        let mut retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
-        retired.extend(freed);
-        for page in &retired {
-            bit_set(&mut work_free, *page, true);
-        }
         #[cfg(test)]
         let crash = std::mem::take(&mut self.stream_crash_at_commit)
             .then_some(super::CrashAt::BeforeSuperblock);
         #[cfg(not(test))]
         let crash = None;
-        self.commit(
-            lock,
-            LogicalIndex::new(INDEX_VERSION, entries, tags),
-            new_index_pages,
-            work_free,
-            retired,
-            crash,
-        )
+        match self.commit_index(lock, next, self.free.clone(), n_index, freed, crash) {
+            Ok(()) => Ok(stream.id),
+            Err(e) => {
+                self.release_pages(&stream.pages);
+                Err(e)
+            }
+        }
     }
 }

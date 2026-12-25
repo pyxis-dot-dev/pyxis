@@ -333,7 +333,7 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 | **Phase 2 — Complete Media, Search & Privacy** | In-Vault Audio Player (mini-player + `pyxis://`) · Desktop right-click context menus · Full-text search across notes/Markdown · Pure-Rust EXIF/GPS privacy scrubber · Encrypted duplicate finder | ✅ Completed |
 | **Phase 3 — Cryptographic Superpowers** | Printable 256-bit Recovery Key (Header v3 Slot `2` + Law 15) · Optional Keyfile 2FA · Master-key `mlock`/`VirtualLock` + 30 s auto-clearing clipboard | ✅ Completed |
 | **Phase 4 — Resilience & Workflow** | One-Click Verified Encrypted Backup · Multi-step Session Undo/Redo (`Ctrl+Z`/`Ctrl+Shift+Z`) · Drag-to-Move onto folders & sidebar · Opt-in Strip EXIF on Import | ⬜ Planned |
-| **Phase 5 — Cloud-Friendly Sync** | Cloud-Friendly Sharded Container (`shards/` for Google Drive / OneDrive / Nextcloud / iCloud) · Sync-Conflict Vault Merger | 🚧 Started (swap guard) |
+| **Phase 5 — Cloud-Friendly Sync** | Cloud-Friendly Sharded Container (`shards/` for Google Drive / OneDrive / Nextcloud / iCloud) · Sync-Conflict Vault Merger | 🚧 Started (swap guard, change stamps) |
 | **Phase 6 — Moonshots** | Android Direct-to-Vault Camera & Voice Memo Capture (zero `/DCIM`/MediaStore leak) · Post-Quantum Hybrid Sharing (Header v3 Slot `3`, ML-KEM-768 + X25519) | ⬜ Planned |
 
 #### Phase 3 — Cryptographic Superpowers ✅
@@ -394,6 +394,9 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 - ✅ **Swap guard:** every save first checks that `vault.pxc` on the disk is still the version that is
   open. If a sync app replaced it, the save is refused instead of being lost, and the open version can
   be kept as a separate vault.
+- ✅ **Change stamps:** the encrypted index records which session made the last change to each file's
+  content, name and tags, and which changes a copy has seen. A merge can so tell a deleted file from
+  one that never arrived ([docs/FORMAT.md](docs/FORMAT.md) §4.4).
 - ⬜ **Cloud-Friendly Sharded Container (Google Drive / OneDrive / Nextcloud / iCloud friendly):**
   - Keep Pyxis **100% offline** (zero `INTERNET` permission on Android; users sync the vault folder
     with Google Drive for Desktop, rclone, FolderSync, Nextcloud, or Syncthing).

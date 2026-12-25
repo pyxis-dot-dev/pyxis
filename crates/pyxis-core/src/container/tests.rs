@@ -1613,12 +1613,14 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     let (params, generation) = (c.params.clone(), c.generation);
 
     // What we write is exactly the plain layout (no extras).
-    let ours = encode_index(&params, generation, &c.index.entries, &c.index.tags).unwrap();
+    let mut ours = c.index.moved(&c.params, c.index.entries.clone()).unwrap();
+    ours.stamps_section = None;
+    let ours = encode_index(&params, generation, &ours).unwrap();
     assert_eq!(ours, v3_blob_with_extras(&c, None, None));
 
     // Unknown optional fields and sections (from a newer Pyxis) are skipped.
     let blob = v3_blob_with_extras(&c, Some((0x0042, b"future")), Some((0x0077, b"x")));
-    let decoded = decode_index(&params, generation, &blob).unwrap();
+    let decoded = decode_index(&params, generation, &[0u8; 16], &blob).unwrap();
     assert_eq!(decoded.entries.len(), 2);
     for (a, b) in decoded.entries.iter().zip(&c.index.entries) {
         assert_eq!((a.id, &a.name, a.size), (b.id, &b.name, b.size));
@@ -1632,7 +1634,7 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     ] {
         let blob = v3_blob_with_extras(&c, entry, section);
         assert!(matches!(
-            decode_index(&params, generation, &blob),
+            decode_index(&params, generation, &[0u8; 16], &blob),
             Err(ContainerError::UnsupportedFormat("index"))
         ));
     }
@@ -1641,12 +1643,12 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     let mut blob = ours.clone();
     blob[4] = INDEX_VERSION + 1;
     assert!(matches!(
-        decode_index(&params, generation, &blob),
+        decode_index(&params, generation, &[0u8; 16], &blob),
         Err(ContainerError::UnsupportedFormat("index"))
     ));
     blob[4] = 0;
     assert!(matches!(
-        decode_index(&params, generation, &blob),
+        decode_index(&params, generation, &[0u8; 16], &blob),
         Err(ContainerError::Damaged(_))
     ));
 
@@ -1655,7 +1657,7 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     let rec_len_at = 4 + 1 + 16 + 8 + 4;
     blob[rec_len_at..rec_len_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
-        decode_index(&params, generation, &blob),
+        decode_index(&params, generation, &[0u8; 16], &blob),
         Err(ContainerError::Damaged(_))
     ));
 }
@@ -2573,7 +2575,7 @@ fn batch_plan_conflicts_and_apply_keep_lookup_in_sync() {
 }
 
 #[test]
-fn encoded_index_byte_len_matches_encode_index() {
+fn index_size_matches_encode_index() {
     let s = Scratch::new();
     let dir = s.vault();
     let (_h, _k, lock, mut c) = create_at(&dir, Algorithm::XChaCha20Poly1305, 64);
@@ -2595,10 +2597,13 @@ fn encoded_index_byte_len_matches_encode_index() {
     })
     .unwrap();
 
-    let tags_len = c.index.tags.encode_plain().unwrap().len();
-    let est = encoded_index_byte_len(&c.index.entries, tags_len).unwrap();
-    let encoded = encode_index(&c.params, c.generation(), &c.index.entries, &c.index.tags).unwrap();
-    assert_eq!(est, encoded.len());
+    let mut index = c.index.moved(&c.params, c.index.entries.clone()).unwrap();
+    for _ in 0..2 {
+        let size = IndexSize::of(&index).unwrap();
+        let encoded = encode_index(&c.params, c.generation(), &index).unwrap();
+        assert_eq!(size.plain + size.stamps.unwrap_or(0), encoded.len());
+        index.stamps_section = None;
+    }
 }
 
 #[test]

@@ -437,7 +437,7 @@ impl Inspector {
             return Ok(super::empty_index());
         }
         let blob = self.read_index_blob(params, &root.index_pages)?;
-        decode_index(params, root.generation, &blob)
+        decode_index(params, root.generation, &root.commit, &blob)
     }
 
     fn read_index_blob(
@@ -1083,7 +1083,7 @@ impl Inspector {
                 .map(|e| e.name.matches('/').count())
                 .unwrap_or(0)
         });
-        let mut id_map = std::collections::BTreeMap::new();
+        let mut copied = Vec::new();
         for id in &folders {
             if should_stop() {
                 return Err(ContainerError::Cancelled);
@@ -1093,8 +1093,8 @@ impl Inspector {
                 .iter()
                 .find(|e| e.id == *id)
                 .ok_or(ContainerError::Damaged("entry is missing from the index"))?;
-            let new_id = dest.mkdir(dest_lock, &entry.name)?;
-            id_map.insert(*id, new_id);
+            dest.mkdir_as(dest_lock, *id, &entry.name)?;
+            copied.push(*id);
             done += 1;
             progress(done, total.max(1));
         }
@@ -1107,14 +1107,14 @@ impl Inspector {
                 .iter()
                 .find(|e| e.id == *id)
                 .ok_or(ContainerError::Damaged("entry is missing from the index"))?;
-            let new_id = self.copy_file(params, entry, entry.size, dest, dest_lock)?;
+            self.copy_file(params, entry, entry.size, dest, dest_lock)?;
             if let Some(h) = report.healthy.iter().find(|h| h.id == *id)
                 && h.thumbnail_ok
                 && let Ok(Some(thumb)) = self.read_thumbnail(params, entry)
             {
-                let _ = dest.set_thumbnail(dest_lock, &new_id, &thumb);
+                let _ = dest.set_thumbnail(dest_lock, id, &thumb);
             }
-            id_map.insert(*id, new_id);
+            copied.push(*id);
             done += 1;
             progress(done, total.max(1));
         }
@@ -1128,25 +1128,29 @@ impl Inspector {
                     .iter()
                     .find(|e| e.id == part.id)
                     .ok_or(ContainerError::Damaged("entry is missing from the index"))?;
-                let new_id =
-                    self.copy_file(params, entry, part.authentic_bytes, dest, dest_lock)?;
-                id_map.insert(part.id, new_id);
+                self.copy_file(params, entry, part.authentic_bytes, dest, dest_lock)?;
+                copied.push(part.id);
                 done += 1;
                 progress(done, total.max(1));
             }
         }
         // Tags for recovered ids (folders and files). Unknown ids are
         // dropped by prune.
-        if !id_map.is_empty() {
-            let tags = index.tags.clone();
+        if !copied.is_empty() {
             dest.update_tags(dest_lock, |dest_tags| {
-                for (old, new) in &id_map {
-                    for tag in tags.get(old) {
-                        let _ = dest_tags.add(&[*new], tag);
+                for id in &copied {
+                    for tag in index.tags.get(id) {
+                        let _ = dest_tags.add(&[*id], tag);
                     }
                 }
                 Ok(())
             })?;
+        }
+        // Only a complete copy may claim the source's history: a merge would
+        // take a file that is missing here for one that was deleted, and a
+        // shortened one for the original.
+        if copied.len() == index.entries.len() && plan.partials.is_empty() {
+            dest.adopt_stamps(dest_lock, index)?;
         }
         progress(total, total.max(1));
         Ok(())
@@ -1159,7 +1163,7 @@ impl Inspector {
         size: u64,
         dest: &mut Container,
         dest_lock: &VaultLock,
-    ) -> Result<EntryId, ContainerError> {
+    ) -> Result<(), ContainerError> {
         let mut reader = PageReader {
             inspector: self,
             params: params.clone(),
@@ -1172,7 +1176,7 @@ impl Inspector {
             buf_off: 0,
             delivered: 0,
         };
-        dest.add_from_reader(dest_lock, &entry.name, size, &mut reader)
+        dest.add_as(dest_lock, entry.id, &entry.name, size, &mut reader)
     }
 
     fn read_thumbnail(
@@ -1303,7 +1307,7 @@ fn split_partial(
 fn ordered_roots(slots: &[Result<SuperParsed, ContainerError>; 2]) -> Vec<&SuperParsed> {
     let mut roots: Vec<&SuperParsed> = slots.iter().filter_map(|s| s.as_ref().ok()).collect();
     roots.sort_by_key(|s| std::cmp::Reverse(s.generation));
-    roots.dedup();
+    roots.dedup_by(|a, b| a.same_root(b));
     roots
 }
 
