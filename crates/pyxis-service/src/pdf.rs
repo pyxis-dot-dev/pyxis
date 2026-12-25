@@ -547,6 +547,63 @@ impl AppService {
         check_pdf_memory_budget(size, pyxis_core::kdf::available_memory_kib())?;
 
         let raw = session.container_read(&id)?;
+        Self::open_pdf_bytes(&session, id, raw, password)
+    }
+
+    /// Opens a `.pdf` file of the open disc image (`disc::inspect_disc`)
+    /// the same way: decrypted straight from the image's vault pages into
+    /// `Zeroizing` RAM, never extracted.
+    pub fn open_disc_pdf(
+        &self,
+        disc_token: &str,
+        index: usize,
+        password: Option<Zeroizing<String>>,
+    ) -> Result<PdfOpenResult, AppError> {
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        let disc = crate::disc::get_active_disc(&session, disc_token)?;
+        let Some(member) = disc.image.entries.get(index) else {
+            return Err(AppError::with(
+                Problem::NotFound,
+                "No such file on this disc.",
+            ));
+        };
+        if crate::media::kind_of(&member.name) != "pdf" {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "This file is not a PDF document.",
+            ));
+        }
+        let limit = max_pdf_bytes();
+        if member.size > limit {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                format!(
+                    "PDF is too large to open safely in memory (limit {} MiB).",
+                    limit / (1024 * 1024)
+                ),
+            ));
+        }
+        if let Some(prev) = crate::guard(&session.active_pdf).take() {
+            prev.cancel();
+            drop(prev);
+        }
+        check_pdf_memory_budget(member.size, pyxis_core::kdf::available_memory_kib())?;
+        let entry_id = disc.entry_id;
+        drop(disc);
+        let raw = self.read_disc_member(disc_token, index, limit)?;
+        Self::open_pdf_bytes(&session, entry_id, raw, password)
+    }
+
+    /// The shared tail of [`AppService::open_pdf`] and
+    /// [`AppService::open_disc_pdf`]: parses decrypted PDF bytes and makes
+    /// them the session's one open PDF. `id` is the vault entry the bytes
+    /// came from.
+    fn open_pdf_bytes(
+        session: &Session,
+        id: EntryId,
+        raw: Zeroizing<Vec<u8>>,
+        password: Option<Zeroizing<String>>,
+    ) -> Result<PdfOpenResult, AppError> {
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -988,6 +1045,50 @@ mod tests {
         let session = Arc::new(Session::new(vault_dir, key, lock, container));
         *crate::guard(&service.session) = Some(session);
         (dir, service)
+    }
+
+    #[test]
+    fn pdf_inside_a_disc_image_opens_without_extracting() {
+        let (_dir, svc) = setup_service();
+        let pdf_bytes = make_sample_pdf(&["Disc page one"], [0, 0, 612, 792]);
+        let mut b = pyxis_disc::testkit::IsoBuilder::new("docs");
+        b.joliet = true;
+        b.file("Manuals/guide.pdf", &pdf_bytes);
+        b.file("notes.txt", b"not a pdf");
+        let iso = b.build().bytes;
+        let session = svc.current_session().unwrap();
+        session.set_auto_grow(true);
+        let id = session
+            .container_add_from_reader("docs.iso", iso.len() as u64, &mut Cursor::new(&iso))
+            .unwrap();
+        let disc = svc.inspect_disc(store::to_hex(&id)).unwrap();
+        let manuals = disc
+            .root
+            .children
+            .iter()
+            .find(|m| m.name == "Manuals")
+            .unwrap();
+        let folder = svc.list_disc_folder(&disc.token, manuals.index).unwrap();
+        let guide = folder.children[0].index;
+        let opened = svc.open_disc_pdf(&disc.token, guide, None).unwrap();
+        assert_eq!(opened.page_count, 1);
+        let tok = opened.doc_token.unwrap();
+        let page = svc.render_pdf_page(&tok, 0, 300).unwrap();
+        assert!(page.bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+
+        let notes = disc
+            .root
+            .children
+            .iter()
+            .find(|m| m.name == "notes.txt")
+            .unwrap();
+        assert!(svc.open_disc_pdf(&disc.token, notes.index, None).is_err());
+        assert!(
+            svc.open_disc_pdf("0123456789abcdef0123456789abcdef", guide, None)
+                .is_err()
+        );
+        // Nothing was added to the vault but the image itself.
+        assert_eq!(session.container_list().unwrap().len(), 1);
     }
 
     #[test]

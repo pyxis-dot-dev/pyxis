@@ -203,6 +203,22 @@ abstract class PyxisBackend {
   Future<FfiExtractResult> extractArchive(FfiExtractRequest request);
   Future<FfiCreateArchiveResult> createArchive(FfiCreateArchiveRequest request);
 
+  /// Opens a vault `.iso` for read-only browsing (one disc at a time).
+  Future<FfiDiscInfo> inspectDisc(String entryId);
+  Future<FfiDiscFolder> listDiscFolder({
+    required String token,
+    required int index,
+  });
+  Future<MediaBytes> getDiscImage({required String token, required int index});
+  Future<String> readDiscText({required String token, required int index});
+  Future<FfiPdfOpenResult> openDiscPdf({
+    required String token,
+    required int index,
+    String? password,
+  });
+  Future<FfiDiscExtractResult> extractDisc(FfiDiscExtractRequest request);
+  Future<void> closeDisc({String? token});
+
   Future<FfiTagChange> tagsAdd(List<FfiItemRef> items, String tag);
   Future<FfiTagChange> tagsRemove(List<FfiItemRef> items, String tag);
   Future<FfiTagChange> tagsRename(String from, String to);
@@ -480,6 +496,33 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<FfiCreateArchiveResult> createArchive(
     FfiCreateArchiveRequest request,
   ) => _handle.createArchive(request: request);
+  @override
+  Future<FfiDiscInfo> inspectDisc(String entryId) =>
+      _handle.inspectDisc(entryId: entryId);
+  @override
+  Future<FfiDiscFolder> listDiscFolder({
+    required String token,
+    required int index,
+  }) => _handle.listDiscFolder(token: token, index: index);
+  @override
+  Future<MediaBytes> getDiscImage({
+    required String token,
+    required int index,
+  }) => _handle.getDiscImage(token: token, index: index);
+  @override
+  Future<String> readDiscText({required String token, required int index}) =>
+      _handle.readDiscText(token: token, index: index);
+  @override
+  Future<FfiPdfOpenResult> openDiscPdf({
+    required String token,
+    required int index,
+    String? password,
+  }) => _handle.openDiscPdf(token: token, index: index, password: password);
+  @override
+  Future<FfiDiscExtractResult> extractDisc(FfiDiscExtractRequest request) =>
+      _handle.extractDisc(request: request);
+  @override
+  Future<void> closeDisc({String? token}) => _handle.closeDisc(token: token);
   @override
   Future<FfiTagChange> tagsAdd(List<FfiItemRef> items, String tag) =>
       _handle.tagsAdd(items: items, tag: tag);

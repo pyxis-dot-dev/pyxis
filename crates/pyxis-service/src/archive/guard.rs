@@ -221,6 +221,14 @@ fn is_hostile_char(c: char) -> bool {
         )
 }
 
+/// A name made safe to display: control and invisible/BiDi characters
+/// become U+FFFD. For showing untrusted names, never for building paths.
+pub fn display_name(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if is_hostile_char(c) { '\u{FFFD}' } else { c })
+        .collect()
+}
+
 /// Strictly validates an archive member path against zip-slip, drive prefixes,
 /// traversal segments, invisible/control characters, depth limits, and
 /// `pyxis-core`'s own `clean_entry_path`.

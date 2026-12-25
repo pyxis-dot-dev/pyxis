@@ -2,7 +2,7 @@
 
 ## Repository map
 
-- `crates/pyxis-{mlock,core,cli,service,ffi}/`: Rust vault engine, CLI, service layer, and FFI bridge.
+- `crates/pyxis-{mlock,core,cli,service,ffi,disc}/`: Rust vault engine, CLI, service layer, FFI bridge, and disc image (ISO 9660) parsers.
 - `app/`: Flutter desktop, Android, and pyxisOS kiosk UI (kiosk builds use `--dart-define=PYXIS_OS=true`).
 - `pyxis-sysd/`: Privileged Rust system daemon for pyxisOS (`/run/pyxis/sysd.sock`).
 - `systemd/`, `mkosi/`: pyxisOS service/mount units, initrd hooks, and immutable image definitions.
@@ -132,4 +132,4 @@ This rule overrides any default your tool or harness tells you to add.
   - **Patch (`0.1.x`):** bug fixes, security fixes, or small performance/UX improvements.
   - **Minor (`0.x.0`):** new user-facing features, new CLI/UI capabilities, or notable pyxisOS milestones.
   - **Major (`1.0.0`+):** explicit stable-release milestone or breaking changes (always require explicit user approval).
-- When a bump is approved, keep all version files in sync: `crates/pyxis-{mlock,core,cli,service,ffi}/Cargo.toml` (including intra-workspace `pyxis-core` version pins), `pyxis-sysd/Cargo.toml`, `Cargo.lock`, and `app/pubspec.yaml` (also increment the `+N` build number so signed Android APK upgrades install cleanly).
+- When a bump is approved, keep all version files in sync: `crates/pyxis-{mlock,core,cli,service,ffi,disc}/Cargo.toml` (including intra-workspace `pyxis-core` version pins), `pyxis-sysd/Cargo.toml`, `Cargo.lock`, and `app/pubspec.yaml` (also increment the `+N` build number so signed Android APK upgrades install cleanly).

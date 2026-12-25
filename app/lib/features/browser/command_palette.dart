@@ -272,6 +272,7 @@ List<CommandPaletteItem> buildCommandPaletteItems({
       'video' => 'film',
       'audio' => 'music',
       'archive' => 'archive',
+      'disc' => 'disc',
       'pdf' => 'file-pdf',
       'text' => 'file-text',
       _ => 'file',

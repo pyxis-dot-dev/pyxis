@@ -80,7 +80,7 @@ pub fn image_mime(name: &str) -> Option<&'static str> {
     })
 }
 
-/// "image", "video", "audio", "archive", "pdf", "text" or "other". Rust decides
+/// "image", "video", "audio", "archive", "disc", "pdf", "text" or "other". Rust decides
 /// this so the UI and backend never disagree about how a file should be opened.
 pub fn kind_of(name: &str) -> &'static str {
     if image_mime(name).is_some() {
@@ -90,6 +90,7 @@ pub fn kind_of(name: &str) -> &'static str {
         Some("mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "ogv") => "video",
         Some("mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac" | "wma") => "audio",
         Some("zip" | "7z" | "rar") => "archive",
+        Some("iso") => "disc",
         Some("pdf") => "pdf",
         Some(
             "txt" | "md" | "markdown" | "json" | "yaml" | "yml" | "toml" | "csv" | "tsv" | "ini"
@@ -691,6 +692,7 @@ mod tests {
         assert_eq!(kind_of("notes.txt"), "text");
         assert_eq!(kind_of("Journal/readme.md"), "text");
         assert_eq!(kind_of("payload.bin"), "other");
+        assert_eq!(kind_of("Backups/Holiday.ISO"), "disc");
         assert_eq!(kind_of("logo.svg"), "other"); // SVG can contain script
         assert_eq!(kind_of(".png"), "other"); // a hidden file, not a PNG
         assert_eq!(kind_of("folder.png/file"), "other"); // only the last part counts

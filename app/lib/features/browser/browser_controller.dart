@@ -575,4 +575,37 @@ class BrowserController extends ChangeNotifier {
       rethrow;
     }
   }
+
+  /// Copies files out of an open disc image into the vault (as ciphertext,
+  /// like any other import), then refreshes the listing.
+  Future<FfiDiscExtractResult> extractDisc(
+    FfiDiscExtractRequest request,
+  ) async {
+    app.clearError();
+    app.autoLock.recordActivity();
+    try {
+      final res = await app.backend.extractDisc(request);
+      app.progress = null;
+      await app.refreshVault();
+      if (res.cancelled) {
+        setToast(
+          'Extraction cancelled (${plural(res.extractedFiles.toInt(), 'file')} extracted).',
+        );
+      } else {
+        final destLabel = res.destFolder.isEmpty
+            ? 'vault root'
+            : '"${res.destFolder}/"';
+        final skipped = res.skipped.length + res.failed.length;
+        final skippedSuffix = skipped > 0 ? ' ($skipped skipped)' : '';
+        setToast(
+          'Extracted ${plural(res.extractedFiles.toInt(), 'file')} into '
+          '$destLabel$skippedSuffix.',
+        );
+      }
+      return res;
+    } catch (e) {
+      app.progress = null;
+      rethrow;
+    }
+  }
 }
