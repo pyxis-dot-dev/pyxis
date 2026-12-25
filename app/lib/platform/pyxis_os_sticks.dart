@@ -69,12 +69,22 @@ class PyxisOsVolume {
     required this.uuid,
     required this.filesystem,
     required this.vaults,
+    this.syncedVaults = const [],
   });
 
   final String device;
   final String uuid;
   final String filesystem;
   final List<PyxisOsVault> vaults;
+
+  /// Names of the folders with a vault for a synced folder, which pyxisOS
+  /// can't open yet. They are listed so that they don't seem to be missing.
+  final List<String> syncedVaults;
+
+  /// The names of all vault folders, which a new one can't have.
+  Iterable<String> get folderNames => vaults
+      .map((vault) => vault.directory)
+      .followedBy(syncedVaults);
 
   bool get writable => filesystem == 'vfat' || filesystem == 'exfat';
 }
@@ -142,16 +152,16 @@ Future<List<PyxisOsVolume>> findVolumes({
         }
         if (uuid is! String) continue;
         final filesystem = fs is String ? fs : '';
-        {
-          volumes.add(
-            PyxisOsVolume(
-              device: device,
-              uuid: uuid,
-              filesystem: filesystem,
-              vaults: await _vaultFolders(device, uuid, filesystem),
-            ),
-          );
-        }
+        final folders = await _vaultFolders(device, uuid, filesystem);
+        volumes.add(
+          PyxisOsVolume(
+            device: device,
+            uuid: uuid,
+            filesystem: filesystem,
+            vaults: folders.vaults,
+            syncedVaults: folders.synced,
+          ),
+        );
       }
     }
     if (volumes.any((v) => !known.contains(v.uuid)) ||
@@ -253,17 +263,19 @@ Future<List<PyxisOsVolume>> listMountedVolumes({
     }
     final type = await FileSystemEntity.type(mountPath, followLinks: false);
     if (type != FileSystemEntityType.directory) continue;
+    final folders = await _vaultFolders(
+      device,
+      uuid,
+      mountedFs,
+      mountRoot: normalizedRoot,
+    );
     volumes.add(
       PyxisOsVolume(
         device: device,
         uuid: uuid,
         filesystem: mountedFs,
-        vaults: await _vaultFolders(
-          device,
-          uuid,
-          mountedFs,
-          mountRoot: normalizedRoot,
-        ),
+        vaults: folders.vaults,
+        syncedVaults: folders.synced,
       ),
     );
   }
@@ -271,8 +283,9 @@ Future<List<PyxisOsVolume>> listMountedVolumes({
 }
 
 /// Folders directly under the volume root that hold regular `vault.pxh` and
-/// `vault.pxc` files (never following symlinks).
-Future<List<PyxisOsVault>> _vaultFolders(
+/// `vault.pxc` files, and the names of those with a `vault.pxh` file and a
+/// `packs` folder instead (never following symlinks).
+Future<({List<PyxisOsVault> vaults, List<String> synced})> _vaultFolders(
   String device,
   String uuid,
   String filesystem, {
@@ -280,6 +293,7 @@ Future<List<PyxisOsVault>> _vaultFolders(
 }) async {
   final root = Directory('$mountRoot/$uuid');
   final found = <PyxisOsVault>[];
+  final synced = <String>[];
   try {
     await for (final entry in root.list(followLinks: false)) {
       if (entry is! Directory) continue;
@@ -298,6 +312,15 @@ Future<List<PyxisOsVault>> _vaultFolders(
         container.path,
         followLinks: false,
       );
+      if (containerType == FileSystemEntityType.notFound) {
+        final packsType = await FileSystemEntity.type(
+          '${entry.path}/packs',
+          followLinks: false,
+        );
+        if (packsType == FileSystemEntityType.directory) {
+          synced.add(Uri.decodeComponent(name));
+        }
+      }
       if (containerType != FileSystemEntityType.file) continue;
       found.add(
         PyxisOsVault(
@@ -309,10 +332,11 @@ Future<List<PyxisOsVault>> _vaultFolders(
       );
     }
   } on FileSystemException {
-    return const [];
+    return (vaults: const <PyxisOsVault>[], synced: const <String>[]);
   }
   found.sort((a, b) => a.directory.compareTo(b.directory));
-  return found;
+  synced.sort();
+  return (vaults: found, synced: synced);
 }
 
 /// What sysd says about the anti-evil-maid phrase (LAW-04.6).

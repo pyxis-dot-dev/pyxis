@@ -1,0 +1,317 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/api.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/auth/auth_screens.dart';
+import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/features/browser/vault_shell.dart';
+import 'package:pyxis/features/container/container_screen.dart';
+import 'package:pyxis/features/container/merge_screen.dart';
+import 'package:pyxis/features/container/synced_vault.dart';
+import 'package:pyxis/features/settings/settings_screen.dart';
+import 'package:pyxis/platform/pyxis_loader.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
+
+import 'fake_backend.dart';
+import 'ffi_test_helper.dart';
+
+FfiSyncStatus _status({
+  int unread = 0,
+  int others = 0,
+  List<String> missing = const [],
+}) => FfiSyncStatus(
+  unread: BigInt.from(unread),
+  others: BigInt.from(others),
+  missing: missing,
+);
+
+const _password = 'correct-horse-battery';
+
+const _otherDevice = FfiMergeCopy(
+  path: '/v/roots/00ff.pxr',
+  name: '',
+  isFolder: false,
+  isOtherDevice: true,
+  needsPassword: false,
+  needsKeyfile: false,
+);
+
+void main() {
+  tearDown(() => debugOverridePyxisOs = null);
+
+  Future<(FakePyxisBackend, PyxisAppController)> start(
+    WidgetTester tester, {
+    String platform = 'desktop',
+  }) async {
+    tester.view.physicalSize = const Size(1000, 3000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final backend = FakePyxisBackend(platform: platform);
+    final app = PyxisAppController(backend);
+    addTearDown(() async {
+      app.dispose();
+      await backend.shutdown();
+    });
+    return (backend, app);
+  }
+
+  Future<(FakePyxisBackend, PyxisAppController)> unlocked(
+    WidgetTester tester, {
+    String platform = 'desktop',
+    FfiSyncStatus? sync,
+  }) async {
+    final (backend, app) = await start(tester, platform: platform);
+    backend.fakeSync = sync;
+    await app.pickExistingVault();
+    expect(await app.unlockWithPassword(_password), isTrue);
+    return (backend, app);
+  }
+
+  Future<void> show(WidgetTester tester, Widget screen) async {
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(
+      MaterialApp(theme: buildPyxisTheme(), home: screen),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> tap(WidgetTester tester, Finder finder) async {
+    await tester.ensureVisible(finder);
+    await tester.tap(finder);
+    await tester.pumpAndSettle();
+  }
+
+  group('a new vault', () {
+    Future<void> create(WidgetTester tester) async {
+      await tester.enterText(find.byType(TextField).at(0), _password);
+      await tester.enterText(find.byType(TextField).at(1), _password);
+      await tap(tester, find.widgetWithText(FilledButton, 'Create vault'));
+    }
+
+    testWidgets('is an ordinary one unless asked for', (tester) async {
+      final (backend, app) = await start(tester);
+      await app.pickFolderForNewOrExisting();
+      await show(tester, CreateVaultScreen(controller: app));
+      expect(find.byKey(const Key('hide-used')), findsNothing);
+      await create(tester);
+      expect(backend.createSyncedCalls, isEmpty);
+      expect(app.vaultInfo, isNotNull);
+    });
+
+    testWidgets('for a synced folder hides how full it is', (tester) async {
+      for (final hide in [true, false]) {
+        final (backend, app) = await start(tester);
+        await app.pickFolderForNewOrExisting();
+        await show(tester, CreateVaultScreen(controller: app));
+        await tap(tester, find.byKey(const Key('create-synced')));
+        if (!hide) await tap(tester, find.byKey(const Key('hide-used')));
+        await create(tester);
+        expect(backend.createSyncedCalls, [hide]);
+      }
+    });
+
+    testWidgets('on pyxisOS can only be an ordinary one', (tester) async {
+      debugOverridePyxisOs = true;
+      final (_, app) = await start(tester);
+      await app.pickFolderForNewOrExisting();
+      await show(tester, CreateVaultScreen(controller: app));
+      expect(find.byKey(const Key('create-synced')), findsNothing);
+    });
+  });
+
+  testWidgets('details of a synced vault, and a copy with a single file', (
+    tester,
+  ) async {
+    final (backend, app) = await unlocked(tester, sync: _status());
+    await show(tester, ContainerScreen(app: app));
+    expect(find.textContaining('hides how full it is'), findsOneWidget);
+    expect(find.text('Container capacity'), findsNothing);
+    expect(find.textContaining('Container pages'), findsNothing);
+    await tap(tester, find.text('Run integrity check'));
+    expect(find.text('Completely'), findsOneWidget);
+
+    await tap(tester, find.byKey(const Key('open-convert')));
+    expect(find.text('Copy Into a Single-File Vault'), findsOneWidget);
+    expect(find.byKey(const Key('hide-used')), findsNothing);
+    await tap(tester, find.byKey(const Key('convert-run')));
+    expect(find.textContaining('Enter the password'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('convert-password')),
+      _password,
+    );
+    await tap(tester, find.byKey(const Key('convert-run')));
+    expect(find.byKey(const Key('convert-done')), findsOneWidget);
+    expect(backend.convertCalls.single, ('/tmp/recovered', _password, true));
+  });
+
+  testWidgets('a copy for a synced folder on Android has a name', (
+    tester,
+  ) async {
+    final (backend, app) = await unlocked(tester, platform: 'android');
+    await show(tester, ConvertScreen(app: app, toSynced: true));
+    await tester.enterText(
+      find.byKey(const Key('convert-password')),
+      _password,
+    );
+    await tap(tester, find.byKey(const Key('hide-used')));
+    await tap(tester, find.byKey(const Key('convert-run')));
+    expect(find.textContaining('Enter a name'), findsOneWidget);
+    expect(backend.convertCalls, isEmpty);
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Name of the new vault'),
+      'Synced',
+    );
+    await tap(tester, find.byKey(const Key('convert-run')));
+    final (dest, _, hideUsed) = backend.convertCalls.single;
+    expect(dest, contains('Synced'));
+    expect(hideUsed, isFalse);
+  });
+
+  testWidgets('pyxisOS offers no copy with the other layout', (tester) async {
+    debugOverridePyxisOs = true;
+    final (_, app) = await unlocked(tester);
+    await show(tester, ContainerScreen(app: app));
+    expect(find.text('Container capacity'), findsOneWidget);
+    expect(find.byKey(const Key('open-convert')), findsNothing);
+  });
+
+  testWidgets('settings offer no rekey for a synced vault', (tester) async {
+    for (final sync in [null, _status()]) {
+      final (_, app) = await unlocked(tester, sync: sync);
+      await show(tester, SettingsScreen(app: app));
+      await tester.scrollUntilVisible(
+        find.widgetWithText(FilledButton, 'Change password'),
+        300,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      final rekey = sync == null ? findsOneWidget : findsNothing;
+      expect(find.text('Also replace master key (Rekey)'), rekey);
+      expect(find.text('Rekey vault…'), rekey);
+      expect(
+        find.textContaining("can't get a new master key yet"),
+        sync == null ? findsNothing : findsOneWidget,
+      );
+    }
+  });
+
+  testWidgets('the vault says what is not here yet', (tester) async {
+    final (backend, app) = await unlocked(tester);
+    final browser = BrowserController(app);
+    addTearDown(browser.dispose);
+    var opened = 0;
+    Future<void> open(FfiSyncStatus? sync, List<FfiMergeCopy> copies) {
+      backend.fakeSync = sync;
+      backend.fakeCopies = copies;
+      return show(
+        tester,
+        VaultShell(app: app, browser: browser, onOpenMerge: () => opened++),
+      );
+    }
+
+    final banner = find.byKey(const Key('conflict-copy-banner'));
+    final merge = find.text('Merge…');
+    await open(_status(), const []);
+    expect(banner, findsNothing);
+
+    await open(_status(unread: 1, missing: ['a', 'b']), const []);
+    expect(find.textContaining('not completely synced'), findsOneWidget);
+    expect(find.textContaining('data of 2 files'), findsOneWidget);
+    expect(merge, findsNothing);
+    await tester.tap(find.byTooltip('Dismiss'));
+    await tester.pumpAndSettle();
+    expect(banner, findsNothing);
+
+    await open(_status(others: 1), const [_otherDevice]);
+    expect(find.textContaining('Another device changed'), findsOneWidget);
+    expect(find.textContaining('conflict cop'), findsNothing);
+    await tester.tap(merge);
+    await tester.pumpAndSettle();
+    expect(opened, 1);
+    expect(banner, findsNothing);
+  });
+
+  testWidgets('what another device saved is merged and gone', (tester) async {
+    final (backend, app) = await unlocked(tester, sync: _status(others: 1));
+    backend.fakeCopies = [_otherDevice];
+    backend.openMergeAnswer = (path, password) {
+      expect((path, password), (_otherDevice.path, null));
+      return FfiMergePreview(
+        sameVault: true,
+        complete: true,
+        nothingNew: false,
+        added: const ['new.txt'],
+        updated: const [],
+        deleted: const [],
+        renamed: const [],
+        retagged: BigInt.zero,
+        conflicts: const [],
+        unsure: const [],
+        skipped: BigInt.zero,
+        tagsLeftOut: BigInt.zero,
+        bytes: BigInt.from(2048),
+      );
+    };
+    backend.onRunMerge = (_, _) => backend.fakeCopies = [];
+    await show(tester, MergeScreen(app: app));
+    expect(find.text('Changes from another device'), findsOneWidget);
+    await tap(tester, find.text('Compare…'));
+    await tap(tester, find.byKey(const Key('merge-run')));
+    expect(find.textContaining('from the other device'), findsOneWidget);
+    expect(find.textContaining('delete'), findsNothing);
+    expect(find.text('Changes from another device'), findsNothing);
+  });
+
+  final library = resolveTestFfiLibrary();
+  test(
+    'a synced vault is made, converted and reopened over FFI',
+    () async {
+      await initPyxisBridge(libraryPath: library);
+      final root = await Directory.systemTemp.createTemp('pyxis_synced_');
+      final config = await Directory('${root.path}/cfg').create();
+      final vault = await Directory('${root.path}/vault').create();
+      final app = createApp(configDir: config.path, dataDir: config.path);
+      try {
+        await app.selectFolderPath(path: vault.path);
+        await app.createSyncedVault(password: _password, hideUsed: true);
+        expect(File('${vault.path}/vault.pxc').existsSync(), isFalse);
+        final source = File('${root.path}/hello.txt')
+          ..writeAsStringSync('hello');
+        app.onDragDrop(kind: 'drop', paths: [source.path]);
+        await app.importDropped(prefix: '', wipe: false);
+        final details = await app.vaultDetails();
+        expect(details.synced!.hideUsed, isTrue);
+        expect(details.synced!.totalBytes, greaterThan(BigInt.from(1 << 20)));
+        final sync = await app.syncStatus();
+        expect((sync!.unread, sync.others), (BigInt.zero, BigInt.zero));
+        expect(sync.missing, isEmpty);
+
+        final single = '${root.path}/single';
+        await app.convertVault(
+          dest: single,
+          password: _password,
+          hideUsed: true,
+        );
+        await app.lock();
+        await app.selectFolderPath(path: single);
+        await app.unlock(password: _password);
+        expect((await app.vaultDetails()).synced, isNull);
+        final entry = (await app.listEntries()).entries.single;
+        expect((entry.name, entry.size), ('hello.txt', BigInt.from(5)));
+        expect((await app.checkContainer()).fullyOk, isTrue);
+      } finally {
+        await app.shutdown();
+        await root.delete(recursive: true);
+      }
+    },
+    skip: library == null ? 'The FFI library is not built.' : false,
+  );
+}

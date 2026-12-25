@@ -278,8 +278,8 @@ fn open_entry_stream(service: &AppService, uri: &str) -> Option<MpvStreamCookie>
         return refuse(problem);
     }
     let page_room = session
-        .capacity_status()
-        .map(|c| u64::from(c.payload_per_page))
+        .payload_per_page()
+        .map(u64::from)
         .filter(|&n| n > 0)
         .unwrap_or(MAX_STREAM_READ);
     Some(MpvStreamCookie {

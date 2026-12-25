@@ -245,6 +245,8 @@ class FfiCheckResult {
 
 class FfiCheckView {
   final bool headerOk;
+
+  /// Empty for a vault for a synced folder: it has none.
   final List<FfiSlotView> slots;
   final String? health;
   final BigInt? generation;
@@ -255,6 +257,9 @@ class FfiCheckView {
   final List<FfiHealthyView> healthy;
   final List<FfiIssueView> damaged;
   final List<FfiPartialView> partial;
+
+  /// Of a vault for a synced folder.
+  final FfiSyncStatus? syncStatus;
 
   const FfiCheckView({
     required this.headerOk,
@@ -268,6 +273,7 @@ class FfiCheckView {
     required this.healthy,
     required this.damaged,
     required this.partial,
+    this.syncStatus,
   });
 
   @override
@@ -282,7 +288,8 @@ class FfiCheckView {
       fullyOk.hashCode ^
       healthy.hashCode ^
       damaged.hashCode ^
-      partial.hashCode;
+      partial.hashCode ^
+      syncStatus.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -299,7 +306,8 @@ class FfiCheckView {
           fullyOk == other.fullyOk &&
           healthy == other.healthy &&
           damaged == other.damaged &&
-          partial == other.partial;
+          partial == other.partial &&
+          syncStatus == other.syncStatus;
 }
 
 class FfiCompactionPlan {
@@ -1433,8 +1441,12 @@ class FfiMergeCopy {
   final String path;
   final String name;
 
-  /// A vault folder of its own, and not a file next to `vault.pxc`.
+  /// A vault folder of its own, and not a file in the open vault's folder.
   final bool isFolder;
+
+  /// What another device saved in the same synced folder at the same time.
+  /// It has no name.
+  final bool isOtherDevice;
 
   /// Seconds since 1970.
   final PlatformInt64? modified;
@@ -1445,6 +1457,7 @@ class FfiMergeCopy {
     required this.path,
     required this.name,
     required this.isFolder,
+    required this.isOtherDevice,
     this.modified,
     required this.needsPassword,
     required this.needsKeyfile,
@@ -1455,6 +1468,7 @@ class FfiMergeCopy {
       path.hashCode ^
       name.hashCode ^
       isFolder.hashCode ^
+      isOtherDevice.hashCode ^
       modified.hashCode ^
       needsPassword.hashCode ^
       needsKeyfile.hashCode;
@@ -1467,6 +1481,7 @@ class FfiMergeCopy {
           path == other.path &&
           name == other.name &&
           isFolder == other.isFolder &&
+          isOtherDevice == other.isOtherDevice &&
           modified == other.modified &&
           needsPassword == other.needsPassword &&
           needsKeyfile == other.needsKeyfile;
@@ -2432,6 +2447,66 @@ class FfiStrengthChoices {
           defaultPreset == other.defaultPreset;
 }
 
+/// What a sync app still has to bring to the open vault, and what other
+/// devices saved at the same time.
+class FfiSyncStatus {
+  /// Saved changes that can't be read yet.
+  final BigInt unread;
+
+  /// States of the vault that are still to be merged.
+  final BigInt others;
+
+  /// The ids of the files whose data is not here.
+  final List<String> missing;
+
+  const FfiSyncStatus({
+    required this.unread,
+    required this.others,
+    required this.missing,
+  });
+
+  @override
+  int get hashCode => unread.hashCode ^ others.hashCode ^ missing.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiSyncStatus &&
+          runtimeType == other.runtimeType &&
+          unread == other.unread &&
+          others == other.others &&
+          missing == other.missing;
+}
+
+/// Figures about an open vault for a synced folder.
+class FfiSyncedDetails {
+  /// It is padded, so its size does not say how much is in it.
+  final bool hideUsed;
+
+  /// The size of all files in the folder, which others can see.
+  final BigInt totalBytes;
+  final BigInt usedBytes;
+
+  const FfiSyncedDetails({
+    required this.hideUsed,
+    required this.totalBytes,
+    required this.usedBytes,
+  });
+
+  @override
+  int get hashCode =>
+      hideUsed.hashCode ^ totalBytes.hashCode ^ usedBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiSyncedDetails &&
+          runtimeType == other.runtimeType &&
+          hideUsed == other.hideUsed &&
+          totalBytes == other.totalBytes &&
+          usedBytes == other.usedBytes;
+}
+
 class FfiTagChange {
   final BigInt changed;
   final BigInt files;
@@ -2505,6 +2580,10 @@ class FfiVaultDetails {
   final int? pageSize;
   final int? nextPageCount;
   final BigInt? nextReservedBytes;
+
+  /// Of a vault for a synced folder. It has no reserved size, so the
+  /// numbers above are missing.
+  final FfiSyncedDetails? synced;
   final bool hasRecoveryKey;
   final bool requiresKeyfile;
   final bool memoryLocked;
@@ -2522,6 +2601,7 @@ class FfiVaultDetails {
     this.pageSize,
     this.nextPageCount,
     this.nextReservedBytes,
+    this.synced,
     required this.hasRecoveryKey,
     required this.requiresKeyfile,
     required this.memoryLocked,
@@ -2541,6 +2621,7 @@ class FfiVaultDetails {
       pageSize.hashCode ^
       nextPageCount.hashCode ^
       nextReservedBytes.hashCode ^
+      synced.hashCode ^
       hasRecoveryKey.hashCode ^
       requiresKeyfile.hashCode ^
       memoryLocked.hashCode;
@@ -2562,6 +2643,7 @@ class FfiVaultDetails {
           pageSize == other.pageSize &&
           nextPageCount == other.nextPageCount &&
           nextReservedBytes == other.nextReservedBytes &&
+          synced == other.synced &&
           hasRecoveryKey == other.hasRecoveryKey &&
           requiresKeyfile == other.requiresKeyfile &&
           memoryLocked == other.memoryLocked;

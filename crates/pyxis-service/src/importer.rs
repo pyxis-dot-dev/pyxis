@@ -110,6 +110,8 @@ pub trait Hooks {
 
 /// A file that was imported and verified, and may be wiped.
 pub struct Candidate {
+    /// Its entry in the vault.
+    pub id: EntryId,
     pub item: ImportItem,
     /// What the original looked like when it was opened for the import.
     pub stamp: FileStamp,
@@ -182,12 +184,13 @@ pub fn import_into_session(
         }
         let labels = FileLabels::new(n, items.len(), &item.name);
         match import_one(session, item, &labels, base, total, after, hooks) {
-            Ok((_id, checked)) => {
+            Ok((id, checked)) => {
                 out.added += 1;
                 #[cfg(test)]
-                hooks.added(&_id);
+                hooks.added(&id);
                 if let Some((stamp, hash)) = checked {
                     out.candidates.push(Candidate {
+                        id,
                         item: item.clone(),
                         stamp,
                         hash,
@@ -657,7 +660,7 @@ pub fn wipe_originals(
             ));
             break;
         }
-        if let Err(e) = session.check_container_file() {
+        if let Err(e) = session.check_saved(&candidate.id) {
             let left = candidates.len() - n;
             report.reasons.push(format!(
                 "{} kept. {}",
@@ -775,7 +778,7 @@ pub fn delete_originals(
     let total = candidates.iter().map(|c| c.stamp.len).sum::<u64>().max(1);
     let mut done = 0u64;
     // 1. Check every original; only the unchanged ones are deleted.
-    let mut checked: Vec<&ImportItem> = Vec::new();
+    let mut checked: Vec<(&EntryId, &ImportItem)> = Vec::new();
     for (n, candidate) in candidates.iter().enumerate() {
         let item = &candidate.item;
         if hooks.stopped() {
@@ -803,7 +806,7 @@ pub fn delete_originals(
             Ok(hashing.finish() == (candidate.stamp.len, candidate.hash))
         });
         match same {
-            Ok(true) => checked.push(item),
+            Ok(true) => checked.push((&candidate.id, item)),
             Ok(false) => keep(&mut report, item, AppError::kind(Problem::OriginalChanged)),
             Err(e) => keep(&mut report, item, e),
         }
@@ -811,9 +814,11 @@ pub fn delete_originals(
         hooks.wiping(&label, done, total);
     }
     // 2. One request for all of them (one system prompt for a gallery).
-    if !checked.is_empty()
-        && let Err(e) = session.check_container_file()
-    {
+    let saved = checked
+        .iter()
+        .try_for_each(|(id, _)| session.check_saved(id));
+    let mut checked: Vec<&ImportItem> = checked.into_iter().map(|(_, item)| item).collect();
+    if let Err(e) = saved {
         let e = not_safe_to_delete(e);
         for item in checked.drain(..) {
             keep(&mut report, item, e.clone());
@@ -839,15 +844,21 @@ pub fn delete_originals(
     report
 }
 
-/// Why the originals stay when `vault.pxc` could not be confirmed.
+/// Why the originals stay when the vault's files could not be confirmed.
 fn not_safe_to_delete(e: AppError) -> AppError {
-    if e.code != Problem::VaultFileReplaced.code() {
+    let what = if e.code == Problem::VaultFileReplaced.code() {
+        "replaced the vault's file"
+    } else if e.code == Problem::NotSynced.code() {
+        "removed a file of the vault"
+    } else {
         return e;
-    }
+    };
     AppError::with(
         Problem::VaultFileReplaced,
-        "Another program replaced the vault's file, so the import may not be in the vault. The \
-         original was not deleted.",
+        format!(
+            "Another program {what}, so the import may not be in the vault. The original was not \
+             deleted."
+        ),
     )
 }
 

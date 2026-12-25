@@ -117,6 +117,7 @@ void main() {
                           filesystem: 'vfat',
                         ),
                       ],
+                      syncedVaults: ['Synced Vault'],
                     ),
                   ];
                 },
@@ -148,6 +149,11 @@ void main() {
         await tester.pumpAndSettle();
         expect(allowedIds, [2]);
         expect(find.text('Vault'), findsOneWidget);
+
+        // One for a synced folder is there, but can't be opened.
+        final synced = find.widgetWithText(ListTile, 'Synced Vault');
+        expect(tester.widget<ListTile>(synced).onTap, isNull);
+        expect(find.textContaining("pyxisOS can't open such"), findsOneWidget);
       },
     );
 

@@ -36,6 +36,7 @@ use pyxis_service::platform::{Platform, PlatformInfo};
 use pyxis_service::quick::flow::{PolicyChange, Status};
 use pyxis_service::quick::policy::Policy;
 use pyxis_service::strength::{Estimate, PresetView, StrengthChoices};
+use pyxis_service::synced::{SyncStatus, SyncedDetails};
 use pyxis_service::tagcmds::TagChange;
 use pyxis_service::watchdog::MainThreadLag;
 use pyxis_service::{
@@ -915,9 +916,54 @@ pub struct FfiVaultDetails {
     pub page_size: Option<u32>,
     pub next_page_count: Option<u32>,
     pub next_reserved_bytes: Option<u64>,
+    /// Of a vault for a synced folder. It has no reserved size, so the
+    /// numbers above are missing.
+    pub synced: Option<FfiSyncedDetails>,
     pub has_recovery_key: bool,
     pub requires_keyfile: bool,
     pub memory_locked: bool,
+}
+
+/// Figures about an open vault for a synced folder.
+#[derive(Debug, Clone)]
+pub struct FfiSyncedDetails {
+    /// It is padded, so its size does not say how much is in it.
+    pub hide_used: bool,
+    /// The size of all files in the folder, which others can see.
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+}
+
+impl From<SyncedDetails> for FfiSyncedDetails {
+    fn from(v: SyncedDetails) -> Self {
+        Self {
+            hide_used: v.hide_used,
+            total_bytes: v.total_bytes,
+            used_bytes: v.used_bytes,
+        }
+    }
+}
+
+/// What a sync app still has to bring to the open vault, and what other
+/// devices saved at the same time.
+#[derive(Debug, Clone)]
+pub struct FfiSyncStatus {
+    /// Saved changes that can't be read yet.
+    pub unread: u64,
+    /// States of the vault that are still to be merged.
+    pub others: u64,
+    /// The ids of the files whose data is not here.
+    pub missing: Vec<String>,
+}
+
+impl From<SyncStatus> for FfiSyncStatus {
+    fn from(v: SyncStatus) -> Self {
+        Self {
+            unread: v.unread,
+            others: v.others,
+            missing: v.missing,
+        }
+    }
 }
 
 impl From<VaultDetails> for FfiVaultDetails {
@@ -935,6 +981,7 @@ impl From<VaultDetails> for FfiVaultDetails {
             page_size: v.page_size,
             next_page_count: v.next_page_count,
             next_reserved_bytes: v.next_reserved_bytes,
+            synced: v.synced.map(Into::into),
             has_recovery_key: v.has_recovery_key,
             requires_keyfile: v.requires_keyfile,
             memory_locked: v.master_key_locked,
@@ -1105,8 +1152,11 @@ impl From<PartialView> for FfiPartialView {
 pub struct FfiMergeCopy {
     pub path: String,
     pub name: String,
-    /// A vault folder of its own, and not a file next to `vault.pxc`.
+    /// A vault folder of its own, and not a file in the open vault's folder.
     pub is_folder: bool,
+    /// What another device saved in the same synced folder at the same time.
+    /// It has no name.
+    pub is_other_device: bool,
     /// Seconds since 1970.
     pub modified: Option<i64>,
     pub needs_password: bool,
@@ -1119,6 +1169,7 @@ impl From<MergeCopy> for FfiMergeCopy {
             path: v.path,
             name: v.name,
             is_folder: v.is_folder,
+            is_other_device: v.is_other_device,
             modified: v.modified,
             needs_password: v.needs_password,
             needs_keyfile: v.needs_keyfile,
@@ -1263,6 +1314,7 @@ impl From<FfiMergeDecision> for MergeDecision {
 #[derive(Debug, Clone)]
 pub struct FfiCheckView {
     pub header_ok: bool,
+    /// Empty for a vault for a synced folder: it has none.
     pub slots: Vec<FfiSlotView>,
     pub health: Option<String>,
     pub generation: Option<u64>,
@@ -1273,6 +1325,8 @@ pub struct FfiCheckView {
     pub healthy: Vec<FfiHealthyView>,
     pub damaged: Vec<FfiIssueView>,
     pub partial: Vec<FfiPartialView>,
+    /// Of a vault for a synced folder.
+    pub sync_status: Option<FfiSyncStatus>,
 }
 
 impl From<CheckView> for FfiCheckView {
@@ -1289,6 +1343,7 @@ impl From<CheckView> for FfiCheckView {
             healthy: v.healthy.into_iter().map(Into::into).collect(),
             damaged: v.damaged.into_iter().map(Into::into).collect(),
             partial: v.partial.into_iter().map(Into::into).collect(),
+            sync_status: v.sync.map(Into::into),
         }
     }
 }

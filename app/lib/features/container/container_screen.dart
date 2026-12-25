@@ -9,6 +9,8 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/progress_panel.dart';
 import 'package:pyxis/features/container/merge_screen.dart';
+import 'package:pyxis/features/container/synced_vault.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Vault container details, reserved-capacity growth, compaction, integrity
 /// check, and damaged-container recovery/salvage wizard.
@@ -122,6 +124,15 @@ class _ContainerScreenState extends State<ContainerScreen> {
     );
     if (mounted) await _loadDetails();
   }
+
+  Future<void> _openConvert() => Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => ConvertScreen(
+        app: widget.app,
+        toSynced: _details?.synced == null,
+      ),
+    ),
+  );
 
   Future<void> _compactContainer() async {
     setState(() {
@@ -385,50 +396,65 @@ class _ContainerScreenState extends State<ContainerScreen> {
                         'Container pages',
                         '${details.freePages} free of ${details.pageCount} (${formatSize(details.pageSize ?? 0)} / page)',
                       ),
+                    if (details.synced case final synced?) ...[
+                      _InfoRow(
+                        'Layout',
+                        synced.hideUsed
+                            ? 'For a synced folder, hides how full it is'
+                            : 'For a synced folder, its size shows how full it is',
+                      ),
+                      _InfoRow(
+                        'Size of all its files',
+                        formatSize(synced.totalBytes.toInt()),
+                      ),
+                      _InfoRow('In use', formatSize(synced.usedBytes.toInt())),
+                    ],
                   ],
                 ),
               ),
             ),
             const SizedBox(height: 14),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Container capacity',
-                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 10,
-                      runSpacing: 10,
-                      children: [
-                        if (details.nextReservedBytes != null)
+            if (details.synced == null) ...[
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Container capacity',
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: [
+                          if (details.nextReservedBytes != null)
+                            OutlinedButton(
+                              onPressed: (_loading || readOnly) ? null : _growContainer,
+                              child: Text(
+                                'Grow to ${formatSize(details.nextReservedBytes!.toInt())}',
+                              ),
+                            ),
                           OutlinedButton(
-                            onPressed: (_loading || readOnly) ? null : _growContainer,
+                            onPressed: (_loading || readOnly || compact == null)
+                                ? null
+                                : _compactContainer,
                             child: Text(
-                              'Grow to ${formatSize(details.nextReservedBytes!.toInt())}',
+                              compact != null
+                                  ? 'Compact (save ${formatSize(compact.freedBytes.toInt())})'
+                                  : 'Compact (already minimal)',
                             ),
                           ),
-                        OutlinedButton(
-                          onPressed: (_loading || readOnly || compact == null)
-                              ? null
-                              : _compactContainer,
-                          child: Text(
-                            compact != null
-                                ? 'Compact (save ${formatSize(compact.freedBytes.toInt())})'
-                                : 'Compact (already minimal)',
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 14),
+              const SizedBox(height: 14),
+            ],
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -455,6 +481,42 @@ class _ContainerScreenState extends State<ContainerScreen> {
               ),
             ),
             const SizedBox(height: 14),
+            // pyxisOS has no second place to copy to, and no synced folders.
+            if (!isPyxisOs) ...[
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        details.synced == null
+                            ? 'Use it in a synced folder'
+                            : 'Use a single file again',
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        details.synced == null
+                            ? 'Every change to this vault makes a sync app upload much of one large file again. A vault made for a synced folder uploads only what is new.'
+                            : 'Copy this vault into one with a single file of a fixed size, which every Pyxis version can open.',
+                        style: TextStyle(color: p.muted, fontSize: 13),
+                      ),
+                      const SizedBox(height: 12),
+                      OutlinedButton(
+                        key: const Key('open-convert'),
+                        onPressed: _loading ? null : _openConvert,
+                        child: const Text('Copy into a new vault…'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+            ],
             // Encrypted content-hash duplicate finder card
             Card(
               child: Padding(
@@ -625,7 +687,9 @@ class _ContainerScreenState extends State<ContainerScreen> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    'Verifies the vault header, both superblock slots, encrypted index, and every authenticated page.',
+                    details?.synced == null
+                        ? 'Verifies the vault header, both superblock slots, encrypted index, and every authenticated page.'
+                        : 'Verifies the vault header, encrypted index, and every authenticated page, and whether everything is synced.',
                     style: TextStyle(color: p.muted, fontSize: 13),
                   ),
                   const SizedBox(height: 12),
@@ -639,6 +703,14 @@ class _ContainerScreenState extends State<ContainerScreen> {
                       'Overall status',
                       _checkReport!.fullyOk ? 'Healthy (all authentic)' : 'Issues found',
                     ),
+                    if (_checkReport!.syncStatus case final sync?)
+                      _InfoRow(
+                        'Synced',
+                        describeSync(sync) ??
+                            (sync.others > BigInt.zero
+                                ? 'Changes from another device are still to be merged'
+                                : 'Completely'),
+                      ),
                     _InfoRow('Header', _checkReport!.headerOk ? 'OK' : 'Damaged'),
                     _InfoRow('Index', _checkReport!.indexOk ? 'OK' : 'Damaged'),
                     _InfoRow(
@@ -676,57 +748,18 @@ class _ContainerScreenState extends State<ContainerScreen> {
                     style: TextStyle(color: p.muted, fontSize: 13),
                   ),
                   const SizedBox(height: 12),
-                  if (isAndroid) ...[
-                    TextField(
-                      controller: _recoverNameCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'New recovered vault name',
-                        hintText: 'Recovered',
-                      ),
+                  if (isAndroid)
+                    NewVaultPlaceFields(
+                      name: _recoverNameCtrl,
+                      nameLabel: 'New recovered vault name',
+                      nameHint: 'Recovered',
+                      place: _recoverPlace,
+                      placeKey: const Key('recover-place'),
+                      vaultsAnywhere: widget.app.platformInfo.vaultsAnywhere,
+                      onPlaceChanged: _loading
+                          ? null
+                          : (v) => setState(() => _recoverPlace = v),
                     ),
-                    const SizedBox(height: 10),
-                    if (widget.app.platformInfo.vaultsAnywhere) ...[
-                      DropdownButtonFormField<String>(
-                        key: const Key('recover-place'),
-                        initialValue: _recoverPlace,
-                        isExpanded: true,
-                        decoration: const InputDecoration(
-                          labelText: 'Where to keep it',
-                        ),
-                        items: const [
-                          DropdownMenuItem(
-                            value: 'default',
-                            child: Text(
-                              'Documents/Pyxis (default)',
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          DropdownMenuItem(
-                            value: 'pick',
-                            child: Text(
-                              'Choose folder…',
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          DropdownMenuItem(
-                            value: 'app',
-                            child: Text(
-                              'Inside Pyxis (app storage)',
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                        onChanged: _loading
-                            ? null
-                            : (v) {
-                                if (v != null) {
-                                  setState(() => _recoverPlace = v);
-                                }
-                              },
-                      ),
-                      const SizedBox(height: 10),
-                    ],
-                  ],
                   TextField(
                     controller: _recoverPassCtrl,
                     obscureText: true,

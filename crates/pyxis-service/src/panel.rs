@@ -146,6 +146,8 @@ pub struct VaultDetails {
     pub page_size: Option<u32>,
     pub next_page_count: Option<u32>,
     pub next_reserved_bytes: Option<u64>,
+    /// Of a vault for a synced folder, which has no reserved size.
+    pub synced: Option<crate::synced::SyncedDetails>,
     pub has_recovery_key: bool,
     pub requires_keyfile: bool,
     pub master_key_locked: bool,
@@ -156,7 +158,8 @@ pub struct VaultDetails {
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultSize {
-    /// The container's reserved size.
+    /// The container's reserved size, or of all files of a vault for a
+    /// synced folder.
     pub bytes: u64,
     /// How many entries it holds.
     pub files: usize,
@@ -601,6 +604,7 @@ impl AppService {
                 page_size: cap.as_ref().map(|c| c.page_size),
                 next_page_count: cap.as_ref().and_then(|c| c.next_page_count),
                 next_reserved_bytes: cap.as_ref().and_then(|c| c.next_reserved_bytes),
+                synced: session.synced_details()?,
                 has_recovery_key: header.has_recovery_key(),
                 requires_keyfile: header.requires_keyfile(),
                 master_key_locked,
@@ -631,12 +635,18 @@ impl AppService {
     pub fn vault_size(&self) -> Result<VaultSize, AppError> {
         self.ensure_not_rekeying()?;
         self.with_session(|session| {
-            let cap = session.capacity_status().ok_or_else(|| {
-                AppError::from("Couldn't read this container's reserved capacity.")
-            })?;
+            let bytes = match session.synced_details()? {
+                Some(synced) => synced.total_bytes,
+                None => {
+                    let cap = session.capacity_status().ok_or_else(|| {
+                        AppError::from("Couldn't read this container's reserved capacity.")
+                    })?;
+                    cap.reserved_bytes
+                }
+            };
             let files = session.container_list()?.len();
             Ok(VaultSize {
-                bytes: cap.reserved_bytes,
+                bytes,
                 files,
                 free_bytes: free_space(&session.dir),
             })
@@ -688,6 +698,12 @@ impl AppService {
     pub fn rekey_vault(&self, password: Zeroizing<String>) -> Result<RekeyResult, AppError> {
         let session = self.current_session().ok_or_else(AppError::locked)?;
         session.require_mutable()?;
+        if session.is_synced() {
+            return Err(AppError::with(
+                pyxis_core::problem::Problem::InvalidInput,
+                "A vault for a synced folder can't get a new master key yet.",
+            ));
+        }
         if self.rekeying.swap(true, Ordering::SeqCst) {
             return Err("A rekey is already running.".into());
         }

@@ -11,7 +11,9 @@
 use crate::errors::AppError;
 use crate::platform::{Feature, Platform};
 use crate::{AppService, Session, classify, guard, parse_id};
-use pyxis_core::container::{self, MergeChoices, MergePlan, MergeReport, MergeVersion, OtherCopy};
+use pyxis_core::container::{
+    self, MergeChoices, MergePlan, MergeReport, MergeVersion, OtherCopy, OtherState,
+};
 use pyxis_core::problem::Problem;
 use pyxis_core::store::{self, to_hex};
 use pyxis_core::vault::{self, Header};
@@ -36,8 +38,11 @@ pub struct MergeCopy {
     /// What [`AppService::open_merge`] takes.
     pub path: String,
     pub name: String,
-    /// A vault folder of its own, and not a file next to `vault.pxc`.
+    /// A vault folder of its own, and not a file in the open vault's folder.
     pub is_folder: bool,
+    /// What another device saved in the same synced folder at the same time.
+    /// It has no name.
+    pub is_other_device: bool,
     /// When the copy was last written, in seconds since 1970.
     pub modified: Option<i64>,
     pub needs_password: bool,
@@ -217,27 +222,49 @@ impl Session {
             path: dir.display().to_string(),
             name: name_of(dir),
             is_folder: true,
-            modified: modified(&dir.join(store::CONTAINER_FILE)),
+            is_other_device: false,
+            modified: if crate::synced::is_synced(header) {
+                (container::pack_files(dir).map_err(AppError::of)?.iter())
+                    .filter_map(|file| modified(&dir.join(&file.path)))
+                    .max()
+            } else {
+                modified(&dir.join(store::CONTAINER_FILE))
+            },
             needs_password: !same_key,
             needs_keyfile: !same_key && header.requires_keyfile(),
         })
+    }
+
+    /// What other devices saved at the same time.
+    fn other_states(&self) -> Vec<OtherState> {
+        self.with_container(|c| c.other_states())
+            .unwrap_or_default()
     }
 
     /// Conflict copies in the vault's folder, then the folders next to it
     /// with a copy of this vault, such as "Photos (my version)".
     fn find_copies(&self) -> Result<Vec<MergeCopy>, AppError> {
         let files = container::find_copies(&self.dir).map_err(AppError::of)?;
-        let mut copies: Vec<MergeCopy> = files
-            .iter()
-            .map(|path| MergeCopy {
-                path: path.display().to_string(),
-                name: name_of(path),
-                is_folder: false,
-                modified: modified(path),
-                needs_password: false,
-                needs_keyfile: false,
+        let copy = |path: &Path, name, modified| MergeCopy {
+            path: path.display().to_string(),
+            name,
+            is_folder: false,
+            is_other_device: false,
+            modified,
+            needs_password: false,
+            needs_keyfile: false,
+        };
+        let mut copies: Vec<MergeCopy> = (self.other_states().iter())
+            .map(|state| MergeCopy {
+                is_other_device: true,
+                ..copy(&state.file, String::new(), Some(state.saved_at))
             })
             .collect();
+        copies.extend(
+            files
+                .iter()
+                .map(|path| copy(path, name_of(path), modified(path))),
+        );
         // Not being allowed to list the parent folder is no reason to hide
         // the copies in the vault's own.
         let siblings = self.dir.parent().and_then(|dir| fs::read_dir(dir).ok());
@@ -370,6 +397,10 @@ impl AppService {
         path: &Path,
         password: Option<Zeroizing<String>>,
     ) -> Result<OtherCopy, AppError> {
+        let states = session.other_states();
+        if let Some(nth) = states.iter().position(|state| state.file == path) {
+            return session.with_container_res(|c| OtherCopy::open_state(c, nth));
+        }
         if !path.is_dir() {
             return session.with_container_res(|c| OtherCopy::open_file(c, path));
         }

@@ -156,6 +156,15 @@ abstract class PyxisBackend {
     int? pageSize,
     int? pageCount,
   });
+
+  /// Makes a vault for a synced folder. With [hideUsed] its size does not
+  /// say how much is in it.
+  Future<void> createSyncedVault({
+    required String password,
+    required bool hideUsed,
+    String? algorithm,
+    String? strength,
+  });
   Future<void> unlock(String password);
 
   /// pyxisOS (F9): check the password against the read-only folder picked
@@ -230,6 +239,18 @@ abstract class PyxisBackend {
   Future<FfiCompactionPlan?> containerCompactionPlan();
   Future<FfiCompactionPlan?> compactContainer();
   Future<FfiCheckView> checkContainer();
+
+  /// What a sync app still has to bring to the open vault. Null if it is not
+  /// one for a synced folder.
+  Future<FfiSyncStatus?> syncStatus();
+
+  /// Copies everything into a new vault at [dest] with the other layout: for
+  /// a synced folder, or with a single file. The open vault stays as it is.
+  Future<void> convertVault({
+    required String dest,
+    required String password,
+    required bool hideUsed,
+  });
 
   /// Copies the version open here into a new vault next to this one, or in a
   /// picked folder. Returns its path, or null if the picker was cancelled.
@@ -416,6 +437,18 @@ class FfiPyxisBackend implements PyxisBackend {
     pageCount: pageCount,
   );
   @override
+  Future<void> createSyncedVault({
+    required String password,
+    required bool hideUsed,
+    String? algorithm,
+    String? strength,
+  }) => _handle.createSyncedVault(
+    password: password,
+    algorithm: algorithm,
+    strength: strength,
+    hideUsed: hideUsed,
+  );
+  @override
   Future<void> unlock(String password) => _handle.unlock(password: password);
   @override
   Future<void> verifyPasswordReadonly(String password) =>
@@ -571,6 +604,18 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<FfiCompactionPlan?> compactContainer() => _handle.compactContainer();
   @override
   Future<FfiCheckView> checkContainer() => _handle.checkContainer();
+  @override
+  Future<FfiSyncStatus?> syncStatus() => _handle.syncStatus();
+  @override
+  Future<void> convertVault({
+    required String dest,
+    required String password,
+    required bool hideUsed,
+  }) => _handle.convertVault(
+    dest: dest,
+    password: password,
+    hideUsed: hideUsed,
+  );
   @override
   Future<String?> saveOpenVersion({required bool choosePlace}) =>
       _handle.saveOpenVersion(choosePlace: choosePlace);

@@ -4,9 +4,11 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/container/synced_vault.dart';
 
-/// Says so when a sync app left conflict copies in the folder of the vault
-/// that was just unlocked: they hold changes this vault does not have.
+/// Says so when the vault that was just unlocked may lack changes: a sync app
+/// left conflict copies in its folder, or another device saved at the same
+/// time, or not everything has arrived yet.
 class ConflictCopyBanner extends StatefulWidget {
   const ConflictCopyBanner({
     super.key,
@@ -22,7 +24,9 @@ class ConflictCopyBanner extends StatefulWidget {
 }
 
 class _ConflictCopyBannerState extends State<ConflictCopyBanner> {
-  int _count = 0;
+  int _conflicts = 0;
+  bool _hasOtherDevice = false;
+  String? _notSynced;
 
   @override
   void initState() {
@@ -32,18 +36,43 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner> {
 
   Future<void> _look() async {
     try {
-      final copies = await widget.app.backend.mergeCopies();
-      final conflicts = copies.where((c) => !c.isFolder).length;
-      if (mounted) setState(() => _count = conflicts);
+      final backend = widget.app.backend;
+      final status = await backend.syncStatus();
+      final copies = await backend.mergeCopies();
+      if (!mounted) return;
+      setState(() {
+        _notSynced = status == null ? null : describeSync(status);
+        _hasOtherDevice = copies.any((c) => c.isOtherDevice);
+        _conflicts = copies
+            .where((c) => !c.isFolder && !c.isOtherDevice)
+            .length;
+      });
     } catch (e) {
       // Only a hint. The merge screen does the same and shows what is wrong.
       debugPrint('Could not look for conflict copies.');
     }
   }
 
+  void _hide() => setState(() {
+    _conflicts = 0;
+    _hasOtherDevice = false;
+    _notSynced = null;
+  });
+
   @override
   Widget build(BuildContext context) {
-    if (_count == 0) return const SizedBox.shrink();
+    final canMerge = _hasOtherDevice || _conflicts > 0;
+    final text = [
+      ?_notSynced,
+      if (_hasOtherDevice)
+        'Another device changed this vault at the same time. Its changes are '
+            'not in here yet.',
+      if (_conflicts > 0)
+        'Your sync app left '
+            '${plural(_conflicts, 'conflict copy', 'conflict copies')} of '
+            'this vault. Changes from another device may be missing here.',
+    ].join(' ');
+    if (text.isEmpty) return const SizedBox.shrink();
     final p = PyxisPalette.of(context);
     return Container(
       key: const Key('conflict-copy-banner'),
@@ -52,24 +81,21 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner> {
       child: Row(
         children: [
           Expanded(
-            child: Text(
-              'Your sync app left ${plural(_count, 'conflict copy', 'conflict copies')} '
-              'of this vault. Changes from another device may be missing here.',
-              style: TextStyle(color: p.text, fontSize: 13),
-            ),
+            child: Text(text, style: TextStyle(color: p.text, fontSize: 13)),
           ),
           const SizedBox(width: 8),
-          FilledButton(
-            onPressed: () {
-              setState(() => _count = 0);
-              widget.onMerge();
-            },
-            child: const Text('Merge…'),
-          ),
+          if (canMerge)
+            FilledButton(
+              onPressed: () {
+                _hide();
+                widget.onMerge();
+              },
+              child: const Text('Merge…'),
+            ),
           IconButton(
             icon: const PyxisIcon('x', size: 16),
             tooltip: 'Dismiss',
-            onPressed: () => setState(() => _count = 0),
+            onPressed: _hide,
           ),
         ],
       ),

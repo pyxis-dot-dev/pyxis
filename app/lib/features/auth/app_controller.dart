@@ -1384,23 +1384,36 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
+  /// With [synced] it is made for a synced folder, and with [hideUsed] it is
+  /// then padded.
   Future<bool> createVault({
     required String password,
     String? algorithm,
     String? strength,
     int? pageSize,
     int? pageCount,
+    bool synced = false,
+    bool hideUsed = true,
   }) async {
     clearError();
     _setBusy(true);
     try {
-      await backend.createVault(
-        password: password,
-        algorithm: algorithm,
-        strength: strength,
-        pageSize: pageSize,
-        pageCount: pageCount,
-      );
+      if (synced) {
+        await backend.createSyncedVault(
+          password: password,
+          algorithm: algorithm,
+          strength: strength,
+          hideUsed: hideUsed,
+        );
+      } else {
+        await backend.createVault(
+          password: password,
+          algorithm: algorithm,
+          strength: strength,
+          pageSize: pageSize,
+          pageCount: pageCount,
+        );
+      }
       await _enterUnlockedVault();
       return true;
     } catch (e) {

@@ -1,11 +1,14 @@
 # Metadata-private storage
 
-**Status: Implemented and sole vault format.** Container storage (`vault.pxh` + `vault.pxc`) is
+**Status: Implemented, and the default vault format.** Container storage (`vault.pxh` + `vault.pxc`) is
 implemented in `pyxis-core` and used across the CLI, desktop app, and Android app — including
 bucketed capacity growth (`grow` / `--auto-grow`), compaction (`compact`), crash-safe master-key
 rekey (`rekey`), integrity checking (`check`), and salvage recovery (`recover`). This document
 describes the design and the tradeoffs the core actually made. External review is still required
 before any production confidence or privacy claims.
+
+A vault made **for a synced folder** (opt-in) has many files that are written once in place of `vault.pxc`
+([FORMAT.md](FORMAT.md) §4.5). It hides less; §13 says what is given up and why.
 
 Related reading: [FORMAT.md](FORMAT.md) (on-disk layout),
 [THREAT_MODEL.md](THREAT_MODEL.md) §2 (what a listing reveals),
@@ -114,7 +117,7 @@ chunk", not "exactly one 3.1 MiB file was added".
 ## 4. Implementation phases
 
 The storage and locking milestones below were implemented in order. The
-pre-allocated container (`vault.pxh` + `vault.pxc`) is the sole vault format.
+pre-allocated container (`vault.pxh` + `vault.pxc`) was the sole vault format then, and is the default now.
 
 ### Phase 0 — Single-writer lock (`.pyxis.lock`)
 
@@ -128,7 +131,7 @@ Recovery runs when the lock is taken (`open_exclusive`) or when
 
 ### Phase 1 — Container (`vault.pxh` + `vault.pxc`)
 
-The only vault kind: every vault is `vault.pxh` (header) plus `vault.pxc`
+The usual vault kind: `vault.pxh` (header) plus `vault.pxc`
 (container). The app create screen has a reserved-capacity picker that
 reports allocated size (not guessed usable bytes) and can cancel a long
 allocation.
@@ -432,13 +435,22 @@ degraded).
 * **Disk vs privacy.** Reserved pages and size buckets use extra space.
   That is the price of not leaking exact lengths and used counts.
 * **Sync.** A folder of separate files uploads and versions per file. A
-  large container tends to resync a much bigger object. Metadata-private
-  vaults may be a poor fit for "just sync this folder" without that
-  warning.
+  large container tends to resync a much bigger object: for a `vault.pxc` of
+  1 GiB, a sync app uploads 12 to 23 MiB for one small change if it sends only
+  the changed blocks of 4 MiB, and 1 GiB if it sends whole files (measured).
+  So there is an opt-in layout for synced folders with files that are written
+  once. The same small change uploads 1 MiB there. The price is privacy:
+  * Saves can be counted and dated, and each shows its size as 1, 2, 4, 8 or
+    16 MiB or a sum of those. One snapshot is enough for that; for `vault.pxc`
+    it takes repeat snapshots (§2.2), which a sync service has anyway.
+  * How much is in use stays hidden if the vault is padded, which is the
+    default: the size of the folder follows the same ladder as in §5. The
+    padding is in packs of its own, of at most 1/32 of the vault, so that it
+    can be taken away in parts when real data comes in.
 * **Complexity & compatibility.** A container requires crash-safe allocation
   plus internal padding, and old readers must refuse unknown format versions
-  rather than guess. The container layout is the single, uniform format
-  across the CLI, desktop app, and Android.
+  rather than guess. The container layout is the default across the CLI,
+  desktop app, and Android, and the only one on pyxisOS.
 
 ---
 

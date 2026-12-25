@@ -8,6 +8,7 @@
 //! container API. A degraded container is opened read-only.
 
 use crate::errors::AppError;
+use crate::synced::SyncStatus;
 use crate::{AppService, Session, guard};
 use hmac::{Hmac, Mac};
 use pyxis_core::container::{
@@ -92,14 +93,16 @@ pub struct VaultFeatures {
 }
 
 impl VaultFeatures {
-    fn of(read_only: bool) -> VaultFeatures {
+    /// `synced`: the vault has the layout for a synced folder. It grows by
+    /// itself, and can't get a new master key yet.
+    fn of(read_only: bool, synced: bool) -> VaultFeatures {
         VaultFeatures {
             rename: !read_only,
             move_copy: !read_only,
             folders: !read_only,
             tags: !read_only,
-            rekey: !read_only,
-            grow: !read_only,
+            rekey: !read_only && !synced,
+            grow: !read_only && !synced,
             import: !read_only,
             delete: !read_only,
             export: true,
@@ -173,10 +176,19 @@ impl Session {
     }
 
     pub fn features(&self) -> VaultFeatures {
-        VaultFeatures::of(self.is_read_only())
+        VaultFeatures::of(self.is_read_only(), self.is_synced())
     }
 
+    /// Bytes of a file in each of its pages.
+    pub fn payload_per_page(&self) -> Option<u32> {
+        self.with_container(|c| container::data_payload_bytes(c.page_size()))
+    }
+
+    /// `None` for a vault for a synced folder: it reserves nothing.
     pub fn capacity_status(&self) -> Option<CapacityStatus> {
+        if self.is_synced() {
+            return None;
+        }
         self.with_container(|c| {
             let params = c.params().clone();
             let next =
@@ -201,7 +213,7 @@ impl Session {
         }
     }
 
-    fn with_container<T>(&self, f: impl FnOnce(&Container) -> T) -> Option<T> {
+    pub(crate) fn with_container<T>(&self, f: impl FnOnce(&Container) -> T) -> Option<T> {
         crate::rw_read(&self.container).as_ref().map(f)
     }
 
@@ -218,7 +230,7 @@ impl Session {
         crate::rw_write(&self.container).as_mut().map(f)
     }
 
-    fn with_container_mut_res<T>(
+    pub(crate) fn with_container_mut_res<T>(
         &self,
         f: impl FnOnce(&mut Container) -> Result<T, ContainerError>,
     ) -> Result<T, AppError> {
@@ -765,7 +777,8 @@ pub struct PartialView {
 #[serde(rename_all = "camelCase")]
 pub struct CheckView {
     pub header_ok: bool,
-    pub slots: [SlotView; 2],
+    /// Empty for a vault for a synced folder: it has none.
+    pub slots: Vec<SlotView>,
     pub health: Option<&'static str>,
     pub generation: Option<u64>,
     pub used_older_generation: bool,
@@ -775,6 +788,8 @@ pub struct CheckView {
     pub healthy: Vec<HealthyView>,
     pub damaged: Vec<IssueView>,
     pub partial: Vec<PartialView>,
+    /// Of a vault for a synced folder.
+    pub sync: Option<SyncStatus>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -805,13 +820,19 @@ fn health_name(h: SuperblockHealth) -> &'static str {
 
 fn check_view(report: CheckReport) -> CheckView {
     let fully_ok = report.is_fully_ok();
+    let slots = match &report.sync {
+        Some(_) => &[],
+        None => &report.slots[..],
+    };
     CheckView {
         header_ok: report.header_ok,
-        slots: report.slots.map(|s| SlotView {
-            authentic: s.authentic,
-            generation: s.generation,
-            reason: s.reason.map(str::to_string),
-        }),
+        slots: (slots.iter())
+            .map(|s| SlotView {
+                authentic: s.authentic,
+                generation: s.generation,
+                reason: s.reason.map(str::to_string),
+            })
+            .collect(),
         health: report.health.map(health_name),
         generation: report.generation,
         used_older_generation: report.used_older_generation,
@@ -839,6 +860,7 @@ fn check_view(report: CheckReport) -> CheckView {
             })
             .collect(),
         partial: report.partial.iter().map(partial_view).collect(),
+        sync: report.sync.as_ref().map(SyncStatus::from),
     }
 }
 
@@ -1110,6 +1132,7 @@ impl AppService {
         }
 
         let header = store::read_header(&source).map_err(AppError::of)?;
+        self.check_layout(&header)?;
         if crate::Platform::CURRENT.checks_unlock_memory() {
             crate::platform::check_unlock_memory(
                 header.kdf().map_err(AppError::of)?.mem_kib,

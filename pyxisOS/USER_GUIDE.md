@@ -23,7 +23,7 @@ For what pyxisOS is and why it exists, see [README.md](README.md). For the Pyxis
 ## 1. Words used in this guide
 
 - **pyxisOS stick:** the USB stick you start the PC from. It holds pyxisOS, and can also hold a vault partition.
-- **Vault stick:** a USB stick that holds your vault, a folder with the two files `vault.pxh` and `vault.pxc`. This can be the pyxisOS stick itself (in its extra partition) or a second stick.
+- **Vault stick:** a USB stick that holds your vault, a folder with the two files `vault.pxh` and `vault.pxc`. A vault made for a synced folder, with `packs` and `roots` folders instead of `vault.pxc`, can't be opened on pyxisOS yet. The vault stick can be the pyxisOS stick itself (in its extra partition) or a second stick.
 - **Secure Boot:** a PC firmware feature that refuses to start software that is not signed by a key the PC trusts. It is how the PC proves pyxisOS was not changed.
 - **TPM:** a security chip built into most PCs made since about 2016. pyxisOS uses it for your phrase.
 - **Panic lock:** an emergency stop that closes everything and wipes the app's memory.

@@ -37,6 +37,7 @@ const Set<String> kPyxisErrorCodes = {
   'invalid-recovery-key',
   'no-recovery-key',
   'vault-file-replaced',
+  'not-synced',
 };
 
 /// Normalized structured error shown in plain language with collapsible details.

@@ -46,6 +46,39 @@ fn moves_the_encrypted_files_and_deletes_the_old_ones() {
 }
 
 #[test]
+fn moves_the_packs_and_roots_of_a_synced_vault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("Trip");
+    fs::create_dir(&src).unwrap();
+    let (alg, password) = (Algorithm::DEFAULT, b"testpass1");
+    let (_h, key, lock, mut c) =
+        Container::create_packs_for_tests(&src, password, alg, 1024, true).unwrap();
+    c.add(&lock, "note.txt", b"text").unwrap();
+    drop((lock, c));
+    let target = tmp.path().join("sd");
+    fs::create_dir(&target).unwrap();
+    // What is left of a move that was interrupted.
+    let left = target.join(format!("{MOVE_TEMP_PREFIX}Trip"));
+    fs::create_dir_all(left.join(PACKS_DIR)).unwrap();
+    fs::write(left.join(PACKS_DIR).join("00.pxp.pxtmp"), b"half").unwrap();
+
+    let before = pack_files(&src).unwrap();
+    let moved = move_vault(&src, &target, &no_limit, &mut |_, _| {}).unwrap();
+    assert!(!moved.old_left && !src.exists() && !left.exists());
+    assert_eq!(pack_files(&moved.dest).unwrap(), before);
+    let (lock, _header) = store::open_exclusive(&moved.dest).unwrap();
+    let c = Container::open(&moved.dest, key, &lock).unwrap();
+    assert!(c.sync_state().unwrap().unwrap().is_complete());
+    assert_eq!(*c.read(&c.list()[0].id).unwrap(), b"text");
+
+    // Only files that a move makes are cleared away.
+    fs::create_dir_all(left.join(ROOTS_DIR)).unwrap();
+    fs::write(left.join(ROOTS_DIR).join("photo.jpg"), b"mine").unwrap();
+    assert!(remove_leftover(&left).is_err());
+    assert!(left.join(ROOTS_DIR).join("photo.jpg").exists());
+}
+
+#[test]
 fn refuses_bad_destinations_and_leaves_the_original_alone() {
     let tmp = tempfile::tempdir().unwrap();
     let src = vault_in(tmp.path(), "Trip");

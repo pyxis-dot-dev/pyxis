@@ -43,6 +43,7 @@ impl AppService {
         let bytes =
             store::read_header_bytes(&dir.join(store::HEADER_FILE)).map_err(AppError::of)?;
         let header = vault::Header::from_bytes(&bytes).map_err(AppError::of)?;
+        self.check_layout(&header)?;
         if crate::Platform::CURRENT.checks_unlock_memory() {
             crate::platform::check_unlock_memory(
                 header.kdf().map_err(AppError::of)?.mem_kib,

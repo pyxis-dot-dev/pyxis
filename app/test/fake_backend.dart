@@ -341,6 +341,54 @@ class FakePyxisBackend implements PyxisBackend {
     unlocked = true;
   }
 
+  // ---- Vaults for a synced folder ----
+
+  /// Set while the open vault is one for a synced folder.
+  FfiSyncStatus? fakeSync;
+
+  /// What [createSyncedVault] was asked for: `hideUsed`.
+  final List<bool> createSyncedCalls = [];
+
+  /// What [convertVault] was asked for: destination, password, `hideUsed`.
+  final List<(String, String, bool)> convertCalls = [];
+
+  @override
+  Future<void> createSyncedVault({
+    required String password,
+    required bool hideUsed,
+    String? algorithm,
+    String? strength,
+  }) async {
+    await createVault(
+      password: password,
+      algorithm: algorithm,
+      strength: strength,
+    );
+    createSyncedCalls.add(hideUsed);
+    fakeSync = FfiSyncStatus(
+      unread: BigInt.zero,
+      others: BigInt.zero,
+      missing: const [],
+    );
+  }
+
+  @override
+  Future<FfiSyncStatus?> syncStatus() async => fakeSync;
+
+  @override
+  Future<void> convertVault({
+    required String dest,
+    required String password,
+    required bool hideUsed,
+  }) async {
+    if (nextError != null) {
+      final err = nextError!;
+      nextError = null;
+      throw err;
+    }
+    convertCalls.add((dest, password, hideUsed));
+  }
+
   @override
   Future<void> unlock(String password) async {
     if (nextError != null) {
@@ -439,8 +487,8 @@ class FakePyxisBackend implements PyxisBackend {
       moveCopy: !readOnly,
       folders: !readOnly,
       tags: !readOnly,
-      rekey: !readOnly,
-      grow: !readOnly,
+      rekey: !readOnly && fakeSync == null,
+      grow: !readOnly && fakeSync == null,
       import_: !readOnly,
       delete: !readOnly,
       export_: true,
@@ -682,12 +730,21 @@ class FakePyxisBackend implements PyxisBackend {
     kdfIterations: 3,
     kdfParallelism: 1,
     strength: 'Balanced',
-    reservedBytes: BigInt.from(16 * 1024 * 1024),
-    pageCount: 256,
-    freePages: 200,
-    pageSize: 65536,
-    nextPageCount: 512,
-    nextReservedBytes: BigInt.from(32 * 1024 * 1024),
+    reservedBytes: fakeSync == null ? BigInt.from(16 * 1024 * 1024) : null,
+    pageCount: fakeSync == null ? 256 : null,
+    freePages: fakeSync == null ? 200 : null,
+    pageSize: fakeSync == null ? 65536 : null,
+    nextPageCount: fakeSync == null ? 512 : null,
+    nextReservedBytes: fakeSync == null
+        ? BigInt.from(32 * 1024 * 1024)
+        : null,
+    synced: fakeSync == null
+        ? null
+        : FfiSyncedDetails(
+            hideUsed: true,
+            totalBytes: BigInt.from(8 * 1024 * 1024),
+            usedBytes: BigInt.from(3 * 1024 * 1024),
+          ),
     hasRecoveryKey: hasRecoveryKey,
     requiresKeyfile: requiresKeyfile,
     memoryLocked: memoryLocked,
@@ -717,9 +774,12 @@ class FakePyxisBackend implements PyxisBackend {
   Future<FfiCheckView> checkContainer() async => FfiCheckView(
     headerOk: true,
     slots: [
-      FfiSlotView(authentic: true, generation: BigInt.from(4), reason: null),
-      FfiSlotView(authentic: true, generation: BigInt.from(3), reason: null),
+      if (fakeSync == null) ...[
+        FfiSlotView(authentic: true, generation: BigInt.from(4), reason: null),
+        FfiSlotView(authentic: true, generation: BigInt.from(3), reason: null),
+      ],
     ],
+    syncStatus: fakeSync,
     health: 'clean',
     generation: BigInt.from(4),
     usedOlderGeneration: false,

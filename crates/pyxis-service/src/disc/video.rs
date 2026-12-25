@@ -169,8 +169,8 @@ fn page_source(session: &Arc<Session>, disc: &ActiveDisc) -> VaultSectorSource {
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicU64::new(0)),
     );
-    VaultSectorSource::new(match session.capacity_status() {
-        Some(c) => reader.with_page_window(c.payload_per_page as usize),
+    VaultSectorSource::new(match session.payload_per_page() {
+        Some(room) => reader.with_page_window(room as usize),
         None => reader,
     })
 }

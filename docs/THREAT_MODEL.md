@@ -8,7 +8,9 @@ kind of meddling with the folder. It has had **no independent security audit**. 
 don't rely on it for data you can't afford to lose or expose.
 
 Byte-level details are in [FORMAT.md](FORMAT.md). This document refers to header version **3** and
-index version **3** in the container format (`vault.pxh` + `vault.pxc`).
+index version **3** in the container format (`vault.pxh` + `vault.pxc`). What is different for a vault
+for a synced folder (index version **4**, `packs/` and `roots/` in place of `vault.pxc`) is in
+[its own part](#vaults-for-a-synced-folder-packs-and-roots) of section 2.
 
 Contents: [1. Assets](#1-assets) · [2. Vault folder at rest](#2-attacker-with-the-vault-folder-at-rest-offline) ·
 [3. While unlocked](#3-while-the-vault-is-unlocked-runtime) · [4. Out of scope](#4-out-of-scope) ·
@@ -189,6 +191,51 @@ often one that a sync service delivered:
 * Nothing decrypted is written: files go from one vault to the other through memory.
 * A merged vault has all versions both copies had, so a conflict can bring back content that you
   meant to replace. Delete the version you do not want.
+
+### Vaults for a synced folder (`packs/` and `roots/`)
+
+An opt-in layout ([FORMAT.md](FORMAT.md) §4.5): each save adds files that never change again. The pages and
+the keys are the same as in `vault.pxc`, and so is what protects contents, names, tags and integrity. What
+someone without the password can see and do is different. This matters because a synced folder is, by
+its purpose, one that others can read: the sync service, and whoever gets into the account.
+
+**Also visible, although `vault.pxc` hides it:**
+
+* **When each save was made, and how many there were.** There is one file in `roots/` for each, and its time
+  stays. With `vault.pxc`, one copy of the folder shows only the last one. (A sync service sees the
+  history of both.)
+* **About how large each save was.** A save adds packs of 1, 2, 4, 8 or 16 MiB. A small change is always
+  1 MiB: an edited note, a rename, a tag and a deletion look the same. A new photo of 3 MB is 4 MiB, and a
+  video of 1 GiB is about 65 packs. So the statement above that the size of single files is hidden **does not
+  hold here**: someone who sees that a save added about 700 MiB can conclude that one large file, or many
+  at once, went in.
+* **What was read.** A sync app that downloads files on demand tells its service which packs were opened.
+
+**Hidden by the padding** (on by default, off with `--no-padding`): how much of the vault is in use. All
+packs together have one of the sizes 1, 1.25, 1.5, 2, 2.5, 3, 4, ... × 8 MiB, plus at most one padding pack.
+But whoever has watched the folder from the start can add up the saves, and padding gives itself away to them:
+its packs are written together when the vault reaches its next size, and deleted one by one as it fills.
+Without padding, the size shows about how much was ever added.
+
+**Someone who can write to the folder:**
+
+| Attack | Detected? |
+| --- | --- |
+| Change, cut short or swap files in `packs/` or `roots/` | **Yes**, as damaged or as not completely synced |
+| Delete a pack that is in use | **Yes**: the files in it are listed as missing |
+| Delete the newest roots | **No**, if no other device adds them again: the vault opens at an older state, as it was. It is the same kind of rollback as with `vault.pxc` |
+| Put back files that were deleted | Harmless: newer roots win. So restoring a backup *over* the folder does nothing either |
+| Keep files of one device from another | **No**: each device sees the state of what it has |
+
+**Data stays longer.** Nothing is overwritten. The content of deleted and replaced files stays in the folder,
+encrypted, until a later version of Pyxis cleans up; a sync service may keep it longer still. Someone with the
+password and such a copy can read it.
+
+**No `rekey` yet.** If an old password leaked together with a copy of `vault.pxh`, recover the vault into a new
+one (`pyxis recover`), which gets a master key of its own, and delete the old one.
+
+A conflict copy of `vault.pxh`, which is the only file that changes, comes from a password change on two
+devices. Both open the vault, each with its own password.
 
 ### The container index and generation binding
 
@@ -514,7 +561,8 @@ Code: `crates/pyxis-core/src/wipe.rs`, `crates/pyxis-service/src/importer.rs`.
   is touched.
 * *Only if the vault still has them.* Before each original goes (on Android: once, just before the other
   app is asked to delete them), `vault.pxc` on the disk must still be the version the files went into. If
-  a sync app replaced it meanwhile, the remaining originals are kept.
+  a sync app replaced it meanwhile, the remaining originals are kept. In a vault for a synced folder, the
+  files in `packs/` that hold the copy must still be there.
 * *Nothing on Cancel.* Cancel (or Lock) during the import wipes nothing. Cancel during the wipe phase
   stops between two files; a file being wiped is always finished, never left half-overwritten.
 * *Per file* (`wipe_file`): `lstat`; refuse symlinks, folders, devices/pipes, files whose size,

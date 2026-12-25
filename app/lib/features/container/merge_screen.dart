@@ -176,6 +176,11 @@ class _MergeScreenState extends State<MergeScreen> {
         _copy = null;
         _preview = null;
       });
+      // It is one state less now, and perhaps others went with it.
+      if (copy.isOtherDevice) {
+        final left = await _app.backend.mergeCopies();
+        if (mounted) setState(() => _copies = left);
+      }
     });
 
     await attempt(grow: false);
@@ -296,9 +301,17 @@ class _MergeScreenState extends State<MergeScreen> {
 
   // ---- Choosing the copy -------------------------------------------------
 
+  static String _nameOf(FfiMergeCopy copy) =>
+      copy.isOtherDevice ? 'Changes from another device' : copy.name;
+
   static String _doneText(FfiMergeCopy copy, FfiMergePreview preview) {
-    final name = '"${copy.name}"';
     final nothing = _isNothingNew(preview);
+    if (copy.isOtherDevice) {
+      return nothing
+          ? 'This vault already has everything from the other device.'
+          : 'Merged the changes from the other device into this vault.';
+    }
+    final name = '"${copy.name}"';
     if (!preview.complete) {
       final what = nothing
           ? 'There was nothing new in what could be read of $name.'
@@ -342,8 +355,9 @@ class _MergeScreenState extends State<MergeScreen> {
           _note(
             'If two devices change a synced vault at the same time, the sync '
             'app keeps one version and saves the other one as a "conflict" '
-            'copy. Merging takes the changes of that copy into this vault. '
-            'You see what will happen first.',
+            'copy. In a vault made for a synced folder, both versions are '
+            'there. Merging takes the changes of the other one into this '
+            'vault. You see what will happen first.',
           ),
           const SizedBox(height: 10),
           if (copies != null && copies.isEmpty)
@@ -351,17 +365,24 @@ class _MergeScreenState extends State<MergeScreen> {
           for (final copy in copies ?? const <FfiMergeCopy>[])
             ListTile(
               contentPadding: EdgeInsets.zero,
-              title: Text(copy.name),
+              title: Text(_nameOf(copy)),
               subtitle: Text(
                 [
-                  copy.isFolder ? 'Vault folder' : 'Conflict copy',
+                  copy.isOtherDevice
+                      ? 'Saved in this folder at the same time'
+                      : copy.isFolder
+                      ? 'Vault folder'
+                      : 'Conflict copy',
                   if (copy.modified != null)
                     'last saved ${formatDateTime(copy.modified!)}',
                 ].join(' · '),
               ),
               trailing: OutlinedButton(
                 onPressed: _busy ? null : () => _choose(copy),
-                child: Text('Compare…', semanticsLabel: 'Compare ${copy.name}'),
+                child: Text(
+                  'Compare…',
+                  semanticsLabel: 'Compare ${_nameOf(copy)}',
+                ),
               ),
             ),
           if (_app.platformInfo.folderPicker) ...[

@@ -16,11 +16,16 @@ struct Setup {
 }
 
 fn setup(files: &[(&str, &[u8])]) -> Setup {
+    setup_in(files, |vault| {
+        Container::create_for_tests(vault, b"testpass1", Algorithm::DEFAULT, 1024, 256).unwrap()
+    })
+}
+
+fn setup_in(files: &[(&str, &[u8])], create: impl FnOnce(&Path) -> crate::CreatedVault) -> Setup {
     let tmp = tempfile::tempdir().unwrap();
     let vault = tmp.path().join("vault");
     fs::create_dir_all(&vault).unwrap();
-    let (_header, key, lock, container) =
-        Container::create_for_tests(&vault, b"testpass1", Algorithm::DEFAULT, 1024, 256).unwrap();
+    let (_header, key, lock, container) = create(&vault);
     let session = Session::new(vault.clone(), key, lock, container);
     let src = tmp.path().join("Trip");
     for (name, data) in files {
@@ -543,6 +548,29 @@ fn plain_delete_keeps_everything_if_the_vault_file_was_replaced() {
     assert_eq!(report.not_deleted[0].error.code, "vault-file-replaced");
     assert_eq!(p.calls, ["reopen a.jpg", "reopen b.jpg"]);
     assert_eq!(left(&s), ["a.jpg", "b.jpg"]);
+}
+
+#[test]
+fn originals_are_kept_if_the_data_was_removed_from_a_synced_vault() {
+    let s = setup_in(&[("a.jpg", b"aaa")], |vault| {
+        let alg = Algorithm::DEFAULT;
+        Container::create_packs_for_tests(vault, b"testpass1", alg, 1024, true).unwrap()
+    });
+    let mut hooks = Fake::default();
+    let items = origin_items(&s, &mut hooks);
+    let imported = import_into_session(&s.session, &items, After::Delete, &mut hooks);
+    assert_eq!((imported.added, imported.candidates.len()), (1, 1));
+    fs::remove_dir_all(s.vault.join(pyxis_core::container::PACKS_DIR)).unwrap();
+    let (mut p, left_before) = (provider(&hooks), left(&s));
+    let candidates = &imported.candidates;
+    let report = delete_originals(&s.session, candidates, 1, false, &mut p, &mut hooks);
+    assert_eq!((report.deleted, report.kept), (0, 1), "{report:?}");
+    let why = &report.not_deleted[0].error.message;
+    assert!(why.contains("removed a file of the vault"), "{why}");
+    assert_eq!(left(&s), left_before);
+    let report = wipe_originals(&s.session, candidates, &[], 1, false, &mut hooks);
+    assert_eq!((report.wiped, report.kept), (0, 1), "{report:?}");
+    assert_eq!(left(&s), left_before);
 }
 
 #[test]

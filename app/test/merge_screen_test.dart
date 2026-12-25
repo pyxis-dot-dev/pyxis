@@ -45,6 +45,7 @@ const _file = FfiMergeCopy(
   path: '/v/vault (conflicted copy).pxc',
   name: 'vault (conflicted copy).pxc',
   isFolder: false,
+  isOtherDevice: false,
   needsPassword: false,
   needsKeyfile: false,
 );
@@ -53,6 +54,7 @@ const _otherVault = FfiMergeCopy(
   path: '/elsewhere/Old',
   name: 'Old',
   isFolder: true,
+  isOtherDevice: false,
   needsPassword: true,
   needsKeyfile: true,
 );

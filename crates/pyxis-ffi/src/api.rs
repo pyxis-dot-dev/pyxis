@@ -20,8 +20,8 @@ use crate::dto::{
     FfiMergePreview, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit,
     FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult,
     FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView, FfiStrengthChoices,
-    FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo, FfiVaultSize,
-    MediaBytes, PyxisEvent,
+    FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo,
+    FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -277,6 +277,21 @@ impl PyxisHandle {
         let password = Zeroizing::new(password);
         self.service
             .create_vault(password, algorithm, strength, page_size, page_count)
+            .map_err(Into::into)
+    }
+
+    /// Makes a vault for a synced folder: many files that never change. With
+    /// `hide_used` its size does not say how much is in it.
+    pub fn create_synced_vault(
+        &self,
+        password: String,
+        algorithm: Option<String>,
+        strength: Option<String>,
+        hide_used: bool,
+    ) -> Result<(), FfiError> {
+        let password = Zeroizing::new(password);
+        self.service
+            .create_synced_vault(password, algorithm, strength, hide_used)
             .map_err(Into::into)
     }
 
@@ -658,6 +673,29 @@ impl PyxisHandle {
         self.service
             .save_open_version(choose_place)
             .map_err(Into::into)
+    }
+
+    /// Copies everything in the open vault into a new one at `dest` with the
+    /// other layout: for a synced folder (`hide_used`: padded), or with a
+    /// single file. Same password and keyfile, no recovery key. The open vault
+    /// is not changed.
+    pub fn convert_vault(
+        &self,
+        dest: String,
+        password: String,
+        hide_used: bool,
+    ) -> Result<(), FfiError> {
+        let password = Zeroizing::new(password);
+        self.service
+            .convert_vault(dest, password, hide_used)
+            .map_err(Into::into)
+    }
+
+    /// What a sync app still has to bring to the open vault. `None` if it is
+    /// not one for a synced folder.
+    pub fn sync_status(&self) -> Result<Option<FfiSyncStatus>, FfiError> {
+        let status = self.service.sync_status()?;
+        Ok(status.map(Into::into))
     }
 
     // ---- Merging another copy of the vault ---------------------------------

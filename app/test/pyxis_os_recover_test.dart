@@ -1244,6 +1244,12 @@ void main() {
       Link('${volASymPxc.path}/vault.pxc')
           .createSync('${volAGood.path}/vault.pxc');
 
+      // For a synced folder -> listed, but not as a vault pyxisOS can open.
+      final volASynced = Directory('${mountRoot.path}/AAAA-1111/Synced/packs')
+        ..createSync(recursive: true);
+      File('${volASynced.parent.path}/vault.pxh')
+          .writeAsBytesSync(const [0x50, 0x59, 0x58, 0x48]);
+
       Directory('${mountRoot.path}/BBBB-2222').createSync();
       Directory('${mountRoot.path}/CCCC-3333').createSync();
       // Stale empty directory left after release/panic lock (no mountinfo entry).
@@ -1288,6 +1294,8 @@ void main() {
       ]);
       expect(volumes[0].writable, isTrue);
       expect(volumes[0].vaults.map((v) => v.directory).toList(), ['Photos']);
+      expect(volumes[0].syncedVaults, ['Synced']);
+      expect(volumes[0].folderNames, ['Photos', 'Synced']);
       expect(volumes[1].writable, isTrue);
       expect(volumes[1].vaults, isEmpty);
       expect(volumes[2].writable, isFalse);

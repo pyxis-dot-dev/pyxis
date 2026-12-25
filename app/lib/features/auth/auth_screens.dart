@@ -8,6 +8,7 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/settings/recovery_dialogs.dart';
 import 'package:pyxis/features/auth/pyxis_os_screens.dart';
+import 'package:pyxis/features/container/synced_vault.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Start screen: Desktop vault/folder picker + Remembered last vault, or
@@ -718,6 +719,8 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
   bool _obscure = true;
   String _algorithm = 'xchacha20poly1305';
   late String _strength;
+  bool _synced = false;
+  bool _hideUsed = true;
   String? _localError;
 
   @override
@@ -753,6 +756,8 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
       password: pass,
       algorithm: _algorithm,
       strength: _strength,
+      synced: _synced,
+      hideUsed: _hideUsed,
     );
     if (ok && mounted) {
       _passwordCtrl.clear();
@@ -853,6 +858,31 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                   enabled: !c.busy,
                   onChanged: (v) => setState(() => _strength = v),
                 ),
+                // pyxisOS can't open these vaults yet.
+                if (!isPyxisOs) ...[
+                  const SizedBox(height: 8),
+                  CheckboxListTile(
+                    key: const Key('create-synced'),
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: _synced,
+                    onChanged: c.busy
+                        ? null
+                        : (v) => setState(() => _synced = v ?? false),
+                    title: const Text('For a synced folder'),
+                    subtitle: const Text(
+                      kSyncedVaultHelp,
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  if (_synced)
+                    HideUsedTile(
+                      value: _hideUsed,
+                      onChanged: c.busy
+                          ? null
+                          : (v) => setState(() => _hideUsed = v),
+                    ),
+                ],
                 const SizedBox(height: 16),
                 ListenableBuilder(
                   listenable: c,

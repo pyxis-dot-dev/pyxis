@@ -242,6 +242,7 @@ impl AppService {
         self.check_vault_location(&dir)?;
         self.release_if_already_open(&dir);
         let (lock, header) = store::open_exclusive(&dir).map_err(AppError::of)?;
+        self.check_layout(&header)?;
         let (new_header, key) = vault::reset_password_with_recovery_key(
             &header,
             &rec,

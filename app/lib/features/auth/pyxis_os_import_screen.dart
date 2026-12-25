@@ -157,7 +157,7 @@ class _PyxisOsImportScreenState extends State<PyxisOsImportScreen> {
 
   bool _targetHasFolder(PyxisOsVolume volume, String name) {
     final lower = name.toLowerCase();
-    return volume.vaults.any((v) => v.directory.toLowerCase() == lower);
+    return volume.folderNames.any((v) => v.toLowerCase() == lower);
   }
 
   PyxisOsVolume get _selectedTarget => widget.targets.firstWhere(

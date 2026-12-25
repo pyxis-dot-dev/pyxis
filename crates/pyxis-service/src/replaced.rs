@@ -11,7 +11,7 @@ use crate::platform::{Feature, MAX_VAULT_NAME_CHARS, Platform};
 use crate::{AppService, Session, guard};
 use pyxis_core::container::ContainerError;
 use pyxis_core::problem::Problem;
-use pyxis_core::vault::Header;
+use pyxis_core::vault::{EntryId, Header};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -25,6 +25,12 @@ impl Session {
     /// Is `vault.pxc` on the disk still the version that is open here?
     pub fn check_container_file(&self) -> Result<(), AppError> {
         self.with_container_res(|c| c.check_file())
+    }
+
+    /// Are the vault's files, and the ones with the data of this entry, still
+    /// where they were saved?
+    pub fn check_saved(&self, id: &EntryId) -> Result<(), AppError> {
+        self.with_container_res(|c| c.check_saved(id))
     }
 
     /// A container error for the page. A replaced file is also announced,

@@ -285,8 +285,8 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
 
   void _seedExistingFor(PyxisOsVolume volume) {
     final set = _existingLowerByUuid.putIfAbsent(volume.uuid, () => <String>{});
-    for (final vault in volume.vaults) {
-      set.add(vault.directory.trim().toLowerCase());
+    for (final folder in volume.folderNames) {
+      set.add(folder.trim().toLowerCase());
     }
     if (volume.uuid == widget.source.uuid) {
       set.add(widget.source.directory.trim().toLowerCase());

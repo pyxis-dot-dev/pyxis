@@ -127,7 +127,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final pass = await _promptPassword(
       title: hadExisting ? 'Rotate recovery key' : 'Generate recovery key',
       message: hadExisting
-          ? 'This creates a brand-new 256-bit recovery key and replaces the existing recovery slot in the current vault header. If you also want to invalidate old backup headers, run Rekey afterward.'
+          ? 'This creates a brand-new 256-bit recovery key and replaces the existing recovery slot in the current vault header. If you also want to invalidate old backup headers, $_newMasterKey afterward.'
           : 'This creates a one-time 256-bit recovery key that can unlock this vault if you forget your password or lose your keyfile. Keep it physically secure and separate from your vault.',
       confirmLabel: hadExisting ? 'Rotate key' : 'Generate key',
     );
@@ -170,7 +170,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final pass = await _promptPassword(
       title: 'Remove recovery key',
       message:
-          'This removes the recovery key slot from the current vault header. Note: removing the slot does not invalidate older backup copies of vault.pxh — run Rekey if your recovery key may have been exposed.',
+          'This removes the recovery key slot from the current vault header. Note: removing the slot does not invalidate older backup copies of vault.pxh — $_newMasterKey if your recovery key may have been exposed.',
       confirmLabel: 'Remove recovery key',
     );
     if (pass == null || !mounted) return;
@@ -185,7 +185,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (mounted) {
         setState(
           () => _message =
-              'Recovery key removed from this vault header. Run Rekey if you need to revoke older backup headers.',
+              'Recovery key removed from this vault header. If you need to revoke older backup headers, $_newMasterKey.',
         );
       }
     } catch (e) {
@@ -346,6 +346,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  /// A vault for a synced folder can't get a new master key yet.
+  bool get _canRekey => widget.app.vaultInfo?.features.rekey ?? true;
+
+  /// What makes old copies of the vault header useless.
+  String get _newMasterKey => _canRekey
+      ? 'run Rekey'
+      : 'recover the vault into a new one (Vault Info & Maintenance)';
+
   Future<void> _runStandaloneRekey() async {
     final ctrl = TextEditingController();
     final ok = await showDialog<bool>(
@@ -472,6 +480,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final readOnly = app.vaultInfo?.readOnly ?? false;
     final qs = app.quickStatus;
     final sizeHint = rekeySizeHint(_vaultSize);
+    final canRekey = _canRekey;
 
     return Scaffold(
       appBar: AppBar(
@@ -897,16 +906,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       onChanged: (v) => setState(() => _strength = v),
                     ),
                     const SizedBox(height: 8),
-                    CheckboxListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: _alsoRekey,
-                      onChanged: (v) => setState(() => _alsoRekey = v ?? false),
-                      title: const Text('Also replace master key (Rekey)'),
-                      subtitle: const Text(
-                        kRekeyOptionHelp,
-                        style: TextStyle(fontSize: 12),
+                    if (canRekey)
+                      CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        value: _alsoRekey,
+                        onChanged: (v) => setState(() => _alsoRekey = v ?? false),
+                        title: const Text('Also replace master key (Rekey)'),
+                        subtitle: const Text(
+                          kRekeyOptionHelp,
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      )
+                    else
+                      Text(
+                        "A vault for a synced folder can't get a new master "
+                        'key yet. If someone may have the old password and '
+                        'an old copy of this vault, $_newMasterKey.',
+                        style: TextStyle(color: p.muted, fontSize: 13),
                       ),
-                    ),
                     const SizedBox(height: 10),
                     FilledButton(
                       onPressed: _busy ? null : _submitChangePassword,
@@ -943,7 +960,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     const SizedBox(height: 6),
                     Text(
                       'Optional 256-bit offline recovery key that unlocks this vault if you forget your password or lose your keyfile. '
-                      'It is shown once and never saved by Pyxis. Removing a recovery key updates the current header; run Rekey if a printed key may have been exposed and old backups exist.',
+                      'It is shown once and never saved by Pyxis. Removing a recovery key updates the current header; $_newMasterKey if a printed key may have been exposed and old backups exist.',
                       style: TextStyle(color: p.muted, fontSize: 12.5),
                     ),
                     const SizedBox(height: 12),
@@ -1066,34 +1083,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
             ),
-            const SizedBox(height: 14),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Replace vault master key (Rekey)',
-                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      sizeHint.text,
-                      style: TextStyle(
-                        color: sizeHint.short ? p.warning : p.muted,
-                        fontSize: 13,
+            if (canRekey) ...[
+              const SizedBox(height: 14),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Replace vault master key (Rekey)',
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                       ),
-                    ),
-                    const SizedBox(height: 10),
-                    OutlinedButton(
-                      onPressed: _busy ? null : _runStandaloneRekey,
-                      child: const Text('Rekey vault…'),
-                    ),
-                  ],
+                      const SizedBox(height: 6),
+                      Text(
+                        sizeHint.text,
+                        style: TextStyle(
+                          color: sizeHint.short ? p.warning : p.muted,
+                          fontSize: 13,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      OutlinedButton(
+                        onPressed: _busy ? null : _runStandaloneRekey,
+                        child: const Text('Rekey vault…'),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ),
+            ],
           ],
 
           // About & Diagnostics
