@@ -31,6 +31,8 @@ jni = "0.21"
 
 [dev-dependencies]
 tempfile = "3"
+# Synthetic disc images for the stream tests (workspace crate, tests only).
+pyxis-disc = { path = "../pyxis-disc", features = ["testkit"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

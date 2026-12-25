@@ -14,11 +14,34 @@ import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/player/video_hud_widgets.dart';
 import 'package:pyxis/features/player/video_player_panels.dart';
 import 'package:pyxis/features/player/video_seek_bar.dart';
+import 'package:pyxis/media/media_session.dart';
 import 'package:pyxis/media/video_controller.dart';
 import 'package:pyxis/media/video_playlist.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
 enum _Panel { none, playlist, settings, shortcuts }
+
+/// The open disc image a [VideoPlayerScreen] plays from, straight out of the
+/// `.iso` entry (nothing is extracted).
+class DiscVideoSource {
+  const DiscVideoSource({
+    required this.entryId,
+    required this.token,
+    required this.videos,
+  });
+
+  /// The vault entry of the disc image.
+  final String entryId;
+  final String token;
+
+  /// What the player can move between. `id` is not a vault id here but the
+  /// item on the disc: a member index (`12`) or a DVD title (`t0`).
+  final List<FfiEntryInfo> videos;
+
+  /// The name that tells the player what [video] is: titles are VOB data.
+  String fileNameOf(FfiEntryInfo video) =>
+      video.id.startsWith('t') ? 'title.vob' : video.name;
+}
 
 /// Encrypted video player backed by `PyxisVideoController` (`media_kit` with
 /// in-memory `mpv_stream_cb_add_ro` decryption).
@@ -36,9 +59,22 @@ class VideoPlayerScreen extends StatefulWidget {
     this.videos,
     this.initialIndex,
     this.onExportEntry,
-  });
+  }) : disc = null;
+
+  /// Plays videos of an open disc image. They are not vault entries, so
+  /// there are no stored thumbnails, and nothing to export.
+  VideoPlayerScreen.disc({
+    super.key,
+    required this.app,
+    required DiscVideoSource source,
+    required int this.initialIndex,
+  }) : disc = source,
+       videos = source.videos,
+       entry = source.videos[initialIndex],
+       onExportEntry = null;
 
   final PyxisAppController app;
+  final DiscVideoSource? disc;
   final FfiEntryInfo entry;
   final List<FfiEntryInfo>? videos;
   final int? initialIndex;
@@ -111,6 +147,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   bool get _playing => _video?.isPlaying ?? false;
   bool get _hasPlaylist => _videos.length > 1;
   bool get _reducedMotion => widget.app.reducedMotion;
+
+  /// Where stored thumbnails come from; videos on a disc image have none.
+  MediaSession? get _thumbMedia =>
+      widget.disc == null ? widget.app.mediaSession : null;
   double get _zoomScale => _zoom.value.getMaxScaleOnAxis();
 
   @override
@@ -164,13 +204,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         _ended = false;
       });
     }
-    final resume = video.resumePointFor(target.id);
+    final disc = widget.disc;
+    final key = disc == null ? target.id : '${disc.entryId}/${target.id}';
+    final resume = video.resumePointFor(key);
     try {
       await video.openEntry(
-        target.id,
-        fileName: target.name,
+        key,
+        fileName: disc?.fileNameOf(target) ?? target.name,
         autoPlay: true,
         startAt: resume,
+        discPath: disc == null ? null : '${disc.token}/${target.id}',
       );
     } catch (e) {
       if (mounted && seq == _openSeq) {
@@ -186,7 +229,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       );
     }
     try {
-      final problem = await widget.app.backend.videoProblem(target.id);
+      final problem = await widget.app.backend.videoProblem(
+        disc?.entryId ?? target.id,
+      );
       if (problem != null && mounted && seq == _openSeq) {
         setState(() => _problemNote = _describeProblem(problem));
       }
@@ -196,6 +241,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   String _describeProblem(String code) => switch (code) {
     'damaged' => 'This video failed its integrity check and cannot be played.',
     'unsupported' => 'This file type is not a supported video format.',
+    'copy-protected' =>
+      'This DVD video is copy-protected (CSS). Pyxis cannot play it.',
     'invalid-avi' => 'This .avi file has an invalid or unsupported header and cannot be played safely.',
     _ => 'Video playback reported an error ($code).',
   };
@@ -920,7 +967,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     bool isActive,
     VideoController? vc,
   ) {
-    final media = widget.app.mediaSession;
+    final media = _thumbMedia;
     final Widget content;
     if (isActive && vc != null) {
       content = Listener(
@@ -1070,7 +1117,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
               ],
             ),
           ),
-          if (video != null)
+          if (video != null && widget.disc == null)
             IconButton(
               icon: _capturingThumb
                   ? const SizedBox(
@@ -1342,7 +1389,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       _Panel.playlist => VideoPlaylistPanel(
         videos: _videos,
         playlist: _playlist,
-        media: widget.app.mediaSession,
+        media: _thumbMedia,
         thumbVersion: widget.app.thumbVersion,
         onSelect: (i) {
           _goToIndex(i);
@@ -1599,7 +1646,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                       bottom: bottomPad + 112,
                       child: VideoUpNextCard(
                         entry: _videos[upNext],
-                        media: widget.app.mediaSession,
+                        media: _thumbMedia,
                         thumbVersion: widget.app.thumbVersion(
                           _videos[upNext].id,
                         ),

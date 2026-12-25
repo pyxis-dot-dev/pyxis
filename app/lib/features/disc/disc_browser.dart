@@ -10,14 +10,16 @@ import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/progress_panel.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
+import 'package:pyxis/features/player/video_player_screen.dart';
 import 'package:pyxis/features/viewer/markdown_preview.dart';
 import 'package:pyxis/features/viewer/pdf_viewer.dart';
 
 /// Browses a disc image (`.iso`) stored in the vault, read-only.
 ///
-/// Members are decrypted into RAM only when opened, and only pictures, text
-/// and PDFs open here. Everything else is copied into the vault first
-/// ("Extract to vault"), where it is ordinary vault ciphertext. There is no
+/// Members are decrypted into RAM only when opened. Pictures, text, PDFs and
+/// videos open here, and a DVD-Video disc plays by title. Everything else is
+/// copied into the vault first ("Extract to vault"), where it is ordinary
+/// vault ciphertext. There is no
 /// export from this screen, on any platform (`LAW-03.5`), and the disc
 /// handle dies on close and on Lock.
 class DiscBrowserScreen extends StatefulWidget {
@@ -247,9 +249,137 @@ class _DiscBrowserScreenState extends State<DiscBrowserScreen>
             ),
           ),
         );
+      case 'video':
+        final videos = [
+          for (final v in _stack.last.children)
+            if (v.kind == 'video' && v.problem == null) v,
+        ];
+        _play([
+          for (final v in videos)
+            FfiEntryInfo(
+              id: '${v.index}',
+              name: v.name,
+              size: v.size,
+              kind: 'video',
+              tags: const [],
+            ),
+        ], videos.indexOf(m));
       default:
         _snack('Extract "${m.name}" to the vault to open it.');
     }
+  }
+
+  /// Opens the player on [videos] of this disc (see [DiscVideoSource]).
+  void _play(List<FfiEntryInfo> videos, int index) {
+    final tok = _token;
+    if (tok == null) return;
+    app.autoLock.recordActivity();
+    if (app.audio.isPlaying) unawaited(app.audio.pause());
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => VideoPlayerScreen.disc(
+            app: app,
+            source: DiscVideoSource(
+              entryId: widget.entry.id,
+              token: tok,
+              videos: videos,
+            ),
+            initialIndex: index,
+          ),
+        ),
+      ),
+    );
+  }
+
+  static String _titleLabel(int i, FfiDvdTitle t) =>
+      'Title ${i + 1} · ${formatDuration(Duration(seconds: t.seconds))}';
+
+  void _playTitle(FfiDiscDvd dvd, int index) => _play([
+    for (final (i, t) in dvd.titles.indexed)
+      FfiEntryInfo(
+        id: 't$i',
+        name: _titleLabel(i, t),
+        size: t.bytes,
+        kind: 'video',
+        tags: const [],
+      ),
+  ], index);
+
+  /// Plays the DVD's longest title (the film), or any title from the menu.
+  Widget _buildDvdBar(PyxisPalette p, FfiDiscDvd dvd) {
+    var main = 0;
+    for (final (i, t) in dvd.titles.indexed) {
+      if (t.seconds > dvd.titles[main].seconds) main = i;
+    }
+    final film = dvd.titles[main];
+    return Container(
+      key: const Key('disc-dvd'),
+      margin: const EdgeInsets.fromLTRB(14, 10, 14, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: p.panel2,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.line),
+      ),
+      child: Row(
+        children: [
+          PyxisIcon(
+            'film',
+            size: 22,
+            color: dvd.copyProtected ? p.muted : p.accent,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'DVD video',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                Text(
+                  dvd.copyProtected
+                      ? 'This DVD is copy-protected (CSS), so Pyxis cannot '
+                            'play it.'
+                      : [
+                          formatDuration(Duration(seconds: film.seconds)),
+                          if (film.chapters > 1)
+                            plural(film.chapters, 'chapter'),
+                          if (dvd.titles.length > 1)
+                            plural(dvd.titles.length, 'title'),
+                        ].join(' · '),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: dvd.copyProtected ? p.warning : p.muted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (!dvd.copyProtected) ...[
+            if (dvd.titles.length > 1)
+              PopupMenuButton<int>(
+                key: const Key('disc-dvd-titles'),
+                icon: const PyxisIcon('list-video', size: 19),
+                tooltip: 'Titles',
+                onSelected: (i) => _playTitle(dvd, i),
+                itemBuilder: (_) => [
+                  for (final (i, t) in dvd.titles.indexed)
+                    PopupMenuItem(value: i, child: Text(_titleLabel(i, t))),
+                ],
+              ),
+            const SizedBox(width: 4),
+            FilledButton.icon(
+              key: const Key('disc-dvd-play'),
+              icon: PyxisIcon('play', size: 16, color: p.onAccent),
+              label: const Text('Play'),
+              onPressed: () => _playTitle(dvd, main),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   void _toggle(FfiDiscMember m) {
@@ -372,6 +502,7 @@ class _DiscBrowserScreenState extends State<DiscBrowserScreen>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (info.dvd case final dvd?) _buildDvdBar(p, dvd),
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 4),
           child: Wrap(

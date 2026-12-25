@@ -1047,6 +1047,9 @@ class FakePyxisBackend implements PyxisBackend {
   FfiDiscExtractRequest? lastDiscExtractRequest;
   final List<int> discFoldersListed = [];
   bool discOpen = false;
+
+  /// Set to make the fake disc a DVD.
+  FfiDiscDvd? discDvd;
   Uint8List? lastDiscImageBytes;
 
   static FfiDiscMember _discMember(
@@ -1069,7 +1072,7 @@ class FakePyxisBackend implements PyxisBackend {
   );
 
   /// root(0): docs/(1) [readme.md(3)], photo.jpg(2), manual.pdf(4),
-  /// movie.mp4(5), bad name(6, refused).
+  /// movie.mp4(5), bad name(6, refused), backup.zip(7).
   final Map<int, FfiDiscFolder> fakeDiscFolders = {
     0: FfiDiscFolder(
       index: 0,
@@ -1079,6 +1082,7 @@ class FakePyxisBackend implements PyxisBackend {
         _discMember(1, 'docs', 'folder', childCount: 1),
         _discMember(4, 'manual.pdf', 'pdf', size: 4096),
         _discMember(5, 'movie.mp4', 'video', size: 1 << 20),
+        _discMember(7, 'backup.zip', 'archive', size: 100),
         _discMember(2, 'photo.jpg', 'image', size: 2048),
         _discMember(6, 'CON', 'file', size: 10, problem: 'Unsafe name.'),
       ],
@@ -1127,6 +1131,7 @@ class FakePyxisBackend implements PyxisBackend {
         outOfRange: 0,
         unsupported: 0,
       ),
+      dvd: discDvd,
       root: fakeDiscFolders[0]!,
     );
   }

@@ -2187,6 +2187,7 @@ dependencies = [
  "flutter_rust_bridge",
  "jni",
  "pyxis-core",
+ "pyxis-disc",
  "pyxis-service",
  "rfd",
  "serde",

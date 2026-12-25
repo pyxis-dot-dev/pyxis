@@ -20,10 +20,10 @@ use proptest::prelude::*;
 use proptest::test_runner::Config;
 use pyxis_core::ops::FOLDER_MARKER;
 use pyxis_core::vault::clean_entry_path;
-use pyxis_disc::testkit::{IsoBuilder, ROOT};
+use pyxis_disc::testkit::{DvdCell, IsoBuilder, ROOT, dvd_title_set};
 use pyxis_disc::{
-    DiscError, DiscLimits, EntryKind, MAX_CLAIM_RATIO, MAX_DISC_DEPTH, MemSource, MemberReader,
-    SECTOR_SIZE, inspect,
+    DiscError, DiscLimits, EntryKind, MAX_CLAIM_RATIO, MAX_DISC_DEPTH, MAX_DVD_TITLES, MemSource,
+    MemberReader, SECTOR_SIZE, dvd_video, inspect, open_title,
 };
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -671,6 +671,79 @@ proptest! {
             // The parser itself never reads past the image.
             Err(DiscError::Io(e)) => prop_assert!(false, "read outside the image: {}", e),
             Err(_) => {}
+        }
+    }
+}
+
+/// A synthetic DVD title set with 32-bit fields and bytes of its tables
+/// (`true`) or its video data (`false`) overwritten.
+fn dvd_like() -> impl Strategy<Value = Vec<u8>> {
+    let cell = (0u32..10_000_000, 1u32..6, 1u32..4).prop_map(|(start, units, angles)| DvdCell {
+        start,
+        units,
+        angles,
+    });
+    let title = proptest::collection::vec(cell, 1..5);
+    let damage = (
+        any::<bool>(),
+        any::<prop::sample::Index>(),
+        prop_oneof![
+            (0u32..64).prop_map(|v| v.to_be_bytes().to_vec()),
+            any::<u32>().prop_map(|v| v.to_be_bytes().to_vec()),
+            any::<u8>().prop_map(|v| vec![v]),
+        ],
+    );
+    (
+        proptest::collection::vec(title, 1..4),
+        proptest::collection::vec(damage, 0..8),
+        any::<bool>(),
+    )
+        .prop_map(|(titles, damage, scrambled)| {
+            let (mut ifo, mut vob) = dvd_title_set(&titles, scrambled);
+            for (in_tables, at, value) in damage {
+                let target = if in_tables { &mut ifo } else { &mut vob };
+                // Most of a table sector is padding: aim at its first bytes.
+                let at = at.index(target.len());
+                let at = if in_tables {
+                    at - at % SECTOR_SIZE + at % 512
+                } else {
+                    at
+                };
+                for (dst, v) in target[at..].iter_mut().zip(value) {
+                    *dst = v;
+                }
+            }
+            let mut b = IsoBuilder::new("law14dvd");
+            b.file("VIDEO_TS/VTS_01_0.IFO", &ifo);
+            for (i, part) in vob.chunks(20 * SECTOR_SIZE).enumerate().take(9) {
+                b.file(&format!("VIDEO_TS/VTS_01_{}.VOB", i + 1), part);
+            }
+            b.build().bytes
+        })
+}
+
+proptest! {
+    #![proptest_config(config(256))]
+
+    /// The DVD title tables (`pyxis_disc::dvd_video`, `open_title`) never
+    /// panic on lying offsets, counts, sector ranges or angle links. A title
+    /// they accept reads back in full from inside the image, never longer
+    /// than it said, and its claimed size is bounded.
+    #[test]
+    fn law14_dvd_tables_never_panic(image in dvd_like()) {
+        let img = inspect(&mut MemSource(&image[..]), &DiscLimits::default()).unwrap();
+        // `MemSource` fails any read outside the image, so `Err` is a bug.
+        let Some(dvd) = dvd_video(&mut MemSource(&image[..]), &img).unwrap() else {
+            return Ok(());
+        };
+        prop_assert!(!dvd.titles.is_empty() && dvd.titles.len() <= MAX_DVD_TITLES);
+        for title in &dvd.titles {
+            prop_assert!(title.bytes <= image.len() as u64 * MAX_CLAIM_RATIO);
+            let mut r = open_title(MemSource(&image[..]), title).unwrap();
+            prop_assert!(!r.is_empty() && r.len() <= title.bytes);
+            let mut data = Vec::new();
+            r.read_to_end(&mut data).unwrap();
+            prop_assert_eq!(data.len() as u64, r.len());
         }
     }
 }

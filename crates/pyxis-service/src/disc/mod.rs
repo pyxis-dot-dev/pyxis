@@ -14,9 +14,11 @@
 
 mod extract;
 pub mod source;
+mod video;
 
 pub use self::extract::{DiscExtractRequest, DiscExtractResult};
 pub use self::source::VaultSectorSource;
+pub use self::video::{DiscDvd, DiscDvdTitle, DiscVideoItem, DiscVideoStream};
 
 use crate::archive::guard::{MAX_ARCHIVE_DEPTH, display_name, sanitize_member_path};
 use crate::archive::progress::ByteProgress;
@@ -27,7 +29,8 @@ use pyxis_core::problem::Problem;
 use pyxis_core::store;
 use pyxis_core::vault::EntryId;
 use pyxis_disc::{
-    DiscError, DiscImage, DiscLimits, EntryKind, MemberReader, Skipped, Tree, inspect,
+    DiscError, DiscImage, DiscLimits, DvdVideo, EntryKind, MemberReader, Skipped, Tree, dvd_video,
+    inspect,
 };
 use serde::Serialize;
 use std::io::{self, Read};
@@ -72,6 +75,7 @@ pub struct ActiveDisc {
     pub(crate) entry_id: EntryId,
     pub(crate) size: u64,
     pub(crate) image: DiscImage,
+    pub(crate) dvd: Option<DvdVideo>,
     /// Children of every folder, folders first, then by name.
     children: Vec<Vec<usize>>,
 }
@@ -96,7 +100,13 @@ impl Drop for ActiveDisc {
 }
 
 impl ActiveDisc {
-    fn new(token: Zeroizing<String>, entry_id: EntryId, size: u64, image: DiscImage) -> Self {
+    fn new(
+        token: Zeroizing<String>,
+        entry_id: EntryId,
+        size: u64,
+        image: DiscImage,
+        dvd: Option<DvdVideo>,
+    ) -> Self {
         let mut children = vec![Vec::new(); image.entries.len()];
         for (i, e) in image.entries.iter().enumerate().skip(1) {
             children[e.parent].push(i);
@@ -114,6 +124,7 @@ impl ActiveDisc {
             entry_id,
             size,
             image,
+            dvd,
             children,
         }
     }
@@ -245,6 +256,8 @@ pub struct DiscInfo {
     pub total_bytes: u64,
     pub image_bytes: u64,
     pub skipped: DiscSkipped,
+    /// The disc's DVD-Video titles, if it is one.
+    pub dvd: Option<DiscDvd>,
     pub root: DiscFolder,
 }
 
@@ -347,7 +360,14 @@ impl AppService {
             Arc::new(AtomicU64::new(0)),
         );
         let mut src = VaultSectorSource::new(reader);
-        let image = match catch_unwind(AssertUnwindSafe(|| inspect(&mut src, &limits))) {
+        let parsed = catch_unwind(AssertUnwindSafe(|| {
+            let image = inspect(&mut src, &limits)?;
+            // Unreadable DVD tables only cost the title list: the files can
+            // still be browsed, and reading a damaged one reports it.
+            let dvd = dvd_video(&mut src, &image).unwrap_or(None);
+            Ok((image, dvd))
+        }));
+        let (image, dvd) = match parsed {
             Ok(res) => res.map_err(disc_error)?,
             Err(_) => {
                 return Err(AppError::with(
@@ -358,7 +378,7 @@ impl AppService {
         };
 
         let token = new_token()?;
-        let disc = Arc::new(ActiveDisc::new(token.clone(), id, size, image));
+        let disc = Arc::new(ActiveDisc::new(token.clone(), id, size, image, dvd));
         let info = disc_info(&disc, &token, &entry_id);
         {
             let mut slot = crate::guard(&session.active_disc);
@@ -576,6 +596,7 @@ fn disc_info(disc: &ActiveDisc, token: &str, entry_id: &str) -> DiscInfo {
         total_bytes: img.claimed_bytes,
         image_bytes: img.image_bytes,
         skipped: img.skipped.into(),
+        dvd: disc.dvd.as_ref().map(Into::into),
         root: folder(disc, 0).unwrap_or(DiscFolder {
             index: 0,
             parent: None,

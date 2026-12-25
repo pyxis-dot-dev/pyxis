@@ -544,6 +544,28 @@ class FfiDiscBootEntry {
           emulation == other.emulation;
 }
 
+class FfiDiscDvd {
+  /// In disc order; never empty. Title `n` plays as
+  /// `pyxis://disc/<token>/t<n>`, counted from 0.
+  final List<FfiDvdTitle> titles;
+
+  /// CSS-scrambled: the titles cannot be played.
+  final bool copyProtected;
+
+  const FfiDiscDvd({required this.titles, required this.copyProtected});
+
+  @override
+  int get hashCode => titles.hashCode ^ copyProtected.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDiscDvd &&
+          runtimeType == other.runtimeType &&
+          titles == other.titles &&
+          copyProtected == other.copyProtected;
+}
+
 /// Request to extract from the open disc. Holds the disc token, so no
 /// `Debug` (`LAW-07.1`).
 class FfiDiscExtractRequest {
@@ -680,6 +702,9 @@ class FfiDiscInfo {
   final BigInt totalBytes;
   final BigInt imageBytes;
   final FfiDiscSkipped skipped;
+
+  /// The disc's DVD-Video titles, if it is one.
+  final FfiDiscDvd? dvd;
   final FfiDiscFolder root;
 
   const FfiDiscInfo({
@@ -702,6 +727,7 @@ class FfiDiscInfo {
     required this.totalBytes,
     required this.imageBytes,
     required this.skipped,
+    this.dvd,
     required this.root,
   });
 
@@ -726,6 +752,7 @@ class FfiDiscInfo {
       totalBytes.hashCode ^
       imageBytes.hashCode ^
       skipped.hashCode ^
+      dvd.hashCode ^
       root.hashCode;
 
   @override
@@ -752,6 +779,7 @@ class FfiDiscInfo {
           totalBytes == other.totalBytes &&
           imageBytes == other.imageBytes &&
           skipped == other.skipped &&
+          dvd == other.dvd &&
           root == other.root;
 }
 
@@ -856,6 +884,31 @@ class FfiDiscSkipped {
           tooDeep == other.tooDeep &&
           outOfRange == other.outOfRange &&
           unsupported == other.unsupported;
+}
+
+/// One title (a film, an episode, an extra) of a DVD-Video disc.
+class FfiDvdTitle {
+  final int seconds;
+  final int chapters;
+  final BigInt bytes;
+
+  const FfiDvdTitle({
+    required this.seconds,
+    required this.chapters,
+    required this.bytes,
+  });
+
+  @override
+  int get hashCode => seconds.hashCode ^ chapters.hashCode ^ bytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDvdTitle &&
+          runtimeType == other.runtimeType &&
+          seconds == other.seconds &&
+          chapters == other.chapters &&
+          bytes == other.bytes;
 }
 
 class FfiEntryInfo {

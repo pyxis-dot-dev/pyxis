@@ -1,5 +1,6 @@
 //! `Read + Seek` over one file's extents, straight from the sector source.
 
+use crate::dvd::shift_timestamps;
 use crate::{DiscEntry, DiscError, EntryKind, Extent, SECTOR_SIZE, SectorSource};
 use std::io::{self, Read, Seek, SeekFrom};
 use zeroize::Zeroizing;
@@ -8,10 +9,13 @@ use zeroize::Zeroizing;
 const BUF_SECTORS: usize = 32;
 
 /// Reads one file of an image. Decrypted bytes live only in a 64 KiB
-/// `Zeroizing` buffer; nothing is copied anywhere else.
+/// `Zeroizing` buffer; nothing is copied anywhere else. [`crate::open_title`]
+/// returns one over the sectors of a DVD title.
 pub struct MemberReader<S: SectorSource> {
     src: S,
     extents: Vec<Extent>,
+    /// Timestamp shift of each extent (DVD titles), or empty for a file.
+    shifts: Vec<u64>,
     /// Member offset where each extent starts.
     starts: Vec<u64>,
     size: u64,
@@ -33,10 +37,24 @@ impl<S: SectorSource> MemberReader<S> {
         if entry.zisofs {
             return Err(DiscError::Unsupported("zisofs-compressed files"));
         }
+        let reader = Self::from_extents(src, entry.extents.clone(), Vec::new())?;
+        if reader.size != entry.size {
+            return Err(DiscError::Malformed("file size"));
+        }
+        Ok(reader)
+    }
+
+    /// Reads `extents` one after the other. `shifts` is empty, or says for
+    /// each extent how far to move the timestamps of the DVD packs in it.
+    pub(crate) fn from_extents(
+        src: S,
+        extents: Vec<Extent>,
+        shifts: Vec<u64>,
+    ) -> Result<Self, DiscError> {
         let sectors = src.sector_count();
-        let mut starts = Vec::with_capacity(entry.extents.len());
+        let mut starts = Vec::with_capacity(extents.len());
         let mut at = 0u64;
-        for e in &entry.extents {
+        for e in &extents {
             let end = e.lba.checked_add(e.len.div_ceil(SECTOR_SIZE as u64));
             if e.len == 0 || end.is_none_or(|end| end > sectors) {
                 return Err(DiscError::Malformed("file extent outside the image"));
@@ -46,12 +64,10 @@ impl<S: SectorSource> MemberReader<S> {
                 .checked_add(e.len)
                 .ok_or(DiscError::Malformed("file size"))?;
         }
-        if at != entry.size {
-            return Err(DiscError::Malformed("file size"));
-        }
         Ok(Self {
             src,
-            extents: entry.extents.clone(),
+            extents,
+            shifts,
             starts,
             size: at,
             pos: 0,
@@ -83,6 +99,11 @@ impl<S: SectorSource> MemberReader<S> {
         self.buf_len = 0;
         self.src
             .read_sectors(e.lba + first, &mut self.buf[..count * SECTOR_SIZE])?;
+        if let Some(&shift) = self.shifts.get(i).filter(|&&s| s != 0) {
+            for sector in self.buf.as_chunks_mut::<SECTOR_SIZE>().0[..count].iter_mut() {
+                shift_timestamps(sector, shift);
+            }
+        }
         self.buf_start = self.starts[i] + sector_bytes;
         self.buf_len = left_in_extent.min((count * SECTOR_SIZE) as u64) as usize;
         Ok(())

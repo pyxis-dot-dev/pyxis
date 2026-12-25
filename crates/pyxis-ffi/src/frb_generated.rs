@@ -5910,6 +5910,18 @@ impl SseDecode for crate::dto::FfiDiscBootEntry {
     }
 }
 
+impl SseDecode for crate::dto::FfiDiscDvd {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_titles = <Vec<crate::dto::FfiDvdTitle>>::sse_decode(deserializer);
+        let mut var_copyProtected = <bool>::sse_decode(deserializer);
+        return crate::dto::FfiDiscDvd {
+            titles: var_titles,
+            copy_protected: var_copyProtected,
+        };
+    }
+}
+
 impl SseDecode for crate::dto::FfiDiscExtractRequest {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -5988,6 +6000,7 @@ impl SseDecode for crate::dto::FfiDiscInfo {
         let mut var_totalBytes = <u64>::sse_decode(deserializer);
         let mut var_imageBytes = <u64>::sse_decode(deserializer);
         let mut var_skipped = <crate::dto::FfiDiscSkipped>::sse_decode(deserializer);
+        let mut var_dvd = <Option<crate::dto::FfiDiscDvd>>::sse_decode(deserializer);
         let mut var_root = <crate::dto::FfiDiscFolder>::sse_decode(deserializer);
         return crate::dto::FfiDiscInfo {
             token: var_token,
@@ -6009,6 +6022,7 @@ impl SseDecode for crate::dto::FfiDiscInfo {
             total_bytes: var_totalBytes,
             image_bytes: var_imageBytes,
             skipped: var_skipped,
+            dvd: var_dvd,
             root: var_root,
         };
     }
@@ -6058,6 +6072,20 @@ impl SseDecode for crate::dto::FfiDiscSkipped {
             too_deep: var_tooDeep,
             out_of_range: var_outOfRange,
             unsupported: var_unsupported,
+        };
+    }
+}
+
+impl SseDecode for crate::dto::FfiDvdTitle {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_seconds = <u32>::sse_decode(deserializer);
+        let mut var_chapters = <u32>::sse_decode(deserializer);
+        let mut var_bytes = <u64>::sse_decode(deserializer);
+        return crate::dto::FfiDvdTitle {
+            seconds: var_seconds,
+            chapters: var_chapters,
+            bytes: var_bytes,
         };
     }
 }
@@ -7051,6 +7079,18 @@ impl SseDecode for Vec<crate::dto::FfiDiscMember> {
     }
 }
 
+impl SseDecode for Vec<crate::dto::FfiDvdTitle> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::dto::FfiDvdTitle>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::dto::FfiEntryInfo> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -7366,6 +7406,17 @@ impl SseDecode for Option<crate::dto::FfiDeleteReport> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<crate::dto::FfiDeleteReport>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::dto::FfiDiscDvd> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::dto::FfiDiscDvd>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -8228,6 +8279,22 @@ impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiDiscBootEntry>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiDiscDvd {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.titles.into_into_dart().into_dart(),
+            self.copy_protected.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiDiscDvd {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiDiscDvd> for crate::dto::FfiDiscDvd {
+    fn into_into_dart(self) -> crate::dto::FfiDiscDvd {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::dto::FfiDiscExtractRequest {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -8318,6 +8385,7 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FfiDiscInfo {
             self.total_bytes.into_into_dart().into_dart(),
             self.image_bytes.into_into_dart().into_dart(),
             self.skipped.into_into_dart().into_dart(),
+            self.dvd.into_into_dart().into_dart(),
             self.root.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -8370,6 +8438,23 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FfiDiscSkipped {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiDiscSkipped {}
 impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiDiscSkipped> for crate::dto::FfiDiscSkipped {
     fn into_into_dart(self) -> crate::dto::FfiDiscSkipped {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiDvdTitle {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.seconds.into_into_dart().into_dart(),
+            self.chapters.into_into_dart().into_dart(),
+            self.bytes.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiDvdTitle {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiDvdTitle> for crate::dto::FfiDvdTitle {
+    fn into_into_dart(self) -> crate::dto::FfiDvdTitle {
         self
     }
 }
@@ -9702,6 +9787,14 @@ impl SseEncode for crate::dto::FfiDiscBootEntry {
     }
 }
 
+impl SseEncode for crate::dto::FfiDiscDvd {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Vec<crate::dto::FfiDvdTitle>>::sse_encode(self.titles, serializer);
+        <bool>::sse_encode(self.copy_protected, serializer);
+    }
+}
+
 impl SseEncode for crate::dto::FfiDiscExtractRequest {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -9758,6 +9851,7 @@ impl SseEncode for crate::dto::FfiDiscInfo {
         <u64>::sse_encode(self.total_bytes, serializer);
         <u64>::sse_encode(self.image_bytes, serializer);
         <crate::dto::FfiDiscSkipped>::sse_encode(self.skipped, serializer);
+        <Option<crate::dto::FfiDiscDvd>>::sse_encode(self.dvd, serializer);
         <crate::dto::FfiDiscFolder>::sse_encode(self.root, serializer);
     }
 }
@@ -9787,6 +9881,15 @@ impl SseEncode for crate::dto::FfiDiscSkipped {
         <u32>::sse_encode(self.too_deep, serializer);
         <u32>::sse_encode(self.out_of_range, serializer);
         <u32>::sse_encode(self.unsupported, serializer);
+    }
+}
+
+impl SseEncode for crate::dto::FfiDvdTitle {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u32>::sse_encode(self.seconds, serializer);
+        <u32>::sse_encode(self.chapters, serializer);
+        <u64>::sse_encode(self.bytes, serializer);
     }
 }
 
@@ -10429,6 +10532,16 @@ impl SseEncode for Vec<crate::dto::FfiDiscMember> {
     }
 }
 
+impl SseEncode for Vec<crate::dto::FfiDvdTitle> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::dto::FfiDvdTitle>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::dto::FfiEntryInfo> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -10693,6 +10806,16 @@ impl SseEncode for Option<crate::dto::FfiDeleteReport> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::dto::FfiDeleteReport>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::dto::FfiDiscDvd> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::dto::FfiDiscDvd>::sse_encode(value, serializer);
         }
     }
 }

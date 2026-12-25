@@ -1,4 +1,4 @@
-use crate::testkit::{IsoBuilder, ROOT};
+use crate::testkit::{DVD_UNIT_SECTORS, DvdCell, IsoBuilder, ROOT, dvd_title_set};
 use crate::*;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -399,4 +399,165 @@ fn member_reader_rejects_foreign_extents_and_zisofs() {
         Err(DiscError::Unsupported(_))
     ));
     assert!(MemberReader::new(MemSource(&iso.bytes[..]), &img.entries[0]).is_err());
+}
+
+// ---- DVD-Video titles ---------------------------------------------------------
+
+const SECOND: u32 = 90_000;
+
+fn cell(start: u32, units: u32) -> DvdCell {
+    DvdCell {
+        start,
+        units,
+        angles: 1,
+    }
+}
+
+/// A disc with one title set, its VOB data split over `VTS_01_n.VOB` files
+/// of `split` sectors.
+fn dvd(titles: &[Vec<DvdCell>], split: usize, scrambled: bool) -> Vec<u8> {
+    let (ifo, vob) = dvd_title_set(titles, scrambled);
+    let mut b = IsoBuilder::new("film");
+    b.file("AUDIO_TS/EMPTY", b"");
+    b.file("VIDEO_TS/VTS_01_0.IFO", &ifo);
+    for (i, part) in vob.chunks(split * SECTOR_SIZE).enumerate() {
+        // Unrelated data between the parts: they need not be neighbours.
+        b.file(&format!("PAD{i}"), &[0xEE; 3000]);
+        b.file(&format!("VIDEO_TS/VTS_01_{}.VOB", i + 1), part);
+    }
+    b.build().bytes
+}
+
+fn titles_of(image: &[u8]) -> DvdVideo {
+    let img = open(image).unwrap();
+    dvd_video(&mut MemSource(image), &img).unwrap().unwrap()
+}
+
+/// `(cell, angle, unit, pts)` of every video packet of a title.
+fn units(image: &[u8], title: &DvdTitle) -> Vec<(u8, u8, u8, u64)> {
+    let mut r = open_title(MemSource(image), title).unwrap();
+    let mut data = Vec::new();
+    r.read_to_end(&mut data).unwrap();
+    assert_eq!(data.len() as u64, r.len());
+    data.as_chunks::<SECTOR_SIZE>()
+        .0
+        .iter()
+        .filter(|s| s[14..18] == [0, 0, 1, 0xE0])
+        .map(|s| {
+            let pts = u64::from(s[23] >> 1 & 7) << 30
+                | u64::from(s[24]) << 22
+                | u64::from(s[25] >> 1) << 15
+                | u64::from(s[26]) << 7
+                | u64::from(s[27] >> 1);
+            assert_eq!((s[23] & 0xF1, s[25] & 1, s[27] & 1), (0x31, 1, 1));
+            (s[33], s[34], s[35], pts)
+        })
+        .collect()
+}
+
+#[test]
+fn dvd_titles_join_split_vobs_and_keep_continuous_streams_unchanged() {
+    // Title 1: two cells of one recording. Title 2: a short extra.
+    let titles = [vec![cell(SECOND, 6), cell(4 * SECOND, 4)], vec![cell(0, 3)]];
+    let image = dvd(&titles, 7, false);
+    let found = titles_of(&image);
+    assert!(!found.scrambled);
+    let facts: Vec<_> = found
+        .titles
+        .iter()
+        .map(|t| (t.seconds, t.chapters, t.bytes / SECTOR_SIZE as u64))
+        .collect();
+    assert_eq!(facts, [(5, 2, 30), (1, 1, 9)]);
+
+    let (_, vob) = dvd_title_set(&titles, false);
+    let mut r = open_title(MemSource(&image[..]), &found.titles[0]).unwrap();
+    let mut data = Vec::new();
+    r.read_to_end(&mut data).unwrap();
+    assert!(
+        data == vob[..30 * SECTOR_SIZE],
+        "title 1 is the first cells"
+    );
+    r.seek(SeekFrom::Start(29 * SECTOR_SIZE as u64 + 20))
+        .unwrap();
+    let mut tail = Vec::new();
+    r.read_to_end(&mut tail).unwrap();
+    assert!(tail == data[29 * SECTOR_SIZE + 20..]);
+    assert_eq!(units(&image, &found.titles[1])[0].0, 2);
+}
+
+#[test]
+fn dvd_clock_resets_between_cells_become_one_timeline() {
+    // The clock restarts in cell 2 and jumps ahead in cell 3.
+    let titles = [vec![cell(SECOND, 4), cell(0, 3), cell(900 * SECOND, 2)]];
+    let image = dvd(&titles, 1000, false);
+    let title = &titles_of(&image).titles[0];
+    let seen = units(&image, title);
+    let expected: Vec<_> = [(0, 4), (1, 3), (2, 2)]
+        .into_iter()
+        .flat_map(|(c, n)| (0..n).map(move |u| (c, 0, u)))
+        .enumerate()
+        .map(|(i, (c, a, u))| (c, a, u, 90_000 + 45_000 * i as u64 + 3600))
+        .collect();
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn dvd_angle_blocks_play_only_the_first_angle() {
+    let angles = DvdCell {
+        start: 2 * SECOND,
+        units: 3,
+        angles: 3,
+    };
+    let titles = [vec![cell(0, 4), angles, cell(7 * SECOND / 2, 2)]];
+    let image = dvd(&titles, 1000, false);
+    let title = &titles_of(&image).titles[0];
+    let seen: Vec<_> = units(&image, title)
+        .into_iter()
+        .map(|(c, a, u, _)| (c, a, u))
+        .collect();
+    let plain = |c, n| (0..n).map(move |u| (c, 0, u));
+    assert_eq!(
+        seen,
+        plain(0, 4)
+            .chain(plain(1, 3))
+            .chain(plain(2, 2))
+            .collect::<Vec<_>>()
+    );
+    let r = open_title(MemSource(&image[..]), title).unwrap();
+    assert_eq!(r.len(), u64::from(9 * DVD_UNIT_SECTORS) * 2048);
+}
+
+#[test]
+fn scrambled_dvds_are_reported() {
+    let titles = [vec![cell(0, 60)]];
+    assert!(titles_of(&dvd(&titles, 1000, true)).scrambled);
+    assert!(!titles_of(&dvd(&titles, 1000, false)).scrambled);
+    // Only real packs count, not bytes that happen to have the bits set.
+    assert!(!is_scrambled(&[0xFF; 4 * SECTOR_SIZE]));
+}
+
+#[test]
+fn discs_without_usable_titles_are_not_dvds() {
+    let no_dvd = |image: &[u8]| {
+        let img = open(image).unwrap();
+        dvd_video(&mut MemSource(image), &img).unwrap().is_none()
+    };
+    let mut b = IsoBuilder::new("data");
+    b.file("VIDEO_TS/VTS_01_0.IFO", b"not an ifo");
+    b.file("VIDEO_TS/VTS_01_1.VOB", &pattern(5000, 1));
+    assert!(no_dvd(&b.build().bytes));
+
+    // A cell reaching past the VOBs drops the title.
+    let (ifo, vob) = dvd_title_set(&[vec![cell(0, 4)]], false);
+    let mut b = IsoBuilder::new("cut");
+    b.file("VIDEO_TS/VTS_01_0.IFO", &ifo);
+    b.file("VIDEO_TS/VTS_01_1.VOB", &vob[..vob.len() - SECTOR_SIZE]);
+    assert!(no_dvd(&b.build().bytes));
+
+    // The backup table is used when the first one is damaged.
+    let mut b = IsoBuilder::new("bup");
+    b.file("video_ts/vts_01_0.ifo", b"damaged");
+    b.file("video_ts/vts_01_0.bup", &ifo);
+    b.file("video_ts/vts_01_1.vob", &vob);
+    assert_eq!(titles_of(&b.build().bytes).titles.len(), 1);
 }

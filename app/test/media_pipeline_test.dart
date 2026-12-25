@@ -99,6 +99,20 @@ void main() {
     test('demuxerFormatForName, isTransientDecoderError, and buildFallbackVideoUri behave accurately', () {
       expect(PyxisVideoController.demuxerFormatForName('clip.avi'), equals('avi'));
       expect(PyxisVideoController.demuxerFormatForName('RETRO.AVI'), equals('avi'));
+      expect(PyxisVideoController.demuxerFormatForName('VTS_01_1.VOB'), 'mpeg');
+      expect(PyxisVideoController.demuxerFormatForName('00001.m2ts'), 'mpegts');
+      expect(PyxisVideoController.isDvdVideoName('VTS_01_1.VOB'), isTrue);
+      expect(PyxisVideoController.isDvdVideoName('clip.mp4'), isFalse);
+      expect(PyxisVideoController.isDvdVideoName(null), isFalse);
+      // Disc videos stream in RAM or not at all.
+      expect(
+        PyxisVideoController.resolveDiscUri('tok/t0', streamProtocolAttached: true),
+        'pyxis://disc/tok/t0',
+      );
+      expect(
+        PyxisVideoController.resolveDiscUri('tok/t0', streamProtocolAttached: false),
+        isNull,
+      );
       expect(PyxisVideoController.demuxerFormatForName('clip.mp4'), isNull);
       expect(PyxisVideoController.demuxerFormatForName('clip.mkv'), isNull);
       expect(PyxisVideoController.demuxerFormatForName(null), isNull);

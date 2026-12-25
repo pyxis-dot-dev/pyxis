@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
@@ -34,6 +35,7 @@ class PyxisVideoController extends ChangeNotifier {
   bool _disposed = false;
   String? _activeEntryId;
   String? _pendingDemuxerFormat;
+  bool _pendingDeinterlace = false;
   String? _errorMessage;
   bool _isPlaying = false;
   bool _hasPlaybackProgress = false;
@@ -340,6 +342,16 @@ class PyxisVideoController extends ChangeNotifier {
               waitForInitialization: false,
             );
           }
+          // DVD video is often interlaced, which shows as combed edges.
+          // `auto` only touches frames marked so. Linux only: the libmpv
+          // builds for Android and Windows ship no deinterlacing filter.
+          if (_pendingDeinterlace) {
+            await platform.setProperty(
+              'file-local-options/deinterlace',
+              'auto',
+              waitForInitialization: false,
+            );
+          }
           // Resume point, as a file-local `start` so mpv opens straight at it
           // instead of decoding from 0 and visibly jumping.
           final start = _pendingStart;
@@ -413,15 +425,38 @@ class PyxisVideoController extends ChangeNotifier {
     return buildFallbackVideoUri(base, entryId);
   }
 
+  /// The URI of a video inside the open disc image, or `null` without the
+  /// in-memory stream: disc videos have no loopback fallback.
+  @visibleForTesting
+  static String? resolveDiscUri(
+    String discPath, {
+    required bool streamProtocolAttached,
+  }) => streamProtocolAttached ? 'pyxis://disc/$discPath' : null;
+
+  static String _extension(String? fileName) =>
+      fileName?.split('.').last.toLowerCase() ?? '';
+
   /// Returns the explicit per-file `demuxer-lavf-format` value to pin for
   /// [fileName], or `null` to let libmpv auto-probe standard containers.
+  /// Mirrors `video::forced_demuxer` in `pyxis-service`.
   @visibleForTesting
-  static String? demuxerFormatForName(String? fileName) {
-    if (fileName != null && fileName.toLowerCase().endsWith('.avi')) {
-      return 'avi';
-    }
-    return null;
-  }
+  static String? demuxerFormatForName(String? fileName) =>
+      switch (_extension(fileName)) {
+        'avi' => 'avi',
+        'vob' || 'vro' => 'mpeg',
+        'm2ts' || 'mts' => 'mpegts',
+        _ => null,
+      };
+
+  /// MPEG-2 formats that are commonly interlaced.
+  @visibleForTesting
+  static bool isDvdVideoName(String? fileName) => const {
+    'vob',
+    'vro',
+    'mpg',
+    'mpeg',
+    'm2v',
+  }.contains(_extension(fileName));
 
   /// Track ids the user can pick: mpv's `auto`/`no` pseudo-tracks are offered
   /// separately (as "Auto" and "Off").
@@ -461,11 +496,16 @@ class PyxisVideoController extends ChangeNotifier {
   /// `stop`/`pause`/`add`/`jump` on the shared `libmpv` handle.
   ///
   /// [startAt] opens the file at that position (used to resume).
+  ///
+  /// With [discPath] (`<disc token>/<item>`), plays a video inside the open
+  /// disc image instead; [entryId] is then only the key its resume point is
+  /// kept under.
   Future<void> openEntry(
     String entryId, {
     String? fileName,
     bool autoPlay = true,
     Duration? startAt,
+    String? discPath,
   }) {
     if (_disposed) return Future<void>.value();
     final gen = ++_opGen;
@@ -482,13 +522,19 @@ class PyxisVideoController extends ChangeNotifier {
       if (_disposed || gen != _opGen || _player == null) return;
 
       _pendingDemuxerFormat = demuxerFormatForName(fileName);
+      _pendingDeinterlace = Platform.isLinux && isDvdVideoName(fileName);
       _pendingStart = startAt;
 
-      final uri = await resolvePlaybackUri(
-        entryId: entryId,
-        streamProtocolAttached: _streamProtocolAttached,
-        fetchLoopbackBase: handle.videoSource,
-      );
+      final uri = discPath != null
+          ? resolveDiscUri(
+              discPath,
+              streamProtocolAttached: _streamProtocolAttached,
+            )
+          : await resolvePlaybackUri(
+              entryId: entryId,
+              streamProtocolAttached: _streamProtocolAttached,
+              fetchLoopbackBase: handle.videoSource,
+            );
       if (_disposed || gen != _opGen) return;
       if (uri == null) {
         _errorMessage = isPyxisOs
@@ -739,6 +785,7 @@ class PyxisVideoController extends ChangeNotifier {
     _activeEntryId = null;
     _resetPerFileState();
     _pendingDemuxerFormat = null;
+    _pendingDeinterlace = false;
     _pendingStart = null;
     _isPlaying = false;
     _hasPlaybackProgress = false;

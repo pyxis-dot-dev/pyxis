@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
@@ -7,6 +8,7 @@ import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/vault_shell.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/disc/disc_browser.dart';
+import 'package:pyxis/features/player/video_player_screen.dart';
 
 import 'fake_backend.dart';
 
@@ -121,13 +123,14 @@ void main() {
         await tester.pump();
         expect(find.text('Unsafe name.'), findsWidgets);
 
-        // Video is not streamed from the disc yet.
-        await tester.tap(find.text('movie.mp4'));
+        // Archives and the like still need extracting first.
+        await tester.tap(find.text('backup.zip'));
         await tester.pump();
         expect(
-          find.text('Extract "movie.mp4" to the vault to open it.'),
+          find.text('Extract "backup.zip" to the vault to open it.'),
           findsOneWidget,
         );
+        expect(find.byKey(const Key('disc-dvd')), findsNothing);
 
         await tester.tap(find.text('docs'));
         await tester.pumpAndSettle();
@@ -168,6 +171,81 @@ void main() {
       await tester.pageBack();
       await tester.pumpAndSettle();
       expect(bytes.every((b) => b == 0), isTrue);
+    });
+
+    testWidgets('videos play from the disc, with no export or thumbnails', (
+      tester,
+    ) async {
+      final (_, app, browser) = await setUpVault(tester);
+      await pumpBrowser(tester, app, browser);
+
+      await tester.tap(find.text('movie.mp4'));
+      await tester.pumpAndSettle();
+      final player = tester.widget<VideoPlayerScreen>(
+        find.byType(VideoPlayerScreen),
+      );
+      expect(player.disc!.entryId, _iso.id);
+      expect(player.disc!.token, FakePyxisBackend.fakeDiscToken);
+      expect(player.disc!.videos.single.id, '5');
+      expect(player.disc!.fileNameOf(player.entry), 'movie.mp4');
+      expect(find.byTooltip('Export'), findsNothing);
+      expect(find.byTooltip('Save current frame as thumbnail'), findsNothing);
+
+      // Lock leaves neither the player nor the disc browser behind.
+      await app.lockVault();
+      await tester.pumpAndSettle();
+      expect(find.byType(VideoPlayerScreen), findsNothing);
+      expect(find.text('OPEN_DISC'), findsOneWidget);
+    });
+
+    testWidgets('a DVD plays its longest title, or any title from the menu', (
+      tester,
+    ) async {
+      final (backend, app, browser) = await setUpVault(tester);
+      FfiDvdTitle title(int seconds) => FfiDvdTitle(
+        seconds: seconds,
+        chapters: seconds ~/ 300,
+        bytes: BigInt.from(seconds * 1000),
+      );
+      backend.discDvd = FfiDiscDvd(
+        titles: [title(90), title(6723), title(600)],
+        copyProtected: false,
+      );
+      await pumpBrowser(tester, app, browser);
+      expect(find.text('1:52:03 · 22 chapters · 3 titles'), findsOneWidget);
+
+      VideoPlayerScreen player() =>
+          tester.widget<VideoPlayerScreen>(find.byType(VideoPlayerScreen));
+      await tester.tap(find.byKey(const Key('disc-dvd-play')));
+      await tester.pumpAndSettle();
+      expect(player().entry.id, 't1');
+      expect(player().disc!.fileNameOf(player().entry), 'title.vob');
+      expect(find.text('Title 2 · 1:52:03'), findsWidgets);
+      expect(find.textContaining('2 / 3'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('disc-dvd-titles')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Title 3 · 10:00'));
+      await tester.pumpAndSettle();
+      expect(player().entry.id, 't2');
+    });
+
+    testWidgets('a copy-protected DVD says so and offers no playback', (
+      tester,
+    ) async {
+      final (backend, app, browser) = await setUpVault(tester);
+      backend.discDvd = FfiDiscDvd(
+        titles: [
+          FfiDvdTitle(seconds: 6000, chapters: 20, bytes: BigInt.from(1 << 30)),
+        ],
+        copyProtected: true,
+      );
+      await pumpBrowser(tester, app, browser);
+      expect(find.textContaining('copy-protected (CSS)'), findsOneWidget);
+      expect(find.byKey(const Key('disc-dvd-play')), findsNothing);
+      expect(find.byKey(const Key('disc-dvd-titles')), findsNothing);
     });
 
     testWidgets('PDFs open in the PDF viewer without an export button', (

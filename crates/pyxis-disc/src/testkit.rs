@@ -813,3 +813,146 @@ impl IsoBuilder {
         }
     }
 }
+
+/// Sectors in one synthetic DVD video unit: navigation, video, audio.
+pub const DVD_UNIT_SECTORS: u32 = 3;
+/// Clock ticks one synthetic DVD video unit lasts (half a second).
+pub const DVD_UNIT_TICKS: u32 = 45_000;
+
+/// One cell of a synthetic DVD title.
+#[derive(Debug, Clone, Copy)]
+pub struct DvdCell {
+    /// Clock at the start of the cell, in 90 kHz ticks.
+    pub start: u32,
+    pub units: u32,
+    /// 1, or how many camera angles are interleaved in it.
+    pub angles: u32,
+}
+
+/// A synthetic `VTS_nn_0.IFO` and the joined data of its VOB files, one
+/// chapter per cell. The video packet of each unit carries, right after its
+/// header, the cell (counted over all titles), the angle and the unit.
+pub fn dvd_title_set(titles: &[Vec<DvdCell>], scrambled: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut vob = Vec::new();
+    let mut title_table = vec![0u8; 8 + 4 * titles.len()];
+    title_table[..2].copy_from_slice(&(titles.len() as u16).to_be_bytes());
+    let mut chains = vec![0u8; 8 + 8 * titles.len()];
+    chains[..2].copy_from_slice(&(titles.len() as u16).to_be_bytes());
+
+    let mut cell_no = 0u8;
+    for (t, cells) in titles.iter().enumerate() {
+        let at = title_table.len() as u32;
+        title_table[8 + 4 * t..12 + 4 * t].copy_from_slice(&at.to_be_bytes());
+        let mut rows = Vec::new();
+        for (c, cell) in cells.iter().enumerate() {
+            title_table.extend_from_slice(&(t as u16 + 1).to_be_bytes());
+            title_table.extend_from_slice(&(c as u16 + 1).to_be_bytes());
+            let first = (vob.len() / SECTOR_SIZE) as u32;
+            dvd_cell(&mut vob, *cell, cell_no, scrambled);
+            for angle in 0..cell.angles {
+                let start = first + angle * DVD_UNIT_SECTORS;
+                let last_unit = start + (cell.units - 1) * cell.angles * DVD_UNIT_SECTORS;
+                let mut row = [0u8; 24];
+                if cell.angles > 1 {
+                    let position = match angle {
+                        0 => 1,
+                        a if a + 1 == cell.angles => 3,
+                        _ => 2,
+                    };
+                    row[0] = position << 6 | 1 << 4 | 4;
+                }
+                row[4..8].copy_from_slice(&dvd_time(cell.units));
+                row[8..12].copy_from_slice(&start.to_be_bytes());
+                row[16..20].copy_from_slice(&last_unit.to_be_bytes());
+                row[20..24].copy_from_slice(&(last_unit + DVD_UNIT_SECTORS - 1).to_be_bytes());
+                rows.push(row);
+            }
+            cell_no += 1;
+        }
+        let at = chains.len() as u32;
+        chains[12 + 8 * t..16 + 8 * t].copy_from_slice(&at.to_be_bytes());
+        let mut chain = [0u8; 236];
+        chain[2] = cells.len() as u8;
+        chain[3] = rows.len() as u8;
+        chain[4..8].copy_from_slice(&dvd_time(cells.iter().map(|c| c.units).sum()));
+        chain[0xE8..0xEA].copy_from_slice(&236u16.to_be_bytes());
+        chains.extend_from_slice(&chain);
+        chains.extend(rows.into_iter().flatten());
+    }
+
+    let mut ifo = vec![0u8; SECTOR_SIZE];
+    ifo[..12].copy_from_slice(b"DVDVIDEO-VTS");
+    for (field, mut table) in [(0xC8, title_table), (0xCC, chains)] {
+        let sector = (ifo.len() / SECTOR_SIZE) as u32;
+        ifo[field..field + 4].copy_from_slice(&sector.to_be_bytes());
+        let last = table.len() as u32 - 1;
+        table[4..8].copy_from_slice(&last.to_be_bytes());
+        table.resize(table.len().next_multiple_of(SECTOR_SIZE), 0);
+        ifo.extend(table);
+    }
+    (ifo, vob)
+}
+
+fn dvd_time(units: u32) -> [u8; 4] {
+    let decimal = |v: u32| (v / 10 * 16 + v % 10) as u8;
+    let s = units / 2;
+    let frames = if units % 2 == 1 { 0x12 } else { 0 };
+    [
+        decimal(s / 3600),
+        decimal(s / 60 % 60),
+        decimal(s % 60),
+        0x40 | frames,
+    ]
+}
+
+fn dvd_cell(vob: &mut Vec<u8>, cell: DvdCell, cell_no: u8, scrambled: bool) {
+    let pack = || {
+        let mut s = vec![0u8; SECTOR_SIZE];
+        s[..5].copy_from_slice(&[0, 0, 1, 0xBA, 0x44]);
+        s[13] = 0xF8;
+        s
+    };
+    for unit in 0..cell.units {
+        let start = cell.start + unit * DVD_UNIT_TICKS;
+        for angle in 0..cell.angles {
+            let mut nav = pack();
+            nav[14..18].copy_from_slice(&[0, 0, 1, 0xBB]);
+            nav[19] = 18;
+            nav[0x26..0x2D].copy_from_slice(&[0, 0, 1, 0xBF, 0x03, 0xD4, 0]);
+            nav[0x39..0x3D].copy_from_slice(&start.to_be_bytes());
+            nav[0x3D..0x41].copy_from_slice(&(start + DVD_UNIT_TICKS).to_be_bytes());
+            nav[0x400..0x407].copy_from_slice(&[0, 0, 1, 0xBF, 0x03, 0xFA, 1]);
+            nav[0x40F..0x413].copy_from_slice(&(DVD_UNIT_SECTORS - 1).to_be_bytes());
+            let next = if unit + 1 == cell.units {
+                0x3FFF_FFFF
+            } else {
+                0x8000_0000 | (cell.angles * DVD_UNIT_SECTORS)
+            };
+            nav[0x541..0x545].copy_from_slice(&next.to_be_bytes());
+            vob.extend(nav);
+
+            for id in [0xE0, 0xBD] {
+                let mut s = pack();
+                s[14..18].copy_from_slice(&[0, 0, 1, id]);
+                s[18..20].copy_from_slice(&((SECTOR_SIZE - 20) as u16).to_be_bytes());
+                s[20] = if scrambled { 0x90 } else { 0x80 };
+                s[21] = 0xC0;
+                s[22] = 10;
+                s[23..28].copy_from_slice(&mpeg_stamp(3, start + 3600));
+                s[28..33].copy_from_slice(&mpeg_stamp(1, start));
+                s[33..36].copy_from_slice(&[cell_no, angle as u8, unit as u8]);
+                vob.extend(s);
+            }
+        }
+    }
+}
+
+fn mpeg_stamp(prefix: u8, v: u32) -> [u8; 5] {
+    [
+        prefix << 4 | ((v >> 30) as u8) << 1 | 1,
+        (v >> 22) as u8,
+        (v >> 14) as u8 | 1,
+        (v >> 7) as u8,
+        (v << 1) as u8 | 1,
+    ]
+}

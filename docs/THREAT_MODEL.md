@@ -428,8 +428,13 @@ it can, but cannot guarantee it:
   `.iso`. An El Torito boot catalog is shown as information only; nothing on a disc is run or
   booted. A member is decrypted into `Zeroizing` RAM only when it is opened, under the same caps as
   the vault's own viewers (pictures 100 MiB, text 16 MiB, PDFs as above, with the PDF bytes staying
-  in Rust). Video, audio, archives and nested discs on a disc do not open in place: they are
-  extracted into the vault first. Extraction streams each member into a new vault entry through the
+  in Rust). Videos on a disc, and the titles of a DVD-Video disc, stream in place through the same
+  in-memory `pyxis://` callback as vault videos, addressed as `pyxis://disc/<token>/<item number>`
+  with no loopback fallback. Audio, archives and nested discs do not open in place: they are
+  extracted into the vault first. DVD title tables (`VIDEO_TS/*.IFO`) are parsed by the same crate:
+  at most 99 titles, 1,024 cells per title and 32 MiB of tables, and a title can only be built from
+  sectors inside its own VOB files. CSS copy protection is detected and reported, never removed.
+  Extraction streams each member into a new vault entry through the
   archive extractor's commit path (ciphertext only, same conflict, cancel and Lock behaviour).
   Member names are untrusted: every path goes through `sanitize_member_path` (Vault Law 11), a
   refused name is skipped together with everything under it, and names are never logged or put into
@@ -443,7 +448,8 @@ it can, but cannot guarantee it:
   platform.
   **Honest limits:** (1) the parser runs in-process (memory-safe and bounded, but not
   OS-sandboxed); (2) zisofs-compressed Rock Ridge files are listed but cannot be opened or
-  extracted, and UDF-only discs (most DVD and Blu-ray video) are refused for now; (3) decoded
+  extracted, and UDF-only discs (such as Blu-ray) are refused for now; (3) video on a disc is
+  demuxed and decoded in-process by native `libmpv`/FFmpeg, like any vault video (§4); (4) decoded
   picture textures in Flutter cannot be wiped explicitly (see the image viewer), although the
   decrypted bytes are zero-filled when the preview closes.
 * **In-vault Text & Markdown editor & full-text search (`crates/pyxis-service/src/text.rs`)**: text

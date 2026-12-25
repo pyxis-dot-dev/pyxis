@@ -3,7 +3,8 @@
 //! Supported today: ISO 9660 (levels 1–3, multi-extent files), Joliet, Rock
 //! Ridge (names, symlink/device detection, deep-directory relocation) and El
 //! Torito boot records (information only). UDF-only discs are detected and
-//! refused with [`DiscError::UdfOnly`].
+//! refused with [`DiscError::UdfOnly`]. On a DVD-Video disc, [`dvd_video`]
+//! lists the titles and [`open_title`] reads one as a single video stream.
 //!
 //! The crate does no I/O of its own. Every byte comes through a
 //! [`SectorSource`] (2048-byte sectors), so the caller decides where the
@@ -18,6 +19,7 @@
 //! Law 11); in Pyxis that is `pyxis-service`'s `sanitize_member_path`.
 //! Errors never carry a member name, so logging one cannot leak it.
 
+mod dvd;
 mod eltorito;
 mod iso9660;
 mod reader;
@@ -31,6 +33,7 @@ mod text;
 use std::fmt;
 use std::io;
 
+pub use dvd::{DvdTitle, DvdVideo, MAX_DVD_TITLES, dvd_video, is_scrambled, open_title};
 pub use eltorito::{BootEntry, ElTorito};
 pub use iso9660::inspect;
 pub use reader::MemberReader;

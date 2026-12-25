@@ -1,7 +1,7 @@
 use super::*;
 use crate::archive::ConflictMode;
 use crate::providers::{HostProviders, StaticPathsProvider};
-use pyxis_disc::testkit::{IsoBuilder, ROOT};
+use pyxis_disc::testkit::{DvdCell, IsoBuilder, ROOT, dvd_title_set};
 use pyxis_disc::{DiscLimits, MemSource};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Seek, SeekFrom};
@@ -404,4 +404,85 @@ fn member_path_refuses_names_that_would_escape_or_alias() {
     assert_eq!(ok, ["Fotos", "Fotos/Strand.jpg"]);
     assert!(member_path(&img, 0).is_err());
     assert!(member_path(&img, 999).is_err());
+}
+
+/// A DVD-Video disc with one 20-second title, plus an `.avi` that is not one.
+fn dvd_disc(scrambled: bool) -> Vec<u8> {
+    let cells = [0, 0].map(|start| DvdCell {
+        start,
+        units: 20,
+        angles: 1,
+    });
+    let (ifo, vob) = dvd_title_set(&[cells.to_vec()], scrambled);
+    let mut b = IsoBuilder::new("Film");
+    b.file("VIDEO_TS/VTS_01_0.IFO", &ifo);
+    b.file("VIDEO_TS/VTS_01_1.VOB", &vob);
+    b.file("fake.avi", b"<html>not a video</html>");
+    b.build().bytes
+}
+
+fn video_problem(svc: &AppService, id: &str) -> Option<&'static str> {
+    svc.video_problem(id).unwrap()
+}
+
+#[test]
+fn dvd_titles_and_disc_videos_open_without_extracting() {
+    let (_c, _v, svc) = unlocked_service();
+    let id = add_bytes(&svc, "film.iso", &dvd_disc(false));
+    let info = svc.inspect_disc(id.clone()).unwrap();
+    let dvd = info.dvd.as_ref().unwrap();
+    assert!(!dvd.copy_protected);
+    assert_eq!(dvd.titles.len(), 1);
+    assert_eq!((dvd.titles[0].seconds, dvd.titles[0].chapters), (20, 2));
+
+    let read = |item| {
+        let mut stream = svc.open_disc_video(&info.token, item).unwrap();
+        assert_eq!(store::to_hex(&stream.disc_id), id);
+        let mut data = Vec::new();
+        stream.reader.read_to_end(&mut data).unwrap();
+        data
+    };
+    let title = read(DiscVideoItem::Title(0));
+    assert_eq!(title.len() as u64, dvd.titles[0].bytes);
+    let video_ts = find(&svc, &info.token, 0, "VIDEO_TS").index;
+    let vob = find(&svc, &info.token, video_ts, "VTS_01_1.VOB");
+    assert_eq!(vob.kind, "video");
+    let file = read(DiscVideoItem::Member(vob.index));
+    // Same sectors, but the title's second half has its clock moved on.
+    assert_eq!(file.len(), title.len());
+    assert!(file[..file.len() / 2] == title[..title.len() / 2]);
+    assert!(file != title);
+    // Nothing was added to the vault.
+    assert_eq!(vault_files(&svc).len(), 1);
+
+    let refuse = |token: &str, item| svc.open_disc_video(token, item).err().unwrap();
+    refuse(&info.token, DiscVideoItem::Title(1));
+    assert_eq!(video_problem(&svc, &id), Some("unsupported"));
+    let avi = find(&svc, &info.token, 0, "fake.avi").index;
+    refuse(&info.token, DiscVideoItem::Member(avi));
+    assert_eq!(video_problem(&svc, &id), Some("invalid-avi"));
+    // A good open clears the note.
+    read(DiscVideoItem::Title(0));
+    assert_eq!(video_problem(&svc, &id), None);
+
+    refuse(&"0".repeat(32), DiscVideoItem::Title(0));
+    svc.close_disc(Some(&info.token));
+    refuse(&info.token, DiscVideoItem::Title(0));
+}
+
+#[test]
+fn copy_protected_dvds_are_listed_but_not_played() {
+    let (_c, _v, svc) = unlocked_service();
+    let id = add_bytes(&svc, "film.iso", &dvd_disc(true));
+    let info = svc.inspect_disc(id.clone()).unwrap();
+    let dvd = info.dvd.as_ref().unwrap();
+    assert!(dvd.copy_protected);
+    assert_eq!(dvd.titles.len(), 1);
+    let video_ts = find(&svc, &info.token, 0, "VIDEO_TS").index;
+    let vob = find(&svc, &info.token, video_ts, "VTS_01_1.VOB").index;
+    for item in [DiscVideoItem::Title(0), DiscVideoItem::Member(vob)] {
+        let err = svc.open_disc_video(&info.token, item).err().unwrap();
+        assert!(err.message.contains("copy-protected"), "{}", err.message);
+        assert_eq!(video_problem(&svc, &id), Some("copy-protected"));
+    }
 }

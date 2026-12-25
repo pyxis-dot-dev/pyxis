@@ -4,7 +4,7 @@ version = "0.1.2"
 edition = "2024"
 publish = false
 license.workspace = true
-description = "Pure parsers for optical disc images (ISO 9660, Joliet, Rock Ridge, El Torito) read through a sector source."
+description = "Pure parsers for optical disc images (ISO 9660, Joliet, Rock Ridge, El Torito, DVD-Video titles) read through a sector source."
 
 [lints]
 workspace = true

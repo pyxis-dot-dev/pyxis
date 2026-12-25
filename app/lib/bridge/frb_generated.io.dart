@@ -74,6 +74,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiDeleteReport dco_decode_box_autoadd_ffi_delete_report(dynamic raw);
 
   @protected
+  FfiDiscDvd dco_decode_box_autoadd_ffi_disc_dvd(dynamic raw);
+
+  @protected
   FfiDiscExtractRequest dco_decode_box_autoadd_ffi_disc_extract_request(
     dynamic raw,
   );
@@ -181,6 +184,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiDiscBootEntry dco_decode_ffi_disc_boot_entry(dynamic raw);
 
   @protected
+  FfiDiscDvd dco_decode_ffi_disc_dvd(dynamic raw);
+
+  @protected
   FfiDiscExtractRequest dco_decode_ffi_disc_extract_request(dynamic raw);
 
   @protected
@@ -197,6 +203,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiDiscSkipped dco_decode_ffi_disc_skipped(dynamic raw);
+
+  @protected
+  FfiDvdTitle dco_decode_ffi_dvd_title(dynamic raw);
 
   @protected
   FfiEntryInfo dco_decode_ffi_entry_info(dynamic raw);
@@ -370,6 +379,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<FfiDiscMember> dco_decode_list_ffi_disc_member(dynamic raw);
 
   @protected
+  List<FfiDvdTitle> dco_decode_list_ffi_dvd_title(dynamic raw);
+
+  @protected
   List<FfiEntryInfo> dco_decode_list_ffi_entry_info(dynamic raw);
 
   @protected
@@ -454,6 +466,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiDeleteReport? dco_decode_opt_box_autoadd_ffi_delete_report(dynamic raw);
+
+  @protected
+  FfiDiscDvd? dco_decode_opt_box_autoadd_ffi_disc_dvd(dynamic raw);
 
   @protected
   FfiExportResult? dco_decode_opt_box_autoadd_ffi_export_result(dynamic raw);
@@ -571,6 +586,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiDeleteReport sse_decode_box_autoadd_ffi_delete_report(
     SseDeserializer deserializer,
   );
+
+  @protected
+  FfiDiscDvd sse_decode_box_autoadd_ffi_disc_dvd(SseDeserializer deserializer);
 
   @protected
   FfiDiscExtractRequest sse_decode_box_autoadd_ffi_disc_extract_request(
@@ -716,6 +734,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiDiscBootEntry sse_decode_ffi_disc_boot_entry(SseDeserializer deserializer);
 
   @protected
+  FfiDiscDvd sse_decode_ffi_disc_dvd(SseDeserializer deserializer);
+
+  @protected
   FfiDiscExtractRequest sse_decode_ffi_disc_extract_request(
     SseDeserializer deserializer,
   );
@@ -736,6 +757,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiDiscSkipped sse_decode_ffi_disc_skipped(SseDeserializer deserializer);
+
+  @protected
+  FfiDvdTitle sse_decode_ffi_dvd_title(SseDeserializer deserializer);
 
   @protected
   FfiEntryInfo sse_decode_ffi_entry_info(SseDeserializer deserializer);
@@ -925,6 +949,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<FfiDvdTitle> sse_decode_list_ffi_dvd_title(SseDeserializer deserializer);
+
+  @protected
   List<FfiEntryInfo> sse_decode_list_ffi_entry_info(
     SseDeserializer deserializer,
   );
@@ -1037,6 +1064,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiDeleteReport? sse_decode_opt_box_autoadd_ffi_delete_report(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiDiscDvd? sse_decode_opt_box_autoadd_ffi_disc_dvd(
     SseDeserializer deserializer,
   );
 
@@ -1185,6 +1217,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ffi_delete_report(
     FfiDeleteReport self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_disc_dvd(
+    FfiDiscDvd self,
     SseSerializer serializer,
   );
 
@@ -1378,6 +1416,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_ffi_disc_dvd(FfiDiscDvd self, SseSerializer serializer);
+
+  @protected
   void sse_encode_ffi_disc_extract_request(
     FfiDiscExtractRequest self,
     SseSerializer serializer,
@@ -1403,6 +1444,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     FfiDiscSkipped self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_ffi_dvd_title(FfiDvdTitle self, SseSerializer serializer);
 
   @protected
   void sse_encode_ffi_entry_info(FfiEntryInfo self, SseSerializer serializer);
@@ -1669,6 +1713,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_ffi_dvd_title(
+    List<FfiDvdTitle> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_ffi_entry_info(
     List<FfiEntryInfo> self,
     SseSerializer serializer,
@@ -1821,6 +1871,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_ffi_delete_report(
     FfiDeleteReport? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_disc_dvd(
+    FfiDiscDvd? self,
     SseSerializer serializer,
   );
 

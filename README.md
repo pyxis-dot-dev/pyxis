@@ -136,11 +136,12 @@ Every file type can be stored and exported. These open **directly inside the vau
 | | Formats | What you get |
 | :--- | :--- | :--- |
 | 🖼️ **Photos** | JPG, PNG, WebP, GIF, BMP, AVIF | Viewer with zoom, rotate, info panel, slideshow, and an EXIF/GPS metadata scrubber |
-| 🎬 **Video** | MP4, M4V, WebM, MOV, MKV, AVI, OGV | Streamed straight from the vault through `libmpv`, with no temp files |
+| 🎬 **Video** | MP4, M4V, WebM, MOV, MKV, AVI, OGV, VOB, MPG, M2TS | Streamed straight from the vault through `libmpv`, with no temp files |
 | 🎵 **Music** | MP3, FLAC, OGG, Opus, WAV, M4A, AAC, WMA | A docked mini-player with queue, shuffle, repeat, and playback speed |
 | 📄 **PDF** | PDF | An offline reader with text search and a dark-mode page invert |
 | 📝 **Notes** | Markdown, TXT, JSON, YAML, TOML, CSV, code | An editor with live Markdown preview, find & replace, and full-text search |
 | 🗜️ **Archives** | ZIP, 7z, RAR (including password-protected ones) | Browse, extract, and create archives without leaving the vault |
+| 💿 **Disc images** | ISO | Browse the disc and play its videos, including DVD titles, without extracting |
 
 ---
 

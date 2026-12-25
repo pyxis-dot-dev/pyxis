@@ -14,8 +14,8 @@ use pyxis_service::contain::{
 };
 use pyxis_service::devicesave::{SaveProblem, SaveResult};
 use pyxis_service::disc::{
-    DiscBootEntry, DiscExtractRequest, DiscExtractResult, DiscFolder, DiscInfo, DiscMember,
-    DiscSkipped,
+    DiscBootEntry, DiscDvd, DiscExtractRequest, DiscExtractResult, DiscFolder, DiscInfo,
+    DiscMember, DiscSkipped,
 };
 use pyxis_service::errors::AppError;
 use pyxis_service::files::{
@@ -1675,6 +1675,40 @@ impl From<DiscBootEntry> for FfiDiscBootEntry {
     }
 }
 
+/// One title (a film, an episode, an extra) of a DVD-Video disc.
+#[derive(Debug, Clone)]
+pub struct FfiDvdTitle {
+    pub seconds: u32,
+    pub chapters: u32,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiDiscDvd {
+    /// In disc order; never empty. Title `n` plays as
+    /// `pyxis://disc/<token>/t<n>`, counted from 0.
+    pub titles: Vec<FfiDvdTitle>,
+    /// CSS-scrambled: the titles cannot be played.
+    pub copy_protected: bool,
+}
+
+impl From<DiscDvd> for FfiDiscDvd {
+    fn from(v: DiscDvd) -> Self {
+        Self {
+            titles: v
+                .titles
+                .into_iter()
+                .map(|t| FfiDvdTitle {
+                    seconds: t.seconds,
+                    chapters: t.chapters as u32,
+                    bytes: t.bytes,
+                })
+                .collect(),
+            copy_protected: v.copy_protected,
+        }
+    }
+}
+
 /// An open disc. `token` is the handle for the other disc calls, so the
 /// `Debug` output leaves it out (`LAW-07.1`).
 #[derive(Clone)]
@@ -1699,6 +1733,8 @@ pub struct FfiDiscInfo {
     pub total_bytes: u64,
     pub image_bytes: u64,
     pub skipped: FfiDiscSkipped,
+    /// The disc's DVD-Video titles, if it is one.
+    pub dvd: Option<FfiDiscDvd>,
     pub root: FfiDiscFolder,
 }
 
@@ -1736,6 +1772,7 @@ impl From<DiscInfo> for FfiDiscInfo {
             total_bytes: v.total_bytes,
             image_bytes: v.image_bytes,
             skipped: v.skipped.into(),
+            dvd: v.dvd.map(Into::into),
             root: v.root.into(),
         }
     }

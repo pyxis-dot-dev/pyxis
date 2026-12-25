@@ -4687,6 +4687,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  FfiDiscDvd dco_decode_box_autoadd_ffi_disc_dvd(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_ffi_disc_dvd(raw);
+  }
+
+  @protected
   FfiDiscExtractRequest dco_decode_box_autoadd_ffi_disc_extract_request(
     dynamic raw,
   ) {
@@ -5040,6 +5046,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  FfiDiscDvd dco_decode_ffi_disc_dvd(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return FfiDiscDvd(
+      titles: dco_decode_list_ffi_dvd_title(arr[0]),
+      copyProtected: dco_decode_bool(arr[1]),
+    );
+  }
+
+  @protected
   FfiDiscExtractRequest dco_decode_ffi_disc_extract_request(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -5089,8 +5107,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiDiscInfo dco_decode_ffi_disc_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 20)
-      throw Exception('unexpected arr length: expect 20 but see ${arr.length}');
+    if (arr.length != 21)
+      throw Exception('unexpected arr length: expect 21 but see ${arr.length}');
     return FfiDiscInfo(
       token: dco_decode_String(arr[0]),
       entryId: dco_decode_String(arr[1]),
@@ -5111,7 +5129,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       totalBytes: dco_decode_u_64(arr[16]),
       imageBytes: dco_decode_u_64(arr[17]),
       skipped: dco_decode_ffi_disc_skipped(arr[18]),
-      root: dco_decode_ffi_disc_folder(arr[19]),
+      dvd: dco_decode_opt_box_autoadd_ffi_disc_dvd(arr[19]),
+      root: dco_decode_ffi_disc_folder(arr[20]),
     );
   }
 
@@ -5148,6 +5167,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       tooDeep: dco_decode_u_32(arr[4]),
       outOfRange: dco_decode_u_32(arr[5]),
       unsupported: dco_decode_u_32(arr[6]),
+    );
+  }
+
+  @protected
+  FfiDvdTitle dco_decode_ffi_dvd_title(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return FfiDvdTitle(
+      seconds: dco_decode_u_32(arr[0]),
+      chapters: dco_decode_u_32(arr[1]),
+      bytes: dco_decode_u_64(arr[2]),
     );
   }
 
@@ -5934,6 +5966,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<FfiDvdTitle> dco_decode_list_ffi_dvd_title(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_ffi_dvd_title).toList();
+  }
+
+  @protected
   List<FfiEntryInfo> dco_decode_list_ffi_entry_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_ffi_entry_info).toList();
@@ -6107,6 +6145,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiDeleteReport? dco_decode_opt_box_autoadd_ffi_delete_report(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_ffi_delete_report(raw);
+  }
+
+  @protected
+  FfiDiscDvd? dco_decode_opt_box_autoadd_ffi_disc_dvd(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_ffi_disc_dvd(raw);
   }
 
   @protected
@@ -6361,6 +6405,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_ffi_delete_report(deserializer));
+  }
+
+  @protected
+  FfiDiscDvd sse_decode_box_autoadd_ffi_disc_dvd(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_ffi_disc_dvd(deserializer));
   }
 
   @protected
@@ -6789,6 +6839,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  FfiDiscDvd sse_decode_ffi_disc_dvd(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_titles = sse_decode_list_ffi_dvd_title(deserializer);
+    var var_copyProtected = sse_decode_bool(deserializer);
+    return FfiDiscDvd(titles: var_titles, copyProtected: var_copyProtected);
+  }
+
+  @protected
   FfiDiscExtractRequest sse_decode_ffi_disc_extract_request(
     SseDeserializer deserializer,
   ) {
@@ -6867,6 +6925,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_totalBytes = sse_decode_u_64(deserializer);
     var var_imageBytes = sse_decode_u_64(deserializer);
     var var_skipped = sse_decode_ffi_disc_skipped(deserializer);
+    var var_dvd = sse_decode_opt_box_autoadd_ffi_disc_dvd(deserializer);
     var var_root = sse_decode_ffi_disc_folder(deserializer);
     return FfiDiscInfo(
       token: var_token,
@@ -6888,6 +6947,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       totalBytes: var_totalBytes,
       imageBytes: var_imageBytes,
       skipped: var_skipped,
+      dvd: var_dvd,
       root: var_root,
     );
   }
@@ -6935,6 +6995,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       tooDeep: var_tooDeep,
       outOfRange: var_outOfRange,
       unsupported: var_unsupported,
+    );
+  }
+
+  @protected
+  FfiDvdTitle sse_decode_ffi_dvd_title(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_seconds = sse_decode_u_32(deserializer);
+    var var_chapters = sse_decode_u_32(deserializer);
+    var var_bytes = sse_decode_u_64(deserializer);
+    return FfiDvdTitle(
+      seconds: var_seconds,
+      chapters: var_chapters,
+      bytes: var_bytes,
     );
   }
 
@@ -7851,6 +7924,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<FfiDvdTitle> sse_decode_list_ffi_dvd_title(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <FfiDvdTitle>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_ffi_dvd_title(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<FfiEntryInfo> sse_decode_list_ffi_entry_info(
     SseDeserializer deserializer,
   ) {
@@ -8197,6 +8284,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_ffi_delete_report(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  FfiDiscDvd? sse_decode_opt_box_autoadd_ffi_disc_dvd(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_ffi_disc_dvd(deserializer));
     } else {
       return null;
     }
@@ -8567,6 +8667,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_ffi_disc_dvd(
+    FfiDiscDvd self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_ffi_disc_dvd(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_ffi_disc_extract_request(
     FfiDiscExtractRequest self,
     SseSerializer serializer,
@@ -8930,6 +9039,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_ffi_disc_dvd(FfiDiscDvd self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_list_ffi_dvd_title(self.titles, serializer);
+    sse_encode_bool(self.copyProtected, serializer);
+  }
+
+  @protected
   void sse_encode_ffi_disc_extract_request(
     FfiDiscExtractRequest self,
     SseSerializer serializer,
@@ -8991,6 +9107,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_64(self.totalBytes, serializer);
     sse_encode_u_64(self.imageBytes, serializer);
     sse_encode_ffi_disc_skipped(self.skipped, serializer);
+    sse_encode_opt_box_autoadd_ffi_disc_dvd(self.dvd, serializer);
     sse_encode_ffi_disc_folder(self.root, serializer);
   }
 
@@ -9024,6 +9141,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.tooDeep, serializer);
     sse_encode_u_32(self.outOfRange, serializer);
     sse_encode_u_32(self.unsupported, serializer);
+  }
+
+  @protected
+  void sse_encode_ffi_dvd_title(FfiDvdTitle self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self.seconds, serializer);
+    sse_encode_u_32(self.chapters, serializer);
+    sse_encode_u_64(self.bytes, serializer);
   }
 
   @protected
@@ -9705,6 +9830,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_list_ffi_dvd_title(
+    List<FfiDvdTitle> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_ffi_dvd_title(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_ffi_entry_info(
     List<FfiEntryInfo> self,
     SseSerializer serializer,
@@ -10027,6 +10164,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_ffi_delete_report(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_disc_dvd(
+    FfiDiscDvd? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_ffi_disc_dvd(self, serializer);
     }
   }
 

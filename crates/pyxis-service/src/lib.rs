@@ -1724,8 +1724,7 @@ impl AppService {
                 confirm_video_entry(s, &id)?;
                 s.container_meta(&id)
             })?;
-            let forced_format =
-                (media::extension(&entry_name).as_deref() == Some("avi")).then_some("avi");
+            let forced_format = video::forced_demuxer(&entry_name);
             let Some(ffmpeg) = vidthumb::find_ffmpeg() else {
                 vidthumb::log_missing_once();
                 return Ok(false);

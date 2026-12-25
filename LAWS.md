@@ -51,9 +51,9 @@ Where the laws look:
   (`quick.gvq`).
 * **Untrusted media, archive, disc & scratch boundaries** (`pyxis-service`,
   `pyxis-disc`): AVI RIFF validation, PDF parsing/bounds, the ISO 9660 /
-  Joliet / Rock Ridge / El Torito disc image parsers, archive/disc/export path
-  confinement, and XChaCha20-Poly1305 encrypted scratch spillover
-  (`ArchiveScratch`).
+  Joliet / Rock Ridge / El Torito disc image and DVD title table parsers,
+  archive/disc/export path confinement, and XChaCha20-Poly1305 encrypted
+  scratch spillover (`ArchiveScratch`).
 
 Both ciphers, XChaCha20-Poly1305 and AES-256-GCM, are tested in every
 cryptographic law.
@@ -73,7 +73,7 @@ cryptographic law.
 | 11 | Path confinement & hostile names | `pyxis-core`, `pyxis-service` | `law11_entry_paths_never_escape`, `law11_archive_and_export_paths_never_escape`, `law11_disc_member_names_never_escape` |
 | 12 | Quick unlock (`PXQU`) binding & tamper | `pyxis-core` | `law12_quick_unlock_binding_and_tamper` |
 | 13 | Crash-safe compaction & page relocation | `pyxis-core` | `law13_compact_relocates_pages_and_survives_crashes` |
-| 14 | Untrusted media, archive, disc & scratch safety | `pyxis-service` (with `pyxis-disc`) | `law14_avi_and_pdf_parsers_never_panic`, `law14_pdf_thumbnailer_never_panics`, `law14_disc_parsers_never_panic`, `law14_archive_scratch_hides_plaintext_and_detects_tamper` |
+| 14 | Untrusted media, archive, disc & scratch safety | `pyxis-service` (with `pyxis-disc`) | `law14_avi_and_pdf_parsers_never_panic`, `law14_pdf_thumbnailer_never_panics`, `law14_disc_parsers_never_panic`, `law14_dvd_tables_never_panic`, `law14_archive_scratch_hides_plaintext_and_detects_tamper` |
 | 15 | Recovery key & keyfile 2FA integrity | `pyxis-core` | `law15_recovery_key_and_keyfile_2fa_integrity` |
 
 ## 1. Round trip
@@ -279,10 +279,13 @@ within the image, every file reads back exactly its stated size, the entry
 count, folder depth and directory bytes read are capped, and the files'
 total claimed size is at most `MAX_CLAIM_RATIO` times the image (plus a small
 slack), so many entries sharing one extent cannot become an extraction
-bomb. When in-vault archive creation spills past the RAM threshold into
-`ArchiveScratch`, the encrypted spill file on disk never
-contains the plaintext payload, detects any bit flip or page swap via AEAD,
-and deletes itself on drop.
+bomb. The DVD title tables (`pyxis_disc::dvd_video`, `open_title`) never
+panic on lying offsets, counts, sector ranges or angle links either: a disc
+lists at most `MAX_DVD_TITLES` titles, and a title reads back in full from
+inside the image, never longer than its stated size. When in-vault archive
+creation spills past the RAM threshold into `ArchiveScratch`, the encrypted
+spill file on disk never contains the plaintext payload, detects any bit flip
+or page swap via AEAD, and deletes itself on drop.
 
 **Why:** media viewers, archive tools and the disc browser parse complex
 third-party container formats in-process. Safe parsing, strict resource caps, and encrypted scratch
