@@ -27,10 +27,27 @@ pub(crate) enum PackState {
     Retired { since: i64 },
 }
 
+/// How long a pack stays after nothing needs it any more, in seconds. A
+/// device that has not got the newer states until then finds files missing,
+/// but only until it has them. The states of all this time can be recovered.
+pub(super) const KEPT_FOR: i64 = 30 * 24 * 60 * 60;
+
 impl PackState {
+    /// Whether nobody needs the pack any more.
+    pub(super) fn is_expired(self, now: i64) -> bool {
+        matches!(self, PackState::Retired { since } if since <= now.saturating_sub(KEPT_FOR))
+    }
+
+    /// Whether the list can do without the pack if its file is gone. That is
+    /// later, so that a device that gets the file late still deletes it.
+    pub(super) fn is_forgotten(self, now: i64) -> bool {
+        matches!(self, PackState::Retired { since } if since <= now.saturating_sub(2 * KEPT_FOR))
+    }
+
     /// The state of a pack after a merge of two states that list it, if
     /// nothing of the merged one is in it: it is retired since the later time.
-    /// [`PackState::InUse`] stands for now.
+    /// [`PackState::InUse`] stands for now. Padding is over as soon as one of
+    /// them did not need it.
     pub(super) fn join(self, other: PackState) -> PackState {
         match (self, other) {
             (PackState::Retired { since }, PackState::Retired { since: other }) => {
@@ -39,6 +56,8 @@ impl PackState {
                 }
             }
             (PackState::Padding, PackState::Padding) => PackState::Padding,
+            (PackState::Padding, PackState::Retired { since })
+            | (PackState::Retired { since }, PackState::Padding) => PackState::Retired { since },
             _ => PackState::InUse,
         }
     }
@@ -99,7 +118,9 @@ impl PackTable {
                 (2, since) => PackState::Retired { since },
                 _ => return Err(ContainerError::Damaged("a pack has an unknown state")),
             };
-            total = total.saturating_add(pages as usize);
+            if !matches!(state, PackState::Retired { .. }) {
+                total = total.saturating_add(pages as usize);
+            }
             if !is_pack_size(pages) || total > MAX_PAGES {
                 return Err(ContainerError::Damaged("a pack has an impossible size"));
             }
@@ -193,10 +214,10 @@ pub(crate) fn decode_extents(
 }
 
 /// The pages of one pack, a bit each.
-type PageSet = [u64; MAX_PACK_PAGES as usize / 64];
+pub(super) type PageSet = [u64; MAX_PACK_PAGES as usize / 64];
 
 /// Adds a page. False if it was there already.
-fn insert(set: &mut PageSet, page: u32) -> bool {
+pub(super) fn insert(set: &mut PageSet, page: u32) -> bool {
     let (word, bit) = (page as usize / 64, 1u64 << (page % 64));
     let is_new = set[word] & bit == 0;
     set[word] |= bit;

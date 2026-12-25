@@ -342,6 +342,9 @@ page list = extent count (u32) ‖ per extent: pack number (u32, from 0) ‖ fir
 * An entry may have the critical field `0x8001`, content id (16 bytes): its data and thumbnail pages were
   written for that entry id. Without the field, that is the entry's own id. A merge so sets a version aside
   (§4.4) without writing it again.
+* The entry of a file may have the critical field `0x8002`, **move counters** (8 bytes): how often its data
+  pages (u32) and its thumbnail pages (u32) were replaced by others while the content stamp stayed. Without the
+  field, both are 0.
 * The change stamps (section `2`, §4.4) are always there. Each save has a stamp of its own, also if it changes
   only a thumbnail, and the list of writers includes it.
 * **A new content stamp always means newly written pages**, also where a file has the same content as before
@@ -356,6 +359,12 @@ writer removes those it wrote; after a crash they stay. Before each save the wri
 still belongs to its key. A pack that an earlier root lists gets no new references: what a save adds is in packs
 that no root knows yet.
 
+**Moving pages.** A pack can only be deleted when nothing in it is needed any more, so a save may write pages
+again, with the same plaintext, in one of its new packs. That is not a change (§4.4): the content stamp stays,
+and the counter of that page list goes up by one. A new thumbnail counts up in the same way. A new content stamp
+sets both counters back to 0. Pyxis does this in every save: where the last new pack would be filled with
+dummies, it takes what is left in packs of which at most half is needed, if the save gets no larger by it.
+
 **Open.** A root **counts** as soon as its index can be read. It has been **replaced** if the list of writers of
 another root that counts includes its stamp. The roots that are left when all replaced ones are taken away are
 the **current states** of the vault: one, or several if devices saved without knowing of each other. Of those,
@@ -367,33 +376,65 @@ is not completely synced. If a root or an index has a higher version than the re
 as "newer version of Pyxis".
 
 The current states are merged like conflict copies (§4.4), except that data is not copied: it is in the folder
-already. If both hold a version of a file, but on different pages, all devices have to choose alike, whichever
-side merges. If one of the two has that version set aside and the other does not, the pages of the one that has
-it set aside stay. Else the data and the thumbnail of one side stay together: of the side whose first data page
-is in the pack with the greater id, or, if that is the same, whose first thumbnail page is. The generation of a
-new root is one more than the greatest one of the states it is made from. A merge that changes no file may be
-left unsaved; the next save then replaces both states.
+already. The generation of a new root is one more than the greatest one of the states it is made from. A merge
+after which no file is different from the state that is open is not saved. Otherwise two devices that merge at the
+same time would answer each other's roots for ever. The next save replaces both states.
+
+If both states hold a version of a file, but on different pages, all devices have to choose alike, whichever of
+them merges, and in whichever order. They also must not go back to pages that were given up, because the pack may
+be deleted. So the greater pages stay, separately for the data and the thumbnail:
+
+1. pages that were written for the entry the version was made in are greater than those that were written for an
+   id that a merge derived from it (§4.4),
+2. then those with the greater move counter,
+3. then the greater list, compared page by page by (pack id, page number).
+
+A state gives up pages only for greater ones, or together with the version. So merging two states never needs
+pages that one of these two has given up. It can need some that a third one has given up; then the two are merged
+after that one.
 
 Two states may give a pack different states in their lists. In the merged list, a pack with a live page is in
-use, whatever the lists say, and a padding pack stays one. All others are retired: since the later time if both
-lists have one, and since now if one of the two still had the pack in use. A padding pack that only one side
-lists and that is not there is left out.
+use, whatever the lists say, and a padding pack stays one unless the other list has it as retired. All others are
+retired: since the later time if both lists have one, and since now if one of the two still had the pack in use,
+or if the time is still to come.
 
-**Padding.** The second byte of the header extension says if used space is hidden (`1`) or not (`0`). If so, all
-packs in the list together are at least the *padded size*: a step of the ladder in §6.2, in units of 16 pages.
-A save raises it to the smallest step that holds all packs but the padding. It is never lowered by a save:
-otherwise a vault at the edge of a step would write and delete a fifth of its size again and again. Padding
-packs make up the difference. Each has the largest pack size that is at most 1/32 of the padded size (at least
-16 pages). One is deleted when the others reach the padded size without it, the greatest id first. So the total
-is between a step and one padding pack more. A padding pack that is missing is no damage.
+**Padding.** The second byte of the header extension says if used space is hidden (`1`) or not (`0`). If so, the
+vault grows in steps of the ladder in §6.2, in units of 16 pages. The current step is the *padded size*. A save
+raises it to the smallest step that holds all packs but the padding and those that were retired more than 30 days
+ago. If that is a greater one, padding packs make up the difference. Each has the largest pack size that is at
+most 1/32 of the padded size (at least 16 pages). One is deleted when the others reach the padded size without
+it, the greatest id first. It is then listed as retired since 30 days before that save, so that a merge can tell
+it from one that has not arrived yet. So the total is between the step and one padding pack more. A padding pack
+that is missing is no damage.
 
-**Size.** A reader refuses more than 2^24 pages in all packs of the list together, and as many page references
-in all entries. That is 1 TiB with pages of 64 KiB. A writer adds no data or padding beyond 63/64 of it, so that
-files can still be deleted.
+Only a compaction lowers the padded size: otherwise a vault at the edge of a step would write and delete a fifth
+of its size again and again. For the same reason, no padding takes the place of packs that are deleted after
+their 30 days. Until the vault grows beyond its step again, or is compacted, its size shows how much was deleted.
 
-**Deleting files.** A retired pack may still be needed by a device that has not seen the newer state, so it
-stays for a while. *(Cleanup is not written yet: nothing but padding is deleted.)* A pack that is not in the
-list is never deleted by itself: it may belong to a root that is still on its way.
+**Size.** A reader refuses more than 2^24 pages in all packs together that are not retired, and more page
+references than that in all entries. That is 1 TiB with pages of 64 KiB. A writer adds no data or padding beyond
+63/64 of it, so that files can still be deleted.
+
+**Deleting files.** A retired pack may still be needed by a device that has not got the newer state, so it stays
+for 30 days. When Pyxis opens the vault to change it, and there is only one current state and no root that cannot
+be read, it deletes
+
+* first the roots that were replaced and are smaller, by the order above, than the greatest root that was saved
+  at least 30 days ago. So each state that was a current one in this time can still be opened completely;
+* then the packs that were retired at least 30 days ago, unless one of the roots that stay has its index there.
+
+A save leaves a pack out of the list 60 days after it was retired, if its file is gone. A device that was away
+for longer loses nothing: what it has changed is merged as always.
+
+**Compaction** does not wait. It writes the pages of all packs of which at most 75 % are needed into new ones,
+lowers the padded size to the smallest step that fits, and retires all other packs since the time 0. After that
+root is saved, it deletes the replaced roots and the retired packs. It is refused while there is more than one
+current state, or data is missing.
+
+It is also refused while there is a root that cannot be read, or a pack that no list has: a save writes its root
+last, so such a pack may belong to one that is still on its way, or be left from a save that was interrupted. The
+user can choose to have these deleted. Even then, those that came into the folder less than a day ago stay. Nothing
+else deletes them.
 
 **What a reader refuses** as damaged, besides wrong magic, vault id, or length:
 
@@ -401,11 +442,12 @@ list is never deleted by itself: it may belong to a root that is still on its wa
 * root: version 0; a count of 0; no extents or more than 128; an empty extent, or one that ends after page 256;
   an index over 16 MiB, or a length that does not fit the number of pages; bytes other than 0 after the end; a
   stamp that is not the last one of its writer in the index;
-* packs: an id twice; another page count or state than those above; more than 2^24 pages in all; a pack with a
+* packs: an id twice; another page count or state than those above; more pages than §4.5 allows; a pack with a
   live page that is not "in use", or one that is without any;
 * entries: a pack number that is not in the list; an extent that is empty or ends after its pack; more or fewer
   pages than the size needs; a page used by two entries with different content stamps, or twice by one, or by an
-  entry and the index; content id twice or on a folder; missing or unreadable change stamps.
+  entry and the index; content id or move counters twice or on a folder; move counters that are both 0; missing
+  or unreadable change stamps.
 
 Counts are checked against the bytes that are left before memory is reserved for them.
 
@@ -443,7 +485,7 @@ it last read or wrote. It checks again just before and just after it writes the 
 Live reserved capacity is the authenticated superblock's `page_count`. Growth snaps to a fixed
 page-count ladder (starting at 8, with ~25% steps: 8, 10, 12, 16, 20, 24, 32, ...).
 Compaction (`pyxis compact`) relocates live pages toward the front, commits a new superblock, and
-truncates `vault.pxc` to the bucket boundary.
+truncates `vault.pxc` to the bucket boundary. For a pack vault, see §4.5.
 
 ### 6.3 Master-key rekey
 `pyxis rekey` replaces the master key with a new random one and re-encrypts every page:

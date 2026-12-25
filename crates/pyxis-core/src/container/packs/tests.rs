@@ -4,10 +4,11 @@
 use super::states::Root;
 use super::*;
 use crate::container::merge::{MergeChoices, MergeReport, OtherCopy};
-use crate::container::stamps::Dot;
+use crate::container::stamps::{Dot, now};
 use crate::container::{
-    BatchAddSource, BatchAddStatus, Container, CrashAt, Disk, HEADER_FILE, SalvageOptions,
-    SyncState, data_room, decode_index,
+    BatchAddSource, BatchAddStatus, Container, CrashAt, Disk, HEADER_FILE, PACK_INDEX_VERSION,
+    PageLists, SalvageOptions, SyncState, data_room, decode_index, encode_index_body,
+    encode_index_head,
 };
 use crate::store::VaultLock;
 use crate::vault::{self, Algorithm, EntryId, Layout, VaultError, unlock, unlock_with_keyfile};
@@ -17,10 +18,14 @@ use rand_like::Dice;
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub(crate) mod clean;
 pub(super) mod disk;
 
 const PW: &[u8] = b"testpass";
 const PAGE: u32 = 1024;
+/// A file of this length has more than half of a pack for itself, so no later
+/// save puts it into another one.
+const LONG: usize = 9000;
 
 /// Numbers that look random, the same in each run.
 mod rand_like {
@@ -133,7 +138,7 @@ impl Vault {
     fn merge_states(&mut self) -> Vec<MergeReport> {
         let mut reports = Vec::new();
         while self.sync().others > 0 {
-            let other = OtherCopy::open_state(&self.c, 0).unwrap();
+            let other = OtherCopy::open_state(&self.c, &self.c.other_states()[0].file).unwrap();
             let before = self.sync().others;
             reports.push(self.merge(&other).unwrap());
             assert!(self.sync().others < before, "it is still another state");
@@ -149,6 +154,11 @@ impl Vault {
                 false
             })?;
         Ok(plan.report().clone())
+    }
+
+    /// The packs that are not to be deleted yet.
+    fn kept_packs(&self) -> impl Iterator<Item = &PackInfo> {
+        (self.table().list.iter()).filter(|pack| !pack.state.is_expired(now()))
     }
 
     fn table(&self) -> &PackTable {
@@ -431,9 +441,11 @@ impl World {
         assert_same(&vault.files(), &self.want);
         assert!(vault.sync().is_complete());
 
-        // The folder has what the index lists, and nothing else.
+        // The folder has what the index lists but for given up padding, and
+        // nothing else.
         let disk = on_disk(&vault.dir);
-        let listed: BTreeMap<String, u64> = (vault.table().list.iter())
+        let listed: BTreeMap<String, u64> = vault
+            .kept_packs()
             .map(|p| {
                 let len = u64::from(p.pages) * u64::from(PAGE);
                 (format!("packs/{}", file_name(&p.id, PACK_ENDING)), len)
@@ -733,15 +745,19 @@ fn two_devices_that_saved_at_once_agree_after_a_merge() {
     drop((a, b));
 
     // Both saved a merged state. Neither has seen the other's, but they are
-    // the same, so nobody saves another one.
+    // the same, so there is nothing to merge.
     devices.sync();
     let [mut a, mut b] = devices.open();
-    let roots = on_disk(&a.dir.join(ROOTS_DIR)).len();
-    for v in [&mut a, &mut b] {
-        assert_eq!(v.sync().others, 1);
-        v.merge_states();
+    for (i, v) in [&mut a, &mut b].into_iter().enumerate() {
+        assert!(v.sync().is_complete());
         assert!(v.files() == files);
-        assert_eq!(on_disk(&v.dir.join(ROOTS_DIR)).len(), roots);
+        let check = v.c.check(&mut |_, _| {}, &|| false).unwrap();
+        assert!(check.is_fully_ok(), "{check:?}");
+        let copy = scratch.dir(&format!("copy {i}"));
+        let single = Layout::SingleFile;
+        (v.c)
+            .convert(&copy, PW, None, single, &mut |_, _| {}, &|| false)
+            .unwrap();
     }
     // The next change replaces both.
     a.edit(&photo, b"new photo");
@@ -791,9 +807,9 @@ fn a_thumbnail_that_is_not_here_is_no_reason_to_keep_two_versions() {
     let note = v.add("note.txt", b"note");
     let mut devices = Devices::new(&scratch, v);
     let mut both = devices.open();
-    for (v, data) in both.iter_mut().zip([b"note of a", b"note of b"]) {
-        v.edit(&note, data);
-        v.c.set_thumbnail(&v.lock, &note, data).unwrap();
+    for (v, n) in both.iter_mut().zip([1, 2]) {
+        v.edit(&note, &[n; LONG]);
+        v.c.set_thumbnail(&v.lock, &note, &[n; LONG]).unwrap();
     }
     drop(both);
     devices.sync();
@@ -835,7 +851,9 @@ proptest! {
             let mut v = Vault::open(dir);
             check_contents(&v, &written)?;
             if dice.roll(3) > 0 && v.sync().others > 0 {
-                let other = OtherCopy::open_state(&v.c, dice.roll(v.sync().others)).unwrap();
+                let others = v.c.other_states();
+                let other = &others[dice.roll(others.len())].file;
+                let other = OtherCopy::open_state(&v.c, other).unwrap();
                 v.merge(&other).unwrap();
                 note_contents(&v, &mut written);
             }
@@ -934,7 +952,7 @@ fn a_save_is_refused_if_the_vault_has_another_header() {
     v.c.save_copy(&ours, &copy, &mut |done, all| last = (done, all), &|| false)
         .unwrap();
     assert!(last.0 == last.1 && last.0 > 0);
-    assert_eq!(on_disk(&copy).len(), 1 + v.table().list.len() + 1);
+    assert_eq!(on_disk(&copy).len(), 1 + v.kept_packs().count() + 1);
     assert!(Vault::open(&copy).files() == v.files());
 
     fs::write(v.dir.join(HEADER_FILE), &before[HEADER_FILE]).unwrap();
@@ -1069,7 +1087,7 @@ fn vaults_of_both_layouts_can_be_merged() {
 fn a_vault_with_missing_data_is_checked_and_salvaged_but_not_converted() {
     let scratch = Scratch::new();
     let mut v = Vault::create(scratch.dir("vault"), false);
-    let lost = v.add("lost.txt", b"lost");
+    let lost = v.add("lost.txt", &[1; LONG]);
     v.add("kept.txt", b"kept");
     let pack = v.c.lookup(&lost).unwrap().pages[0].instance;
     fs::remove_file(v.dir.join(PACKS_DIR).join(file_name(&pack, PACK_ENDING))).unwrap();
@@ -1227,6 +1245,137 @@ fn sample_index() -> (Vec<u8>, ContainerParams, u64, Vec<PageRef>) {
     (blob, c.params.clone(), c.generation(), pages)
 }
 
+/// Byte by byte what docs/FORMAT.md §4.5 says. Change both or neither.
+#[test]
+fn the_index_is_laid_out_as_documented() {
+    let (_, params, _, _) = sample_index();
+    let index_pages = [PageRef {
+        index: 15,
+        instance: [1; 16],
+    }];
+    let size = (data_room(PAGE) * 3 - 5) as u64;
+    let field = |kind: u16, value: &[u8]| {
+        let mut out = kind.to_le_bytes().to_vec();
+        out.extend((value.len() as u32).to_le_bytes());
+        out.extend(value);
+        out
+    };
+    let extent = |pack: u32, first: u16, count: u16| {
+        let mut out = pack.to_le_bytes().to_vec();
+        out.extend(first.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        out
+    };
+    let record = |parts: &[&[u8]]| {
+        let record = parts.concat();
+        [&(record.len() as u32).to_le_bytes(), record.as_slice()].concat()
+    };
+    let index_with = |of_file: &[u8], of_folder: &[u8]| {
+        let file = record(&[
+            &[5; 16],
+            &[0],
+            &size.to_le_bytes(),
+            &[5, 0],
+            b"a.txt",
+            &[2, 0, 0, 0],
+            &extent(0, 3, 2),
+            &extent(0, 9, 1),
+            &[10, 0, 0, 0],
+            &[1, 0, 0, 0],
+            &extent(0, 0, 1),
+            of_file,
+        ]);
+        let folder = record(&[
+            &[7; 16],
+            &[1],
+            &[0; 8],
+            &[3, 0],
+            b"dir",
+            &[0; 12],
+            of_folder,
+        ]);
+        let stamps = [
+            [1, 1, 0, 0, 0].as_slice(),
+            &[9; 16],
+            &[0, 4, 0, 0, 0],
+            &[2, 0, 0, 0],
+            &[&[0; 12], [3, 0, 0, 0].as_slice(), &[0; 4], &[4, 0, 0, 0, 0]].concat(),
+            &[&[0; 12], [1, 0, 0, 0].as_slice(), &[0; 4], &[1, 0, 0, 0, 0]].concat(),
+        ];
+        let blob: [&[u8]; 17] = [
+            b"PXCI",
+            &[4],
+            &params.vault_id,
+            &77u64.to_le_bytes(),
+            &[8, 0, 0, 0],
+            &[3, 0, 0, 0],
+            &[1; 16],
+            &[&[16, 0, 0], [0; 8].as_slice()].concat(),
+            &[2; 16],
+            &[&[32, 0, 1], [0; 8].as_slice()].concat(),
+            &[3; 16],
+            &[&[0, 1, 2], 0x0102_0304_i64.to_le_bytes().as_slice()].concat(),
+            &[2, 0, 0, 0],
+            &file,
+            &folder,
+            &field(1, &crate::tags::Tags::new().encode_plain().unwrap()),
+            &field(2, &stamps.concat()),
+        ];
+        blob.concat()
+    };
+    let read = |blob: &[u8]| decode_index(&params, 77, &index_pages, blob);
+
+    let content_id = field(0x8001, &[6; 16]);
+    let moves = field(0x8002, &[1, 0, 0, 0, 2, 0, 0, 0]);
+    let blob = index_with(&[content_id.as_slice(), &moves].concat(), &[]);
+    let mut index = read(&blob).unwrap();
+    let states = [
+        PackState::InUse,
+        PackState::Padding,
+        PackState::Retired { since: 0x0102_0304 },
+    ];
+    assert!(index.packs.list.iter().map(|p| p.state).eq(states));
+    assert_eq!(index.packs.padded, 8);
+    let file = &index.entries[0];
+    assert_eq!(file.pages_id(), &[6; 16]);
+    assert_eq!((file.moves.data, file.moves.thumb), (1, 2));
+    let pages: Vec<u32> = file.pages.iter().map(|page| page.index).collect();
+    assert_eq!((pages, file.thumb_pages[0].index), (vec![3, 4, 9], 0));
+    assert_eq!(index.stamps.entries[0].content.count, 3);
+
+    index.stamps_section = index.stamps.encode(&index.entries, &index.tags);
+    let mut again = encode_index_head(&params, PACK_INDEX_VERSION, 77);
+    index.packs.encode(&mut again);
+    let lists = PageLists::Extents(&index.packs.numbers());
+    encode_index_body(&index, lists, &mut again).unwrap();
+    assert!(again == blob);
+
+    let two = |field: &[u8]| [field, field].concat();
+    assert!(read(&index_with(&[], &[])).is_ok());
+    for (of_file, of_folder) in [
+        (two(&content_id), vec![]),
+        (two(&moves), vec![]),
+        (field(0x8002, &[0; 8]), vec![]),
+        (field(0x8002, &[1; 9]), vec![]),
+        (field(0x8002, &[1; 7]), vec![]),
+        (field(0x8001, &[1; 15]), vec![]),
+        (vec![], content_id),
+        (vec![], moves),
+    ] {
+        let refused = read(&index_with(&of_file, &of_folder));
+        assert!(matches!(refused, Err(ContainerError::Damaged(_))));
+    }
+    let newer = read(&index_with(&field(0x8003, &[]), &[]));
+    assert!(matches!(newer, Err(ContainerError::UnsupportedFormat(_))));
+
+    let doc = include_str!("../../../../../docs/FORMAT.md");
+    assert!(doc.contains("critical field `0x8001`, content id (16 bytes)"));
+    assert!(doc.contains("critical field `0x8002`, **move counters** (8 bytes)"));
+    assert_eq!(super::table::KEPT_FOR, 30 * 24 * 60 * 60);
+    assert!(doc.contains("packs that were retired at least 30 days ago"));
+    assert!(doc.contains("out of the list 60 days after it was retired"));
+}
+
 /// Each way in which an index can say something impossible about pages.
 #[test]
 fn an_index_that_uses_pages_wrongly_is_refused() {
@@ -1316,14 +1465,18 @@ fn a_root_with_a_wrong_value_does_not_count() {
         let name = format!("roots/{}", file_name(&bad.id, ROOT_ENDING));
         put(&v.dir, &name, &bytes);
         let opened = read_states(&v.c.disk, &key, &params).unwrap();
-        assert_eq!((opened.current.len(), opened.unread), (1, 1), "change {i}");
+        assert_eq!(
+            (opened.current.len(), opened.unread.len()),
+            (1, 1),
+            "change {i}"
+        );
         assert_eq!(opened.current[0].id(), good.id);
         // The name is part of what is authenticated.
         fs::remove_file(v.dir.join(&name)).unwrap();
         let bytes = good.seal(&key, &params).unwrap();
         put(&v.dir, &name, &bytes);
         let opened = read_states(&v.c.disk, &key, &params).unwrap();
-        assert_eq!((opened.current.len(), opened.unread), (1, 1));
+        assert_eq!((opened.current.len(), opened.unread.len()), (1, 1));
         fs::remove_file(v.dir.join(&name)).unwrap();
     }
 

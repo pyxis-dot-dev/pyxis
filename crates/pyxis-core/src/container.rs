@@ -72,12 +72,13 @@ pub use grow::{
     describe_growth, format_byte_size, next_capacity_pages, page_count_for_contents,
 };
 pub use merge::{
-    MergeChoices, MergeConflict, MergePlan, MergeReport, MergeUnsure, MergeVersion, OtherCopy,
-    find_copies,
+    AutoMerge, MergeChoices, MergeConflict, MergePlan, MergeReport, MergeUnsure, MergeVersion,
+    OtherCopy, find_copies,
 };
 pub use mutate::{ContainerChanges, ContainerOutcome};
 pub use packs::{
-    MAX_PACK_PAGE_SIZE, OtherState, PACKS_DIR, PackFile, ROOTS_DIR, SyncState, pack_files,
+    CleanupPlan, Expired, MAX_PACK_PAGE_SIZE, OtherState, PACKS_DIR, PackFile, ROOTS_DIR,
+    SyncState, pack_files,
 };
 pub use plan::{
     ContainerConflict, ContainerConflictKind, ContainerSource, Planned, available_name,
@@ -130,6 +131,11 @@ const INDEX_SECTION_STAMPS: u16 = 2;
 /// Only in a pack vault, where a merge gives a version a new id without
 /// writing it again.
 const ENTRY_FIELD_PAGES_ID: u16 = INDEX_CRITICAL | 1;
+/// Entry field: its [`Moves`], if there were any. Only in a pack vault.
+const ENTRY_FIELD_MOVES: u16 = INDEX_CRITICAL | 2;
+const MOVES_LEN: usize = 4 + 4;
+/// With its type and length.
+const ENTRY_FIELD_MOVES_LEN: usize = TLV_HEADER_LEN + MOVES_LEN;
 /// Type and length in front of a TLV value.
 const TLV_HEADER_LEN: usize = 2 + 4;
 /// An entry record without its name and page references: length(4) + id(16)
@@ -365,6 +371,17 @@ pub(crate) struct IndexEntry {
     pub(crate) thumb_pages: Vec<PageRef>,
     /// The id its pages were written for, if it is not `id`.
     pub(crate) pages_id: Option<EntryId>,
+    pub(crate) moves: Moves,
+}
+
+/// How often this content and its thumbnail were put on other pages. Only
+/// counted in a pack vault, where two states that hold the same content on
+/// different pages have to agree on which ones stay (see `merge/pages.rs`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Moves {
+    pub(crate) data: u32,
+    /// Also counts another thumbnail as a move.
+    pub(crate) thumb: u32,
 }
 
 impl IndexEntry {
@@ -380,6 +397,27 @@ impl IndexEntry {
     /// The id that is in its pages.
     pub(crate) fn pages_id(&self) -> &EntryId {
         self.pages_id.as_ref().unwrap_or(&self.id)
+    }
+}
+
+const NO_MOVES: Moves = Moves { data: 0, thumb: 0 };
+
+impl Moves {
+    fn encode(self) -> [u8; MOVES_LEN] {
+        let mut out = [0; MOVES_LEN];
+        out[..4].copy_from_slice(&self.data.to_le_bytes());
+        out[4..].copy_from_slice(&self.thumb.to_le_bytes());
+        out
+    }
+
+    /// `None` also for no moves at all: they are not written.
+    fn decode(value: &[u8]) -> Option<Moves> {
+        let (data, thumb) = value.split_first_chunk()?;
+        let moves = Moves {
+            data: u32::from_le_bytes(*data),
+            thumb: u32::from_le_bytes(thumb.try_into().ok()?),
+        };
+        (moves != NO_MOVES).then_some(moves)
     }
 }
 
@@ -486,6 +524,10 @@ pub(crate) enum Disk {
 }
 
 impl Disk {
+    fn is_packs(&self) -> bool {
+        matches!(self, Disk::Packs(_))
+    }
+
     /// `vault.pxc`, for what only that layout does.
     fn file(&self) -> Result<&File, ContainerError> {
         match self {
@@ -1225,6 +1267,9 @@ fn encode_index_body(
         if let Some(id) = &e.pages_id {
             encode_tlv(ENTRY_FIELD_PAGES_ID, id, &mut rec);
         }
+        if e.moves != NO_MOVES {
+            encode_tlv(ENTRY_FIELD_MOVES, &e.moves.encode(), &mut rec);
+        }
         body.extend_from_slice(&(rec.len() as u32).to_le_bytes());
         body.extend_from_slice(&rec);
     }
@@ -1323,8 +1368,8 @@ impl IndexSize {
             }
             size = if size.in_packs {
                 let refs = packs::list_len(&e.pages) + packs::list_len(&e.thumb_pages);
-                let id = TLV_HEADER_LEN + vault::ID_LEN;
-                size.plus_record(e.name.len(), 0).plus_bytes(refs + id)
+                let fields = TLV_HEADER_LEN + vault::ID_LEN + ENTRY_FIELD_MOVES_LEN;
+                size.plus_record(e.name.len(), 0).plus_bytes(refs + fields)
             } else {
                 size.plus_record(e.name.len(), e.pages.len() + e.thumb_pages.len())
             };
@@ -1547,6 +1592,11 @@ pub(crate) fn decode_index(
                         .filter(|_| entry.kind == EntryKind::File && entry.pages_id.is_none());
                     entry.pages_id =
                         Some(id.ok_or(ContainerError::Damaged("index has a wrong content id"))?);
+                } else if kind == ENTRY_FIELD_MOVES && in_packs {
+                    let moves = Moves::decode(value)
+                        .filter(|_| entry.kind == EntryKind::File && entry.moves == NO_MOVES);
+                    entry.moves =
+                        moves.ok_or(ContainerError::Damaged("index has a wrong move count"))?;
                 } else if kind & INDEX_CRITICAL != 0 {
                     return Err(ContainerError::UnsupportedFormat("index"));
                 }
@@ -1806,6 +1856,7 @@ fn decode_entry_fixed(
         thumb_size,
         thumb_pages,
         pages_id: None,
+        moves: NO_MOVES,
     })
 }
 
@@ -2630,6 +2681,7 @@ impl Container {
             thumb_size: 0,
             thumb_pages: Vec::new(),
             pages_id: None,
+            moves: NO_MOVES,
         });
         let mut next = self.next_index(new_entries, self.index.tags.clone())?;
         let n_index = self.reserve(lock, &mut next, n_data)?;
@@ -2785,6 +2837,7 @@ impl Container {
                         thumb_size: 0,
                         thumb_pages: Vec::new(),
                         pages_id: None,
+                        moves: NO_MOVES,
                     });
                     *status = BatchAddStatus::Added(id);
                     uncommitted.push(i);
@@ -3182,6 +3235,9 @@ impl Container {
         let mut new_entries = self.index.entries.clone();
         let entry = &mut new_entries[pos];
         entry.thumb_size = image.len() as u32;
+        if self.disk.is_packs() {
+            entry.moves.thumb = entry.moves.thumb.saturating_add(1);
+        }
         let old_thumbs = std::mem::replace(&mut entry.thumb_pages, placeholder_pages(n_thumb));
         let mut next = self.next_index(new_entries, self.index.tags.clone())?;
         let n_index = self.reserve(lock, &mut next, n_thumb)?;
@@ -3300,6 +3356,7 @@ impl Container {
         entry.thumb_size = 0;
         entry.thumb_pages = Vec::new();
         entry.pages_id = None;
+        entry.moves = NO_MOVES;
         let mut next = self.next_index(new_entries, self.index.tags.clone())?;
         let n_index = self.reserve(lock, &mut next, n_data)?;
 
@@ -3428,6 +3485,9 @@ impl Container {
             let thumb_pages = self.take_pages(&mut work_free, *n)?;
             let entry = &mut next.entries[*pos];
             entry.thumb_size = image.len() as u32;
+            if self.disk.is_packs() {
+                entry.moves.thumb = entry.moves.thumb.saturating_add(1);
+            }
             entry.thumb_pages =
                 self.write_thumb_pages(entry.pages_id(), image, &thumb_pages, room)?;
         }

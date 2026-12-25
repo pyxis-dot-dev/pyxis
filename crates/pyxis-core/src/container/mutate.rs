@@ -18,7 +18,7 @@
 use super::INDEX_VERSION_V1;
 use super::{
     Container, ContainerError, ContainerSource, CrashAt, EntryKind, IndexEntry, KIND_DATA,
-    KIND_THUMB, LogicalIndex, Stamps, check_lock, index_version, plan_relocate,
+    KIND_THUMB, LogicalIndex, NO_MOVES, Stamps, check_lock, index_version, plan_relocate,
 };
 use crate::KdfParams;
 use crate::ops;
@@ -373,6 +373,7 @@ impl Container {
                 thumb_size: src.thumb_size,
                 thumb_pages: src.thumb_pages.clone(),
                 pages_id: None,
+                moves: NO_MOVES,
             })
             .collect();
         let placeholders_start = new_entries.len();
@@ -517,6 +518,7 @@ impl Container {
             thumb_size: 0,
             thumb_pages: Vec::new(),
             pages_id: None,
+            moves: NO_MOVES,
         });
         self.replace_index(
             lock,

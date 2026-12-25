@@ -51,7 +51,7 @@ pub(crate) const ENTRY_LEN: usize = 8 + 2 * (4 + 4) + 1;
 pub(crate) type WriterId = [u8; 16];
 
 /// One change: the `count`-th one (from 1) of a writer.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct Dot {
     pub(crate) writer: WriterId,
     pub(crate) count: u32,
@@ -133,11 +133,14 @@ impl Writer {
 }
 
 pub(crate) fn now() -> i64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    #[cfg(test)]
+    let now = now + clock::AHEAD.get();
+    now
 }
 
 impl Stamps {
@@ -459,5 +462,16 @@ impl EntryStamp {
             name: dot,
             tags: vec![dot; n_tags],
         }
+    }
+}
+
+/// Lets tests go to another time.
+#[cfg(test)]
+pub(crate) mod clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// By how many seconds the clock of this test is ahead.
+        pub(crate) static AHEAD: Cell<i64> = const { Cell::new(0) };
     }
 }

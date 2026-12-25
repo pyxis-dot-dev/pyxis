@@ -304,7 +304,7 @@ fn a_pack_that_arrives_while_the_vault_is_open_can_be_read() {
 fn a_file_is_only_saved_if_the_vault_can_be_opened() {
     let scratch = Scratch::new();
     let mut v = Vault::create(scratch.dir("vault"), false);
-    let id = v.add("a.txt", b"data");
+    let id = v.add("a.txt", &[1; LONG]);
     v.add("later.txt", b"later");
     v.c.check_saved(&id).unwrap();
     let index_pack = v.c.index_pages[0].instance;

@@ -235,10 +235,13 @@ impl Session {
         })
     }
 
-    /// What other devices saved at the same time.
-    fn other_states(&self) -> Vec<OtherState> {
-        self.with_container(|c| c.other_states())
-            .unwrap_or_default()
+    /// What other devices saved at the same time, also what has arrived
+    /// since the vault was unlocked.
+    fn other_states(&self) -> Result<Vec<OtherState>, AppError> {
+        self.with_container_mut_res(|c| {
+            c.look_for_states()?;
+            Ok(c.other_states())
+        })
     }
 
     /// Conflict copies in the vault's folder, then the folders next to it
@@ -254,7 +257,7 @@ impl Session {
             needs_password: false,
             needs_keyfile: false,
         };
-        let mut copies: Vec<MergeCopy> = (self.other_states().iter())
+        let mut copies: Vec<MergeCopy> = (self.other_states()?.iter())
             .map(|state| MergeCopy {
                 is_other_device: true,
                 ..copy(&state.file, String::new(), Some(state.saved_at))
@@ -398,9 +401,8 @@ impl AppService {
         path: &Path,
         password: Option<Zeroizing<String>>,
     ) -> Result<OtherCopy, AppError> {
-        let states = session.other_states();
-        if let Some(nth) = states.iter().position(|state| state.file == path) {
-            return session.with_container_res(|c| OtherCopy::open_state(c, nth));
+        if (session.other_states()?.iter()).any(|state| state.file == path) {
+            return session.with_container_res(|c| OtherCopy::open_state(c, path));
         }
         if !path.is_dir() {
             return session.with_container_res(|c| OtherCopy::open_file(c, path));

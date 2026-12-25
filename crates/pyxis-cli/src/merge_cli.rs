@@ -66,23 +66,29 @@ fn merge_states(pw: &mut Passwords, dir: &Path, dry_run: bool) -> CliResult {
         return Ok(());
     }
     if dry_run {
-        for nth in 0..count {
+        for (nth, state) in c.other_states().iter().enumerate() {
             println!("State {} of {count}:", nth + 1);
-            let other = OtherCopy::open_state(&c, nth)?;
+            let other = OtherCopy::open_state(&c, &state.file)?;
             merge_one(&mut c, &lock, &other, true)?;
         }
         return Ok(());
     }
     // Each merge takes the state out of the list, and perhaps others with it.
-    let mut left = count;
-    while left > 0 {
-        let other = OtherCopy::open_state(&c, 0)?;
-        merge_one(&mut c, &lock, &other, false)?;
-        let now = c.other_states().len();
-        if now >= left {
-            return Err("a state of this vault could not be merged completely".into());
+    // One may need a pack that was deleted because of another one, and does
+    // not when that one is merged. So the others are tried first.
+    let mut at = 0;
+    while let Some(state) = c.other_states().get(at) {
+        let merged = OtherCopy::open_state(&c, &state.file)
+            .map_err(Into::into)
+            .and_then(|other| merge_one(&mut c, &lock, &other, false));
+        match merged {
+            Ok(_) if c.other_states().contains(state) => {
+                return Err("a state of this vault could not be merged completely".into());
+            }
+            Ok(_) => at = 0,
+            Err(_) if at + 1 < c.other_states().len() => at += 1,
+            Err(e) => return Err(e),
         }
-        left = now;
     }
     println!("Merged.");
     Ok(())

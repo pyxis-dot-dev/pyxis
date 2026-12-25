@@ -300,7 +300,8 @@ Open the `.iso` from the vault. Nothing is extracted; the video is decrypted in 
   vault opens with the password alone. If the old one needs a keyfile, turn that on again in the
   new vault's settings.
 - A [vault for a synced folder](#vaults-for-a-synced-folder) has no reserved capacity, so there is
-  nothing to grow or compact. **Check** and **Recover** work as above.
+  nothing to grow. It deletes old data by itself after a month; **Clean up now…** (`pyxis compact`) does
+  it at once. **Check** and **Recover** work as above.
 
 ---
 
@@ -373,7 +374,8 @@ the global `--keyfile <PATH>` flag for vaults using Keyfile 2FA:
 | `pyxis rekey <vault>` | Rotate master key and re-encrypt all pages (for a synced folder: `convert … --to synced`) |
 | `pyxis grow <vault> (--by SIZE \| --to SIZE \| --to-pages N)` | Grow reserved container capacity |
 | `pyxis compact <vault>` | Pack live pages forward and shrink container |
-| `pyxis merge <vault> [--dry-run]` | In a vault for a synced folder: bring together what several devices saved at the same time |
+| `pyxis compact <vault> [--yes] [--drop-unread]` | In a vault for a synced folder: delete everything that is not needed any more, now |
+| `pyxis merge <vault> [--dry-run]` | In a vault for a synced folder: bring together what several devices saved at the same time (commands that change the vault do so by themselves) |
 | `pyxis merge <vault> <other> [--dry-run] [--auto-grow] [--other-keyfile <file>]` | Take the changes of a conflict copy (`.pxc`) or another vault folder into `<vault>`; `<other>` is only read |
 | `pyxis check <vault>` | Authenticate header, superblocks, index, and all pages |
 | `pyxis recover <vault> <new-vault> [--include-partial]` | Salvage authentic entries into a fresh container |
@@ -439,19 +441,30 @@ its preview.
 - **If another device saves in the old folder after that**, choose **Merge another copy…** in the new vault
   and pick the old folder. Its changes are taken over.
 - **Two devices can save at the same time.** The sync app has no conflict to solve, and nothing is lost.
-  Pyxis says so when you unlock the vault. Choose **Merge…** (or run `pyxis merge <vault>`) to bring the
-  changes together, by the same rules as for a conflict copy (below). Until then you see the changes of
-  only one of the devices.
+  When you unlock the vault, Pyxis brings the changes together by itself, by the same rules as for a
+  conflict copy (below). If both devices changed the same file, both versions stay, and Pyxis tells you
+  their names. Delete the one you do not need.
+- **While the vault is open**, what other devices save is not taken in by itself. When you come back to the
+  window, Pyxis looks for it and offers **Merge…**. On the command line, commands that change the vault
+  merge first. The others only tell you that there is something to merge.
 - **If not everything has arrived yet**, Pyxis opens the latest state it can read and tells you what is
   missing. Such a file is listed but does not open. Let the sync app finish, lock the vault and unlock it
-  again. Pyxis sees what arrives only when it unlocks the vault. If the sync app is done and something is
-  still missing, look in its trash or version history for files in `packs/` and `roots/`.
-- **It only grows for now.** Every save adds at least 1 MiB, and old and deleted data stays in the folder.
-  A later version will clean up. Until then, a copy (`pyxis convert <vault> <new-vault> --to synced`) has
-  only what is in use.
+  again. If the sync app is done and something is still missing, look in its trash or version history for
+  files in `packs/` and `roots/`.
+- **Deleted data stays for 30 days.** Every save adds at least 1 MiB. Pyxis puts what is left of old files
+  together as you go on saving, and deletes what nothing has needed for 30 days when you unlock the vault.
+  The time is for your other devices: one that has not got the newer changes yet can still read all files.
+  A device can be away for longer. It then says that the vault is not completely synced until it has
+  everything, and what you changed there is merged as always.
+- **To delete it at once**, choose **Clean up now…** in **Vault Info & Maintenance**, or run
+  `pyxis compact <vault>`. Do this only when **all your devices have synced everything**, and with the vault
+  locked on the others. After that, deleted files cannot be recovered. If Pyxis says that saved changes
+  cannot be read, a device has probably not finished its upload. Wait for it, and have them deleted (the
+  checkbox, or `--drop-unread`) only if they are lost.
 - **Hide how full it is** (on by default) adds random data, so that the size of the folder says little
   about how much is in it. That takes up to a third more space, and at least 8 MiB. Now and then one save
-  uploads more, when the vault reaches its next size. What others can see anyway is in
+  uploads more, when the vault reaches its next size. After you delete a lot, the folder shows about how
+  much that was, until it grows again or you clean up. What others can see anyway is in
   [THREAT_MODEL.md](THREAT_MODEL.md) §2.
 - **To move the vault to another folder**, let the sync finish on all devices first. What arrives later
   stays in the old folder.

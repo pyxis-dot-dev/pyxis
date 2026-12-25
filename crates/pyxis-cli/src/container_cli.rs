@@ -6,8 +6,8 @@
 //! go through this backend.
 
 use super::{
-    CliResult, ConflictArg, Passwords, TagAction, Unlocked, check_new_password, confirm_wipe,
-    create_new_file, describe_kdf, inside_folder, progress_bar, warn_about_strength,
+    CliResult, ConflictArg, Passwords, TagAction, Unlocked, check_new_password, confirm,
+    confirm_wipe, create_new_file, describe_kdf, inside_folder, progress_bar, warn_about_strength,
 };
 use pyxis_core::container::{
     self, CheckReport, Container, ContainerChanges, ContainerConflictKind, ContainerError,
@@ -44,15 +44,51 @@ pub(crate) fn open_opened(
         header: _,
     } = unlocked;
     let c = Container::open(dir, key, &lock)?;
+    warn_if_not_synced(&c)?;
+    Ok((c, lock))
+}
+
+/// For a command that changes the vault. In a vault for a synced folder, it
+/// first merges what other devices saved at the same time, and deletes what
+/// nobody has needed for a month.
+fn open_to_change(
+    dir: &Path,
+    unlocked: Unlocked,
+) -> Result<(Container, VaultLock), Box<dyn Error>> {
+    let Unlocked {
+        key,
+        _lock: lock,
+        header: _,
+    } = unlocked;
+    let mut c = Container::open(dir, key, &lock)?;
+    let done = c.merge_other_states(&lock, &|| false);
+    if !done.merged.is_empty() {
+        eprintln!("Merged what other devices saved at the same time.");
+    }
+    let name = |id: &EntryId| c.meta(id).ok().map(|(name, _)| name);
+    for (one, other) in &done.both_kept {
+        if let (Some(one), Some(other)) = (name(one), name(other)) {
+            eprintln!("Changed on two devices, so both versions are there: {one}, {other}");
+        }
+    }
+    for e in &done.left {
+        eprintln!("Warning: what another device saved could not be merged: {e}");
+    }
+    warn_if_not_synced(&c)?;
+    c.delete_expired(&lock)?;
+    Ok((c, lock))
+}
+
+/// What a sync app still has to bring, and what is to be merged.
+fn warn_if_not_synced(c: &Container) -> CliResult {
     if let Some(sync) = c.sync_state()? {
         for line in describe_sync(&sync) {
             eprintln!("Warning: {line}");
         }
     }
-    Ok((c, lock))
+    Ok(())
 }
 
-/// What a sync app still has to bring, and what is to be merged.
 fn describe_sync(sync: &SyncState) -> Vec<String> {
     let mut lines = Vec::new();
     if sync.unread > 0 {
@@ -437,12 +473,12 @@ pub(crate) fn grow(
 
 /// Compact an experimental container vault to the smallest bucket that fits
 /// its contents plus headroom.
-pub(crate) fn compact(pw: &mut Passwords, dir: &Path) -> CliResult {
+pub(crate) fn compact(pw: &mut Passwords, dir: &Path, yes: bool, drop_unread: bool) -> CliResult {
     let unlocked = super::unlock_vault(pw, dir)?;
-    let (mut c, lock) = open_opened(dir, unlocked)?;
+    let (mut c, lock) = open_to_change(dir, unlocked)?;
     warn_if_degraded(&c);
     if c.params().layout != Layout::SingleFile {
-        return Err("a vault for a synced folder has no reserved room to give back".into());
+        return clean_up(pw, c, &lock, yes, drop_unread);
     }
     let before = c.page_count();
     let page_size = c.page_size();
@@ -463,6 +499,59 @@ pub(crate) fn compact(pw: &mut Passwords, dir: &Path) -> CliResult {
             );
         }
     }
+    Ok(())
+}
+
+/// The same for a vault for a synced folder.
+fn clean_up(
+    pw: &Passwords,
+    mut c: Container,
+    lock: &VaultLock,
+    yes: bool,
+    drop_unread: bool,
+) -> CliResult {
+    let Some(plan) = c.cleanup_plan()? else {
+        println!("This vault is as small as it can be already.");
+        return Ok(());
+    };
+    println!(
+        "The files of this vault can shrink from {} to about {}. About {} of that is new and has to be uploaded.",
+        format_byte_size(plan.current_bytes),
+        format_byte_size(plan.proposed_bytes),
+        format_byte_size(plan.written_bytes),
+    );
+    if plan.unread > 0 && !drop_unread {
+        return Err(format!(
+            "{} saved change(s) of this vault cannot be read. Wait until your sync app has finished. If they are lost, add --drop-unread to delete them for good.",
+            plan.unread
+        )
+        .into());
+    }
+    if !yes {
+        confirm(
+            pw,
+            "compact",
+            "Do this only when every device has synced everything and no other one has the vault open. What a device saved and has not uploaded completely can get lost. Deleted and replaced files cannot be recovered afterwards.",
+        )?;
+    }
+    let bar = progress_bar(plan.written_bytes, "Compacting");
+    let result = c.compact_packs(
+        lock,
+        drop_unread,
+        &mut |done, total| {
+            bar.set_length(total);
+            bar.set_position(done);
+        },
+        &|| false,
+    );
+    bar.finish_and_clear();
+    result?;
+    let files = container::pack_files(c.dir())?;
+    let bytes = files.iter().map(|file| file.bytes).sum();
+    println!(
+        "Compacted. The files of this vault take {} now.",
+        format_byte_size(bytes)
+    );
     Ok(())
 }
 
@@ -500,7 +589,7 @@ vault's own files (nothing was done)"
     let input = File::open(file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
     let total = meta.len();
     let stamp = wipe::FileStamp::of(&meta);
-    let (mut c, lock) = open_opened(dir, unlocked)?;
+    let (mut c, lock) = open_to_change(dir, unlocked)?;
     warn_if_degraded(&c);
     c.set_auto_grow(auto_grow);
     let bar = progress_bar(total, "Encrypting");
@@ -681,7 +770,7 @@ pub(crate) fn extract(dir: &Path, id: &EntryId, output: &Path, unlocked: Unlocke
 }
 
 pub(crate) fn remove(dir: &Path, name: &str, recursive: bool, unlocked: Unlocked) -> CliResult {
-    let (mut c, lock) = open_opened(dir, unlocked)?;
+    let (mut c, lock) = open_to_change(dir, unlocked)?;
     warn_if_degraded(&c);
     let entries = c.list();
     let exact: Vec<_> = entries.iter().filter(|e| e.name == name).cloned().collect();
@@ -722,7 +811,7 @@ pub(crate) fn move_or_copy(
     auto_grow: bool,
     unlocked: Unlocked,
 ) -> CliResult {
-    let (mut c, lock) = open_opened(dir, unlocked)?;
+    let (mut c, lock) = open_to_change(dir, unlocked)?;
     warn_if_degraded(&c);
     c.set_auto_grow(auto_grow);
     let entries = c.list();
@@ -891,7 +980,7 @@ fn export_relative(requested: &str, full: &str) -> String {
 }
 
 pub(crate) fn mkdir(dir: &Path, folder: &str, auto_grow: bool, unlocked: Unlocked) -> CliResult {
-    let (mut c, lock) = open_opened(dir, unlocked)?;
+    let (mut c, lock) = open_to_change(dir, unlocked)?;
     warn_if_degraded(&c);
     c.set_auto_grow(auto_grow);
     let folder = folder.strip_suffix('/').unwrap_or(folder);
@@ -926,7 +1015,11 @@ fn container_file_ids(c: &Container, names: &[String]) -> Result<Vec<EntryId>, B
 }
 
 pub(crate) fn tag(action: TagAction, unlocked: Unlocked) -> CliResult {
-    let (mut c, lock) = open_opened(&action_dir(&action), unlocked)?;
+    let dir = action_dir(&action);
+    let (mut c, lock) = match action {
+        TagAction::List { .. } => open_opened(&dir, unlocked)?,
+        _ => open_to_change(&dir, unlocked)?,
+    };
     warn_if_degraded(&c);
     match action {
         TagAction::Add { tag, names, .. } => {

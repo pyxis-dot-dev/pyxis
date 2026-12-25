@@ -302,7 +302,19 @@ enum Command {
     },
     /// Compact an experimental container vault, rewriting live pages
     /// toward the front and shrinking to the smallest bucket that fits.
-    Compact { dir: PathBuf },
+    /// In a vault for a synced folder, delete everything it does not need any
+    /// more, without waiting a month for devices that have not synced yet.
+    Compact {
+        dir: PathBuf,
+        /// Do not ask first (vaults for a synced folder).
+        #[arg(long)]
+        yes: bool,
+        /// Also delete saved changes that cannot be read, because they are
+        /// damaged or did not arrive completely, unless they came here in the
+        /// last 24 hours (vaults for a synced folder).
+        #[arg(long)]
+        drop_unread: bool,
+    },
     /// Take the changes of another copy of the vault into it. OTHER is the
     /// file a sync app left next to vault.pxc after a conflict ("vault
     /// (conflicted copy).pxc"), or the folder of another copy or another
@@ -634,7 +646,11 @@ fn run(cli: Cli) -> CliResult {
             by,
             to_pages,
         } => container_cli::grow(pw, &dir, to.as_deref(), by.as_deref(), to_pages),
-        Command::Compact { dir } => container_cli::compact(pw, &dir),
+        Command::Compact {
+            dir,
+            yes,
+            drop_unread,
+        } => container_cli::compact(pw, &dir, yes, drop_unread),
         Command::Merge {
             dir,
             other,
@@ -798,14 +814,21 @@ fn inside_folder(dir: &Path, file: &Path) -> bool {
 /// must pass `--yes` instead: standard input carries the password there,
 /// and a yes/no mixed into the same stream is too easy to get wrong.
 fn confirm_wipe(pw: &Passwords, file: &Path) -> CliResult {
-    if pw.from_stdin {
-        return Err("--wipe-originals with --password-stdin needs --yes (nothing was done)".into());
-    }
-    eprintln!(
+    let text = format!(
         "After adding it, {} will be overwritten and deleted (best-effort wipe).\n{}",
         file.display(),
         wipe::LIMITS_WARNING
     );
+    confirm(pw, "--wipe-originals", &text)
+}
+
+/// Shows `text` and lets the user type "yes". `what` is what needs `--yes` if
+/// nobody can be asked.
+fn confirm(pw: &Passwords, what: &str, text: &str) -> CliResult {
+    if pw.from_stdin {
+        return Err(format!("{what} with --password-stdin needs --yes (nothing was done)").into());
+    }
+    eprintln!("{text}");
     eprint!("Type \"yes\" to continue: ");
     io::stderr().flush()?;
     let mut answer = String::new();

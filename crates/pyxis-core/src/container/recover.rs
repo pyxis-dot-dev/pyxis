@@ -18,13 +18,14 @@
 //! If the source has an unfinished container rekey, check and salvage first
 //! finish or undo that rekey under the held lock, then inspect the live pair.
 
+use super::merge::take_in;
 use super::packs::{Packs, RootId, State, SyncState, read_states};
 use super::{
     CONTAINER_FILE, Container, ContainerError, ContainerParams, DEFAULT_PAGE_SIZE, Disk, EntryKind,
-    HEADER_FILE, IndexEntry, KIND_DATA, KIND_THUMB, LogicalIndex, MAX_PACK_PAGE_SIZE, PageRef,
-    PageSource, SuperParsed, SuperblockHealth, check_lock, create_inner, create_staged_container,
-    data_room, decode_index, expected_file_len, index_room, pages_for_bytes,
-    validate_superblock_pair, vault_path_exists,
+    HEADER_FILE, IndexEntry, KIND_DATA, KIND_THUMB, LogicalIndex, MAX_PACK_PAGE_SIZE, NO_MOVES,
+    PageRef, PageSource, SuperParsed, SuperblockHealth, check_lock, create_inner,
+    create_staged_container, data_room, decode_index, expected_file_len, index_room,
+    pages_for_bytes, validate_superblock_pair, vault_path_exists,
 };
 use crate::cipher::FILE_RANDOM_LEN;
 use crate::store::{self, VaultLock};
@@ -427,10 +428,10 @@ impl Inspector {
     /// Another current state of the pack vault that is open.
     pub(super) fn open_state(
         container: &Container,
-        nth: usize,
+        file: &Path,
     ) -> Result<Snapshot, ContainerError> {
         let (key, params) = (container.key_ref_clone(), container.params.clone());
-        let state = Packs::read_other(&container.disk, nth, &key, &params)?;
+        let state = Packs::read_other(&container.disk, file, &key, &params)?;
         Ok(Snapshot {
             disk: container.disk.reader()?,
             key,
@@ -504,7 +505,6 @@ impl Inspector {
         }
         let (key, params) = (&self.key, &self.header_params);
         let mut states = read_states(&self.disk, key, params)?;
-        let packs = self.disk.packs()?;
         let at = match self.root {
             None => 0,
             Some(root) => match states.current.iter().position(|state| state.id() == root) {
@@ -519,9 +519,8 @@ impl Inspector {
             },
         };
         let mut sync = SyncState {
-            unread: states.unread,
-            others: states.current.len().saturating_sub(1),
-            missing: Vec::new(),
+            unread: states.unread.len(),
+            ..SyncState::default()
         };
         let mut slot = SlotStatus {
             authentic: false,
@@ -530,7 +529,10 @@ impl Inspector {
         };
         let mut usable = None;
         if at < states.current.len() {
-            let state = states.current.swap_remove(at);
+            let mut state = states.current.remove(at);
+            let packs = self.disk.packs_mut()?;
+            (states.current).retain(|other| !take_in(&mut state.index, &other.index, packs));
+            sync.others = states.current.len();
             sync.missing = packs.missing(params.page_size, &state.index)?;
             slot = SlotStatus {
                 authentic: true,
@@ -1356,6 +1358,7 @@ impl Inspector {
                 thumb_size: 0,
                 thumb_pages: Vec::new(),
                 pages_id: None,
+                moves: NO_MOVES,
                 name: old.name.clone(),
                 ..*old
             };

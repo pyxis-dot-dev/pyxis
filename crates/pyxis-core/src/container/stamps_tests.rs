@@ -580,6 +580,7 @@ fn sample_index() -> LogicalIndex {
         thumb_size: 0,
         thumb_pages: Vec::new(),
         pages_id: None,
+        moves: NO_MOVES,
     };
     let mut tags = Tags::new();
     tags.add(&[[1; 16], [3; 16]], "beach").unwrap();
@@ -996,6 +997,7 @@ fn an_index_at_the_size_limit_is_saved_without_stamps() {
             thumb_size: 0,
             thumb_pages: Vec::new(),
             pages_id: None,
+            moves: NO_MOVES,
         })
         .collect();
     let stamps = Stamps::baseline(&index_page([1; 16]), &entries, &Tags::new());

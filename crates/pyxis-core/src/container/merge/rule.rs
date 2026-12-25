@@ -21,8 +21,10 @@
 //! does not say what it has seen. A file that is missing there may be deleted
 //! or unknown. It stays, and is reported ([`Merged::unsure`]).
 
+use super::Shared;
+use super::pages::Versions;
 use crate::container::stamps::{Dot, EntryStamp, SeenWriter, Stamps, WriterId};
-use crate::container::{ContainerError, EntryKind, IndexEntry, LogicalIndex, PageRef};
+use crate::container::{ContainerError, EntryKind, IndexEntry, LogicalIndex};
 use crate::ops;
 use crate::tags::{MAX_TAGS_PER_ENTRY, TagError, Tags, tag_key};
 use crate::vault::{EntryId, MAX_NAME_LEN};
@@ -267,6 +269,7 @@ impl<'a> Kept<'a> {
 }
 
 struct Merger<'a> {
+    shared: Shared,
     ours: Copy<'a>,
     theirs: Copy<'a>,
     kept: Vec<Kept<'a>>,
@@ -281,9 +284,11 @@ struct Merger<'a> {
 pub(crate) fn merge(
     ours: &LogicalIndex,
     theirs: &LogicalIndex,
+    shared: Shared,
     same_content: SameContent<'_>,
 ) -> Result<Merged, ContainerError> {
     let mut m = Merger {
+        shared,
         ours: Copy::new(Side::Ours, ours, theirs),
         theirs: Copy::new(Side::Theirs, theirs, ours),
         kept: Vec::with_capacity(ours.entries.len()),
@@ -463,9 +468,7 @@ impl<'a> Merger<'a> {
         if let Some(&second) = stay.get(1) {
             if first.same_content(&second, same_content)? {
                 (kept.content, kept.saved_at) = self.same_content_stamp(id, &first, &second);
-                if second.side == Side::Ours {
-                    kept.held = second; // nothing to copy then
-                }
+                kept.held = self.cheaper(&kept.content, first, second);
             } else {
                 let mut aside = aside_id(id, &second.stamp.content);
                 // An older Pyxis may have dropped the stamp of this version
@@ -484,6 +487,7 @@ impl<'a> Merger<'a> {
         } else if let Some(twin) = twin {
             if twin.stamp.content != first.stamp.content {
                 (kept.content, kept.saved_at) = self.same_content_stamp(id, &first, &twin);
+                kept.held = self.cheaper(&kept.content, first, twin);
             }
         } else if (x.is_none() || y.is_none())
             && first.entry.kind == EntryKind::File
@@ -562,6 +566,18 @@ impl<'a> Merger<'a> {
         };
         let stays = if x_stays { x } else { y };
         (stays.stamp.content, stays.stamp.saved_at)
+    }
+
+    /// Which of two equal files the merged vault takes its content from. It
+    /// gets the stamp `content`.
+    fn cheaper<'b>(&self, content: &Dot, x: Held<'b>, y: Held<'b>) -> Held<'b> {
+        // In a folder with both states, the pages that belong to the stamp
+        // have to stay: other states may hold them as well.
+        let is_here = |held: &Held<'_>| match self.shared {
+            Shared::AllPacks => held.stamp.content == *content,
+            Shared::SameEntry | Shared::OurPacks => held.side == Side::Ours,
+        };
+        if is_here(&y) && !is_here(&x) { y } else { x }
     }
 
     /// The later of two changes of the same thing, if one of them was made
@@ -700,7 +716,27 @@ impl<'a> Merger<'a> {
         self.made.push(dot);
     }
 
+    /// Lets the versions that this vault has under any id come from here.
+    /// There is nothing to copy then.
+    fn prefer_ours(&mut self) {
+        let is_theirs = |k: &Kept<'_>| k.held.side == Side::Theirs;
+        if !self.kept.iter().any(is_theirs) {
+            return;
+        }
+        let (ours, theirs) = (self.ours.index, self.theirs.index);
+        let versions = Versions::of(ours, theirs);
+        let here: HashMap<_, usize> = (0..ours.entries.len())
+            .map(|pos| (versions.name(ours, pos), pos))
+            .collect();
+        for k in self.kept.iter_mut().filter(|k| is_theirs(k)) {
+            if let Some(&pos) = here.get(&versions.name(theirs, k.held.pos)) {
+                k.held = self.ours.at(pos);
+            }
+        }
+    }
+
     fn finish(mut self) -> Result<Merged, ContainerError> {
+        self.prefer_ours();
         settle_names(&mut self.kept);
         let mut writers = self.ours.index.stamps.writers.clone();
         let mut at: HashMap<WriterId, usize> =
@@ -767,13 +803,14 @@ fn finish(kept: Vec<Kept<'_>>, writers: Vec<SeenWriter>) -> Result<Merged, Conta
             thumb_size: k.held.entry.thumb_size,
             thumb_pages: k.held.entry.thumb_pages.clone(),
             pages_id: pages_id_for(&k.id, k.held.entry),
+            moves: k.held.entry.moves,
         });
     }
     Ok(merged)
 }
 
 /// What `IndexEntry::pages_id` is if the entry `id` has the pages of `source`.
-fn pages_id_for(id: &EntryId, source: &IndexEntry) -> Option<EntryId> {
+pub(super) fn pages_id_for(id: &EntryId, source: &IndexEntry) -> Option<EntryId> {
     Some(*source.pages_id()).filter(|pages_id| pages_id != id)
 }
 
@@ -795,34 +832,6 @@ impl Merged {
     /// If saving this would change nothing in `ours`.
     pub(crate) fn is_like(&self, ours: &LogicalIndex) -> bool {
         self.stamps.writers == ours.stamps.writers && self.has_files_of(ours)
-    }
-
-    /// Two states of a pack vault may have the same version of a file on
-    /// different pages, if a device wrote it again. Those in the pack with
-    /// the greater id stay, so that all devices agree.
-    pub(crate) fn agree_on_pages(&mut self, ours: &LogicalIndex, theirs: &LogicalIndex) {
-        let pack = |pages: &[PageRef]| pages.first().map(|page| page.instance);
-        let rank = |e: &IndexEntry| (pack(&e.pages), pack(&e.thumb_pages));
-        for (at, entry) in self.entries.iter_mut().enumerate() {
-            let content = self.stamps.entries[at].content;
-            let held_by = |index: &LogicalIndex| {
-                let pos = index.by_id.get(&entry.id).copied()?;
-                (index.stamps.entries[pos].content == content).then_some(pos)
-            };
-            let (Some(x), Some(y)) = (held_by(ours), held_by(theirs)) else {
-                continue;
-            };
-            let (from, source) = if rank(&theirs.entries[y]) > rank(&ours.entries[x]) {
-                ((Side::Theirs, y), &theirs.entries[y])
-            } else {
-                ((Side::Ours, x), &ours.entries[x])
-            };
-            self.from[at] = from;
-            entry.pages = source.pages.clone();
-            entry.thumb_size = source.thumb_size;
-            entry.thumb_pages = source.thumb_pages.clone();
-            entry.pages_id = pages_id_for(&entry.id, source);
-        }
     }
 
     /// If the questions to the user are about the same versions of the files
@@ -873,6 +882,7 @@ impl Merged {
                 entry.thumb_size = version.thumb_size;
                 entry.thumb_pages = version.thumb_pages.clone();
                 entry.pages_id = pages_id_for(&entry.id, version);
+                entry.moves = version.moves;
                 self.stamps.entries[first].saved_at = self.stamps.entries[second].saved_at;
             }
             // A new version, although nothing in it is new: if another device

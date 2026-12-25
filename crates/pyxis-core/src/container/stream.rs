@@ -18,8 +18,8 @@
 //! `Zeroizing` buffer in RAM.
 
 use super::{
-    Container, ContainerError, Disk, EntryKind, IndexEntry, IndexSize, KIND_DATA, PageRef,
-    alloc_unique_id, bit_set, check_lock, data_room, give_back,
+    Container, ContainerError, Disk, EntryKind, IndexEntry, IndexSize, KIND_DATA, NO_MOVES,
+    PageRef, alloc_unique_id, bit_set, check_lock, data_room, give_back,
 };
 use crate::store::VaultLock;
 use crate::vault::{EntryId, clean_entry_path};
@@ -352,6 +352,7 @@ impl Container {
             thumb_size: 0,
             thumb_pages: Vec::new(),
             pages_id: None,
+            moves: NO_MOVES,
         });
         let mut next = self.next_index(entries, tags)?;
         // May grow (one commit of its own; this stream stays open and its

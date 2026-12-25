@@ -874,6 +874,51 @@ fn synced_vault_merges_what_two_devices_saved() {
 }
 
 #[test]
+fn synced_vault_merges_by_itself_and_is_compacted() {
+    let tmp = scratch("synced-compact");
+    let (vault, laptop) = (tmp.join("vault"), tmp.join("laptop"));
+    let args = ["create", s(&vault), "--synced", "--strength", "low"];
+    ok(&[&args[..], &["--page-size", "1024"]].concat(), PW);
+    let put = |vault: &Path, name: &str, len: usize| {
+        let file = tmp.join(name);
+        fs::write(&file, vec![7; len]).unwrap();
+        let out = run(&["add", s(vault), s(&file)], PW);
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    put(&vault, "first.bin", 100_000);
+    sync_folder(&vault, &laptop);
+    put(&laptop, "theirs.bin", 100);
+    put(&vault, "mine.bin", 100);
+    sync_folder(&laptop, &vault);
+    let note = put(&vault, "later.bin", 100);
+    assert!(note.contains("Merged what other devices saved"), "{note}");
+    assert!(ok(&["list", s(&vault)], PW).contains("4 file(s)"));
+    ok(&["rm", s(&vault), "first.bin"], PW);
+
+    let size = || -> u64 {
+        let packs = fs::read_dir(vault.join("packs")).unwrap();
+        packs.map(|p| p.unwrap().metadata().unwrap().len()).sum()
+    };
+    let before = size();
+    let refused = stderr_of(&["compact", s(&vault)]);
+    assert!(refused.contains("needs --yes"), "{refused}");
+    let part = vault.join(format!("roots/{}.pxr", "5".repeat(32)));
+    fs::write(&part, "part of a file").unwrap();
+    let refused = stderr_of(&["compact", s(&vault), "--yes"]);
+    assert!(refused.contains("--drop-unread"), "{refused}");
+    assert_eq!(size(), before);
+    fs::remove_file(part).unwrap();
+    let out = ok(&["compact", s(&vault), "--yes"], PW);
+    assert!(out.contains("Compacted."), "{out}");
+    assert!(size() < before);
+    assert!(ok(&["list", s(&vault)], PW).contains("3 file(s)"));
+    let out = ok(&["compact", s(&vault), "--yes"], PW);
+    assert!(out.contains("as small as it can be"), "{out}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn convert_makes_a_new_vault_with_the_other_layout() {
     let tmp = scratch("convert");
     let (single, synced, back) = (tmp.join("single"), tmp.join("synced"), tmp.join("back"));

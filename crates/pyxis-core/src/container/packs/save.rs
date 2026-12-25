@@ -1,7 +1,7 @@
 //! Saving a state of a pack vault: its packs, then its root.
 
 use super::states::Root;
-use super::table::{MAX_PAGES, ROW_LEN, TABLE_FIXED_LEN, extents};
+use super::table::{EXTENT_LEN, KEPT_FOR, MAX_PAGES, ROW_LEN, TABLE_FIXED_LEN, extents};
 use super::{
     MAX_PACK_PAGES, MIN_PACK_PAGES, PackId, PackInfo, PackState, PackTable, Packs, pack_size_for,
 };
@@ -9,8 +9,8 @@ use crate::container::grow::check_disk_space;
 use crate::container::stamps::{Dot, now};
 use crate::container::{
     Container, ContainerError, CrashAt, Disk, KIND_DATA, KIND_THUMB, LogicalIndex, MAX_INDEX_BYTES,
-    PACK_INDEX_VERSION, PageLists, PageRef, capacity_pages_at_least, check_lock, encode_index_body,
-    encode_index_head, fresh_id, index_room, pages_for_bytes, stamps,
+    NO_MOVES, PACK_INDEX_VERSION, PageLists, PageRef, capacity_pages_at_least, check_lock,
+    encode_index_body, encode_index_head, fresh_id, index_room, pages_for_bytes, stamps,
 };
 use crate::store::{self, StoreError, VaultLock};
 use crate::vault::Layout;
@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
 
 /// Sizes of the whole vault are counted in these many pages.
-const UNIT: u32 = MIN_PACK_PAGES;
+pub(super) const UNIT: u32 = MIN_PACK_PAGES;
 /// The most that a reader accepts.
 const MAX_UNITS: u32 = MAX_PAGES as u32 / UNIT;
 /// No data and no padding is added to a vault with more than this. The rest
@@ -30,7 +30,7 @@ const TOO_LARGE: ContainerError = ContainerError::InvalidInput(
 );
 
 /// What a save writes after the data.
-struct Plan {
+pub(super) struct Plan {
     table: PackTable,
     /// The packs for the rest of the index if it does not fit in the one that
     /// is being filled, and before them that one, if there is none yet.
@@ -39,6 +39,38 @@ struct Plan {
     new_padding: Vec<(PackId, u32)>,
     surplus: Vec<PackId>,
     index: Vec<u8>,
+    pub(super) room: Room,
+}
+
+/// What still fits in the packs of a save without a new one or a larger one.
+#[derive(Clone, Copy)]
+pub(super) struct Room {
+    /// Pages in the packs that the index goes to, without those that have
+    /// data already.
+    pages: u32,
+    index_len: usize,
+    /// Bytes of the index that a page takes.
+    index_room: u32,
+}
+
+impl Room {
+    /// Whether `pages` more pages fit, if the index gets longer by `len`
+    /// bytes because of them.
+    pub(super) fn fits(&self, pages: u32, len: usize) -> bool {
+        // They may be in two packs instead of one.
+        let index_len = self.index_len + len + EXTENT_LEN;
+        pages_for_bytes(self.index_room, index_len as u64)
+            .is_ok_and(|index| pages.saturating_add(index) <= self.pages)
+    }
+}
+
+/// Why a state is saved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Why {
+    Change,
+    /// To give back as much room as possible (see `clean.rs`). No device
+    /// needs any older state.
+    Compaction,
 }
 
 impl Container {
@@ -50,10 +82,19 @@ impl Container {
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
+        self.save_draft(next, Why::Change, crash)
+    }
+
+    pub(super) fn save_draft(
+        &mut self,
+        next: LogicalIndex,
+        why: Why,
+        crash: Option<CrashAt>,
+    ) -> Result<(), ContainerError> {
         let result = if self.disk.packs()?.has_lost_draft() {
             Err(io::Error::other("not everything that is to be saved could be written").into())
         } else {
-            self.save_packs_inner(next, crash)
+            self.save_packs_inner(next, why, crash)
         };
         self.disk.packs_mut()?.discard_draft();
         result
@@ -62,6 +103,7 @@ impl Container {
     fn save_packs_inner(
         &mut self,
         mut next: LogicalIndex,
+        why: Why,
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
         // Each save has a stamp of its own. Without a change of a file, the
@@ -78,7 +120,9 @@ impl Container {
             "this vault has used every generation number",
         ))?;
 
-        let plan = self.plan_save(&next, generation)?;
+        self.disk.packs_mut()?.drop_unused(&next);
+        self.tidy(&mut next, generation, why)?;
+        let plan = self.plan_save(&next, generation, why)?;
         let index_pages = self.write_plan(&plan)?;
         super::check_page_use(
             &plan.table,
@@ -122,11 +166,15 @@ impl Container {
         next.tags.mark_clean();
         next.stamps_section = None;
         packs.keep_draft();
-        (packs.others).retain(|other| !other.is_replaced_by(&next.stamps.writers));
-        let replaced = std::mem::replace(&mut packs.root, root.id);
+        self.index_pages.clone_from(&root.index_pages);
+        packs.saw(&next.stamps.writers);
+        let replaced = std::mem::replace(&mut packs.root, root);
         if packs.is_unseen {
-            packs.delete_root(&replaced);
+            packs.delete_root(&replaced.id);
+        } else {
+            packs.replaced.push(replaced);
         }
+        packs.replaced.append(&mut packs.absorbed);
         packs.surplus.extend(plan.surplus);
         for id in std::mem::take(&mut packs.surplus) {
             if !packs.delete_pack(&id) {
@@ -137,7 +185,6 @@ impl Container {
         self.generation = generation;
         self.writer = writer.after_saving(&next.stamps);
         self.index = next;
-        self.index_pages = root.index_pages;
         Ok(())
     }
 
@@ -158,6 +205,7 @@ impl Container {
             let entry = entry.clone();
             let mut new = entry.clone();
             new.pages_id = None;
+            new.moves = NO_MOVES;
             // A thumbnail can be made again, so an unreadable one is left out.
             let mut thumb_pages = entry.thumb_pages.as_slice();
             if self.pages().thumbnail(&entry).is_err() {
@@ -192,12 +240,15 @@ impl Container {
         n_index: u32,
     ) -> Result<(), ContainerError> {
         let packs = self.disk.packs()?;
-        let units = |is_padding| -> u64 {
+        let now = now();
+        let units = |which: &dyn Fn(PackState) -> bool| -> u64 {
             (self.index.packs.list.iter())
-                .filter(|p| (p.state == PackState::Padding) == is_padding)
+                .filter(|p| which(p.state))
                 .map(|p| u64::from(p.pages / UNIT))
                 .sum()
         };
+        let padding = units(&|state| state == PackState::Padding);
+        let expired = units(&|state| state.is_expired(now));
         let drafts = packs.streams.values().chain([&packs.draft]);
         let written: u64 = (drafts.flat_map(|draft| &draft.written))
             .map(|(_, pages)| u64::from(pages / UNIT))
@@ -210,7 +261,7 @@ impl Container {
         };
         let new = (new / u64::from(MAX_PACK_PAGES) * u64::from(MAX_PACK_PAGES) + u64::from(last))
             / u64::from(UNIT);
-        let used = units(false) + written + new;
+        let used = units(&|state| state != PackState::Padding) + written + new;
         let limit = if n_alloc > n_index {
             MAX_UNITS_TO_FILL
         } else {
@@ -219,13 +270,15 @@ impl Container {
         if used > u64::from(limit) {
             return Err(TOO_LARGE);
         }
-        let padding = if self.params.layout == (Layout::Packs { hide_used: true }) {
-            let padded = capacity_pages_at_least(used as u32)?.max(self.index.packs.padded);
-            u64::from(padded).saturating_sub(used + units(true))
-        } else {
-            0
-        };
-        let bytes = (new + padding) * u64::from(UNIT) * u64::from(self.params.page_size);
+        let mut new_padding = 0;
+        if self.params.layout == (Layout::Packs { hide_used: true }) {
+            let used = used - expired;
+            let padded = capacity_pages_at_least(used as u32)?;
+            if padded > self.index.packs.padded {
+                new_padding = u64::from(padded).saturating_sub(used + padding);
+            }
+        }
+        let bytes = (new + new_padding) * u64::from(UNIT) * u64::from(self.params.page_size);
         check_disk_space(&self.dir, bytes)
     }
 
@@ -234,28 +287,28 @@ impl Container {
     /// The index lists all packs, also those it is in itself and the padding.
     /// So its length depends on how many packs there are, and the other way
     /// round. Both only go up here until they fit.
-    fn plan_save(&mut self, next: &LogicalIndex, generation: u64) -> Result<Plan, ContainerError> {
+    ///
+    /// It changes nothing, so it can also be asked just to see what fits.
+    pub(super) fn plan_save(
+        &self,
+        next: &LogicalIndex,
+        generation: u64,
+        why: Why,
+    ) -> Result<Plan, ContainerError> {
         let hide_used = self.params.layout == Layout::Packs { hide_used: true };
         let lists = (next.entries.iter()).flat_map(|e| [&e.pages, &e.thumb_pages]);
         if lists.map(Vec::len).sum::<usize>() > MAX_PAGES {
             return Err(TOO_LARGE);
         }
-        let packs = self.disk.packs_mut()?;
+        let packs = self.disk.packs()?;
         let (first_pack, filled) = match &packs.draft.filling {
             Some(pack) => (pack.id, pack.pages),
-            None => (packs.new_pack_id(), 0),
+            None => (fresh_id(), 0),
         };
-        let live: HashSet<PackId> = (next.entries.iter())
-            .flat_map(|e| extents(&e.pages).chain(extents(&e.thumb_pages)))
-            .map(|run| run[0].instance)
-            .collect();
-        let is_known_to_both = |id: &PackId| {
-            let lists = [&self.index.packs.list, &next.packs.list];
-            lists.iter().all(|list| list.iter().any(|p| p.id == *id))
-        };
+        let live = live_packs(next);
+        let now = now();
 
         let mut table = PackTable::default();
-        let mut padding: Vec<PackInfo> = Vec::new();
         let mut known: HashMap<PackId, usize> = HashMap::new();
         for pack in self.index.packs.list.iter().chain(&next.packs.list) {
             if let Some(&at) = known.get(&pack.id) {
@@ -263,26 +316,24 @@ impl Container {
                 *state = state.join(pack.state);
                 continue;
             }
-            if pack.state == PackState::Padding {
-                // In a merge, one that is not here may be deleted already.
-                let is_gone = !next.packs.list.is_empty()
-                    && !is_known_to_both(&pack.id)
-                    && !packs.pack_path(&pack.id).exists();
-                if !is_gone && !padding.iter().any(|p| p.id == pack.id) {
-                    padding.push(pack.clone());
-                }
-                continue;
-            }
             known.insert(pack.id, table.list.len());
             table.list.push(pack.clone());
         }
+        let is_padding = |pack: &mut PackInfo| pack.state == PackState::Padding;
+        let padding: Vec<PackInfo> = table.list.extract_if(.., is_padding).collect();
         for pack in &mut table.list {
             pack.state = match pack.state {
                 _ if live.contains(&pack.id) => PackState::InUse,
-                PackState::Retired { since } => PackState::Retired { since },
-                _ => PackState::Retired { since: now() },
+                _ if why == Why::Compaction => PackState::Retired { since: 0 },
+                // Not later than now: if some clock was wrong, the pack would
+                // stay for years.
+                PackState::Retired { since } => PackState::Retired {
+                    since: since.min(now),
+                },
+                _ => PackState::Retired { since: now },
             };
         }
+        (table.list).retain(|pack| !(pack.state.is_forgotten(now) && packs.is_gone(&pack.id)));
         let mut surplus = Vec::new();
         if packs.is_unseen {
             table.list.retain(|pack| {
@@ -291,25 +342,21 @@ impl Container {
                 stays
             });
         }
-        // One that has only pages of a file that could not be read to its end
-        // does not stay.
-        let written = std::mem::take(&mut packs.draft.written);
-        let (written, unused): (Vec<_>, _) =
-            (written.into_iter()).partition(|(id, _)| live.contains(id));
-        packs.draft.written = written;
-        for (id, _) in unused {
-            if !packs.delete_pack(&id) {
-                surplus.push(id);
-            }
-        }
         let new_packs = packs.draft.written.iter();
         table.list.extend(new_packs.map(|(id, pages)| PackInfo {
             id: *id,
             pages: *pages,
             state: PackState::InUse,
         }));
-        let used: u32 = table.list.iter().map(|p| p.pages / UNIT).sum();
-        let old_padded = self.index.packs.padded.max(next.packs.padded);
+        let units =
+            |packs: &mut dyn Iterator<Item = &PackInfo>| packs.map(|p| p.pages / UNIT).sum();
+        let used: u32 = units(&mut (table.list.iter()).filter(|p| !p.state.is_expired(now)));
+        // Nobody needs these, so they may be deleted at any time.
+        let expired: u32 = units(&mut (table.list.iter()).filter(|p| p.state.is_expired(now)));
+        let old_padded = match why {
+            Why::Change => self.index.packs.padded.max(next.packs.padded),
+            Why::Compaction => 0,
+        };
 
         let mut numbers = table.numbers();
         numbers.insert(first_pack, table.list.len() as u32);
@@ -318,12 +365,19 @@ impl Container {
         encode_index_body(next, PageLists::Extents(&numbers), &mut body)?;
         let room = index_room(self.params.page_size) as u32;
 
+        // Padding that is given up stays in the list for a while, or a merge
+        // with a state that still has it would take it for some that has not
+        // arrived yet.
+        let n_dropped = |fitted: &Padding| match packs.is_unseen {
+            true => 0,
+            false => padding.len() - fitted.kept.len(),
+        };
         let listed = table.list.len();
         let (mut index_pages, mut n_padding) = (0u32, 0usize);
         let (sizes, padded, fitted) = loop {
             let sizes = index_pack_sizes(filled, index_pages);
             let used = used + sizes.iter().map(|pages| pages / UNIT).sum::<u32>();
-            if used > MAX_UNITS {
+            if used + expired > MAX_UNITS {
                 return Err(TOO_LARGE);
             }
             let padded = if hide_used {
@@ -331,8 +385,9 @@ impl Container {
             } else {
                 0
             };
-            let fitted = fit_padding(&padding, padded, used);
-            n_padding = n_padding.max(fitted.kept.len() + fitted.new);
+            let limit = MAX_UNITS_TO_FILL.saturating_sub(expired);
+            let fitted = fit_padding(&padding, padded, used, limit, padded > old_padded);
+            n_padding = n_padding.max(fitted.kept.len() + n_dropped(&fitted) + fitted.new);
             let rows = listed + sizes.len() + n_padding;
             let len = index.len() + TABLE_FIXED_LEN + rows * ROW_LEN + body.len();
             if len > MAX_INDEX_BYTES {
@@ -346,7 +401,7 @@ impl Container {
         };
 
         let mut index_packs = vec![first_pack];
-        index_packs.extend(sizes[1..].iter().map(|_| packs.new_pack_id()));
+        index_packs.extend(sizes[1..].iter().map(|_| fresh_id()));
         table
             .list
             .extend(index_packs.iter().zip(&sizes).map(|(id, pages)| PackInfo {
@@ -355,14 +410,23 @@ impl Container {
                 state: PackState::InUse,
             }));
         // More than are needed if a longer index left less room to fill.
-        let n_new = n_padding - fitted.kept.len();
-        let new_padding: Vec<(PackId, u32)> = (0..n_new)
-            .map(|_| (packs.new_pack_id(), fitted.pack_size))
-            .collect();
-        surplus.extend(
-            (padding.iter().map(|p| p.id))
-                .filter(|id| !fitted.kept.iter().any(|kept| kept.id == *id)),
-        );
+        let n_new = n_padding - fitted.kept.len() - n_dropped(&fitted);
+        let new_padding: Vec<(PackId, u32)> =
+            (0..n_new).map(|_| (fresh_id(), fitted.pack_size)).collect();
+        let mut dropped = padding.clone();
+        dropped.retain(|pack| !fitted.kept.contains(pack));
+        surplus.extend(dropped.iter().map(|pack| pack.id));
+        if !packs.is_unseen {
+            // Nobody ever needed it, so its time is up already.
+            let since = match why {
+                Why::Change => now.saturating_sub(KEPT_FOR),
+                Why::Compaction => 0,
+            };
+            table.list.extend(dropped.into_iter().map(|pack| PackInfo {
+                state: PackState::Retired { since },
+                ..pack
+            }));
+        }
         table.list.extend(fitted.kept);
         table
             .list
@@ -380,7 +444,13 @@ impl Container {
         if filled > 0 {
             index_packs.remove(0);
         }
+        let room = Room {
+            pages: sizes.iter().sum::<u32>() - filled,
+            index_len: index.len(),
+            index_room: room,
+        };
         Ok(Plan {
+            room,
             table,
             index_packs,
             new_padding,
@@ -432,9 +502,35 @@ impl Container {
     }
 }
 
+/// The packs that entries have pages in.
+pub(super) fn live_packs(index: &LogicalIndex) -> HashSet<PackId> {
+    (index.entries.iter())
+        .flat_map(|e| extents(&e.pages).chain(extents(&e.thumb_pages)))
+        .map(|run| run[0].instance)
+        .collect()
+}
+
+impl Packs {
+    /// Deletes the packs that were written for this save, but that nothing in
+    /// `next` is in: they have only pages of a file that could not be read to
+    /// its end.
+    fn drop_unused(&mut self, next: &LogicalIndex) {
+        let live = live_packs(next);
+        let written = std::mem::take(&mut self.draft.written);
+        let (written, unused): (Vec<_>, _) =
+            (written.into_iter()).partition(|(id, _)| live.contains(id));
+        self.draft.written = written;
+        for (id, _) in unused {
+            if !self.delete_pack(&id) {
+                self.surplus.push(id);
+            }
+        }
+    }
+}
+
 /// The page counts of the packs that `index_pages` more pages go to, if the
 /// first one has `filled` already.
-fn index_pack_sizes(filled: u32, index_pages: u32) -> Vec<u32> {
+pub(super) fn index_pack_sizes(filled: u32, index_pages: u32) -> Vec<u32> {
     let mut left = filled + index_pages;
     let mut sizes = Vec::new();
     while left > MAX_PACK_PAGES {
@@ -445,23 +541,32 @@ fn index_pack_sizes(filled: u32, index_pages: u32) -> Vec<u32> {
     sizes
 }
 
-struct Padding {
-    kept: Vec<PackInfo>,
+pub(super) struct Padding {
+    pub(super) kept: Vec<PackInfo>,
     /// How many new packs are needed, and their page count.
-    new: usize,
-    pack_size: u32,
+    pub(super) new: usize,
+    pub(super) pack_size: u32,
 }
 
 /// Which padding makes the vault `padded` units large. `used` is the size of
-/// everything else, and `old` the padding there is.
-fn fit_padding(old: &[PackInfo], padded: u32, used: u32) -> Padding {
+/// everything else, and `old` the padding there is. The vault gets no larger
+/// than `limit` because of it. New padding is only made if `is_larger`: the
+/// vault has a greater padded size than before. If it is smaller than that
+/// because deleted files are gone, that does not cost another upload.
+pub(super) fn fit_padding(
+    old: &[PackInfo],
+    padded: u32,
+    used: u32,
+    limit: u32,
+    is_larger: bool,
+) -> Padding {
     let mut kept = old.to_vec();
     kept.sort_by_key(|p| p.id);
     let mut total = used + kept.iter().map(|p| p.pages / UNIT).sum::<u32>();
     // The greatest id first, so that two devices delete the same ones.
     for at in (0..kept.len()).rev() {
         let units = kept[at].pages / UNIT;
-        if total - units >= padded || total > MAX_UNITS_TO_FILL {
+        if total - units >= padded || total > limit {
             total -= units;
             kept.remove(at);
         }
@@ -469,10 +574,14 @@ fn fit_padding(old: &[PackInfo], padded: u32, used: u32) -> Padding {
     // The largest pack that is at most 1/32 of the vault.
     let units = (padded / 32).clamp(1, MAX_PACK_PAGES / UNIT);
     let units = 1 << units.ilog2();
-    let missing = padded.saturating_sub(total).div_ceil(units);
+    let missing = if is_larger {
+        padded.saturating_sub(total).div_ceil(units)
+    } else {
+        0
+    };
     Padding {
         kept,
-        new: missing.min(MAX_UNITS_TO_FILL.saturating_sub(total) / units) as usize,
+        new: missing.min(limit.saturating_sub(total) / units) as usize,
         pack_size: units * UNIT,
     }
 }

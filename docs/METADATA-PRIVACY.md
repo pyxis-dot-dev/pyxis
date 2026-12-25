@@ -351,6 +351,11 @@ best-effort hygiene, like today's wipe of import originals. It does
   that happens silently on every delete. The old larger file may still
   exist in backups.
 
+* A vault for a synced folder keeps deleted data on purpose, for 30 days or
+  until a compaction, for devices that have not synced yet
+  ([FORMAT.md](FORMAT.md) §4.5). Then it deletes the files. That is no
+  guarantee either, for the reasons above.
+
 Do not advertise "secure delete" for metadata-private vaults.
 
 ---
@@ -447,6 +452,11 @@ degraded).
     default: the size of the folder follows the same ladder as in §5. The
     padding is in packs of its own, of at most 1/32 of the vault, so that it
     can be taken away in parts when real data comes in.
+  * Deletions show. When old packs are deleted after 30 days, the folder
+    shrinks by their size, and new padding is only added when the vault
+    outgrows its step or is compacted. Making up for each deletion would
+    upload as much as was deleted, and that is what this layout is there to
+    avoid.
 * **Complexity & compatibility.** A container requires crash-safe allocation
   plus internal padding, and old readers must refuse unknown format versions
   rather than guess. The container layout is the default across the CLI,

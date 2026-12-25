@@ -9,7 +9,7 @@
 
 use super::{
     Container, ContainerError, CrashAt, Disk, EntryKind, GrowProgress, GrowProgressFn, IndexEntry,
-    IndexSize, LogicalIndex, MIN_PAGE_COUNT, Stamps, bit_set, check_lock, count_free,
+    IndexSize, LogicalIndex, MIN_PAGE_COUNT, NO_MOVES, Stamps, bit_set, check_lock, count_free,
     data_payload_bytes, encode_superblock, expected_file_len, free_map_len, pages_for_bytes,
     placeholder_pages, validate_create_params,
 };
@@ -109,6 +109,7 @@ pub fn page_count_for_contents(
             thumb_size: item.thumb_size,
             thumb_pages: placeholder_pages(n_thumb),
             pages_id: None,
+            moves: NO_MOVES,
         });
     }
     // As long as the stamps of files that were added one after the other.
@@ -365,6 +366,7 @@ impl Container {
                 thumb_size: 0,
                 thumb_pages: Vec::new(),
                 pages_id: None,
+                moves: NO_MOVES,
             });
         }
         let next = self.next_index(preview, self.index.tags.clone())?;

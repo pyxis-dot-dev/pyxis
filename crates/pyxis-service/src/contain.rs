@@ -662,6 +662,24 @@ impl Session {
         })
     }
 
+    /// The same for a vault for a synced folder.
+    pub(crate) fn container_clean_up(
+        &self,
+        drop_unread: bool,
+        progress: &mut dyn FnMut(u64, u64),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<(), AppError> {
+        self.require_mutable()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        self.with_held_lock(|lock| {
+            self.with_container_mut_res(|c| {
+                c.compact_packs(lock, drop_unread, progress, should_stop)
+            })
+        })
+    }
+
     /// Where grow progress goes (auto-grow during an import, or Grow…).
     pub fn set_grow_progress(&self, f: Option<pyxis_core::container::GrowProgressFn>) {
         let _ = self.with_container_mut(|c| c.set_grow_progress(f));

@@ -215,7 +215,12 @@ its purpose, one that others can read: the sync service, and whoever gets into t
 packs together have one of the sizes 1, 1.25, 1.5, 2, 2.5, 3, 4, ... × 8 MiB, plus at most one padding pack.
 But whoever has watched the folder from the start can add up the saves, and padding gives itself away to them:
 its packs are written together when the vault reaches its next size, and deleted one by one as it fills.
-Without padding, the size shows about how much was ever added.
+Without padding, the size shows about how much is in use, with what was replaced or deleted in the last 30 days.
+
+**What was deleted shows, too.** When Pyxis deletes packs after their 30 days, the folder gets smaller by as
+much. Padding does not make up for it, because that would upload as much as was deleted. The folder then has a
+size between two steps until it grows beyond the greater one, or until a compaction (`pyxis compact`, **Clean up
+now…**) pads it to the smallest step that fits. That step shows by about how much the vault has shrunk.
 
 **Someone who can write to the folder:**
 
@@ -225,11 +230,17 @@ Without padding, the size shows about how much was ever added.
 | Delete a pack that is in use | **Yes**: the files in it are listed as missing |
 | Delete the newest roots | **No**, if no other device adds them again: the vault opens at an older state, as it was. It is the same kind of rollback as with `vault.pxc` |
 | Put back files that were deleted | Harmless: newer roots win. So restoring a backup *over* the folder does nothing either |
+| Add files that cannot be read | **Yes**: they are reported as saves that have not arrived. As long as they are there, nothing is deleted after 30 days, and the vault grows until the user has them deleted in a compaction |
 | Keep files of one device from another | **No**: each device sees the state of what it has |
 
 **Data stays longer.** Nothing is overwritten. The content of deleted and replaced files stays in the folder,
-encrypted, until a later version of Pyxis cleans up; a sync service may keep it longer still. Someone with the
-password and such a copy can read it.
+encrypted, for at least 30 days. The next device that unlocks the vault after that deletes it. While something is
+still to be merged or cannot be read, it stays longer. A compaction deletes it at once. A sync service may keep it
+longer still. Someone with the password and such a copy can read it.
+
+**Any device can delete for all of them.** Cleaning up deletes files in the synced folder, and the sync app passes
+that on. A Pyxis that is wrong about what is needed would so destroy data everywhere. Vault Law 18 in
+[LAWS.md](../LAWS.md) is about that. It does not replace a backup.
 
 **A new master key means a new vault.** If an old password leaked together with a copy of `vault.pxh`, copy the
 vault into a new one (`pyxis convert <vault> <new-vault> --to synced`, or **With a new master key…** in the app)

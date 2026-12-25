@@ -128,6 +128,9 @@ pub struct Session {
     pub(crate) events: Mutex<Option<Arc<dyn EventSink>>>,
     /// Another copy of the vault that is being merged (merge.rs).
     pub(crate) merge: Mutex<merge::MergeState>,
+    /// Files of which both versions were kept when this session started
+    /// (synced.rs).
+    pub(crate) both_kept: Vec<(vault::EntryId, vault::EntryId)>,
 }
 
 impl Session {
@@ -166,6 +169,7 @@ impl Session {
             keyfile_digest: Mutex::new(keyfile_digest),
             events: Mutex::new(None),
             merge: Mutex::default(),
+            both_kept: Vec::new(),
             dir,
             key: Mutex::new(Some(key)),
         }
@@ -1036,8 +1040,12 @@ fn session_from_key(
     key: VaultKey,
     lock: store::VaultLock,
 ) -> Result<Session, AppError> {
-    let container = Container::open(&dir, key.duplicate(), &lock).map_err(AppError::of)?;
-    Ok(Session::new(dir, key, lock, container))
+    let mut container = Container::open(&dir, key.duplicate(), &lock).map_err(AppError::of)?;
+    let both_kept = synced::catch_up(&mut container, &lock)?;
+    Ok(Session {
+        both_kept,
+        ..Session::new(dir, key, lock, container)
+    })
 }
 
 fn confirm_video_entry(session: &Session, id: &vault::EntryId) -> Result<(), AppError> {

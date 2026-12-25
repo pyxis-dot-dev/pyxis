@@ -122,28 +122,61 @@ fn a_synced_vault_is_made_and_unlocked_and_says_what_it_can() {
     assert_eq!(names(&svc), ["note.txt"], "still open after the refusals");
 }
 
+fn edit(svc: &AppService, name: &str, data: &[u8]) {
+    let session = svc.current_session().unwrap();
+    let list = session.container_list().unwrap();
+    let id = list.into_iter().find(|e| e.name == name).unwrap().id;
+    session.container_replace_content(&id, data).unwrap();
+}
+
 /// A vault in the folder "Photos" to which "mine.txt" was added here and
-/// "theirs.txt" on the laptop.
-fn saved_on_two_devices(tmp: &Path) -> PathBuf {
+/// "theirs.txt" on the laptop. "note.txt" was changed on both. Here, the vault
+/// is still open.
+fn saved_on_two_devices(tmp: &Path) -> (PathBuf, Arc<AppService>) {
     let (dir, laptop) = (tmp.join("Photos"), tmp.join("laptop"));
     let svc = unlocked(&dir);
-    add(&svc, "old.txt", b"on both");
+    add(&svc, "note.txt", b"on both");
     fs::create_dir(&laptop).unwrap();
     sync(&dir, &laptop);
-    add(&svc, "mine.txt", b"from here");
-    svc.lock();
     let theirs = open(&laptop);
     add(&theirs, "theirs.txt", b"from there");
+    edit(&theirs, "note.txt", b"changed there");
     theirs.lock();
+    add(&svc, "mine.txt", b"from here");
+    edit(&svc, "note.txt", b"changed here");
     sync(&laptop, &dir);
-    dir
+    (dir, svc)
 }
 
 #[test]
-fn what_another_device_saved_is_offered_and_merged() {
+fn what_another_device_saved_is_merged_when_unlocking() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = saved_on_two_devices(tmp.path());
+    let (dir, svc) = saved_on_two_devices(tmp.path());
+    svc.lock();
     let svc = open(&dir);
+    let status = svc.sync_status().unwrap().unwrap();
+    assert_eq!((status.unread, status.others), (0, 0));
+    let names = names(&svc);
+    assert_eq!(names.len(), 4, "{names:?}");
+    let both: Vec<_> = (names.into_iter())
+        .filter(|name| name.starts_with("note"))
+        .collect();
+    let mut both_kept = status.both_kept;
+    both_kept.sort();
+    assert_eq!(both_kept, both);
+    // Not said again if only one of them is left, or the next time.
+    let session = svc.current_session().unwrap();
+    let list = session.container_list().unwrap();
+    let id = list.iter().find(|e| e.name == both[0]).unwrap().id;
+    session.container_delete(&id).unwrap();
+    assert!(svc.sync_status().unwrap().unwrap().both_kept.is_empty());
+}
+
+#[test]
+fn what_arrives_while_the_vault_is_open_is_offered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_dir, svc) = saved_on_two_devices(tmp.path());
+    assert_eq!(names(&svc), ["mine.txt", "note.txt"]);
     let status = svc.sync_status().unwrap().unwrap();
     assert_eq!((status.unread, status.others), (0, 1));
     let copies = svc.merge_copies().unwrap();
@@ -154,9 +187,9 @@ fn what_another_device_saved_is_offered_and_merged() {
 
     let preview = svc.open_merge(&copies[0].path, None).unwrap();
     assert!(preview.same_vault && !preview.nothing_new);
-    assert_eq!(preview.added.len(), 1);
+    assert_eq!((preview.added.len(), preview.conflicts.len()), (1, 1));
     svc.run_merge(&MergeDecision::default(), false).unwrap();
-    assert_eq!(names(&svc), ["mine.txt", "old.txt", "theirs.txt"]);
+    assert_eq!(names(&svc).len(), 4);
     let status = svc.sync_status().unwrap().unwrap();
     assert_eq!(status.others, 0);
     assert!(
@@ -168,11 +201,46 @@ fn what_another_device_saved_is_offered_and_merged() {
 }
 
 #[test]
+fn cleaning_up_makes_the_folder_smaller() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("Photos");
+    let svc = unlocked(&dir);
+    for i in 0..40u8 {
+        add(&svc, &format!("{i:02}.txt"), &[i; 2000]);
+    }
+    let session = svc.current_session().unwrap();
+    for file in session.container_list().unwrap().iter().skip(3) {
+        session.container_delete(&file.id).unwrap();
+    }
+    let size = || -> u64 { pack_files(&dir).unwrap().iter().map(|f| f.bytes).sum() };
+    let plan = svc.cleanup_details().unwrap().unwrap();
+    assert_eq!((plan.current_bytes, plan.unread), (size(), 0));
+    assert!(plan.proposed_bytes < plan.current_bytes / 2);
+
+    let part = dir.join(format!("roots/{}.pxr", "5".repeat(32)));
+    fs::write(&part, b"part of a file").unwrap();
+    assert_eq!(svc.cleanup_details().unwrap().unwrap().unread, 1);
+    let refused = svc.clean_up(false).unwrap_err();
+    assert!(refused.message.contains("cannot be read"), "{refused:?}");
+    assert_eq!(size(), plan.current_bytes + 14);
+    svc.clean_up(true).unwrap();
+    // It may still be on its way.
+    assert!(part.exists());
+    fs::remove_file(part).unwrap();
+    assert!(size() <= plan.proposed_bytes + 40 * 1024);
+    assert_eq!(names(&svc), ["00.txt", "01.txt", "02.txt"]);
+    assert_eq!(svc.cleanup_details().unwrap(), None);
+    svc.lock();
+    assert_eq!(names(&open(&dir)).len(), 3);
+}
+
+#[test]
 fn missing_data_is_reported_as_not_synced() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("Photos");
     let svc = unlocked(&dir);
-    add(&svc, "here.txt", b"here");
+    // More than half of a pack, so no later save puts it into another one.
+    add(&svc, "here.txt", &[1; 9000]);
     let packs = |dir: &Path| -> HashSet<PathBuf> {
         fs::read_dir(dir.join(PACKS_DIR))
             .unwrap()
@@ -249,11 +317,10 @@ fn a_vault_is_copied_into_the_other_layout_and_back() {
 #[test]
 fn a_synced_vault_gets_a_new_master_key_as_a_copy() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = saved_on_two_devices(tmp.path());
+    let (dir, svc) = saved_on_two_devices(tmp.path());
     let new = tmp.path().join("new");
     let to = new.display().to_string();
     let layout = Layout::Packs { hide_used: true };
-    let svc = open(&dir);
     let refused = svc.convert_vault(to.clone(), password(), layout);
     let refused = refused.unwrap_err();
     assert!(refused.message.contains("merge what other devices saved"));
@@ -270,7 +337,7 @@ fn a_synced_vault_gets_a_new_master_key_as_a_copy() {
     let svc = AppService::new(that_picks(&dir));
     svc.set_pending_folder(new).unwrap();
     svc.unlock(password()).unwrap();
-    assert_eq!(names(&svc), ["mine.txt", "old.txt", "theirs.txt"]);
+    assert_eq!(names(&svc).len(), 4);
     let copy = svc.pick_merge_folder().unwrap().unwrap();
     assert!(copy.needs_password, "it has another key");
     let preview = svc.open_merge(&copy.path, Some(password())).unwrap();
@@ -298,7 +365,8 @@ fn a_recovered_vault_says_what_it_does_not_have() {
         svc.recover_container_into_dir(from, to, password(), password(), false)
             .unwrap()
     };
-    let dir = saved_on_two_devices(tmp.path());
+    let (dir, svc) = saved_on_two_devices(tmp.path());
+    svc.lock();
     let report = recover(&service(), &dir, "recovered");
     assert_eq!(report.recovered.len(), 2);
     assert_eq!(report.sync.unwrap().others, 1);

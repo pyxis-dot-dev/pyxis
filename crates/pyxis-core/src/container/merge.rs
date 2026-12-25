@@ -15,22 +15,25 @@
 //! a file that cannot be read there stops the merge before anything is saved.
 //! If it were left out, the next merge would take it for deleted.
 
+use super::packs::Packs;
 use super::recover::{Inspector, Snapshot};
 use super::stamps::{SeenWriter, WriterId};
 use super::{
-    Container, ContainerError, CrashAt, Disk, IndexEntry, IndexSize, LogicalIndex, PageSource,
-    check_lock, data_room, pages_for_bytes, placeholder_pages,
+    Container, ContainerError, CrashAt, Disk, IndexEntry, IndexSize, LogicalIndex, NO_MOVES,
+    PageSource, check_lock, data_room, pages_for_bytes, placeholder_pages,
 };
 use crate::quick::same_key;
 use crate::store::{self, VaultLock};
 use crate::vault::{EntryId, VaultKey};
 use rule::{At, Merged, Side};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+mod pages;
 mod rule;
 #[cfg(test)]
 mod tests;
@@ -42,6 +45,14 @@ pub(crate) use rule::{aside_id, is_aside};
 const UNREADABLE: ContainerError = ContainerError::InvalidInput(
     "the other copy is damaged or not completely synced yet; nothing was merged",
 );
+
+const OVER_BUDGET: ContainerError = ContainerError::InvalidInput(
+    "large files have to be compared or written to merge what another device saved",
+);
+
+/// Files with at most this many bytes are compared or written to merge one
+/// state without being asked.
+const AUTO_MERGE_BUDGET: u64 = 64 * 1024 * 1024;
 
 /// Another copy of a vault, opened for reading only.
 pub struct OtherCopy(Snapshot);
@@ -70,10 +81,10 @@ impl OtherCopy {
         Self::newest(Inspector::open_readonly(dir, key)?)?.ok_or(UNREADABLE)
     }
 
-    /// One of the other current states of the pack vault `vault`
-    /// ([`Container::other_states`] lists them).
-    pub fn open_state(vault: &Container, nth: usize) -> Result<OtherCopy, ContainerError> {
-        Inspector::open_state(vault, nth).map(OtherCopy)
+    /// One of the other current states of the pack vault `vault`, by its
+    /// root ([`Container::other_states`] lists them).
+    pub fn open_state(vault: &Container, file: &Path) -> Result<OtherCopy, ContainerError> {
+        Inspector::open_state(vault, file).map(OtherCopy)
     }
 
     fn newest(inspector: Inspector) -> Result<Option<OtherCopy>, ContainerError> {
@@ -82,6 +93,11 @@ impl OtherCopy {
             Err(ContainerError::Damaged(_)) => Err(UNREADABLE),
             Err(e) => Err(e),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index(&self) -> &LogicalIndex {
+        &self.0.index
     }
 
     fn pages(&self) -> PageSource<'_> {
@@ -241,7 +257,7 @@ impl MergeReport {
             };
             let old = &ours.entries[pos];
             if stamp.content != ours.stamps.entries[pos].content
-                && from.0 == Side::Theirs
+                && *from != (Side::Ours, pos)
                 && same.is_none()
                 && !listed.contains(&e.id)
             {
@@ -320,6 +336,29 @@ impl MergePlan {
     }
 }
 
+/// What [`Container::merge_other_states`] did.
+#[derive(Debug, Default)]
+pub struct AutoMerge {
+    /// The states that were merged, and what that did.
+    pub merged: Vec<MergeReport>,
+    /// Files that were changed on two devices: the two versions, which are
+    /// ordinary files now.
+    pub both_kept: Vec<(EntryId, EntryId)>,
+    /// Why others were not. They are still among the
+    /// [`other_states`](Container::other_states).
+    pub left: Vec<ContainerError>,
+}
+
+/// Ours and theirs.
+type Indexes<'a> = [Cow<'a, LogicalIndex>; 2];
+
+fn entry_at<'a>([ours, theirs]: &'a Indexes<'_>, (side, pos): At) -> &'a IndexEntry {
+    match side {
+        Side::Ours => &ours.entries[pos],
+        Side::Theirs => &theirs.entries[pos],
+    }
+}
+
 impl Container {
     /// The `R` of the superblock that is open, or the id of the root. Every
     /// commit has another one.
@@ -340,48 +379,68 @@ impl Container {
         other: &OtherCopy,
         should_stop: &dyn Fn() -> bool,
     ) -> Result<MergePlan, ContainerError> {
+        self.plan_merge_within(other, u64::MAX, should_stop)
+    }
+
+    /// [`plan_merge`](Self::plan_merge), unless files with more than `budget`
+    /// bytes would have to be compared or written.
+    fn plan_merge_within(
+        &self,
+        other: &OtherCopy,
+        budget: u64,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<MergePlan, ContainerError> {
         self.check_can_commit()?;
         self.check_file()?;
-        let theirs = &other.0;
-        let reader = |(side, pos): At| {
-            let (pages, index) = match side {
-                Side::Ours => (self.pages(), &self.index),
-                Side::Theirs => (other.pages(), &theirs.index),
+        let indexes = self.indexes(other);
+        let [ours, theirs] = &indexes;
+        let reader = |at: At| {
+            let pages = match at.0 {
+                Side::Ours => self.pages(),
+                Side::Theirs => other.pages(),
             };
-            let entry = &index.entries[pos];
+            let entry = entry_at(&indexes, at);
             pages.reader(entry, entry.size)
         };
+        let mut left = budget;
         let mut same_content = |x: At, y: At| {
-            let size = self.index_of(other, x).entries[x.1].size;
+            let size = entry_at(&indexes, x).size;
+            left = left.checked_sub(size).ok_or(OVER_BUDGET)?;
             same_bytes((x.0, reader(x)), (y.0, reader(y)), size, should_stop)
         };
         // The vault id is no secret, so it says nothing about a vault with
         // another key.
-        let same_vault = same_key(&self.key, &theirs.key)
-            && self.params.vault_id == theirs.params.vault_id
-            || shares_history(&self.index, &theirs.index);
-        let shared = self.shared_with(other);
+        let same_vault = same_key(&self.key, &other.0.key)
+            && self.params.vault_id == other.0.params.vault_id
+            || shares_history(ours, theirs);
         let merged = if same_vault {
-            let mut merged = rule::merge(&self.index, &theirs.index, &mut same_content)?;
-            if shared == Shared::AllPacks {
-                merged.agree_on_pages(&self.index, &theirs.index);
-            }
-            merged
+            rule::merge(ours, theirs, self.shared_with(other), &mut same_content)?
         } else {
-            let dot = self.writer.next();
-            rule::add_all(&self.index, &theirs.index, dot, &mut same_content)?
+            rule::add_all(ours, theirs, self.writer.next(), &mut same_content)?
         };
         let report = MergeReport {
             same_vault,
-            complete: theirs.complete,
-            ..MergeReport::new(&self.index, &theirs.index, &merged, shared)
+            complete: other.0.complete,
+            ..MergeReport::new(ours, theirs, &merged, self.shared_with(other))
         };
+        if report.bytes > left {
+            return Err(OVER_BUDGET);
+        }
         Ok(MergePlan {
             report,
             merged,
             ours: self.commit_id(),
-            theirs: theirs.commit,
+            theirs: other.0.commit,
         })
+    }
+
+    /// Ours and theirs, as they are merged.
+    fn indexes<'a>(&'a self, other: &'a OtherCopy) -> Indexes<'a> {
+        let (ours, theirs) = (&self.index, &other.0.index);
+        match self.shared_with(other) {
+            Shared::AllPacks => pages::agree(ours, theirs),
+            _ => [Cow::Borrowed(ours), Cow::Borrowed(theirs)],
+        }
     }
 
     fn shared_with(&self, other: &OtherCopy) -> Shared {
@@ -392,10 +451,42 @@ impl Container {
         }
     }
 
-    fn index_of<'a>(&'a self, other: &'a OtherCopy, at: At) -> &'a LogicalIndex {
-        match at.0 {
-            Side::Ours => &self.index,
-            Side::Theirs => &other.0.index,
+    /// Merges the other current states of a pack vault that can be merged
+    /// without much work. No question is asked: every version is kept that
+    /// anybody may want.
+    pub fn merge_other_states(
+        &mut self,
+        lock: &VaultLock,
+        should_stop: &dyn Fn() -> bool,
+    ) -> AutoMerge {
+        let mut done = AutoMerge::default();
+        loop {
+            let before = self.other_states().len();
+            done.left.clear();
+            for state in self.other_states() {
+                // One that was merged may have seen this one.
+                if !self.other_states().contains(&state) {
+                    continue;
+                }
+                let merged = OtherCopy::open_state(self, &state.file).and_then(|other| {
+                    let plan = self.plan_merge_within(&other, AUTO_MERGE_BUDGET, should_stop)?;
+                    let choices = MergeChoices::default();
+                    self.merge(lock, &other, &plan, &choices, &mut |_, _| {}, should_stop)?;
+                    Ok(plan)
+                });
+                match merged {
+                    Ok(plan) => {
+                        done.both_kept.extend(plan.merged.conflicts);
+                        done.merged.push(plan.report);
+                    }
+                    Err(e) => done.left.push(e),
+                }
+            }
+            // One that was left may have needed a pack that was deleted
+            // because of another one. With that one merged, it does not.
+            if done.left.is_empty() || self.other_states().len() == before {
+                return done;
+            }
         }
     }
 
@@ -470,25 +561,26 @@ impl Container {
             &newer
         };
         let mut merged = plan.merged.clone();
-        merged.decide(choices, &self.index, &other.0.index, self.writer.next())?;
-        if merged.is_like(&self.index) {
+        let indexes = self.indexes(other);
+        let [ours, theirs] = &indexes;
+        merged.decide(choices, ours, theirs, self.writer.next())?;
+        if merged.is_like(ours) && matches!(ours, Cow::Borrowed(_)) {
             return Ok(());
         }
         let shared = self.shared_with(other);
-        if shared == Shared::AllPacks && merged.has_files_of(&self.index) {
-            // Not saved: two devices that merge the same two states would
-            // each get a new state out of it, and so on for ever. The next
-            // change replaces both.
-            self.index.stamps.writers = merged.stamps.writers;
-            if let Disk::Packs(packs) = &mut self.disk {
-                packs.absorb(&mut self.index, &other.0.index);
-            }
+        if shared == Shared::AllPacks && merged.has_files_of(ours) {
+            absorb(
+                &mut self.index,
+                merged,
+                &other.0.index,
+                self.disk.packs_mut()?,
+            );
             return Ok(());
         }
 
         let room = data_room(self.params.page_size);
         let written: Vec<bool> = (0..merged.entries.len())
-            .map(|at| merged.is_written(at, &self.index, &other.0.index, shared))
+            .map(|at| merged.is_written(at, ours, theirs, shared))
             .collect();
         let mut writes = Vec::new();
         let mut kept_pages = HashSet::new();
@@ -500,8 +592,9 @@ impl Container {
                 continue;
             }
             entry.pages_id = None;
+            entry.moves = NO_MOVES;
             // A thumbnail can be made again, so an unreadable one is left out.
-            let source = &self.index_of(other, from).entries[from.1];
+            let source = entry_at(&indexes, from);
             let pages = match from.0 {
                 Side::Ours => self.pages(),
                 Side::Theirs => other.pages(),
@@ -518,7 +611,7 @@ impl Container {
             entry.thumb_pages = placeholder_pages(n_thumb);
             n_pages = n_pages.saturating_add(n_data).saturating_add(n_thumb);
             bytes = bytes.saturating_add(entry.size);
-            writes.push((at, n_data, n_thumb));
+            writes.push((at, source.clone(), n_data, n_thumb));
         }
         let mut next =
             LogicalIndex::to_save(&self.params, merged.entries, merged.tags, merged.stamps)?;
@@ -545,18 +638,15 @@ impl Container {
         let mut work_free = self.free.clone();
         let mut done = 0u64;
         progress(0, bytes);
-        for (at, n_data, n_thumb) in writes {
-            let (side, pos) = merged.from[at];
-            let (pages, source) = match side {
-                Side::Ours => (
-                    PageSource {
-                        disk: &disk,
-                        key: &key,
-                        params: &params,
-                    },
-                    self.index.entries[pos].clone(),
-                ),
-                Side::Theirs => (other.pages(), other.0.index.entries[pos].clone()),
+        for (at, source, n_data, n_thumb) in writes {
+            let side = merged.from[at].0;
+            let pages = match side {
+                Side::Ours => PageSource {
+                    disk: &disk,
+                    key: &key,
+                    params: &params,
+                },
+                Side::Theirs => other.pages(),
             };
             let entry = &mut next.entries[at];
             let to = self.take_pages(&mut work_free, n_data)?;
@@ -585,6 +675,32 @@ impl Container {
             .collect();
         self.commit_index(lock, next, work_free, n_index, freed, crash)
     }
+}
+
+/// Lets `index`, a state of the vault in `packs`, stand for the state `other`
+/// as well, if a merge would change no file in it. Whether it does now.
+pub(super) fn take_in(index: &mut LogicalIndex, other: &LogicalIndex, packs: &mut Packs) -> bool {
+    let indexes = pages::agree(index, other);
+    let [ours, theirs] = &indexes;
+    // If contents would have to be compared, or anything else is in the way,
+    // it is a state to be merged like any other.
+    let merged = rule::merge(ours, theirs, Shared::AllPacks, &mut |_, _| Err(OVER_BUDGET));
+    let merged = merged.ok().filter(|merged| merged.has_files_of(ours));
+    drop(indexes);
+    let is_equal = merged.is_some();
+    if let Some(merged) = merged {
+        absorb(index, merged, other, packs);
+    }
+    is_equal
+}
+
+/// `index` has all of `other` in it. That is not saved: two devices that merge
+/// the same two states would each get a new state out of it, and so on for
+/// ever. The next change replaces both.
+fn absorb(index: &mut LogicalIndex, merged: Merged, other: &LogicalIndex, packs: &mut Packs) {
+    index.entries = merged.entries;
+    index.stamps.writers = merged.stamps.writers;
+    packs.absorb(index, other);
 }
 
 /// If the two were one vault once: they have seen changes of the same writer.

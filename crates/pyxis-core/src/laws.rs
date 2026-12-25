@@ -15,7 +15,7 @@
 
 use crate::chunked::{ChunkedReader, decrypt_stream, encrypt_stream};
 use crate::cipher::{Algorithm, FILE_RANDOM_LEN, FileCipher, VaultKey, derive_aes_entry_key};
-use crate::container::packs::tests::{Files, Vault, World, on_disk, put};
+use crate::container::packs::tests::{Files, Vault, World, clean::Fleet, on_disk, put};
 use crate::container::{
     self, Container, ContainerError, CrashAt, OtherCopy, SuperblockHealth, data_offset,
     data_payload_bytes, payload_size, slot_offset,
@@ -733,7 +733,8 @@ proptest! {
     #[test]
     fn law03_pages_cannot_move_packs(
         alg in algorithm(),
-        pages in 2u32..=3,
+        // So many that each file stays in its own pack.
+        pages in 9u32..=10,
         mode in 0u8..4,
         a in any::<Index>(),
         b in any::<Index>(),
@@ -2085,5 +2086,27 @@ proptest! {
             prop_assert!(vault.files() == world.want);
             prop_assert!(vault.c.sync_state().unwrap().unwrap().is_complete());
         }
+    }
+}
+
+// ---- Law 18: cleaning up a pack vault --------------------------------------------
+
+proptest! {
+    #![proptest_config(config(24))]
+
+    /// Law 18: three devices change a pack vault, get each other's files in
+    /// any order, merge, clean up and compact, with weeks in between and some
+    /// with a wrong clock. In the end they all have every version that nobody
+    /// replaced or deleted, with its data, and no other.
+    #[test]
+    fn law18_cleaning_up_deletes_nothing_that_is_needed(
+        seed in any::<u64>(),
+        steps in 1usize..=30,
+    ) {
+        let mut fleet = Fleet::new(seed);
+        for _ in 0..steps {
+            fleet.step();
+        }
+        fleet.finish();
     }
 }

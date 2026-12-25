@@ -20,6 +20,7 @@
 //! the page in its pack as the location and the pack id as the instance.
 //! See `docs/FORMAT.md` §4.5.
 
+use super::stamps::SeenWriter;
 use super::{
     ContainerError, KIND_DUMMY, LogicalIndex, PageRef, payload_size, read_at, seal_dummy_pages,
     seal_page_into,
@@ -33,12 +34,15 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+mod clean;
 mod save;
 mod states;
 mod table;
 #[cfg(test)]
 pub(crate) mod tests;
+mod tidy;
 
+pub use clean::{CleanupPlan, Expired};
 pub use states::{OtherState, SyncState};
 pub(super) use states::{State, read_states};
 pub(super) use table::{
@@ -81,11 +85,16 @@ pub(crate) struct Packs {
     /// Padding that no root needs any more and that is still to be deleted.
     surplus: Vec<PackId>,
     /// The root of the state that is open.
-    root: RootId,
+    root: states::Root,
     /// The other current states, saved by devices that did not know of it.
     others: Vec<states::Root>,
-    /// How many roots could not be read.
-    unread: usize,
+    /// Those that the open state stands for as well, but only here: it was
+    /// not saved since.
+    absorbed: Vec<states::Root>,
+    /// Those that a saved state has replaced.
+    replaced: Vec<states::Root>,
+    /// Roots that could not be read.
+    unread: Vec<RootId>,
     /// Generations up to this one are taken by states that a save replaces.
     floor: u64,
     /// The vault is still being made, and no other device has seen it. It may
@@ -128,9 +137,11 @@ impl Packs {
             streams: BTreeMap::new(),
             next_ids: VecDeque::new(),
             surplus: Vec::new(),
-            root: RootId::default(),
+            root: states::Root::default(),
             others: Vec::new(),
-            unread: 0,
+            absorbed: Vec::new(),
+            replaced: Vec::new(),
+            unread: Vec::new(),
             floor: 0,
             is_unseen: false,
         })
@@ -161,13 +172,18 @@ impl Packs {
             if let Some(&at) = known.get(&pack.id) {
                 let state = &mut index.packs.list[at as usize].state;
                 *state = state.join(pack.state);
-            } else if pack.state != PackState::Padding || self.pack_path(&pack.id).exists() {
-                // Padding that is not here may be deleted already.
+            } else {
                 index.packs.list.push(pack.clone());
             }
         }
         index.packs.padded = index.packs.padded.max(other.packs.padded);
-        (self.others).retain(|other| !other.is_replaced_by(&index.stamps.writers));
+        self.saw(&index.stamps.writers);
+    }
+
+    /// The open state has seen what these writers did.
+    fn saw(&mut self, writers: &[SeenWriter]) {
+        let seen = |root: &mut states::Root| root.is_replaced_by(writers);
+        self.absorbed.extend(self.others.extract_if(.., seen));
     }
 
     /// The next save is a later state than the one of this generation.
@@ -176,7 +192,7 @@ impl Packs {
     }
 
     pub(super) fn root(&self) -> RootId {
-        self.root
+        self.root.id
     }
 
     pub(super) fn pack_path(&self, id: &PackId) -> PathBuf {
@@ -393,6 +409,11 @@ impl Packs {
         }
     }
 
+    /// Whether the file is not there. If that cannot be known, it may be.
+    fn is_gone(&self, id: &PackId) -> bool {
+        matches!(self.pack_path(id).try_exists(), Ok(false))
+    }
+
     /// Whether the file is gone. If not, it is in nobody's way: without a
     /// root that lists it, it is not part of the vault.
     fn delete_pack(&self, id: &PackId) -> bool {
@@ -463,15 +484,15 @@ impl Packs {
             done += bytes.len() as u64;
             progress(done);
         }
-        let root = fs::read(self.root_path(&self.root))?;
-        copy.write_new(ROOTS_DIR, &file_name(&self.root, ROOT_ENDING), &root)
+        let root = fs::read(self.root_path(&self.root()))?;
+        copy.write_new(ROOTS_DIR, &file_name(&self.root(), ROOT_ENDING), &root)
     }
 
     /// Removes all that was written for a new vault that could not be
     /// finished. `table` is what its root lists.
     pub(super) fn remove_new_vault(&mut self, table: &PackTable) {
         self.discard_draft();
-        self.delete_root(&self.root);
+        self.delete_root(&self.root());
         for pack in &table.list {
             self.delete_pack(&pack.id);
         }

@@ -13,6 +13,7 @@
 use super::{
     MAX_PACK_PAGES, PackId, Packs, ROOT_ENDING, ROOTS_DIR, RootId, file_name, list_files, table,
 };
+use crate::container::merge::take_in;
 use crate::container::read::PageSource;
 use crate::container::stamps::{Dot, SeenWriter};
 use crate::container::{
@@ -27,13 +28,13 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 /// Length of a root file, whatever the page size of the vault is.
-const ROOT_LEN: u32 = 4096;
+pub(super) const ROOT_LEN: u32 = 4096;
 const ROOT_MAGIC: &[u8; 4] = b"PXRT";
 const ROOT_VERSION: u8 = 1;
 const MAX_EXTENTS: usize = 128;
 
 /// What a root file says: one save.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Root {
     pub(super) id: RootId,
     pub(super) generation: u64,
@@ -150,7 +151,7 @@ impl Root {
     }
 
     /// Which of the current states is opened: the greatest.
-    fn rank(&self) -> (u64, Dot) {
+    pub(super) fn rank(&self) -> (u64, Dot) {
         (self.generation, self.stamp)
     }
 
@@ -213,9 +214,10 @@ impl State {
 pub(crate) struct States {
     /// Those that no other one has replaced, the one to open first.
     pub(crate) current: Vec<State>,
-    /// How many roots cannot be read: they are not completely here yet, or
-    /// they are damaged.
-    pub(crate) unread: usize,
+    pub(super) replaced: Vec<Root>,
+    /// Roots that cannot be read: they are not completely here yet, or they
+    /// are damaged.
+    pub(crate) unread: Vec<RootId>,
 }
 
 /// Reads which states the vault has. `disk` must be packs.
@@ -227,7 +229,8 @@ pub(crate) fn read_states(
     let packs = disk.packs()?;
     let mut states = States {
         current: Vec::new(),
-        unread: 0,
+        replaced: Vec::new(),
+        unread: Vec::new(),
     };
     let mut roots = Vec::new();
     for (id, len) in list_files(&packs.dir.join(ROOTS_DIR), ROOT_ENDING)? {
@@ -239,7 +242,7 @@ pub(crate) fn read_states(
         match root {
             Ok(root) => roots.push(root),
             Err(e @ ContainerError::UnsupportedFormat(_)) => return Err(e),
-            Err(_) => states.unread += 1,
+            Err(_) => states.unread.push(id),
         }
     }
     // A state mostly has a greater generation than those it replaced.
@@ -248,17 +251,21 @@ pub(crate) fn read_states(
         let is_replaced = (states.current.iter())
             .any(|newer: &State| root.is_replaced_by(&newer.index.stamps.writers));
         if is_replaced {
+            states.replaced.push(root);
             continue;
         }
         match root.read_index(disk, key, params) {
             Ok(index) => {
                 // Not if they got into it through a copy of the vault with
                 // another layout.
-                (states.current).retain(|state| !state.root.is_replaced_by(&index.stamps.writers));
+                let writers = &index.stamps.writers;
+                let replaced =
+                    (states.current).extract_if(.., |state| state.root.is_replaced_by(writers));
+                states.replaced.extend(replaced.map(|state| state.root));
                 states.current.push(State { root, index });
             }
             Err(e @ ContainerError::UnsupportedFormat(_)) => return Err(e),
-            Err(_) => states.unread += 1,
+            Err(_) => states.unread.push(root.id),
         }
     }
     Ok(states)
@@ -275,15 +282,26 @@ impl Packs {
         Root::open(id, key, params, &read_at(&file, 0, ROOT_LEN)?)
     }
 
+    /// These are the other current states. Those that `index`, the open one,
+    /// has all of already are not to be merged any more.
+    fn add_others(&mut self, index: &mut LogicalIndex, others: Vec<State>) {
+        (self.others).extend(others.iter().map(|other| other.root.clone()));
+        for other in others {
+            take_in(index, &other.index, self);
+        }
+    }
+
     /// One of the other current states.
     pub(crate) fn read_other(
         disk: &Disk,
-        nth: usize,
+        file: &Path,
         key: &VaultKey,
         params: &ContainerParams,
     ) -> Result<State, ContainerError> {
         let packs = disk.packs()?;
-        let root = packs.others.get(nth).ok_or(ContainerError::NotFound)?;
+        let root = (packs.others.iter())
+            .find(|root| packs.root_path(&root.id) == file)
+            .ok_or(ContainerError::NotFound)?;
         Ok(State {
             root: root.clone(),
             index: root.read_index(disk, key, params)?,
@@ -332,9 +350,10 @@ impl Container {
         let State { root, mut index } = states.current.remove(0);
         index.stamps.forget_old_writers();
         let packs = disk.packs_mut()?;
-        packs.root = root.id;
-        packs.others = states.current.into_iter().map(|other| other.root).collect();
+        packs.root = root.clone();
+        packs.replaced = states.replaced;
         packs.unread = states.unread;
+        packs.add_others(&mut index, states.current);
         Ok(Container {
             generation: root.generation,
             index,
@@ -343,9 +362,9 @@ impl Container {
         })
     }
 
-    /// The other current states of a pack vault, by the number that
+    /// The other current states of a pack vault.
     /// [`OtherCopy::open_state`](crate::container::OtherCopy::open_state)
-    /// takes.
+    /// takes their files.
     pub fn other_states(&self) -> Vec<OtherState> {
         let Disk::Packs(packs) = &self.disk else {
             return Vec::new();
@@ -358,15 +377,45 @@ impl Container {
             .collect()
     }
 
+    /// Looks which states of a pack vault have arrived since it was opened, or
+    /// since the last look. The open state stays the one it is: a newer one is
+    /// one of the [`other_states`](Self::other_states).
+    pub fn look_for_states(&mut self) -> Result<(), ContainerError> {
+        let Disk::Packs(packs) = &self.disk else {
+            return Ok(());
+        };
+        let known: HashSet<RootId> = [&packs.others, &packs.absorbed, &packs.replaced]
+            .into_iter()
+            .flatten()
+            .chain([&packs.root])
+            .map(|root| root.id)
+            .collect();
+        let here = list_files(&packs.dir.join(ROOTS_DIR), ROOT_ENDING)?;
+        if packs.unread.is_empty() && here.iter().all(|(id, _)| known.contains(id)) {
+            return Ok(());
+        }
+        let mut states = read_states(&self.disk, &self.key, &self.params)?;
+        let writers = &self.index.stamps.writers;
+        let packs = self.disk.packs_mut()?;
+        (states.current)
+            .retain(|State { root, .. }| root.id != packs.root.id && !root.is_replaced_by(writers));
+        packs.others.clear();
+        packs.replaced = states.replaced;
+        packs.unread = states.unread;
+        packs.add_others(&mut self.index, states.current);
+        Ok(())
+    }
+
     /// What the sync app still has to bring, as far as this vault can tell.
-    /// `None` if it is not one of packs. Which roots there are is from when
-    /// the vault was opened, and which packs there are from now.
+    /// `None` if it is not one of packs. Which roots there are is from the
+    /// last [`look_for_states`](Self::look_for_states), or from when the
+    /// vault was opened, and which packs there are from now.
     pub fn sync_state(&self) -> Result<Option<SyncState>, ContainerError> {
         let Disk::Packs(packs) = &self.disk else {
             return Ok(None);
         };
         Ok(Some(SyncState {
-            unread: packs.unread,
+            unread: packs.unread.len(),
             others: packs.others.len(),
             missing: packs.missing(self.params.page_size, &self.index)?,
         }))
@@ -410,7 +459,7 @@ impl Packs {
     /// [`ContainerError::NotHere`] unless the root of the state that is open
     /// is here.
     pub(crate) fn check_root_here(&self) -> Result<(), ContainerError> {
-        check_file_here(&self.root_path(&self.root), u64::from(ROOT_LEN))
+        check_file_here(&self.root_path(&self.root.id), u64::from(ROOT_LEN))
     }
 
     pub(super) fn write_root(

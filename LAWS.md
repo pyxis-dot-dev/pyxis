@@ -2,7 +2,7 @@
 
 Pyxis is an encrypted vault. These are the rules it must never break. Each
 rule is checked by property tests (`proptest`) in
-`crates/pyxis-core/src/laws.rs` (Laws 1–13 & 15–17) and
+`crates/pyxis-core/src/laws.rs` (Laws 1–13 & 15–18) and
 `crates/pyxis-service/src/laws.rs` (Laws 11 & 14): each test states the rule
 once, then `proptest` tries it against many generated inputs (file sizes, keys,
 passwords, names, paths, malformed containers, kinds of damage). If a case
@@ -80,6 +80,7 @@ cryptographic law.
 | 15 | Recovery key & keyfile 2FA integrity | `pyxis-core` | `law15_recovery_key_and_keyfile_2fa_integrity` |
 | 16 | Merging loses nothing and revives nothing | `pyxis-core` | `law16_merging_loses_nothing_and_revives_nothing` |
 | 17 | A partly synced vault is a saved one or none | `pyxis-core` | `law17_a_partly_synced_vault_opens_at_a_saved_state_or_not_at_all` |
+| 18 | Cleaning up deletes nothing that is needed | `pyxis-core` | `law18_cleaning_up_deletes_nothing_that_is_needed` |
 
 ## 1. Round trip
 
@@ -396,6 +397,52 @@ next save.
   then says that something is missing if there is a trace of it: a root that
   cannot be read, a file without its data, or a second state. A state of which
   nothing has arrived cannot be noticed.
+* The state that a device had can be deleted by another one that has cleaned up
+  (Law 18). If that deletion arrives before the newer state does, the vault does
+  not open until it has arrived.
+
+## 18. Cleaning up deletes nothing that is needed
+
+**Rule:** several devices change a pack vault. A sync app brings any part of the
+files, in any order. Devices are away for weeks or months, and some have a wrong
+clock. Each merges what it finds, deletes what has not been needed for 30 days,
+and sometimes compacts the vault at once. Then:
+
+* No merge, cleanup or compaction loses a version of a file. Only the user does
+  that, by replacing or deleting it. A device that was away for longer than the
+  30 days can still merge what it has changed.
+* When all files have arrived everywhere, all devices have the same files, each
+  with all its data and its thumbnail, and exactly those versions that nobody
+  replaced or deleted.
+* The devices come to an end: a merge that leads to nothing new is not saved, so
+  they do not answer each other's saves for ever.
+* Each state that was a current one in the last 30 days still opens completely,
+  unless the vault was compacted.
+
+**Why:** a pack is used by many files and by several saves, and nobody sees which
+of the files in the folder are still needed. A cleanup that is wrong about one of
+them destroys files on all devices, as soon as the sync app passes it on.
+
+**Limits:**
+
+* A device that has got the deletion of a pack, but not yet the save that no
+  longer needs it, cannot read the files in it until that save arrives.
+* A compaction does not wait for other devices. If a part of a save of another
+  one is here and the rest is not, it refuses. The user can choose to have that
+  part deleted, once it is a day old. A save of which nothing has arrived cannot
+  be noticed; it can be merged later.
+* A root that cannot be read stops the cleanup, since it may still be on its way.
+  If it is damaged, the vault keeps growing until the user compacts it.
+* If the clock of a device is wrong, packs can be deleted earlier or later than
+  after 30 days. That has the first limit above, and loses nothing.
+* Two devices that added the same file on their own, with equal names and
+  contents, have it on different pages. In rare cases two merges each wait for
+  the other because of that. The states then stay apart, with nothing lost, until
+  one of the files is changed.
+
+The last part of the rule, crashes during a compaction, and saves that arrive in
+parts have tests of their own in
+`crates/pyxis-core/src/container/packs/tests/clean.rs`.
 
 ## Review rule: plaintext never touches disk
 

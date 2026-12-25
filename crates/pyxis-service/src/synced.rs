@@ -3,15 +3,16 @@
 //! They have packs and roots instead of `vault.pxc` (pyxis-core
 //! `container/packs.rs`), so several devices can save without overwriting
 //! each other. This module makes such vaults, copies a vault from one layout
-//! to the other, and says what is not here yet. What two devices saved at the
-//! same time is merged like any other copy (`merge.rs`).
+//! to the other, says what is not here yet, and cleans up. What two devices
+//! saved at the same time is merged when the vault is unlocked. What needs
+//! more work, or arrives later, is offered like any other copy (`merge.rs`).
 
 use crate::errors::AppError;
 use crate::{AppService, Session};
 use pyxis_core::container::{self, Container, MAX_PACK_PAGE_SIZE, SyncState};
 use pyxis_core::problem::Problem;
-use pyxis_core::store;
-use pyxis_core::vault::{self, Header, Layout};
+use pyxis_core::store::{self, VaultLock};
+use pyxis_core::vault::{self, EntryId, Header, Layout};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -34,8 +35,7 @@ pub struct SyncedDetails {
 }
 
 /// What a sync app still has to bring to the open vault, and what other
-/// devices saved at the same time. Which changes there are is from when the
-/// vault was unlocked.
+/// devices saved at the same time.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatus {
@@ -45,6 +45,22 @@ pub struct SyncStatus {
     pub others: u64,
     /// The ids of the files whose data is not here.
     pub missing: Vec<String>,
+    /// The names of files of which both versions were kept when the vault was
+    /// unlocked, because two devices had changed them.
+    pub both_kept: Vec<String>,
+}
+
+/// What cleaning up a vault for a synced folder would do.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupDetails {
+    pub current_bytes: u64,
+    /// About how large the folder is then.
+    pub proposed_bytes: u64,
+    /// About how much has to be uploaded for it.
+    pub written_bytes: u64,
+    /// Saved changes that can't be read, and that would be deleted.
+    pub unread: u64,
 }
 
 impl From<&SyncState> for SyncStatus {
@@ -53,8 +69,22 @@ impl From<&SyncState> for SyncStatus {
             unread: sync.unread as u64,
             others: sync.others as u64,
             missing: sync.missing.iter().map(|id| store::to_hex(id)).collect(),
+            both_kept: Vec::new(),
         }
     }
+}
+
+/// Merges what other devices saved at the same time, and deletes what nobody
+/// has needed for a month. Returns the files of which both versions were kept.
+/// Why a state could not be merged is not said here: it stays one of the
+/// copies to merge, and trying that says it.
+pub(crate) fn catch_up(
+    container: &mut Container,
+    lock: &VaultLock,
+) -> Result<Vec<(EntryId, EntryId)>, AppError> {
+    let merged = container.merge_other_states(lock, &|| false);
+    container.delete_expired(lock).map_err(AppError::of)?;
+    Ok(merged.both_kept)
 }
 
 impl Session {
@@ -83,8 +113,18 @@ impl Session {
 
     /// `None` for a vault with a single file.
     pub fn sync_status(&self) -> Result<Option<SyncStatus>, AppError> {
-        let sync = self.with_container_res(|c| c.sync_state())?;
-        Ok(sync.as_ref().map(SyncStatus::from))
+        self.with_container_mut_res(|c| {
+            c.look_for_states()?;
+            let Some(sync) = c.sync_state()? else {
+                return Ok(None);
+            };
+            let name = |id: &EntryId| c.meta(id).ok().map(|(name, _)| name);
+            let pairs = (self.both_kept.iter()).filter_map(|(a, b)| Some([name(a)?, name(b)?]));
+            Ok(Some(SyncStatus {
+                both_kept: pairs.flatten().collect(),
+                ..SyncStatus::from(&sync)
+            }))
+        })
     }
 }
 
@@ -175,6 +215,44 @@ impl AppService {
     pub fn sync_status(&self) -> Result<Option<SyncStatus>, AppError> {
         self.ensure_not_rekeying()?;
         self.with_session(|session| session.sync_status())
+    }
+
+    /// What [`clean_up`](Self::clean_up) would do. `None` if there is nothing
+    /// to gain, or if the vault is not one for a synced folder.
+    pub fn cleanup_details(&self) -> Result<Option<CleanupDetails>, AppError> {
+        self.ensure_not_rekeying()?;
+        self.with_session(|session| {
+            let plan = session.with_container_mut_res(|c| {
+                c.look_for_states()?;
+                c.cleanup_plan()
+            })?;
+            Ok(plan.map(|plan| CleanupDetails {
+                current_bytes: plan.current_bytes,
+                proposed_bytes: plan.proposed_bytes,
+                written_bytes: plan.written_bytes,
+                unread: plan.unread as u64,
+            }))
+        })
+    }
+
+    /// Makes the open vault as small as it can be, and deletes everything it
+    /// does not need. All devices must have synced before. Saved changes that
+    /// can't be read are only deleted with `drop_unread`.
+    pub fn clean_up(&self, drop_unread: bool) -> Result<(), AppError> {
+        self.ensure_not_rekeying()?;
+        let cancel = self.reset_cancel();
+        let result = self.with_checked_session(|session| {
+            let mut progress = |done: u64, total: u64| {
+                if !session.closed.load(Ordering::SeqCst) {
+                    self.emit_progress("Cleaning up…".into(), done, total);
+                }
+            };
+            let stop = || cancel.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst);
+            session.container_clean_up(drop_unread, &mut progress, &stop)
+        });
+        // The last update must not stay up as a progress bar.
+        self.emit_progress(String::new(), 0, 0);
+        result
     }
 
     /// pyxisOS doesn't have the layout for synced folders yet: `pyxis-sysd`
