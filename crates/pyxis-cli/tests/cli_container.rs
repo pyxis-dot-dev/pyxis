@@ -902,7 +902,9 @@ fn synced_vault_merges_by_itself_and_is_compacted() {
     fs::remove_dir_all(&laptop).unwrap();
     sync_folder(&vault, &laptop);
     ok(&["cp", s(&laptop), "theirs.bin", "trip/theirs.bin"], PW);
+    // One save more than on the laptop, so this is the state that opens.
     ok(&["mkdir", s(&vault), "here"], PW);
+    ok(&["mkdir", s(&vault), "here too"], PW);
     sync_folder(&laptop, &vault);
     assert!(!ok(&["list", s(&vault)], PW).contains("trip/theirs.bin"));
     let out = run(&["rm", s(&vault), "trip", "-r"], PW);
