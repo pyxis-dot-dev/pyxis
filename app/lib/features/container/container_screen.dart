@@ -8,6 +8,7 @@ import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/progress_panel.dart';
+import 'package:pyxis/features/container/cleanup_card.dart';
 import 'package:pyxis/features/container/merge_screen.dart';
 import 'package:pyxis/features/container/synced_vault.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
@@ -454,6 +455,12 @@ class _ContainerScreenState extends State<ContainerScreen> {
                     ],
                   ),
                 ),
+              ),
+              const SizedBox(height: 14),
+            ] else ...[
+              CleanupCard(
+                app: widget.app,
+                onDone: () => unawaited(_loadDetails()),
               ),
               const SizedBox(height: 14),
             ],

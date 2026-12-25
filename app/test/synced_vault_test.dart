@@ -23,10 +23,12 @@ FfiSyncStatus _status({
   int unread = 0,
   int others = 0,
   List<String> missing = const [],
+  List<String> bothKept = const [],
 }) => FfiSyncStatus(
   unread: BigInt.from(unread),
   others: BigInt.from(others),
   missing: missing,
+  bothKept: bothKept,
 );
 
 const _password = 'correct-horse-battery';
@@ -295,6 +297,66 @@ void main() {
     await tester.pumpAndSettle();
     expect(opened, 1);
     expect(banner, findsNothing);
+
+    await open(
+      _status(bothKept: ['a', 'a (conflict 1)', 'b', 'b (conflict 2)', 'c']),
+      const [],
+    );
+    expect(find.textContaining('a, a (conflict 1), b, b'), findsOneWidget);
+    expect(find.textContaining('and 1 more'), findsOneWidget);
+    expect(merge, findsNothing);
+    await tester.tap(find.byTooltip('Dismiss'));
+
+    // Something arrives while the vault is open.
+    Future<void> comeBack() async {
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await tester.pumpAndSettle();
+    }
+
+    await comeBack();
+    expect(banner, findsNothing);
+    backend.fakeSync = _status(others: 1);
+    backend.fakeCopies = const [_otherDevice];
+    await comeBack();
+    expect(find.textContaining('Another device changed'), findsOneWidget);
+  });
+
+  testWidgets('cleaning up asks first', (tester) async {
+    FfiCleanupDetails details({int unread = 0}) => FfiCleanupDetails(
+      currentBytes: BigInt.from(90 << 20),
+      proposedBytes: BigInt.from(30 << 20),
+      writtenBytes: BigInt.from(4 << 20),
+      unread: BigInt.from(unread),
+    );
+    final (backend, app) = await unlocked(tester, sync: _status());
+    final button = find.byKey(const Key('clean-up'));
+    final confirm = find.byKey(const Key('clean-up-confirm'));
+    await show(tester, ContainerScreen(app: app));
+    expect(find.textContaining('nothing to delete'), findsOneWidget);
+
+    backend.fakeCleanup = details();
+    await show(tester, ContainerScreen(app: app));
+    expect(find.textContaining('save 60'), findsOneWidget);
+    await tap(tester, button);
+    expect(find.textContaining('all your devices have synced'), findsOneWidget);
+    expect(find.byKey(const Key('drop-unread')), findsNothing);
+    await tap(tester, find.text('Cancel'));
+    expect(backend.cleanUpCalls, isEmpty);
+
+    // One arrived since the numbers on the button were worked out.
+    backend.fakeCleanup = details(unread: 1);
+    await tap(tester, button);
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tap(tester, find.byKey(const Key('drop-unread')));
+    await tap(tester, confirm);
+    expect(backend.cleanUpCalls, [true]);
+    expect(find.textContaining('Cleaned up.'), findsOneWidget);
+    expect(find.textContaining('nothing to delete'), findsOneWidget);
   });
 
   testWidgets('what another device saved is merged and gone', (tester) async {
@@ -351,6 +413,10 @@ void main() {
         final sync = await app.syncStatus();
         expect((sync!.unread, sync.others), (BigInt.zero, BigInt.zero));
         expect(sync.missing, isEmpty);
+        expect(await app.cleanupDetails(), isNotNull);
+        await app.cleanUp(dropUnread: false);
+        expect(await app.cleanupDetails(), isNull);
+        expect((await app.listEntries()).entries, hasLength(1));
 
         final single = '${root.path}/single';
         await app.convertVault(

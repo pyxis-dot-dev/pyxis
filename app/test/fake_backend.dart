@@ -370,11 +370,26 @@ class FakePyxisBackend implements PyxisBackend {
       unread: BigInt.zero,
       others: BigInt.zero,
       missing: const [],
+      bothKept: const [],
     );
   }
 
   @override
   Future<FfiSyncStatus?> syncStatus() async => fakeSync;
+
+  FfiCleanupDetails? fakeCleanup;
+
+  /// What [cleanUp] was asked for: `dropUnread`.
+  final List<bool> cleanUpCalls = [];
+
+  @override
+  Future<FfiCleanupDetails?> cleanupDetails() async => fakeCleanup;
+
+  @override
+  Future<void> cleanUp({required bool dropUnread}) async {
+    cleanUpCalls.add(dropUnread);
+    fakeCleanup = null;
+  }
 
   @override
   Future<void> convertVault({

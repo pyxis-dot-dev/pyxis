@@ -13,15 +13,15 @@
 
 use crate::dto::{
     FfiAddResult, FfiAppInfo, FfiArchiveInspection, FfiCapacityStatus, FfiCheckResult,
-    FfiCheckView, FfiCompactionPlan, FfiCreateArchiveRequest, FfiCreateArchiveResult,
-    FfiDeleteResult, FfiDiscExtractRequest, FfiDiscExtractResult, FfiDiscFolder, FfiDiscInfo,
-    FfiEntryInfo, FfiEntryList, FfiError, FfiEstimate, FfiExportResult, FfiExtractRequest,
-    FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMergeCopy, FfiMergeDecision,
-    FfiMergePreview, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit,
-    FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult,
-    FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView, FfiStrengthChoices,
-    FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo,
-    FfiVaultSize, MediaBytes, PyxisEvent,
+    FfiCheckView, FfiCleanupDetails, FfiCompactionPlan, FfiCreateArchiveRequest,
+    FfiCreateArchiveResult, FfiDeleteResult, FfiDiscExtractRequest, FfiDiscExtractResult,
+    FfiDiscFolder, FfiDiscInfo, FfiEntryInfo, FfiEntryList, FfiError, FfiEstimate, FfiExportResult,
+    FfiExtractRequest, FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMergeCopy,
+    FfiMergeDecision, FfiMergePreview, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult,
+    FfiPdfSearchHit, FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus,
+    FfiRekeyResult, FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView,
+    FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry,
+    FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -703,6 +703,20 @@ impl PyxisHandle {
     pub fn sync_status(&self) -> Result<Option<FfiSyncStatus>, FfiError> {
         let status = self.service.sync_status()?;
         Ok(status.map(Into::into))
+    }
+
+    /// What `clean_up` would do. `None` if there is nothing to gain, or if the
+    /// vault is not one for a synced folder.
+    pub fn cleanup_details(&self) -> Result<Option<FfiCleanupDetails>, FfiError> {
+        let details = self.service.cleanup_details()?;
+        Ok(details.map(Into::into))
+    }
+
+    /// Makes the open vault as small as it can be, and deletes everything it
+    /// does not need. All devices must have synced before. Saved changes that
+    /// can't be read are only deleted with `drop_unread`.
+    pub fn clean_up(&self, drop_unread: bool) -> Result<(), FfiError> {
+        self.service.clean_up(drop_unread).map_err(Into::into)
     }
 
     // ---- Merging another copy of the vault ---------------------------------

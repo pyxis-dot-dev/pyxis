@@ -310,6 +310,44 @@ class FfiCheckView {
           syncStatus == other.syncStatus;
 }
 
+/// What cleaning up a vault for a synced folder would do.
+class FfiCleanupDetails {
+  final BigInt currentBytes;
+
+  /// About how large the folder is then.
+  final BigInt proposedBytes;
+
+  /// About how much has to be uploaded for it.
+  final BigInt writtenBytes;
+
+  /// Saved changes that can't be read, and that would be deleted.
+  final BigInt unread;
+
+  const FfiCleanupDetails({
+    required this.currentBytes,
+    required this.proposedBytes,
+    required this.writtenBytes,
+    required this.unread,
+  });
+
+  @override
+  int get hashCode =>
+      currentBytes.hashCode ^
+      proposedBytes.hashCode ^
+      writtenBytes.hashCode ^
+      unread.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiCleanupDetails &&
+          runtimeType == other.runtimeType &&
+          currentBytes == other.currentBytes &&
+          proposedBytes == other.proposedBytes &&
+          writtenBytes == other.writtenBytes &&
+          unread == other.unread;
+}
+
 class FfiCompactionPlan {
   final int currentPages;
   final int proposedPages;
@@ -2472,14 +2510,20 @@ class FfiSyncStatus {
   /// The ids of the files whose data is not here.
   final List<String> missing;
 
+  /// The names of files of which both versions were kept when the vault was
+  /// unlocked, because two devices had changed them.
+  final List<String> bothKept;
+
   const FfiSyncStatus({
     required this.unread,
     required this.others,
     required this.missing,
+    required this.bothKept,
   });
 
   @override
-  int get hashCode => unread.hashCode ^ others.hashCode ^ missing.hashCode;
+  int get hashCode =>
+      unread.hashCode ^ others.hashCode ^ missing.hashCode ^ bothKept.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2488,7 +2532,8 @@ class FfiSyncStatus {
           runtimeType == other.runtimeType &&
           unread == other.unread &&
           others == other.others &&
-          missing == other.missing;
+          missing == other.missing &&
+          bothKept == other.bothKept;
 }
 
 /// Figures about an open vault for a synced folder.

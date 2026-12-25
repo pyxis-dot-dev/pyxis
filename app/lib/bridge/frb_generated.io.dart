@@ -63,6 +63,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_box_autoadd_bool(dynamic raw);
 
   @protected
+  FfiCleanupDetails dco_decode_box_autoadd_ffi_cleanup_details(dynamic raw);
+
+  @protected
   FfiCompactionPlan dco_decode_box_autoadd_ffi_compaction_plan(dynamic raw);
 
   @protected
@@ -167,6 +170,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiCheckView dco_decode_ffi_check_view(dynamic raw);
+
+  @protected
+  FfiCleanupDetails dco_decode_ffi_cleanup_details(dynamic raw);
 
   @protected
   FfiCompactionPlan dco_decode_ffi_compaction_plan(dynamic raw);
@@ -511,6 +517,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
 
   @protected
+  FfiCleanupDetails? dco_decode_opt_box_autoadd_ffi_cleanup_details(
+    dynamic raw,
+  );
+
+  @protected
   FfiCompactionPlan? dco_decode_opt_box_autoadd_ffi_compaction_plan(
     dynamic raw,
   );
@@ -631,6 +642,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
+
+  @protected
+  FfiCleanupDetails sse_decode_box_autoadd_ffi_cleanup_details(
+    SseDeserializer deserializer,
+  );
 
   @protected
   FfiCompactionPlan sse_decode_box_autoadd_ffi_compaction_plan(
@@ -777,6 +793,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiCheckView sse_decode_ffi_check_view(SseDeserializer deserializer);
+
+  @protected
+  FfiCleanupDetails sse_decode_ffi_cleanup_details(
+    SseDeserializer deserializer,
+  );
 
   @protected
   FfiCompactionPlan sse_decode_ffi_compaction_plan(
@@ -1185,6 +1206,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
+  FfiCleanupDetails? sse_decode_opt_box_autoadd_ffi_cleanup_details(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FfiCompactionPlan? sse_decode_opt_box_autoadd_ffi_compaction_plan(
     SseDeserializer deserializer,
   );
@@ -1343,6 +1369,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_ffi_cleanup_details(
+    FfiCleanupDetails self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_ffi_compaction_plan(
@@ -1526,6 +1558,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ffi_check_view(FfiCheckView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_cleanup_details(
+    FfiCleanupDetails self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_ffi_compaction_plan(
@@ -2096,6 +2134,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_cleanup_details(
+    FfiCleanupDetails? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_ffi_compaction_plan(

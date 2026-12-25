@@ -317,6 +317,18 @@ String? describeSync(FfiSyncStatus status) {
       'your sync app has finished, then lock the vault and unlock it again.';
 }
 
+/// Which files are in the vault twice, because two devices had changed them.
+/// Null if there are none.
+String? describeBothKept(List<String> names) {
+  const shown = 4;
+  if (names.isEmpty) return null;
+  final more = names.length - shown;
+  return 'Two devices had changed the same file, so both versions were kept: '
+      '${names.take(shown).join(', ')}'
+      '${more > 0 ? ' and $more more' : ''}. '
+      'Delete the ones you don\'t need.';
+}
+
 /// What the old vault has that the recovered one has not, besides files that
 /// are lost.
 List<String> notRecovered(FfiSalvageView report) {

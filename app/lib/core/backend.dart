@@ -244,6 +244,15 @@ abstract class PyxisBackend {
   /// one for a synced folder.
   Future<FfiSyncStatus?> syncStatus();
 
+  /// What [cleanUp] would do. Null if there is nothing to gain, or if the
+  /// vault is not one for a synced folder.
+  Future<FfiCleanupDetails?> cleanupDetails();
+
+  /// Makes a vault for a synced folder as small as it can be, now. All devices
+  /// must have synced before. Saved changes that can't be read are only
+  /// deleted with [dropUnread].
+  Future<void> cleanUp({required bool dropUnread});
+
   /// Copies everything into a new vault at [dest]: for a synced folder, or
   /// with a single file. The open vault stays as it is, and the new one has
   /// another master key.
@@ -608,6 +617,11 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<FfiCheckView> checkContainer() => _handle.checkContainer();
   @override
   Future<FfiSyncStatus?> syncStatus() => _handle.syncStatus();
+  @override
+  Future<FfiCleanupDetails?> cleanupDetails() => _handle.cleanupDetails();
+  @override
+  Future<void> cleanUp({required bool dropUnread}) =>
+      _handle.cleanUp(dropUnread: dropUnread);
   @override
   Future<void> convertVault({
     required String dest,

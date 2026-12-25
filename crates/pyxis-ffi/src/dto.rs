@@ -36,7 +36,7 @@ use pyxis_service::platform::{Platform, PlatformInfo};
 use pyxis_service::quick::flow::{PolicyChange, Status};
 use pyxis_service::quick::policy::Policy;
 use pyxis_service::strength::{Estimate, PresetView, StrengthChoices};
-use pyxis_service::synced::{SyncStatus, SyncedDetails};
+use pyxis_service::synced::{CleanupDetails, SyncStatus, SyncedDetails};
 use pyxis_service::tagcmds::TagChange;
 use pyxis_service::watchdog::MainThreadLag;
 use pyxis_service::{
@@ -954,6 +954,9 @@ pub struct FfiSyncStatus {
     pub others: u64,
     /// The ids of the files whose data is not here.
     pub missing: Vec<String>,
+    /// The names of files of which both versions were kept when the vault was
+    /// unlocked, because two devices had changed them.
+    pub both_kept: Vec<String>,
 }
 
 impl From<SyncStatus> for FfiSyncStatus {
@@ -962,6 +965,30 @@ impl From<SyncStatus> for FfiSyncStatus {
             unread: v.unread,
             others: v.others,
             missing: v.missing,
+            both_kept: v.both_kept,
+        }
+    }
+}
+
+/// What cleaning up a vault for a synced folder would do.
+#[derive(Debug, Clone)]
+pub struct FfiCleanupDetails {
+    pub current_bytes: u64,
+    /// About how large the folder is then.
+    pub proposed_bytes: u64,
+    /// About how much has to be uploaded for it.
+    pub written_bytes: u64,
+    /// Saved changes that can't be read, and that would be deleted.
+    pub unread: u64,
+}
+
+impl From<CleanupDetails> for FfiCleanupDetails {
+    fn from(v: CleanupDetails) -> Self {
+        Self {
+            current_bytes: v.current_bytes,
+            proposed_bytes: v.proposed_bytes,
+            written_bytes: v.written_bytes,
+            unread: v.unread,
         }
     }
 }
