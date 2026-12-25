@@ -234,6 +234,25 @@ abstract class PyxisBackend {
   /// Copies the version open here into a new vault next to this one, or in a
   /// picked folder. Returns its path, or null if the picker was cancelled.
   Future<String?> saveOpenVersion({required bool choosePlace});
+
+  /// The copies of the open vault next to it that can be merged.
+  Future<List<FfiMergeCopy>> mergeCopies();
+
+  /// Another vault folder to merge. Null if the picker was cancelled.
+  Future<FfiMergeCopy?> pickMergeFolder();
+
+  /// Lets the user choose the keyfile of the other vault. Returns its name.
+  Future<String?> pickMergeKeyfile();
+
+  /// Opens a copy read-only and says what merging it would do.
+  Future<FfiMergePreview> openMerge(String path, {String? password});
+
+  /// Does what the last [openMerge] said. Unless [grow] is set, it fails with
+  /// `container-needs-growth` if the vault has to grow for it.
+  Future<void> runMerge(FfiMergeDecision decision, {required bool grow});
+
+  /// Lets go of the other copy and its key.
+  Future<void> closeMerge();
   Future<String?> pickRecoverDest();
 
   /// Android: where a recovered vault called [name] goes; [place] is the
@@ -555,6 +574,20 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<String?> saveOpenVersion({required bool choosePlace}) =>
       _handle.saveOpenVersion(choosePlace: choosePlace);
+  @override
+  Future<List<FfiMergeCopy>> mergeCopies() => _handle.mergeCopies();
+  @override
+  Future<FfiMergeCopy?> pickMergeFolder() => _handle.pickMergeFolder();
+  @override
+  Future<String?> pickMergeKeyfile() => _handle.pickMergeKeyfile();
+  @override
+  Future<FfiMergePreview> openMerge(String path, {String? password}) =>
+      _handle.openMerge(path: path, password: password);
+  @override
+  Future<void> runMerge(FfiMergeDecision decision, {required bool grow}) =>
+      _handle.runMerge(decision: decision, grow: grow);
+  @override
+  Future<void> closeMerge() => _handle.closeMerge();
   @override
   Future<String?> pickRecoverDest() => _handle.pickRecoverDest();
   @override

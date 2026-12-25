@@ -97,6 +97,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiLastVault dco_decode_box_autoadd_ffi_last_vault(dynamic raw);
 
   @protected
+  FfiMergeCopy dco_decode_box_autoadd_ffi_merge_copy(dynamic raw);
+
+  @protected
+  FfiMergeDecision dco_decode_box_autoadd_ffi_merge_decision(dynamic raw);
+
+  @protected
   FfiMoveResult dco_decode_box_autoadd_ffi_move_result(dynamic raw);
 
   @protected
@@ -262,6 +268,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiMainThreadLag dco_decode_ffi_main_thread_lag(dynamic raw);
 
   @protected
+  FfiMergeConflict dco_decode_ffi_merge_conflict(dynamic raw);
+
+  @protected
+  FfiMergeCopy dco_decode_ffi_merge_copy(dynamic raw);
+
+  @protected
+  FfiMergeDecision dco_decode_ffi_merge_decision(dynamic raw);
+
+  @protected
+  FfiMergePreview dco_decode_ffi_merge_preview(dynamic raw);
+
+  @protected
+  FfiMergeRename dco_decode_ffi_merge_rename(dynamic raw);
+
+  @protected
+  FfiMergeSide dco_decode_ffi_merge_side(dynamic raw);
+
+  @protected
+  FfiMergeUnsure dco_decode_ffi_merge_unsure(dynamic raw);
+
+  @protected
   FfiMoveResult dco_decode_ffi_move_result(dynamic raw);
 
   @protected
@@ -409,6 +436,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<FfiItemRef> dco_decode_list_ffi_item_ref(dynamic raw);
 
   @protected
+  List<FfiMergeConflict> dco_decode_list_ffi_merge_conflict(dynamic raw);
+
+  @protected
+  List<FfiMergeCopy> dco_decode_list_ffi_merge_copy(dynamic raw);
+
+  @protected
+  List<FfiMergeRename> dco_decode_list_ffi_merge_rename(dynamic raw);
+
+  @protected
+  List<FfiMergeUnsure> dco_decode_list_ffi_merge_unsure(dynamic raw);
+
+  @protected
   List<FfiPartialView> dco_decode_list_ffi_partial_view(dynamic raw);
 
   @protected
@@ -483,6 +522,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiLastVault? dco_decode_opt_box_autoadd_ffi_last_vault(dynamic raw);
+
+  @protected
+  FfiMergeCopy? dco_decode_opt_box_autoadd_ffi_merge_copy(dynamic raw);
 
   @protected
   FfiMoveResult? dco_decode_opt_box_autoadd_ffi_move_result(dynamic raw);
@@ -617,6 +659,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiLastVault sse_decode_box_autoadd_ffi_last_vault(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiMergeCopy sse_decode_box_autoadd_ffi_merge_copy(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiMergeDecision sse_decode_box_autoadd_ffi_merge_decision(
     SseDeserializer deserializer,
   );
 
@@ -820,6 +872,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiMainThreadLag sse_decode_ffi_main_thread_lag(SseDeserializer deserializer);
 
   @protected
+  FfiMergeConflict sse_decode_ffi_merge_conflict(SseDeserializer deserializer);
+
+  @protected
+  FfiMergeCopy sse_decode_ffi_merge_copy(SseDeserializer deserializer);
+
+  @protected
+  FfiMergeDecision sse_decode_ffi_merge_decision(SseDeserializer deserializer);
+
+  @protected
+  FfiMergePreview sse_decode_ffi_merge_preview(SseDeserializer deserializer);
+
+  @protected
+  FfiMergeRename sse_decode_ffi_merge_rename(SseDeserializer deserializer);
+
+  @protected
+  FfiMergeSide sse_decode_ffi_merge_side(SseDeserializer deserializer);
+
+  @protected
+  FfiMergeUnsure sse_decode_ffi_merge_unsure(SseDeserializer deserializer);
+
+  @protected
   FfiMoveResult sse_decode_ffi_move_result(SseDeserializer deserializer);
 
   @protected
@@ -991,6 +1064,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<FfiItemRef> sse_decode_list_ffi_item_ref(SseDeserializer deserializer);
 
   @protected
+  List<FfiMergeConflict> sse_decode_list_ffi_merge_conflict(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiMergeCopy> sse_decode_list_ffi_merge_copy(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiMergeRename> sse_decode_list_ffi_merge_rename(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiMergeUnsure> sse_decode_list_ffi_merge_unsure(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<FfiPartialView> sse_decode_list_ffi_partial_view(
     SseDeserializer deserializer,
   );
@@ -1089,6 +1182,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiLastVault? sse_decode_opt_box_autoadd_ffi_last_vault(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiMergeCopy? sse_decode_opt_box_autoadd_ffi_merge_copy(
     SseDeserializer deserializer,
   );
 
@@ -1259,6 +1357,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ffi_last_vault(
     FfiLastVault self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_merge_copy(
+    FfiMergeCopy self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_merge_decision(
+    FfiMergeDecision self,
     SseSerializer serializer,
   );
 
@@ -1530,6 +1640,42 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_ffi_merge_conflict(
+    FfiMergeConflict self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_merge_copy(FfiMergeCopy self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_merge_decision(
+    FfiMergeDecision self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_merge_preview(
+    FfiMergePreview self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_merge_rename(
+    FfiMergeRename self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_merge_side(FfiMergeSide self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_merge_unsure(
+    FfiMergeUnsure self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_ffi_move_result(FfiMoveResult self, SseSerializer serializer);
 
   @protected
@@ -1773,6 +1919,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_ffi_merge_conflict(
+    List<FfiMergeConflict> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_merge_copy(
+    List<FfiMergeCopy> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_merge_rename(
+    List<FfiMergeRename> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_merge_unsure(
+    List<FfiMergeUnsure> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_ffi_partial_view(
     List<FfiPartialView> self,
     SseSerializer serializer,
@@ -1901,6 +2071,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_ffi_last_vault(
     FfiLastVault? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_merge_copy(
+    FfiMergeCopy? self,
     SseSerializer serializer,
   );
 

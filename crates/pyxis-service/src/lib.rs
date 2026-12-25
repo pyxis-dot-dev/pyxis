@@ -36,6 +36,7 @@ pub mod import;
 pub mod importer;
 pub mod loopback;
 pub mod media;
+pub mod merge;
 pub mod panel;
 pub mod pdf;
 pub mod picker;
@@ -124,6 +125,8 @@ pub struct Session {
     pub(crate) keyfile_digest: Mutex<Option<Zeroizing<[u8; 32]>>>,
     /// Told when another program replaced this vault's files (replaced.rs).
     pub(crate) events: Mutex<Option<Arc<dyn EventSink>>>,
+    /// Another copy of the vault that is being merged (merge.rs).
+    pub(crate) merge: Mutex<merge::MergeState>,
 }
 
 impl Session {
@@ -161,6 +164,7 @@ impl Session {
             active_disc: Mutex::new(None),
             keyfile_digest: Mutex::new(keyfile_digest),
             events: Mutex::new(None),
+            merge: Mutex::default(),
             dir,
             key: Mutex::new(Some(key)),
         }
@@ -325,6 +329,7 @@ impl Session {
             pdf.cancel_and_drain();
         }
         drop(guard(&self.active_disc).take());
+        *guard(&self.merge) = merge::MergeState::default();
         *guard(&self.keyfile_digest) = None;
     }
 }
@@ -372,7 +377,7 @@ pub struct AppService {
     pub watchdog: Arc<watchdog::Watchdog>,
     /// Staged keyfile display name + SHA-256 digest (memory only; cleared on
     /// unlock, create, lock, cancel, or folder switch).
-    pub(crate) pending_keyfile: Mutex<Option<(String, Zeroizing<[u8; 32]>)>>,
+    pub(crate) pending_keyfile: Mutex<Option<security::Keyfile>>,
     /// pyxisOS: a key checked against a read-only vault, waiting for its
     /// writable exposure (readonly_unlock.rs). Dropped on lock and new folder.
     pub(crate) verified: Mutex<Option<readonly_unlock::VerifiedKey>>,
@@ -1119,7 +1124,7 @@ impl AppService {
         }
     }
 
-    fn apply_container_grow_from_settings(&self, session: &Session) {
+    pub(crate) fn apply_container_grow_from_settings(&self, session: &Session) {
         let auto = guard(&self.settings).container_grow == config::ContainerGrow::Auto;
         session.set_auto_grow(auto);
     }

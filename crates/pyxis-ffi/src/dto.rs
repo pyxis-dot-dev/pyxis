@@ -24,6 +24,10 @@ use pyxis_service::files::{
 };
 use pyxis_service::import::FileProblem;
 use pyxis_service::importer::{DeleteReport, WipeReport};
+use pyxis_service::merge::{
+    MergeConflictItem, MergeCopy, MergeDecision, MergePreview, MergeRename, MergeSide,
+    MergeUnsureItem,
+};
 use pyxis_service::panel::{
     AppInfo, LastVault, RekeyResult, SettingsInput, SettingsView, VaultDetails, VaultSize,
 };
@@ -1092,6 +1096,166 @@ impl From<PartialView> for FfiPartialView {
             authentic_pages: v.authentic_pages,
             total_pages: v.total_pages,
             reason: v.reason,
+        }
+    }
+}
+
+/// Another copy that can be merged into the open vault.
+#[derive(Debug, Clone)]
+pub struct FfiMergeCopy {
+    pub path: String,
+    pub name: String,
+    /// A vault folder of its own, and not a file next to `vault.pxc`.
+    pub is_folder: bool,
+    /// Seconds since 1970.
+    pub modified: Option<i64>,
+    pub needs_password: bool,
+    pub needs_keyfile: bool,
+}
+
+impl From<MergeCopy> for FfiMergeCopy {
+    fn from(v: MergeCopy) -> Self {
+        Self {
+            path: v.path,
+            name: v.name,
+            is_folder: v.is_folder,
+            modified: v.modified,
+            needs_password: v.needs_password,
+            needs_keyfile: v.needs_keyfile,
+        }
+    }
+}
+
+/// One of the two versions of a file that was changed in both copies.
+#[derive(Debug, Clone)]
+pub struct FfiMergeSide {
+    /// The name it gets if both versions are kept.
+    pub name: String,
+    pub size: u64,
+    /// Seconds since 1970, by the clock of the device that saved it.
+    pub saved_at: Option<i64>,
+}
+
+impl From<MergeSide> for FfiMergeSide {
+    fn from(v: MergeSide) -> Self {
+        Self {
+            name: v.name,
+            size: v.size,
+            saved_at: v.saved_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiMergeConflict {
+    pub id: String,
+    pub ours: FfiMergeSide,
+    pub theirs: FfiMergeSide,
+}
+
+impl From<MergeConflictItem> for FfiMergeConflict {
+    fn from(v: MergeConflictItem) -> Self {
+        Self {
+            id: v.id,
+            ours: v.ours.into(),
+            theirs: v.theirs.into(),
+        }
+    }
+}
+
+/// A file that only one copy has, where it is not known whether the other
+/// one deleted it.
+#[derive(Debug, Clone)]
+pub struct FfiMergeUnsure {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub is_ours: bool,
+}
+
+impl From<MergeUnsureItem> for FfiMergeUnsure {
+    fn from(v: MergeUnsureItem) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+            size: v.size,
+            is_ours: v.is_ours,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiMergeRename {
+    pub from: String,
+    pub to: String,
+}
+
+impl From<MergeRename> for FfiMergeRename {
+    fn from(v: MergeRename) -> Self {
+        Self {
+            from: v.from,
+            to: v.to,
+        }
+    }
+}
+
+/// What a merge would do.
+#[derive(Debug, Clone)]
+pub struct FfiMergePreview {
+    /// If not, the files of the other vault are only added.
+    pub same_vault: bool,
+    /// If not, the last change of the other copy may be missing.
+    pub complete: bool,
+    pub nothing_new: bool,
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    pub deleted: Vec<String>,
+    pub renamed: Vec<FfiMergeRename>,
+    pub retagged: u64,
+    pub conflicts: Vec<FfiMergeConflict>,
+    pub unsure: Vec<FfiMergeUnsure>,
+    pub skipped: u64,
+    pub tags_left_out: u64,
+    pub bytes: u64,
+}
+
+impl From<MergePreview> for FfiMergePreview {
+    fn from(v: MergePreview) -> Self {
+        Self {
+            same_vault: v.same_vault,
+            complete: v.complete,
+            nothing_new: v.nothing_new,
+            added: v.added,
+            updated: v.updated,
+            deleted: v.deleted,
+            renamed: v.renamed.into_iter().map(Into::into).collect(),
+            retagged: v.retagged,
+            conflicts: v.conflicts.into_iter().map(Into::into).collect(),
+            unsure: v.unsure.into_iter().map(Into::into).collect(),
+            skipped: v.skipped,
+            tags_left_out: v.tags_left_out,
+            bytes: v.bytes,
+        }
+    }
+}
+
+/// What the user decided. Whatever is not in a list is kept.
+#[derive(Debug, Clone)]
+pub struct FfiMergeDecision {
+    /// Conflicts (by id) of which only this vault's version is kept.
+    pub keep_ours: Vec<String>,
+    /// Conflicts (by id) of which only the other copy's version is kept.
+    pub keep_theirs: Vec<String>,
+    /// Unsure files (by id) to delete.
+    pub delete: Vec<String>,
+}
+
+impl From<FfiMergeDecision> for MergeDecision {
+    fn from(v: FfiMergeDecision) -> Self {
+        Self {
+            keep_ours: v.keep_ours,
+            keep_theirs: v.keep_theirs,
+            delete: v.delete,
         }
     }
 }

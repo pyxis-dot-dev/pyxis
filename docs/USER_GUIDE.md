@@ -356,6 +356,7 @@ the global `--keyfile <PATH>` flag for vaults using Keyfile 2FA:
 | `pyxis rekey <vault>` | Rotate master key and re-encrypt all pages |
 | `pyxis grow <vault> (--by SIZE \| --to SIZE \| --to-pages N)` | Grow reserved container capacity |
 | `pyxis compact <vault>` | Pack live pages forward and shrink container |
+| `pyxis merge <vault> <other> [--dry-run] [--auto-grow] [--other-keyfile <file>]` | Take the changes of a conflict copy (`.pxc`) or another vault folder into `<vault>`; `<other>` is only read |
 | `pyxis check <vault>` | Authenticate header, superblocks, index, and all pages |
 | `pyxis recover <vault> <new-vault> [--include-partial]` | Salvage authentic entries into a fresh container |
 | `pyxis encrypt <in> <out.pxsf> [--algorithm ...]` | Standalone single-file encryption (no vault) |
@@ -394,12 +395,37 @@ Yes, a vault is an ordinary folder (`vault.pxh` and `vault.pxc`). Follow these r
 
 1. **Lock Pyxis before syncing.** Lock the vault on this device, let the sync app finish, and only
    then unlock it on another device. A vault that is saved while it uploads can arrive incomplete.
-2. **Change the vault on one device at a time.** Pyxis cannot merge two changed versions yet. If both
-   devices saved changes, your sync app keeps one version and usually saves the other as a "conflict"
-   copy. To open a conflict copy, put it in a folder of its own, named `vault.pxc`, next to a copy of
-   this vault's `vault.pxh`.
+2. **Change the vault on one device at a time if you can.** If two devices saved changes, your sync app
+   keeps one version and usually saves the other as a "conflict" copy. Merge that copy (below). Until
+   then its changes are missing in the vault.
 3. Cloud version history keeps older snapshots of `vault.pxh` and `vault.pxc` (see
    [METADATA-PRIVACY.md](METADATA-PRIVACY.md) §2.2 and [THREAT_MODEL.md](THREAT_MODEL.md) §2).
+
+### Merging a conflict copy or another vault
+If your sync app left a conflict copy in the vault folder, Pyxis says so when you unlock the vault.
+Choose **Merge…** there, or **Merge another copy…** in **Vault Info & Maintenance** (top-bar **`i`**
+button). Pyxis first shows what would change, and changes nothing until you choose **Merge**. In a terminal:
+`pyxis merge <vault> <other> --dry-run`, then the same without `--dry-run`.
+
+- New files, newer versions, new names, tags and deletions are taken over from the other copy.
+- If **both copies changed the same file**, both versions stay, next to each other. One of them gets a
+  name like `photo (conflict 1a2b3c).jpg`. In the app you can choose to keep only one. The command
+  always keeps both.
+- If one copy deleted a file and the other one changed it, the changed file stays.
+- Pyxis **never changes or deletes the other copy**. Check your files, then delete it yourself.
+- If several devices have changes, merge on one of them, let the sync app finish, and only then change
+  the vault on the others.
+- **A copy saved by an older Pyxis**, one that cannot merge yet, does not say which files were
+  deleted. Files that only one copy has are then kept and listed; the app lets you delete them right
+  there. So update Pyxis on all devices first.
+- **Another vault folder** can be merged too. If it has another password, Pyxis asks for it. A folder
+  that is this vault from before a rekey merges like a conflict copy. Files from a vault that has
+  nothing to do with this one are only added, and nothing is deleted. On Android, the app offers only
+  copies in or next to the vault's folder that have the same key.
+- **A conflict copy from before a rekey** does not open with the vault's new key. Put it in a folder of
+  its own, named `vault.pxc`, next to the old `vault.pxh`, and merge that folder with the old password.
+- "The other copy is damaged or not completely synced yet": let the sync app finish and try again. Nothing
+  was merged.
 
 ### "Another program replaced this vault's files"
 Your sync app put a newer version of the vault in place while it was open here. Pyxis stops saving,
@@ -409,6 +435,7 @@ because a save would be lost or would damage the new version.
   with everything that was saved here before the swap. It has the same password. On a computer you can
   pick another place. The change that was just refused may be missing from it: check, and make it again
   after unlocking the copy or the new version.
+- **To bring the two together**, unlock the new version and merge the copy into it (above).
 - **Lock vault** closes the version that was open. Unlock again to see the new one. If you did not keep
   a copy, the version you had open is gone from Pyxis, also when the vault locks by itself.
 - If the sync app wrote into the existing file instead of replacing it, there is no version left to

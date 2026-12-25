@@ -1404,6 +1404,247 @@ class FfiMainThreadLag {
           events == other.events;
 }
 
+class FfiMergeConflict {
+  final String id;
+  final FfiMergeSide ours;
+  final FfiMergeSide theirs;
+
+  const FfiMergeConflict({
+    required this.id,
+    required this.ours,
+    required this.theirs,
+  });
+
+  @override
+  int get hashCode => id.hashCode ^ ours.hashCode ^ theirs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeConflict &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          ours == other.ours &&
+          theirs == other.theirs;
+}
+
+/// Another copy that can be merged into the open vault.
+class FfiMergeCopy {
+  final String path;
+  final String name;
+
+  /// A vault folder of its own, and not a file next to `vault.pxc`.
+  final bool isFolder;
+
+  /// Seconds since 1970.
+  final PlatformInt64? modified;
+  final bool needsPassword;
+  final bool needsKeyfile;
+
+  const FfiMergeCopy({
+    required this.path,
+    required this.name,
+    required this.isFolder,
+    this.modified,
+    required this.needsPassword,
+    required this.needsKeyfile,
+  });
+
+  @override
+  int get hashCode =>
+      path.hashCode ^
+      name.hashCode ^
+      isFolder.hashCode ^
+      modified.hashCode ^
+      needsPassword.hashCode ^
+      needsKeyfile.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeCopy &&
+          runtimeType == other.runtimeType &&
+          path == other.path &&
+          name == other.name &&
+          isFolder == other.isFolder &&
+          modified == other.modified &&
+          needsPassword == other.needsPassword &&
+          needsKeyfile == other.needsKeyfile;
+}
+
+/// What the user decided. Whatever is not in a list is kept.
+class FfiMergeDecision {
+  /// Conflicts (by id) of which only this vault's version is kept.
+  final List<String> keepOurs;
+
+  /// Conflicts (by id) of which only the other copy's version is kept.
+  final List<String> keepTheirs;
+
+  /// Unsure files (by id) to delete.
+  final List<String> delete;
+
+  const FfiMergeDecision({
+    required this.keepOurs,
+    required this.keepTheirs,
+    required this.delete,
+  });
+
+  @override
+  int get hashCode => keepOurs.hashCode ^ keepTheirs.hashCode ^ delete.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeDecision &&
+          runtimeType == other.runtimeType &&
+          keepOurs == other.keepOurs &&
+          keepTheirs == other.keepTheirs &&
+          delete == other.delete;
+}
+
+/// What a merge would do.
+class FfiMergePreview {
+  /// If not, the files of the other vault are only added.
+  final bool sameVault;
+
+  /// If not, the last change of the other copy may be missing.
+  final bool complete;
+  final bool nothingNew;
+  final List<String> added;
+  final List<String> updated;
+  final List<String> deleted;
+  final List<FfiMergeRename> renamed;
+  final BigInt retagged;
+  final List<FfiMergeConflict> conflicts;
+  final List<FfiMergeUnsure> unsure;
+  final BigInt skipped;
+  final BigInt tagsLeftOut;
+  final BigInt bytes;
+
+  const FfiMergePreview({
+    required this.sameVault,
+    required this.complete,
+    required this.nothingNew,
+    required this.added,
+    required this.updated,
+    required this.deleted,
+    required this.renamed,
+    required this.retagged,
+    required this.conflicts,
+    required this.unsure,
+    required this.skipped,
+    required this.tagsLeftOut,
+    required this.bytes,
+  });
+
+  @override
+  int get hashCode =>
+      sameVault.hashCode ^
+      complete.hashCode ^
+      nothingNew.hashCode ^
+      added.hashCode ^
+      updated.hashCode ^
+      deleted.hashCode ^
+      renamed.hashCode ^
+      retagged.hashCode ^
+      conflicts.hashCode ^
+      unsure.hashCode ^
+      skipped.hashCode ^
+      tagsLeftOut.hashCode ^
+      bytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergePreview &&
+          runtimeType == other.runtimeType &&
+          sameVault == other.sameVault &&
+          complete == other.complete &&
+          nothingNew == other.nothingNew &&
+          added == other.added &&
+          updated == other.updated &&
+          deleted == other.deleted &&
+          renamed == other.renamed &&
+          retagged == other.retagged &&
+          conflicts == other.conflicts &&
+          unsure == other.unsure &&
+          skipped == other.skipped &&
+          tagsLeftOut == other.tagsLeftOut &&
+          bytes == other.bytes;
+}
+
+class FfiMergeRename {
+  final String from;
+  final String to;
+
+  const FfiMergeRename({required this.from, required this.to});
+
+  @override
+  int get hashCode => from.hashCode ^ to.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeRename &&
+          runtimeType == other.runtimeType &&
+          from == other.from &&
+          to == other.to;
+}
+
+/// One of the two versions of a file that was changed in both copies.
+class FfiMergeSide {
+  /// The name it gets if both versions are kept.
+  final String name;
+  final BigInt size;
+
+  /// Seconds since 1970, by the clock of the device that saved it.
+  final PlatformInt64? savedAt;
+
+  const FfiMergeSide({required this.name, required this.size, this.savedAt});
+
+  @override
+  int get hashCode => name.hashCode ^ size.hashCode ^ savedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeSide &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          size == other.size &&
+          savedAt == other.savedAt;
+}
+
+/// A file that only one copy has, where it is not known whether the other
+/// one deleted it.
+class FfiMergeUnsure {
+  final String id;
+  final String name;
+  final BigInt size;
+  final bool isOurs;
+
+  const FfiMergeUnsure({
+    required this.id,
+    required this.name,
+    required this.size,
+    required this.isOurs,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^ name.hashCode ^ size.hashCode ^ isOurs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeUnsure &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          size == other.size &&
+          isOurs == other.isOurs;
+}
+
 class FfiMoveResult {
   final String path;
   final String place;

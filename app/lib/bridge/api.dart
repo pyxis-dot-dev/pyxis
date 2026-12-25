@@ -62,6 +62,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<void> closeDisc({String? token});
 
+  /// Lets go of the other copy and its key.
+  Future<void> closeMerge();
+
   Future<void> closePdf({String? docToken});
 
   Future<FfiCompactionPlan?> compactContainer();
@@ -178,6 +181,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<void> lock();
 
+  /// The copies of the open vault next to it: conflict copies a sync app
+  /// left in its folder, and vault folders with the same key.
+  Future<List<FfiMergeCopy>> mergeCopies();
+
   Future<FfiFolderInfo> mobileChooseVault({
     required String name,
     required bool create,
@@ -211,11 +218,22 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiFolderInfo> openLastVault();
 
+  /// Opens a copy read-only and says what merging it would do.
+  Future<FfiMergePreview> openMerge({required String path, String? password});
+
   Future<FfiPdfOpenResult> openPdf({required String entryId, String? password});
 
   Future<FfiFolderInfo?> pickFolder();
 
   Future<String?> pickKeyfile();
+
+  /// Lets the user pick another vault folder to merge (computers only).
+  /// `None` when the picker was cancelled.
+  Future<FfiMergeCopy?> pickMergeFolder();
+
+  /// Lets the user choose the keyfile of the other vault. Returns its name,
+  /// or `None` when the picker was cancelled.
+  Future<String?> pickMergeKeyfile();
 
   Future<String?> pickRecoverDest();
 
@@ -284,6 +302,13 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required String docToken,
     required int pageIndex,
     required int targetWidthPx,
+  });
+
+  /// Does what the last `open_merge` said, in one save. `grow`: the vault
+  /// may grow for it (else the error is `container-needs-growth`).
+  Future<void> runMerge({
+    required FfiMergeDecision decision,
+    required bool grow,
   });
 
   /// Keeps the version of the vault that is open here as a new vault next

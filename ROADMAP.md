@@ -41,7 +41,7 @@ For an overview, start with the [README](README.md).
 | Key design | Random 32-byte master key wrapped by a password-derived KEK | Changing the password re-wraps 32 bytes instead of re-encrypting everything |
 | Storage format | Authenticated fixed-size container pages (`vault.pxc`) + header v3 (`vault.pxh`) | Hides file count & individual sizes; streaming random access; tamper detection |
 | UI & bridge | **Flutter** (`app/`, Dart `^3.14.2`) + `flutter_rust_bridge` v2 (`pyxis-ffi`) + `media_kit` (`libmpv`) | Native desktop & Android UI, zero WebView quirks, direct in-memory video callbacks |
-| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`; narrow `unsafe` only in `pyxis-mlock` (OS `mlock`/`VirtualLock`) and `pyxis-ffi` (C-ABI/JNI); Clippy `-D warnings`; `rustfmt`; 15 property-test laws | Minimizes memory-safety attack surface while keeping OS key locking and zero-copy C/JNI interop |
+| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`; narrow `unsafe` only in `pyxis-mlock` (OS `mlock`/`VirtualLock`) and `pyxis-ffi` (C-ABI/JNI); Clippy `-D warnings`; `rustfmt`; 16 property-test laws | Minimizes memory-safety attack surface while keeping OS key locking and zero-copy C/JNI interop |
 
 ---
 
@@ -57,8 +57,8 @@ pyxis/
       recovery.rs       256-bit Crockford Base32 Recovery Key (+ 24-bit checksum) & streaming SHA-256 keyfile digest
       chunked.rs        chunked authenticated stream, random access reader
       container.rs      authenticated fixed-size page container (vault.pxc), superblocks, index, CRUD, add_batch
-      container/        grow, compact, mutate, plan, recover, rekey, tests
-      laws.rs           property tests for Laws 1-13 & 15 (LAWS.md)
+      container/        grow, compact, merge, mutate, plan, recover, rekey, stamps, tests
+      laws.rs           property tests for Laws 1-13, 15 & 16 (LAWS.md)
       store.rs          folder layout on disk (vault.pxh, vault.pxc, .pyxis.lock), atomic writes
       cipher.rs         algorithms (XChaCha20-Poly1305 / AES-256-GCM), master key, HKDF subkeys
       ops.rs            file-manager operations: conflicts, move/copy planning, folder markers
@@ -298,7 +298,7 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 #### Testing and CI
 
 - ✅ **Rust test suite** across `pyxis-mlock`, `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`, and `pyxis-ffi`, including
-  all **15 property-test laws** in [LAWS.md](LAWS.md) (`proptest`, configurable via
+  all **16 property-test laws** in [LAWS.md](LAWS.md) (`proptest`, configurable via
   `PYXIS_LAWS_CASES`), `format_doc` spec-contract tests, crash-recovery simulations, hostile
   ZIP/7z/RAR/AVI/PDF/ISO tests, EXIF scrubber, full-text note search, encrypted duplicate finder,
   Recovery Key + Keyfile 2FA E2E tests, and C-ABI null/tamper/use-after-drop tests for `mpv_stream.rs`.
@@ -333,7 +333,7 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 | **Phase 2 — Complete Media, Search & Privacy** | In-Vault Audio Player (mini-player + `pyxis://`) · Desktop right-click context menus · Full-text search across notes/Markdown · Pure-Rust EXIF/GPS privacy scrubber · Encrypted duplicate finder | ✅ Completed |
 | **Phase 3 — Cryptographic Superpowers** | Printable 256-bit Recovery Key (Header v3 Slot `2` + Law 15) · Optional Keyfile 2FA · Master-key `mlock`/`VirtualLock` + 30 s auto-clearing clipboard | ✅ Completed |
 | **Phase 4 — Resilience & Workflow** | One-Click Verified Encrypted Backup · Multi-step Session Undo/Redo (`Ctrl+Z`/`Ctrl+Shift+Z`) · Drag-to-Move onto folders & sidebar · Opt-in Strip EXIF on Import | ⬜ Planned |
-| **Phase 5 — Cloud-Friendly Sync** | Cloud-Friendly Sharded Container (`shards/` for Google Drive / OneDrive / Nextcloud / iCloud) · Sync-Conflict Vault Merger | 🚧 Started (swap guard, change stamps) |
+| **Phase 5 — Cloud-Friendly Sync** | Cloud-Friendly Sharded Container (`shards/` for Google Drive / OneDrive / Nextcloud / iCloud) · Sync-Conflict Vault Merger | 🚧 Started (swap guard, change stamps, vault merger) |
 | **Phase 6 — Moonshots** | Android Direct-to-Vault Camera & Voice Memo Capture (zero `/DCIM`/MediaStore leak) · Post-Quantum Hybrid Sharing (Header v3 Slot `3`, ML-KEM-768 + X25519) | ⬜ Planned |
 
 #### Phase 3 — Cryptographic Superpowers ✅
@@ -397,6 +397,13 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 - ✅ **Change stamps:** the encrypted index records which session made the last change to each file's
   content, name and tags, and which changes a copy has seen. A merge can so tell a deleted file from
   one that never arrived ([docs/FORMAT.md](docs/FORMAT.md) §4.4).
+- ✅ **Sync-Conflict Vault Merger:** `pyxis merge` and the app's **Merge Another Copy** screen take the
+  changes of another copy into the open vault, in one commit and without writing anything decrypted.
+  - Finds the conflict copies a sync app left in the vault folder. Another vault folder works too, also
+    with a password of its own.
+  - If both copies changed a file, both versions stay, next to each other. The app shows them and lets
+    you keep only one. Deleted files stay deleted (Vault Law 16 in [LAWS.md](LAWS.md)).
+  - Never changes or deletes the other copy.
 - ⬜ **Cloud-Friendly Sharded Container (Google Drive / OneDrive / Nextcloud / iCloud friendly):**
   - Keep Pyxis **100% offline** (zero `INTERNET` permission on Android; users sync the vault folder
     with Google Drive for Desktop, rclone, FolderSync, Nextcloud, or Syncthing).
@@ -408,12 +415,6 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
     sizes hidden inside padded fixed-size shards.
   - Detect mid-sync partial uploads cleanly (via authenticated shard digests / superblock fallback)
     so non-atomic cloud sync can never cause silent corruption.
-- ⬜ **Sync-Conflict Vault Merger (Syncthing / Nextcloud / USB friendly):**
-  - Detect sibling conflict containers (`*.sync-conflict-*.pxc`) or allow selecting a second vault.
-  - Unlock both containers strictly in RAM, diff entries, folders, and tags using sizes & keyed
-    content hashes, and present a guided **Merge Vaults** UI (keep both / keep newer / keep left or
-    right) that commits missing/chosen files cleanly into the primary vault with zero plaintext on
-    disk.
 
 #### Phase 6 — Moonshots ⬜
 
@@ -483,8 +484,9 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 - **Concurrent access:** `.pyxis.lock` prevents two local writers; do not mutate the same synced
   vault concurrently from two machines. If a sync app replaces `vault.pxc` while it is open, Pyxis
   refuses to save and offers to keep the open version as a copy. A replacement in the instant after
-  the last check is only noticed at the next change. Not tested with real sync clients, on Windows,
-  or on Android.
+  the last check is only noticed at the next change. Conflict copies can be merged by hand
+  (`pyxis merge`); nothing is merged by itself. Not tested with real sync clients, on Windows, or on
+  Android.
 - **Minimum password length is 8 characters** (no strength meter or dictionary check). Existing
   vaults with shorter passwords still open.
 - **"Delete originals" is best effort** on SSDs, CoW/journaling filesystems, snapshots, backups,

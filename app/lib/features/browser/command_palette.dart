@@ -80,6 +80,7 @@ List<CommandPaletteItem> buildCommandPaletteItems({
   VoidCallback? onOpenSettings,
   VoidCallback? onOpenAppearance,
   VoidCallback? onOpenContainerTools,
+  VoidCallback? onOpenMerge,
   VoidCallback? onSetOsPhrase,
 }) {
   final readOnly = app.vaultInfo?.readOnly ?? false;
@@ -192,6 +193,17 @@ List<CommandPaletteItem> buildCommandPaletteItems({
         category: 'Action',
         icon: 'info',
         onSelected: onOpenContainerTools,
+      ),
+    );
+  }
+  if (onOpenMerge != null && !readOnly) {
+    items.add(
+      CommandPaletteItem(
+        title: 'Merge another copy',
+        subtitle: 'Bring in changes from a conflict copy or another vault',
+        category: 'Action',
+        icon: 'copy',
+        onSelected: onOpenMerge,
       ),
     );
   }

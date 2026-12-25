@@ -22,7 +22,7 @@ Flutter checks, skipping Android cross-compilation):
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace            # includes all 15 laws in LAWS.md
+cargo test --workspace            # includes all 16 laws in LAWS.md
 cargo build -p pyxis-ffi
 semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off  # crypto tripwires
 cd app && flutter analyze
@@ -32,8 +32,8 @@ cd app && flutter test            # auto-detects ../target/debug/libpyxis_ffi.so
 `./test.sh` runs the semgrep gate too when `semgrep` is on your `PATH` (install once with
 `pipx install semgrep`); CI always runs it, pinned to `semgrep==1.189.0`.
 
-`cargo test --workspace` runs the **15 property-test laws** across `crates/pyxis-core/src/laws.rs`
-(Laws 1–13 & 15) and `crates/pyxis-service/src/laws.rs` (Laws 11 & 14). For a longer soak before a
+`cargo test --workspace` runs the **16 property-test laws** across `crates/pyxis-core/src/laws.rs`
+(Laws 1–13, 15 & 16) and `crates/pyxis-service/src/laws.rs` (Laws 11 & 14). For a longer soak before a
 release, raise the case count (see [LAWS.md](LAWS.md)):
 
 ```bash

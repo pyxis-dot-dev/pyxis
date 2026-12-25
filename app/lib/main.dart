@@ -16,6 +16,7 @@ import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/vault_shell.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/container/container_screen.dart';
+import 'package:pyxis/features/container/merge_screen.dart';
 import 'package:pyxis/features/diagnostics/diagnostics_screen.dart';
 import 'package:pyxis/features/disc/disc_browser.dart';
 import 'package:pyxis/features/player/video_player_screen.dart';
@@ -351,6 +352,10 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     _push(context, ContainerScreen(app: _app, recoveryOnly: recoveryOnly));
   }
 
+  void _openMerge(BuildContext context) {
+    _push(context, MergeScreen(app: _app));
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -449,6 +454,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               onOpenAppearance: () =>
                   _push(context, AppearanceScreen(app: _app)),
               onOpenContainerTools: () => _openContainerTools(context),
+              onOpenMerge: () => _openMerge(context),
               galleryBuilder: (ctx, items) => VaultGalleryView(
                 app: _app,
                 browser: _browser,

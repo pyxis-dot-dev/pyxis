@@ -14,6 +14,7 @@ import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/browser_dialogs.dart';
 import 'package:pyxis/features/browser/browser_sidebar.dart';
 import 'package:pyxis/features/browser/command_palette.dart';
+import 'package:pyxis/features/browser/conflict_copy_banner.dart';
 import 'package:pyxis/features/browser/context_menu.dart';
 import 'package:pyxis/features/browser/progress_panel.dart';
 import 'package:pyxis/features/browser/vault_replaced_banner.dart';
@@ -40,6 +41,7 @@ class VaultShell extends StatefulWidget {
     this.onOpenSettings,
     this.onOpenAppearance,
     this.onOpenContainerTools,
+    this.onOpenMerge,
     this.onRecoverOsVault,
     this.galleryBuilder,
   });
@@ -62,6 +64,7 @@ class VaultShell extends StatefulWidget {
   final VoidCallback? onOpenSettings;
   final VoidCallback? onOpenAppearance;
   final VoidCallback? onOpenContainerTools;
+  final VoidCallback? onOpenMerge;
   final VoidCallback? onRecoverOsVault;
   final Widget Function(BuildContext context, List<BrowserItem> items)? galleryBuilder;
 
@@ -176,6 +179,7 @@ class _VaultShellState extends State<VaultShell> {
       onOpenSettings: widget.onOpenSettings,
       onOpenAppearance: widget.onOpenAppearance,
       onOpenContainerTools: widget.onOpenContainerTools,
+      onOpenMerge: widget.onOpenMerge,
       onSetOsPhrase: widget.app.osExposedUuid == null
           ? null
           : () => unawaited(showSavePhraseDialog(context, widget.app)),
@@ -683,7 +687,11 @@ class _VaultShellState extends State<VaultShell> {
                       ],
                     ),
                   ),
-                if (app.vaultReplaced) VaultReplacedBanner(app: app),
+                if (app.vaultReplaced)
+                  VaultReplacedBanner(app: app)
+                else if (widget.onOpenMerge != null &&
+                    !(app.vaultInfo?.readOnly ?? false))
+                  ConflictCopyBanner(app: app, onMerge: widget.onOpenMerge!),
                 // Progress bar
                 if (app.progress != null)
                   ProgressPanel(

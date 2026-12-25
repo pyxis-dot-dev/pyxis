@@ -742,6 +742,47 @@ class FakePyxisBackend implements PyxisBackend {
     return answer != null ? answer() : '/tmp/Test Vault (my version)';
   }
 
+  // ---- Merging another copy ----
+
+  List<FfiMergeCopy> fakeCopies = [];
+  FfiMergeCopy? nextPickedCopy;
+
+  /// What [openMerge] answers, or throws.
+  FfiMergePreview Function(String path, String? password)? openMergeAnswer;
+
+  /// What [runMerge] does; every call is recorded in [merges].
+  void Function(FfiMergeDecision decision, bool grow)? onRunMerge;
+  final List<(FfiMergeDecision, bool)> merges = [];
+  int closeMergeCalls = 0;
+
+  /// [runMerge] waits for it.
+  Future<void>? mergeGate;
+
+  @override
+  Future<List<FfiMergeCopy>> mergeCopies() async => fakeCopies;
+
+  @override
+  Future<FfiMergeCopy?> pickMergeFolder() async => nextPickedCopy;
+
+  @override
+  Future<String?> pickMergeKeyfile() async => nextPickedKeyfileName;
+
+  @override
+  Future<FfiMergePreview> openMerge(String path, {String? password}) async =>
+      openMergeAnswer!(path, password);
+
+  @override
+  Future<void> runMerge(FfiMergeDecision decision, {required bool grow}) async {
+    merges.add((decision, grow));
+    await mergeGate;
+    onRunMerge?.call(decision, grow);
+  }
+
+  @override
+  Future<void> closeMerge() async {
+    closeMergeCalls++;
+  }
+
   @override
   Future<String?> pickRecoverDest() async => '/tmp/recovered';
 

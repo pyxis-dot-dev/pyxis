@@ -505,6 +505,32 @@ impl Session {
         })
     }
 
+    /// Merges another copy into the vault ([`crate::merge`]).
+    pub(crate) fn container_merge(
+        &self,
+        other: &container::OtherCopy,
+        plan: &container::MergePlan,
+        choices: &container::MergeChoices,
+        progress: &mut dyn FnMut(u64, u64),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<(), AppError> {
+        self.require_mutable()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        self.with_held_lock(|lock| {
+            self.with_container_mut_res(|c| {
+                c.merge(lock, other, plan, choices, progress, should_stop)
+            })
+        })?;
+        // Contents changed under ids that stay the same. `thumbs` goes first:
+        // whoever holds it may be about to add a preview to the pending ones.
+        guard(&self.thumbs).clear();
+        guard(&self.pending_image_thumbs).clear();
+        guard(&self.video_problems).clear();
+        Ok(())
+    }
+
     pub fn container_entry_info(&self, id: &EntryId) -> Result<crate::EntryInfo, AppError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());

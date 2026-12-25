@@ -8,6 +8,7 @@ import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/progress_panel.dart';
+import 'package:pyxis/features/container/merge_screen.dart';
 
 /// Vault container details, reserved-capacity growth, compaction, integrity
 /// check, and damaged-container recovery/salvage wizard.
@@ -113,6 +114,13 @@ class _ContainerScreenState extends State<ContainerScreen> {
         });
       }
     }
+  }
+
+  Future<void> _openMerge() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => MergeScreen(app: widget.app)),
+    );
+    if (mounted) await _loadDetails();
   }
 
   Future<void> _compactContainer() async {
@@ -415,6 +423,32 @@ class _ContainerScreenState extends State<ContainerScreen> {
                           ),
                         ),
                       ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Other copies',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Take the changes from a conflict copy that a sync app made, or from another vault, into this one.',
+                      style: TextStyle(color: p.muted, fontSize: 13),
+                    ),
+                    const SizedBox(height: 12),
+                    OutlinedButton(
+                      key: const Key('open-merge'),
+                      onPressed: (_loading || readOnly) ? null : _openMerge,
+                      child: const Text('Merge another copy…'),
                     ),
                   ],
                 ),

@@ -369,6 +369,17 @@ class PyxisAppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Any file may have other contents now: loads the pictures and the file
+  /// list again, and stops the music.
+  Future<void> reloadAfterMerge() async {
+    await audio.stop();
+    mediaCache.clearOnLock();
+    for (final entry in entryList?.entries ?? const <FfiEntryInfo>[]) {
+      _thumbVersions[entry.id] = (_thumbVersions[entry.id] ?? 0) + 1;
+    }
+    await refreshVault();
+  }
+
   void clearError() {
     if (error != null) {
       error = null;
