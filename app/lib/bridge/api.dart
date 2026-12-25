@@ -60,6 +60,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<void> clearPendingKeyfile();
 
+  Future<void> closeDisc({String? token});
+
   Future<void> closePdf({String? docToken});
 
   Future<FfiCompactionPlan?> compactContainer();
@@ -103,6 +105,11 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiExtractResult> extractArchive({required FfiExtractRequest request});
 
+  /// Copies files from the open disc into the vault (ciphertext only).
+  Future<FfiDiscExtractResult> extractDisc({
+    required FfiDiscExtractRequest request,
+  });
+
   Future<String> findDuplicates();
 
   Future<FfiOpResult> fmApply({
@@ -131,6 +138,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<bool> generateVideoThumb({required String id});
 
+  /// A picture on the open disc, decrypted into RAM (never extracted).
+  Future<MediaBytes> getDiscImage({required String token, required int index});
+
   /// Decrypts a full image as raw bytes for Flutter `MemoryImage`.
   Future<MediaBytes> getImage({required String id});
 
@@ -154,7 +164,15 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     String? password,
   });
 
+  /// Opens a vault `.iso` for browsing (replaces the disc open before).
+  Future<FfiDiscInfo> inspectDisc({required String entryId});
+
   Future<List<FfiEstimate>> kdfBenchmark();
+
+  Future<FfiDiscFolder> listDiscFolder({
+    required String token,
+    required int index,
+  });
 
   Future<FfiEntryList> listEntries();
 
@@ -181,6 +199,13 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   /// Called by desktop shell when the window is minimized/hidden.
   void onWindowHidden();
+
+  /// Opens a PDF on the open disc in the PDF viewer session.
+  Future<FfiPdfOpenResult> openDiscPdf({
+    required String token,
+    required int index,
+    String? password,
+  });
 
   Future<FfiFolderInfo> openKnownVault({required String path});
 
@@ -219,6 +244,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   Future<FfiQuickStatus> quickStatus();
 
   Future<void> quickUnlock();
+
+  /// A text file on the open disc, for the read-only viewer.
+  Future<String> readDiscText({required String token, required int index});
 
   Future<String> readTextFile({required String entryId});
 

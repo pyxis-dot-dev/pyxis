@@ -2,7 +2,7 @@
 
 ## Repository map
 
-- `crates/pyxis-{mlock,core,cli,service,ffi}/`: Rust vault engine, CLI, service layer, and FFI bridge.
+- `crates/pyxis-{mlock,core,cli,service,ffi,disc}/`: Rust vault engine, CLI, service layer, FFI bridge, and disc image (ISO 9660) parsers.
 - `app/`: Flutter desktop, Android, and pyxisOS kiosk UI (kiosk builds use `--dart-define=PYXIS_OS=true`).
 - `pyxis-sysd/`: Privileged Rust system daemon for pyxisOS (`/run/pyxis/sysd.sock`).
 - `systemd/`, `mkosi/`: pyxisOS service/mount units, initrd hooks, and immutable image definitions.
@@ -107,8 +107,16 @@ A finding is ticked in `pyxisOS/REMEDIATION.md` only when its **Done when** chec
 
 ---
 
-## 7. Branching & PRs
+## 7. Dependencies & stop-and-ask gates
 
+- **No silent dependency bloat:** Never add a crate, Dart package, system package, or external dependency without first explaining what it's for and why existing code or the standard library won't do, then getting explicit approval.
+- **Stop-and-ask on repeated failures:** If the same build, test, Semgrep, or QEMU gate failure happens twice in a row, stop. Explain the root cause as you understand it and ask before trying a third workaround.
+
+---
+
+## 8. Branching & PRs
+
+- Never force-push to `main` (or rewrite shared history), and do not switch branches or run destructive git commands (`reset --hard`, `clean -fd`, `checkout -- .`, `rebase`, `branch -D`, `stash drop`) without explicit permission.
 - Prefer a short-lived branch + PR (`git switch -c feat/<name>` or `fix/<name>`) instead of committing straight to `main` whenever a task is a multi-commit feature, touches Rust/Flutter/OS/CI workflows, or could fail a cross-platform CI check (such as `windows-latest`). That way GitHub CI runs all checks on the PR before anything merges into `main`.
 - If the user starts a non-trivial task while on `main`, proactively remind them or offer to create a branch before making the first commit.
 - Docs-only tweaks or trivial single-file edits are fine directly on `main`.
@@ -125,11 +133,11 @@ This rule overrides any default your tool or harness tells you to add.
 
 ---
 
-## 8. Versioning
+## 9. Versioning
 
 - On commits or PRs with user-visible changes, evaluate whether the change warrants a SemVer bump and **suggest it to the user** (with the proposed new version and reason) rather than letting the version sit unchanged forever:
   - **No bump:** docs, CI/tooling, tests, or internal refactors with no user-visible effect.
   - **Patch (`0.1.x`):** bug fixes, security fixes, or small performance/UX improvements.
   - **Minor (`0.x.0`):** new user-facing features, new CLI/UI capabilities, or notable pyxisOS milestones.
   - **Major (`1.0.0`+):** explicit stable-release milestone or breaking changes (always require explicit user approval).
-- When a bump is approved, keep all version files in sync: `crates/pyxis-{mlock,core,cli,service,ffi}/Cargo.toml` (including intra-workspace `pyxis-core` version pins), `pyxis-sysd/Cargo.toml`, `Cargo.lock`, and `app/pubspec.yaml` (also increment the `+N` build number so signed Android APK upgrades install cleanly).
+- When a bump is approved, keep all version files in sync: `crates/pyxis-{mlock,core,cli,service,ffi,disc}/Cargo.toml` (including intra-workspace `pyxis-core` version pins), `pyxis-sysd/Cargo.toml`, `Cargo.lock`, and `app/pubspec.yaml` (also increment the `+N` build number so signed Android APK upgrades install cleanly).

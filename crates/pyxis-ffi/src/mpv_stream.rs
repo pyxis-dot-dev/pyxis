@@ -7,6 +7,8 @@
 //!   single byte is copied to `libmpv`, and scratch buffers are `Zeroizing`.
 //! - Locking the vault immediately cuts active streams (`session.closed`) on
 //!   the very next `read_fn` / `seek_fn` / `open_fn` call.
+//! - A video on an open disc image streams the same way
+//!   (`pyxis://disc/<disc token>/<item>`), straight out of the `.iso` entry.
 //! - Uses a monotonic integer key + `Weak<AppService>` in a global registry so
 //!   even if `PyxisHandle` drops before `mpv_terminate_destroy()`, callbacks
 //!   safely return `MPV_ERROR_LOADING_FAILED` with zero use-after-free.
@@ -14,9 +16,11 @@
 use crate::dto::FfiError;
 use pyxis_core::store;
 use pyxis_core::vault::EntryId;
+use pyxis_service::disc::{DiscMemberReader, DiscVideoItem};
 use pyxis_service::{AppService, Session, guard, video};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::io::{Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -34,6 +38,10 @@ const MAX_STREAM_READ: u64 = 256 * 1024;
 /// for default 1 MiB container pages). Prevents 32x-256x re-decryption when
 /// libmpv reads 4-32 KiB packets sequentially or interleaves audio/video tracks.
 const MAX_CACHED_PAGES: usize = 2;
+
+/// Maximum plaintext bytes copied out of a disc image in one `read_fn`
+/// callback (what the disc reader hands out at once).
+const DISC_READ: usize = 64 * 1024;
 
 struct StreamPageCache {
     /// Most-recently-used at the back; all buffers are zeroized on eviction/drop.
@@ -93,15 +101,58 @@ pub(crate) struct MpvStreamCbInfo {
     pub(crate) cancel_fn: MpvStreamCbCancelFn,
 }
 
+/// Where a stream's bytes come from.
+enum StreamSource {
+    /// A vault entry, read page by page through the cache.
+    Entry {
+        /// Container payload bytes per page (used for page-aligned caching).
+        page_room: u64,
+        cache: Mutex<StreamPageCache>,
+    },
+    /// A file or DVD title inside a disc image. The reader holds one
+    /// decrypted page; it is dropped (and wiped) on Lock and Cancel.
+    Disc(Mutex<Option<Box<DiscMemberReader>>>),
+}
+
+impl StreamSource {
+    /// Wipes decrypted bytes unless a read is using them right now;
+    /// `close_fn` wipes whatever is left.
+    fn try_wipe(&self) {
+        match self {
+            Self::Entry { cache, .. } => {
+                if let Ok(mut c) = cache.try_lock() {
+                    c.clear();
+                }
+            }
+            Self::Disc(reader) => {
+                if let Ok(mut r) = reader.try_lock() {
+                    drop(r.take());
+                }
+            }
+        }
+    }
+}
+
 struct MpvStreamCookie {
     session: Arc<Session>,
+    /// The vault entry read from (for a disc stream, the `.iso`).
     id: EntryId,
     pos: AtomicU64,
     size: u64,
-    /// Container payload bytes per page (used for page-aligned caching).
-    page_room: u64,
     cancelled: AtomicBool,
-    cache: Mutex<StreamPageCache>,
+    source: StreamSource,
+}
+
+impl MpvStreamCookie {
+    fn stopped(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst) || self.session.closed.load(Ordering::SeqCst)
+    }
+
+    fn note_damaged(&self) {
+        if !self.session.closed.load(Ordering::SeqCst) {
+            note_video_problem(&self.session, &self.id, "damaged");
+        }
+    }
 }
 
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
@@ -143,6 +194,22 @@ pub(crate) fn parse_pyxis_video_uri(uri: &str) -> Option<EntryId> {
         return None;
     }
     store::from_hex(id_text)
+}
+
+/// Strictly parses `pyxis://disc/<32-lowercase-hex token>/<item>`, where the
+/// item is a member index (`12`) or a DVD title position (`t0`).
+fn parse_disc_video_uri(uri: &str) -> Option<(&str, DiscVideoItem)> {
+    let (token, item) = uri.strip_prefix("pyxis://disc/")?.split_once('/')?;
+    store::from_hex(token)?;
+    let number = |text: &str| -> Option<usize> {
+        let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| text.parse().ok())?
+    };
+    let item = match item.strip_prefix('t') {
+        Some(title) => DiscVideoItem::Title(number(title)?),
+        None => DiscVideoItem::Member(number(item)?),
+    };
+    Some((token, item))
 }
 
 fn note_video_problem(session: &Session, id: &EntryId, code: &'static str) {
@@ -188,6 +255,87 @@ pub(crate) fn attach_protocol(
     }
 }
 
+/// Opens a video or audio entry of the vault.
+fn open_entry_stream(service: &AppService, uri: &str) -> Option<MpvStreamCookie> {
+    let session = service.current_session()?;
+    if session.closed.load(Ordering::SeqCst) {
+        return None;
+    }
+    let id = parse_pyxis_video_uri(uri)?;
+    let refuse = |problem| {
+        if !session.closed.load(Ordering::SeqCst) {
+            note_video_problem(&session, &id, problem);
+        }
+        None
+    };
+    let Ok((name, size)) = session.container_meta(&id) else {
+        return refuse("damaged");
+    };
+    if video::playable_mime(&name).is_none() {
+        return refuse("unsupported");
+    }
+    if let Err(problem) = video::validate_video_container(&session, &id, &name, size) {
+        return refuse(problem);
+    }
+    let page_room = session
+        .capacity_status()
+        .map(|c| u64::from(c.payload_per_page))
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_STREAM_READ);
+    Some(MpvStreamCookie {
+        session,
+        id,
+        pos: AtomicU64::new(0),
+        size,
+        cancelled: AtomicBool::new(false),
+        source: StreamSource::Entry {
+            page_room,
+            cache: Mutex::new(StreamPageCache::new()),
+        },
+    })
+}
+
+/// Opens a video of the disc image open in this session. The service notes
+/// why it failed on the image's entry.
+fn open_disc_stream(
+    service: &AppService,
+    token: &str,
+    item: DiscVideoItem,
+) -> Option<MpvStreamCookie> {
+    let stream = service.open_disc_video(token, item).ok()?;
+    Some(MpvStreamCookie {
+        session: stream.session,
+        id: stream.disc_id,
+        pos: AtomicU64::new(0),
+        size: stream.reader.len(),
+        cancelled: AtomicBool::new(false),
+        source: StreamSource::Disc(Mutex::new(Some(Box::new(stream.reader)))),
+    })
+}
+
+/// Reads up to `out.len()` bytes of a disc stream at `pos`; `None` on error.
+fn read_disc(
+    state: &MpvStreamCookie,
+    reader: &Mutex<Option<Box<DiscMemberReader>>>,
+    pos: u64,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut slot = reader.lock().unwrap_or_else(|e| e.into_inner());
+    let r = slot.as_mut()?;
+    let got = r.seek(SeekFrom::Start(pos)).and_then(|_| r.read(out));
+    if state.stopped() {
+        drop(slot.take());
+        return None;
+    }
+    match got {
+        Ok(n) => Some(n),
+        Err(_) => {
+            state.note_damaged();
+            None
+        }
+    }
+}
+
 unsafe extern "C" fn pyxis_open_fn(
     user_data: *mut c_void,
     uri: *mut c_char,
@@ -201,54 +349,17 @@ unsafe extern "C" fn pyxis_open_fn(
         let Some(service) = lookup_service(reg_id) else {
             return MPV_ERROR_LOADING_FAILED;
         };
-        let Some(session) = service.current_session() else {
-            return MPV_ERROR_LOADING_FAILED;
-        };
-        if session.closed.load(Ordering::SeqCst) {
-            return MPV_ERROR_LOADING_FAILED;
-        }
         // SAFETY: `uri` is a valid NUL-terminated C string provided by libmpv.
         let Ok(uri_str) = unsafe { CStr::from_ptr(uri) }.to_str() else {
             return MPV_ERROR_LOADING_FAILED;
         };
-        let Some(id) = parse_pyxis_video_uri(uri_str) else {
+        let opened = match parse_disc_video_uri(uri_str) {
+            Some((token, item)) => open_disc_stream(&service, token, item),
+            None => open_entry_stream(&service, uri_str),
+        };
+        let Some(cookie) = opened.map(Box::new) else {
             return MPV_ERROR_LOADING_FAILED;
         };
-        let (name, size) = match session.container_meta(&id) {
-            Ok(meta) => meta,
-            Err(_) => {
-                if !session.closed.load(Ordering::SeqCst) {
-                    note_video_problem(&session, &id, "damaged");
-                }
-                return MPV_ERROR_LOADING_FAILED;
-            }
-        };
-        if video::playable_mime(&name).is_none() {
-            note_video_problem(&session, &id, "unsupported");
-            return MPV_ERROR_LOADING_FAILED;
-        }
-        if let Err(problem) = video::validate_video_container(&session, &id, &name, size) {
-            if !session.closed.load(Ordering::SeqCst) {
-                note_video_problem(&session, &id, problem);
-            }
-            return MPV_ERROR_LOADING_FAILED;
-        }
-
-        let page_room = session
-            .capacity_status()
-            .map(|c| u64::from(c.payload_per_page))
-            .filter(|&n| n > 0)
-            .unwrap_or(MAX_STREAM_READ);
-
-        let cookie = Box::new(MpvStreamCookie {
-            session,
-            id,
-            pos: AtomicU64::new(0),
-            size,
-            page_room,
-            cancelled: AtomicBool::new(false),
-            cache: Mutex::new(StreamPageCache::new()),
-        });
         // SAFETY: `info` is a valid writable `mpv_stream_cb_info*` from libmpv.
         let out = unsafe { &mut *info };
         out.cookie = Box::into_raw(cookie) as *mut c_void;
@@ -271,7 +382,7 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
         // and stays alive until `pyxis_close_fn`. Using a shared reference avoids
         // `&mut` aliasing UB when libmpv calls `pyxis_cancel_fn` from another thread.
         let state = unsafe { &*(cookie as *const MpvStreamCookie) };
-        if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst) {
+        if state.stopped() {
             return -1;
         }
         let start_pos = state.pos.load(Ordering::SeqCst);
@@ -280,26 +391,38 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
         }
         let remaining = state.size - start_pos;
         let to_read = nbytes.min(remaining).min(MAX_STREAM_READ) as usize;
+        let (page_room, cache) = match &state.source {
+            StreamSource::Entry { page_room, cache } => (*page_room, cache),
+            StreamSource::Disc(reader) => {
+                let mut chunk = Zeroizing::new(vec![0u8; to_read.min(DISC_READ)]);
+                let Some(n) = read_disc(state, reader, start_pos, &mut chunk) else {
+                    return -1;
+                };
+                // SAFETY: `buf` has capacity `nbytes >= chunk.len() >= n`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(chunk.as_ptr(), buf.cast::<u8>(), n);
+                }
+                state.pos.store(start_pos + n as u64, Ordering::SeqCst);
+                return n as i64;
+            }
+        };
         let mut copied: usize = 0;
         let mut cur_pos = start_pos;
 
         while copied < to_read {
-            if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst)
-            {
-                if let Ok(mut c) = state.cache.try_lock() {
-                    c.clear();
-                }
+            if state.stopped() {
+                state.source.try_wipe();
                 return -1;
             }
-            let page_idx = cur_pos / state.page_room;
-            let in_page_off = (cur_pos % state.page_room) as usize;
+            let page_idx = cur_pos / page_room;
+            let in_page_off = (cur_pos % page_room) as usize;
             let want = to_read - copied;
 
             // Fast path: serve directly from the 2-page Zeroizing LRU cache
             // without disk I/O, AEAD decryption, or acquiring the container lock.
             let mut hit_bytes = 0usize;
             {
-                let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(page) = cache.get(page_idx)
                     && in_page_off < page.len()
                 {
@@ -323,8 +446,8 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
 
             // Cache miss: decrypt the entire aligned container page once so
             // subsequent 4-32 KiB reads from libmpv hit RAM directly.
-            let page_start = page_idx.saturating_mul(state.page_room);
-            let page_len = state.size.saturating_sub(page_start).min(state.page_room);
+            let page_start = page_idx.saturating_mul(page_room);
+            let page_len = state.size.saturating_sub(page_start).min(page_room);
             if page_len == 0 {
                 break;
             }
@@ -334,14 +457,11 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
             {
                 Ok(bytes) => bytes,
                 Err(_) => {
-                    if !state.session.closed.load(Ordering::SeqCst) {
-                        note_video_problem(&state.session, &state.id, "damaged");
-                    }
+                    state.note_damaged();
                     return -1;
                 }
             };
-            if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst)
-            {
+            if state.stopped() {
                 return -1;
             }
             if in_page_off >= decrypted.len() {
@@ -357,7 +477,7 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
                 );
             }
             {
-                let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
                 cache.insert(page_idx, decrypted);
             }
             copied += take;
@@ -378,7 +498,7 @@ unsafe extern "C" fn pyxis_seek_fn(cookie: *mut c_void, offset: i64) -> i64 {
         // SAFETY: Valid `MpvStreamCookie` owned until `pyxis_close_fn`; shared
         // reference avoids `&mut` aliasing UB with concurrent `pyxis_cancel_fn`.
         let state = unsafe { &*(cookie as *const MpvStreamCookie) };
-        if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst) {
+        if state.stopped() {
             return i64::from(MPV_ERROR_GENERIC);
         }
         let target = offset as u64;
@@ -398,7 +518,7 @@ unsafe extern "C" fn pyxis_size_fn(cookie: *mut c_void) -> i64 {
         }
         // SAFETY: Valid `MpvStreamCookie` owned until `pyxis_close_fn`.
         let state = unsafe { &*(cookie as *const MpvStreamCookie) };
-        if state.cancelled.load(Ordering::SeqCst) || state.session.closed.load(Ordering::SeqCst) {
+        if state.stopped() {
             return i64::from(MPV_ERROR_GENERIC);
         }
         i64::try_from(state.size).unwrap_or(i64::from(MPV_ERROR_GENERIC))
@@ -416,9 +536,7 @@ unsafe extern "C" fn pyxis_cancel_fn(cookie: *mut c_void) {
         state.cancelled.store(true, Ordering::SeqCst);
         // Best-effort non-blocking wipe of cached plaintext pages; `close_fn`
         // guarantees full zeroization when the stream drops.
-        if let Ok(mut cache) = state.cache.try_lock() {
-            cache.clear();
-        }
+        state.source.try_wipe();
     }));
 }
 
@@ -436,6 +554,7 @@ unsafe extern "C" fn pyxis_close_fn(cookie: *mut c_void) {
 mod tests {
     use super::*;
     use crate::api::{PyxisHandle, create_app};
+    use pyxis_disc::testkit::{DvdCell, IsoBuilder, dvd_title_set};
     use std::ffi::CString;
     use std::fs;
 
@@ -496,6 +615,121 @@ mod tests {
         assert!(parse_pyxis_video_uri(&format!("pyxis://{hex}/extra")).is_none());
         assert!(parse_pyxis_video_uri("pyxis://../etc/passwd").is_none());
         assert!(parse_pyxis_video_uri(&format!("pyxis://{}", hex.to_uppercase())).is_none());
+
+        let disc = |tail: &str| parse_disc_video_uri(&format!("pyxis://disc/{tail}")).map(|d| d.1);
+        assert_eq!(disc(&format!("{hex}/12")), Some(DiscVideoItem::Member(12)));
+        assert_eq!(disc(&format!("{hex}/t0")), Some(DiscVideoItem::Title(0)));
+        for bad in [
+            hex.to_owned(),
+            format!("{hex}/"),
+            format!("{hex}/t"),
+            format!("{hex}/-1"),
+            format!("{hex}/+1"),
+            format!("{hex}/1/2"),
+            format!("{hex}/99999999999999999999999"),
+            format!("{}/1", hex.to_uppercase()),
+            format!("{}/1", &hex[1..]),
+            "/1".to_owned(),
+        ] {
+            assert_eq!(disc(&bad), None, "{bad}");
+        }
+        assert!(parse_disc_video_uri(&format!("pyxis://{hex}/1")).is_none());
+        assert!(parse_pyxis_video_uri(&format!("pyxis://disc/{hex}/1")).is_none());
+    }
+
+    /// Reads a whole stream through the callbacks, in `step`-byte reads.
+    ///
+    /// # Safety
+    /// `info` must come from a successful `pyxis_open_fn` and not be closed.
+    unsafe fn read_stream(info: &MpvStreamCbInfo, step: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; step];
+        loop {
+            // SAFETY: the caller vouches for `info`; `buf` holds `step` bytes.
+            let n = unsafe {
+                (info.read_fn.unwrap())(info.cookie, buf.as_mut_ptr() as *mut c_char, step as u64)
+            };
+            assert!(n >= 0, "read failed");
+            if n == 0 {
+                return out;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+    }
+
+    #[test]
+    fn disc_videos_stream_from_inside_the_iso_and_stop_on_lock() {
+        let (_cfg, _vault, src, app) = unlocked_test_app(4096, 512);
+        let clip: Vec<u8> = (0..100_000).map(|i| ((i * 31) % 251) as u8).collect();
+        let cells = vec![DvdCell {
+            start: 90_000,
+            units: 12,
+            angles: 1,
+        }];
+        let (ifo, vob) = dvd_title_set(&[cells], false);
+        let mut iso = IsoBuilder::new("FILM");
+        iso.file("CLIP.MP4", &clip);
+        iso.file("NOTES.TXT", b"not a video");
+        iso.file("VIDEO_TS/VTS_01_0.IFO", &ifo);
+        iso.file("VIDEO_TS/VTS_01_1.VOB", &vob);
+        let entry_id = import_file(&app, src.path(), "film.iso", &iso.build().bytes);
+        let info = app.inspect_disc(entry_id.clone()).unwrap();
+        let dvd = info.dvd.expect("a DVD-Video disc");
+        assert_eq!((dvd.titles.len(), dvd.copy_protected), (1, false));
+        assert_eq!((dvd.titles[0].seconds, dvd.titles[0].chapters), (6, 1));
+        let member = |name: &str| {
+            let found = info.root.children.iter().find(|m| m.name == name);
+            found.unwrap().index
+        };
+
+        let reg_ptr = app.mpv_registry_id() as usize as *mut c_void;
+        let open = |item: String| {
+            let uri = CString::new(format!("pyxis://disc/{}/{item}", info.token)).unwrap();
+            let mut info = empty_info();
+            // SAFETY: valid pointers for the open callback.
+            let rc = unsafe { pyxis_open_fn(reg_ptr, uri.as_ptr() as *mut c_char, &mut info) };
+            (rc, info)
+        };
+
+        // SAFETY: exercising our own C ABI callbacks with valid pointers.
+        unsafe {
+            for (item, want) in [
+                (member("CLIP.MP4").to_string(), &clip),
+                ("t0".to_owned(), &vob),
+            ] {
+                let (rc, stream) = open(item);
+                assert_eq!(rc, MPV_ERROR_SUCCESS);
+                let cookie = stream.cookie;
+                assert_eq!((stream.size_fn.unwrap())(cookie), want.len() as i64);
+                assert!(read_stream(&stream, 5000) == **want);
+                assert_eq!((stream.seek_fn.unwrap())(cookie, 12_345), 12_345);
+                assert!(read_stream(&stream, 300_000) == want[12_345..]);
+                (stream.close_fn.unwrap())(cookie);
+            }
+
+            // Anything that is not a video of this disc is refused.
+            for item in [member("NOTES.TXT").to_string(), "t1".into(), "9999".into()] {
+                assert_eq!(open(item).0, MPV_ERROR_LOADING_FAILED);
+                assert_eq!(
+                    app.video_problem(entry_id.clone()).unwrap().as_deref(),
+                    Some("unsupported")
+                );
+            }
+
+            // Lock cuts an open stream and drops the disc.
+            let (rc, stream) = open("t0".into());
+            assert_eq!(rc, MPV_ERROR_SUCCESS);
+            assert_eq!(app.video_problem(entry_id.clone()).unwrap(), None);
+            let mut buf = [0u8; 64];
+            let read = stream.read_fn.unwrap();
+            assert_eq!(read(stream.cookie, buf.as_mut_ptr() as *mut c_char, 64), 64);
+            app.lock();
+            assert_eq!(read(stream.cookie, buf.as_mut_ptr() as *mut c_char, 64), -1);
+            (stream.cancel_fn.unwrap())(stream.cookie);
+            (stream.close_fn.unwrap())(stream.cookie);
+            assert_eq!(open("t0".into()).0, MPV_ERROR_LOADING_FAILED);
+        }
+        app.shutdown();
     }
 
     #[test]

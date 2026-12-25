@@ -519,6 +519,398 @@ class FfiDeleteResult {
           errors == other.errors;
 }
 
+class FfiDiscBootEntry {
+  final String platform;
+  final bool bootable;
+  final String emulation;
+
+  const FfiDiscBootEntry({
+    required this.platform,
+    required this.bootable,
+    required this.emulation,
+  });
+
+  @override
+  int get hashCode =>
+      platform.hashCode ^ bootable.hashCode ^ emulation.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDiscBootEntry &&
+          runtimeType == other.runtimeType &&
+          platform == other.platform &&
+          bootable == other.bootable &&
+          emulation == other.emulation;
+}
+
+class FfiDiscDvd {
+  /// In disc order; never empty. Title `n` plays as
+  /// `pyxis://disc/<token>/t<n>`, counted from 0.
+  final List<FfiDvdTitle> titles;
+
+  /// CSS-scrambled: the titles cannot be played.
+  final bool copyProtected;
+
+  const FfiDiscDvd({required this.titles, required this.copyProtected});
+
+  @override
+  int get hashCode => titles.hashCode ^ copyProtected.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDiscDvd &&
+          runtimeType == other.runtimeType &&
+          titles == other.titles &&
+          copyProtected == other.copyProtected;
+}
+
+/// Request to extract from the open disc. Holds the disc token, so no
+/// `Debug` (`LAW-07.1`).
+class FfiDiscExtractRequest {
+  final String token;
+
+  /// Members to extract (folders with their contents); empty = all.
+  final Uint32List items;
+  final String destFolder;
+  final bool createSubfolder;
+  final FfiConflictMode conflictMode;
+
+  const FfiDiscExtractRequest({
+    required this.token,
+    required this.items,
+    required this.destFolder,
+    required this.createSubfolder,
+    required this.conflictMode,
+  });
+
+  @override
+  int get hashCode =>
+      token.hashCode ^
+      items.hashCode ^
+      destFolder.hashCode ^
+      createSubfolder.hashCode ^
+      conflictMode.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDiscExtractRequest &&
+          runtimeType == other.runtimeType &&
+          token == other.token &&
+          items == other.items &&
+          destFolder == other.destFolder &&
+          createSubfolder == other.createSubfolder &&
+          conflictMode == other.conflictMode;
+}
+
+class FfiDiscExtractResult {
+  final String destFolder;
+  final BigInt extractedFiles;
+  final BigInt createdFolders;
+  final List<FfiArchiveIssue> skipped;
+  final List<FfiArchiveIssue> failed;
+  final bool cancelled;
+  final FfiDiscSkipped discSkipped;
+
+  const FfiDiscExtractResult({
+    required this.destFolder,
+    required this.extractedFiles,
+    required this.createdFolders,
+    required this.skipped,
+    required this.failed,
+    required this.cancelled,
+    required this.discSkipped,
+  });
+
+  @override
+  int get hashCode =>
+      destFolder.hashCode ^
+      extractedFiles.hashCode ^
+      createdFolders.hashCode ^
+      skipped.hashCode ^
+      failed.hashCode ^
+      cancelled.hashCode ^
+      discSkipped.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDiscExtractResult &&
+          runtimeType == other.runtimeType &&
+          destFolder == other.destFolder &&
+          extractedFiles == other.extractedFiles &&
+          createdFolders == other.createdFolders &&
+          skipped == other.skipped &&
+          failed == other.failed &&
+          cancelled == other.cancelled &&
+          discSkipped == other.discSkipped;
+}
+
+class FfiDiscFolder {
+  final int index;
+  final int? parent;
+
+  /// Display path from the disc root (`""` for the root).
+  final String path;
+  final List<FfiDiscMember> children;
+
+  const FfiDiscFolder({
+    required this.index,
+    this.parent,
+    required this.path,
+    required this.children,
+  });
+
+  @override
+  int get hashCode =>
+      index.hashCode ^ parent.hashCode ^ path.hashCode ^ children.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDiscFolder &&
+          runtimeType == other.runtimeType &&
+          index == other.index &&
+          parent == other.parent &&
+          path == other.path &&
+          children == other.children;
+}
+
+/// An open disc. `token` is the handle for the other disc calls, so the
+/// `Debug` output leaves it out (`LAW-07.1`).
+class FfiDiscInfo {
+  final String token;
+  final String entryId;
+  final String volumeLabel;
+  final String systemId;
+  final String publisher;
+  final String preparer;
+  final String application;
+  final PlatformInt64? created;
+  final PlatformInt64? modified;
+
+  /// `"iso9660"`, `"joliet"` or `"rockRidge"`.
+  final String names;
+  final bool joliet;
+  final bool rockRidge;
+  final bool udf;
+  final List<FfiDiscBootEntry> boot;
+  final int fileCount;
+  final int folderCount;
+  final BigInt totalBytes;
+  final BigInt imageBytes;
+  final FfiDiscSkipped skipped;
+
+  /// The disc's DVD-Video titles, if it is one.
+  final FfiDiscDvd? dvd;
+  final FfiDiscFolder root;
+
+  const FfiDiscInfo({
+    required this.token,
+    required this.entryId,
+    required this.volumeLabel,
+    required this.systemId,
+    required this.publisher,
+    required this.preparer,
+    required this.application,
+    this.created,
+    this.modified,
+    required this.names,
+    required this.joliet,
+    required this.rockRidge,
+    required this.udf,
+    required this.boot,
+    required this.fileCount,
+    required this.folderCount,
+    required this.totalBytes,
+    required this.imageBytes,
+    required this.skipped,
+    this.dvd,
+    required this.root,
+  });
+
+  @override
+  int get hashCode =>
+      token.hashCode ^
+      entryId.hashCode ^
+      volumeLabel.hashCode ^
+      systemId.hashCode ^
+      publisher.hashCode ^
+      preparer.hashCode ^
+      application.hashCode ^
+      created.hashCode ^
+      modified.hashCode ^
+      names.hashCode ^
+      joliet.hashCode ^
+      rockRidge.hashCode ^
+      udf.hashCode ^
+      boot.hashCode ^
+      fileCount.hashCode ^
+      folderCount.hashCode ^
+      totalBytes.hashCode ^
+      imageBytes.hashCode ^
+      skipped.hashCode ^
+      dvd.hashCode ^
+      root.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDiscInfo &&
+          runtimeType == other.runtimeType &&
+          token == other.token &&
+          entryId == other.entryId &&
+          volumeLabel == other.volumeLabel &&
+          systemId == other.systemId &&
+          publisher == other.publisher &&
+          preparer == other.preparer &&
+          application == other.application &&
+          created == other.created &&
+          modified == other.modified &&
+          names == other.names &&
+          joliet == other.joliet &&
+          rockRidge == other.rockRidge &&
+          udf == other.udf &&
+          boot == other.boot &&
+          fileCount == other.fileCount &&
+          folderCount == other.folderCount &&
+          totalBytes == other.totalBytes &&
+          imageBytes == other.imageBytes &&
+          skipped == other.skipped &&
+          dvd == other.dvd &&
+          root == other.root;
+}
+
+/// One file or folder of the open disc.
+class FfiDiscMember {
+  final int index;
+
+  /// Display name (hostile characters replaced; not a path).
+  final String name;
+
+  /// `"folder"`, or the viewer kind (`"image"`, `"text"`, `"pdf"`, ...).
+  final String kind;
+  final bool isDir;
+  final BigInt size;
+
+  /// Unix seconds.
+  final PlatformInt64? modified;
+  final bool hidden;
+  final int childCount;
+
+  /// Why it cannot be opened or extracted (unsafe name, zisofs), if so.
+  final String? problem;
+
+  const FfiDiscMember({
+    required this.index,
+    required this.name,
+    required this.kind,
+    required this.isDir,
+    required this.size,
+    this.modified,
+    required this.hidden,
+    required this.childCount,
+    this.problem,
+  });
+
+  @override
+  int get hashCode =>
+      index.hashCode ^
+      name.hashCode ^
+      kind.hashCode ^
+      isDir.hashCode ^
+      size.hashCode ^
+      modified.hashCode ^
+      hidden.hashCode ^
+      childCount.hashCode ^
+      problem.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDiscMember &&
+          runtimeType == other.runtimeType &&
+          index == other.index &&
+          name == other.name &&
+          kind == other.kind &&
+          isDir == other.isDir &&
+          size == other.size &&
+          modified == other.modified &&
+          hidden == other.hidden &&
+          childCount == other.childCount &&
+          problem == other.problem;
+}
+
+class FfiDiscSkipped {
+  final int symlinks;
+  final int special;
+  final int malformed;
+  final int loops;
+  final int tooDeep;
+  final int outOfRange;
+  final int unsupported;
+
+  const FfiDiscSkipped({
+    required this.symlinks,
+    required this.special,
+    required this.malformed,
+    required this.loops,
+    required this.tooDeep,
+    required this.outOfRange,
+    required this.unsupported,
+  });
+
+  @override
+  int get hashCode =>
+      symlinks.hashCode ^
+      special.hashCode ^
+      malformed.hashCode ^
+      loops.hashCode ^
+      tooDeep.hashCode ^
+      outOfRange.hashCode ^
+      unsupported.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDiscSkipped &&
+          runtimeType == other.runtimeType &&
+          symlinks == other.symlinks &&
+          special == other.special &&
+          malformed == other.malformed &&
+          loops == other.loops &&
+          tooDeep == other.tooDeep &&
+          outOfRange == other.outOfRange &&
+          unsupported == other.unsupported;
+}
+
+/// One title (a film, an episode, an extra) of a DVD-Video disc.
+class FfiDvdTitle {
+  final int seconds;
+  final int chapters;
+  final BigInt bytes;
+
+  const FfiDvdTitle({
+    required this.seconds,
+    required this.chapters,
+    required this.bytes,
+  });
+
+  @override
+  int get hashCode => seconds.hashCode ^ chapters.hashCode ^ bytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDvdTitle &&
+          runtimeType == other.runtimeType &&
+          seconds == other.seconds &&
+          chapters == other.chapters &&
+          bytes == other.bytes;
+}
+
 class FfiEntryInfo {
   final String id;
   final String name;

@@ -1,0 +1,21 @@
+[package]
+name = "pyxis-disc"
+version = "0.2.0"
+edition = "2024"
+publish = false
+license.workspace = true
+description = "Pure parsers for optical disc images (ISO 9660, Joliet, Rock Ridge, El Torito, DVD-Video titles) read through a sector source."
+
+[lints]
+workspace = true
+
+[dependencies]
+# Wipes the sector buffers that hold decrypted directory records and file
+# bytes. Already in the workspace (pyxis-core, pyxis-service).
+zeroize = "1.9.1"
+
+[features]
+default = []
+# Synthetic ISO image builder for tests in this crate and in pyxis-service.
+# Never enabled in a build that ships.
+testkit = []

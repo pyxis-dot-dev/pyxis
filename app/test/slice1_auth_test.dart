@@ -112,6 +112,62 @@ void main() {
       expect(lockCount, 1);
     });
 
+    test('AutoLockController hold defers an expired lock to the end of the operation', () {
+      var now = 1000000;
+      var lockCount = 0;
+      final autoLock = AutoLockController(
+        onAutoLock: () async => lockCount++,
+        nowMs: () => now,
+      );
+      addTearDown(autoLock.dispose);
+      autoLock.configure(autoLockMinutes: 1, playbackKeepsUnlocked: false);
+      autoLock.setUnlocked(true);
+
+      // A hold that ends before the timeout: nothing happens, and the
+      // hold did not count as activity.
+      autoLock.beginHold();
+      now += 40000;
+      autoLock.tick();
+      expect(autoLock.isWarning, isTrue);
+      autoLock.endHold();
+      expect(lockCount, 0);
+      expect(autoLock.lockOwed, isFalse);
+      autoLock.recordActivity();
+
+      // Nested holds (archive + disc): the timeout passes, the vault stays
+      // open, and input afterwards does not cancel the owed lock.
+      autoLock.beginHold();
+      autoLock.beginHold();
+      now += 120000;
+      autoLock.tick();
+      expect(lockCount, 0);
+      expect(autoLock.lockOwed, isTrue);
+      autoLock.recordActivity();
+      autoLock.tick();
+      expect(autoLock.lockOwed, isTrue);
+      autoLock.endHold();
+      expect(lockCount, 0, reason: 'one hold is still running');
+      autoLock.endHold();
+      expect(lockCount, 1);
+      expect(autoLock.lockOwed, isFalse);
+
+      // An extra endHold (e.g. after a manual lock) is harmless.
+      autoLock.endHold();
+      expect(autoLock.isHolding, isFalse);
+
+      // A manual lock during a hold clears the owed lock: re-unlocking and
+      // finishing the old operation must not lock again.
+      autoLock.setUnlocked(true);
+      autoLock.beginHold();
+      now += 120000;
+      autoLock.tick();
+      expect(autoLock.lockOwed, isTrue);
+      autoLock.setUnlocked(false);
+      autoLock.setUnlocked(true);
+      autoLock.endHold();
+      expect(lockCount, 1);
+    });
+
     test('PyxisAppController handles background/hidden events, fail-closed lock, and requirePassword', () async {
       final backend = FakePyxisBackend(
         platform: 'desktop',

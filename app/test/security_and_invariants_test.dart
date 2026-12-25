@@ -364,6 +364,19 @@ void main() {
       expect(videoCtrl.contains("'demuxer-lavf-format', ''"), isFalse);
       expect(videoCtrl, contains('await p.add(Media(uri))'));
       expect(videoCtrl.contains('.open(Media('), isFalse);
+      // Track pickers only switch embedded tracks; loading an external audio
+      // or subtitle file (`.uri` / `.data`) would let media_kit fetch or stage
+      // it outside the in-memory stream.
+      expect(videoCtrl.contains('AudioTrack.uri('), isFalse);
+      expect(videoCtrl.contains('SubtitleTrack.uri('), isFalse);
+      expect(videoCtrl.contains('SubtitleTrack.data('), isFalse);
+    });
+
+    test('Lock wipes the video player\'s in-RAM resume points', () {
+      final session = _stripCodeComments(
+        File('lib/media/media_session.dart').readAsStringSync(),
+      );
+      expect(session, contains('video.stopOnLock(forgetResumePoints: true)'));
     });
 
     test('PyxisAudioController loads tracks without media_kit temp playlist files', () {

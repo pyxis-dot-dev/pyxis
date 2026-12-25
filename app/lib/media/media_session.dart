@@ -71,7 +71,7 @@ class MediaSession {
     videoThumbs.cancelAll();
     cache.clearOnLock();
     unawaited(handle.closePdf().catchError((_) {}));
-    await video.stopOnLock();
+    await video.stopOnLock(forgetResumePoints: true);
   }
 
   Future<void> dispose() async {

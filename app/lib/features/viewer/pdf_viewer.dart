@@ -113,12 +113,25 @@ class PdfViewerScreen extends StatefulWidget {
   const PdfViewerScreen({
     super.key,
     required this.app,
-    required this.entry,
+    required FfiEntryInfo this.entry,
     this.onExportEntry,
-  });
+  }) : title = null,
+       opener = null;
+
+  /// A PDF that is not a vault entry (a file inside a disc image): [opener]
+  /// opens it in the Rust PDF session; there is nothing to export.
+  const PdfViewerScreen.withOpener({
+    super.key,
+    required this.app,
+    required String this.title,
+    required Future<FfiPdfOpenResult> Function(String? password) this.opener,
+  }) : entry = null,
+       onExportEntry = null;
 
   final PyxisAppController app;
-  final FfiEntryInfo entry;
+  final FfiEntryInfo? entry;
+  final String? title;
+  final Future<FfiPdfOpenResult> Function(String? password)? opener;
   final Future<void> Function(FfiEntryInfo entry)? onExportEntry;
 
   @override
@@ -217,10 +230,13 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     });
 
     try {
-      final opened = await widget.app.backend.openPdf(
-        entryId: widget.entry.id,
-        password: password,
-      );
+      final opener = widget.opener;
+      final opened = opener != null
+          ? await opener(password)
+          : await widget.app.backend.openPdf(
+              entryId: widget.entry!.id,
+              password: password,
+            );
       if (!mounted) {
         if (opened.docToken != null) {
           unawaited(
@@ -453,7 +469,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                 const SizedBox(width: 8),
                 Flexible(
                   child: Text(
-                    _leafName(widget.entry.name),
+                    widget.title ?? _leafName(widget.entry!.name),
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 15,
@@ -516,12 +532,14 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                   },
                 ),
               ],
-              if (!isPyxisOs && widget.onExportEntry != null)
+              if (!isPyxisOs &&
+                  widget.onExportEntry != null &&
+                  widget.entry != null)
                 IconButton(
                   icon: const PyxisIcon('folder-up', size: 19),
                   tooltip: 'Export PDF',
                   onPressed: () =>
-                      unawaited(widget.onExportEntry!(widget.entry)),
+                      unawaited(widget.onExportEntry!(widget.entry!)),
                 ),
             ],
           ),

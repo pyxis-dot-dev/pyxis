@@ -13,6 +13,10 @@ use pyxis_service::contain::{
     SlotView, VaultFeatures,
 };
 use pyxis_service::devicesave::{SaveProblem, SaveResult};
+use pyxis_service::disc::{
+    DiscBootEntry, DiscDvd, DiscExtractRequest, DiscExtractResult, DiscFolder, DiscInfo,
+    DiscMember, DiscSkipped,
+};
 use pyxis_service::errors::AppError;
 use pyxis_service::files::{
     CaseTwin, CheckResult, ConflictInfo, DeleteResult, ExportRenamed, ExportResult, ItemDone,
@@ -1569,6 +1573,255 @@ impl From<PdfSearchHit> for FfiPdfSearchHit {
             page_index: v.page_index,
             match_count: v.match_count,
             snippet: v.snippet,
+        }
+    }
+}
+
+// ---- Disc images (.iso) in the vault ----------------------------------------
+
+/// One file or folder of the open disc.
+#[derive(Debug, Clone)]
+pub struct FfiDiscMember {
+    pub index: u32,
+    /// Display name (hostile characters replaced; not a path).
+    pub name: String,
+    /// `"folder"`, or the viewer kind (`"image"`, `"text"`, `"pdf"`, ...).
+    pub kind: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// Unix seconds.
+    pub modified: Option<i64>,
+    pub hidden: bool,
+    pub child_count: u32,
+    /// Why it cannot be opened or extracted (unsafe name, zisofs), if so.
+    pub problem: Option<String>,
+}
+
+impl From<DiscMember> for FfiDiscMember {
+    fn from(v: DiscMember) -> Self {
+        Self {
+            index: v.index as u32,
+            name: v.name,
+            kind: v.kind.to_owned(),
+            is_dir: v.is_dir,
+            size: v.size,
+            modified: v.modified,
+            hidden: v.hidden,
+            child_count: v.child_count as u32,
+            problem: v.problem,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiDiscFolder {
+    pub index: u32,
+    pub parent: Option<u32>,
+    /// Display path from the disc root (`""` for the root).
+    pub path: String,
+    pub children: Vec<FfiDiscMember>,
+}
+
+impl From<DiscFolder> for FfiDiscFolder {
+    fn from(v: DiscFolder) -> Self {
+        Self {
+            index: v.index as u32,
+            parent: v.parent.map(|p| p as u32),
+            path: v.path,
+            children: v.children.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FfiDiscSkipped {
+    pub symlinks: u32,
+    pub special: u32,
+    pub malformed: u32,
+    pub loops: u32,
+    pub too_deep: u32,
+    pub out_of_range: u32,
+    pub unsupported: u32,
+}
+
+impl From<DiscSkipped> for FfiDiscSkipped {
+    fn from(v: DiscSkipped) -> Self {
+        Self {
+            symlinks: v.symlinks as u32,
+            special: v.special as u32,
+            malformed: v.malformed as u32,
+            loops: v.loops as u32,
+            too_deep: v.too_deep as u32,
+            out_of_range: v.out_of_range as u32,
+            unsupported: v.unsupported as u32,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiDiscBootEntry {
+    pub platform: String,
+    pub bootable: bool,
+    pub emulation: String,
+}
+
+impl From<DiscBootEntry> for FfiDiscBootEntry {
+    fn from(v: DiscBootEntry) -> Self {
+        Self {
+            platform: v.platform.to_owned(),
+            bootable: v.bootable,
+            emulation: v.emulation.to_owned(),
+        }
+    }
+}
+
+/// One title (a film, an episode, an extra) of a DVD-Video disc.
+#[derive(Debug, Clone)]
+pub struct FfiDvdTitle {
+    pub seconds: u32,
+    pub chapters: u32,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiDiscDvd {
+    /// In disc order; never empty. Title `n` plays as
+    /// `pyxis://disc/<token>/t<n>`, counted from 0.
+    pub titles: Vec<FfiDvdTitle>,
+    /// CSS-scrambled: the titles cannot be played.
+    pub copy_protected: bool,
+}
+
+impl From<DiscDvd> for FfiDiscDvd {
+    fn from(v: DiscDvd) -> Self {
+        Self {
+            titles: v
+                .titles
+                .into_iter()
+                .map(|t| FfiDvdTitle {
+                    seconds: t.seconds,
+                    chapters: t.chapters as u32,
+                    bytes: t.bytes,
+                })
+                .collect(),
+            copy_protected: v.copy_protected,
+        }
+    }
+}
+
+/// An open disc. `token` is the handle for the other disc calls, so the
+/// `Debug` output leaves it out (`LAW-07.1`).
+#[derive(Clone)]
+pub struct FfiDiscInfo {
+    pub token: String,
+    pub entry_id: String,
+    pub volume_label: String,
+    pub system_id: String,
+    pub publisher: String,
+    pub preparer: String,
+    pub application: String,
+    pub created: Option<i64>,
+    pub modified: Option<i64>,
+    /// `"iso9660"`, `"joliet"` or `"rockRidge"`.
+    pub names: String,
+    pub joliet: bool,
+    pub rock_ridge: bool,
+    pub udf: bool,
+    pub boot: Vec<FfiDiscBootEntry>,
+    pub file_count: u32,
+    pub folder_count: u32,
+    pub total_bytes: u64,
+    pub image_bytes: u64,
+    pub skipped: FfiDiscSkipped,
+    /// The disc's DVD-Video titles, if it is one.
+    pub dvd: Option<FfiDiscDvd>,
+    pub root: FfiDiscFolder,
+}
+
+impl fmt::Debug for FfiDiscInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiDiscInfo")
+            .field("token", &"[REDACTED]")
+            .field("names", &self.names)
+            .field("file_count", &self.file_count)
+            .field("folder_count", &self.folder_count)
+            .field("total_bytes", &self.total_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<DiscInfo> for FfiDiscInfo {
+    fn from(v: DiscInfo) -> Self {
+        Self {
+            token: v.token,
+            entry_id: v.entry_id,
+            volume_label: v.volume_label,
+            system_id: v.system_id,
+            publisher: v.publisher,
+            preparer: v.preparer,
+            application: v.application,
+            created: v.created,
+            modified: v.modified,
+            names: v.names.to_owned(),
+            joliet: v.joliet,
+            rock_ridge: v.rock_ridge,
+            udf: v.udf,
+            boot: v.boot.into_iter().map(Into::into).collect(),
+            file_count: v.file_count as u32,
+            folder_count: v.folder_count as u32,
+            total_bytes: v.total_bytes,
+            image_bytes: v.image_bytes,
+            skipped: v.skipped.into(),
+            dvd: v.dvd.map(Into::into),
+            root: v.root.into(),
+        }
+    }
+}
+
+/// Request to extract from the open disc. Holds the disc token, so no
+/// `Debug` (`LAW-07.1`).
+pub struct FfiDiscExtractRequest {
+    pub token: String,
+    /// Members to extract (folders with their contents); empty = all.
+    pub items: Vec<u32>,
+    pub dest_folder: String,
+    pub create_subfolder: bool,
+    pub conflict_mode: FfiConflictMode,
+}
+
+impl From<FfiDiscExtractRequest> for DiscExtractRequest {
+    fn from(v: FfiDiscExtractRequest) -> Self {
+        Self {
+            token: v.token,
+            items: v.items.into_iter().map(|i| i as usize).collect(),
+            dest_folder: v.dest_folder,
+            create_subfolder: v.create_subfolder,
+            conflict_mode: v.conflict_mode.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiDiscExtractResult {
+    pub dest_folder: String,
+    pub extracted_files: u64,
+    pub created_folders: u64,
+    pub skipped: Vec<FfiArchiveIssue>,
+    pub failed: Vec<FfiArchiveIssue>,
+    pub cancelled: bool,
+    pub disc_skipped: FfiDiscSkipped,
+}
+
+impl From<DiscExtractResult> for FfiDiscExtractResult {
+    fn from(v: DiscExtractResult) -> Self {
+        Self {
+            dest_folder: v.dest_folder,
+            extracted_files: v.extracted_files as u64,
+            created_folders: v.created_folders as u64,
+            skipped: v.skipped.into_iter().map(Into::into).collect(),
+            failed: v.failed.into_iter().map(Into::into).collect(),
+            cancelled: v.cancelled,
+            disc_skipped: v.disc_skipped.into(),
         }
     }
 }

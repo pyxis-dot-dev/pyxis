@@ -92,6 +92,20 @@ pub fn video_mime(name: &str) -> Option<&'static str> {
         "mov" => "video/quicktime",
         "mkv" => "video/x-matroska",
         "avi" => "video/x-msvideo",
+        "vob" | "vro" | "mpg" | "mpeg" | "m2v" => "video/mpeg",
+        "m2ts" | "mts" => "video/mp2t",
+        _ => return None,
+    })
+}
+
+/// The FFmpeg demuxer to pin for `name`, for formats whose extension names
+/// exactly one container; `None` lets FFmpeg look at the bytes. Mirrored by
+/// `PyxisVideoController.demuxerFormatForName` in the app.
+pub fn forced_demuxer(name: &str) -> Option<&'static str> {
+    Some(match extension(name)?.as_str() {
+        "avi" => "avi",
+        "vob" | "vro" => "mpeg",
+        "m2ts" | "mts" => "mpegts",
         _ => return None,
     })
 }
@@ -116,31 +130,60 @@ pub fn playable_mime(name: &str) -> Option<&'static str> {
     video_mime(name).or_else(|| audio_mime(name))
 }
 
+/// How much of a `.vob` is checked for copy protection in each place.
+const VOB_PEEK_BYTES: u64 = 128 * 1024;
+
 /// Performs pre-stream container header validation for formats that require
 /// structural verification in Rust before bytes reach `libmpv` or `ffmpeg`.
 ///
 /// For `.avi` entries, reads the authenticated initial header window (up to
 /// `AVI_HEADER_PEEK_BYTES`) and verifies RIFF/`AVI `/`LIST hdrl`/`avih` bounds.
+/// A `.vob` that is CSS-scrambled is refused with `"copy-protected"`: it
+/// would only play as noise, and Pyxis does not descramble discs.
 pub fn validate_video_container(
     session: &Session,
     id: &EntryId,
     name: &str,
     total: u64,
 ) -> Result<(), &'static str> {
-    if extension(name).as_deref() != Some("avi") {
-        return Ok(());
+    validate_container(name, total, |start, len| {
+        session
+            .container_read_range(id, start, len)
+            .map_err(|_| "damaged")
+    })
+}
+
+/// [`validate_video_container`] for bytes from anywhere: `peek(start, len)`
+/// returns that range of the file.
+pub fn validate_container(
+    name: &str,
+    total: u64,
+    mut peek: impl FnMut(u64, u64) -> Result<Zeroizing<Vec<u8>>, &'static str>,
+) -> Result<(), &'static str> {
+    match extension(name).as_deref() {
+        Some("avi") => {
+            if total < avi::MIN_AVI_BYTES {
+                return Err("invalid-avi");
+            }
+            let head = peek(0, total.min(avi::AVI_HEADER_PEEK_BYTES))?;
+            avi::validate_avi_header(&head, total)
+                .map(|_| ())
+                .map_err(|_| "invalid-avi")
+        }
+        Some("vob") => {
+            // The first scene is often clear, so look in the middle as well.
+            let sector = pyxis_disc::SECTOR_SIZE as u64;
+            let middle = total / 2 / sector * sector;
+            for start in [0, middle] {
+                let part = peek(start, VOB_PEEK_BYTES.min(total - start))?;
+                if pyxis_disc::is_scrambled(&part) {
+                    return Err("copy-protected");
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    if total < avi::MIN_AVI_BYTES {
-        return Err("invalid-avi");
-    }
-    let peek_len = total.min(avi::AVI_HEADER_PEEK_BYTES);
-    let head = match session.container_read_range(id, 0, peek_len) {
-        Ok(bytes) => bytes,
-        Err(_) => return Err("damaged"),
-    };
-    avi::validate_avi_header(&head, total)
-        .map(|_| ())
-        .map_err(|_| "invalid-avi")
 }
 
 // ---- Parsing the Range header ---------------------------------------------------
@@ -327,10 +370,10 @@ pub fn plan(
             return Err(Reply::error(401, "the vault is locked"));
         }
         note_problem(session, id, problem);
-        return Err(if problem == "damaged" {
-            Reply::error(422, "the file failed its integrity check")
-        } else {
-            Reply::error(415, "not a valid AVI video")
+        return Err(match problem {
+            "damaged" => Reply::error(422, "the file failed its integrity check"),
+            "copy-protected" => Reply::error(415, "the video is copy-protected"),
+            _ => Reply::error(415, "not a valid AVI video"),
         });
     }
     finish_plan(mime, total, range, cap)
@@ -400,6 +443,7 @@ pub fn read_source(
 mod tests {
     use super::*;
     use pyxis_core::vault::Algorithm;
+    use pyxis_disc::testkit::{DvdCell, dvd_title_set};
     use std::io::Cursor;
     use std::path::Path;
 
@@ -632,6 +676,9 @@ mod tests {
             ("a.ogv", "video/ogg"),
             ("a.mov", "video/quicktime"),
             ("a.mkv", "video/x-matroska"),
+            ("VTS_01_1.VOB", "video/mpeg"),
+            ("a.mpg", "video/mpeg"),
+            ("00001.m2ts", "video/mp2t"),
             ("song.mp3", "audio/mpeg"),
             ("lossless.FLAC", "audio/flac"),
             ("voice.opus", "audio/opus"),
@@ -652,6 +699,20 @@ mod tests {
         assert_eq!(avi_reply.status, 200);
         assert_eq!(avi_reply.content_type, "video/x-msvideo");
         assert_eq!(*avi_reply.body, valid_avi);
+
+        // A copy-protected .vob is refused instead of playing as noise.
+        let one_cell = [vec![DvdCell {
+            start: 0,
+            units: 4,
+            angles: 1,
+        }]];
+        let (_, scrambled) = dvd_title_set(&one_cell, true);
+        let vob = add(&s, "locked.vob", &scrambled, CS);
+        assert_eq!(plan_and_read(Some(&s), &vob, None).status, 415);
+        assert_eq!(
+            crate::guard(&s.video_problems).get(&vob).copied(),
+            Some("copy-protected")
+        );
 
         // Spoofed/non-RIFF .avi and non-video extensions are refused with 415.
         for name in [

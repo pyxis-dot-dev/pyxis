@@ -14,13 +14,13 @@
 use crate::dto::{
     FfiAddResult, FfiAppInfo, FfiArchiveInspection, FfiCapacityStatus, FfiCheckResult,
     FfiCheckView, FfiCompactionPlan, FfiCreateArchiveRequest, FfiCreateArchiveResult,
-    FfiDeleteResult, FfiEntryInfo, FfiEntryList, FfiError, FfiEstimate, FfiExportResult,
-    FfiExtractRequest, FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag,
-    FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit, FfiPlatformInfo,
-    FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiSalvageView,
-    FfiSaveResult, FfiSettingsInput, FfiSettingsView, FfiStrengthChoices, FfiTagChange,
-    FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes,
-    PyxisEvent,
+    FfiDeleteResult, FfiDiscExtractRequest, FfiDiscExtractResult, FfiDiscFolder, FfiDiscInfo,
+    FfiEntryInfo, FfiEntryList, FfiError, FfiEstimate, FfiExportResult, FfiExtractRequest,
+    FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMoveResult, FfiOpRequest,
+    FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit, FfiPlatformInfo, FfiQuickPolicy,
+    FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiSalvageView, FfiSaveResult,
+    FfiSettingsInput, FfiSettingsView, FfiStrengthChoices, FfiTagChange, FfiUndoItem,
+    FfiVaultDetails, FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -825,6 +825,69 @@ impl PyxisHandle {
 
     pub fn close_pdf(&self, doc_token: Option<String>) {
         self.service.close_pdf(doc_token.as_deref());
+    }
+
+    // ---- Disc images (.iso) in the vault (read-only browsing) -------------
+
+    /// Opens a vault `.iso` for browsing (replaces the disc open before).
+    pub fn inspect_disc(&self, entry_id: String) -> Result<FfiDiscInfo, FfiError> {
+        self.service
+            .inspect_disc(entry_id)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn list_disc_folder(&self, token: String, index: u32) -> Result<FfiDiscFolder, FfiError> {
+        self.service
+            .list_disc_folder(&token, index as usize)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// A picture on the open disc, decrypted into RAM (never extracted).
+    pub fn get_disc_image(&self, token: String, index: u32) -> Result<MediaBytes, FfiError> {
+        let (mut bytes, mime) = self.service.read_disc_image(&token, index as usize)?;
+        // Ownership moves into the bridge's Vec (mem::take: no second copy).
+        Ok(MediaBytes {
+            bytes: std::mem::take(&mut *bytes),
+            mime: mime.to_owned(),
+        })
+    }
+
+    /// A text file on the open disc, for the read-only viewer.
+    pub fn read_disc_text(&self, token: String, index: u32) -> Result<String, FfiError> {
+        self.service
+            .read_disc_text(&token, index as usize)
+            .map(|mut s| std::mem::take(&mut *s))
+            .map_err(Into::into)
+    }
+
+    /// Opens a PDF on the open disc in the PDF viewer session.
+    pub fn open_disc_pdf(
+        &self,
+        token: String,
+        index: u32,
+        password: Option<String>,
+    ) -> Result<FfiPdfOpenResult, FfiError> {
+        self.service
+            .open_disc_pdf(&token, index as usize, password.map(Zeroizing::new))
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Copies files from the open disc into the vault (ciphertext only).
+    pub fn extract_disc(
+        &self,
+        request: FfiDiscExtractRequest,
+    ) -> Result<FfiDiscExtractResult, FfiError> {
+        self.service
+            .extract_disc(request.into())
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn close_disc(&self, token: Option<String>) {
+        self.service.close_disc(token.as_deref());
     }
 
     // ---- In-vault text & Markdown editor -----------------------------------

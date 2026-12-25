@@ -41,7 +41,7 @@ For an overview, start with the [README](README.md).
 | Key design | Random 32-byte master key wrapped by a password-derived KEK | Changing the password re-wraps 32 bytes instead of re-encrypting everything |
 | Storage format | Authenticated fixed-size container pages (`vault.pxc`) + header v3 (`vault.pxh`) | Hides file count & individual sizes; streaming random access; tamper detection |
 | UI & bridge | **Flutter** (`app/`, Dart `^3.14.2`) + `flutter_rust_bridge` v2 (`pyxis-ffi`) + `media_kit` (`libmpv`) | Native desktop & Android UI, zero WebView quirks, direct in-memory video callbacks |
-| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`; narrow `unsafe` only in `pyxis-mlock` (OS `mlock`/`VirtualLock`) and `pyxis-ffi` (C-ABI/JNI); Clippy `-D warnings`; `rustfmt`; 15 property-test laws | Minimizes memory-safety attack surface while keeping OS key locking and zero-copy C/JNI interop |
+| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`; narrow `unsafe` only in `pyxis-mlock` (OS `mlock`/`VirtualLock`) and `pyxis-ffi` (C-ABI/JNI); Clippy `-D warnings`; `rustfmt`; 15 property-test laws | Minimizes memory-safety attack surface while keeping OS key locking and zero-copy C/JNI interop |
 
 ---
 
@@ -90,6 +90,7 @@ pyxis/
       avi.rs            pure-Rust RIFF/AVI header pre-validator (anti-polyglot / anti-DoS)
       pdf.rs            pure-Rust hayro PDF viewer & search backend (zero JS/XFA/links; 512 MiB desktop / 64 MiB Android)
       archive/          pure-Rust .zip / .7z / .rar codecs, Zip-Slip/bomb guards, ArchiveScratch encrypted spillover
+      disc/             read-only .iso browsing: sector source over VaultEntryReader, member open/read, extract into the vault
       vidthumb.rs       desktop video thumbnail capture via ffmpeg over loopback (optional ffprobe)
       loopback.rs       locked-down 127.0.0.1 server (ffmpeg thumbnails + fallback; strict 403 on Origin, 405 on OPTIONS)
       platform.rs       desktop vs. Android feature rules and content:// URI scrubbing
@@ -102,6 +103,7 @@ pyxis/
       watchdog.rs       main-thread lag & lifecycle probe for Diagnostics
       quick/            Android biometric quick-unlock policy, HMAC state, Keystore bridge
       laws.rs           property tests for Laws 11 & 14 (LAWS.md)
+    pyxis-disc/         own ISO 9660 + Joliet + Rock Ridge reader, El Torito info (no I/O of its own, unsafe_code = "forbid")
     pyxis-ffi/          flutter_rust_bridge v2 adapter (narrow unsafe C-ABI / JNI boundary)
       api.rs            PyxisHandle FFI methods & lifecycle
       dto.rs            serializable DTOs & MediaBytes
@@ -109,7 +111,7 @@ pyxis/
       android_jni.rs    direct Rust <-> Kotlin JNI for Keystore & SAF file descriptors
       providers.rs      desktop & Android HostProviders wiring
   app/                  Flutter desktop & Android app
-    lib/                Dart UI (auth, browser + command_palette + context_menu, viewer + text_editor + pdf_viewer, player + audio_mini_player, archive, container, settings, diagnostics)
+    lib/                Dart UI (auth, browser + command_palette + context_menu, viewer + text_editor + pdf_viewer, player + audio_mini_player, archive, disc, container, settings, diagnostics)
     test/               Flutter widget, unit, invariant, and live-FFI integration tests
     android/            directly owned Kotlin & Gradle Android project (MainActivity, QuickUnlockPlugin, PyxisBridge)
     linux/, windows/, macos/  directly owned desktop Flutter runners
@@ -257,6 +259,11 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   pages (no staging copy); creation uses hybrid `Zeroizing` RAM (≤ 32 MiB) + ephemeral
   XChaCha20-Poly1305 encrypted scratch spillover (`0o600`, unlinked on drop), Zip-Slip/symlink/special-node
   skipping, entry-count/depth/size/ratio/decoder-memory caps, and post-commit cleanup.
+- ✅ **Read-only disc images (`.iso`) in the vault:** own ISO 9660 + Joliet + Rock Ridge reader
+  (`crates/pyxis-disc`), a disc browser with volume details, folder navigation and sizes, in-RAM
+  previews of pictures, text and PDFs, and extraction of the whole disc or a selection into the
+  vault. Entry/depth/metadata/claimed-size caps, Law 11 name sanitizing and the Law 14 fuzz law
+  cover the parser. Still to come: playing video/audio straight from a disc, UDF and DVD-Video.
 - ✅ **File manager & tags:** new folder, rename, move, copy, delete with affected-item summary,
   conflict resolution (replace / keep both / skip), toast / `Ctrl+Z` Undo for the last instant
   move/rename, safe export, and vault-wide tag add/remove/rename/delete.
@@ -290,10 +297,10 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 
 #### Testing and CI
 
-- ✅ **Rust test suite** across `pyxis-mlock`, `pyxis-core`, `pyxis-cli`, `pyxis-service`, and `pyxis-ffi`, including
+- ✅ **Rust test suite** across `pyxis-mlock`, `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`, and `pyxis-ffi`, including
   all **15 property-test laws** in [LAWS.md](LAWS.md) (`proptest`, configurable via
   `PYXIS_LAWS_CASES`), `format_doc` spec-contract tests, crash-recovery simulations, hostile
-  ZIP/7z/RAR/AVI/PDF tests, EXIF scrubber, full-text note search, encrypted duplicate finder,
+  ZIP/7z/RAR/AVI/PDF/ISO tests, EXIF scrubber, full-text note search, encrypted duplicate finder,
   Recovery Key + Keyfile 2FA E2E tests, and C-ABI null/tamper/use-after-drop tests for `mpv_stream.rs`.
 - ✅ **Flutter test suite** (`app/test/`): `flutter analyze` + widget, controller, static security
   & theme invariant (`security_and_invariants_test.dart`), PDF/archive/text/audio/EXIF/duplicate UI,

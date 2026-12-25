@@ -69,11 +69,12 @@ management **without writing plaintext to disk**:
 | Category | Extensions | In-Vault Capabilities & Limits |
 | :--- | :--- | :--- |
 | **Images** | `.jpg`, `.jpeg`, `.jfif`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif` | In-memory viewer (zoom, pan, rotate, info, slideshow); bounded 48 MiB RAM thumbnail LRU + encrypted thumbnails persisted in `vault.pxc`; on-demand pure-Rust **EXIF/GPS/XMP metadata scrubber** (JPEG, PNG, WebP) from Photo Details or desktop right-click menu. Max **100 MiB** inline, **20,000 px** for thumbnails. `.svg` (active script risk) and `.heic` are not rendered inline. |
-| **Videos** | `.mp4`, `.m4v`, `.webm`, `.mov`, `.mkv`, `.avi`, `.ogv` | Direct in-memory streaming via `libmpv` (`mpv_stream_cb_add_ro` / `pyxis://`, zero temp files, zero sockets). `.avi` undergoes pure-Rust RIFF/AVI header pre-validation and demuxer pinning. Thumbnails via desktop `ffmpeg` (optional) or in-player frame capture. |
+| **Videos** | `.mp4`, `.m4v`, `.webm`, `.mov`, `.mkv`, `.avi`, `.ogv`, `.vob`, `.vro`, `.mpg`, `.mpeg`, `.m2v`, `.m2ts`, `.mts` | Direct in-memory streaming via `libmpv` (`mpv_stream_cb_add_ro` / `pyxis://`, zero temp files, zero sockets). `.avi` undergoes pure-Rust RIFF/AVI header pre-validation and demuxer pinning. `.ts` files open as text (TypeScript), not as video. Thumbnails via desktop `ffmpeg` (optional) or in-player frame capture. |
 | **Audio** | `.mp3`, `.flac`, `.ogg`, `.opus`, `.wav`, `.m4a`, `.aac`, `.wma` | Direct in-memory streaming via `libmpv` (`pyxis://`, zero temp files, zero sockets). Persistent docked mini-player bar in the browser + expandable **Now Playing** sheet (folder queue, shuffle, repeat off/all/one, `0.75×`–`2×` playback speed). Auto-pauses when opening a video and stops immediately on Lock. |
 | **PDFs** | `.pdf` | Pure-Rust offline renderer (`hayro`, zero JS/XFA/external links, zero clipboard writes), encrypted Page-1 cover thumbnails (up to **100 MiB** desktop / **64 MiB** Android), password prompt, dark-mode invert, and in-vault text search. Viewer capped at **512 MiB** desktop / **64 MiB** Android (subject to free RAM) and **5,000 pages**. |
 | **Text & Markdown** | `.txt`, `.md`, `.json`, `.yaml`, `.toml`, `.csv`, code/config files | Built-in offline UTF-8 text & Markdown editor (`+ → New text note…`, `Ctrl+N`, or click any text file): live Edit / Split / Preview Markdown rendering, Find & Replace (`Ctrl+F` / `Ctrl+H`), prose/monospace & word-wrap toggles, undo/redo, live word/line/cursor stats, atomic encrypted save (`Ctrl+S`), unsaved-changes prompt, full-text search via `Ctrl+K`, and instant RAM wipe on Lock. Capped at **16 MiB**. |
 | **Archives** | `.zip`, `.7z`, `.rar` | Pure-Rust inspection, creation, and extraction directly inside the vault. Extracted files stream straight into the vault (up to **64 GiB** per file / **128 GiB** per extraction on a computer, **16 GiB** / **32 GiB** on Android); creating an archive uses hybrid `Zeroizing` RAM (≤ 32 MiB) + ephemeral XChaCha20-Poly1305 encrypted scratch spillover (`0o600`). Zip-Slip/symlink/bomb defenses. |
+| **Disc images** | `.iso` | Browse without extracting: pictures, text, PDFs, and videos open straight from the image, and a **DVD-Video** disc plays by title (see [Playing a DVD image](#playing-a-dvd-image)). Any file or folder can also be extracted into the vault. Read-only; ISO 9660 with Joliet and Rock Ridge. UDF-only discs (Blu-ray and some data discs) are not supported. |
 
 ---
 
@@ -238,6 +239,19 @@ Click any `.pdf` entry to open it in Pyxis's pure-Rust offline reader (`hayro`):
 *Tip:* Click the **camera/thumbnail icon** inside the video player bar to capture the current frame
 in memory and save it as that video's encrypted thumbnail (works on Android and on desktops without
 `ffmpeg`).
+
+### Playing a DVD image
+
+Open the `.iso` from the vault. Nothing is extracted; the video is decrypted in memory as it plays.
+
+- **Play** starts the longest title, which is normally the film. **Titles** lists every title on the
+  disc with its length, for episodes and extras.
+- You can also open any single video file on the disc, such as a `.vob` in `VIDEO_TS`. A film is split
+  over several of these, so playing the title is what gives you the whole film with the right length.
+- There are no DVD menus. Audio and subtitle tracks are picked in the player.
+- **Copy-protected (CSS) discs do not play.** Pyxis says so and does not remove the protection.
+- To watch DVD files you copied as loose `.vob` files, add them to the vault and open them like any
+  other video.
 
 ### PDF viewer
 

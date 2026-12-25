@@ -17,6 +17,7 @@ import 'package:pyxis/features/browser/vault_shell.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/container/container_screen.dart';
 import 'package:pyxis/features/diagnostics/diagnostics_screen.dart';
+import 'package:pyxis/features/disc/disc_browser.dart';
 import 'package:pyxis/features/player/video_player_screen.dart';
 import 'package:pyxis/features/settings/appearance_screen.dart';
 import 'package:pyxis/features/settings/settings_screen.dart';
@@ -145,6 +146,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   bool _videoPlayerOpen = false;
   bool _archiveDialogOpen = false;
   bool _pdfViewerOpen = false;
+  bool _discBrowserOpen = false;
   bool _textEditorOpen = false;
 
   void _openArchiveDialog(BuildContext context, FfiEntryInfo entry) {
@@ -156,6 +158,24 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
         _browser,
         entry,
       ).whenComplete(() => _archiveDialogOpen = false),
+    );
+  }
+
+  void _openDiscBrowser(BuildContext context, FfiEntryInfo entry) {
+    if (_discBrowserOpen) return;
+    _discBrowserOpen = true;
+    unawaited(
+      Navigator.of(context)
+          .push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => DiscBrowserScreen(
+                app: _app,
+                browser: _browser,
+                entry: entry,
+              ),
+            ),
+          )
+          .whenComplete(() => _discBrowserOpen = false),
     );
   }
 
@@ -412,6 +432,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               onOpenVideo: (e) => _openVideoPlayer(context, e),
               onOpenAudio: _openAudioPlayer,
               onOpenArchive: (e) => _openArchiveDialog(context, e),
+              onOpenDisc: (e) => _openDiscBrowser(context, e),
               onOpenPdf: (e) => _openPdfViewer(context, e),
               onOpenText:
                   (e, {initialContent, initialLine, initialSearchQuery}) =>
@@ -436,6 +457,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
                 onOpenVideo: (e) => _openVideoPlayer(ctx, e),
                 onOpenAudio: _openAudioPlayer,
                 onOpenArchive: (e) => _openArchiveDialog(ctx, e),
+                onOpenDisc: (e) => _openDiscBrowser(ctx, e),
                 onOpenPdf: (e) => _openPdfViewer(ctx, e),
                 onOpenText: (e) => _openTextEditor(ctx, e),
               ),

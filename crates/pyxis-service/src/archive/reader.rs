@@ -14,8 +14,9 @@ const READ_AHEAD_BYTES: usize = 64 * 1024;
 /// A `Read + Seek + Send + 'static` adapter over an authenticated entry inside
 /// an unlocked Pyxis container vault.
 ///
-/// Decrypted bytes exist only in a 64 KiB `Zeroizing` buffer in RAM, and every
-/// refill checks both vault lock (`session.closed`) and cooperative cancellation.
+/// Decrypted bytes exist only in a 64 KiB `Zeroizing` buffer in RAM (one vault
+/// page with [`Self::with_page_window`]), and every refill checks both vault
+/// lock (`session.closed`) and cooperative cancellation.
 pub struct VaultEntryReader {
     session: Arc<Session>,
     id: EntryId,
@@ -27,6 +28,10 @@ pub struct VaultEntryReader {
     buf_len: usize,
     bytes_read: Arc<AtomicU64>,
     progress: Option<Arc<ByteProgress>>,
+    /// Bytes decrypted per refill.
+    window: usize,
+    /// Start every refill at a multiple of `window`.
+    aligned: bool,
 }
 
 impl VaultEntryReader {
@@ -48,7 +53,18 @@ impl VaultEntryReader {
             buf_len: 0,
             bytes_read,
             progress: None,
+            window: READ_AHEAD_BYTES,
+            aligned: false,
         }
+    }
+
+    /// Decrypts one whole vault page (`page_room` payload bytes) per refill.
+    /// The vault can only decrypt whole pages, so a player's many small
+    /// reads would otherwise decrypt the same page again and again.
+    pub fn with_page_window(mut self, page_room: usize) -> Self {
+        self.window = page_room.max(1);
+        self.aligned = true;
+        self
     }
 
     /// Reports progress after every refill. `progress` should count the
@@ -85,14 +101,19 @@ impl VaultEntryReader {
             self.buf_len = 0;
             return Ok(0);
         }
-        let want = (self.size - self.pos).min(READ_AHEAD_BYTES as u64);
+        let start = if self.aligned {
+            self.pos - self.pos % self.window as u64
+        } else {
+            self.pos
+        };
+        let want = (self.size - start).min(self.window as u64);
         let mut chunk = self
             .session
-            .container_read_range(&self.id, self.pos, want)
+            .container_read_range(&self.id, start, want)
             .map_err(|e| io::Error::other(e.message))?;
         self.check_active()?;
         let got = chunk.len();
-        self.buf_start = self.pos;
+        self.buf_start = start;
         self.buf_len = got;
         // Move the decrypted Vec out of its wrapper (which then wipes
         // only its now-empty replacement): no plaintext copy.
@@ -210,6 +231,33 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         r.seek(SeekFrom::Start(u64::MAX)).unwrap();
         assert_eq!(r.read(&mut [0u8; 8]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_page_window_decrypts_each_page_once() {
+        let data = pattern(50_000);
+        let (_dir, session, r) = reader_over(&data);
+        let room = session.capacity_status().unwrap().payload_per_page as usize;
+        let mut r = r.with_page_window(room);
+        let mut out = Vec::new();
+        let mut small = [0u8; 100];
+        loop {
+            let n = r.read(&mut small).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&small[..n]);
+        }
+        assert_eq!(out, data);
+        // Small reads, but no page was decrypted twice.
+        assert_eq!(r.bytes_read.load(Ordering::Relaxed), data.len() as u64);
+
+        // Back inside the page already held: nothing new is decrypted.
+        let last_page = (data.len() - 1) / room * room;
+        r.seek(SeekFrom::Start(last_page as u64)).unwrap();
+        r.read_exact(&mut small[..10]).unwrap();
+        assert_eq!(small[..10], data[last_page..last_page + 10]);
+        assert_eq!(r.bytes_read.load(Ordering::Relaxed), data.len() as u64);
     }
 
     #[test]

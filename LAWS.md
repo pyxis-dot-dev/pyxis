@@ -49,9 +49,11 @@ Where the laws look:
   encrypted files (`PXSF` / `PXCK`), which can also be read piece by piece.
 * **Quick unlock** (`pyxis-core`): the Android biometric `PXQU` blob
   (`quick.gvq`).
-* **Untrusted media, archive & scratch boundaries** (`pyxis-service`): AVI RIFF
-  validation, PDF parsing/bounds, archive/export path confinement, and
-  XChaCha20-Poly1305 encrypted scratch spillover (`ArchiveScratch`).
+* **Untrusted media, archive, disc & scratch boundaries** (`pyxis-service`,
+  `pyxis-disc`): AVI RIFF validation, PDF parsing/bounds, the ISO 9660 /
+  Joliet / Rock Ridge / El Torito disc image and DVD title table parsers,
+  archive/disc/export path confinement, and XChaCha20-Poly1305 encrypted
+  scratch spillover (`ArchiveScratch`).
 
 Both ciphers, XChaCha20-Poly1305 and AES-256-GCM, are tested in every
 cryptographic law.
@@ -68,10 +70,10 @@ cryptographic law.
 | 8 | Safe parsing | `pyxis-core` | `law08_header_parser_never_panics`, `law08_superblock_and_index_parsers_never_panic`, `law08_chunked_and_single_file_parsers_never_panic` |
 | 9 | KDF limits | `pyxis-core` | `law09_kdf_limits_are_enforced` |
 | 10 | Names & payloads stay hidden | `pyxis-core` | `law10_names_never_reach_disk` |
-| 11 | Path confinement & hostile names | `pyxis-core`, `pyxis-service` | `law11_entry_paths_never_escape`, `law11_archive_and_export_paths_never_escape` |
+| 11 | Path confinement & hostile names | `pyxis-core`, `pyxis-service` | `law11_entry_paths_never_escape`, `law11_archive_and_export_paths_never_escape`, `law11_disc_member_names_never_escape` |
 | 12 | Quick unlock (`PXQU`) binding & tamper | `pyxis-core` | `law12_quick_unlock_binding_and_tamper` |
 | 13 | Crash-safe compaction & page relocation | `pyxis-core` | `law13_compact_relocates_pages_and_survives_crashes` |
-| 14 | Untrusted media, archive & scratch safety | `pyxis-service` | `law14_avi_and_pdf_parsers_never_panic`, `law14_archive_scratch_hides_plaintext_and_detects_tamper` |
+| 14 | Untrusted media, archive, disc & scratch safety | `pyxis-service` (with `pyxis-disc`) | `law14_avi_and_pdf_parsers_never_panic`, `law14_pdf_thumbnailer_never_panics`, `law14_disc_parsers_never_panic`, `law14_dvd_tables_never_panic`, `law14_archive_scratch_hides_plaintext_and_detects_tamper` |
 | 15 | Recovery key & keyfile 2FA integrity | `pyxis-core` | `law15_recovery_key_and_keyfile_2fa_integrity` |
 
 ## 1. Round trip
@@ -220,14 +222,18 @@ lists, the folder you imported from) are outside what Pyxis controls; see
 ## 11. Path confinement & hostile names
 
 **Rule:** untrusted entry paths (`clean_entry_path`), archive member paths
-(`sanitize_member_path`, `clean_archive_filename`), and exported file names
-(`safe_file_name_for`, Unix and Windows modes) can never escape their root or
-smuggle hostile characters: traversal (`..`, `.`), leading/trailing/doubled
+(`sanitize_member_path`, `clean_archive_filename`), disc image member names
+(`disc::member_path`: raw ISO 9660 identifiers, Joliet UCS-2 names and Rock
+Ridge `NM` names, including names read through `CE` continuation areas), and
+exported file names (`safe_file_name_for`, Unix and Windows modes) can never
+escape their root or smuggle hostile characters: traversal (`..`, `.`), leading/trailing/doubled
 slashes, backslashes, Windows drive letters (`C:`), control characters, NUL
 bytes, Unicode BiDi overrides (`\u{202E}` etc.) and zero-width invisible
 characters (`\u{200B}`, `\u{FEFF}`), reserved folder markers (`.pyxis-folder`),
 and Windows reserved device names (`CON`, `NUL`, `COM1`, `LPT9`) are refused or
-safely neutralized on export, and never panic.
+safely neutralized on export, and never panic. One disc name is always exactly
+one folder level: a name holding `/` or `\`, or an empty name, is refused
+rather than adding a level or collapsing into its parent's path.
 
 **Why:** vaults, archives, and exported folders ingest names from untrusted
 sources. A single missed traversal or BiDi spoof can overwrite files outside
@@ -260,18 +266,29 @@ generation if a crash happens after superblock commit before file truncation.
 **Why:** compaction physically truncates `vault.pxc`. A bug in page relocation,
 free-map reconstruction, or crash ordering could permanently destroy user data.
 
-## 14. Untrusted media, archive & scratch safety
+## 14. Untrusted media, archive, disc & scratch safety
 
 **Rule:** untrusted or adversarial bytes fed to the pure-Rust AVI RIFF
 validator (`avi::validate_avi_header`) or PDF sanitizer/opener
 (`pdf::sanitize_page_points`, `pdf::open_pdf`) never panic and enforce hard
-bounds. When in-vault archive creation spills past the RAM threshold into
-`ArchiveScratch`, the encrypted spill file on disk never
-contains the plaintext payload, detects any bit flip or page swap via AEAD,
-and deletes itself on drop.
+bounds. The disc image parsers (`pyxis_disc::inspect`, `MemberReader`)
+never panic on garbage, lying lengths, directory loops, broken multi-extent
+chains, `CE` loops, truncated images or out-of-range extents. Anything they
+accept stays inside the image and the `DiscLimits` caps: every extent lies
+within the image, every file reads back exactly its stated size, the entry
+count, folder depth and directory bytes read are capped, and the files'
+total claimed size is at most `MAX_CLAIM_RATIO` times the image (plus a small
+slack), so many entries sharing one extent cannot become an extraction
+bomb. The DVD title tables (`pyxis_disc::dvd_video`, `open_title`) never
+panic on lying offsets, counts, sector ranges or angle links either: a disc
+lists at most `MAX_DVD_TITLES` titles, and a title reads back in full from
+inside the image, never longer than its stated size. When in-vault archive
+creation spills past the RAM threshold into `ArchiveScratch`, the encrypted
+spill file on disk never contains the plaintext payload, detects any bit flip
+or page swap via AEAD, and deletes itself on drop.
 
-**Why:** media viewers and archive tools parse complex third-party container
-formats in-process. Safe parsing, strict resource caps, and encrypted scratch
+**Why:** media viewers, archive tools and the disc browser parse complex
+third-party container formats in-process. Safe parsing, strict resource caps, and encrypted scratch
 spillover ensure hostile files cannot crash the app or leave decrypted bytes
 on disk.
 

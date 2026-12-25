@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
@@ -34,12 +35,44 @@ class PyxisVideoController extends ChangeNotifier {
   bool _disposed = false;
   String? _activeEntryId;
   String? _pendingDemuxerFormat;
+  bool _pendingDeinterlace = false;
   String? _errorMessage;
   bool _isPlaying = false;
   bool _hasPlaybackProgress = false;
+  bool _isBuffering = false;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   DateTime _lastActivityPing = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // Playback preferences that outlive a single file (and a single player
+  // screen) for the rest of the unlocked session. None of them is written to
+  // disk.
+  double _rate = 1.0;
+  double _volume = 100.0;
+  bool _muted = false;
+  bool _loopFile = false;
+
+  // Per-file state, reset on every open.
+  int _rotation = 0;
+  Duration? _abLoopA;
+  Duration? _abLoopB;
+  Duration? _pendingStart;
+  List<AudioTrack> _audioTracks = const [];
+  List<SubtitleTrack> _subtitleTracks = const [];
+  String _audioTrackId = 'auto';
+  String _subtitleTrackId = 'auto';
+  int? _videoWidth;
+  int? _videoHeight;
+
+  /// Where the user left each video this session, so reopening one picks up
+  /// where they stopped. RAM only, and wiped on Lock
+  /// (`stopOnLock(forgetResumePoints: true)`).
+  final Map<String, Duration> _resumePoints = {};
+
+  /// Shortest watch time worth resuming, and how close to the end a video
+  /// counts as finished (and so restarts from the beginning).
+  static const Duration minResumePosition = Duration(seconds: 10);
+  static const Duration finishedTail = Duration(seconds: 10);
 
   /// Dedicated high-frequency notifier for playback position so progress bars
   /// can repaint without rebuilding the entire `VideoPlayerScreen` 60×/sec.
@@ -47,7 +80,19 @@ class PyxisVideoController extends ChangeNotifier {
     Duration.zero,
   );
 
+  /// Buffered (demuxed-ahead) position, for the seek bar's buffer track.
+  final ValueNotifier<Duration> bufferNotifier = ValueNotifier<Duration>(
+    Duration.zero,
+  );
+
+  final StreamController<void> _completedCtrl =
+      StreamController<void>.broadcast();
+
   final List<StreamSubscription<dynamic>> _subs = [];
+
+  /// Fires each time the current file plays to its end (never while
+  /// repeat-one is looping it, see [setLoopFile]).
+  Stream<void> get completed => _completedCtrl.stream;
 
   VideoController? get videoController => _videoController;
   Player? get player => _player;
@@ -57,6 +102,24 @@ class PyxisVideoController extends ChangeNotifier {
   bool get usesInMemoryStream => _streamProtocolAttached;
   Duration get position => _position;
   Duration get duration => _duration;
+  bool get isBuffering => _isBuffering;
+  double get rate => _rate;
+  double get volume => _volume;
+  bool get muted => _muted;
+  bool get loopFile => _loopFile;
+  int get rotation => _rotation;
+  Duration? get abLoopA => _abLoopA;
+  Duration? get abLoopB => _abLoopB;
+  List<AudioTrack> get audioTracks => _audioTracks;
+  List<SubtitleTrack> get subtitleTracks => _subtitleTracks;
+  String get audioTrackId => _audioTrackId;
+  String get subtitleTrackId => _subtitleTrackId;
+  int? get videoWidth => _videoWidth;
+  int? get videoHeight => _videoHeight;
+
+  /// Saved position to resume [entryId] from, if the user stopped partway
+  /// through it earlier this session.
+  Duration? resumePointFor(String entryId) => _resumePoints[entryId];
 
   /// Ensures `media_kit` is initialized and the `pyxis://` custom stream
   /// callback is registered on this player's `libmpv` instance.
@@ -126,6 +189,62 @@ class PyxisVideoController extends ChangeNotifier {
       player.stream.duration.listen((dur) {
         if (_disposed) return;
         _duration = dur;
+        notifyListeners();
+      }),
+    );
+    _subs.add(
+      player.stream.buffering.listen((buffering) {
+        if (_disposed || buffering == _isBuffering) return;
+        _isBuffering = buffering;
+        notifyListeners();
+      }),
+    );
+    _subs.add(
+      player.stream.buffer.listen((buffer) {
+        if (_disposed) return;
+        bufferNotifier.value = buffer;
+      }),
+    );
+    _subs.add(
+      player.stream.completed.listen((done) {
+        if (_disposed || !done) return;
+        _rememberResumePoint();
+        _completedCtrl.add(null);
+      }),
+    );
+    _subs.add(
+      player.stream.tracks.listen((tracks) {
+        if (_disposed) return;
+        _audioTracks = [
+          for (final t in tracks.audio)
+            if (isSelectableTrackId(t.id) && !t.uri) t,
+        ];
+        _subtitleTracks = [
+          for (final t in tracks.subtitle)
+            if (isSelectableTrackId(t.id) && !t.uri && !t.data) t,
+        ];
+        notifyListeners();
+      }),
+    );
+    _subs.add(
+      player.stream.track.listen((track) {
+        if (_disposed) return;
+        _audioTrackId = track.audio.id;
+        _subtitleTrackId = track.subtitle.id;
+        notifyListeners();
+      }),
+    );
+    _subs.add(
+      player.stream.width.listen((w) {
+        if (_disposed || w == _videoWidth) return;
+        _videoWidth = w;
+        notifyListeners();
+      }),
+    );
+    _subs.add(
+      player.stream.height.listen((h) {
+        if (_disposed || h == _videoHeight) return;
+        _videoHeight = h;
         notifyListeners();
       }),
     );
@@ -223,6 +342,27 @@ class PyxisVideoController extends ChangeNotifier {
               waitForInitialization: false,
             );
           }
+          // DVD video is often interlaced, which shows as combed edges.
+          // `auto` only touches frames marked so. Linux only: the libmpv
+          // builds for Android and Windows ship no deinterlacing filter.
+          if (_pendingDeinterlace) {
+            await platform.setProperty(
+              'file-local-options/deinterlace',
+              'auto',
+              waitForInitialization: false,
+            );
+          }
+          // Resume point, as a file-local `start` so mpv opens straight at it
+          // instead of decoding from 0 and visibly jumping.
+          final start = _pendingStart;
+          _pendingStart = null;
+          if (start != null && start > Duration.zero) {
+            await platform.setProperty(
+              'file-local-options/start',
+              mpvSeconds(start),
+              waitForInitialization: false,
+            );
+          }
         });
       }
 
@@ -285,14 +425,59 @@ class PyxisVideoController extends ChangeNotifier {
     return buildFallbackVideoUri(base, entryId);
   }
 
+  /// The URI of a video inside the open disc image, or `null` without the
+  /// in-memory stream: disc videos have no loopback fallback.
+  @visibleForTesting
+  static String? resolveDiscUri(
+    String discPath, {
+    required bool streamProtocolAttached,
+  }) => streamProtocolAttached ? 'pyxis://disc/$discPath' : null;
+
+  static String _extension(String? fileName) =>
+      fileName?.split('.').last.toLowerCase() ?? '';
+
   /// Returns the explicit per-file `demuxer-lavf-format` value to pin for
   /// [fileName], or `null` to let libmpv auto-probe standard containers.
+  /// Mirrors `video::forced_demuxer` in `pyxis-service`.
   @visibleForTesting
-  static String? demuxerFormatForName(String? fileName) {
-    if (fileName != null && fileName.toLowerCase().endsWith('.avi')) {
-      return 'avi';
+  static String? demuxerFormatForName(String? fileName) =>
+      switch (_extension(fileName)) {
+        'avi' => 'avi',
+        'vob' || 'vro' => 'mpeg',
+        'm2ts' || 'mts' => 'mpegts',
+        _ => null,
+      };
+
+  /// MPEG-2 formats that are commonly interlaced.
+  @visibleForTesting
+  static bool isDvdVideoName(String? fileName) => const {
+    'vob',
+    'vro',
+    'mpg',
+    'mpeg',
+    'm2v',
+  }.contains(_extension(fileName));
+
+  /// Track ids the user can pick: mpv's `auto`/`no` pseudo-tracks are offered
+  /// separately (as "Auto" and "Off").
+  @visibleForTesting
+  static bool isSelectableTrackId(String id) => id != 'auto' && id != 'no';
+
+  /// Formats [d] as the decimal seconds mpv's time properties expect.
+  @visibleForTesting
+  static String mpvSeconds(Duration d) =>
+      (d.inMicroseconds / Duration.microsecondsPerSecond).toStringAsFixed(3);
+
+  /// Decides what to remember for a video the user is leaving at [position]
+  /// of [duration]: the position to resume from, or `null` to forget it
+  /// (barely started, or watched to the end).
+  @visibleForTesting
+  static Duration? resumePointToKeep(Duration position, Duration duration) {
+    if (position < minResumePosition) return null;
+    if (duration > Duration.zero && duration - position <= finishedTail) {
+      return null;
     }
-    return null;
+    return position;
   }
 
   /// Returns true when [message] is a libmpv codec probe/fallback log line
@@ -309,16 +494,26 @@ class PyxisVideoController extends ChangeNotifier {
   /// Serialized and generation-coalesced: if the user taps or swipes rapidly
   /// through videos, superseded opens bail out immediately instead of racing
   /// `stop`/`pause`/`add`/`jump` on the shared `libmpv` handle.
+  ///
+  /// [startAt] opens the file at that position (used to resume).
+  ///
+  /// With [discPath] (`<disc token>/<item>`), plays a video inside the open
+  /// disc image instead; [entryId] is then only the key its resume point is
+  /// kept under.
   Future<void> openEntry(
     String entryId, {
     String? fileName,
     bool autoPlay = true,
+    Duration? startAt,
+    String? discPath,
   }) {
     if (_disposed) return Future<void>.value();
     final gen = ++_opGen;
+    _rememberResumePoint();
     _errorMessage = null;
     _hasPlaybackProgress = false;
     _activeEntryId = entryId;
+    _resetPerFileState();
     notifyListeners();
 
     return _enqueue(() async {
@@ -327,12 +522,19 @@ class PyxisVideoController extends ChangeNotifier {
       if (_disposed || gen != _opGen || _player == null) return;
 
       _pendingDemuxerFormat = demuxerFormatForName(fileName);
+      _pendingDeinterlace = Platform.isLinux && isDvdVideoName(fileName);
+      _pendingStart = startAt;
 
-      final uri = await resolvePlaybackUri(
-        entryId: entryId,
-        streamProtocolAttached: _streamProtocolAttached,
-        fetchLoopbackBase: handle.videoSource,
-      );
+      final uri = discPath != null
+          ? resolveDiscUri(
+              discPath,
+              streamProtocolAttached: _streamProtocolAttached,
+            )
+          : await resolvePlaybackUri(
+              entryId: entryId,
+              streamProtocolAttached: _streamProtocolAttached,
+              fetchLoopbackBase: handle.videoSource,
+            );
       if (_disposed || gen != _opGen) return;
       if (uri == null) {
         _errorMessage = isPyxisOs
@@ -352,6 +554,12 @@ class PyxisVideoController extends ChangeNotifier {
       final p = _player;
       if (p == null || _disposed || gen != _opGen) return;
       await p.stop();
+      if (_disposed || gen != _opGen) return;
+      // `video-rotate` and the A-B loop are global mpv properties: clear them
+      // so one video's rotation or loop never carries over to the next.
+      await _setMpv('video-rotate', '0');
+      await _setMpv('ab-loop-a', 'no');
+      await _setMpv('ab-loop-b', 'no');
       if (_disposed || gen != _opGen) return;
       await p.pause();
       if (_disposed || gen != _opGen) return;
@@ -377,8 +585,33 @@ class PyxisVideoController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> seek(Duration position) async {
+  Future<void> play() async {
     if (_disposed) return;
+    await _guard('play', () async => _player?.play());
+  }
+
+  Future<void> pause() async {
+    if (_disposed) return;
+    await _guard('pause', () async => _player?.pause());
+  }
+
+  /// Seeks to [position]. [fast] snaps to the nearest keyframe, which is what
+  /// scrubbing wants: each step lands in a few milliseconds instead of
+  /// decoding forward to the exact frame. The final seek on release is exact.
+  Future<void> seek(Duration position, {bool fast = false}) async {
+    if (_disposed) return;
+    final platform = _player?.platform;
+    if (fast && platform is NativePlayer) {
+      await _guard(
+        'seek',
+        () => platform.command([
+          'seek',
+          mpvSeconds(position),
+          'absolute+keyframes',
+        ]),
+      );
+      return;
+    }
     try {
       await _player?.seek(position);
     } catch (_) {}
@@ -386,9 +619,145 @@ class PyxisVideoController extends ChangeNotifier {
 
   Future<void> setVolume(double volume) async {
     if (_disposed) return;
+    _volume = volume.clamp(0.0, 100.0);
+    notifyListeners();
     try {
-      await _player?.setVolume(volume.clamp(0.0, 100.0));
+      await _player?.setVolume(_volume);
     } catch (_) {}
+  }
+
+  /// Mutes through mpv's `mute` property so the volume level is kept.
+  Future<void> setMuted(bool muted) async {
+    if (_disposed) return;
+    _muted = muted;
+    notifyListeners();
+    await _setMpv('mute', muted ? 'yes' : 'no');
+  }
+
+  /// Playback speed; mpv keeps the audio pitch (`audio-pitch-correction`).
+  Future<void> setRate(double rate) async {
+    if (_disposed || rate <= 0) return;
+    _rate = rate.clamp(minRate, maxRate);
+    notifyListeners();
+    await _guard('setRate', () async => _player?.setRate(_rate));
+  }
+
+  static const double minRate = 0.25;
+  static const double maxRate = 4.0;
+
+  /// Repeat-one: mpv loops the file itself (`loop-file`), seamlessly and
+  /// without [completed] firing at each wrap.
+  Future<void> setLoopFile(bool loop) async {
+    if (_disposed) return;
+    _loopFile = loop;
+    notifyListeners();
+    await _setMpv('loop-file', loop ? 'inf' : 'no');
+  }
+
+  /// Rotates the picture by [degrees] (0, 90, 180 or 270) for this file.
+  Future<void> setRotation(int degrees) async {
+    if (_disposed) return;
+    _rotation = ((degrees % 360) + 360) % 360;
+    notifyListeners();
+    await _setMpv('video-rotate', '$_rotation');
+  }
+
+  /// Steps one frame forward or back (mpv pauses on the stepped frame).
+  Future<void> frameStep({bool forward = true}) async {
+    if (_disposed) return;
+    final platform = _player?.platform;
+    if (platform is! NativePlayer) return;
+    await _guard(
+      'frameStep',
+      () => platform.command([forward ? 'frame-step' : 'frame-back-step']),
+    );
+  }
+
+  /// Sets or clears the A-B loop points (`null` clears that point).
+  Future<void> setAbLoop(Duration? a, Duration? b) async {
+    if (_disposed) return;
+    _abLoopA = a;
+    _abLoopB = b;
+    notifyListeners();
+    await _setMpv('ab-loop-a', a == null ? 'no' : mpvSeconds(a));
+    await _setMpv('ab-loop-b', b == null ? 'no' : mpvSeconds(b));
+  }
+
+  /// Picks an audio track by mpv id (`auto` restores the default).
+  Future<void> selectAudioTrack(String id) async {
+    if (_disposed) return;
+    final track = id == 'auto'
+        ? AudioTrack.auto()
+        : _audioTracks.where((t) => t.id == id).firstOrNull;
+    if (track == null) return;
+    await _guard('selectAudioTrack', () async => _player?.setAudioTrack(track));
+  }
+
+  /// Picks an embedded subtitle track by mpv id (`no` turns subtitles off).
+  /// External subtitle files are never loaded (`sub-auto=no`).
+  Future<void> selectSubtitleTrack(String id) async {
+    if (_disposed) return;
+    final track = switch (id) {
+      'no' => SubtitleTrack.no(),
+      'auto' => SubtitleTrack.auto(),
+      _ => _subtitleTracks.where((t) => t.id == id).firstOrNull,
+    };
+    if (track == null) return;
+    await _guard(
+      'selectSubtitleTrack',
+      () async => _player?.setSubtitleTrack(track),
+    );
+  }
+
+  void _resetPerFileState() {
+    _rotation = 0;
+    _abLoopA = null;
+    _abLoopB = null;
+    _audioTracks = const [];
+    _subtitleTracks = const [];
+    _audioTrackId = 'auto';
+    _subtitleTrackId = 'auto';
+    _videoWidth = null;
+    _videoHeight = null;
+    _isBuffering = false;
+    _position = Duration.zero;
+    positionNotifier.value = Duration.zero;
+    _duration = Duration.zero;
+    bufferNotifier.value = Duration.zero;
+  }
+
+  /// Saves (or forgets) the active video's resume point. Only trusts the
+  /// position once this file has actually played, so a quick swipe through a
+  /// video never overwrites its saved spot with 0.
+  void _rememberResumePoint() {
+    final id = _activeEntryId;
+    if (id == null || !_hasPlaybackProgress) return;
+    final keep = resumePointToKeep(_position, _duration);
+    if (keep == null) {
+      _resumePoints.remove(id);
+    } else {
+      _resumePoints[id] = keep;
+    }
+  }
+
+  Future<void> _setMpv(String property, String value) async {
+    final platform = _player?.platform;
+    if (_disposed || platform is! NativePlayer) return;
+    await _guard(
+      'set $property',
+      () => platform.setProperty(property, value, waitForInitialization: false),
+    );
+  }
+
+  /// Runs a best-effort mpv call. A failure here (a property this libmpv
+  /// build lacks, a step past the first frame) must not break playback, so it
+  /// is reported to the debug log rather than the user.
+  Future<void> _guard(String what, Future<void> Function() action) async {
+    try {
+      await action();
+    } catch (e) {
+      debugPrint('PyxisVideoController: $what failed: $e');
+    }
   }
 
   /// Captures the current video frame as in-memory JPEG bytes (no temp files).
@@ -404,16 +773,22 @@ class PyxisVideoController extends ChangeNotifier {
   }
 
   /// Immediately stops playback and clears active video state on vault lock
-  /// or player exit.
-  Future<void> stopOnLock() {
+  /// or player exit. Lock passes [forgetResumePoints] so no trace of what was
+  /// watched survives it.
+  Future<void> stopOnLock({bool forgetResumePoints = false}) {
     final gen = ++_opGen;
+    if (forgetResumePoints) {
+      _resumePoints.clear();
+    } else {
+      _rememberResumePoint();
+    }
     _activeEntryId = null;
+    _resetPerFileState();
     _pendingDemuxerFormat = null;
+    _pendingDeinterlace = false;
+    _pendingStart = null;
     _isPlaying = false;
     _hasPlaybackProgress = false;
-    _position = Duration.zero;
-    positionNotifier.value = Duration.zero;
-    _duration = Duration.zero;
     _errorMessage = null;
     if (!_disposed) {
       notifyListeners();
@@ -451,7 +826,10 @@ class PyxisVideoController extends ChangeNotifier {
         }),
       );
     }
+    _resumePoints.clear();
+    unawaited(_completedCtrl.close());
     positionNotifier.dispose();
+    bufferNotifier.dispose();
     super.dispose();
   }
 }

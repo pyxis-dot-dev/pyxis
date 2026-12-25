@@ -74,6 +74,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiDeleteReport dco_decode_box_autoadd_ffi_delete_report(dynamic raw);
 
   @protected
+  FfiDiscDvd dco_decode_box_autoadd_ffi_disc_dvd(dynamic raw);
+
+  @protected
+  FfiDiscExtractRequest dco_decode_box_autoadd_ffi_disc_extract_request(
+    dynamic raw,
+  );
+
+  @protected
   FfiExportResult dco_decode_box_autoadd_ffi_export_result(dynamic raw);
 
   @protected
@@ -108,6 +116,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiWipeReport dco_decode_box_autoadd_ffi_wipe_report(dynamic raw);
+
+  @protected
+  PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
   int dco_decode_box_autoadd_u_32(dynamic raw);
@@ -168,6 +179,33 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiDeleteResult dco_decode_ffi_delete_result(dynamic raw);
+
+  @protected
+  FfiDiscBootEntry dco_decode_ffi_disc_boot_entry(dynamic raw);
+
+  @protected
+  FfiDiscDvd dco_decode_ffi_disc_dvd(dynamic raw);
+
+  @protected
+  FfiDiscExtractRequest dco_decode_ffi_disc_extract_request(dynamic raw);
+
+  @protected
+  FfiDiscExtractResult dco_decode_ffi_disc_extract_result(dynamic raw);
+
+  @protected
+  FfiDiscFolder dco_decode_ffi_disc_folder(dynamic raw);
+
+  @protected
+  FfiDiscInfo dco_decode_ffi_disc_info(dynamic raw);
+
+  @protected
+  FfiDiscMember dco_decode_ffi_disc_member(dynamic raw);
+
+  @protected
+  FfiDiscSkipped dco_decode_ffi_disc_skipped(dynamic raw);
+
+  @protected
+  FfiDvdTitle dco_decode_ffi_dvd_title(dynamic raw);
 
   @protected
   FfiEntryInfo dco_decode_ffi_entry_info(dynamic raw);
@@ -320,6 +358,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int dco_decode_i_32(dynamic raw);
 
   @protected
+  PlatformInt64 dco_decode_i_64(dynamic raw);
+
+  @protected
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
@@ -330,6 +371,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<FfiConflictInfo> dco_decode_list_ffi_conflict_info(dynamic raw);
+
+  @protected
+  List<FfiDiscBootEntry> dco_decode_list_ffi_disc_boot_entry(dynamic raw);
+
+  @protected
+  List<FfiDiscMember> dco_decode_list_ffi_disc_member(dynamic raw);
+
+  @protected
+  List<FfiDvdTitle> dco_decode_list_ffi_dvd_title(dynamic raw);
 
   @protected
   List<FfiEntryInfo> dco_decode_list_ffi_entry_info(dynamic raw);
@@ -418,6 +468,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiDeleteReport? dco_decode_opt_box_autoadd_ffi_delete_report(dynamic raw);
 
   @protected
+  FfiDiscDvd? dco_decode_opt_box_autoadd_ffi_disc_dvd(dynamic raw);
+
+  @protected
   FfiExportResult? dco_decode_opt_box_autoadd_ffi_export_result(dynamic raw);
 
   @protected
@@ -445,6 +498,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiWipeReport? dco_decode_opt_box_autoadd_ffi_wipe_report(dynamic raw);
+
+  @protected
+  PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
 
   @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
@@ -532,6 +588,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  FfiDiscDvd sse_decode_box_autoadd_ffi_disc_dvd(SseDeserializer deserializer);
+
+  @protected
+  FfiDiscExtractRequest sse_decode_box_autoadd_ffi_disc_extract_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FfiExportResult sse_decode_box_autoadd_ffi_export_result(
     SseDeserializer deserializer,
   );
@@ -590,6 +654,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiWipeReport sse_decode_box_autoadd_ffi_wipe_report(
     SseDeserializer deserializer,
   );
+
+  @protected
+  PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
@@ -662,6 +729,37 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiDeleteResult sse_decode_ffi_delete_result(SseDeserializer deserializer);
+
+  @protected
+  FfiDiscBootEntry sse_decode_ffi_disc_boot_entry(SseDeserializer deserializer);
+
+  @protected
+  FfiDiscDvd sse_decode_ffi_disc_dvd(SseDeserializer deserializer);
+
+  @protected
+  FfiDiscExtractRequest sse_decode_ffi_disc_extract_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiDiscExtractResult sse_decode_ffi_disc_extract_result(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiDiscFolder sse_decode_ffi_disc_folder(SseDeserializer deserializer);
+
+  @protected
+  FfiDiscInfo sse_decode_ffi_disc_info(SseDeserializer deserializer);
+
+  @protected
+  FfiDiscMember sse_decode_ffi_disc_member(SseDeserializer deserializer);
+
+  @protected
+  FfiDiscSkipped sse_decode_ffi_disc_skipped(SseDeserializer deserializer);
+
+  @protected
+  FfiDvdTitle sse_decode_ffi_dvd_title(SseDeserializer deserializer);
 
   @protected
   FfiEntryInfo sse_decode_ffi_entry_info(SseDeserializer deserializer);
@@ -822,6 +920,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
+  PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
+
+  @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
@@ -836,6 +937,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<FfiConflictInfo> sse_decode_list_ffi_conflict_info(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<FfiDiscBootEntry> sse_decode_list_ffi_disc_boot_entry(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiDiscMember> sse_decode_list_ffi_disc_member(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiDvdTitle> sse_decode_list_ffi_dvd_title(SseDeserializer deserializer);
 
   @protected
   List<FfiEntryInfo> sse_decode_list_ffi_entry_info(
@@ -954,6 +1068,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  FfiDiscDvd? sse_decode_opt_box_autoadd_ffi_disc_dvd(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FfiExportResult? sse_decode_opt_box_autoadd_ffi_export_result(
     SseDeserializer deserializer,
   );
@@ -997,6 +1116,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiWipeReport? sse_decode_opt_box_autoadd_ffi_wipe_report(
     SseDeserializer deserializer,
   );
+
+  @protected
+  PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
@@ -1099,6 +1221,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_ffi_disc_dvd(
+    FfiDiscDvd self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_disc_extract_request(
+    FfiDiscExtractRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_ffi_export_result(
     FfiExportResult self,
     SseSerializer serializer,
@@ -1167,6 +1301,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ffi_wipe_report(
     FfiWipeReport self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_i_64(
+    PlatformInt64 self,
     SseSerializer serializer,
   );
 
@@ -1268,6 +1408,45 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     FfiDeleteResult self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_ffi_disc_boot_entry(
+    FfiDiscBootEntry self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_disc_dvd(FfiDiscDvd self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_disc_extract_request(
+    FfiDiscExtractRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_disc_extract_result(
+    FfiDiscExtractResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_disc_folder(FfiDiscFolder self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_disc_info(FfiDiscInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_disc_member(FfiDiscMember self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_disc_skipped(
+    FfiDiscSkipped self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_dvd_title(FfiDvdTitle self, SseSerializer serializer);
 
   @protected
   void sse_encode_ffi_entry_info(FfiEntryInfo self, SseSerializer serializer);
@@ -1498,6 +1677,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
@@ -1515,6 +1697,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_ffi_conflict_info(
     List<FfiConflictInfo> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_disc_boot_entry(
+    List<FfiDiscBootEntry> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_disc_member(
+    List<FfiDiscMember> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_dvd_title(
+    List<FfiDvdTitle> self,
     SseSerializer serializer,
   );
 
@@ -1675,6 +1875,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_ffi_disc_dvd(
+    FfiDiscDvd? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_ffi_export_result(
     FfiExportResult? self,
     SseSerializer serializer,
@@ -1725,6 +1931,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_ffi_wipe_report(
     FfiWipeReport? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_64(
+    PlatformInt64? self,
     SseSerializer serializer,
   );
 

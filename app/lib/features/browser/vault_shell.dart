@@ -32,6 +32,7 @@ class VaultShell extends StatefulWidget {
     this.onOpenVideo,
     this.onOpenAudio,
     this.onOpenArchive,
+    this.onOpenDisc,
     this.onOpenPdf,
     this.onOpenText,
     this.onStartSlideshow,
@@ -48,6 +49,7 @@ class VaultShell extends StatefulWidget {
   final void Function(FfiEntryInfo entry)? onOpenVideo;
   final void Function(FfiEntryInfo entry)? onOpenAudio;
   final void Function(FfiEntryInfo entry)? onOpenArchive;
+  final void Function(FfiEntryInfo entry)? onOpenDisc;
   final void Function(FfiEntryInfo entry)? onOpenPdf;
   final void Function(
     FfiEntryInfo entry, {
@@ -152,6 +154,8 @@ class _VaultShellState extends State<VaultShell> {
       } else {
         unawaited(showExtractDialog(context, widget.browser, entry));
       }
+    } else if (entry.kind == 'disc' && widget.onOpenDisc != null) {
+      widget.onOpenDisc!(entry);
     } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
       widget.onOpenPdf!(entry);
     } else if (entry.kind == 'text' && widget.onOpenText != null) {
@@ -333,6 +337,8 @@ class _VaultShellState extends State<VaultShell> {
       } else {
         unawaited(showExtractDialog(context, widget.browser, entry));
       }
+    } else if (entry.kind == 'disc' && widget.onOpenDisc != null) {
+      widget.onOpenDisc!(entry);
     } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
       widget.onOpenPdf!(entry);
     } else if (entry.kind == 'text' && widget.onOpenText != null) {
@@ -565,7 +571,24 @@ class _VaultShellState extends State<VaultShell> {
                 ListenableBuilder(
                   listenable: app.autoLock,
                   builder: (_, _) {
-                    if (!app.autoLock.isWarning) return const SizedBox.shrink();
+                    final lock = app.autoLock;
+                    if (!lock.isWarning && !lock.lockOwed) {
+                      return const SizedBox.shrink();
+                    }
+                    final String message;
+                    if (lock.lockOwed) {
+                      message =
+                          'Inactivity timeout passed. The vault locks when '
+                          'the extraction finishes.';
+                    } else if (lock.isHolding) {
+                      message =
+                          'Inactivity timeout in ${lock.countdownText}. The '
+                          'extraction keeps going; the vault locks when it '
+                          'finishes.';
+                    } else {
+                      message =
+                          'Locking in ${lock.countdownText} due to inactivity.';
+                    }
                     return Material(
                       color: p.warning.withValues(alpha: 0.16),
                       child: Padding(
@@ -577,14 +600,15 @@ class _VaultShellState extends State<VaultShell> {
                           children: [
                             Expanded(
                               child: Text(
-                                'Locking in ${app.autoLock.countdownText} due to inactivity.',
+                                message,
                                 style: TextStyle(color: p.warning),
                               ),
                             ),
-                            TextButton(
-                              onPressed: app.autoLock.recordActivity,
-                              child: const Text('Stay unlocked'),
-                            ),
+                            if (!lock.lockOwed)
+                              TextButton(
+                                onPressed: lock.recordActivity,
+                                child: const Text('Stay unlocked'),
+                              ),
                           ],
                         ),
                       ),
@@ -1460,6 +1484,7 @@ class _DefaultItemList extends StatelessWidget {
                   'video' => 'film',
                   'audio' => 'music',
                   'archive' => 'archive',
+                  'disc' => 'disc',
                   'pdf' => 'file-pdf',
                   'text' => 'file-text',
                   _ => 'file',

@@ -1,8 +1,8 @@
 //! Service-layer laws from `LAWS.md` (Laws 11 and 14), checked as property
 //! tests (`proptest`). The core laws (1-13) live in `pyxis-core/src/laws.rs`;
-//! these cover the boundaries only the service owns: archive member paths,
-//! exported file names, the AVI / PDF pre-parsers, and the encrypted archive
-//! scratch spill file.
+//! these cover the boundaries only the service owns: archive and disc member
+//! paths, exported file names, the AVI / PDF pre-parsers, the disc image
+//! parsers (`pyxis-disc`), and the encrypted archive scratch spill file.
 //!
 //! Every test is named `lawNN_...` after its law in `LAWS.md`. Set
 //! `PYXIS_LAWS_CASES=<n>` to run every law with `n` cases (a longer soak).
@@ -14,11 +14,17 @@ use crate::archive::scratch::ArchiveScratch;
 use crate::avi::{
     AviReject, MAX_AVI_DIMENSION, MAX_AVI_STREAMS, minimal_avi_bytes, validate_avi_header,
 };
+use crate::disc::member_path;
 use crate::pdf::{MAX_RENDER_DIM, MAX_RENDER_PIXELS, MIN_RENDER_DIM, compute_render_size};
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use pyxis_core::ops::FOLDER_MARKER;
 use pyxis_core::vault::clean_entry_path;
+use pyxis_disc::testkit::{DvdCell, IsoBuilder, ROOT, dvd_title_set};
+use pyxis_disc::{
+    DiscError, DiscLimits, EntryKind, MAX_CLAIM_RATIO, MAX_DISC_DEPTH, MAX_DVD_TITLES, MemSource,
+    MemberReader, SECTOR_SIZE, dvd_video, inspect, open_title,
+};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -175,6 +181,69 @@ proptest! {
                 let stem = out.split('.').next().unwrap_or("").trim_end();
                 prop_assert!(!windows_reserved(stem), "{:?} -> {:?}", raw, out);
             }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(config(128))]
+
+    /// Names from a disc image (raw ISO 9660 bytes, Joliet UCS-2, Rock
+    /// Ridge `NM`, also through `CE` continuation areas) become vault paths
+    /// only through `disc::member_path`: never escaping, never hostile, and
+    /// never a folder level deeper than the disc itself.
+    #[test]
+    fn law11_disc_member_names_never_escape(
+        names in proptest::collection::vec(hostile_path(), 1..6),
+        safe in safe_path(),
+        joliet in any::<bool>(),
+        rock_ridge in any::<bool>(),
+        in_ce in any::<bool>(),
+    ) {
+        let mut b = IsoBuilder::new("law11");
+        b.joliet = joliet;
+        b.rock_ridge = rock_ridge;
+        b.rr_in_continuation = in_ce;
+        let nest = b.dir("nest");
+        for (i, name) in names.iter().enumerate() {
+            b.add_file(ROOT, name, b"x");
+            let d = b.add_dir(nest, name);
+            b.add_file(d, &format!("f{i}"), b"y");
+        }
+        let safe_dir = b.dir(&safe.join("/"));
+        b.add_file(safe_dir, "Leaf.txt", b"z");
+        let iso = b.build();
+        let img = inspect(&mut MemSource(&iso.bytes[..]), &DiscLimits::default());
+        prop_assert!(img.is_ok(), "a well-formed synthetic disc failed to parse");
+        let img = img.unwrap();
+
+        for i in 1..img.entries.len() {
+            let Ok(p) = member_path(&img, i) else { continue };
+            prop_assert!(!p.is_empty() && !p.starts_with('/') && !p.ends_with('/'), "{:?}", p);
+            prop_assert!(!p.contains('\\'), "{:?}", p);
+            let has_hostile = p.chars().any(is_hostile);
+            prop_assert!(!has_hostile, "{:?}", p);
+            prop_assert!(!(p.len() >= 2 && p.as_bytes()[1] == b':'), "{:?}", p);
+            let segments: Vec<&str> = p.split('/').collect();
+            // One disc name is one folder level, never more.
+            prop_assert_eq!(segments.len(), img.entries[i].depth, "{:?}", p);
+            prop_assert!(segments.len() <= MAX_ARCHIVE_DEPTH);
+            for seg in &segments {
+                prop_assert!(!seg.is_empty() && *seg != "." && *seg != "..", "{:?}", p);
+                prop_assert!(*seg != FOLDER_MARKER, "{:?}", p);
+                prop_assert!(seg.len() <= 255);
+            }
+            let recleaned = clean_entry_path(&p);
+            prop_assert_eq!(recleaned.as_deref(), Some(p.as_str()));
+        }
+
+        // Joliet and Rock Ridge keep names exactly, so a plain nested path
+        // comes out unchanged.
+        if joliet || rock_ridge {
+            let want = format!("{}/Leaf.txt", safe.join("/"));
+            let found = (1..img.entries.len())
+                .any(|i| member_path(&img, i).as_deref() == Ok(want.as_str()));
+            prop_assert!(found, "{:?} missing", want);
         }
     }
 }
@@ -428,5 +497,253 @@ proptest! {
             );
         }
         prop_assert!(!spill_path.exists(), "scratch file outlived its owner");
+    }
+}
+
+// ---- Law 14: disc images ------------------------------------------------------
+
+/// A value written over a directory record field.
+#[derive(Debug, Clone)]
+enum DiscValue {
+    Zero,
+    One,
+    AllOnes,
+    /// The first sector of one of the image's directories (makes loops).
+    Dir(prop::sample::Index),
+    /// The first sector past the end of the image.
+    PastEnd,
+    Any(u32),
+}
+
+#[derive(Debug, Clone)]
+enum DiscDamage {
+    /// Overwrite a 32-bit field (2 = extent, 10 = data length) of a record.
+    Field(prop::sample::Index, usize, DiscValue),
+    /// Overwrite a 1-byte field (0 = record length, 1 = extended attribute
+    /// length, 25 = flags, 32 = identifier length) of a record.
+    Byte(prop::sample::Index, usize, u8),
+    /// Overwrite any byte of the image.
+    Anywhere(prop::sample::Index, u8),
+    /// Cut the image short.
+    Truncate(prop::sample::Index),
+}
+
+fn disc_value() -> impl Strategy<Value = DiscValue> {
+    prop_oneof![
+        Just(DiscValue::Zero),
+        Just(DiscValue::One),
+        Just(DiscValue::AllOnes),
+        any::<prop::sample::Index>().prop_map(DiscValue::Dir),
+        Just(DiscValue::PastEnd),
+        any::<u32>().prop_map(DiscValue::Any),
+    ]
+}
+
+fn disc_damage() -> impl Strategy<Value = DiscDamage> {
+    prop_oneof![
+        4 => (any::<prop::sample::Index>(), proptest::sample::select(vec![2usize, 10]), disc_value())
+            .prop_map(|(r, f, v)| DiscDamage::Field(r, f, v)),
+        2 => (any::<prop::sample::Index>(), proptest::sample::select(vec![0usize, 1, 25, 32]), any::<u8>())
+            .prop_map(|(r, f, v)| DiscDamage::Byte(r, f, v)),
+        3 => (any::<prop::sample::Index>(), any::<u8>()).prop_map(|(i, v)| DiscDamage::Anywhere(i, v)),
+        1 => any::<prop::sample::Index>().prop_map(DiscDamage::Truncate),
+    ]
+}
+
+/// A small but complete synthetic disc (every flavor the parser knows),
+/// then damaged; or noise, sometimes with a valid-looking descriptor.
+fn disc_like() -> impl Strategy<Value = Vec<u8>> {
+    let built = (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        proptest::collection::vec(disc_damage(), 0..6),
+    )
+        .prop_map(|(joliet, rock_ridge, in_ce, el_torito, damage)| {
+            let mut b = IsoBuilder::new("law14");
+            b.joliet = joliet;
+            b.rock_ridge = rock_ridge;
+            b.rr_in_continuation = in_ce;
+            b.el_torito = el_torito;
+            b.extent_chunk = Some(SECTOR_SIZE);
+            b.file("README.TXT", b"law 14");
+            b.file("Media/clip.bin", &[0x5A; 3 * SECTOR_SIZE + 100]);
+            let deep = b.dir("a/b/c/d/e/f/g/h/i");
+            b.file("a/b/c/d/e/f/g/h/i/j/leaf.txt", b"leaf");
+            b.relocate(deep);
+            b.add_symlink(ROOT, "link", "../../etc/passwd");
+            b.add_device(ROOT, "sda");
+            let iso = b.build();
+            let mut bytes = iso.bytes;
+            let past_end = (bytes.len() / SECTOR_SIZE) as u32;
+            for d in damage {
+                match d {
+                    DiscDamage::Field(r, field, value) => {
+                        let at = iso.records[r.index(iso.records.len())] + field;
+                        let v = match value {
+                            DiscValue::Zero => 0,
+                            DiscValue::One => 1,
+                            DiscValue::AllOnes => u32::MAX,
+                            DiscValue::Dir(i) => iso.dir_lbas[i.index(iso.dir_lbas.len())],
+                            DiscValue::PastEnd => past_end,
+                            DiscValue::Any(v) => v,
+                        };
+                        if let Some(dst) = bytes.get_mut(at..at + 4) {
+                            dst.copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    DiscDamage::Byte(r, field, v) => {
+                        let at = iso.records[r.index(iso.records.len())] + field;
+                        if let Some(dst) = bytes.get_mut(at) {
+                            *dst = v;
+                        }
+                    }
+                    DiscDamage::Anywhere(i, v) => {
+                        let at = i.index(bytes.len());
+                        bytes[at] = v;
+                    }
+                    DiscDamage::Truncate(i) => {
+                        let len = i.index(bytes.len());
+                        bytes.truncate(len);
+                    }
+                }
+            }
+            bytes
+        });
+    let noise = (
+        proptest::collection::vec(any::<u8>(), 0..24 * SECTOR_SIZE),
+        any::<bool>(),
+    )
+        .prop_map(|(mut v, stamp)| {
+            let pvd = 16 * SECTOR_SIZE;
+            if stamp && v.len() >= pvd + SECTOR_SIZE {
+                v[pvd] = 1;
+                v[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+                v[pvd + 128..pvd + 130].copy_from_slice(&(SECTOR_SIZE as u16).to_le_bytes());
+            }
+            v
+        });
+    prop_oneof![3 => built, 1 => noise]
+}
+
+proptest! {
+    #![proptest_config(config(256))]
+
+    /// The disc parsers (`pyxis_disc::inspect`, `MemberReader`) never panic
+    /// on garbage, lying lengths, directory loops or out-of-range extents,
+    /// and anything they accept stays inside the image and the limits:
+    /// every extent is in range, every file reads back exactly its size,
+    /// and the total claimed size is bounded (no extraction bomb).
+    #[test]
+    fn law14_disc_parsers_never_panic(image in disc_like()) {
+        let limits = DiscLimits {
+            max_entries: 2_000,
+            max_metadata_bytes: 8 << 20,
+            claim_slack_bytes: 1 << 20,
+            ..DiscLimits::default()
+        };
+        let sectors = (image.len() / SECTOR_SIZE) as u64;
+        match inspect(&mut MemSource(&image[..]), &limits) {
+            Ok(img) => {
+                prop_assert!(img.entries.len() <= limits.max_entries);
+                let bound = image.len() as u64 * MAX_CLAIM_RATIO + limits.claim_slack_bytes;
+                prop_assert!(img.claimed_bytes <= bound);
+                for (i, e) in img.entries.iter().enumerate() {
+                    prop_assert!(e.depth <= MAX_DISC_DEPTH);
+                    prop_assert!(i == 0 || e.parent < i, "parent after child");
+                    let _ = member_path(&img, i);
+                    let mut sum = 0u64;
+                    for x in &e.extents {
+                        prop_assert!(x.len > 0);
+                        prop_assert!(x.lba + x.len.div_ceil(SECTOR_SIZE as u64) <= sectors);
+                        sum += x.len;
+                    }
+                    prop_assert_eq!(sum, e.size);
+                    if e.kind == EntryKind::File && !e.zisofs {
+                        let mut r = MemberReader::new(MemSource(&image[..]), e).unwrap();
+                        let mut data = Vec::new();
+                        r.read_to_end(&mut data).unwrap();
+                        prop_assert_eq!(data.len() as u64, e.size);
+                    }
+                }
+            }
+            // The parser itself never reads past the image.
+            Err(DiscError::Io(e)) => prop_assert!(false, "read outside the image: {}", e),
+            Err(_) => {}
+        }
+    }
+}
+
+/// A synthetic DVD title set with 32-bit fields and bytes of its tables
+/// (`true`) or its video data (`false`) overwritten.
+fn dvd_like() -> impl Strategy<Value = Vec<u8>> {
+    let cell = (0u32..10_000_000, 1u32..6, 1u32..4).prop_map(|(start, units, angles)| DvdCell {
+        start,
+        units,
+        angles,
+    });
+    let title = proptest::collection::vec(cell, 1..5);
+    let damage = (
+        any::<bool>(),
+        any::<prop::sample::Index>(),
+        prop_oneof![
+            (0u32..64).prop_map(|v| v.to_be_bytes().to_vec()),
+            any::<u32>().prop_map(|v| v.to_be_bytes().to_vec()),
+            any::<u8>().prop_map(|v| vec![v]),
+        ],
+    );
+    (
+        proptest::collection::vec(title, 1..4),
+        proptest::collection::vec(damage, 0..8),
+        any::<bool>(),
+    )
+        .prop_map(|(titles, damage, scrambled)| {
+            let (mut ifo, mut vob) = dvd_title_set(&titles, scrambled);
+            for (in_tables, at, value) in damage {
+                let target = if in_tables { &mut ifo } else { &mut vob };
+                // Most of a table sector is padding: aim at its first bytes.
+                let at = at.index(target.len());
+                let at = if in_tables {
+                    at - at % SECTOR_SIZE + at % 512
+                } else {
+                    at
+                };
+                for (dst, v) in target[at..].iter_mut().zip(value) {
+                    *dst = v;
+                }
+            }
+            let mut b = IsoBuilder::new("law14dvd");
+            b.file("VIDEO_TS/VTS_01_0.IFO", &ifo);
+            for (i, part) in vob.chunks(20 * SECTOR_SIZE).enumerate().take(9) {
+                b.file(&format!("VIDEO_TS/VTS_01_{}.VOB", i + 1), part);
+            }
+            b.build().bytes
+        })
+}
+
+proptest! {
+    #![proptest_config(config(256))]
+
+    /// The DVD title tables (`pyxis_disc::dvd_video`, `open_title`) never
+    /// panic on lying offsets, counts, sector ranges or angle links. A title
+    /// they accept reads back in full from inside the image, never longer
+    /// than it said, and its claimed size is bounded.
+    #[test]
+    fn law14_dvd_tables_never_panic(image in dvd_like()) {
+        let img = inspect(&mut MemSource(&image[..]), &DiscLimits::default()).unwrap();
+        // `MemSource` fails any read outside the image, so `Err` is a bug.
+        let Some(dvd) = dvd_video(&mut MemSource(&image[..]), &img).unwrap() else {
+            return Ok(());
+        };
+        prop_assert!(!dvd.titles.is_empty() && dvd.titles.len() <= MAX_DVD_TITLES);
+        for title in &dvd.titles {
+            prop_assert!(title.bytes <= image.len() as u64 * MAX_CLAIM_RATIO);
+            let mut r = open_title(MemSource(&image[..]), title).unwrap();
+            prop_assert!(!r.is_empty() && r.len() <= title.bytes);
+            let mut data = Vec::new();
+            r.read_to_end(&mut data).unwrap();
+            prop_assert_eq!(data.len() as u64, r.len());
+        }
     }
 }

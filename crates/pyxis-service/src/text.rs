@@ -93,33 +93,7 @@ impl AppService {
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
-        if raw.contains(&0u8) {
-            return Err(AppError::with(
-                Problem::InvalidInput,
-                "This file appears to be binary and cannot be opened in the text editor.",
-            ));
-        }
-        // Convert the decrypted bytes to a String IN PLACE: no second,
-        // unwiped copy of the plaintext (the old `to_vec()` made one).
-        // `String::from_utf8` validates before moving, and on the error
-        // path the taken bytes are re-wrapped and dropped.
-        if std::str::from_utf8(&raw).is_err() {
-            return Err(AppError::with(
-                Problem::InvalidInput,
-                "This file is not valid UTF-8 text and cannot be opened in the text editor.",
-            ));
-        }
-        let bytes = std::mem::take(&mut *raw);
-        match String::from_utf8(bytes) {
-            Ok(text) => Ok(Zeroizing::new(text)),
-            Err(e) => {
-                let _wipe = Zeroizing::new(e.into_bytes());
-                Err(AppError::with(
-                    Problem::InvalidInput,
-                    "This file is not valid UTF-8 text and cannot be opened in the text editor.",
-                ))
-            }
-        }
+        decrypted_text(&mut raw)
     }
 
     /// Atomically replaces the contents of an existing text entry inside the
@@ -274,6 +248,36 @@ impl AppService {
         }
 
         Ok(hits)
+    }
+}
+
+/// Decrypted bytes as text for the editor or a read-only viewer: refuses
+/// binary (NUL) and non-UTF-8 data. Converts IN PLACE: no second, unwiped
+/// copy of the plaintext. `String::from_utf8` validates before moving, and
+/// on the error path the taken bytes are re-wrapped and dropped.
+pub(crate) fn decrypted_text(raw: &mut Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, AppError> {
+    if raw.contains(&0u8) {
+        return Err(AppError::with(
+            Problem::InvalidInput,
+            "This file appears to be binary and cannot be opened in the text editor.",
+        ));
+    }
+    if std::str::from_utf8(raw).is_err() {
+        return Err(AppError::with(
+            Problem::InvalidInput,
+            "This file is not valid UTF-8 text and cannot be opened in the text editor.",
+        ));
+    }
+    let bytes = std::mem::take(&mut **raw);
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(e) => {
+            let _wipe = Zeroizing::new(e.into_bytes());
+            Err(AppError::with(
+                Problem::InvalidInput,
+                "This file is not valid UTF-8 text and cannot be opened in the text editor.",
+            ))
+        }
     }
 }
 

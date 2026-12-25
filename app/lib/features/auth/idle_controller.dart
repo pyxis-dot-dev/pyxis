@@ -63,10 +63,19 @@ class AutoLockController extends ChangeNotifier {
   bool _playing = false;
   bool _playbackKeepsUnlocked = true;
   int _lastActivityMs = 0;
+  int _holds = 0;
+  bool _lockOwed = false;
   IdleSnapshot _snapshot = const IdleSnapshot(IdlePhase.off, -1);
 
   IdleSnapshot get snapshot => _snapshot;
   bool get isWarning => _snapshot.phase == IdlePhase.warn;
+
+  /// A long operation (disc or archive extraction) is holding the lock off.
+  bool get isHolding => _holds > 0;
+
+  /// The idle time ran out during a hold: the vault locks when it ends,
+  /// and later input does not cancel that.
+  bool get lockOwed => _lockOwed;
   String get countdownText =>
       _snapshot.leftMs >= 0 ? formatCountdown(_snapshot.leftMs) : '';
 
@@ -81,6 +90,7 @@ class AutoLockController extends ChangeNotifier {
 
   void setUnlocked(bool unlocked) {
     _unlocked = unlocked;
+    _lockOwed = false;
     _timer?.cancel();
     _timer = null;
     if (unlocked) {
@@ -96,6 +106,20 @@ class AutoLockController extends ChangeNotifier {
   void setBusy(bool busy) {
     _busy = busy;
     if (busy) recordActivity();
+  }
+
+  /// Keeps the vault unlocked while a long operation runs, without
+  /// counting the operation as activity (unlike [setBusy]). If the idle
+  /// time runs out meanwhile, the lock waits for the last [endHold]. Pair
+  /// every call with [endHold] in a `finally`.
+  void beginHold() {
+    _holds++;
+  }
+
+  void endHold() {
+    if (_holds == 0) return;
+    _holds--;
+    if (_holds == 0 && _lockOwed && _unlocked) _lockNow();
   }
 
   void setPlaying(bool playing) {
@@ -126,11 +150,14 @@ class AutoLockController extends ChangeNotifier {
     }
     final next = idlePhase(now, _lastActivityMs, _minutes);
     _snapshot = next;
+    if (next.phase == IdlePhase.lock && isHolding) _lockOwed = true;
     notifyListeners();
-    if (next.phase == IdlePhase.lock) {
-      setUnlocked(false);
-      unawaited(onAutoLock());
-    }
+    if (next.phase == IdlePhase.lock && !isHolding) _lockNow();
+  }
+
+  void _lockNow() {
+    setUnlocked(false);
+    unawaited(onAutoLock());
   }
 
   @override

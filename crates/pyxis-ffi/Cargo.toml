@@ -1,6 +1,6 @@
 [package]
 name = "pyxis-ffi"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Flutter FFI bridge (flutter_rust_bridge v2) over pyxis-service"
@@ -31,6 +31,8 @@ jni = "0.21"
 
 [dev-dependencies]
 tempfile = "3"
+# Synthetic disc images for the stream tests (workspace crate, tests only).
+pyxis-disc = { path = "../pyxis-disc", features = ["testkit"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
