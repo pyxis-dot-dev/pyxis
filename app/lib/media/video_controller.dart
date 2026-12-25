@@ -40,6 +40,7 @@ class PyxisVideoController extends ChangeNotifier {
   bool _isPlaying = false;
   bool _hasPlaybackProgress = false;
   bool _isBuffering = false;
+  bool _pastRestartThreshold = false;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   DateTime _lastActivityPing = DateTime.fromMillisecondsSinceEpoch(0);
@@ -87,12 +88,18 @@ class PyxisVideoController extends ChangeNotifier {
 
   final StreamController<void> _completedCtrl =
       StreamController<void>.broadcast();
+  final StreamController<String> _errorCtrl =
+      StreamController<String>.broadcast();
 
   final List<StreamSubscription<dynamic>> _subs = [];
 
   /// Fires each time the current file plays to its end (never while
   /// repeat-one is looping it, see [setLoopFile]).
   Stream<void> get completed => _completedCtrl.stream;
+
+  /// Fires when libmpv reports a non-transient playback error so the screen
+  /// can re-query Rust-side `videoProblem` diagnostics asynchronously.
+  Stream<String> get errors => _errorCtrl.stream;
 
   VideoController? get videoController => _videoController;
   Player? get player => _player;
@@ -163,7 +170,12 @@ class PyxisVideoController extends ChangeNotifier {
         if (_disposed) return;
         _position = pos;
         positionNotifier.value = pos;
-        var clearedError = false;
+        var shouldNotify = false;
+        final past = pos.inSeconds >= 3;
+        if (past != _pastRestartThreshold) {
+          _pastRestartThreshold = past;
+          shouldNotify = true;
+        }
         if (_isPlaying) {
           final now = DateTime.now();
           if (now.difference(_lastActivityPing) >= const Duration(seconds: 5)) {
@@ -176,11 +188,11 @@ class PyxisVideoController extends ChangeNotifier {
             // rejecting a legacy AVI codec before software lavc succeeds).
             if (_errorMessage != null) {
               _errorMessage = null;
-              clearedError = true;
+              shouldNotify = true;
             }
           }
         }
-        if (clearedError) {
+        if (shouldNotify) {
           notifyListeners();
         }
       }),
@@ -259,6 +271,7 @@ class PyxisVideoController extends ChangeNotifier {
           return;
         }
         _errorMessage = err;
+        _errorCtrl.add(err);
         notifyListeners();
       }),
     );
@@ -720,6 +733,7 @@ class PyxisVideoController extends ChangeNotifier {
     _videoWidth = null;
     _videoHeight = null;
     _isBuffering = false;
+    _pastRestartThreshold = false;
     _position = Duration.zero;
     positionNotifier.value = Duration.zero;
     _duration = Duration.zero;
@@ -828,6 +842,7 @@ class PyxisVideoController extends ChangeNotifier {
     }
     _resumePoints.clear();
     unawaited(_completedCtrl.close());
+    unawaited(_errorCtrl.close());
     positionNotifier.dispose();
     bufferNotifier.dispose();
     super.dispose();

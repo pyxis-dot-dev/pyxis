@@ -100,6 +100,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   PyxisVideoController? _video;
   StreamSubscription<void>? _completedSub;
+  StreamSubscription<String>? _errorSub;
 
   double _rate = 1.0;
   double _volume = 100.0;
@@ -179,6 +180,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       _muted = video.muted;
       video.addListener(_onVideoChanged);
       _completedSub = video.completed.listen((_) => _onCompleted());
+      _errorSub = video.errors.listen((_) => unawaited(_recheckVideoProblem()));
       // Defer initial open until after the first frame so we never trigger
       // synchronous `setState()` during `initState()` or route mount.
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -228,11 +230,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         action: () => unawaited(video.seek(Duration.zero)),
       );
     }
+    await _recheckVideoProblem(seq: seq, targetId: disc?.entryId ?? target.id);
+  }
+
+  Future<void> _recheckVideoProblem({int? seq, String? targetId}) async {
+    final activeSeq = seq ?? _openSeq;
+    final id = targetId ?? widget.disc?.entryId ?? _currentEntry.id;
     try {
-      final problem = await widget.app.backend.videoProblem(
-        disc?.entryId ?? target.id,
-      );
-      if (problem != null && mounted && seq == _openSeq) {
+      final problem = await widget.app.backend.videoProblem(id);
+      if (problem != null && mounted && activeSeq == _openSeq) {
         setState(() => _problemNote = _describeProblem(problem));
       }
     } catch (_) {}
@@ -292,7 +298,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   void _previous() {
     final v = _video;
-    if (v != null && v.position > const Duration(seconds: 3)) {
+    if (v != null &&
+        (v.position.inSeconds >= 3 ||
+            v.positionNotifier.value.inSeconds >= 3)) {
       unawaited(v.seek(Duration.zero));
       _showHudTemporarily();
       return;
@@ -600,6 +608,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   /// Press and hold the picture for 2× until release.
   void _startBoost() {
+    if (_zoomed) return;
     final v = _video;
     if (v == null || !_playing || _rate >= 2.0) return;
     _rateBeforeBoost = _rate;
@@ -942,6 +951,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     _rippleTimer?.cancel();
     _upNextTimer?.cancel();
     unawaited(_completedSub?.cancel());
+    unawaited(_errorSub?.cancel());
     unawaited(_exitFullscreenIfNeeded());
     widget.app.removeListener(_onAppChanged);
     widget.app.autoLock.setPlaying(false);
@@ -1117,7 +1127,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
               ],
             ),
           ),
-          if (video != null && widget.disc == null)
+          if (video != null &&
+              widget.disc == null &&
+              !(widget.app.vaultInfo?.readOnly ?? false))
             IconButton(
               icon: _capturingThumb
                   ? const SizedBox(
@@ -1188,12 +1200,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
             children: [
               if (wide) ...[
                 if (_hasPlaylist)
-                  IconButton(
-                    icon: const PyxisIcon('skip-back', size: 18),
-                    tooltip: 'Previous video (P)',
-                    onPressed: _playlist.previousIndex == null
-                        ? null
-                        : _previous,
+                  ValueListenableBuilder<Duration>(
+                    valueListenable:
+                        video?.positionNotifier ??
+                        const _ZeroDurationListenable(),
+                    builder: (_, pos, _) {
+                      final canPrev =
+                          _playlist.previousIndex != null ||
+                          pos.inSeconds >= 3 ||
+                          (video?.position.inSeconds ?? 0) >= 3;
+                      return IconButton(
+                        icon: const PyxisIcon('skip-back', size: 18),
+                        tooltip: 'Previous video (P)',
+                        onPressed: canPrev ? _previous : null,
+                      );
+                    },
                   ),
                 IconButton(
                   icon: _playButtonIcon(),
@@ -1343,12 +1364,22 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (_hasPlaylist)
-          VideoRoundButton(
-            icon: 'skip-back',
-            tooltip: 'Previous video (P)',
-            size: 44,
-            iconSize: 18,
-            onPressed: _playlist.previousIndex == null ? null : _previous,
+          ValueListenableBuilder<Duration>(
+            valueListenable:
+                video?.positionNotifier ?? const _ZeroDurationListenable(),
+            builder: (_, pos, _) {
+              final canPrev =
+                  _playlist.previousIndex != null ||
+                  pos.inSeconds >= 3 ||
+                  (video?.position.inSeconds ?? 0) >= 3;
+              return VideoRoundButton(
+                icon: 'skip-back',
+                tooltip: 'Previous video (P)',
+                size: 44,
+                iconSize: 18,
+                onPressed: canPrev ? _previous : null,
+              );
+            },
           ),
         const SizedBox(width: 14),
         VideoRoundButton(

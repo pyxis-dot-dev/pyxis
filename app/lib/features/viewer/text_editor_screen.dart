@@ -99,6 +99,85 @@ String textFileBadge(String fileName) {
 
 enum _EditorMode { edit, split, preview }
 
+/// [TextEditingController] subclass that paints all Find & Replace match ranges
+/// (and a stronger highlight for the active match) directly inside
+/// [buildTextSpan], so highlights stay visible even while the Find input holds
+/// focus.
+class _FindHighlightTextController extends TextEditingController {
+  List<TextRange> _highlights = const [];
+  int _activeHighlight = -1;
+
+  List<TextRange> get highlights => _highlights;
+  int get activeHighlight => _activeHighlight;
+
+  void setHighlights(List<TextRange> ranges, int activeIndex) {
+    final sameLen = ranges.length == _highlights.length;
+    var sameRanges = sameLen;
+    if (sameLen) {
+      for (var i = 0; i < ranges.length; i++) {
+        if (ranges[i] != _highlights[i]) {
+          sameRanges = false;
+          break;
+        }
+      }
+    }
+    if (sameRanges && activeIndex == _activeHighlight) return;
+    _highlights = ranges;
+    _activeHighlight = activeIndex;
+    notifyListeners();
+  }
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    final currentText = text;
+    if (_highlights.isEmpty ||
+        currentText.isEmpty ||
+        (withComposing && value.isComposingRangeValid)) {
+      return super.buildTextSpan(
+        context: context,
+        style: style,
+        withComposing: withComposing,
+      );
+    }
+
+    final p = PyxisPalette.of(context);
+    final normalBg = p.accent.withValues(alpha: 0.22);
+    final activeBg = p.accent.withValues(alpha: 0.48);
+
+    final children = <InlineSpan>[];
+    var cursor = 0;
+    for (var i = 0; i < _highlights.length; i++) {
+      final r = _highlights[i];
+      final start = r.start.clamp(0, currentText.length);
+      final end = r.end.clamp(0, currentText.length);
+      if (start < cursor || start >= end) continue;
+      if (start > cursor) {
+        children.add(TextSpan(text: currentText.substring(cursor, start)));
+      }
+      final isActive = i == _activeHighlight;
+      children.add(
+        TextSpan(
+          text: currentText.substring(start, end),
+          style: TextStyle(
+            backgroundColor: isActive ? activeBg : normalBg,
+            color: isActive ? p.text : null,
+            fontWeight: isActive ? FontWeight.w600 : null,
+          ),
+        ),
+      );
+      cursor = end;
+    }
+    if (cursor < currentText.length) {
+      children.add(TextSpan(text: currentText.substring(cursor)));
+    }
+    return TextSpan(style: style, children: children);
+  }
+}
+
 /// Modern, distraction-free in-vault plain text & Markdown editor.
 ///
 /// Security invariants:
@@ -140,8 +219,10 @@ class TextEditorScreen extends StatefulWidget {
 }
 
 class _TextEditorScreenState extends State<TextEditorScreen> {
-  final TextEditingController _textCtrl = TextEditingController();
+  final _FindHighlightTextController _textCtrl =
+      _FindHighlightTextController();
   final UndoHistoryController _undoCtrl = UndoHistoryController();
+  final ScrollController _editorScrollCtrl = ScrollController();
   final TextEditingController _findCtrl = TextEditingController();
   final TextEditingController _replaceCtrl = TextEditingController();
   final FocusNode _editorFocus = FocusNode();
@@ -149,10 +230,22 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
 
   late FfiEntryInfo _entry;
   String _savedText = '';
+  String _lastText = '';
+  String _previewMarkdown = '';
+  TextDocumentStats _stats = const TextDocumentStats(
+    lines: 1,
+    words: 0,
+    characters: 0,
+    bytes: 0,
+    cursorLine: 1,
+    cursorCol: 1,
+  );
   bool _loading = true;
   bool _saving = false;
   bool _justSaved = false;
   bool _popped = false;
+  bool _wasDirty = false;
+  bool _autoLockWarning = false;
   String? _error;
 
   _EditorMode _mode = _EditorMode.edit;
@@ -168,6 +261,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
 
   DateTime _lastActivityPing = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _savedToastTimer;
+  Timer? _debounceTimer;
 
   bool get _readOnly => widget.app.vaultInfo?.readOnly ?? false;
   bool get _isMarkdown => isMarkdownFileName(_entry.name);
@@ -178,15 +272,22 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     super.initState();
     _entry = widget.entry;
     _monospace = !_isMarkdown && !_entry.name.toLowerCase().endsWith('.txt');
+    _autoLockWarning = widget.app.autoLock.isWarning;
     widget.app.addListener(_onAppStateChanged);
+    widget.app.autoLock.addListener(_onAutoLockChanged);
     _textCtrl.addListener(_onTextOrSelectionChanged);
     _findCtrl.addListener(_recomputeMatches);
 
     if (widget.initialContent != null) {
-      _savedText = widget.initialContent!;
-      _textCtrl.text = widget.initialContent!;
+      final initial = widget.initialContent!;
+      _savedText = initial;
+      _lastText = initial;
+      _previewMarkdown = initial;
+      _textCtrl.text = initial;
       _loading = false;
       _applyInitialJump();
+      _stats = TextDocumentStats.compute(_textCtrl.text, _textCtrl.selection);
+      _wasDirty = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _editorFocus.requestFocus();
       });
@@ -213,11 +314,15 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
           if (found >= 0) targetIdx = found;
         }
         _activeMatch = targetIdx;
+        _textCtrl.setHighlights(_matches, _activeMatch);
         final match = _matches[targetIdx];
         _textCtrl.selection = TextSelection(
           baseOffset: match.start,
           extentOffset: match.end,
         );
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _scrollToOffset(match.start);
+        });
         return;
       }
     }
@@ -225,6 +330,9 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     if (line != null && line > 1 && text.isNotEmpty) {
       final offset = _offsetForLine(text, line);
       _textCtrl.selection = TextSelection.collapsed(offset: offset);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scrollToOffset(offset);
+      });
     }
   }
 
@@ -245,12 +353,15 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
   @override
   void dispose() {
     _savedToastTimer?.cancel();
+    _debounceTimer?.cancel();
     widget.app.removeListener(_onAppStateChanged);
+    widget.app.autoLock.removeListener(_onAutoLockChanged);
     _textCtrl.removeListener(_onTextOrSelectionChanged);
     _findCtrl.removeListener(_recomputeMatches);
     _wipePlaintext();
     _textCtrl.dispose();
     _undoCtrl.dispose();
+    _editorScrollCtrl.dispose();
     _findCtrl.dispose();
     _replaceCtrl.dispose();
     _editorFocus.dispose();
@@ -260,8 +371,11 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
 
   void _wipePlaintext() {
     _savedText = '';
+    _lastText = '';
+    _previewMarkdown = '';
     _matches = const [];
     _activeMatch = -1;
+    _textCtrl.setHighlights(const [], -1);
     _textCtrl.clear();
     _findCtrl.clear();
     _replaceCtrl.clear();
@@ -272,6 +386,13 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       _popped = true;
       _wipePlaintext();
       Navigator.of(context).pop();
+    }
+  }
+
+  void _onAutoLockChanged() {
+    final warn = widget.app.autoLock.isWarning;
+    if (warn != _autoLockWarning && mounted) {
+      setState(() => _autoLockWarning = warn);
     }
   }
 
@@ -286,13 +407,30 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
   void _onTextOrSelectionChanged() {
     if (!mounted) return;
     _pingActivity();
-    if (_findVisible && _findCtrl.text.isNotEmpty) {
-      _recomputeMatches(selectCurrent: false);
+    final currentText = _textCtrl.text;
+    final textChanged = currentText != _lastText;
+    if (textChanged) {
+      _lastText = currentText;
+      if (_findVisible && _findCtrl.text.isNotEmpty) {
+        _recomputeMatches(selectCurrent: false);
+      }
+      if (_justSaved && currentText != _savedText) {
+        _justSaved = false;
+      }
     }
-    if (_justSaved && _textCtrl.text != _savedText) {
-      _justSaved = false;
+    final dirtyNow = _isDirty;
+    if (dirtyNow != _wasDirty) {
+      _wasDirty = dirtyNow;
+      setState(() {});
     }
-    setState(() {});
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(const Duration(milliseconds: 100), () {
+      if (!mounted) return;
+      setState(() {
+        _stats = TextDocumentStats.compute(_textCtrl.text, _textCtrl.selection);
+        _previewMarkdown = _textCtrl.text;
+      });
+    });
   }
 
   Future<void> _loadContent() async {
@@ -304,11 +442,15 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       final content = await widget.app.backend.readTextFile(entryId: _entry.id);
       if (!mounted) return;
       _savedText = content;
+      _lastText = content;
+      _previewMarkdown = content;
       _textCtrl.value = TextEditingValue(
         text: content,
         selection: const TextSelection.collapsed(offset: 0),
       );
       _applyInitialJump();
+      _stats = TextDocumentStats.compute(_textCtrl.text, _textCtrl.selection);
+      _wasDirty = false;
       setState(() => _loading = false);
     } catch (e) {
       if (!mounted) return;
@@ -333,6 +475,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       if (!mounted) return false;
       _savedText = snapshot;
       _entry = updated;
+      _wasDirty = _isDirty;
       _savedToastTimer?.cancel();
       _savedToastTimer = Timer(const Duration(seconds: 2), () {
         if (mounted) setState(() => _justSaved = false);
@@ -434,6 +577,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       _matches = const [];
       _activeMatch = -1;
     });
+    _textCtrl.setHighlights(const [], -1);
     _editorFocus.requestFocus();
   }
 
@@ -457,20 +601,49 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       _matches = next;
       _activeMatch = nextIdx;
     });
+    _textCtrl.setHighlights(next, nextIdx);
     if (selectCurrent && nextIdx >= 0) {
       _selectMatch(nextIdx);
+    }
+  }
+
+  void _scrollToOffset(int offset) {
+    if (!_editorScrollCtrl.hasClients) return;
+    final text = _textCtrl.text;
+    final clampedOffset = offset.clamp(0, text.length);
+    var lineIndex = 0;
+    for (var i = 0; i < clampedOffset; i++) {
+      if (text.codeUnitAt(i) == 0x0A) lineIndex++;
+    }
+    final lineHeight = _fontSize * 1.65;
+    final pos = _editorScrollCtrl.position;
+    final target = (lineIndex * lineHeight - pos.viewportDimension * 0.3)
+        .clamp(0.0, pos.maxScrollExtent);
+    if (widget.app.reducedMotion) {
+      _editorScrollCtrl.jumpTo(target);
+    } else {
+      unawaited(
+        _editorScrollCtrl.animateTo(
+          target,
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOut,
+        ),
+      );
     }
   }
 
   void _selectMatch(int index) {
     if (_matches.isEmpty) return;
     final i = index % _matches.length;
-    final range = _matches[i < 0 ? i + _matches.length : i];
-    setState(() => _activeMatch = i < 0 ? i + _matches.length : i);
+    final normalized = i < 0 ? i + _matches.length : i;
+    final range = _matches[normalized];
+    setState(() => _activeMatch = normalized);
+    _textCtrl.setHighlights(_matches, normalized);
     _textCtrl.selection = TextSelection(
       baseOffset: range.start,
       extentOffset: range.end,
     );
+    _scrollToOffset(range.start);
   }
 
   void _stepMatch(int delta) {
@@ -541,12 +714,100 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       );
   }
 
+  void _setMode(_EditorMode next) {
+    setState(() {
+      _mode = next;
+      if (next != _EditorMode.edit) {
+        _previewMarkdown = _textCtrl.text;
+      }
+    });
+  }
+
+  void _handleMenuAction(String v) {
+    switch (v) {
+      case 'find':
+        if (_findVisible) {
+          _closeFind();
+        } else {
+          _openFind(withReplace: false);
+        }
+      case 'copy':
+        unawaited(_copySensitive());
+      case 'font':
+        setState(() => _monospace = !_monospace);
+      case 'wrap':
+        setState(() => _wordWrap = !_wordWrap);
+      case 'larger':
+        setState(() => _fontSize = (_fontSize + 1.5).clamp(11.0, 26.0));
+      case 'smaller':
+        setState(() => _fontSize = (_fontSize - 1.5).clamp(11.0, 26.0));
+      case 'undo':
+        _undoCtrl.undo();
+      case 'redo':
+        _undoCtrl.redo();
+      case 'export':
+        if (!isPyxisOs && widget.onExportEntry != null) {
+          unawaited(widget.onExportEntry!(_entry));
+        }
+    }
+  }
+
+  List<PopupMenuEntry<String>> _buildOptionsMenuItems({
+    required bool includeCompactActions,
+  }) {
+    return [
+      if (includeCompactActions) ...[
+        PopupMenuItem(
+          value: 'find',
+          child: Text(_findVisible ? 'Close Find & Replace' : 'Find & Replace'),
+        ),
+        const PopupMenuItem(
+          value: 'copy',
+          child: Text('Copy (auto-clears in 30s)'),
+        ),
+        const PopupMenuDivider(),
+      ],
+      if (!_readOnly) ...[
+        const PopupMenuItem(value: 'undo', child: Text('Undo')),
+        const PopupMenuItem(value: 'redo', child: Text('Redo')),
+        const PopupMenuDivider(),
+      ],
+      PopupMenuItem(
+        value: 'font',
+        child: Text(
+          _monospace ? 'Switch to prose font' : 'Switch to monospace font',
+        ),
+      ),
+      PopupMenuItem(
+        value: 'wrap',
+        child: Text(_wordWrap ? 'Disable word wrap' : 'Enable word wrap'),
+      ),
+      const PopupMenuItem(
+        value: 'larger',
+        child: Text('Increase font size'),
+      ),
+      const PopupMenuItem(
+        value: 'smaller',
+        child: Text('Decrease font size'),
+      ),
+      if (!isPyxisOs && widget.onExportEntry != null) ...[
+        const PopupMenuDivider(),
+        const PopupMenuItem(
+          value: 'export',
+          child: Text('Export copy…'),
+        ),
+      ],
+    ];
+  }
+
   // ---- Build -------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
     final width = MediaQuery.sizeOf(context).width;
+    final isNarrow = width < 600;
+    final isExtraNarrow = width < 460;
     final canSplit = width >= 840;
     final effectiveMode = (!_isMarkdown && _mode != _EditorMode.edit)
         ? _EditorMode.edit
@@ -555,10 +816,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
             : _mode;
     final fileName = _entry.name.split('/').last;
     final badge = textFileBadge(fileName);
-    final stats = TextDocumentStats.compute(
-      _textCtrl.text,
-      _textCtrl.selection,
-    );
+    final stats = _stats;
 
     return PopScope(
       canPop: false,
@@ -584,6 +842,8 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
           const SingleActivator(LogicalKeyboardKey.escape): () {
             if (_findVisible) {
               _closeFind();
+            } else {
+              unawaited(_handleBackRequest());
             }
           },
         },
@@ -600,32 +860,35 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
             titleSpacing: 4,
             title: Row(
               children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: p.accent.withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(5),
-                    border: Border.all(
-                      color: p.accent.withValues(alpha: 0.35),
+                if (!isExtraNarrow) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: p.accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border.all(
+                        color: p.accent.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Text(
+                      badge,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: p.accent,
+                      ),
                     ),
                   ),
-                  child: Text(
-                    badge,
-                    style: TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      color: p.accent,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Flexible(
+                  const SizedBox(width: 8),
+                ],
+                Expanded(
                   child: Text(
                     fileName,
+                    maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 15,
@@ -647,7 +910,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                     ),
                   ),
                 ],
-                if (_readOnly) ...[
+                if (_readOnly && !isExtraNarrow) ...[
                   const SizedBox(width: 8),
                   Container(
                     padding: const EdgeInsets.symmetric(
@@ -669,149 +932,153 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                 ],
               ],
             ),
-            actions: [
-              if (_isMarkdown && !_loading && _error == null)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: SegmentedButton<_EditorMode>(
-                    showSelectedIcon: false,
-                    style: SegmentedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      textStyle: const TextStyle(fontSize: 12),
-                    ),
-                    segments: [
-                      const ButtonSegment(
-                        value: _EditorMode.edit,
-                        label: Text('Edit'),
-                      ),
-                      if (canSplit)
-                        const ButtonSegment(
-                          value: _EditorMode.split,
-                          label: Text('Split'),
+            actions: isNarrow
+                ? [
+                    if (_isMarkdown && !_loading && _error == null)
+                      IconButton(
+                        icon: PyxisIcon(
+                          effectiveMode == _EditorMode.preview
+                              ? 'pencil'
+                              : 'eye',
+                          size: 18,
+                          color: effectiveMode == _EditorMode.preview
+                              ? p.accent
+                              : p.text,
                         ),
-                      const ButtonSegment(
-                        value: _EditorMode.preview,
-                        label: Text('Preview'),
+                        tooltip: effectiveMode == _EditorMode.preview
+                            ? 'Edit'
+                            : 'Preview',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => _setMode(
+                          effectiveMode == _EditorMode.preview
+                              ? _EditorMode.edit
+                              : _EditorMode.preview,
+                        ),
                       ),
-                    ],
-                    selected: {effectiveMode},
-                    onSelectionChanged: (s) => setState(() => _mode = s.first),
-                  ),
-                ),
-              if (!_loading && _error == null) ...[
-                IconButton(
-                  icon: const PyxisIcon('copy', size: 18),
-                  tooltip: 'Copy (auto-clears in 30s)',
-                  onPressed: () => unawaited(_copySensitive()),
-                ),
-                IconButton(
-                  icon: PyxisIcon(
-                    'search',
-                    size: 18,
-                    color: _findVisible ? p.accent : p.text,
-                  ),
-                  tooltip: 'Find & Replace (Ctrl+F)',
-                  onPressed: () {
-                    if (_findVisible) {
-                      _closeFind();
-                    } else {
-                      _openFind(withReplace: false);
-                    }
-                  },
-                ),
-                PopupMenuButton<String>(
-                  tooltip: 'Editor options',
-                  icon: const PyxisIcon('sliders-horizontal', size: 18),
-                  onSelected: (v) {
-                    switch (v) {
-                      case 'font':
-                        setState(() => _monospace = !_monospace);
-                      case 'wrap':
-                        setState(() => _wordWrap = !_wordWrap);
-                      case 'larger':
-                        setState(
-                          () => _fontSize = (_fontSize + 1.5).clamp(11.0, 26.0),
-                        );
-                      case 'smaller':
-                        setState(
-                          () => _fontSize = (_fontSize - 1.5).clamp(11.0, 26.0),
-                        );
-                      case 'undo':
-                        _undoCtrl.undo();
-                      case 'redo':
-                        _undoCtrl.redo();
-                      case 'export':
-                        if (!isPyxisOs && widget.onExportEntry != null) {
-                          unawaited(widget.onExportEntry!(_entry));
-                        }
-                    }
-                  },
-                  itemBuilder: (_) => [
-                    if (!_readOnly) ...[
-                      const PopupMenuItem(value: 'undo', child: Text('Undo')),
-                      const PopupMenuItem(value: 'redo', child: Text('Redo')),
-                      const PopupMenuDivider(),
-                    ],
-                    PopupMenuItem(
-                      value: 'font',
-                      child: Text(
-                        _monospace
-                            ? 'Switch to prose font'
-                            : 'Switch to monospace font',
+                    if (!_loading && _error == null && !_readOnly)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 9),
+                        child: FilledButton(
+                          onPressed: _isDirty && !_saving
+                              ? () => unawaited(_save())
+                              : null,
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 0,
+                            ),
+                            minimumSize: const Size(0, 32),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: _saving
+                              ? SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: p.onAccent,
+                                  ),
+                                )
+                              : const Text('Save'),
+                        ),
                       ),
-                    ),
-                    PopupMenuItem(
-                      value: 'wrap',
-                      child: Text(
-                        _wordWrap ? 'Disable word wrap' : 'Enable word wrap',
+                    if (!_loading && _error == null)
+                      PopupMenuButton<String>(
+                        tooltip: 'Editor options',
+                        icon: const PyxisIcon('sliders-horizontal', size: 18),
+                        onSelected: _handleMenuAction,
+                        itemBuilder: (_) => _buildOptionsMenuItems(
+                          includeCompactActions: true,
+                        ),
                       ),
-                    ),
-                    const PopupMenuItem(
-                      value: 'larger',
-                      child: Text('Increase font size'),
-                    ),
-                    const PopupMenuItem(
-                      value: 'smaller',
-                      child: Text('Decrease font size'),
-                    ),
-                    if (!isPyxisOs && widget.onExportEntry != null) ...[
-                      const PopupMenuDivider(),
-                      const PopupMenuItem(
-                        value: 'export',
-                        child: Text('Export copy…'),
+                  ]
+                : [
+                    if (_isMarkdown && !_loading && _error == null)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: SegmentedButton<_EditorMode>(
+                          showSelectedIcon: false,
+                          style: SegmentedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            textStyle: const TextStyle(fontSize: 12),
+                          ),
+                          segments: [
+                            const ButtonSegment(
+                              value: _EditorMode.edit,
+                              label: Text('Edit'),
+                            ),
+                            if (canSplit)
+                              const ButtonSegment(
+                                value: _EditorMode.split,
+                                label: Text('Split'),
+                              ),
+                            const ButtonSegment(
+                              value: _EditorMode.preview,
+                              label: Text('Preview'),
+                            ),
+                          ],
+                          selected: {effectiveMode},
+                          onSelectionChanged: (s) => _setMode(s.first),
+                        ),
                       ),
+                    if (!_loading && _error == null) ...[
+                      IconButton(
+                        icon: const PyxisIcon('copy', size: 18),
+                        tooltip: 'Copy (auto-clears in 30s)',
+                        onPressed: () => unawaited(_copySensitive()),
+                      ),
+                      IconButton(
+                        icon: PyxisIcon(
+                          'search',
+                          size: 18,
+                          color: _findVisible ? p.accent : p.text,
+                        ),
+                        tooltip: 'Find & Replace (Ctrl+F)',
+                        onPressed: () {
+                          if (_findVisible) {
+                            _closeFind();
+                          } else {
+                            _openFind(withReplace: false);
+                          }
+                        },
+                      ),
+                      PopupMenuButton<String>(
+                        tooltip: 'Editor options',
+                        icon: const PyxisIcon('sliders-horizontal', size: 18),
+                        onSelected: _handleMenuAction,
+                        itemBuilder: (_) => _buildOptionsMenuItems(
+                          includeCompactActions: false,
+                        ),
+                      ),
+                      if (!_readOnly)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(4, 8, 12, 8),
+                          child: FilledButton(
+                            onPressed: _isDirty && !_saving
+                                ? () => unawaited(_save())
+                                : null,
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 0,
+                              ),
+                              minimumSize: const Size(0, 34),
+                            ),
+                            child: _saving
+                                ? SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: p.onAccent,
+                                    ),
+                                  )
+                                : const Text('Save'),
+                          ),
+                        ),
                     ],
                   ],
-                ),
-                if (!_readOnly)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(4, 8, 12, 8),
-                    child: FilledButton(
-                      onPressed: _isDirty && !_saving
-                          ? () => unawaited(_save())
-                          : null,
-                      style: FilledButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 0,
-                        ),
-                        minimumSize: const Size(0, 34),
-                      ),
-                      child: _saving
-                          ? SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: p.onAccent,
-                              ),
-                            )
-                          : const Text('Save'),
-                    ),
-                  ),
-              ],
-            ],
             bottom: PreferredSize(
               preferredSize: const Size.fromHeight(1),
               child: Divider(height: 1, color: p.line),
@@ -819,8 +1086,10 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
           ),
           body: Column(
             children: [
+              if (_isDirty && _autoLockWarning && !_loading && _error == null)
+                _buildAutoLockWarningBar(p),
               if (_findVisible && !_loading && _error == null)
-                _buildFindReplaceBar(p),
+                _buildFindReplaceBar(p, isNarrow: isNarrow),
               Expanded(
                 child: _buildBody(p, effectiveMode),
               ),
@@ -832,7 +1101,45 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     );
   }
 
-  Widget _buildFindReplaceBar(PyxisPalette p) {
+  Widget _buildAutoLockWarningBar(PyxisPalette p) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: p.warning.withValues(alpha: 0.16),
+        border: Border(bottom: BorderSide(color: p.warning.withValues(alpha: 0.45))),
+      ),
+      child: Row(
+        children: [
+          PyxisIcon('lock', size: 16, color: p.warning),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Unsaved edits will be lost when the vault locks',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: p.text,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (!_readOnly)
+            FilledButton(
+              onPressed: _saving ? null : () => unawaited(_save()),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
+                minimumSize: const Size(0, 30),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: const Text('Save now', style: TextStyle(fontSize: 12)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFindReplaceBar(PyxisPalette p, {required bool isNarrow}) {
     final matchLabel = _findCtrl.text.isEmpty
         ? ''
         : _matches.isEmpty
@@ -871,10 +1178,11 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                       color: p.muted,
                     ),
                   ),
+                  onEditingComplete: () {},
                   onSubmitted: (_) => _stepMatch(1),
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 4),
               Tooltip(
                 message: 'Match case',
                 child: InkWell(
@@ -885,7 +1193,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                   },
                   child: Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
+                      horizontal: 7,
                       vertical: 6,
                     ),
                     decoration: BoxDecoration(
@@ -912,24 +1220,41 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                 icon: const PyxisIcon('chevron-left', size: 16),
                 tooltip: 'Previous match',
                 visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                padding: EdgeInsets.zero,
                 onPressed: _matches.isEmpty ? null : () => _stepMatch(-1),
               ),
               IconButton(
                 icon: const PyxisIcon('chevron-right', size: 16),
                 tooltip: 'Next match',
                 visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                padding: EdgeInsets.zero,
                 onPressed: _matches.isEmpty ? null : () => _stepMatch(1),
               ),
               if (!_readOnly)
                 TextButton(
+                  style: TextButton.styleFrom(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isNarrow ? 6 : 10,
+                    ),
+                    minimumSize: const Size(0, 32),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
                   onPressed: () =>
                       setState(() => _replaceVisible = !_replaceVisible),
-                  child: Text(_replaceVisible ? 'Hide replace' : 'Replace'),
+                  child: Text(
+                    isNarrow
+                        ? (_replaceVisible ? 'Hide' : 'Replace')
+                        : (_replaceVisible ? 'Hide replace' : 'Replace'),
+                  ),
                 ),
               IconButton(
                 icon: const PyxisIcon('x', size: 16),
                 tooltip: 'Close find bar',
                 visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                padding: EdgeInsets.zero,
                 onPressed: _closeFind,
               ),
             ],
@@ -945,18 +1270,31 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
                       isDense: true,
                       hintText: 'Replace with…',
                     ),
+                    onEditingComplete: () {},
                     onSubmitted: (_) => _replaceCurrent(),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isNarrow ? 8 : 12,
+                    ),
+                    minimumSize: const Size(0, 34),
+                  ),
                   onPressed: _matches.isEmpty ? null : _replaceCurrent,
                   child: const Text('Replace'),
                 ),
                 const SizedBox(width: 6),
                 OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isNarrow ? 8 : 12,
+                    ),
+                    minimumSize: const Size(0, 34),
+                  ),
                   onPressed: _matches.isEmpty ? null : _replaceAll,
-                  child: const Text('Replace all'),
+                  child: Text(isNarrow ? 'All' : 'Replace all'),
                 ),
               ],
             ),
@@ -1001,7 +1339,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     return switch (mode) {
       _EditorMode.edit => _buildEditorPane(p, centered: !_monospace && _wordWrap),
       _EditorMode.preview => PyxisMarkdownPreview(
-        markdown: _textCtrl.text,
+        markdown: _previewMarkdown,
         fontSize: _fontSize,
       ),
       _EditorMode.split => Row(
@@ -1012,7 +1350,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
             child: Container(
               color: p.bg,
               child: PyxisMarkdownPreview(
-                markdown: _textCtrl.text,
+                markdown: _previewMarkdown,
                 fontSize: _fontSize,
               ),
             ),
@@ -1033,6 +1371,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     final field = TextField(
       controller: _textCtrl,
       undoController: _undoCtrl,
+      scrollController: _wordWrap ? _editorScrollCtrl : null,
       focusNode: _editorFocus,
       readOnly: _readOnly,
       maxLines: null,
@@ -1060,17 +1399,22 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     );
 
     if (!_wordWrap) {
-      return SingleChildScrollView(
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              minWidth: MediaQuery.sizeOf(context).width,
-              minHeight: MediaQuery.sizeOf(context).height - 120,
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          return SingleChildScrollView(
+            controller: _editorScrollCtrl,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: constraints.maxWidth,
+                  minHeight: constraints.maxHeight,
+                ),
+                child: IntrinsicWidth(child: field),
+              ),
             ),
-            child: IntrinsicWidth(child: field),
-          ),
-        ),
+          );
+        },
       );
     }
 
@@ -1100,6 +1444,12 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
         : _justSaved
             ? p.success
             : p.muted;
+    final statsSummary =
+        'Ln ${stats.cursorLine}, Col ${stats.cursorCol} · '
+        '${stats.words} ${stats.words == 1 ? 'word' : 'words'} · '
+        '${stats.lines} ${stats.lines == 1 ? 'line' : 'lines'} · '
+        '${formatSize(stats.bytes)} · '
+        '${_monospace ? 'Mono' : 'Prose'} · UTF-8';
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
@@ -1110,45 +1460,28 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       child: Row(
         children: [
           Expanded(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  Text(
-                    'Ln ${stats.cursorLine}, Col ${stats.cursorCol}',
-                    style: TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 11,
-                      color: p.muted,
-                    ),
-                  ),
-                  const SizedBox(width: 14),
-                  Text(
-                    '${stats.words} ${stats.words == 1 ? 'word' : 'words'} · ${stats.lines} ${stats.lines == 1 ? 'line' : 'lines'} · ${formatSize(stats.bytes)}',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: p.muted,
-                    ),
-                  ),
-                  const SizedBox(width: 14),
-                  Text(
-                    _monospace ? 'Mono · UTF-8' : 'Prose · UTF-8',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: p.muted,
-                    ),
-                  ),
-                ],
+            child: Text(
+              statsSummary,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                color: p.muted,
               ),
             ),
           ),
           const SizedBox(width: 12),
-          Text(
-            statusText,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w500,
-              color: statusColor,
+          Flexible(
+            flex: 0,
+            child: Text(
+              statusText,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w500,
+                color: statusColor,
+              ),
             ),
           ),
         ],

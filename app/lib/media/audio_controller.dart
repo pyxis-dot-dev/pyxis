@@ -24,7 +24,8 @@ class PyxisAudioController extends ChangeNotifier {
   PyxisAudioController({
     required this.handle,
     this.onPlaybackActivity,
-  });
+    Random? random,
+  }) : _rng = random ?? Random();
 
   final PyxisHandle? handle;
   final VoidCallback? onPlaybackActivity;
@@ -35,17 +36,20 @@ class PyxisAudioController extends ChangeNotifier {
   int _opGen = 0;
   bool _streamProtocolAttached = false;
   bool _disposed = false;
-  final Random _rng = Random();
+  final Random _rng;
 
   List<FfiEntryInfo> _queue = const [];
+  List<int> _shuffleOrder = const [];
   int _currentIndex = -1;
   bool _isPlaying = false;
   bool _shuffle = false;
   AudioRepeatMode _repeatMode = AudioRepeatMode.off;
   double _speed = 1.0;
   double _volume = 100.0;
+  double _volumeBeforeMute = 100.0;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
+  bool _pastRestartThreshold = false;
   String? _errorMessage;
   DateTime _lastActivityPing = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -58,6 +62,7 @@ class PyxisAudioController extends ChangeNotifier {
   final List<StreamSubscription<dynamic>> _subs = [];
 
   List<FfiEntryInfo> get queue => List.unmodifiable(_queue);
+  List<int> get shuffleOrder => List.unmodifiable(_shuffleOrder);
   int get currentIndex => _currentIndex;
   FfiEntryInfo? get currentTrack =>
       (_currentIndex >= 0 && _currentIndex < _queue.length)
@@ -69,21 +74,55 @@ class PyxisAudioController extends ChangeNotifier {
   AudioRepeatMode get repeatMode => _repeatMode;
   double get speed => _speed;
   double get volume => _volume;
+  bool get isMuted => _volume <= 0.0;
   Duration get position => _position;
   Duration get duration => _duration;
   String? get errorMessage => _errorMessage;
   bool get usesInMemoryStream => _streamProtocolAttached;
 
+  List<int> get _playOrder {
+    if (_shuffle && _shuffleOrder.length == _queue.length) {
+      return _shuffleOrder;
+    }
+    return List<int>.generate(_queue.length, (i) => i);
+  }
+
+  void _rebuildShuffleOrder({int? anchorIndex}) {
+    if (_queue.isEmpty) {
+      _shuffleOrder = const [];
+      return;
+    }
+    final hasAnchor =
+        anchorIndex != null && anchorIndex >= 0 && anchorIndex < _queue.length;
+    final rest = <int>[
+      for (var i = 0; i < _queue.length; i++)
+        if (!hasAnchor || i != anchorIndex) i,
+    ];
+    for (var i = rest.length - 1; i > 0; i--) {
+      final j = _rng.nextInt(i + 1);
+      final tmp = rest[i];
+      rest[i] = rest[j];
+      rest[j] = tmp;
+    }
+    _shuffleOrder = hasAnchor ? [anchorIndex, ...rest] : rest;
+  }
+
   bool get hasNext {
     if (_queue.isEmpty) return false;
-    if (_repeatMode != AudioRepeatMode.off || _shuffle) return true;
-    return _currentIndex + 1 < _queue.length;
+    if (_queue.length <= 1 && _repeatMode == AudioRepeatMode.off) return false;
+    if (_repeatMode != AudioRepeatMode.off) return true;
+    final order = _playOrder;
+    final pos = order.indexOf(_currentIndex);
+    return pos >= 0 && pos + 1 < order.length;
   }
 
   bool get hasPrevious {
     if (_queue.isEmpty) return false;
     if (_repeatMode != AudioRepeatMode.off) return true;
-    return _currentIndex > 0 || _position.inSeconds >= 3;
+    if (_position.inSeconds >= 3) return true;
+    final order = _playOrder;
+    final pos = order.indexOf(_currentIndex);
+    return pos > 0;
   }
 
   Future<void> _ensureReady() {
@@ -121,6 +160,11 @@ class PyxisAudioController extends ChangeNotifier {
         if (_disposed) return;
         _position = pos;
         positionNotifier.value = pos;
+        final past = pos.inSeconds >= 3;
+        if (past != _pastRestartThreshold) {
+          _pastRestartThreshold = past;
+          notifyListeners();
+        }
         if (_isPlaying) {
           final now = DateTime.now();
           if (now.difference(_lastActivityPing) >= const Duration(seconds: 5)) {
@@ -223,6 +267,11 @@ class PyxisAudioController extends ChangeNotifier {
     if (_disposed || tracks.isEmpty) return;
     _queue = List<FfiEntryInfo>.from(tracks);
     final idx = startIndex.clamp(0, _queue.length - 1);
+    if (_shuffle) {
+      _rebuildShuffleOrder(anchorIndex: idx);
+    } else {
+      _shuffleOrder = const [];
+    }
     await playIndex(idx);
   }
 
@@ -257,6 +306,7 @@ class PyxisAudioController extends ChangeNotifier {
     _errorMessage = null;
     _position = Duration.zero;
     _duration = Duration.zero;
+    _pastRestartThreshold = false;
     positionNotifier.value = Duration.zero;
     final entry = _queue[index];
 
@@ -344,9 +394,15 @@ class PyxisAudioController extends ChangeNotifier {
               : position);
     _position = clamped;
     positionNotifier.value = clamped;
+    final past = clamped.inSeconds >= 3;
+    final thresholdFlipped = past != _pastRestartThreshold;
+    _pastRestartThreshold = past;
     if (handle == null) {
       notifyListeners();
       return;
+    }
+    if (thresholdFlipped) {
+      notifyListeners();
     }
     await _player?.seek(clamped);
   }
@@ -369,14 +425,34 @@ class PyxisAudioController extends ChangeNotifier {
   Future<void> setVolume(double volume) async {
     if (_disposed) return;
     _volume = volume.clamp(0.0, 100.0);
+    if (_volume > 0.0) {
+      _volumeBeforeMute = _volume;
+    }
     if (handle != null) {
       await _player?.setVolume(_volume);
     }
     notifyListeners();
   }
 
+  Future<void> toggleMute() async {
+    if (_disposed) return;
+    if (_volume > 0.0) {
+      _volumeBeforeMute = _volume;
+      await setVolume(0.0);
+    } else {
+      await setVolume(_volumeBeforeMute > 0.0 ? _volumeBeforeMute : 100.0);
+    }
+  }
+
   void toggleShuffle() {
     _shuffle = !_shuffle;
+    if (_shuffle) {
+      _rebuildShuffleOrder(
+        anchorIndex: _currentIndex >= 0 ? _currentIndex : null,
+      );
+    } else {
+      _shuffleOrder = const [];
+    }
     notifyListeners();
   }
 
@@ -391,19 +467,33 @@ class PyxisAudioController extends ChangeNotifier {
 
   Future<void> next() async {
     if (_disposed || _queue.isEmpty) return;
-    if (_shuffle && _queue.length > 1) {
-      var pick = _currentIndex;
-      while (pick == _currentIndex) {
-        pick = _rng.nextInt(_queue.length);
+    if (_queue.length <= 1) {
+      if (_repeatMode != AudioRepeatMode.off) {
+        await playIndex(0);
       }
-      await playIndex(pick);
       return;
     }
-    final nextIdx = _currentIndex + 1;
-    if (nextIdx < _queue.length) {
-      await playIndex(nextIdx);
-    } else if (_repeatMode == AudioRepeatMode.all) {
-      await playIndex(0);
+    final order = _playOrder;
+    final pos = order.indexOf(_currentIndex);
+    if (pos >= 0 && pos + 1 < order.length) {
+      await playIndex(order[pos + 1]);
+      return;
+    }
+    if (_repeatMode == AudioRepeatMode.all) {
+      if (_shuffle) {
+        final prev = _currentIndex;
+        _rebuildShuffleOrder();
+        if (_shuffleOrder.length > 1 && _shuffleOrder.first == prev) {
+          final tmp = _shuffleOrder[1];
+          _shuffleOrder[1] = _shuffleOrder[0];
+          _shuffleOrder[0] = tmp;
+        }
+        await playIndex(_shuffleOrder.first);
+      } else {
+        await playIndex(0);
+      }
+    } else if (_repeatMode == AudioRepeatMode.one) {
+      await playIndex(order.first);
     }
   }
 
@@ -413,13 +503,85 @@ class PyxisAudioController extends ChangeNotifier {
       await seek(Duration.zero);
       return;
     }
-    final prevIdx = _currentIndex - 1;
-    if (prevIdx >= 0) {
-      await playIndex(prevIdx);
+    final order = _playOrder;
+    final pos = order.indexOf(_currentIndex);
+    if (pos > 0) {
+      await playIndex(order[pos - 1]);
     } else if (_repeatMode == AudioRepeatMode.all) {
-      await playIndex(_queue.length - 1);
+      await playIndex(order.last);
     } else {
       await seek(Duration.zero);
+    }
+  }
+
+  /// Prunes deleted vault entries from the active queue and shuffle order.
+  /// If the currently playing track was deleted, playback stops cleanly.
+  Future<void> removeDeletedEntries(Set<String> ids) async {
+    if (_disposed || ids.isEmpty || _queue.isEmpty) return;
+    if (!_queue.any((e) => ids.contains(e.id))) return;
+
+    final activeId = currentTrack?.id;
+    final activeDeleted = activeId != null && ids.contains(activeId);
+
+    final newQueue = <FfiEntryInfo>[];
+    final oldToNew = <int, int>{};
+    for (var i = 0; i < _queue.length; i++) {
+      if (!ids.contains(_queue[i].id)) {
+        oldToNew[i] = newQueue.length;
+        newQueue.add(_queue[i]);
+      }
+    }
+
+    if (newQueue.isEmpty) {
+      await stopOnLock();
+      return;
+    }
+
+    _queue = newQueue;
+    if (_shuffle) {
+      final remapped = <int>[
+        for (final oldIdx in _shuffleOrder)
+          if (oldToNew.containsKey(oldIdx)) oldToNew[oldIdx]!,
+      ];
+      if (remapped.length == newQueue.length) {
+        _shuffleOrder = remapped;
+      } else {
+        _rebuildShuffleOrder(
+          anchorIndex: activeDeleted ? null : oldToNew[_currentIndex],
+        );
+      }
+    } else {
+      _shuffleOrder = const [];
+    }
+
+    if (activeDeleted) {
+      _opGen++;
+      _currentIndex = -1;
+      _isPlaying = false;
+      _position = Duration.zero;
+      _duration = Duration.zero;
+      _pastRestartThreshold = false;
+      _errorMessage = null;
+      positionNotifier.value = Duration.zero;
+      if (!_disposed) {
+        notifyListeners();
+      }
+      final player = _player;
+      if (player != null) {
+        await _enqueue(() async {
+          try {
+            await player.stop();
+          } catch (_) {}
+        });
+      }
+      return;
+    }
+
+    if (_currentIndex >= 0) {
+      _currentIndex = oldToNew[_currentIndex] ?? -1;
+    }
+    if (!_disposed) {
+      notifyListeners();
     }
   }
 
@@ -451,10 +613,12 @@ class PyxisAudioController extends ChangeNotifier {
   Future<void> stopOnLock() async {
     _opGen++;
     _queue = const [];
+    _shuffleOrder = const [];
     _currentIndex = -1;
     _isPlaying = false;
     _position = Duration.zero;
     _duration = Duration.zero;
+    _pastRestartThreshold = false;
     _errorMessage = null;
     positionNotifier.value = Duration.zero;
     if (!_disposed) {
