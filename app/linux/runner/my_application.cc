@@ -7,6 +7,8 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlMethodChannel* drop_channel;
+  gboolean dragging;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -14,6 +16,81 @@ G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
+}
+
+static gboolean on_drag_motion(GtkWidget* widget,
+                               GdkDragContext* context,
+                               gint x,
+                               gint y,
+                               guint time,
+                               gpointer user_data) {
+  (void)widget;
+  (void)context;
+  (void)x;
+  (void)y;
+  (void)time;
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (!self->dragging) {
+    self->dragging = TRUE;
+    if (self->drop_channel != nullptr) {
+      fl_method_channel_invoke_method(self->drop_channel, "hover", nullptr,
+                                      nullptr, nullptr, nullptr);
+    }
+  }
+  return FALSE;
+}
+
+static void on_drag_leave(GtkWidget* widget,
+                          GdkDragContext* context,
+                          guint time,
+                          gpointer user_data) {
+  (void)widget;
+  (void)context;
+  (void)time;
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->dragging) {
+    self->dragging = FALSE;
+    if (self->drop_channel != nullptr) {
+      fl_method_channel_invoke_method(self->drop_channel, "leave", nullptr,
+                                      nullptr, nullptr, nullptr);
+    }
+  }
+}
+
+static void on_drag_data_received(GtkWidget* widget,
+                                  GdkDragContext* context,
+                                  gint x,
+                                  gint y,
+                                  GtkSelectionData* selection_data,
+                                  guint info,
+                                  guint time,
+                                  gpointer user_data) {
+  (void)widget;
+  (void)x;
+  (void)y;
+  (void)info;
+  MyApplication* self = MY_APPLICATION(user_data);
+  self->dragging = FALSE;
+
+  gboolean success = FALSE;
+  gchar** uris = gtk_selection_data_get_uris(selection_data);
+  if (uris != nullptr) {
+    g_autoptr(FlValue) list = fl_value_new_list();
+    for (gchar** p = uris; *p != nullptr; ++p) {
+      g_autofree gchar* path = g_filename_from_uri(*p, nullptr, nullptr);
+      if (path != nullptr && path[0] != '\0') {
+        fl_value_append_take(list, fl_value_new_string(path));
+      }
+    }
+    g_strfreev(uris);
+
+    if (fl_value_get_length(list) > 0 && self->drop_channel != nullptr) {
+      fl_method_channel_invoke_method(self->drop_channel, "drop", list, nullptr,
+                                      nullptr, nullptr);
+      success = TRUE;
+    }
+  }
+  gtk_drag_finish(context, success, FALSE, time);
 }
 
 // Implements GApplication::activate.
@@ -55,6 +132,30 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+
+  FlEngine* engine = fl_view_get_engine(view);
+  FlBinaryMessenger* messenger = fl_engine_get_binary_messenger(engine);
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  g_clear_object(&self->drop_channel);
+  self->drop_channel = fl_method_channel_new(messenger, "dev.pyxis/drag_drop",
+                                             FL_METHOD_CODEC(codec));
+  self->dragging = FALSE;
+
+  // Connect drag signals before gtk_drag_dest_set so on_drag_motion runs
+  // before GTK's default motion handler (which returns TRUE and stops
+  // emission).
+  g_signal_connect(view, "drag-motion", G_CALLBACK(on_drag_motion), self);
+  g_signal_connect(view, "drag-leave", G_CALLBACK(on_drag_leave), self);
+  g_signal_connect(view, "drag-data-received",
+                   G_CALLBACK(on_drag_data_received), self);
+
+  static GtkTargetEntry kDropTargets[] = {
+      {const_cast<gchar*>("text/uri-list"), 0, 0},
+  };
+  gtk_drag_dest_set(GTK_WIDGET(view),
+                    static_cast<GtkDestDefaults>(GTK_DEST_DEFAULT_MOTION |
+                                                 GTK_DEST_DEFAULT_DROP),
+                    kDropTargets, G_N_ELEMENTS(kDropTargets), GDK_ACTION_COPY);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -101,6 +202,7 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+  g_clear_object(&self->drop_channel);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
@@ -114,7 +216,10 @@ static void my_application_class_init(MyApplicationClass* klass) {
   G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
 }
 
-static void my_application_init(MyApplication* self) {}
+static void my_application_init(MyApplication* self) {
+  self->drop_channel = nullptr;
+  self->dragging = FALSE;
+}
 
 MyApplication* my_application_new() {
   // Set the program name to the application ID, which helps various systems

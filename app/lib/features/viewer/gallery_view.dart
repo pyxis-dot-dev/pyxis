@@ -82,12 +82,15 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
   final GlobalKey _stackKey = GlobalKey();
   final Map<String, GlobalKey> _tileKeys = {};
   final ScrollController _scrollCtrl = ScrollController();
+  final Map<String, double> _scrollOffsets = {};
+  String _lastFolder = '';
 
   // Desktop mouse marquee drag state.
   Offset? _dragStart;
   Rect? _marqueeRect;
   Set<String> _marqueeBase = const {};
   bool _marqueeAdditive = false;
+  bool _marqueeJustEnded = false;
 
   // Multi-touch pinch-to-zoom density state (1..5 columns per row).
   final Map<int, Offset> _touchPointers = {};
@@ -100,7 +103,55 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
   bool get _isPinching => _touchPointers.length >= 2;
 
   @override
+  void initState() {
+    super.initState();
+    _lastFolder = widget.browser.currentFolder;
+    widget.browser.addListener(_onBrowserChanged);
+    _scrollCtrl.addListener(_onScroll);
+  }
+
+  @override
+  void didUpdateWidget(covariant VaultGalleryView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.browser != widget.browser) {
+      oldWidget.browser.removeListener(_onBrowserChanged);
+      widget.browser.addListener(_onBrowserChanged);
+    }
+    _syncFolderScroll();
+  }
+
+  void _onScroll() {
+    if (_scrollCtrl.hasClients) {
+      _scrollOffsets[_lastFolder] = _scrollCtrl.offset;
+    }
+  }
+
+  void _onBrowserChanged() {
+    _syncFolderScroll();
+  }
+
+  void _syncFolderScroll() {
+    final folder = widget.browser.currentFolder;
+    if (folder == _lastFolder) return;
+    if (_scrollCtrl.hasClients) {
+      _scrollOffsets[_lastFolder] = _scrollCtrl.offset;
+    }
+    _lastFolder = folder;
+    final target = _scrollOffsets[folder] ?? 0.0;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollCtrl.hasClients) return;
+      final clamped = target.clamp(
+        _scrollCtrl.position.minScrollExtent,
+        _scrollCtrl.position.maxScrollExtent,
+      );
+      _scrollCtrl.jumpTo(clamped);
+    });
+  }
+
+  @override
   void dispose() {
+    widget.browser.removeListener(_onBrowserChanged);
+    _scrollCtrl.removeListener(_onScroll);
     _badgeTimer?.cancel();
     _scrollCtrl.dispose();
     super.dispose();
@@ -122,8 +173,23 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
     });
   }
 
+  void _handleCanvasTap() {
+    if (_isPinching) return;
+    if (_marqueeJustEnded) {
+      _marqueeJustEnded = false;
+      return;
+    }
+    if (widget.browser.hasSelection) {
+      widget.browser.clearSelection();
+    }
+  }
+
   void _handleItemTap(BrowserItem item) {
     if (_isPinching) return;
+    if (_marqueeJustEnded) {
+      _marqueeJustEnded = false;
+      return;
+    }
     final keys = HardwareKeyboard.instance.logicalKeysPressed;
     final shift = keys.contains(LogicalKeyboardKey.shiftLeft) ||
         keys.contains(LogicalKeyboardKey.shiftRight);
@@ -244,6 +310,7 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
   }
 
   void _onPointerDown(PointerDownEvent event) {
+    _marqueeJustEnded = false;
     if (event.kind != PointerDeviceKind.mouse) {
       final wasPinching = _isPinching;
       _touchPointers[event.pointer] = event.localPosition;
@@ -345,8 +412,13 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
       return;
     }
     if (_dragStart != null || _marqueeRect != null) {
+      final hadMarquee = _marqueeRect != null;
       _dragStart = null;
-      if (_marqueeRect != null) {
+      if (hadMarquee) {
+        _marqueeJustEnded = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _marqueeJustEnded = false;
+        });
         setState(() => _marqueeRect = null);
       }
     }
@@ -391,6 +463,7 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
 
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
+      onTap: _handleCanvasTap,
       onSecondaryTapUp: (d) => _showCanvasMenu(d.globalPosition),
       child: Listener(
         onPointerDown: _onPointerDown,
@@ -505,8 +578,10 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
   Widget _buildListView(PyxisPalette p) {
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
+      onTap: _handleCanvasTap,
       onSecondaryTapUp: (d) => _showCanvasMenu(d.globalPosition),
       child: ListView.separated(
+        controller: _scrollCtrl,
         itemCount: widget.items.length,
         separatorBuilder: (_, _) => const Divider(height: 1),
         itemBuilder: (context, idx) {
