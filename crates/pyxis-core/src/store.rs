@@ -725,6 +725,7 @@ mod owner_only_permissions {
                 vault_id: [7u8; 16],
                 page_size: 1024,
                 page_count: 16,
+                layout: vault::Layout::SingleFile,
             },
         )
         .unwrap();

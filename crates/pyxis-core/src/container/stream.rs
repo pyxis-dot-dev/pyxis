@@ -18,8 +18,8 @@
 //! `Zeroizing` buffer in RAM.
 
 use super::{
-    Container, ContainerError, EntryKind, IndexEntry, IndexSize, KIND_DATA, PageRef, alloc_pages,
-    alloc_unique_id, bit_set, check_lock, data_room,
+    Container, ContainerError, Disk, EntryKind, IndexEntry, IndexSize, KIND_DATA, PageRef,
+    alloc_unique_id, bit_set, check_lock, data_room, give_back,
 };
 use crate::store::VaultLock;
 use crate::vault::{EntryId, clean_entry_path};
@@ -167,15 +167,15 @@ impl Container {
     pub fn stream_abort(&mut self, sid: StreamId) {
         if let Some(stream) = self.streams.open.remove(&sid.0) {
             self.release_pages(&stream.pages);
+            if let Disk::Packs(packs) = &mut self.disk {
+                packs.abort_stream(sid.0);
+            }
         }
     }
 
     fn release_pages(&mut self, pages: &[PageRef]) {
-        for page in pages {
-            if page.index < self.params.page_count {
-                bit_set(&mut self.free, page.index, true);
-            }
-        }
+        let pages: Vec<u32> = pages.iter().map(|page| page.index).collect();
+        give_back(&mut self.free, &pages);
     }
 
     /// The cleaned name, refused if it is taken (except by `replace`) or a
@@ -276,13 +276,18 @@ impl Container {
         self.reserve_size(lock, size, 1)?;
         self.check_file()?;
 
-        let page = alloc_pages(&mut self.free, self.params.page_count, 1, &self.pinned)?[0];
+        let mut free = std::mem::take(&mut self.free);
+        let taken = self.take_pages(&mut free, 1);
+        self.free = free;
+        let page = taken?[0];
         let stream = self.stream_mut(sid)?;
         let id = stream.id;
         let offset = stream.sealed;
         let mut buf = std::mem::take(&mut stream.buf);
         let len = buf.len() as u64;
+        self.swap_pack_draft(sid);
         let written = self.write_data_page(KIND_DATA, page, &id, offset, &buf);
+        self.swap_pack_draft(sid);
         // Wipe and keep the same allocation for the next page.
         buf.zeroize();
         let stream = self.stream_mut(sid)?;
@@ -296,9 +301,16 @@ impl Container {
                 Ok(())
             }
             Err(e) => {
-                bit_set(&mut self.free, page, true);
+                give_back(&mut self.free, &[page]);
                 Err(e)
             }
+        }
+    }
+
+    /// In a pack vault, a stream writes into packs of its own.
+    fn swap_pack_draft(&mut self, sid: StreamId) {
+        if let Disk::Packs(packs) = &mut self.disk {
+            packs.swap_stream(sid.0);
         }
     }
 
@@ -339,6 +351,7 @@ impl Container {
             pages: stream.pages.clone(),
             thumb_size: 0,
             thumb_pages: Vec::new(),
+            pages_id: None,
         });
         let mut next = self.next_index(entries, tags)?;
         // May grow (one commit of its own; this stream stays open and its
@@ -351,6 +364,9 @@ impl Container {
             .open
             .remove(&sid.0)
             .ok_or(ContainerError::NotFound)?;
+        if let Disk::Packs(packs) = &mut self.disk {
+            packs.finish_stream(sid.0);
+        }
         #[cfg(test)]
         let crash = std::mem::take(&mut self.stream_crash_at_commit)
             .then_some(super::CrashAt::BeforeSuperblock);

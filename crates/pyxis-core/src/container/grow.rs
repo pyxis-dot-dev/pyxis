@@ -8,13 +8,13 @@
 //! extra trailing bytes are ignored and overwritten on the next grow.
 
 use super::{
-    Container, ContainerError, CrashAt, EntryKind, GrowProgress, GrowProgressFn, IndexEntry,
+    Container, ContainerError, CrashAt, Disk, EntryKind, GrowProgress, GrowProgressFn, IndexEntry,
     IndexSize, LogicalIndex, MIN_PAGE_COUNT, Stamps, bit_set, check_lock, count_free,
     data_payload_bytes, encode_superblock, expected_file_len, free_map_len, pages_for_bytes,
     placeholder_pages, validate_create_params,
 };
 use crate::store::VaultLock;
-use crate::vault::{self, ContainerParams, new_entry_id};
+use crate::vault::{self, ContainerParams, Layout, new_entry_id};
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -108,6 +108,7 @@ pub fn page_count_for_contents(
             pages: placeholder_pages(n),
             thumb_size: item.thumb_size,
             thumb_pages: placeholder_pages(n_thumb),
+            pages_id: None,
         });
     }
     // As long as the stamps of files that were added one after the other.
@@ -116,6 +117,7 @@ pub fn page_count_for_contents(
         vault_id: [0u8; vault::ID_LEN],
         page_size,
         page_count: MIN_PAGE_COUNT,
+        layout: Layout::SingleFile,
     };
     let index = LogicalIndex::to_save(&params, preview, tags.clone(), stamps)?;
     let n_index = IndexSize::of(&index)?.pages(&params)?;
@@ -301,7 +303,8 @@ impl Container {
     }
 
     fn growth_plan_to(&self, proposed: u32) -> GrowthPlan {
-        let already = self.file.metadata().ok().map(|m| m.len());
+        let file = self.disk.file().ok();
+        let already = file.and_then(|f| f.metadata().ok()).map(|m| m.len());
         plan_for(
             &self.dir,
             self.params.page_size,
@@ -341,6 +344,9 @@ impl Container {
         &self,
         sizes: &[u64],
     ) -> Result<Option<GrowthPlan>, ContainerError> {
+        if let Disk::Packs(_) = self.disk {
+            return Ok(None);
+        }
         let room = data_payload_bytes(self.params.page_size);
         if room == 0 {
             return Err(ContainerError::InvalidInput("page size is too small"));
@@ -358,6 +364,7 @@ impl Container {
                 pages: placeholder_pages(n),
                 thumb_size: 0,
                 thumb_pages: Vec::new(),
+                pages_id: None,
             });
         }
         let next = self.next_index(preview, self.index.tags.clone())?;
@@ -407,6 +414,10 @@ impl Container {
         new_index_pages: u32,
         extra_free: u32,
     ) -> Result<(), ContainerError> {
+        if let Disk::Packs(_) = self.disk {
+            let bytes = u64::from(n_alloc) * u64::from(self.params.page_size);
+            return check_disk_space(&self.dir, bytes);
+        }
         let Some(plan) = self.growth_needed(n_alloc, new_index_pages, extra_free)? else {
             return Ok(());
         };
@@ -450,6 +461,11 @@ impl Container {
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
+        if let Disk::Packs(_) = self.disk {
+            return Err(ContainerError::InvalidInput(
+                "a vault for a synced folder grows by itself",
+            ));
+        }
         self.ensure_can_commit()?;
         if page_count < self.params.page_count {
             return Err(ContainerError::InvalidInput(
@@ -487,7 +503,7 @@ impl Container {
         )?;
 
         let new_len = expected_file_len(self.params.page_size, new_count);
-        let already = self.file.metadata()?.len();
+        let already = self.disk.file()?.metadata()?.len();
         let extra = new_len.saturating_sub(already);
         check_disk_space(&self.dir, extra)?;
 
@@ -509,7 +525,7 @@ impl Container {
         let key = &self.key;
         let params = self.params.clone();
         let page_size = self.params.page_size;
-        let file = &mut self.file;
+        let file = self.disk.file_mut()?;
         let (path, mark) = (&self.path, &self.mark);
         let writeback = &mut self.writeback;
         let progress = self.grow_progress.as_ref();
@@ -524,14 +540,15 @@ impl Container {
                     let n = batch_pages.min(new_count - page);
                     let mut buf = spare_rx.try_recv().unwrap_or_default();
                     buf.resize(n as usize * params.page_size as usize, 0);
-                    let sealed = super::seal_dummy_pages(key, &params, page, &mut buf).map(|rs| {
-                        SealedBatch {
-                            first: page,
-                            n,
-                            buf,
-                            rs,
-                        }
-                    });
+                    let sealed =
+                        super::seal_dummy_pages(key, &params, page, None, &mut buf).map(|rs| {
+                            SealedBatch {
+                                first: page,
+                                n,
+                                buf,
+                                rs,
+                            }
+                        });
                     let failed = sealed.is_err();
                     // The receiver is gone when the writer stopped early.
                     if tx.send(sealed).is_err() || failed {
@@ -551,13 +568,7 @@ impl Container {
                 let offset = super::data_offset(page_size, first);
                 let written = super::write_at(file, offset, &buf)
                     .and_then(|()| writeback.note(file, buf.len() as u64));
-                if let Err(e) = written {
-                    return Err(if is_disk_full(&e) {
-                        ContainerError::NoDiskSpace
-                    } else {
-                        e.into()
-                    });
-                }
+                written.map_err(write_error)?;
                 if let Some(f) = progress {
                     f(GrowProgress {
                         written: u64::from(first + n - old_count) * page_bytes,
@@ -570,13 +581,7 @@ impl Container {
             Ok(())
         })?;
         self.report_grow(total, total, true);
-        if let Err(e) = self.file.sync_all() {
-            return Err(if is_disk_full(&e) {
-                ContainerError::NoDiskSpace
-            } else {
-                e.into()
-            });
-        }
+        self.disk.file()?.sync_all().map_err(write_error)?;
 
         self.params = new_params;
         let result = self.commit_index(lock, next, new_free, n_index, Vec::new(), crash);
@@ -591,6 +596,15 @@ impl Container {
 
 fn bit_get_free(map: &[u8], i: u32) -> bool {
     super::bit_get(map, i)
+}
+
+/// What to say when writing failed.
+pub(super) fn write_error(e: std::io::Error) -> ContainerError {
+    if is_disk_full(&e) {
+        ContainerError::NoDiskSpace
+    } else {
+        e.into()
+    }
 }
 
 fn is_disk_full(e: &std::io::Error) -> bool {

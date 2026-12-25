@@ -47,16 +47,16 @@
 //! never touches the disk.
 
 use super::{
-    CONTAINER_FILE, Container, ContainerError, EntryKind, HEADER_FILE, IndexEntry, IndexSize,
+    CONTAINER_FILE, Container, ContainerError, Disk, EntryKind, HEADER_FILE, IndexEntry, IndexSize,
     KIND_DATA, KIND_THUMB, LogicalIndex, SuperblockHealth, bit_set, check_lock, count_free,
-    data_room, empty_index, encode_index, expected_file_len, free_map_len,
+    data_room, encode_index, expected_file_len, free_map_len,
 };
 use crate::rekey::{RekeyError, RekeyObserver, RekeyOptions, RekeyReport};
 use crate::store::{self, VaultLock};
-use crate::vault::{self, ContainerParams, VaultKey};
+use crate::vault::{self, ContainerParams, Layout, VaultKey};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Prepared new header, while a container rekey is in progress.
 pub const PENDING_HEADER: &str = "vault.pxh.rekey";
@@ -168,6 +168,12 @@ pub(crate) fn rekey_container(
     recover(dir, lock)?;
 
     let header = store::read_header(dir)?;
+    if header.container().layout != Layout::SingleFile {
+        return Err(ContainerError::InvalidInput(
+            "a vault for a synced folder cannot get a new encryption key yet",
+        )
+        .into());
+    }
     let keys = vault::rekey_header_with_keyfile(
         &header,
         password,
@@ -233,7 +239,7 @@ fn prepare_and_commit(
         return Err(RekeyError::SimulatedCrash);
     }
 
-    let mut dest = writer_for(dir.to_path_buf(), file, keys.new.duplicate(), &source);
+    let mut dest = writer_for(dir, file, keys.new.duplicate(), &source);
     write_rekeyed_pages(&mut source, &mut dest, observer, crash_at)?;
     if observer.should_stop() {
         drop(dest);
@@ -246,7 +252,7 @@ fn prepare_and_commit(
     header_file.write_all(&keys.new_header.to_bytes())?;
     header_file.sync_all()?;
     drop(header_file);
-    dest.file.sync_all()?;
+    dest.disk.file()?.sync_all()?;
     drop(dest);
     store::sync_dir(dir);
 
@@ -302,38 +308,10 @@ fn prepare_and_commit(
     Ok(RekeyReport { reencrypted })
 }
 
-fn writer_for(dir: PathBuf, file: File, key: VaultKey, source: &Container) -> Container {
-    let page_count = source.page_count();
-    let mut free = vec![0xffu8; free_map_len(page_count)];
-    for i in page_count..((free_map_len(page_count) as u32) * 8) {
-        bit_set(&mut free, i, false);
-    }
+fn writer_for(dir: &Path, file: File, key: VaultKey, source: &Container) -> Container {
     Container {
         path: dir.join(PENDING_CONTAINER),
-        dir,
-        file,
-        mark: Default::default(),
-        key,
-        params: source.params.clone(),
-        generation: 1,
-        slot_gen: [Some(1), Some(1)],
-        health: SuperblockHealth::Clean,
-        index: empty_index(),
-        writer: super::stamps::Writer::new(),
-        index_pages: Vec::new(),
-        free,
-        pinned: Default::default(),
-        auto_grow: false,
-        grow_progress: None,
-        writeback: Default::default(),
-        recheck: Default::default(),
-        streams: Default::default(),
-        #[cfg(test)]
-        written_r: Vec::new(),
-        #[cfg(test)]
-        batch_crash_at_commit: None,
-        #[cfg(test)]
-        stream_crash_at_commit: false,
+        ..Container::on(dir, Disk::File(file), key, source.params.clone())
     }
 }
 
@@ -478,7 +456,7 @@ fn write_rekeyed_pages(
             .map_err(RekeyError::from)?;
     }
     dest.health = SuperblockHealth::Clean;
-    dest.file.sync_all()?;
+    dest.disk.file()?.sync_all()?;
     Ok(())
 }
 

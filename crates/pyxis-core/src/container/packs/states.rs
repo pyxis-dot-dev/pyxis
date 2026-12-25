@@ -1,0 +1,418 @@
+//! Roots, and which states of a pack vault there are.
+//!
+//! Every save adds a root and none is ever changed, so a folder has many of
+//! them. A root **counts** if its index can be read. It has been **replaced**
+//! if another one that counts has seen its save (the change stamps say so).
+//! What is left are the current states: one, or several if devices saved
+//! without knowing of each other. The one with the greatest generation is
+//! opened.
+//!
+//! A file whose data has not arrived does not keep a root from counting. If
+//! it did, one lost pack would hide every later change of the vault for ever.
+
+use super::{
+    MAX_PACK_PAGES, PackId, Packs, ROOT_ENDING, ROOTS_DIR, RootId, file_name, list_files, table,
+};
+use crate::container::read::PageSource;
+use crate::container::stamps::{Dot, SeenWriter};
+use crate::container::{
+    Container, ContainerError, Disk, IndexReader, KIND_ROOT, LogicalIndex, MAX_INDEX_BYTES,
+    PackState, PageRef, decode_index, index_room, open_page, pages_for_bytes, payload_size,
+    read_at, seal_page,
+};
+use crate::vault::{ContainerParams, EntryId, VaultKey};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+/// Length of a root file, whatever the page size of the vault is.
+const ROOT_LEN: u32 = 4096;
+const ROOT_MAGIC: &[u8; 4] = b"PXRT";
+const ROOT_VERSION: u8 = 1;
+const MAX_EXTENTS: usize = 128;
+
+/// What a root file says: one save.
+#[derive(Clone)]
+pub(super) struct Root {
+    pub(super) id: RootId,
+    pub(super) generation: u64,
+    /// In seconds since 1970, by the clock of the device that saved it.
+    pub(super) saved_at: i64,
+    /// The stamp of this save. No other root has it.
+    pub(super) stamp: Dot,
+    pub(super) index_len: u32,
+    pub(super) index_pages: Vec<PageRef>,
+}
+
+/// Of the size of a root, for sealing and opening one.
+fn root_params(params: &ContainerParams) -> ContainerParams {
+    ContainerParams {
+        page_size: ROOT_LEN,
+        ..params.clone()
+    }
+}
+
+impl Root {
+    /// The file.
+    pub(super) fn seal(
+        &self,
+        key: &VaultKey,
+        params: &ContainerParams,
+    ) -> Result<Vec<u8>, ContainerError> {
+        let mut plain = Vec::with_capacity(ROOT_LEN as usize);
+        plain.extend_from_slice(ROOT_MAGIC);
+        plain.push(ROOT_VERSION);
+        plain.extend_from_slice(&params.vault_id);
+        plain.extend_from_slice(&self.generation.to_le_bytes());
+        plain.extend_from_slice(&self.saved_at.to_le_bytes());
+        plain.extend_from_slice(&self.stamp.writer);
+        plain.extend_from_slice(&self.stamp.count.to_le_bytes());
+        plain.extend_from_slice(&self.index_len.to_le_bytes());
+        let runs: Vec<&[PageRef]> = table::extents(&self.index_pages).collect();
+        plain.extend_from_slice(&(runs.len() as u32).to_le_bytes());
+        for run in &runs {
+            plain.extend_from_slice(&run[0].instance);
+            plain.extend_from_slice(&run[0].index.to_le_bytes());
+            plain.extend_from_slice(&(run.len() as u32).to_le_bytes());
+        }
+        if runs.len() > MAX_EXTENTS {
+            return Err(ContainerError::InvalidInput(
+                "the directory of this vault is too large",
+            ));
+        }
+        plain.resize(payload_size(ROOT_LEN) as usize, 0);
+        let params = root_params(params);
+        seal_page(key, &params, KIND_ROOT, 0, &self.id, &plain, &mut None)
+    }
+
+    fn open(
+        id: RootId,
+        key: &VaultKey,
+        params: &ContainerParams,
+        envelope: &[u8],
+    ) -> Result<Root, ContainerError> {
+        const SHORT: ContainerError = ContainerError::Damaged("a root is damaged");
+        let plain = open_page(key, &root_params(params), KIND_ROOT, 0, &id, envelope)?;
+        let mut r = IndexReader {
+            data: &plain,
+            pos: 0,
+        };
+        if r.take(4)? != ROOT_MAGIC {
+            return Err(SHORT);
+        }
+        match r.take(1)?[0] {
+            ROOT_VERSION => {}
+            v if v > ROOT_VERSION => return Err(ContainerError::UnsupportedFormat("root")),
+            _ => return Err(SHORT),
+        }
+        if r.take(16)? != params.vault_id {
+            return Err(ContainerError::Damaged("a root belongs to another vault"));
+        }
+        let generation = u64::from_le_bytes(r.take_array()?);
+        let saved_at = i64::from_le_bytes(r.take_array()?);
+        let stamp = Dot {
+            writer: r.take_array()?,
+            count: r.u32()?,
+        };
+        let index_len = r.u32()?;
+        let n_extents = r.u32()? as usize;
+        if stamp.count == 0
+            || index_len as usize > MAX_INDEX_BYTES
+            || !(1..=MAX_EXTENTS).contains(&n_extents)
+        {
+            return Err(SHORT);
+        }
+        let mut index_pages = Vec::new();
+        for _ in 0..n_extents {
+            let instance = r.take_array()?;
+            let (first, count) = (r.u32()?, r.u32()?);
+            let end = first.saturating_add(count);
+            if count == 0 || end > MAX_PACK_PAGES {
+                return Err(SHORT);
+            }
+            index_pages.extend((first..end).map(|index| PageRef { index, instance }));
+        }
+        let room = index_room(params.page_size) as u32;
+        if pages_for_bytes(room, u64::from(index_len))? as usize != index_pages.len()
+            || plain[r.pos..].iter().any(|byte| *byte != 0)
+        {
+            return Err(SHORT);
+        }
+        Ok(Root {
+            id,
+            generation,
+            saved_at,
+            stamp,
+            index_len,
+            index_pages,
+        })
+    }
+
+    /// Which of the current states is opened: the greatest.
+    fn rank(&self) -> (u64, Dot) {
+        (self.generation, self.stamp)
+    }
+
+    /// Whether a state with these writers has seen this save.
+    pub(super) fn is_replaced_by(&self, writers: &[SeenWriter]) -> bool {
+        writers
+            .iter()
+            .any(|w| w.id == self.stamp.writer && self.stamp.count <= w.last)
+    }
+
+    pub(super) fn read_index(
+        &self,
+        disk: &Disk,
+        key: &VaultKey,
+        params: &ContainerParams,
+    ) -> Result<LogicalIndex, ContainerError> {
+        let pages = PageSource { disk, key, params };
+        let blob = pages.index_blob(&self.index_pages)?;
+        if blob.len() != self.index_len as usize {
+            return Err(ContainerError::Damaged("an index has the wrong length"));
+        }
+        let index = decode_index(params, self.generation, &self.index_pages, &blob)?;
+        let is_last = (index.stamps.writers.iter())
+            .any(|w| w.id == self.stamp.writer && w.last == self.stamp.count);
+        if !is_last {
+            return Err(ContainerError::Damaged("a root has the wrong stamp"));
+        }
+        Ok(index)
+    }
+}
+
+/// A state of the vault that can be opened.
+pub(crate) struct State {
+    pub(super) root: Root,
+    pub(crate) index: LogicalIndex,
+}
+
+impl State {
+    /// The state with this root, whether another one has replaced it or not.
+    pub(crate) fn read(
+        disk: &Disk,
+        id: RootId,
+        key: &VaultKey,
+        params: &ContainerParams,
+    ) -> Result<State, ContainerError> {
+        let root = disk.packs()?.read_root(id, key, params)?;
+        let index = root.read_index(disk, key, params)?;
+        Ok(State { root, index })
+    }
+
+    pub(crate) fn id(&self) -> RootId {
+        self.root.id
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.root.generation
+    }
+}
+
+pub(crate) struct States {
+    /// Those that no other one has replaced, the one to open first.
+    pub(crate) current: Vec<State>,
+    /// How many roots cannot be read: they are not completely here yet, or
+    /// they are damaged.
+    pub(crate) unread: usize,
+}
+
+/// Reads which states the vault has. `disk` must be packs.
+pub(crate) fn read_states(
+    disk: &Disk,
+    key: &VaultKey,
+    params: &ContainerParams,
+) -> Result<States, ContainerError> {
+    let packs = disk.packs()?;
+    let mut states = States {
+        current: Vec::new(),
+        unread: 0,
+    };
+    let mut roots = Vec::new();
+    for (id, len) in list_files(&packs.dir.join(ROOTS_DIR), ROOT_ENDING)? {
+        let root = if len == u64::from(ROOT_LEN) {
+            packs.read_root(id, key, params)
+        } else {
+            Err(ContainerError::NotHere)
+        };
+        match root {
+            Ok(root) => roots.push(root),
+            Err(e @ ContainerError::UnsupportedFormat(_)) => return Err(e),
+            Err(_) => states.unread += 1,
+        }
+    }
+    // A state always has a greater generation than those it replaced.
+    roots.sort_by_key(|root| std::cmp::Reverse(root.rank()));
+    for root in roots {
+        let is_replaced = (states.current.iter())
+            .any(|newer: &State| root.is_replaced_by(&newer.index.stamps.writers));
+        if is_replaced {
+            continue;
+        }
+        match root.read_index(disk, key, params) {
+            Ok(index) => states.current.push(State { root, index }),
+            Err(e @ ContainerError::UnsupportedFormat(_)) => return Err(e),
+            Err(_) => states.unread += 1,
+        }
+    }
+    Ok(states)
+}
+
+impl Packs {
+    fn read_root(
+        &self,
+        id: RootId,
+        key: &VaultKey,
+        params: &ContainerParams,
+    ) -> Result<Root, ContainerError> {
+        let file = File::open(self.root_path(&id))?;
+        Root::open(id, key, params, &read_at(&file, 0, ROOT_LEN)?)
+    }
+
+    /// One of the other current states.
+    pub(crate) fn read_other(
+        disk: &Disk,
+        nth: usize,
+        key: &VaultKey,
+        params: &ContainerParams,
+    ) -> Result<State, ContainerError> {
+        let packs = disk.packs()?;
+        let root = packs.others.get(nth).ok_or(ContainerError::NotFound)?;
+        Ok(State {
+            root: root.clone(),
+            index: root.read_index(disk, key, params)?,
+        })
+    }
+}
+
+/// How much of a pack vault has arrived in this folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncState {
+    /// Saves that cannot be read yet. They may hold newer changes.
+    pub unread: usize,
+    /// Other current states of the vault, to be merged into the open one.
+    pub others: usize,
+    /// Files whose data is still being synced, or lost.
+    pub missing: Vec<EntryId>,
+}
+
+/// A current state of the vault that is not the open one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherState {
+    /// Its root.
+    pub file: PathBuf,
+    /// In seconds since 1970, by the clock of the device that saved it.
+    pub saved_at: i64,
+}
+
+impl SyncState {
+    pub fn is_complete(&self) -> bool {
+        self.unread == 0 && self.others == 0 && self.missing.is_empty()
+    }
+}
+
+impl Container {
+    /// Opens the newest state of a pack vault that can be read.
+    pub(in crate::container) fn open_packs(
+        dir: &Path,
+        params: ContainerParams,
+        key: VaultKey,
+    ) -> Result<Container, ContainerError> {
+        let mut disk = Disk::Packs(Packs::new(dir));
+        let mut states = read_states(&disk, &key, &params)?;
+        if states.current.is_empty() {
+            return Err(ContainerError::NotSynced);
+        }
+        let State { root, mut index } = states.current.remove(0);
+        index.stamps.forget_old_writers();
+        let packs = disk.packs_mut()?;
+        packs.root = root.id;
+        packs.others = states.current.into_iter().map(|other| other.root).collect();
+        packs.unread = states.unread;
+        Ok(Container {
+            generation: root.generation,
+            index,
+            index_pages: root.index_pages,
+            ..Container::on(dir, disk, key, params)
+        })
+    }
+
+    /// The other current states of a pack vault, by the number that
+    /// [`OtherCopy::open_state`](crate::container::OtherCopy::open_state)
+    /// takes.
+    pub fn other_states(&self) -> Vec<OtherState> {
+        let Disk::Packs(packs) = &self.disk else {
+            return Vec::new();
+        };
+        (packs.others.iter())
+            .map(|root| OtherState {
+                file: packs.root_path(&root.id),
+                saved_at: root.saved_at,
+            })
+            .collect()
+    }
+
+    /// What the sync app still has to bring, as far as this vault can tell.
+    /// `None` if it is not one of packs. Which roots there are is from when
+    /// the vault was opened, and which packs there are from now.
+    pub fn sync_state(&self) -> Result<Option<SyncState>, ContainerError> {
+        let Disk::Packs(packs) = &self.disk else {
+            return Ok(None);
+        };
+        Ok(Some(SyncState {
+            unread: packs.unread,
+            others: packs.others.len(),
+            missing: packs.missing(self.params.page_size, &self.index)?,
+        }))
+    }
+}
+
+impl Packs {
+    /// The files that cannot be read completely, because a pack is not here.
+    pub(crate) fn missing(&self, page_size: u32, index: &LogicalIndex) -> io::Result<Vec<EntryId>> {
+        let here: HashMap<_, _> = self.list_packs(page_size)?.into_iter().collect();
+        let missing: HashSet<_> = (index.packs.list.iter())
+            .filter(|p| p.state == PackState::InUse && here.get(&p.id) != Some(&p.pages))
+            .map(|p| p.id)
+            .collect();
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let is_missing = |page: &PageRef| missing.contains(&page.instance);
+        Ok((index.entries.iter())
+            .filter(|e| e.pages.iter().any(is_missing))
+            .map(|e| e.id)
+            .collect())
+    }
+
+    /// [`ContainerError::NotHere`] unless the packs of all these pages are
+    /// completely here.
+    pub(crate) fn check_here(
+        &self,
+        page_size: u32,
+        index: &LogicalIndex,
+        pages: &[PageRef],
+    ) -> Result<(), ContainerError> {
+        let needed: HashSet<PackId> = pages.iter().map(|p| p.instance).collect();
+        for pack in index.packs.list.iter().filter(|p| needed.contains(&p.id)) {
+            let len = u64::from(pack.pages) * u64::from(page_size);
+            match fs::symlink_metadata(self.pack_path(&pack.id)) {
+                Ok(meta) if meta.is_file() && meta.len() == len => {}
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => return Err(ContainerError::NotHere),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_root(
+        &self,
+        root: &Root,
+        key: &VaultKey,
+        params: &ContainerParams,
+    ) -> Result<(), ContainerError> {
+        let bytes = root.seal(key, params)?;
+        self.write_new(ROOTS_DIR, &file_name(&root.id, ROOT_ENDING), &bytes)
+    }
+}

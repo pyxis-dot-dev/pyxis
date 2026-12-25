@@ -1,23 +1,65 @@
 //! Reading what files contain from the pages of a container.
 
 use super::{
-    ContainerError, IndexEntry, KIND_DATA, KIND_THUMB, PageRef, data_offset, data_room, open_page,
-    read_at,
+    ContainerError, Disk, IndexEntry, KIND_DATA, KIND_INDEX, KIND_THUMB, MAX_INDEX_BYTES, PageRef,
+    data_room, open_page,
 };
 use crate::vault::{ContainerParams, EntryId, VaultKey};
-use std::fs::File;
 use std::io::{self, Read};
 use zeroize::Zeroizing;
 
-/// An open container file and what is needed to decrypt its pages.
+/// The open files of a container and what is needed to decrypt its pages.
 #[derive(Clone, Copy)]
 pub(crate) struct PageSource<'a> {
-    pub(crate) file: &'a File,
+    pub(crate) disk: &'a Disk,
     pub(crate) key: &'a VaultKey,
     pub(crate) params: &'a ContainerParams,
 }
 
 impl<'a> PageSource<'a> {
+    fn open(&self, page: &PageRef, kind: u8) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
+        let env = self.disk.read_page(self.params.page_size, page)?;
+        let (loc, instance) = (page.index, &page.instance);
+        open_page(self.key, self.params, kind, loc, instance, &env)
+    }
+
+    /// The bytes of the index on these pages.
+    pub(crate) fn index_blob(
+        &self,
+        pages: &[PageRef],
+    ) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
+        let mut blob = Zeroizing::new(Vec::new());
+        for (want_seq, page) in pages.iter().enumerate() {
+            let plain = self.open(page, KIND_INDEX)?;
+            if plain.len() < 9 || plain[0] != KIND_INDEX {
+                return Err(ContainerError::Damaged("index page has the wrong kind"));
+            }
+            // The length check above pins these fields; map_err keeps any
+            // (unreachable) conversion failure an error, not a panic.
+            let seq = u32::from_le_bytes(
+                plain[1..5]
+                    .try_into()
+                    .map_err(|_| ContainerError::Damaged("index page is truncated"))?,
+            ) as usize;
+            if seq != want_seq {
+                return Err(ContainerError::Damaged("index pages are out of order"));
+            }
+            let n = u32::from_le_bytes(
+                plain[5..9]
+                    .try_into()
+                    .map_err(|_| ContainerError::Damaged("index page is truncated"))?,
+            ) as usize;
+            if 9 + n > plain.len() {
+                return Err(ContainerError::Damaged("index page length is out of range"));
+            }
+            blob.extend_from_slice(&plain[9..9 + n]);
+            if blob.len() > MAX_INDEX_BYTES {
+                return Err(ContainerError::Damaged("index is larger than allowed"));
+            }
+        }
+        Ok(blob)
+    }
+
     /// A data or thumbnail page: the entry it was written for, where in the
     /// file its bytes belong, and the bytes.
     pub(crate) fn page(
@@ -25,16 +67,7 @@ impl<'a> PageSource<'a> {
         pref: &PageRef,
         kind: u8,
     ) -> Result<(EntryId, u64, Zeroizing<Vec<u8>>), ContainerError> {
-        let page_size = self.params.page_size;
-        let env = read_at(self.file, data_offset(page_size, pref.index), page_size)?;
-        let plain = open_page(
-            self.key,
-            self.params,
-            kind,
-            pref.index,
-            &pref.instance,
-            &env,
-        )?;
+        let plain = self.open(pref, kind)?;
         if plain.len() < 29 || plain[0] != kind {
             return Err(ContainerError::Damaged("data page has the wrong kind"));
         }
@@ -71,7 +104,7 @@ impl<'a> PageSource<'a> {
         let mut out = Zeroizing::new(Vec::with_capacity(size as usize));
         for (i, pref) in entry.thumb_pages.iter().enumerate() {
             let (id, offset, chunk) = self.page(pref, KIND_THUMB)?;
-            if id != entry.id {
+            if id != *entry.pages_id() {
                 return Err(ContainerError::Damaged(
                     "thumbnail page belongs to another file",
                 ));
@@ -134,7 +167,7 @@ impl PageReader<'_> {
         };
         let room = data_room(self.source.params.page_size) as u64;
         let (id, offset, chunk) = self.source.page(pref, KIND_DATA)?;
-        if id != self.entry.id {
+        if id != *self.entry.pages_id() {
             return Err(ContainerError::Damaged("data page belongs to another file"));
         }
         if offset != self.page as u64 * room {

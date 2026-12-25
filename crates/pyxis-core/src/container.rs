@@ -32,10 +32,12 @@
 use crate::cipher::{FILE_RANDOM_LEN, derive_record_key, open_once, seal_once_in_place};
 use crate::store::{self, CONTAINER_FILE, HEADER_FILE, VaultLock};
 use crate::vault::{
-    self, ContainerParams, EntryId, Header, VaultError, VaultKey, clean_entry_path,
+    self, ContainerParams, EntryId, Header, Layout, VaultError, VaultKey, clean_entry_path,
 };
 use crate::{KdfParams, TAG_LEN, new_password_ok};
 use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
+pub(crate) use packs::PACK_PAGE_COUNT;
+use packs::{PackState, PackTable, Packs};
 use read::PageSource;
 use stamps::Stamps;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -52,6 +54,7 @@ mod guard;
 mod guard_tests;
 mod merge;
 mod mutate;
+pub(crate) mod packs;
 mod plan;
 mod read;
 mod recover;
@@ -73,6 +76,9 @@ pub use merge::{
     find_copies,
 };
 pub use mutate::{ContainerChanges, ContainerOutcome};
+pub use packs::{
+    MAX_PACK_PAGE_SIZE, OtherState, PACKS_DIR, PackFile, ROOTS_DIR, SyncState, pack_files,
+};
 pub use plan::{
     ContainerConflict, ContainerConflictKind, ContainerSource, Planned, available_name,
     find_conflicts, find_source, is_implicit_folder, plan_into, plan_relocate, plan_rename,
@@ -106,6 +112,9 @@ const SUPER_VERSION: u8 = 1;
 /// [`INDEX_VERSION_V2`]; they still open, and the next copy-on-write
 /// commit rewrites the index at this version.
 const INDEX_VERSION: u8 = 3;
+/// The index of a pack vault. It lists the packs, and entries refer to runs
+/// of pages in them. Else it is like [`INDEX_VERSION`].
+const PACK_INDEX_VERSION: u8 = 4;
 /// First index layout: entries only, no tags table.
 const INDEX_VERSION_V1: u8 = 1;
 /// Second layout: entries, then the raw tags table.
@@ -117,6 +126,10 @@ const INDEX_CRITICAL: u16 = 0x8000;
 const INDEX_SECTION_TAGS: u16 = 1;
 /// Index section: the change stamps (see `container/stamps.rs`).
 const INDEX_SECTION_STAMPS: u16 = 2;
+/// Entry field: the id its pages were written for, if that is another one.
+/// Only in a pack vault, where a merge gives a version a new id without
+/// writing it again.
+const ENTRY_FIELD_PAGES_ID: u16 = INDEX_CRITICAL | 1;
 /// Type and length in front of a TLV value.
 const TLV_HEADER_LEN: usize = 2 + 4;
 /// An entry record without its name and page references: length(4) + id(16)
@@ -131,6 +144,7 @@ const KIND_DATA: u8 = 1;
 const KIND_INDEX: u8 = 2;
 const KIND_THUMB: u8 = 3;
 const KIND_SUPER: u8 = 4;
+const KIND_ROOT: u8 = 5;
 
 const ENVELOPE: u32 = (FILE_RANDOM_LEN + TAG_LEN) as u32;
 
@@ -204,6 +218,12 @@ pub enum ContainerError {
     /// Another program replaced `vault.pxh` while we were about to; ours was
     /// not written.
     HeaderChanged,
+    /// In a pack vault: the data of this file is not in the folder. It is
+    /// still being synced, or it was lost.
+    NotHere,
+    /// A pack vault without any state that can be read. Its files are still
+    /// being synced, or were lost.
+    NotSynced,
 }
 
 impl fmt::Display for ContainerError {
@@ -245,11 +265,19 @@ impl fmt::Display for ContainerError {
             ),
             ContainerError::ChangedOnDisk => write!(
                 f,
-                "another program replaced or changed vault.pxc while it was open here"
+                "another program replaced or changed the vault while it was open here"
             ),
             ContainerError::HeaderChanged => {
                 write!(f, "{}", store::StoreError::HeaderChanged)
             }
+            ContainerError::NotHere => write!(
+                f,
+                "the data of this file is not here: it is still being synced, or it was lost"
+            ),
+            ContainerError::NotSynced => write!(
+                f,
+                "no saved state of this vault can be read: its files are still being synced, or were lost"
+            ),
         }
     }
 }
@@ -335,10 +363,12 @@ pub(crate) struct IndexEntry {
     pub(crate) pages: Vec<PageRef>,
     pub(crate) thumb_size: u32,
     pub(crate) thumb_pages: Vec<PageRef>,
+    /// The id its pages were written for, if it is not `id`.
+    pub(crate) pages_id: Option<EntryId>,
 }
 
 impl IndexEntry {
-    /// The numbers of its data and thumbnail pages.
+    /// The numbers of its data and thumbnail pages in `vault.pxc`.
     fn all_pages(&self) -> Vec<u32> {
         self.pages
             .iter()
@@ -346,6 +376,19 @@ impl IndexEntry {
             .map(|p| p.index)
             .collect()
     }
+
+    /// The id that is in its pages.
+    pub(crate) fn pages_id(&self) -> &EntryId {
+        self.pages_id.as_ref().unwrap_or(&self.id)
+    }
+}
+
+impl PageRef {
+    /// Stands for a page that is not written yet.
+    const NONE: PageRef = PageRef {
+        index: 0,
+        instance: [0; 16],
+    };
 }
 
 impl Drop for IndexEntry {
@@ -357,8 +400,8 @@ impl Drop for IndexEntry {
 
 #[derive(Clone)]
 pub(crate) struct LogicalIndex {
-    /// Version last loaded from disk (1, 2 or 3). The next commit always
-    /// writes [`INDEX_VERSION`].
+    /// Version last loaded from disk. The next commit always writes the one
+    /// for the layout of the vault ([`index_version`]).
     pub(crate) version: u8,
     pub(crate) entries: Vec<IndexEntry>,
     /// Maps entry id to its position in `entries` for O(1) lookups.
@@ -368,6 +411,9 @@ pub(crate) struct LogicalIndex {
     /// `stamps` as they will be saved, in an index that is about to be.
     /// `None` if this save leaves them out, and always in the live index.
     stamps_section: Option<Zeroizing<Vec<u8>>>,
+    /// The packs of a pack vault. In an index that is about to be saved, only
+    /// those that a merge adds: saving works out the rest.
+    pub(crate) packs: PackTable,
 }
 
 impl LogicalIndex {
@@ -380,6 +426,7 @@ impl LogicalIndex {
             tags,
             stamps,
             stamps_section: None,
+            packs: PackTable::default(),
         }
     }
 
@@ -393,7 +440,8 @@ impl LogicalIndex {
         tags: crate::tags::Tags,
         stamps: Stamps,
     ) -> Result<LogicalIndex, ContainerError> {
-        let mut index = LogicalIndex::new(INDEX_VERSION, entries, tags, stamps);
+        let version = index_version(params.layout);
+        let mut index = LogicalIndex::new(version, entries, tags, stamps);
         index.stamps_section = index.stamps.encode(&index.entries, &index.tags);
         if !IndexSize::of(&index)?.keeps_stamps(params) {
             index.stamps_section = None;
@@ -412,6 +460,14 @@ impl LogicalIndex {
     }
 }
 
+/// The index version we write.
+fn index_version(layout: Layout) -> u8 {
+    match layout {
+        Layout::SingleFile => INDEX_VERSION,
+        Layout::Packs { .. } => PACK_INDEX_VERSION,
+    }
+}
+
 fn empty_index() -> LogicalIndex {
     LogicalIndex::new(
         INDEX_VERSION_V1,
@@ -421,14 +477,62 @@ fn empty_index() -> LogicalIndex {
     )
 }
 
+/// Where the pages of a container are.
+pub(crate) enum Disk {
+    /// `vault.pxc`.
+    File(File),
+    /// Many files (see `packs.rs`).
+    Packs(Box<Packs>),
+}
+
+impl Disk {
+    /// `vault.pxc`, for what only that layout does.
+    fn file(&self) -> Result<&File, ContainerError> {
+        match self {
+            Disk::File(file) => Ok(file),
+            Disk::Packs(_) => Err(NO_SINGLE_FILE),
+        }
+    }
+
+    fn file_mut(&mut self) -> Result<&mut File, ContainerError> {
+        match self {
+            Disk::File(file) => Ok(file),
+            Disk::Packs(_) => Err(NO_SINGLE_FILE),
+        }
+    }
+
+    /// A second handle, for reading.
+    fn reader(&self) -> Result<Disk, ContainerError> {
+        Ok(match self {
+            Disk::File(file) => Disk::File(file.try_clone()?),
+            Disk::Packs(packs) => Disk::Packs(packs.reader()),
+        })
+    }
+
+    /// The envelope of a page.
+    fn read_page(&self, page_size: u32, page: &PageRef) -> Result<Vec<u8>, ContainerError> {
+        match self {
+            Disk::File(file) => Ok(read_at(
+                file,
+                data_offset(page_size, page.index),
+                page_size,
+            )?),
+            Disk::Packs(packs) => packs.read_page(page_size, page),
+        }
+    }
+}
+
+const NO_SINGLE_FILE: ContainerError =
+    ContainerError::InvalidInput("internal: a pack vault has no vault.pxc");
+
 /// An unlocked container. The caller must keep the `VaultLock` they opened
 /// it with for as long as they write (and until they drop this).
 pub struct Container {
     dir: PathBuf,
-    /// Where `file` was opened: `vault.pxc` in `dir`, except while a new
-    /// container is staged under a temporary name.
+    /// Where `vault.pxc` was opened: in `dir`, except while a new container
+    /// is staged under a temporary name.
     path: PathBuf,
-    file: File,
+    disk: Disk,
     /// The commit `vault.pxc` must still be at when we write to it.
     mark: guard::DiskMark,
     key: VaultKey,
@@ -607,6 +711,16 @@ pub(crate) fn count_free(map: &[u8], page_count: u32) -> u32 {
     (0..page_count).filter(|&i| bit_get(map, i)).count() as u32
 }
 
+/// Marks pages as free again that were not written after all. In a pack vault
+/// there is no map and nothing to do.
+fn give_back(map: &mut [u8], pages: &[u32]) {
+    for page in pages {
+        if (*page as usize) / 8 < map.len() {
+            bit_set(map, *page, true);
+        }
+    }
+}
+
 fn alloc_pages(
     map: &mut [u8],
     page_count: u32,
@@ -717,12 +831,14 @@ fn seal_page_into(
 
 /// Fills `buf` (a whole number of pages) with dummy pages for the
 /// consecutive page numbers starting at `first`, on several threads.
-/// Each page gets its own fresh `R` and instance, exactly as
+/// Each page gets its own fresh `R`, and unless there is an `instance` for
+/// all of them (they go into a pack) its own fresh one, exactly as
 /// [`Container::write_dummy`] would. Returns the `R`s in page order.
 fn seal_dummy_pages(
     key: &VaultKey,
     params: &ContainerParams,
     first: u32,
+    instance: Option<&[u8; 16]>,
     buf: &mut [u8],
 ) -> Result<Vec<[u8; FILE_RANDOM_LEN]>, ContainerError> {
     let page_size = params.page_size as usize;
@@ -742,7 +858,7 @@ fn seal_dummy_pages(
                 .ok_or(ContainerError::InvalidInput(
                     "internal: page number overflow",
                 ))?;
-            let instance = fresh_id();
+            let instance = instance.copied().unwrap_or_else(fresh_id);
             rs.push(seal_page_into(
                 key, params, KIND_DUMMY, loc, &instance, plain, out,
             )?);
@@ -1055,40 +1171,89 @@ fn encode_index(
     if entries.len() > MAX_ENTRIES as usize {
         return Err(TOO_MANY_FILES);
     }
-    let mut body = Vec::new();
-    body.extend_from_slice(INDEX_MAGIC);
-    body.push(version);
-    body.extend_from_slice(&params.vault_id);
-    body.extend_from_slice(&generation.to_le_bytes());
-    body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for e in entries {
-        if version >= INDEX_VERSION {
-            // Record: length (u32), fixed fields, then TLV fields (none yet).
-            let mut rec = Vec::new();
-            encode_entry_fixed(e, &mut rec)?;
-            body.extend_from_slice(&(rec.len() as u32).to_le_bytes());
-            body.extend_from_slice(&rec);
-        } else {
-            encode_entry_fixed(e, &mut body)?;
-        }
-    }
+    let mut body = encode_index_head(params, version, generation);
     if version >= INDEX_VERSION {
-        let mut section = |kind: u16, value: &[u8]| {
-            body.extend_from_slice(&kind.to_le_bytes());
-            body.extend_from_slice(&(value.len() as u32).to_le_bytes());
-            body.extend_from_slice(value);
-        };
-        section(INDEX_SECTION_TAGS, &index.tags.encode_plain()?);
-        if let Some(stamps) = &index.stamps_section {
-            section(INDEX_SECTION_STAMPS, stamps);
+        encode_index_body(index, PageLists::Pages, &mut body)?;
+    } else {
+        body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for e in entries {
+            encode_entry_fixed(e, PageLists::Pages, &mut body)?;
         }
-    } else if version == INDEX_VERSION_V2 {
-        body.extend_from_slice(&index.tags.encode_plain()?);
+        if version == INDEX_VERSION_V2 {
+            body.extend_from_slice(&index.tags.encode_plain()?);
+        }
     }
     if body.len() > MAX_INDEX_BYTES {
         return Err(DIRECTORY_TOO_LARGE);
     }
     Ok(body)
+}
+
+fn encode_index_head(params: &ContainerParams, version: u8, generation: u64) -> Vec<u8> {
+    let mut head = Vec::new();
+    head.extend_from_slice(INDEX_MAGIC);
+    head.push(version);
+    head.extend_from_slice(&params.vault_id);
+    head.extend_from_slice(&generation.to_le_bytes());
+    head
+}
+
+/// The entries and the sections, as they are since [`INDEX_VERSION`].
+fn encode_index_body(
+    index: &LogicalIndex,
+    lists: PageLists<'_>,
+    body: &mut Vec<u8>,
+) -> Result<(), ContainerError> {
+    if index.entries.len() > MAX_ENTRIES as usize {
+        return Err(TOO_MANY_FILES);
+    }
+    body.extend_from_slice(&(index.entries.len() as u32).to_le_bytes());
+    for e in &index.entries {
+        // Record: length (u32), fixed fields, then TLV fields.
+        let mut rec = Vec::new();
+        encode_entry_fixed(e, lists, &mut rec)?;
+        if let Some(id) = &e.pages_id {
+            encode_tlv(ENTRY_FIELD_PAGES_ID, id, &mut rec);
+        }
+        body.extend_from_slice(&(rec.len() as u32).to_le_bytes());
+        body.extend_from_slice(&rec);
+    }
+    encode_tlv(INDEX_SECTION_TAGS, &index.tags.encode_plain()?, body);
+    if let Some(stamps) = &index.stamps_section {
+        encode_tlv(INDEX_SECTION_STAMPS, stamps, body);
+    }
+    Ok(())
+}
+
+fn encode_tlv(kind: u16, value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    out.extend_from_slice(value);
+}
+
+/// How an index says where the pages of an entry are.
+#[derive(Clone, Copy)]
+enum PageLists<'a> {
+    /// The number and the instance of each page.
+    Pages,
+    /// Runs of pages, with the number that each pack has in the index.
+    Extents(&'a HashMap<packs::PackId, u32>),
+}
+
+impl PageLists<'_> {
+    fn encode(self, pages: &[PageRef], out: &mut Vec<u8>) -> Result<(), ContainerError> {
+        match self {
+            PageLists::Pages => {
+                out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+                for p in pages {
+                    out.extend_from_slice(&p.index.to_le_bytes());
+                    out.extend_from_slice(&p.instance);
+                }
+                Ok(())
+            }
+            PageLists::Extents(numbers) => packs::encode_extents(pages, numbers, out),
+        }
+    }
 }
 
 const TOO_MANY_FILES: ContainerError =
@@ -1104,6 +1269,8 @@ struct IndexSize {
     plain: usize,
     /// The stamps section, unless it is left out.
     stamps: Option<usize>,
+    /// Of a pack vault: not exact, but never too small.
+    in_packs: bool,
 }
 
 impl IndexSize {
@@ -1135,13 +1302,22 @@ impl IndexSize {
         let mut size = IndexSize {
             plain: 33 + TLV_HEADER_LEN + index.tags.encode_plain()?.len(),
             stamps: stamps.map(|len| TLV_HEADER_LEN + len),
+            in_packs: index.version == PACK_INDEX_VERSION,
         };
+        if size.in_packs {
+            size.plain += packs::table_len(&index.packs);
+        }
         for e in &index.entries {
             if e.name.len() > vault::MAX_NAME_LEN {
                 return Err(ContainerError::Vault(VaultError::NameTooLong));
             }
-            let pages = e.pages.len().saturating_add(e.thumb_pages.len());
-            size = size.plus_record(e.name.len(), pages);
+            size = if size.in_packs {
+                let refs = packs::list_len(&e.pages) + packs::list_len(&e.thumb_pages);
+                let id = TLV_HEADER_LEN + vault::ID_LEN;
+                size.plus_record(e.name.len(), 0).plus_bytes(refs + id)
+            } else {
+                size.plus_record(e.name.len(), e.pages.len() + e.thumb_pages.len())
+            };
             if size.plain > MAX_INDEX_BYTES {
                 return Err(DIRECTORY_TOO_LARGE);
             }
@@ -1149,15 +1325,24 @@ impl IndexSize {
         Ok(size)
     }
 
-    fn plus_record(self, name_len: usize, pages: usize) -> IndexSize {
+    fn plus_bytes(self, len: usize) -> IndexSize {
         IndexSize {
-            plain: self
-                .plain
-                .saturating_add(ENTRY_FIXED_LEN)
-                .saturating_add(name_len)
-                .saturating_add(pages.saturating_mul(PAGE_REF_LEN)),
+            plain: self.plain.saturating_add(len),
             ..self
         }
+    }
+
+    fn plus_record(self, name_len: usize, pages: usize) -> IndexSize {
+        let refs = if self.in_packs {
+            packs::max_list_len(pages)
+        } else {
+            pages.saturating_mul(PAGE_REF_LEN)
+        };
+        self.plus_bytes(
+            ENTRY_FIXED_LEN
+                .saturating_add(name_len)
+                .saturating_add(refs),
+        )
     }
 
     /// With one more file, added by the writer whose change this is.
@@ -1169,11 +1354,8 @@ impl IndexSize {
     }
 
     fn plus_page_refs(self, pages: u32) -> IndexSize {
-        let refs = (pages as usize).saturating_mul(PAGE_REF_LEN);
-        IndexSize {
-            plain: self.plain.saturating_add(refs),
-            ..self
-        }
+        // In a pack vault, each of them a run of its own takes less.
+        self.plus_bytes((pages as usize).saturating_mul(PAGE_REF_LEN))
     }
 
     fn without_stamps(self) -> IndexSize {
@@ -1186,6 +1368,9 @@ impl IndexSize {
     /// If the index is saved with its stamps: it has some, and a container
     /// like `params` can hold it with them, however much free space there is.
     fn keeps_stamps(&self, params: &ContainerParams) -> bool {
+        if self.in_packs {
+            return true;
+        }
         // The superblock, which is one page, has to list the index pages.
         let listed = max_index_pages(params).saturating_mul(index_room(params.page_size));
         self.stamps
@@ -1200,6 +1385,9 @@ impl IndexSize {
         }
         let stamps = self.stamps.filter(|_| self.keeps_stamps(params));
         let len = self.plain.saturating_add(stamps.unwrap_or(0));
+        if self.in_packs && len > MAX_INDEX_BYTES {
+            return Err(DIRECTORY_TOO_LARGE);
+        }
         pages_for_bytes(index_room(params.page_size) as u32, len as u64)
     }
 
@@ -1217,7 +1405,11 @@ impl IndexSize {
     }
 }
 
-fn encode_entry_fixed(e: &IndexEntry, body: &mut Vec<u8>) -> Result<(), ContainerError> {
+fn encode_entry_fixed(
+    e: &IndexEntry,
+    lists: PageLists<'_>,
+    body: &mut Vec<u8>,
+) -> Result<(), ContainerError> {
     body.extend_from_slice(&e.id);
     body.push(e.kind as u8);
     body.extend_from_slice(&e.size.to_le_bytes());
@@ -1227,18 +1419,9 @@ fn encode_entry_fixed(e: &IndexEntry, body: &mut Vec<u8>) -> Result<(), Containe
     }
     body.extend_from_slice(&(name.len() as u16).to_le_bytes());
     body.extend_from_slice(name);
-    body.extend_from_slice(&(e.pages.len() as u32).to_le_bytes());
-    for p in &e.pages {
-        body.extend_from_slice(&p.index.to_le_bytes());
-        body.extend_from_slice(&p.instance);
-    }
+    lists.encode(&e.pages, body)?;
     body.extend_from_slice(&e.thumb_size.to_le_bytes());
-    body.extend_from_slice(&(e.thumb_pages.len() as u32).to_le_bytes());
-    for p in &e.thumb_pages {
-        body.extend_from_slice(&p.index.to_le_bytes());
-        body.extend_from_slice(&p.instance);
-    }
-    Ok(())
+    lists.encode(&e.thumb_pages, body)
 }
 
 /// A bounds-checked reader over decrypted index bytes.
@@ -1273,6 +1456,10 @@ impl<'a> IndexReader<'a> {
     fn done(&self) -> bool {
         self.pos >= self.data.len()
     }
+    /// How many bytes come after this.
+    fn left(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
     /// One TLV record: (type, value).
     fn tlv(&mut self) -> Result<(u16, &'a [u8]), ContainerError> {
         let kind = self.u16()?;
@@ -1297,9 +1484,13 @@ pub(crate) fn decode_index(
     if magic != INDEX_MAGIC {
         return Err(ContainerError::Damaged("index magic is wrong"));
     }
+    let in_packs = params.layout != Layout::SingleFile;
     match version {
-        INDEX_VERSION | INDEX_VERSION_V1 | INDEX_VERSION_V2 => {}
-        v if v > INDEX_VERSION => return Err(ContainerError::UnsupportedFormat("index")),
+        PACK_INDEX_VERSION if in_packs => {}
+        INDEX_VERSION | INDEX_VERSION_V1 | INDEX_VERSION_V2 if !in_packs => {}
+        v if v > index_version(params.layout) => {
+            return Err(ContainerError::UnsupportedFormat("index"));
+        }
         _ => return Err(ContainerError::Damaged("unsupported index version")),
     }
     let vault_id: [u8; 16] = r.take_array()?;
@@ -1312,6 +1503,16 @@ pub(crate) fn decode_index(
             "index generation does not match the superblock",
         ));
     }
+    let packs = if in_packs {
+        PackTable::decode(&mut r)?
+    } else {
+        PackTable::default()
+    };
+    let mut lists = PageListReader {
+        params,
+        packs: in_packs.then_some(&packs),
+        left: packs::MAX_PAGES,
+    };
     let count = r.u32()?;
     if count > MAX_ENTRIES {
         return Err(ContainerError::Damaged("index claims too many files"));
@@ -1326,23 +1527,30 @@ pub(crate) fn decode_index(
                 data: r.take(len)?,
                 pos: 0,
             };
-            let entry = decode_entry_fixed(params, &mut rec)?;
+            let mut entry = decode_entry_fixed(params, &mut lists, &mut rec)?;
             while !rec.done() {
-                // No entry field is defined yet: all are unknown here.
-                let (kind, _value) = rec.tlv()?;
-                if kind & INDEX_CRITICAL != 0 {
+                let (kind, value) = rec.tlv()?;
+                if kind == ENTRY_FIELD_PAGES_ID && in_packs {
+                    let id = value
+                        .try_into()
+                        .ok()
+                        .filter(|_| entry.kind == EntryKind::File && entry.pages_id.is_none());
+                    entry.pages_id =
+                        Some(id.ok_or(ContainerError::Damaged("index has a wrong content id"))?);
+                } else if kind & INDEX_CRITICAL != 0 {
                     return Err(ContainerError::UnsupportedFormat("index"));
                 }
             }
             entry
         } else {
-            decode_entry_fixed(params, &mut r)?
+            decode_entry_fixed(params, &mut lists, &mut r)?
         };
         if !seen.insert(entry.id) {
             return Err(ContainerError::Damaged("index has a duplicate id"));
         }
+        // Those of a pack vault are checked below, all at once.
         for p in entry.pages.iter().chain(&entry.thumb_pages) {
-            if !used_pages.insert(p.index) {
+            if !in_packs && !used_pages.insert(p.index) {
                 return Err(ContainerError::Damaged("a page is referenced twice"));
             }
         }
@@ -1386,10 +1594,52 @@ pub(crate) fn decode_index(
     let known: std::collections::BTreeSet<_> = entries.iter().map(|e| e.id).collect();
     tags.prune(|id| known.contains(id));
     tags.mark_clean();
-    let stamps = stamps_section
-        .and_then(|section| Stamps::decode(section, &entries, &tags))
-        .unwrap_or_else(|| Stamps::baseline(pages, &entries, &tags));
-    Ok(LogicalIndex::new(version, entries, tags, stamps))
+    let stamps = stamps_section.and_then(|section| Stamps::decode(section, &entries, &tags));
+    if !in_packs {
+        let stamps = stamps.unwrap_or_else(|| Stamps::baseline(pages, &entries, &tags));
+        return Ok(LogicalIndex::new(version, entries, tags, stamps));
+    }
+    // Without them nobody knows which other states this one has replaced.
+    let stamps = stamps.ok_or(ContainerError::Damaged("the change stamps are damaged"))?;
+    packs::check_page_use(&packs, &entries, &stamps.entries, pages)?;
+    let mut index = LogicalIndex::new(version, entries, tags, stamps);
+    index.packs = packs;
+    Ok(index)
+}
+
+/// Reads the page lists of an index: the other side of [`PageLists`].
+struct PageListReader<'a> {
+    params: &'a ContainerParams,
+    packs: Option<&'a PackTable>,
+    /// How many more pages an index of packs may list.
+    left: usize,
+}
+
+impl PageListReader<'_> {
+    fn read(
+        &mut self,
+        r: &mut IndexReader<'_>,
+        too_many: &'static str,
+        out_of_range: &'static str,
+    ) -> Result<Vec<PageRef>, ContainerError> {
+        if let Some(packs) = self.packs {
+            return packs::decode_extents(r, packs, &mut self.left);
+        }
+        let n_pages = r.u32()?;
+        if n_pages > self.params.page_count {
+            return Err(ContainerError::Damaged(too_many));
+        }
+        let mut pages = Vec::with_capacity(n_pages as usize);
+        for _ in 0..n_pages {
+            let index = r.u32()?;
+            let instance: [u8; 16] = r.take_array()?;
+            if index >= self.params.page_count {
+                return Err(ContainerError::Damaged(out_of_range));
+            }
+            pages.push(PageRef { index, instance });
+        }
+        Ok(pages)
+    }
 }
 
 /// Fast scanner for [`Container::pin_surviving_older_root`]: verifies index
@@ -1494,6 +1744,7 @@ fn decode_index_page_indices(
 /// order). Duplicate ids and pages are checked by the caller.
 fn decode_entry_fixed(
     params: &ContainerParams,
+    lists: &mut PageListReader<'_>,
     r: &mut IndexReader<'_>,
 ) -> Result<IndexEntry, ContainerError> {
     let room = data_room(params.page_size) as u32;
@@ -1510,35 +1761,17 @@ fn decode_entry_fixed(
         .map_err(|_| ContainerError::Damaged("index name is not UTF-8"))?;
     let name =
         clean_entry_path(name).ok_or(ContainerError::Damaged("index name is not a safe path"))?;
-    let n_pages = r.u32()?;
-    if n_pages > params.page_count {
-        return Err(ContainerError::Damaged("index entry lists too many pages"));
-    }
-    let mut pages = Vec::with_capacity(n_pages as usize);
-    for _ in 0..n_pages {
-        let index = r.u32()?;
-        let instance: [u8; 16] = r.take_array()?;
-        if index >= params.page_count {
-            return Err(ContainerError::Damaged("entry page number is out of range"));
-        }
-        pages.push(PageRef { index, instance });
-    }
+    let pages = lists.read(
+        r,
+        "index entry lists too many pages",
+        "entry page number is out of range",
+    )?;
     let thumb_size = r.u32()?;
-    let n_thumbs = r.u32()?;
-    if n_thumbs > params.page_count {
-        return Err(ContainerError::Damaged("thumbnail lists too many pages"));
-    }
-    let mut thumb_pages = Vec::with_capacity(n_thumbs as usize);
-    for _ in 0..n_thumbs {
-        let index = r.u32()?;
-        let instance: [u8; 16] = r.take_array()?;
-        if index >= params.page_count {
-            return Err(ContainerError::Damaged(
-                "thumbnail page number is out of range",
-            ));
-        }
-        thumb_pages.push(PageRef { index, instance });
-    }
+    let thumb_pages = lists.read(
+        r,
+        "thumbnail lists too many pages",
+        "thumbnail page number is out of range",
+    )?;
     let expect = pages_for_bytes(room, size)?;
     if pages.len() as u32 != expect {
         return Err(ContainerError::Damaged(
@@ -1562,6 +1795,7 @@ fn decode_entry_fixed(
         pages,
         thumb_size,
         thumb_pages,
+        pages_id: None,
     })
 }
 
@@ -1691,28 +1925,47 @@ impl Container {
         } else {
             self.check_file_if_due(env.len() as u64)?;
         }
-        write_at(&mut self.file, offset, &env)?;
+        write_at(self.disk.file_mut()?, offset, &env)?;
         self.note_written(env.len() as u64)?;
         Ok(())
     }
 
     /// Counts bytes written to `vault.pxc` and keeps the OS from holding
     /// too many of them unwritten (see [`WRITEBACK_SYNC_BYTES`]).
-    fn note_written(&mut self, bytes: u64) -> io::Result<()> {
-        self.writeback.note(&self.file, bytes)
+    fn note_written(&mut self, bytes: u64) -> Result<(), ContainerError> {
+        Ok(self.writeback.note(self.disk.file()?, bytes)?)
     }
 
-    pub(crate) fn write_dummy(&mut self, page: u32) -> Result<PageRef, ContainerError> {
+    /// Writes the page number `page`. In a pack vault the page comes behind
+    /// the last one that was written, whatever `page` says.
+    fn write_page(&mut self, kind: u8, page: u32, plain: &[u8]) -> Result<PageRef, ContainerError> {
+        if let Disk::Packs(packs) = &mut self.disk {
+            let (page, _r) = packs.append(&self.key, &self.params, kind, plain)?;
+            #[cfg(test)]
+            self.written_r.push(_r);
+            return Ok(page);
+        }
         let instance = fresh_id();
-        let payload = payload_size(self.params.page_size) as usize;
-        let mut plain = vec![0u8; payload];
-        plain[0] = KIND_DUMMY;
         let off = data_offset(self.params.page_size, page);
-        self.write_envelope(KIND_DUMMY, page, &instance, off, &plain)?;
+        self.write_envelope(kind, page, &instance, off, plain)?;
         Ok(PageRef {
             index: page,
             instance,
         })
+    }
+
+    /// Numbers for `n` new pages, marked used in `map`. In a pack vault a
+    /// page gets its number when it is written.
+    fn take_pages(&self, map: &mut [u8], n: u32) -> Result<Vec<u32>, ContainerError> {
+        match self.disk {
+            Disk::File(_) => alloc_pages(map, self.params.page_count, n, &self.pinned),
+            Disk::Packs(_) => Ok(vec![0; n as usize]),
+        }
+    }
+
+    pub(crate) fn write_dummy(&mut self, page: u32) -> Result<PageRef, ContainerError> {
+        let plain = packs::dummy_page(self.params.page_size);
+        self.write_page(KIND_DUMMY, page, &plain)
     }
 
     pub(crate) fn write_data_page(
@@ -1723,7 +1976,6 @@ impl Container {
         offset_in_file: u64,
         chunk: &[u8],
     ) -> Result<PageRef, ContainerError> {
-        let instance = fresh_id();
         let payload = payload_size(self.params.page_size) as usize;
         let mut body = Vec::with_capacity(29 + chunk.len());
         body.push(kind);
@@ -1732,18 +1984,13 @@ impl Container {
         body.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
         body.extend_from_slice(chunk);
         let plain = padded(payload, &body)?;
-        let off = data_offset(self.params.page_size, page);
-        self.write_envelope(kind, page, &instance, off, &plain)?;
-        Ok(PageRef {
-            index: page,
-            instance,
-        })
+        self.write_page(kind, page, &plain)
     }
 
     /// Where the contents of the files are read from.
     pub(crate) fn pages(&self) -> PageSource<'_> {
         PageSource {
-            file: &self.file,
+            disk: &self.disk,
             key: &self.key,
             params: &self.params,
         }
@@ -1781,66 +2028,15 @@ impl Container {
         }
         let mut refs = Vec::new();
         for (seq, (page, chunk)) in allocated.iter().zip(chunks).enumerate() {
-            let instance = fresh_id();
             let mut body = Vec::new();
             body.push(KIND_INDEX);
             body.extend_from_slice(&(seq as u32).to_le_bytes());
             body.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
             body.extend_from_slice(&chunk);
             let plain = padded(payload, &body)?;
-            let off = data_offset(self.params.page_size, *page);
-            self.write_envelope(KIND_INDEX, *page, &instance, off, &plain)?;
-            refs.push(PageRef {
-                index: *page,
-                instance,
-            });
+            refs.push(self.write_page(KIND_INDEX, *page, &plain)?);
         }
         Ok(refs)
-    }
-
-    fn read_index_blob(&self, pages: &[PageRef]) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
-        let mut blob = Zeroizing::new(Vec::new());
-        for (want_seq, pref) in pages.iter().enumerate() {
-            let env = read_at(
-                &self.file,
-                data_offset(self.params.page_size, pref.index),
-                self.params.page_size,
-            )?;
-            let plain = open_page(
-                &self.key,
-                &self.params,
-                KIND_INDEX,
-                pref.index,
-                &pref.instance,
-                &env,
-            )?;
-            if plain.len() < 9 || plain[0] != KIND_INDEX {
-                return Err(ContainerError::Damaged("index page has the wrong kind"));
-            }
-            // The length check above pins these fields; map_err keeps any
-            // (unreachable) conversion failure an error, not a panic.
-            let seq = u32::from_le_bytes(
-                plain[1..5]
-                    .try_into()
-                    .map_err(|_| ContainerError::Damaged("index page is truncated"))?,
-            ) as usize;
-            if seq != want_seq {
-                return Err(ContainerError::Damaged("index pages are out of order"));
-            }
-            let n = u32::from_le_bytes(
-                plain[5..9]
-                    .try_into()
-                    .map_err(|_| ContainerError::Damaged("index page is truncated"))?,
-            ) as usize;
-            if 9 + n > plain.len() {
-                return Err(ContainerError::Damaged("index page length is out of range"));
-            }
-            blob.extend_from_slice(&plain[9..9 + n]);
-            if blob.len() > MAX_INDEX_BYTES {
-                return Err(ContainerError::Damaged("index is larger than allowed"));
-            }
-        }
-        Ok(blob)
     }
 
     fn write_super_slot(
@@ -1897,6 +2093,52 @@ impl Container {
         commit.copy_from_slice(&env[..FILE_RANDOM_LEN]);
         decode_superblock(params, commit, &plain)
     }
+}
+
+impl Container {
+    /// An empty container on `disk` that nothing was saved to yet.
+    fn on(dir: &Path, disk: Disk, key: VaultKey, params: ContainerParams) -> Container {
+        Container {
+            dir: dir.to_path_buf(),
+            path: dir.join(CONTAINER_FILE),
+            disk,
+            mark: guard::DiskMark::default(),
+            key,
+            free: match params.layout {
+                Layout::SingleFile => all_free(params.page_count),
+                Layout::Packs { .. } => Vec::new(),
+            },
+            // The first save of a pack vault is number 1.
+            generation: u64::from(params.layout == Layout::SingleFile),
+            params,
+            slot_gen: [Some(1), Some(1)],
+            health: SuperblockHealth::Clean,
+            index: empty_index(),
+            writer: stamps::Writer::new(),
+            index_pages: Vec::new(),
+            pinned: BTreeSet::new(),
+            auto_grow: false,
+            grow_progress: None,
+            writeback: Writeback::default(),
+            recheck: guard::Recheck::default(),
+            streams: stream::Streams::default(),
+            #[cfg(test)]
+            written_r: Vec::new(),
+            #[cfg(test)]
+            batch_crash_at_commit: None,
+            #[cfg(test)]
+            stream_crash_at_commit: false,
+        }
+    }
+}
+
+/// The map of a container in which no page is used.
+fn all_free(page_count: u32) -> Vec<u8> {
+    let mut free = vec![0xffu8; free_map_len(page_count)];
+    for i in page_count..((free_map_len(page_count) as u32) * 8) {
+        bit_set(&mut free, i, false);
+    }
+    free
 }
 
 fn inactive_slot(slot_gen: [Option<u64>; 2], current_gen: u64) -> u32 {
@@ -1981,8 +2223,38 @@ impl Container {
             kdf,
             page_size,
             page_count,
+            Layout::SingleFile,
             true,
             progress,
+            should_stop,
+        )
+    }
+
+    /// Creates a vault in the pack layout, for a folder that is synced. It
+    /// needs no room reserved in advance. With `hide_used`, it is padded so
+    /// that its size does not say how much is in it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_packs(
+        dir: &Path,
+        password: &[u8],
+        keyfile_digest: Option<&[u8; 32]>,
+        algorithm: vault::Algorithm,
+        kdf: KdfParams,
+        page_size: u32,
+        hide_used: bool,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<(Header, VaultKey, VaultLock, Container), ContainerError> {
+        create_inner(
+            dir,
+            password,
+            keyfile_digest,
+            algorithm,
+            kdf,
+            page_size,
+            PACK_PAGE_COUNT,
+            Layout::Packs { hide_used },
+            true,
+            &mut |_, _| {},
             should_stop,
         )
     }
@@ -2010,6 +2282,36 @@ impl Container {
             cheap,
             page_size,
             page_count,
+            Layout::SingleFile,
+            false,
+            &mut |_, _| {},
+            &|| false,
+        )
+    }
+
+    /// [`create_packs`](Self::create_packs) with the cheap Argon2 settings.
+    #[doc(hidden)]
+    pub fn create_packs_for_tests(
+        dir: &Path,
+        password: &[u8],
+        algorithm: vault::Algorithm,
+        page_size: u32,
+        hide_used: bool,
+    ) -> Result<(Header, VaultKey, VaultLock, Container), ContainerError> {
+        let cheap = KdfParams {
+            mem_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+        };
+        create_inner(
+            dir,
+            password,
+            None,
+            algorithm,
+            cheap,
+            page_size,
+            PACK_PAGE_COUNT,
+            Layout::Packs { hide_used },
             false,
             &mut |_, _| {},
             &|| false,
@@ -2039,6 +2341,7 @@ impl Container {
             cheap,
             page_size,
             page_count,
+            Layout::SingleFile,
             false,
             progress,
             should_stop,
@@ -2079,6 +2382,9 @@ impl Container {
         // The header MAC, before the key touches any page. Password unlock
         // already checked it; quick unlock (a stored master key) did not.
         header.verify_mac(&key)?;
+        if params.layout != Layout::SingleFile {
+            return Container::open_packs(dir, params, key);
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -2114,31 +2420,14 @@ impl Container {
         live.page_count = chosen.page_count;
 
         let mut container = Container {
-            dir: dir.to_path_buf(),
             path: container_path.to_path_buf(),
-            file,
             mark: guard::DiskMark::new(randoms),
-            key,
-            params: live,
             generation: chosen.generation,
             slot_gen,
             health,
-            index: empty_index(),
-            writer: stamps::Writer::new(),
             index_pages: chosen.index_pages,
             free: chosen.free,
-            pinned: BTreeSet::new(),
-            auto_grow: false,
-            grow_progress: None,
-            writeback: Writeback::default(),
-            recheck: guard::Recheck::default(),
-            streams: stream::Streams::default(),
-            #[cfg(test)]
-            written_r: Vec::new(),
-            #[cfg(test)]
-            batch_crash_at_commit: None,
-            #[cfg(test)]
-            stream_crash_at_commit: false,
+            ..Container::on(dir, Disk::File(file), key, live)
         };
         if container.free.len() != free_map_len(container.params.page_count) {
             return Err(ContainerError::Damaged("free-map size mismatch"));
@@ -2178,12 +2467,23 @@ impl Container {
     }
 
     /// How many data pages are currently free (filled with dummy ciphertext).
+    /// A pack vault has none.
     pub fn free_pages(&self) -> u32 {
+        if let Disk::Packs(_) = self.disk {
+            return 0;
+        }
         count_free(&self.free, self.params.page_count)
     }
 
     pub fn page_count(&self) -> u32 {
         self.params.page_count
+    }
+
+    /// Bytes of the pages with files, thumbnails and the index.
+    pub fn used_bytes(&self) -> u64 {
+        let entries = self.index.entries.iter();
+        let pages: usize = entries.map(|e| e.pages.len() + e.thumb_pages.len()).sum();
+        (pages + self.index_pages.len()) as u64 * u64::from(self.params.page_size)
     }
 
     pub fn page_size(&self) -> u32 {
@@ -2247,7 +2547,7 @@ impl Container {
         reader: &mut R,
     ) -> Result<EntryId, ContainerError> {
         let id = alloc_unique_id(&self.index.by_id, &HashSet::new())?;
-        self.add_inner(lock, id, name, size, reader, None)?;
+        self.add_as(lock, id, name, size, reader)?;
         Ok(id)
     }
 
@@ -2261,7 +2561,8 @@ impl Container {
         size: u64,
         reader: &mut R,
     ) -> Result<(), ContainerError> {
-        self.add_inner(lock, id, name, size, reader, None)
+        let added = self.add_inner(lock, id, name, size, reader, None);
+        self.discard_failed(added)
     }
 
     #[cfg(test)]
@@ -2318,12 +2619,13 @@ impl Container {
             pages: placeholder_pages(n_data),
             thumb_size: 0,
             thumb_pages: Vec::new(),
+            pages_id: None,
         });
         let mut next = self.next_index(new_entries, self.index.tags.clone())?;
         let n_index = self.reserve(lock, &mut next, n_data)?;
 
         let mut work_free = self.free.clone();
-        let data_pages = alloc_pages(&mut work_free, self.params.page_count, n_data, &self.pinned)?;
+        let data_pages = self.take_pages(&mut work_free, n_data)?;
         next.entries[pos].pages = self.stream_entry_pages(&id, size, reader, &data_pages, room)?;
         self.commit_index(lock, next, work_free, n_index, Vec::new(), crash)
     }
@@ -2352,6 +2654,7 @@ impl Container {
                 for i in uncommitted {
                     statuses[i] = BatchAddStatus::NotRun;
                 }
+                self.discard_draft();
                 Some(e)
             }
         };
@@ -2446,16 +2749,13 @@ impl Container {
             }
 
             let id = alloc_unique_id(&self.index.by_id, &used_ids)?;
-            let data_pages =
-                alloc_pages(&mut work_free, self.params.page_count, n_data, &self.pinned)?;
+            let data_pages = self.take_pages(&mut work_free, n_data)?;
             let stream_res = match source.open_reader(i) {
                 Ok(mut reader) => {
                     self.stream_entry_pages(&id, size, &mut reader, &data_pages, room)
                 }
                 Err(msg) => {
-                    for p in &data_pages {
-                        bit_set(&mut work_free, *p, true);
-                    }
+                    give_back(&mut work_free, &data_pages);
                     *status = BatchAddStatus::OpenFailed(msg);
                     continue;
                 }
@@ -2474,14 +2774,13 @@ impl Container {
                         pages: refs,
                         thumb_size: 0,
                         thumb_pages: Vec::new(),
+                        pages_id: None,
                     });
                     *status = BatchAddStatus::Added(id);
                     uncommitted.push(i);
                 }
                 Err(e) => {
-                    for p in &data_pages {
-                        bit_set(&mut work_free, *p, true);
-                    }
+                    give_back(&mut work_free, &data_pages);
                     if source.stopped() {
                         *status = BatchAddStatus::NotRun;
                         *stopped = true;
@@ -2638,6 +2937,9 @@ impl Container {
         freed: Vec<u32>,
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
+        if let Disk::Packs(_) = self.disk {
+            return self.save_packs(lock, next, crash);
+        }
         let blob = encode_index(&self.params, self.next_generation()?, &next)?;
         let index_pages =
             pages_for_bytes(index_room(self.params.page_size) as u32, blob.len() as u64)?;
@@ -2668,6 +2970,9 @@ impl Container {
         n_alloc: u32,
         new_index_pages: u32,
     ) -> bool {
+        if let Disk::Packs(_) = self.disk {
+            return false;
+        }
         let free_now = count_free(free_map, self.params.page_count);
         let pinned_free = self
             .pinned
@@ -2701,13 +3006,11 @@ impl Container {
         start: u64,
         len: u64,
     ) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
-        let (size, pages) = {
-            let e = self.lookup(id)?;
-            if e.kind != EntryKind::File {
-                return Err(ContainerError::InvalidInput("that entry is not a file"));
-            }
-            (e.size, e.pages.clone())
-        };
+        let e = self.lookup(id)?;
+        if e.kind != EntryKind::File {
+            return Err(ContainerError::InvalidInput("that entry is not a file"));
+        }
+        let (size, pages, pages_id) = (e.size, &e.pages, e.pages_id());
         if start >= size || len == 0 {
             return Ok(Zeroizing::new(Vec::new()));
         }
@@ -2726,7 +3029,7 @@ impl Container {
         let mut out = Zeroizing::new(Vec::with_capacity((end - start) as usize));
         for (i, pref) in pages.iter().enumerate().take(last + 1).skip(first) {
             let (got_id, offset, chunk) = self.read_data_page(pref, KIND_DATA)?;
-            if got_id != *id {
+            if got_id != *pages_id {
                 return Err(ContainerError::Damaged("data page belongs to another file"));
             }
             let expected = i as u64 * room;
@@ -2754,18 +3057,16 @@ impl Container {
 
     /// Streams the file to `writer` without assembling it in memory first.
     pub fn export<W: Write>(&self, id: &EntryId, writer: &mut W) -> Result<u64, ContainerError> {
-        let (size, pages) = {
-            let e = self.lookup(id)?;
-            if e.kind != EntryKind::File {
-                return Err(ContainerError::InvalidInput("that entry is not a file"));
-            }
-            (e.size, e.pages.clone())
-        };
+        let e = self.lookup(id)?;
+        if e.kind != EntryKind::File {
+            return Err(ContainerError::InvalidInput("that entry is not a file"));
+        }
+        let (size, pages, pages_id) = (e.size, &e.pages, e.pages_id());
         let room = data_room(self.params.page_size) as u64;
         let mut written = 0u64;
         for (i, pref) in pages.iter().enumerate() {
             let (got_id, offset, chunk) = self.read_data_page(pref, KIND_DATA)?;
-            if got_id != *id {
+            if got_id != *pages_id {
                 return Err(ContainerError::Damaged("data page belongs to another file"));
             }
             if offset != i as u64 * room {
@@ -2874,15 +3175,43 @@ impl Container {
         let n_index = self.reserve(lock, &mut next, n_thumb)?;
 
         let mut work_free = self.free.clone();
-        let thumb_pages = alloc_pages(
-            &mut work_free,
-            self.params.page_count,
-            n_thumb,
-            &self.pinned,
-        )?;
-        next.entries[pos].thumb_pages = self.write_thumb_pages(id, image, &thumb_pages, room)?;
+        let thumb_pages = self.take_pages(&mut work_free, n_thumb)?;
+        let pages_id = *next.entries[pos].pages_id();
+        next.entries[pos].thumb_pages =
+            self.write_thumb_pages(&pages_id, image, &thumb_pages, room)?;
         let freed = old_thumbs.iter().map(|p| p.index).collect();
         self.commit_index(lock, next, work_free, n_index, freed, crash)
+    }
+
+    /// Writes the content of a file into the packs of a pack vault. The next
+    /// save has to list its pages.
+    fn write_file(
+        &mut self,
+        id: &EntryId,
+        size: u64,
+        reader: &mut dyn Read,
+    ) -> Result<Vec<PageRef>, ContainerError> {
+        self.disk.packs()?;
+        let room = data_room(self.params.page_size);
+        let n_pages = pages_for_bytes(room as u32, size)?;
+        self.stream_entry_pages(id, size, reader, &vec![0; n_pages as usize], room)
+    }
+
+    /// [`write_file`](Self::write_file) for a thumbnail.
+    fn write_thumbnail(
+        &mut self,
+        id: &EntryId,
+        image: &[u8],
+    ) -> Result<Vec<PageRef>, ContainerError> {
+        self.disk.packs()?;
+        let room = data_room(self.params.page_size);
+        let n_pages = image.len().div_ceil(room);
+        self.write_thumb_pages(id, image, &vec![0; n_pages], room)
+    }
+
+    /// Saves what was written with [`write_file`](Self::write_file).
+    fn save_copied(&mut self, lock: &VaultLock, next: LogicalIndex) -> Result<(), ContainerError> {
+        self.save_packs(lock, next, None)
     }
 
     fn write_thumb_pages(
@@ -2958,11 +3287,12 @@ impl Container {
         entry.pages = placeholder_pages(n_data);
         entry.thumb_size = 0;
         entry.thumb_pages = Vec::new();
+        entry.pages_id = None;
         let mut next = self.next_index(new_entries, self.index.tags.clone())?;
         let n_index = self.reserve(lock, &mut next, n_data)?;
 
         let mut work_free = self.free.clone();
-        let data_pages = alloc_pages(&mut work_free, self.params.page_count, n_data, &self.pinned)?;
+        let data_pages = self.take_pages(&mut work_free, n_data)?;
         next.entries[pos].pages =
             self.stream_entry_pages(id, size, &mut std::io::Cursor::new(data), &data_pages, room)?;
         self.commit_index(lock, next, work_free, n_index, freed, crash)
@@ -3082,12 +3412,12 @@ impl Container {
             .settle(&mut next, &self.params)?;
 
         let mut work_free = self.free.clone();
-        for (pos, id, image, n) in chosen {
-            let thumb_pages =
-                alloc_pages(&mut work_free, self.params.page_count, *n, &self.pinned)?;
+        for (pos, _, image, n) in chosen {
+            let thumb_pages = self.take_pages(&mut work_free, *n)?;
             let entry = &mut next.entries[*pos];
             entry.thumb_size = image.len() as u32;
-            entry.thumb_pages = self.write_thumb_pages(id, image, &thumb_pages, room)?;
+            entry.thumb_pages =
+                self.write_thumb_pages(entry.pages_id(), image, &thumb_pages, room)?;
         }
         self.commit_index(lock, next, work_free, n_index, Vec::new(), None)?;
         Ok(take)
@@ -3105,6 +3435,23 @@ impl Container {
         self.lookup(id)
             .map(|e| e.pages.iter().map(|p| p.index).collect())
             .unwrap_or_default()
+    }
+
+    /// The data pages of one entry in a pack vault: the file that each one is
+    /// in, and its number there.
+    #[cfg(test)]
+    pub(crate) fn pack_pages_for_test(&self, id: &EntryId) -> Vec<(PathBuf, u32)> {
+        let packs = self.disk.packs().unwrap();
+        let pages = self.lookup(id).unwrap().pages.iter();
+        pages
+            .map(|p| (packs.pack_path(&p.instance), p.index))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_path_for_test(&self) -> PathBuf {
+        let packs = self.disk.packs().unwrap();
+        packs.root_path(&packs.root())
     }
 
     /// Writes the in-memory root into `slot` with the given generations
@@ -3144,9 +3491,32 @@ impl Container {
             ))
     }
 
+    /// Removes what a change wrote into a pack vault, if it failed before it
+    /// was saved. The next change would do it too, but until then a sync app
+    /// may upload it.
+    fn discard_failed<T>(
+        &mut self,
+        result: Result<T, ContainerError>,
+    ) -> Result<T, ContainerError> {
+        if result.is_err() {
+            self.discard_draft();
+        }
+        result
+    }
+
+    fn discard_draft(&mut self) {
+        if let Disk::Packs(packs) = &mut self.disk {
+            packs.discard_draft();
+        }
+    }
+
     /// Every change starts here, before it writes anything.
     pub(crate) fn ensure_can_commit(&mut self) -> Result<(), ContainerError> {
         self.check_can_commit()?;
+        self.discard_draft();
+        if let Disk::Packs(_) = self.disk {
+            return self.check_pack_header();
+        }
         self.check_file_and_adopt()
     }
 
@@ -3166,7 +3536,11 @@ impl Container {
                 "this container has used every generation number",
             ));
         }
-        check_allocation(self)
+        match self.disk {
+            Disk::File(_) => check_allocation(self),
+            // Checked with each save.
+            Disk::Packs(_) => Ok(()),
+        }
     }
 
     /// True if allocating `n_alloc` pages now would leave too little free
@@ -3186,6 +3560,10 @@ impl Container {
         new_index_pages: u32,
         extra_free: u32,
     ) -> bool {
+        // There is always room for another pack.
+        if let Disk::Packs(_) = self.disk {
+            return false;
+        }
         let free_now = count_free(&self.free, self.params.page_count);
         let allocable = free_now.saturating_sub(self.pinned_free_count());
         let _ = extra_free;
@@ -3226,7 +3604,7 @@ impl Container {
             &new_index_pages,
             &saved_free,
         )?;
-        self.file.sync_all()?;
+        self.disk.file()?.sync_all()?;
         if crash == Some(CrashAt::BeforeSuperblock) {
             return Err(ContainerError::SimulatedCrash);
         }
@@ -3293,7 +3671,7 @@ impl Container {
         if crash == Some(CrashAt::SuperblockNotConfirmed) {
             return Err(ContainerError::SimulatedCrash);
         }
-        self.file.sync_all()?;
+        self.disk.file()?.sync_all()?;
         self.confirm_commit()
     }
 
@@ -3319,7 +3697,7 @@ impl Container {
             return Ok(());
         }
         let pages = self.index_pages.clone();
-        let blob = self.read_index_blob(&pages)?;
+        let blob = self.pages().index_blob(&pages)?;
         self.index = decode_index(&self.params, self.generation, &pages, &blob)?;
         Ok(())
     }
@@ -3377,7 +3755,7 @@ impl Container {
     fn reachable_pages(&self, root: &SuperParsed) -> Result<Vec<u32>, ContainerError> {
         let mut pages: Vec<u32> = root.index_pages.iter().map(|p| p.index).collect();
         if !root.index_pages.is_empty() {
-            let blob = self.read_index_blob(&root.index_pages)?;
+            let blob = self.pages().index_blob(&root.index_pages)?;
             decode_index_page_indices(&self.params, root.generation, &blob, &mut pages)?;
         }
         Ok(pages)
@@ -3392,12 +3770,7 @@ impl Container {
 }
 
 fn placeholder_pages(n: u32) -> Vec<PageRef> {
-    (0..n)
-        .map(|_| PageRef {
-            index: 0,
-            instance: [0u8; 16],
-        })
-        .collect()
+    vec![PageRef::NONE; n as usize]
 }
 
 type PickedSuperblocks = (
@@ -3555,11 +3928,21 @@ fn create_inner(
     kdf: KdfParams,
     page_size: u32,
     page_count: u32,
+    layout: Layout,
     check_kdf: bool,
     progress: &mut dyn FnMut(u32, u32),
     should_stop: &dyn Fn() -> bool,
 ) -> Result<(Header, VaultKey, VaultLock, Container), ContainerError> {
+    let page_count = match layout {
+        Layout::SingleFile => page_count,
+        Layout::Packs { .. } => PACK_PAGE_COUNT,
+    };
     validate_params(page_size, page_count)?;
+    if layout != Layout::SingleFile && page_size > MAX_PACK_PAGE_SIZE {
+        return Err(ContainerError::InvalidInput(
+            "the page size of a vault for a synced folder must be at most 64 KiB",
+        ));
+    }
     if !new_password_ok(password) {
         return Err(VaultError::PasswordTooShort.into());
     }
@@ -3576,14 +3959,13 @@ fn create_inner(
         vault_id,
         page_size,
         page_count,
+        layout,
     };
-    let mut free = vec![0xffu8; free_map_len(page_count)];
-    for i in page_count..((free_map_len(page_count) as u32) * 8) {
-        bit_set(&mut free, i, false);
-    }
     // Refuse a combination whose empty superblock would not fit (very small
     // pages and a huge free-map). Better here than after writing dummy pages.
-    encode_superblock(&params, 1, 1, &[], &free)?;
+    if layout == Layout::SingleFile {
+        encode_superblock(&params, 1, 1, &[], &all_free(page_count))?;
+    }
 
     if vault_path_exists(dir) {
         return Err(ContainerError::AlreadyExists);
@@ -3659,73 +4041,45 @@ fn create_inner(
     }
     let key = VaultKey::new(algorithm, master);
 
-    let path = dir.join(CONTAINER_FILE);
-    let file = match store::create_new_rw_file(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            drop(lock);
-            cleanup_failed_create(dir, created_dir, false, false);
-            return Err(ContainerError::AlreadyExists);
-        }
+    let created = match layout {
+        Layout::SingleFile => store::create_new_rw_file(&dir.join(CONTAINER_FILE)).map(Disk::File),
+        Layout::Packs { .. } => Ok(Disk::Packs(Packs::for_new_vault(dir))),
+    };
+    let disk = match created {
+        Ok(disk) => disk,
         Err(e) => {
             drop(lock);
             cleanup_failed_create(dir, created_dir, false, false);
-            return Err(e.into());
+            return Err(match e.kind() {
+                ErrorKind::AlreadyExists => ContainerError::AlreadyExists,
+                _ => e.into(),
+            });
         }
     };
+    let mut container = Container::on(dir, disk, key, params);
 
-    let mut container = Container {
-        dir: dir.to_path_buf(),
-        path,
-        file,
-        mark: guard::DiskMark::default(),
-        key,
-        params: params.clone(),
-        generation: 1,
-        slot_gen: [Some(1), Some(1)],
-        health: SuperblockHealth::Clean,
-        index: empty_index(),
-        writer: stamps::Writer::new(),
-        index_pages: Vec::new(),
-        free,
-        pinned: BTreeSet::new(),
-        auto_grow: false,
-        grow_progress: None,
-        writeback: Writeback::default(),
-        recheck: guard::Recheck::default(),
-        streams: stream::Streams::default(),
-        #[cfg(test)]
-        written_r: Vec::new(),
-        #[cfg(test)]
-        batch_crash_at_commit: None,
-        #[cfg(test)]
-        stream_crash_at_commit: false,
-    };
-
-    if let Err(e) = fill_new_container(&mut container, progress, should_stop) {
+    let mut attempted_header = false;
+    let finished = (|| {
+        container.fill_new(&lock, progress, should_stop)?;
+        if should_stop() {
+            return Err(ContainerError::Cancelled);
+        }
+        if dir.join(HEADER_FILE).exists() {
+            return Err(ContainerError::AlreadyExists);
+        }
+        attempted_header = true;
+        store::write_header_atomic(dir, &header)?;
+        Ok(())
+    })();
+    if let Err(e) = finished {
+        container.remove_new_packs();
         drop(container);
         drop(lock);
-        cleanup_failed_create(dir, created_dir, true, false);
+        let created_file = layout == Layout::SingleFile;
+        cleanup_failed_create(dir, created_dir, created_file, attempted_header);
         return Err(e);
     }
-    if should_stop() {
-        drop(container);
-        drop(lock);
-        cleanup_failed_create(dir, created_dir, true, false);
-        return Err(ContainerError::Cancelled);
-    }
-    if dir.join(HEADER_FILE).exists() {
-        drop(container);
-        drop(lock);
-        cleanup_failed_create(dir, created_dir, true, false);
-        return Err(ContainerError::AlreadyExists);
-    }
-    if let Err(e) = store::write_header_atomic(dir, &header) {
-        drop(container);
-        drop(lock);
-        cleanup_failed_create(dir, created_dir, true, true);
-        return Err(e.into());
-    }
+    container.set_unseen(false);
     store::sync_dir(dir);
     let key = container.key_ref_clone();
     Ok((header, key, lock, container))
@@ -3769,12 +4123,9 @@ pub(crate) fn create_staged_container(
         vault_id,
         page_size,
         page_count,
+        layout: Layout::SingleFile,
     };
-    let mut free = vec![0xffu8; free_map_len(page_count)];
-    for i in page_count..((free_map_len(page_count) as u32) * 8) {
-        bit_set(&mut free, i, false);
-    }
-    encode_superblock(&params, 1, 1, &[], &free)?;
+    encode_superblock(&params, 1, 1, &[], &all_free(page_count))?;
 
     let mut master = zeroize::Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *master);
@@ -3800,34 +4151,11 @@ pub(crate) fn create_staged_container(
     };
 
     let mut container = Container {
-        dir: dir.to_path_buf(),
         path: container_path.to_path_buf(),
-        file,
-        mark: guard::DiskMark::default(),
-        key,
-        params,
-        generation: 1,
-        slot_gen: [Some(1), Some(1)],
-        health: SuperblockHealth::Clean,
-        index: empty_index(),
-        writer: stamps::Writer::new(),
-        index_pages: Vec::new(),
-        free,
-        pinned: BTreeSet::new(),
-        auto_grow: false,
-        grow_progress: None,
-        writeback: Writeback::default(),
-        recheck: guard::Recheck::default(),
-        streams: stream::Streams::default(),
-        #[cfg(test)]
-        written_r: Vec::new(),
-        #[cfg(test)]
-        batch_crash_at_commit: None,
-        #[cfg(test)]
-        stream_crash_at_commit: false,
+        ..Container::on(dir, Disk::File(file), key, params)
     };
 
-    fill_new_container(&mut container, progress, should_stop)?;
+    container.fill_new(lock, progress, should_stop)?;
     Ok((header, container))
 }
 
@@ -3871,6 +4199,44 @@ fn cleanup_failed_create(
     }
 }
 
+impl Container {
+    /// Makes the files of a container that is being created: an empty vault.
+    fn fill_new(
+        &mut self,
+        lock: &VaultLock,
+        progress: &mut dyn FnMut(u32, u32),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<(), ContainerError> {
+        if let Disk::File(_) = self.disk {
+            return fill_new_container(self, progress, should_stop);
+        }
+        let nothing = LogicalIndex::to_save(
+            &self.params,
+            Vec::new(),
+            crate::tags::Tags::new(),
+            Stamps::default(),
+        )?;
+        self.save_packs(lock, nothing, None)?;
+        progress(1, 1);
+        Ok(())
+    }
+
+    /// Removes the files of a pack vault that could not be created.
+    fn remove_new_packs(&mut self) {
+        if let Disk::Packs(packs) = &mut self.disk {
+            packs.remove_new_vault(&self.index.packs);
+        }
+    }
+
+    /// Whether no other device can have seen this pack vault, because it is
+    /// still being made. What a save replaces is then deleted at once.
+    fn set_unseen(&mut self, unseen: bool) {
+        if let Disk::Packs(packs) = &mut self.disk {
+            packs.set_unseen(unseen);
+        }
+    }
+}
+
 fn fill_new_container(
     container: &mut Container,
     progress: &mut dyn FnMut(u32, u32),
@@ -3896,7 +4262,7 @@ fn fill_new_container(
     if should_stop() {
         return Err(ContainerError::Cancelled);
     }
-    container.file.sync_all()?;
+    container.disk.file()?.sync_all()?;
     store::sync_dir(&container.dir);
     Ok(())
 }

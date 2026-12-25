@@ -11,13 +11,13 @@ use super::{
 };
 use pyxis_core::container::{
     self, CheckReport, Container, ContainerChanges, ContainerConflictKind, ContainerError,
-    DEFAULT_PAGE_SIZE, EntryKind, GrowthPlan, SalvageOptions, SalvageReport, SuperblockHealth,
-    format_byte_size,
+    DEFAULT_PAGE_SIZE, EntryKind, GrowthPlan, MAX_PACK_PAGE_SIZE, SalvageOptions, SalvageReport,
+    SuperblockHealth, SyncState, format_byte_size,
 };
 use pyxis_core::kdf::Strength;
 use pyxis_core::ops;
 use pyxis_core::store::{self, VaultLock};
-use pyxis_core::vault::{Algorithm, EntryId, Header};
+use pyxis_core::vault::{Algorithm, EntryId, Header, Layout};
 use pyxis_core::wipe;
 use std::error::Error;
 use std::fs::{self, File};
@@ -43,7 +43,37 @@ pub(crate) fn open_opened(
         _lock: lock,
         header: _,
     } = unlocked;
-    Ok((Container::open(dir, key, &lock)?, lock))
+    let c = Container::open(dir, key, &lock)?;
+    if let Some(sync) = c.sync_state()? {
+        for line in describe_sync(&sync) {
+            eprintln!("Warning: {line}");
+        }
+    }
+    Ok((c, lock))
+}
+
+/// What a sync app still has to bring, and what is to be merged.
+fn describe_sync(sync: &SyncState) -> Vec<String> {
+    let mut lines = Vec::new();
+    if sync.unread > 0 {
+        lines.push(format!(
+            "{} saved change(s) of this vault cannot be read yet. They are still being synced, or were lost, so this may not be the latest state.",
+            sync.unread
+        ));
+    }
+    if !sync.missing.is_empty() {
+        lines.push(format!(
+            "the data of {} file(s) is not here. It is still being synced, or was lost.",
+            sync.missing.len()
+        ));
+    }
+    if sync.others > 0 {
+        lines.push(format!(
+            "devices saved changes at the same time, and {} state(s) are not in this one yet. Run `pyxis merge` with this folder to take them in.",
+            sync.others
+        ));
+    }
+    lines
 }
 
 pub(crate) fn write_err(e: ContainerError) -> Box<dyn Error> {
@@ -112,6 +142,22 @@ fn vault_relative(name: &str) -> Result<String, Box<dyn Error>> {
     pyxis_core::vault::clean_entry_path(name).ok_or_else(|| "that name is not a safe path".into())
 }
 
+const SYNCED_WARNING: &str = "the layout for synced folders is new and experimental: keep a backup. \
+Whoever can see the folder sees when each save was made and about how large it was.";
+
+fn describe_layout(layout: Layout) -> &'static str {
+    match layout {
+        Layout::SingleFile => "single file (vault.pxc)",
+        Layout::Packs { hide_used: true } => {
+            "for a synced folder, padded so that its size does not show how much is in it"
+        }
+        Layout::Packs { hide_used: false } => {
+            "for a synced folder, not padded: its size shows how much is in it"
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_container(
     pw: &mut Passwords,
     dir: &Path,
@@ -119,6 +165,7 @@ pub(crate) fn create_container(
     strength: Strength,
     pages: u32,
     page_size: Option<u32>,
+    layout: Layout,
 ) -> CliResult {
     if dir.exists() {
         return Err(format!(
@@ -127,36 +174,57 @@ pub(crate) fn create_container(
         )
         .into());
     }
-    let page_size = page_size.unwrap_or(DEFAULT_PAGE_SIZE);
-    eprintln!(
-        "Warning: the container format is experimental. Reserved capacity grows in coarse \
+    let page_size = page_size.unwrap_or(match layout {
+        Layout::SingleFile => DEFAULT_PAGE_SIZE,
+        Layout::Packs { .. } => MAX_PACK_PAGE_SIZE,
+    });
+    match layout {
+        Layout::SingleFile => eprintln!(
+            "Warning: the container format is experimental. Reserved capacity grows in coarse \
 size steps when a write would not fit (or when you run `pyxis grow`). The file size \
 is visible without a password, so a grow reveals that capacity went up by a step."
-    );
+        ),
+        Layout::Packs { .. } => eprintln!("Warning: {SYNCED_WARNING}"),
+    }
     warn_about_strength(strength);
     let password = pw.read_new()?;
     check_new_password(password.as_bytes())?;
     let started = std::time::Instant::now();
-    let (header, _key, _lock, _c) = container::Container::create_with_keyfile(
-        dir,
-        password.as_bytes(),
-        pw.keyfile_digest(),
-        algorithm,
-        strength.params(),
-        page_size,
-        pages,
-        &mut |_, _| {},
-        &|| false,
-    )?;
+    let (header, _key, _lock, _c) = match layout {
+        Layout::SingleFile => Container::create_with_keyfile(
+            dir,
+            password.as_bytes(),
+            pw.keyfile_digest(),
+            algorithm,
+            strength.params(),
+            page_size,
+            pages,
+            &mut |_, _| {},
+            &|| false,
+        ),
+        Layout::Packs { hide_used } => Container::create_packs(
+            dir,
+            password.as_bytes(),
+            pw.keyfile_digest(),
+            algorithm,
+            strength.params(),
+            page_size,
+            hide_used,
+            &|| false,
+        ),
+    }?;
     let took = started.elapsed();
     println!(
         "Created experimental container vault at {} ({algorithm})",
         dir.display()
     );
-    println!(
-        "Capacity:   {} (visible without a password; grows later in fixed size steps if you confirm)",
-        describe_capacity(page_size, pages)
-    );
+    match layout {
+        Layout::SingleFile => println!(
+            "Capacity:   {} (visible without a password; grows later in fixed size steps if you confirm)",
+            describe_capacity(page_size, pages)
+        ),
+        Layout::Packs { .. } => println!("Layout:     {}", describe_layout(layout)),
+    }
     println!(
         "Strength:   {} ({}); unlocking takes about {:.1} s on this computer",
         strength.label(),
@@ -209,26 +277,17 @@ pub(crate) fn show_info(
         Some(s) => println!("Strength:   {}", s.label()),
         None => println!("Strength:   custom"),
     }
-    let file_len = fs::metadata(dir.join(store::CONTAINER_FILE))
-        .map(|m| m.len())
-        .ok();
-    // Capacity comes from the file length here, and from the authenticated
-    // superblock with --check-index. The header's page_count is only the
-    // create-time value (it is in the key-wrap AAD, so a grow can't update
-    // it), so it is never shown as capacity.
-    match file_len {
-        Some(n) => println!(
-            "Reserved:   {} (from file size)",
-            describe_capacity(
-                params.page_size,
-                pyxis_core::container::reserved_pages_for_len(params.page_size, n)
-            )
-        ),
-        None => println!("Reserved:   (container file missing)"),
-    }
-    match file_len {
-        Some(n) => println!("On disk:    {n} bytes (visible without a password)"),
-        None => println!("On disk:    (container file missing)"),
+    println!("Layout:     {}", describe_layout(params.layout));
+    match params.layout {
+        Layout::SingleFile => print_reserved(dir, params.page_size),
+        Layout::Packs { .. } => {
+            let files = container::pack_files(dir)?;
+            println!(
+                "On disk:    {} bytes in {} files (visible without a password)",
+                files.iter().map(|f| f.bytes).sum::<u64>(),
+                files.len()
+            );
+        }
     }
     for copy in container::find_copies(dir)? {
         println!("Other copy: {} (see `pyxis merge`)", copy.display());
@@ -242,13 +301,16 @@ pub(crate) fn show_info(
             .iter()
             .filter(|e| e.kind == EntryKind::File)
             .count();
-        println!(
-            "Live:       {} ({} of {} data pages in use, {} free)",
-            describe_capacity(c.page_size(), c.page_count()),
-            c.page_count().saturating_sub(c.free_pages()),
-            c.page_count(),
-            c.free_pages()
-        );
+        match params.layout {
+            Layout::SingleFile => println!(
+                "Live:       {} ({} of {} data pages in use, {} free)",
+                describe_capacity(c.page_size(), c.page_count()),
+                c.page_count().saturating_sub(c.free_pages()),
+                c.page_count(),
+                c.free_pages()
+            ),
+            Layout::Packs { .. } => println!("In use:     {} bytes", c.used_bytes()),
+        }
         println!("Files:      {files}");
         if c.health() == SuperblockHealth::Degraded {
             println!("State:      degraded (mutations refused)");
@@ -257,6 +319,30 @@ pub(crate) fn show_info(
         println!("Files:      (encrypted; use --check-index or `list` to see the count)");
     }
     Ok(())
+}
+
+/// Capacity comes from the file length here, and from the authenticated
+/// superblock with --check-index. The header's page_count is only the
+/// create-time value (it is in the key-wrap AAD, so a grow can't update it),
+/// so it is never shown as capacity.
+fn print_reserved(dir: &Path, page_size: u32) {
+    match fs::metadata(dir.join(store::CONTAINER_FILE)) {
+        Ok(meta) => {
+            let pages = container::reserved_pages_for_len(page_size, meta.len());
+            println!(
+                "Reserved:   {} (from file size)",
+                describe_capacity(page_size, pages)
+            );
+            println!(
+                "On disk:    {} bytes (visible without a password)",
+                meta.len()
+            );
+        }
+        Err(_) => {
+            println!("Reserved:   (container file missing)");
+            println!("On disk:    (container file missing)");
+        }
+    }
 }
 
 /// Parse a size like `32M`, `128MiB`, `1024K`, or a raw byte count.
@@ -355,6 +441,9 @@ pub(crate) fn compact(pw: &mut Passwords, dir: &Path) -> CliResult {
     let unlocked = super::unlock_vault(pw, dir)?;
     let (mut c, lock) = open_opened(dir, unlocked)?;
     warn_if_degraded(&c);
+    if c.params().layout != Layout::SingleFile {
+        return Err("a vault for a synced folder has no reserved room to give back".into());
+    }
     let before = c.page_count();
     let page_size = c.page_size();
     let outcome = c.compact(&lock)?;
@@ -925,12 +1014,25 @@ pub(crate) fn check(pw: &mut Passwords, dir: &Path) -> CliResult {
     if report.is_fully_ok() {
         println!("This container checked out. Nothing was changed.");
         Ok(())
+    } else if is_only_not_synced(&report) {
+        Err("this folder is not completely synced or merged yet, as said above; nothing is known to be damaged (the vault was not changed)".into())
     } else {
         eprintln!(
             "Run `pyxis recover <new-folder>` to copy every fully authenticated entry into a new container. The original is not changed."
         );
         Err("the check found problems (the vault was not changed)".into())
     }
+}
+
+/// All that is wrong is what the sync app, or a merge, may still bring.
+fn is_only_not_synced(report: &CheckReport) -> bool {
+    let Some(sync) = &report.sync else {
+        return false;
+    };
+    let is_missing = |id: &EntryId| sync.missing.contains(id);
+    report.index_ok
+        && (report.damaged.iter()).all(|e| e.id.as_ref().is_some_and(is_missing))
+        && report.partial.iter().all(|e| is_missing(&e.id))
 }
 
 pub(crate) fn recover(
@@ -955,7 +1057,10 @@ pub(crate) fn recover(
         &lock,
         dest,
         password.as_bytes(),
-        SalvageOptions { include_partial },
+        SalvageOptions {
+            include_partial,
+            ..SalvageOptions::default()
+        },
         &mut |done, total| {
             bar.set_length(u64::from(total.max(1)));
             bar.set_position(u64::from(done));
@@ -968,13 +1073,74 @@ pub(crate) fn recover(
     Ok(())
 }
 
+pub(crate) fn convert(pw: &mut Passwords, dir: &Path, dest: &Path, layout: Layout) -> CliResult {
+    // The password unlocks the vault and locks the new one.
+    let (lock, header) = store::open_exclusive(dir)?;
+    if header.container().layout == layout {
+        return Err("the vault has that layout already".into());
+    }
+    if let Layout::Packs { .. } = layout {
+        eprintln!("Warning: {SYNCED_WARNING}");
+    }
+    let password = pw.read("Password: ")?;
+    let digest = pw.keyfile_digest().filter(|_| header.requires_keyfile());
+    let key = pyxis_core::vault::unlock_with_keyfile(&header, password.as_bytes(), digest)?;
+    let had_recovery_key = header.has_recovery_key();
+    let unlocked = Unlocked {
+        key,
+        _lock: lock,
+        header,
+    };
+    let (mut c, _lock) = open_opened(dir, unlocked)?;
+    let bar = progress_bar(1, "Copying");
+    let result = c.convert(
+        dest,
+        password.as_bytes(),
+        digest,
+        layout,
+        &mut |done, total| {
+            bar.set_length(u64::from(total.max(1)));
+            bar.set_position(u64::from(done));
+        },
+        &|| false,
+    );
+    bar.finish_and_clear();
+    let report = result.map_err(write_err)?;
+    println!(
+        "Copied {} entr{} into the new vault {}",
+        report.recovered.len(),
+        if report.recovered.len() == 1 {
+            "y"
+        } else {
+            "ies"
+        },
+        dest.display()
+    );
+    println!("Layout:     {}", describe_layout(layout));
+    println!(
+        "It opens with the same password{}. {} was not changed: check the new vault before you delete the old one.",
+        if digest.is_some() { " and keyfile" } else { "" },
+        dir.display()
+    );
+    if had_recovery_key {
+        println!("It has no recovery key. Make a new one with `pyxis recovery create`.");
+    }
+    Ok(())
+}
+
 fn print_check(report: &CheckReport) {
     println!("Container check");
     println!(
         "  Header:              {}",
         if report.header_ok { "ok" } else { "failed" }
     );
-    for (i, slot) in report.slots.iter().enumerate() {
+    // A vault for a synced folder has no slots.
+    let slots = if report.sync.is_some() {
+        &[]
+    } else {
+        &report.slots[..]
+    };
+    for (i, slot) in slots.iter().enumerate() {
         let status = if slot.authentic {
             match slot.generation {
                 Some(g) => format!("ok (generation {g})"),
@@ -1009,6 +1175,20 @@ fn print_check(report: &CheckReport) {
         None => "unreadable",
     };
     println!("  Health:              {health}");
+    if let Some(sync) = &report.sync {
+        let lines = describe_sync(sync);
+        println!(
+            "  Synced:              {}",
+            if lines.is_empty() {
+                "completely"
+            } else {
+                "not completely"
+            }
+        );
+        for line in lines {
+            println!("    {line}");
+        }
+    }
     println!();
     if !report.healthy.is_empty() {
         println!("  Healthy ({}):", report.healthy.len());

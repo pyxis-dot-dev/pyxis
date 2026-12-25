@@ -273,6 +273,7 @@ impl World {
                     },
                     thumb_size: 0,
                     thumb_pages: Vec::new(),
+                    pages_id: None,
                 });
             }
             Act::Edit | Act::SaveWithOldPyxis => {
@@ -590,6 +591,7 @@ fn a_folder_of_another_vault_is_added_once() {
         pages: Vec::new(),
         thumb_size: 0,
         thumb_pages: Vec::new(),
+        pages_id: None,
     };
     let index = |entries: Vec<IndexEntry>, instance| {
         let page = [PageRef { index: 0, instance }];

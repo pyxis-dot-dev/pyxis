@@ -6,8 +6,8 @@ use indicatif::ProgressBar;
 use pyxis_core::container::{
     Container, MergeChoices, MergeReport, MergeVersion, OtherCopy, format_byte_size,
 };
-use pyxis_core::store;
-use pyxis_core::vault;
+use pyxis_core::store::{self, VaultLock};
+use pyxis_core::vault::{self, Layout};
 use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
@@ -17,11 +17,14 @@ use zeroize::Zeroizing;
 pub(crate) fn merge(
     pw: &mut Passwords,
     dir: &Path,
-    from: &Path,
+    from: Option<&Path>,
     dry_run: bool,
     auto_grow: bool,
     other_keyfile: Option<&Path>,
 ) -> CliResult {
+    let Some(from) = from else {
+        return merge_states(pw, dir, dry_run);
+    };
     let real = |path: &Path| {
         fs::canonicalize(path).map_err(|e| context(format!("couldn't open {}", path.display()), e))
     };
@@ -33,19 +36,75 @@ pub(crate) fn merge(
     let (mut c, lock) = open_opened(dir, unlocked)?;
     warn_if_degraded(&c);
     let other = open_other(pw, &c, from, other_keyfile)?;
-    let plan = c.plan_merge(&other, &|| false)?;
-    let report = plan.report();
-
-    print_report(report, if dry_run { "would be" } else { "will be" });
-    if dry_run {
-        println!("Nothing was changed (--dry-run).");
+    c.set_auto_grow(auto_grow);
+    let report = merge_one(&mut c, &lock, &other, dry_run)?;
+    if dry_run || report.is_nothing_new() {
         return Ok(());
     }
-    c.set_auto_grow(auto_grow);
+    println!("Merged. {} was not changed.", from.display());
+    let is_conflict_copy = other_path.parent() == Some(&*own);
+    if is_conflict_copy && report.complete && report.tags_left_out == 0 {
+        println!("Everything in it is in the vault now, so you can delete it.");
+    }
+    Ok(())
+}
+
+/// Takes in what other devices saved in the same folder at the same time.
+fn merge_states(pw: &mut Passwords, dir: &Path, dry_run: bool) -> CliResult {
+    let header = store::read_header(dir)?;
+    if header.container().layout == Layout::SingleFile {
+        return Err(
+            "say what to merge: the conflict copy of vault.pxc, or the folder of another vault"
+                .into(),
+        );
+    }
+    let unlocked = unlock_vault(pw, dir)?;
+    let (mut c, lock) = open_opened(dir, unlocked)?;
+    let count = c.other_states().len();
+    if count == 0 {
+        println!("There is nothing to merge.");
+        return Ok(());
+    }
+    if dry_run {
+        for nth in 0..count {
+            println!("State {} of {count}:", nth + 1);
+            let other = OtherCopy::open_state(&c, nth)?;
+            merge_one(&mut c, &lock, &other, true)?;
+        }
+        return Ok(());
+    }
+    // Each merge takes the state out of the list, and perhaps others with it.
+    let mut left = count;
+    while left > 0 {
+        let other = OtherCopy::open_state(&c, 0)?;
+        merge_one(&mut c, &lock, &other, false)?;
+        let now = c.other_states().len();
+        if now >= left {
+            return Err("a state of this vault could not be merged completely".into());
+        }
+        left = now;
+    }
+    println!("Merged.");
+    Ok(())
+}
+
+/// Says what merging `other` does, and does it unless this is a `dry_run`.
+fn merge_one(
+    c: &mut Container,
+    lock: &VaultLock,
+    other: &OtherCopy,
+    dry_run: bool,
+) -> Result<MergeReport, Box<dyn Error>> {
+    let plan = c.plan_merge(other, &|| false)?;
+    print_report(plan.report(), if dry_run { "would be" } else { "will be" });
+    if dry_run {
+        println!("Nothing was changed (--dry-run).");
+        return Ok(plan.report().clone());
+    }
     let bar: RefCell<Option<ProgressBar>> = RefCell::default();
     let result = c.merge(
-        &lock,
-        &other,
+        lock,
+        other,
         &plan,
         &MergeChoices::default(),
         &mut |done, total| {
@@ -59,15 +118,7 @@ pub(crate) fn merge(
         bar.finish_and_clear();
     }
     result.map_err(write_err)?;
-    if report.is_nothing_new() {
-        return Ok(());
-    }
-    println!("Merged. {} was not changed.", from.display());
-    let is_conflict_copy = other_path.parent() == Some(&*own);
-    if is_conflict_copy && report.complete && report.tags_left_out == 0 {
-        println!("Everything in it is in the vault now, so you can delete it.");
-    }
-    Ok(())
+    Ok(plan.report().clone())
 }
 
 fn open_other(

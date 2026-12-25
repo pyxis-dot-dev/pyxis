@@ -8,7 +8,7 @@ use pyxis_core::problem;
 use pyxis_core::rekey;
 use pyxis_core::single_file::{self, Format};
 use pyxis_core::store::{self, from_hex};
-use pyxis_core::vault::{self, Algorithm, VaultKey};
+use pyxis_core::vault::{self, Algorithm, Layout, VaultKey};
 use pyxis_core::{KdfParams, wipe};
 use std::error::Error;
 use std::fs::{self, File};
@@ -85,6 +85,15 @@ impl From<StrengthArg> for Strength {
     }
 }
 
+/// `convert --to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum LayoutArg {
+    /// For a synced folder: many files that never change.
+    Synced,
+    /// One file of a fixed size.
+    Single,
+}
+
 // An enum is a type that's one of several variants. Here: one per command.
 #[derive(Subcommand)]
 enum Command {
@@ -113,9 +122,33 @@ enum Command {
         /// on a write).
         #[arg(long, default_value = "64")]
         pages: u32,
-        /// Size of each reserved page in bytes (default: 1048576).
+        /// Size of each page in bytes (default: 1048576, or 65536 with
+        /// --synced).
         #[arg(long)]
         page_size: Option<u32>,
+        /// For a folder that Syncthing, Dropbox and the like keep in sync:
+        /// the vault is many files that never change, so only what is new is
+        /// uploaded, and changes from several devices can be merged. Needs
+        /// no reserved pages. Older Pyxis versions and pyxisOS can't open it.
+        #[arg(long, conflicts_with = "pages")]
+        synced: bool,
+        /// With --synced: don't pad the vault. It is then smaller, but its
+        /// size shows how much is in it.
+        #[arg(long, requires = "synced")]
+        no_padding: bool,
+    },
+    /// Copy a vault into a NEW one with another layout: for a synced folder
+    /// (see `create --synced`), or with a single file of a fixed size. Same
+    /// password, keyfile, files, tags and folders, but a new master key and
+    /// no recovery key. The vault itself is not changed.
+    Convert {
+        dir: PathBuf,
+        dest: PathBuf,
+        #[arg(long, value_enum)]
+        to: LayoutArg,
+        /// With `--to synced`: see `create --no-padding`.
+        #[arg(long)]
+        no_padding: bool,
     },
     /// Show a vault's settings (algorithm, Argon2 cost, index). No password
     /// needed, unless you add --check-index.
@@ -275,11 +308,13 @@ enum Command {
     /// (conflicted copy).pxc"), or the folder of another copy or another
     /// vault. It is only read, never changed. A file that was changed in
     /// both copies is kept twice: nothing is lost, and you decide later.
+    /// Without OTHER, a vault for a synced folder takes in what other devices
+    /// saved at the same time.
     /// If the other vault has its own password, `--password-stdin` reads it
     /// from the second line.
     Merge {
         dir: PathBuf,
-        other: PathBuf,
+        other: Option<PathBuf>,
         /// Only show what would happen.
         #[arg(long)]
         dry_run: bool,
@@ -484,14 +519,36 @@ fn run(cli: Cli) -> CliResult {
             strength,
             pages,
             page_size,
-        } => container_cli::create_container(
-            pw,
-            &dir,
-            algorithm.into(),
-            strength.into(),
-            pages,
-            page_size,
-        ),
+            synced,
+            no_padding,
+        } => {
+            let layout = if synced {
+                Layout::Packs {
+                    hide_used: !no_padding,
+                }
+            } else {
+                Layout::SingleFile
+            };
+            let (algorithm, strength) = (algorithm.into(), strength.into());
+            container_cli::create_container(pw, &dir, algorithm, strength, pages, page_size, layout)
+        }
+        Command::Convert {
+            dir,
+            dest,
+            to,
+            no_padding,
+        } => {
+            let layout = match to {
+                LayoutArg::Synced => Layout::Packs {
+                    hide_used: !no_padding,
+                },
+                LayoutArg::Single if no_padding => {
+                    return Err("--no-padding only goes with `--to synced`".into());
+                }
+                LayoutArg::Single => Layout::SingleFile,
+            };
+            container_cli::convert(pw, &dir, &dest, layout)
+        }
         Command::Info { dir, check_index } => {
             let header = store::read_header(&dir)?;
             container_cli::show_info(pw, &dir, &header, check_index)
@@ -587,7 +644,7 @@ fn run(cli: Cli) -> CliResult {
         } => merge_cli::merge(
             pw,
             &dir,
-            &other,
+            other.as_deref(),
             dry_run,
             auto_grow,
             other_keyfile.as_deref(),

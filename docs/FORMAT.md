@@ -4,13 +4,14 @@
 password) holds a random *master key*, locked with your password in a key slot. The vault's contents live inside one
 pre-allocated container file (`vault.pxc`), divided into authenticated fixed-size pages. Unused
 pages are filled with real dummy ciphertext so directory listings do not reveal file count or
-individual sizes — only the reserved capacity.
+individual sizes — only the reserved capacity. A vault made for a synced folder has the *pack layout*
+instead: many files that are written once, in place of `vault.pxc` (section 4.5).
 
 This document describes every byte, so that a compatible reader can be written without reading the
 Rust code.
 
-Status: header version **3**, index version **3**, as implemented in `crates/pyxis-core` (`vault.rs`, `chunked.rs`,
-`cipher.rs`, `store.rs`, `container.rs`, `tags.rs`, `thumbs.rs`, `kdf.rs`, `single_file.rs`, `quick.rs`).
+Status: header version **3**, index version **3** (**4** in the pack layout), as implemented in `crates/pyxis-core` (`vault.rs`, `chunked.rs`,
+`cipher.rs`, `store.rs`, `container.rs`, `container/packs.rs`, `tags.rs`, `thumbs.rs`, `kdf.rs`, `single_file.rs`, `quick.rs`).
 The test `crates/pyxis-core/tests/format_doc.rs` checks the sizes, offsets and labels below against the code.
 
 Contents:
@@ -38,6 +39,8 @@ my-vault/
   .pyxis.lock               advisory lock, empty, not secret; safe to delete when no program has the vault open
 ```
 
+A vault with the pack layout has the folders `packs/` and `roots/` in place of `vault.pxc` (section 4.5).
+
 On Android, switching on quick unlock (optional) adds, in the app's private storage and NOT in
 the vault folder (`<app data>/quick/<vault id as 32 hex>/`):
 ```text
@@ -47,7 +50,7 @@ the vault folder (`<app data>/quick/<vault id as 32 hex>/`):
 
 Temporary files that may appear in the vault folder:
 - `vault.pxh.pxtmp` (during password change)
-- `<name>.<16 random hex>.pxtmp` (atomic writes)
+- `<name>.<16 random hex>.pxtmp` (atomic writes; in the pack layout also in `packs/` and `roots/`)
 - `vault.pxc.rekey`, `vault.pxh.rekey`, `vault.pxc.old`, `vault.pxh.old`, `vault.rekey-commit` (during rekey)
 
 *(Note: when in-vault archive creation spills past 32 MiB of RAM, `ArchiveScratch`
@@ -146,6 +149,9 @@ Defined extensions:
 * `0x8001` (`EXT_REQUIRE_KEYFILE`, critical, length `0`, empty value): indicates that the vault's
   password slot mixes a keyfile (`pyxis/v1/keyfile-kek`). Non-empty values or duplicate `0x8001`
   records are rejected as `BadHeader`. No keyfile path or identifier is stored.
+* `0x8002` (critical, length `2`): the vault has the pack layout (§4.5). The first byte is the layout, `1`;
+  the second one is `1` if used space is hidden, or `0`. Any other value is refused as "newer version of
+  Pyxis". The page count in the fixed part has no meaning then, and is 8.
 
 **MAC** (last 32 bytes): `HMAC-SHA256(key = HKDF-SHA256(ikm = master, info = "pyxis/v1/header-mac"),
 every header byte before the MAC)`. It is checked right after the master key is unwrapped (and
@@ -288,6 +294,113 @@ have, so that adding it again changes nothing.
 that changed something longest ago are dropped. A file they deleted then looks new if a very old copy
 is merged: it can come back, but nothing is lost.
 
+### 4.5 Pack layout (optional, for synced folders)
+
+A vault with the critical header extension `0x8002` (§3) has no `vault.pxc`. Its pages are in many files
+that are written once and never changed again, so a sync app uploads only what is new, and two devices never
+change the same file:
+
+```text
+my-vault/
+  vault.pxh
+  packs/<pack id>.pxp       16, 32, 64, 128 or 256 pages
+  roots/<root id>.pxr       4096 bytes, one per save
+```
+
+Ids are 16 bytes from `OsRng`, new for each attempt to write a file; in file names they are 32 lowercase hex
+digits. Files with any other name are ignored. The page size is at most 64 KiB, which is also what new vaults
+have, so a pack is 1 to 16 MiB.
+
+**Pack.** A pack is a row of page envelopes (§4.1) without a header. The location of a page is its number in
+the pack, from 0, and its instance is the pack id. A page reference `(page, instance)` so names the file as
+well. The kinds are the same as in `vault.pxc`. Pages that a save does not need are dummies (kind `0`). A
+**padding pack** has only dummies.
+
+**Root.** One page envelope of 4096 bytes, whatever the vault's page size is, with kind `5`, location 0, and
+the root id as the instance. Its plaintext, padded with zeros:
+
+```text
+"PXRT" ‖ version 1 (u8) ‖ vault id (16) ‖ generation (u64) ‖ saved at (i64, seconds since 1970)
+‖ stamp of this save: writer id (16) ‖ count (u32)
+‖ index length in bytes (u32) ‖ number of index extents (u32, 1 to 128)
+‖ per extent: pack id (16) ‖ first page (u32) ‖ page count (u32)
+```
+
+**Index version 4** is the index of a pack vault, and of no other. After the generation it has a list of packs,
+and entries refer to pages by the numbers in it:
+
+```text
+"PXCI" ‖ version 4 ‖ vault id (16) ‖ generation (u64, must match the root)
+‖ padded size (u32, in units of 16 pages; 0 if used space is not hidden)
+‖ pack count (u32) ‖ per pack: id (16) ‖ page count (u16) ‖ state (u8) ‖ retired at (i64)
+‖ entry count (u32) ‖ entries and sections as in version 3
+page list = extent count (u32) ‖ per extent: pack number (u32, from 0) ‖ first page (u16) ‖ page count (u16)
+```
+
+* The states: `0` in use, `1` padding, `2` retired. A pack is **retired** if no entry and not the index has a
+  page in it any more. Since when is in seconds since 1970 (0 for the other states).
+* An entry may have the critical field `0x8001`, content id (16 bytes): its data and thumbnail pages were
+  written for that entry id. Without the field, that is the entry's own id. A merge so sets a version aside
+  (§4.4) without writing it again.
+* The change stamps (section `2`, §4.4) are always there. Each save has a stamp of its own, also if it changes
+  only a thumbnail, and the list of writers includes it.
+* **A new content stamp always means newly written pages**, also where a file has the same content as before
+  (one version of a conflict was chosen, or two equal files became one). Another device may have dropped the
+  old pages long ago, and it cannot know that somebody still needs them. Two entries use the same page only if
+  they have the same content stamp.
+
+**Save.** Everything is new files, each written under a temporary name in the same folder (§1), fsynced, and
+renamed: first the packs with the new data and index pages, then `packs/` is fsynced, then the root, then
+`roots/`. Whatever fails before the root has its name leaves only files that no root refers to, and the
+writer removes those it wrote; after a crash they stay. Before each save the writer checks that `vault.pxh`
+still belongs to its key. A pack that an earlier root lists gets no new references: what a save adds is in packs
+that no root knows yet.
+
+**Open.** A root **counts** as soon as its index can be read. Of those, the greatest by (generation, writer id,
+count) is opened. A file whose packs are not there is listed, and reading it fails: its data is still being
+synced, or lost. Roots of another size, that cannot be opened with the key, or whose index cannot be read, are
+reported as a vault that is not completely synced. If no root counts, nothing is opened. If a root or an index has a higher
+version than the reader knows, the vault is refused as "newer version of Pyxis".
+
+A root has been **replaced** if the list of writers of another root that counts includes its stamp. The roots
+that are left when all replaced ones are taken away are the current states of the vault: one, or several if
+devices saved without knowing of each other. They are merged like conflict copies (§4.4), except that data is
+not copied: it is in the folder already. If both hold the same content stamp with different pages, the data and
+the thumbnail of one side stay together: of the side whose first data page is in the pack with the greater id,
+or, if that is the same, whose first thumbnail page is. So all devices choose alike, whichever side merges. The
+generation of a new root is one more than the greatest one of the states it is made from. A merge that changes
+no file may be left unsaved; the next save then replaces both states.
+
+Two states may give a pack different states in their lists. In the merged list, a pack with a live page is in
+use, whatever the lists say, a padding pack stays one, and all others are retired, since the later one if
+both lists have a time. A padding pack that only one side lists and that is not there is left out.
+
+**Padding.** The second byte of the header extension says if used space is hidden (`1`) or not (`0`). If so, all
+packs in the list together are at least the *padded size*: a step of the ladder in §6.2, in units of 16 pages.
+A save raises it to the smallest step that holds all packs but the padding. It is never lowered by a save:
+otherwise a vault at the edge of a step would write and delete a fifth of its size again and again. Padding
+packs make up the difference. Each has the largest pack size that is at most 1/32 of the padded size (at least
+16 pages). One is deleted when the others reach the padded size without it, the greatest id first. So the total
+is between a step and one padding pack more. A padding pack that is missing is no damage.
+
+**Deleting files.** A retired pack may still be needed by a device that has not seen the newer state, so it
+stays for a while. *(Cleanup is not written yet: nothing but padding is deleted.)* A pack that is not in the
+list is never deleted by itself: it may belong to a root that is still on its way.
+
+**What a reader refuses** as damaged, besides wrong magic, vault id, or length:
+
+* header: extension `0x8002` twice, a page count other than 8, or a page size above 64 KiB;
+* root: version 0; a count of 0; no extents or more than 128; an empty extent, or one that ends after page 256;
+  an index over 16 MiB, or a length that does not fit the number of pages; bytes other than 0 after the end; a
+  stamp that is not the last one of its writer in the index;
+* packs: an id twice; another page count or state than those above; more than 2^24 pages in all; a pack with a
+  live page that is not "in use", or one that is without any;
+* entries: a pack number that is not in the list; an extent that is empty or ends after its pack; more or fewer
+  pages than the size needs; a page used by two entries with different content stamps, or twice by one, or by an
+  entry and the index; content id twice or on a folder; missing or unreadable change stamps.
+
+Counts are checked against the bytes that are left before memory is reserved for them.
+
 ---
 
 ## 5. Key derivation summary
@@ -393,8 +506,10 @@ Holds HMAC-SHA256-authenticated quick-unlock policy rules, counters, and timesta
 
 ## 9. Versions and compatibility
 
-* Header version `3`, page format `2`, superblock version `1`, index version `3`.
+* Header version `3`, page format `2`, superblock version `1`, index version `3`. In the pack layout: root
+  version `1`, index version `4`. Pyxis versions up to 0.2.0 refuse a vault with it, because they do not know
+  the critical header extension `0x8002`.
 * A newer header, superblock or index version, an unknown flag or an unknown critical extension or
   field is refused with "made by a newer version of Pyxis"; nothing is changed.
-* Header magic `PYXH`, superblock `PXSB`, index `PXCI`.
+* Header magic `PYXH`, superblock `PXSB`, index `PXCI`, root `PXRT`.
 * Temp file suffix: `.pxtmp`.

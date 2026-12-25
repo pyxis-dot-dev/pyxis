@@ -15,8 +15,8 @@
 //! - After truncate: file is exactly at the bucket size.
 
 use super::{
-    Container, ContainerError, CrashAt, IndexSize, KIND_DATA, KIND_THUMB, MIN_PAGE_COUNT, bit_get,
-    bit_set, capacity_buckets, capacity_pages_at_least, check_lock, encode_index,
+    Container, ContainerError, CrashAt, Disk, IndexSize, KIND_DATA, KIND_THUMB, MIN_PAGE_COUNT,
+    bit_get, bit_set, capacity_buckets, capacity_pages_at_least, check_lock, encode_index,
     expected_file_len, format_byte_size, free_map_len, index_room, pages_for_bytes,
 };
 use crate::store::VaultLock;
@@ -56,6 +56,9 @@ impl Container {
     /// entries and tags plus copy-on-write index headroom. Returns `None` if
     /// the container is already at or below that bucket.
     pub fn compaction_target_pages(&self) -> Result<Option<u32>, ContainerError> {
+        if let Disk::Packs(_) = self.disk {
+            return Ok(None);
+        }
         let mut n_data = 0u32;
         let mut n_thumb = 0u32;
         for e in &self.index.entries {
@@ -132,6 +135,11 @@ impl Container {
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
+        if let Disk::Packs(_) = self.disk {
+            return Err(ContainerError::InvalidInput(
+                "a vault for a synced folder cannot be compacted",
+            ));
+        }
         self.ensure_can_commit()?;
         // A stream's pages are in no index yet, so relocation would not
         // move them and shrinking could cut them off.
@@ -278,7 +286,7 @@ impl Container {
             bit_set(&mut new_free, p.index, false);
         }
 
-        self.file.sync_all()?;
+        self.disk.file()?.sync_all()?;
 
         let old_count = self.params.page_count;
         self.params.page_count = target_pages;
@@ -315,8 +323,8 @@ impl Container {
     pub(super) fn cut_to_page_count(&mut self) -> Result<(), ContainerError> {
         self.check_file()?;
         let new_len = expected_file_len(self.params.page_size, self.params.page_count);
-        self.file.set_len(new_len)?;
-        self.file.sync_all()?;
+        self.disk.file()?.set_len(new_len)?;
+        self.disk.file()?.sync_all()?;
         Ok(())
     }
 }

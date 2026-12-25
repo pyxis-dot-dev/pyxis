@@ -22,7 +22,7 @@
 //! or unknown. It stays, and is reported ([`Merged::unsure`]).
 
 use crate::container::stamps::{Dot, EntryStamp, SeenWriter, Stamps, WriterId};
-use crate::container::{ContainerError, EntryKind, IndexEntry, LogicalIndex};
+use crate::container::{ContainerError, EntryKind, IndexEntry, LogicalIndex, PageRef};
 use crate::ops;
 use crate::tags::{MAX_TAGS_PER_ENTRY, TagError, Tags, tag_key};
 use crate::vault::{EntryId, MAX_NAME_LEN};
@@ -766,15 +766,22 @@ fn finish(kept: Vec<Kept<'_>>, writers: Vec<SeenWriter>) -> Result<Merged, Conta
             pages: k.held.entry.pages.clone(),
             thumb_size: k.held.entry.thumb_size,
             thumb_pages: k.held.entry.thumb_pages.clone(),
+            pages_id: pages_id_for(&k.id, k.held.entry),
         });
     }
     Ok(merged)
 }
 
+/// What `IndexEntry::pages_id` is if the entry `id` has the pages of `source`.
+fn pages_id_for(id: &EntryId, source: &IndexEntry) -> Option<EntryId> {
+    Some(*source.pages_id()).filter(|pages_id| pages_id != id)
+}
+
 impl Merged {
-    /// If saving this would change nothing in `ours`.
-    pub(crate) fn is_like(&self, ours: &LogicalIndex) -> bool {
-        self.stamps == ours.stamps
+    /// If saving this would change nothing in `ours`, but maybe what it has
+    /// seen.
+    pub(crate) fn has_files_of(&self, ours: &LogicalIndex) -> bool {
+        self.stamps.entries == ours.stamps.entries
             && self.entries.len() == ours.entries.len()
             && (self.entries.iter().zip(&self.from).enumerate()).all(|(i, (e, from))| {
                 let old = &ours.entries[i];
@@ -783,6 +790,39 @@ impl Merged {
                     && e.name == old.name
                     && self.tags.get(&e.id) == ours.tags.get(&e.id)
             })
+    }
+
+    /// If saving this would change nothing in `ours`.
+    pub(crate) fn is_like(&self, ours: &LogicalIndex) -> bool {
+        self.stamps.writers == ours.stamps.writers && self.has_files_of(ours)
+    }
+
+    /// Two states of a pack vault may have the same version of a file on
+    /// different pages, if a device wrote it again. Those in the pack with
+    /// the greater id stay, so that all devices agree.
+    pub(crate) fn agree_on_pages(&mut self, ours: &LogicalIndex, theirs: &LogicalIndex) {
+        let pack = |pages: &[PageRef]| pages.first().map(|page| page.instance);
+        let rank = |e: &IndexEntry| (pack(&e.pages), pack(&e.thumb_pages));
+        for (at, entry) in self.entries.iter_mut().enumerate() {
+            let content = self.stamps.entries[at].content;
+            let held_by = |index: &LogicalIndex| {
+                let pos = index.by_id.get(&entry.id).copied()?;
+                (index.stamps.entries[pos].content == content).then_some(pos)
+            };
+            let (Some(x), Some(y)) = (held_by(ours), held_by(theirs)) else {
+                continue;
+            };
+            let (from, source) = if rank(&theirs.entries[y]) > rank(&ours.entries[x]) {
+                ((Side::Theirs, y), &theirs.entries[y])
+            } else {
+                ((Side::Ours, x), &ours.entries[x])
+            };
+            self.from[at] = from;
+            entry.pages = source.pages.clone();
+            entry.thumb_size = source.thumb_size;
+            entry.thumb_pages = source.thumb_pages.clone();
+            entry.pages_id = pages_id_for(&entry.id, source);
+        }
     }
 
     /// If the questions to the user are about the same versions of the files
@@ -832,6 +872,7 @@ impl Merged {
                 entry.pages = version.pages.clone();
                 entry.thumb_size = version.thumb_size;
                 entry.thumb_pages = version.thumb_pages.clone();
+                entry.pages_id = pages_id_for(&entry.id, version);
                 self.stamps.entries[first].saved_at = self.stamps.entries[second].saved_at;
             }
             // A new version, although nothing in it is new: if another device

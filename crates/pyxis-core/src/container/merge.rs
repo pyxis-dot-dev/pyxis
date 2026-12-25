@@ -18,8 +18,8 @@
 use super::recover::{Inspector, Snapshot};
 use super::stamps::{SeenWriter, WriterId};
 use super::{
-    Container, ContainerError, CrashAt, IndexEntry, IndexSize, LogicalIndex, PageSource,
-    alloc_pages, check_lock, data_room, pages_for_bytes, placeholder_pages,
+    Container, ContainerError, CrashAt, Disk, IndexEntry, IndexSize, LogicalIndex, PageSource,
+    check_lock, data_room, pages_for_bytes, placeholder_pages,
 };
 use crate::quick::same_key;
 use crate::store::{self, VaultLock};
@@ -70,6 +70,12 @@ impl OtherCopy {
         Self::newest(Inspector::open_readonly(dir, key)?)?.ok_or(UNREADABLE)
     }
 
+    /// One of the other current states of the pack vault `vault`
+    /// ([`Container::other_states`] lists them).
+    pub fn open_state(vault: &Container, nth: usize) -> Result<OtherCopy, ContainerError> {
+        Inspector::open_state(vault, nth).map(OtherCopy)
+    }
+
     fn newest(inspector: Inspector) -> Result<Option<OtherCopy>, ContainerError> {
         match inspector.into_newest() {
             Ok(newest) => Ok(newest.map(OtherCopy)),
@@ -80,7 +86,7 @@ impl OtherCopy {
 
     fn pages(&self) -> PageSource<'_> {
         PageSource {
-            file: &self.0.file,
+            disk: &self.0.disk,
             key: &self.0.key,
             params: &self.0.params,
         }
@@ -177,7 +183,12 @@ impl MergeReport {
             && self.unsure.iter().all(|file| file.is_ours)
     }
 
-    fn new(ours: &LogicalIndex, merged: &Merged) -> MergeReport {
+    fn new(
+        ours: &LogicalIndex,
+        theirs: &LogicalIndex,
+        merged: &Merged,
+        shared: Shared,
+    ) -> MergeReport {
         let mut report = MergeReport {
             skipped: merged.skipped,
             tags_left_out: merged.tags_left_out,
@@ -215,10 +226,9 @@ impl MergeReport {
                 is_ours: ours.by_id.contains_key(id),
             });
         }
-        for ((e, from), stamp) in
-            (merged.entries.iter().zip(&merged.from)).zip(&merged.stamps.entries)
-        {
-            if is_written(e, *from, ours) {
+        let entries = merged.entries.iter().zip(&merged.from);
+        for (at, ((e, from), stamp)) in entries.zip(&merged.stamps.entries).enumerate() {
+            if merged.is_written(at, ours, theirs, shared) {
                 report.bytes = report.bytes.saturating_add(e.size);
             }
             // The same file may have been here under another id.
@@ -260,11 +270,39 @@ impl MergeReport {
     }
 }
 
-/// If the content of a merged entry has to be written into this vault: it is
-/// in the other copy, or here under another id. Each page names its entry.
-fn is_written(e: &IndexEntry, from: At, ours: &LogicalIndex) -> bool {
-    let (side, pos) = from;
-    side == Side::Theirs || ours.entries[pos].id != e.id
+/// What the merged vault can take over without writing it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shared {
+    /// `vault.pxc`: what is in it already, under the same id. Each page names
+    /// its entry.
+    SameEntry,
+    /// The packs of this vault.
+    OurPacks,
+    /// Two states of a pack vault, which are in one folder: the packs of both.
+    AllPacks,
+}
+
+impl Merged {
+    /// If the content of an entry has to be written into this vault.
+    fn is_written(
+        &self,
+        at: usize,
+        ours: &LogicalIndex,
+        theirs: &LogicalIndex,
+        shared: Shared,
+    ) -> bool {
+        let (side, pos) = self.from[at];
+        let index = match side {
+            Side::Ours => ours,
+            Side::Theirs => theirs,
+        };
+        if shared == Shared::SameEntry || side == Side::Theirs && shared == Shared::OurPacks {
+            return side == Side::Theirs || index.entries[pos].id != self.entries[at].id;
+        }
+        // In a pack vault, a new content stamp always means new pages (see
+        // docs/FORMAT.md §4.5).
+        index.stamps.entries[pos].content != self.stamps.entries[at].content
+    }
 }
 
 /// A merge that was worked out, but not saved.
@@ -283,10 +321,16 @@ impl MergePlan {
 }
 
 impl Container {
-    /// The `R` of the superblock that is open. Every commit has another one.
+    /// The `R` of the superblock that is open, or the id of the root. Every
+    /// commit has another one.
     fn commit_id(&self) -> [u8; 16] {
-        let slot = u32::from(self.slot_gen[0] != Some(self.generation));
-        self.mark.slot(slot)
+        match &self.disk {
+            Disk::File(_) => {
+                let slot = u32::from(self.slot_gen[0] != Some(self.generation));
+                self.mark.slot(slot)
+            }
+            Disk::Packs(packs) => packs.root(),
+        }
     }
 
     /// Works out what merging `other` into this vault would do. Contents are
@@ -316,8 +360,13 @@ impl Container {
         let same_vault = same_key(&self.key, &theirs.key)
             && self.params.vault_id == theirs.params.vault_id
             || shares_history(&self.index, &theirs.index);
+        let shared = self.shared_with(other);
         let merged = if same_vault {
-            rule::merge(&self.index, &theirs.index, &mut same_content)?
+            let mut merged = rule::merge(&self.index, &theirs.index, &mut same_content)?;
+            if shared == Shared::AllPacks {
+                merged.agree_on_pages(&self.index, &theirs.index);
+            }
+            merged
         } else {
             let dot = self.writer.next();
             rule::add_all(&self.index, &theirs.index, dot, &mut same_content)?
@@ -325,7 +374,7 @@ impl Container {
         let report = MergeReport {
             same_vault,
             complete: theirs.complete,
-            ..MergeReport::new(&self.index, &merged)
+            ..MergeReport::new(&self.index, &theirs.index, &merged, shared)
         };
         Ok(MergePlan {
             report,
@@ -333,6 +382,14 @@ impl Container {
             ours: self.commit_id(),
             theirs: theirs.commit,
         })
+    }
+
+    fn shared_with(&self, other: &OtherCopy) -> Shared {
+        match self.disk {
+            Disk::File(_) => Shared::SameEntry,
+            Disk::Packs(_) if other.0.in_same_folder => Shared::AllPacks,
+            Disk::Packs(_) => Shared::OurPacks,
+        }
     }
 
     fn index_of<'a>(&'a self, other: &'a OtherCopy, at: At) -> &'a LogicalIndex {
@@ -357,7 +414,8 @@ impl Container {
         progress: &mut dyn FnMut(u64, u64),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<(), ContainerError> {
-        self.merge_inner(lock, other, plan, choices, progress, should_stop, None)
+        let merged = self.merge_inner(lock, other, plan, choices, progress, should_stop, None);
+        self.discard_failed(merged)
     }
 
     /// Merges without asking anything, with a pretended crash.
@@ -416,17 +474,32 @@ impl Container {
         if merged.is_like(&self.index) {
             return Ok(());
         }
+        let shared = self.shared_with(other);
+        if shared == Shared::AllPacks && merged.has_files_of(&self.index) {
+            // Not saved: two devices that merge the same two states would
+            // each get a new state out of it, and so on for ever. The next
+            // change replaces both.
+            self.index.stamps.writers = merged.stamps.writers;
+            if let Disk::Packs(packs) = &mut self.disk {
+                packs.absorb(&mut self.index, &other.0.index);
+            }
+            return Ok(());
+        }
 
         let room = data_room(self.params.page_size);
+        let written: Vec<bool> = (0..merged.entries.len())
+            .map(|at| merged.is_written(at, &self.index, &other.0.index, shared))
+            .collect();
         let mut writes = Vec::new();
         let mut kept_pages = HashSet::new();
         let (mut n_pages, mut bytes) = (0u32, 0u64);
         for (at, entry) in merged.entries.iter_mut().enumerate() {
             let from = merged.from[at];
-            if !is_written(entry, from, &self.index) {
+            if !written[at] {
                 kept_pages.extend(entry.all_pages());
                 continue;
             }
+            entry.pages_id = None;
             // A thumbnail can be made again, so an unreadable one is left out.
             let source = &self.index_of(other, from).entries[from.1];
             let pages = match from.0 {
@@ -451,6 +524,12 @@ impl Container {
             LogicalIndex::to_save(&self.params, merged.entries, merged.tags, merged.stamps)?;
         // Not `reserve`: that saves without the stamps if the vault is full,
         // and the next merge would bring back what was deleted.
+        if let Disk::Packs(packs) = &mut self.disk {
+            packs.save_after(other.0.generation);
+        }
+        if shared == Shared::AllPacks {
+            next.packs = other.0.index.packs.clone();
+        }
         let size = IndexSize::of(&next)?;
         let n_index = size.pages(&self.params)?;
         self.ensure_capacity(lock, n_pages.saturating_add(n_index), n_index, 0)?;
@@ -458,8 +537,8 @@ impl Container {
 
         // The pages of ours are read through a second handle: writing needs
         // all of `self`.
-        let (file, key, params) = (
-            self.file.try_clone()?,
+        let (disk, key, params) = (
+            self.disk.reader()?,
             self.key_ref_clone(),
             self.params.clone(),
         );
@@ -471,7 +550,7 @@ impl Container {
             let (pages, source) = match side {
                 Side::Ours => (
                     PageSource {
-                        file: &file,
+                        disk: &disk,
                         key: &key,
                         params: &params,
                     },
@@ -480,8 +559,7 @@ impl Container {
                 Side::Theirs => (other.pages(), other.0.index.entries[pos].clone()),
             };
             let entry = &mut next.entries[at];
-            let page_count = self.params.page_count;
-            let to = alloc_pages(&mut work_free, page_count, n_data, &self.pinned)?;
+            let to = self.take_pages(&mut work_free, n_data)?;
             let mut reader = Watched {
                 reader: pages.reader(&source, source.size),
                 done,
@@ -497,7 +575,7 @@ impl Container {
             done = reader.done;
             if n_thumb > 0 {
                 let thumb = pages.thumbnail(&source)?.unwrap_or_default();
-                let to = alloc_pages(&mut work_free, page_count, n_thumb, &self.pinned)?;
+                let to = self.take_pages(&mut work_free, n_thumb)?;
                 entry.thumb_pages = self.write_thumb_pages(&entry.id, &thumb, &to, room)?;
             }
         }

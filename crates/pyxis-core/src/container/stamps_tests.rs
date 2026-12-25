@@ -191,19 +191,32 @@ struct World {
     model: BTreeMap<EntryId, Expected>,
     seen: BTreeMap<WriterId, u32>,
     n: u32,
+    in_packs: bool,
 }
 
 impl World {
-    fn new(dir: PathBuf) -> World {
-        let (lock, mut c) = create(&dir, 64);
+    fn new(dir: PathBuf, in_packs: bool) -> World {
+        let (lock, mut c) = if in_packs {
+            let new =
+                Container::create_packs_for_tests(&dir, PW, Algorithm::Aes256Gcm, PAGE, false)
+                    .unwrap();
+            (new.2, new.3)
+        } else {
+            create(&dir, 64)
+        };
         c.set_auto_grow(true);
+        // In a pack vault every save has a stamp, the first one too.
+        let seen = (c.index.stamps.writers.iter())
+            .map(|w| (w.id, w.last))
+            .collect();
         World {
             dir,
             lock: Some(lock),
             c: Some(c),
             model: BTreeMap::new(),
-            seen: BTreeMap::new(),
+            seen,
             n: 0,
+            in_packs,
         }
     }
 
@@ -263,6 +276,8 @@ impl World {
         let lock = self.lock.take().unwrap();
         let mut c = self.c.take().unwrap();
         let mut stamped = true;
+        let generation = c.generation();
+        let in_packs = self.in_packs;
         match *op {
             Op::Add => {
                 let (name, data) = (self.fresh_name(), self.bytes());
@@ -412,6 +427,10 @@ impl World {
                 c.try_set_thumbnails(&lock, &items).unwrap();
                 stamped = false;
             }
+            Op::Grow | Op::Compact if in_packs => {
+                assert!(c.grow(&lock).is_err() && c.compact(&lock).unwrap().is_none());
+                stamped = false;
+            }
             Op::Grow => {
                 c.grow(&lock).unwrap();
                 stamped = false;
@@ -422,6 +441,14 @@ impl World {
                 match c.compact(&lock) {
                     Ok(_) | Err(ContainerError::InvalidInput(_)) => {}
                     Err(e) => panic!("{e}"),
+                }
+                stamped = false;
+            }
+            Op::Failed(i) if in_packs => {
+                if let Some(id) = self.pick(i, false) {
+                    let crash = CrashAt::BeforeSuperblock;
+                    let err = c.delete_crashing(&lock, &id, crash).unwrap_err();
+                    assert!(matches!(err, ContainerError::SimulatedCrash));
                 }
                 stamped = false;
             }
@@ -445,8 +472,9 @@ impl World {
                 drop(c);
                 if matches!(op, Op::Rekey) {
                     let options = RekeyOptions::default();
-                    rekey::rekey_container(&self.dir, PW, &options, &mut Quiet, None, &lock)
-                        .unwrap();
+                    let done =
+                        rekey::rekey_container(&self.dir, PW, &options, &mut Quiet, None, &lock);
+                    assert_eq!(done.is_ok(), !in_packs);
                 }
                 drop(lock);
                 self.reopen();
@@ -454,7 +482,7 @@ impl World {
                 return;
             }
         }
-        if stamped {
+        if stamped || in_packs && c.generation() != generation {
             let used = c.writer.next().count - 1;
             assert!(used >= dot.count);
             self.seen.insert(dot.writer, used);
@@ -498,9 +526,10 @@ proptest! {
     #[test]
     fn every_change_is_stamped_and_nothing_else_is(
         ops in proptest::collection::vec(op(), 1..30),
+        in_packs in any::<bool>(),
     ) {
         let scratch = Scratch::new();
-        let mut world = World::new(scratch.vault());
+        let mut world = World::new(scratch.vault(), in_packs);
         for op in &ops {
             world.run(op);
             world.check();
@@ -550,6 +579,7 @@ fn sample_index() -> LogicalIndex {
         pages: Vec::new(),
         thumb_size: 0,
         thumb_pages: Vec::new(),
+        pages_id: None,
     };
     let mut tags = Tags::new();
     tags.add(&[[1; 16], [3; 16]], "beach").unwrap();
@@ -965,6 +995,7 @@ fn an_index_at_the_size_limit_is_saved_without_stamps() {
             pages: Vec::new(),
             thumb_size: 0,
             thumb_pages: Vec::new(),
+            pages_id: None,
         })
         .collect();
     let stamps = Stamps::baseline(&index_page([1; 16]), &entries, &Tags::new());
@@ -972,6 +1003,7 @@ fn an_index_at_the_size_limit_is_saved_without_stamps() {
         vault_id: [0; 16],
         page_size: 1 << 20,
         page_count: 64,
+        layout: Layout::SingleFile,
     };
     let index = LogicalIndex::to_save(&params, entries, Tags::new(), stamps).unwrap();
     let size = IndexSize::of(&index).unwrap();
@@ -1020,7 +1052,10 @@ fn only_writers_without_a_change_in_the_vault_are_forgotten() {
 }
 
 fn salvage_to(c: &mut Container, dest: &Path, include_partial: bool) -> SalvageReport {
-    let options = SalvageOptions { include_partial };
+    let options = SalvageOptions {
+        include_partial,
+        ..SalvageOptions::default()
+    };
     c.salvage(dest, PW, options, &mut |_, _| {}, &|| false)
         .unwrap()
 }
@@ -1049,7 +1084,12 @@ fn a_complete_salvage_keeps_the_history_and_a_lossy_one_does_not() {
     // One page of "long" is gone. The copy must not say it has seen the
     // file: a merge would delete the good one on the other device.
     let page = c.data_pages(&long)[1];
-    write_at(&mut c.file, data_offset(PAGE, page) + 40, &[0xff; 16]).unwrap();
+    write_at(
+        c.disk.file_mut().unwrap(),
+        data_offset(PAGE, page) + 40,
+        &[0xff; 16],
+    )
+    .unwrap();
     for partial in [false, true] {
         let lossy = scratch.0.join(format!("lossy-{partial}"));
         let report = salvage_to(&mut c, &lossy, partial);

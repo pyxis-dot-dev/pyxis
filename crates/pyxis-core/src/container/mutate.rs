@@ -17,8 +17,8 @@
 #[cfg(test)]
 use super::INDEX_VERSION_V1;
 use super::{
-    Container, ContainerError, ContainerSource, CrashAt, EntryKind, INDEX_VERSION, IndexEntry,
-    KIND_DATA, KIND_THUMB, LogicalIndex, Stamps, alloc_pages, check_lock, plan_relocate,
+    Container, ContainerError, ContainerSource, CrashAt, EntryKind, IndexEntry, KIND_DATA,
+    KIND_THUMB, LogicalIndex, Stamps, check_lock, index_version, plan_relocate,
 };
 use crate::KdfParams;
 use crate::ops;
@@ -297,6 +297,16 @@ impl Container {
         changes: ContainerChanges,
         crash: Option<CrashAt>,
     ) -> Result<ContainerOutcome, ContainerError> {
+        let applied = self.write_changes(lock, changes, crash);
+        self.discard_failed(applied)
+    }
+
+    fn write_changes(
+        &mut self,
+        lock: &VaultLock,
+        changes: ContainerChanges,
+        crash: Option<CrashAt>,
+    ) -> Result<ContainerOutcome, ContainerError> {
         check_lock(lock, &self.dir)?;
         self.ensure_can_commit()?;
 
@@ -362,6 +372,7 @@ impl Container {
                 pages: src.pages.clone(),
                 thumb_size: src.thumb_size,
                 thumb_pages: src.thumb_pages.clone(),
+                pages_id: None,
             })
             .collect();
         let placeholders_start = new_entries.len();
@@ -397,30 +408,20 @@ impl Container {
         let mut work_free = self.free.clone();
         let mut copied_out = Vec::new();
         for (idx, (src_id, new_id, name, src)) in copy_jobs.iter().enumerate() {
-            let data_pages = alloc_pages(
-                &mut work_free,
-                self.params.page_count,
-                src.pages.len() as u32,
-                &self.pinned,
-            )?;
+            let data_pages = self.take_pages(&mut work_free, src.pages.len() as u32)?;
             let mut new_pages = Vec::with_capacity(data_pages.len());
             for (page, pref) in data_pages.iter().zip(src.pages.iter()) {
                 let (got_id, offset, chunk) = self.read_data_page(pref, KIND_DATA)?;
-                if got_id != *src_id {
+                if got_id != *src.pages_id() {
                     return Err(ContainerError::Damaged("data page belongs to another file"));
                 }
                 new_pages.push(self.write_data_page(KIND_DATA, *page, new_id, offset, &chunk)?);
             }
-            let thumb_nums = alloc_pages(
-                &mut work_free,
-                self.params.page_count,
-                src.thumb_pages.len() as u32,
-                &self.pinned,
-            )?;
+            let thumb_nums = self.take_pages(&mut work_free, src.thumb_pages.len() as u32)?;
             let mut new_thumbs = Vec::with_capacity(thumb_nums.len());
             for (page, pref) in thumb_nums.iter().zip(src.thumb_pages.iter()) {
                 let (got_id, offset, chunk) = self.read_data_page(pref, KIND_THUMB)?;
-                if got_id != *src_id {
+                if got_id != *src.pages_id() {
                     return Err(ContainerError::Damaged(
                         "thumbnail page belongs to another file",
                     ));
@@ -515,6 +516,7 @@ impl Container {
             pages: Vec::new(),
             thumb_size: 0,
             thumb_pages: Vec::new(),
+            pages_id: None,
         });
         self.replace_index(
             lock,
@@ -583,7 +585,10 @@ impl Container {
         let out = f(&mut tags)?;
         let known = &self.index.by_id;
         tags.prune(|id| known.contains_key(id));
-        if crash.is_none() && !tags.is_dirty() && self.index.version == INDEX_VERSION {
+        if crash.is_none()
+            && !tags.is_dirty()
+            && self.index.version == index_version(self.params.layout)
+        {
             return Ok(out);
         }
         self.replace_index(lock, self.index.entries.clone(), tags, Vec::new(), crash)?;

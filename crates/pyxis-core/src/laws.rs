@@ -15,6 +15,7 @@
 
 use crate::chunked::{ChunkedReader, decrypt_stream, encrypt_stream};
 use crate::cipher::{Algorithm, FILE_RANDOM_LEN, FileCipher, VaultKey, derive_aes_entry_key};
+use crate::container::packs::tests::{Files, Vault, World, on_disk, put};
 use crate::container::{
     self, Container, ContainerError, CrashAt, OtherCopy, SuperblockHealth, data_offset,
     data_payload_bytes, payload_size, slot_offset,
@@ -24,7 +25,7 @@ use crate::quick::{
     header_hash,
 };
 use crate::rekey::{RekeyObserver, RekeyOptions, rekey_with_held_options};
-use crate::store::{self, CONTAINER_FILE};
+use crate::store::{self, CONTAINER_FILE, HEADER_FILE};
 use crate::tags::Tags;
 use crate::vault::{self, ContainerParams, Header, KeySlot, VaultError, clean_entry_path};
 use crate::{KdfParams, single_file};
@@ -180,6 +181,27 @@ fn create(dir: &Path, alg: Algorithm) -> (Header, VaultKey, store::VaultLock, Co
     Container::create_for_tests(dir, PW, alg, PAGE, PAGES).unwrap()
 }
 
+/// A vault in one of the two layouts.
+fn create_any(dir: &Path, alg: Algorithm, in_packs: bool) -> (store::VaultLock, Container) {
+    let (_h, _k, lock, mut c) = if in_packs {
+        Container::create_packs_for_tests(dir, PW, alg, PAGE, true).unwrap()
+    } else {
+        create(dir, alg)
+    };
+    c.set_auto_grow(true);
+    (lock, c)
+}
+
+/// The files of a pack vault with this ending.
+fn pack_files(dir: &Path, ending: &str) -> Vec<PathBuf> {
+    let files = all_file_bytes(dir).into_iter().map(|(path, _)| path);
+    let mut files: Vec<_> = files
+        .filter(|path| path.extension().is_some_and(|e| e == ending))
+        .collect();
+    files.sort();
+    files
+}
+
 fn reopen(
     dir: &Path,
     password: &[u8],
@@ -195,6 +217,7 @@ fn container_params() -> ContainerParams {
         vault_id: [7u8; 16],
         page_size: PAGE,
         page_count: PAGES,
+        layout: vault::Layout::SingleFile,
     }
 }
 
@@ -291,11 +314,11 @@ proptest! {
         take in 0usize..1500,
         streamed in proptest::collection::vec(any::<bool>(), 3),
         step in 1usize..1500,
+        in_packs in any::<bool>(),
     ) {
         let scratch = Scratch::new();
         let dir = scratch.vault();
-        let (_h, _k, lock, mut c) = create(&dir, alg);
-        c.set_auto_grow(true);
+        let (lock, mut c) = create_any(&dir, alg, in_packs);
         let mut ids = Vec::new();
         for (i, data) in files.iter().enumerate() {
             let name = format!("f{i}.bin");
@@ -495,6 +518,55 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(config(64))]
+
+    /// Law 2 (pack vault): after flipping any bit in any file of the vault
+    /// folder, cutting it short, or adding bytes at its end, a file is refused
+    /// or reads back exactly, and a flip in its own page is always refused.
+    #[test]
+    fn law02_tamper_is_detected_packs(
+        alg in algorithm(),
+        files in page_sized_files(1),
+        which in any::<Index>(),
+        at in any::<Index>(),
+        bit in 0u8..8,
+        kind in 0u8..4,
+    ) {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (lock, mut c) = create_any(&dir, alg, true);
+        let data = &files[0];
+        let id = c.add(&lock, "photo.jpg", data).unwrap();
+        let own = c.pack_pages_for_test(&id);
+        drop(c);
+        // 0: flip in a page of the file; 1: flip anywhere; 2: cut; 3: add.
+        let hits_own = kind == 0 && !own.is_empty();
+        if hits_own {
+            let (path, page) = &own[which.index(own.len())];
+            let pos = *page as usize * PAGE as usize + at.index(PAGE as usize);
+            edit_file(path, |b| b[pos] ^= 1 << bit);
+        } else {
+            let mut paths = pack_files(&dir, "pxp");
+            paths.extend(pack_files(&dir, "pxr"));
+            edit_file(which.get(&paths), |b| match kind {
+                0 | 1 => {
+                    let pos = at.index(b.len());
+                    b[pos] ^= 1 << bit;
+                }
+                2 => b.truncate(at.index(b.len())),
+                _ => b.extend_from_slice(&[0x55; 17]),
+            });
+        }
+        let result = reopen(&dir, PW, &lock).and_then(|c| c.read(&id));
+        if hits_own {
+            prop_assert!(result.is_err(), "a changed page was accepted");
+        } else if let Ok(got) = result {
+            prop_assert_eq!(&*got, data, "wrong plaintext after kind {}", kind);
+        }
+    }
+}
+
 // ---- Law 3: no chunk swapping ------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -652,6 +724,68 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(config(64))]
+
+    /// Law 3 (pack vault): a page put in the place of another page of the
+    /// same file, of the same position of another file with the same contents,
+    /// or a pack or root under the name of another one, is refused.
+    #[test]
+    fn law03_pages_cannot_move_packs(
+        alg in algorithm(),
+        pages in 2u32..=3,
+        mode in 0u8..4,
+        a in any::<Index>(),
+        b in any::<Index>(),
+    ) {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (lock, mut c) = create_any(&dir, alg, true);
+        let data: Vec<u8> = (0..payload_size(PAGE) * pages).map(|i| (i % 251) as u8).collect();
+        let mine = c.add(&lock, "mine.bin", &data).unwrap();
+        let theirs = c.add(&lock, "theirs.bin", &data).unwrap();
+        let my_pages = c.pack_pages_for_test(&mine);
+        let their_pages = c.pack_pages_for_test(&theirs);
+        drop(c);
+        let i = a.index(my_pages.len());
+        let bytes_of = |(path, page): &(PathBuf, u32)| {
+            let start = *page as usize * PAGE as usize;
+            fs::read(path).unwrap()[start..start + PAGE as usize].to_vec()
+        };
+        match mode {
+            0 | 1 => {
+                let source = if mode == 0 {
+                    &their_pages[i]
+                } else {
+                    &my_pages[(i + 1 + b.index(my_pages.len() - 1)) % my_pages.len()]
+                };
+                let copy = bytes_of(source);
+                let (path, page) = &my_pages[i];
+                let start = *page as usize * PAGE as usize;
+                edit_file(path, |bytes| {
+                    bytes[start..start + PAGE as usize].copy_from_slice(&copy);
+                });
+                let c = reopen(&dir, PW, &lock).unwrap();
+                prop_assert!(c.read(&mine).is_err(), "a page of another place was accepted");
+            }
+            2 => {
+                fs::copy(&their_pages[0].0, &my_pages[0].0).unwrap();
+                let c = reopen(&dir, PW, &lock).unwrap();
+                prop_assert!(c.read(&mine).is_err(), "a renamed pack was accepted");
+            }
+            // An old root under the name of the newest: it does not count.
+            _ => {
+                let newest = reopen(&dir, PW, &lock).unwrap().root_path_for_test();
+                let old = pack_files(&dir, "pxr").into_iter().find(|root| *root != newest);
+                fs::copy(old.unwrap(), &newest).unwrap();
+                let c = reopen(&dir, PW, &lock).unwrap();
+                prop_assert_eq!(c.sync_state().unwrap().unwrap().unread, 1);
+                prop_assert!(c.read(&theirs).is_err());
+            }
+        }
+    }
+}
+
 // ---- Law 4: unique nonces ----------------------------------------------------
 
 proptest! {
@@ -742,6 +876,46 @@ proptest! {
             .map(|i| &bytes[i * PAGE as usize..i * PAGE as usize + FILE_RANDOM_LEN])
             .collect();
         prop_assert_eq!(on_disk.len(), pages as usize, "two pages on disk share an R");
+    }
+}
+
+proptest! {
+    #![proptest_config(config(32))]
+
+    /// Law 4 (pack vault): every page in every pack, dummies too, and every
+    /// root has a random R of its own.
+    #[test]
+    fn law04_page_randoms_never_repeat_packs(
+        alg in algorithm(),
+        files in page_sized_files(3),
+    ) {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (lock, mut c) = create_any(&dir, alg, true);
+        let mut ids = Vec::new();
+        for (i, data) in files.iter().enumerate() {
+            ids.push(c.add(&lock, &format!("f{i}.bin"), data).unwrap());
+        }
+        c.set_thumbnail(&lock, &ids[0], b"\xFF\xD8\xFFthumb").unwrap();
+        c.copy(&lock, &ids[0], "copied.bin").unwrap();
+        c.update_tags(&lock, |t: &mut Tags| t.add(&ids, "trip")).unwrap();
+        let sid = c.stream_begin(&lock, "streamed.bin", None).unwrap();
+        c.stream_write(&lock, sid, &files[0]).unwrap();
+        c.stream_finish(&lock, sid).unwrap();
+        c.delete(&lock, &ids[0]).unwrap();
+        let written = c.written_randoms();
+        let distinct: HashSet<_> = written.iter().collect();
+        prop_assert_eq!(distinct.len(), written.len(), "a page random R was reused");
+        let mut on_disk = HashSet::new();
+        for path in pack_files(&dir, "pxp") {
+            for page in fs::read(path).unwrap().chunks(PAGE as usize) {
+                prop_assert!(on_disk.insert(page[..FILE_RANDOM_LEN].to_vec()), "a shared R");
+            }
+        }
+        for path in pack_files(&dir, "pxr") {
+            let root = fs::read(path).unwrap();
+            prop_assert!(on_disk.insert(root[..FILE_RANDOM_LEN].to_vec()), "a shared R");
+        }
     }
 }
 
@@ -1096,6 +1270,20 @@ proptest! {
             let _ = container::decode_index(&params, generation, &[], &ix);
         }
         let _ = container::decode_index(&params, generation, &[], &tail);
+        let in_packs = ContainerParams {
+            layout: vault::Layout::Packs { hide_used: true },
+            ..params
+        };
+        for n_packs in [0u32, count] {
+            let mut ix = b"PXCI\x04".to_vec();
+            ix.extend_from_slice(&in_packs.vault_id);
+            ix.extend_from_slice(&generation.to_le_bytes());
+            ix.extend_from_slice(&count.to_le_bytes());
+            ix.extend_from_slice(&n_packs.to_le_bytes());
+            ix.extend_from_slice(&count.to_le_bytes());
+            ix.extend_from_slice(&tail);
+            let _ = container::decode_index(&in_packs, generation, &[], &ix);
+        }
         let _ = Tags::decode_plain(&tail);
     }
 
@@ -1236,10 +1424,11 @@ proptest! {
         renamed in secret_name(),
         tag in secret_name(),
         payload_secret in secret_name(),
+        in_packs in any::<bool>(),
     ) {
         let scratch = Scratch::new();
         let dir = scratch.vault();
-        let (_h, _k, lock, mut c) = create(&dir, alg);
+        let (lock, mut c) = create_any(&dir, alg, in_packs);
         c.mkdir(&lock, &folder).unwrap();
         let mut ids = Vec::new();
         for (i, name) in names.iter().enumerate() {
@@ -1252,7 +1441,10 @@ proptest! {
         c.delete(&lock, &ids[1]).unwrap();
         let _ = c.compact(&lock).unwrap();
         drop(c);
-        rekey_with_held_options(&lock, &dir, PW, &RekeyOptions::default(), &mut Quiet).unwrap();
+        if !in_packs {
+            rekey_with_held_options(&lock, &dir, PW, &RekeyOptions::default(), &mut Quiet)
+                .unwrap();
+        }
         // Release the exclusive OS lock on `vault.pxh` before reading every
         // file in the folder (required on Windows where byte-range locks are
         // mandatory).
@@ -1717,17 +1909,19 @@ proptest! {
         alg in algorithm(),
         n_devices in 2usize..4,
         changes in proptest::collection::vec((any::<Index>(), change()), 1..24),
+        in_packs in any::<bool>(),
     ) {
         let scratch = Scratch::new();
         let first = scratch.0.join("0");
-        drop(create(&first, alg));
+        drop(create_any(&first, alg, in_packs));
         let mut devices = Vec::new();
         for n in 0..n_devices {
             let dir = scratch.0.join(n.to_string());
             if n > 0 {
-                fs::create_dir_all(&dir).unwrap();
                 for (path, bytes) in all_file_bytes(&first) {
-                    fs::write(dir.join(path.file_name().unwrap()), bytes).unwrap();
+                    let path = dir.join(path.strip_prefix(&first).unwrap());
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, bytes).unwrap();
                 }
             }
             devices.push(Device::open(dir));
@@ -1823,6 +2017,73 @@ proptest! {
             let mut back = contents.difference(&alive);
             prop_assert!(back.all(|v| settled.contains(v)), "a version came back");
             prop_assert_eq!(d.files(), devices[0].files());
+        }
+    }
+}
+
+// ---- Law 17: a pack vault that is still being synced ---------------------------
+
+proptest! {
+    #![proptest_config(config(24))]
+
+    /// Law 17: with whatever files a sync app has brought so far, a pack
+    /// vault opens at a state that was saved, and each file in it reads back
+    /// as it was or says that it is not here. Or it does not open at all. Once
+    /// everything has arrived, it is what was saved last.
+    #[test]
+    fn law17_a_partly_synced_vault_opens_at_a_saved_state_or_not_at_all(
+        seed in any::<u64>(),
+        hide_used in any::<bool>(),
+        steps in 1usize..7,
+    ) {
+        let scratch = Scratch::new();
+        let mut world = World::new(scratch.vault(), hide_used, seed);
+        for _ in 0..steps {
+            world.step();
+        }
+        let all = on_disk(&scratch.vault());
+        let was_saved = |found: &Files| {
+            world.saved.iter().any(|state| {
+                state.len() == found.len()
+                    && state.iter().zip(found).all(|((name, want), (found, got))| {
+                        name == found
+                            && want.2 == got.2
+                            && got.0.as_ref().is_none_or(|data| want.0.as_ref() == Some(data))
+                            && got.1.as_ref().is_none_or(|thumb| want.1.as_ref() == Some(thumb))
+                    })
+            })
+        };
+        for round in 0..8 {
+            let dir = scratch.0.join(format!("part {round}"));
+            let keep = 1 + world.dice.roll(9);
+            for (name, bytes) in &all {
+                if name != HEADER_FILE && world.dice.roll(10) >= keep {
+                    continue;
+                }
+                // Some are not written to their end yet.
+                let is_whole = name == HEADER_FILE || world.dice.roll(10) > 0;
+                let len = if is_whole { bytes.len() } else { world.dice.roll(bytes.len()) };
+                put(&dir, name, &bytes[..len]);
+            }
+            match Vault::try_open(&dir) {
+                Ok(vault) => {
+                    let found = vault.files();
+                    prop_assert!(was_saved(&found));
+                    let sync = vault.c.sync_state().unwrap().unwrap();
+                    for e in vault.c.list() {
+                        // A pack that is not complete may have what is read.
+                        prop_assert!(found[&e.name].0.is_some() || sync.missing.contains(&e.id));
+                    }
+                }
+                Err(ContainerError::NotSynced) => {}
+                Err(e) => prop_assert!(false, "{}", e),
+            }
+            for (name, bytes) in &all {
+                put(&dir, name, bytes);
+            }
+            let vault = Vault::try_open(&dir).unwrap();
+            prop_assert!(vault.files() == world.want);
+            prop_assert!(vault.c.sync_state().unwrap().unwrap().is_complete());
         }
     }
 }

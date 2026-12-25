@@ -1318,7 +1318,7 @@ fn delete_drops_the_tags_of_the_removed_entry_from_the_stored_index() {
         .unwrap();
     c.delete(&lock, &photo).unwrap();
     let pages = c.index_pages.clone();
-    let blob = c.read_index_blob(&pages).unwrap();
+    let blob = c.pages().index_blob(&pages).unwrap();
     let has = |needle: &[u8]| blob.windows(needle.len()).any(|w| w == needle);
     assert!(
         !has(b"secret-trip"),
@@ -1583,7 +1583,7 @@ fn v3_blob_with_extras(
     body.extend_from_slice(&(c.index.entries.len() as u32).to_le_bytes());
     for e in &c.index.entries {
         let mut rec = Vec::new();
-        encode_entry_fixed(e, &mut rec).unwrap();
+        encode_entry_fixed(e, PageLists::Pages, &mut rec).unwrap();
         if let Some((k, v)) = entry_extra {
             tlv(&mut rec, k, v);
         }
@@ -2161,8 +2161,9 @@ fn available_disk_bytes_and_pre_grow_disk_space_check() {
         // 1 extra byte succeeds if there is space.
         assert!(super::grow::check_disk_space(&dir, 1).is_ok());
 
-        // Asking for more than available must refuse with NoDiskSpace.
-        let too_much = avail.saturating_add(1);
+        // Asking for more than available must refuse with NoDiskSpace. Other
+        // tests free some space meanwhile, but never this much.
+        let too_much = avail.saturating_add(1 << 40);
         let err = super::grow::check_disk_space(&dir, too_much).unwrap_err();
         assert!(matches!(err, ContainerError::NoDiskSpace), "{err:?}");
         assert!(

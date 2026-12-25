@@ -781,3 +781,123 @@ fn container_merge_keeps_both_versions_and_opens_another_vault() {
     assert!(ok(&["list", s(&vault)], PW).contains("3 file(s)"));
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// What a sync app does with files that never change: takes over what is not
+/// here yet.
+fn sync_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for item in fs::read_dir(from).unwrap() {
+        let item = item.unwrap();
+        let target = to.join(item.file_name());
+        if item.file_type().unwrap().is_dir() {
+            sync_folder(&item.path(), &target);
+        } else if !target.exists() {
+            fs::copy(item.path(), target).unwrap();
+        }
+    }
+}
+
+fn stderr_of(args: &[&str]) -> String {
+    let out = run(args, PW);
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn synced_vault_merges_what_two_devices_saved() {
+    let tmp = scratch("synced");
+    let (vault, laptop) = (tmp.join("vault"), tmp.join("laptop"));
+    let args = ["create", s(&vault), "--synced", "--strength", "low"];
+    let out = ok(&[&args[..], &["--page-size", "1024"]].concat(), PW);
+    assert!(out.contains("for a synced folder, padded"), "{out}");
+    assert!(!vault.join("vault.pxc").exists());
+    let info = ok(&["info", s(&vault), "--check-index"], PW);
+    assert!(info.contains("In use:"), "{info}");
+
+    let put = |vault: &Path, name: &str, data: &str| {
+        let file = tmp.join(name);
+        fs::write(&file, data).unwrap();
+        ok(&["add", s(vault), s(&file)], PW);
+    };
+    put(&vault, "first.txt", "on both");
+    sync_folder(&vault, &laptop);
+    put(&laptop, "theirs.txt", "from the laptop");
+    put(&vault, "mine.txt", "from here");
+    sync_folder(&laptop, &vault);
+
+    let warning = stderr_of(&["list", s(&vault)]);
+    assert!(warning.contains("Run `pyxis merge`"), "{warning}");
+    let report = run(&["check", s(&vault)], PW);
+    assert!(!report.status.success());
+    let report = String::from_utf8(report.stdout).unwrap();
+    assert!(!report.contains("slot"), "{report}");
+    assert!(report.contains("not completely"), "{report}");
+
+    let out = ok(&["merge", s(&vault), "--dry-run"], PW);
+    assert!(out.contains("New (1):"), "{out}");
+    assert!(ok(&["list", s(&vault)], PW).contains("2 file(s)"));
+    ok(&["merge", s(&vault)], PW);
+    assert!(ok(&["merge", s(&vault)], PW).contains("nothing to merge"));
+    assert!(ok(&["list", s(&vault)], PW).contains("3 file(s)"));
+    assert!(ok(&["check", s(&vault)], PW).contains("completely"));
+
+    // The laptop gets the merged state, but not all of the data.
+    sync_folder(&vault, &laptop);
+    let packs = fs::read_dir(laptop.join("packs")).unwrap();
+    for pack in packs {
+        fs::remove_file(pack.unwrap().path()).unwrap();
+    }
+    let missing = run(&["list", s(&laptop)], PW);
+    let missing = String::from_utf8_lossy(&missing.stderr).into_owned();
+    assert!(missing.contains("(not-synced)"), "{missing}");
+
+    for args in [
+        &["merge", s(&laptop), s(&laptop)][..],
+        &["grow", s(&vault), "--to-pages", "64"],
+        &["compact", s(&vault)],
+        &["rekey", s(&vault)],
+    ] {
+        assert!(!run(args, PW).status.success(), "{args:?}");
+    }
+    assert!(ok(&["list", s(&vault)], PW).contains("3 file(s)"));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn convert_makes_a_new_vault_with_the_other_layout() {
+    let tmp = scratch("convert");
+    let (single, synced, back) = (tmp.join("single"), tmp.join("synced"), tmp.join("back"));
+    create_container(&single, None);
+    let note = tmp.join("note.txt");
+    fs::write(&note, "some text").unwrap();
+    ok(&["add", s(&single), s(&note)], PW);
+    ok(&["tag", "add", s(&single), "blue", "note.txt"], PW);
+    ok(&["mkdir", s(&single), "empty"], PW);
+    ok(&["recovery", "create", s(&single)], PW);
+
+    let to_synced = ["convert", s(&single), s(&synced), "--to", "synced"];
+    let out = ok(&to_synced, PW);
+    assert!(out.contains("Copied 2 entries"), "{out}");
+    assert!(out.contains("no recovery key"), "{out}");
+    assert!(synced.join("packs").is_dir() && !synced.join("vault.pxc").exists());
+    assert!(!run(&to_synced, PW).status.success(), "never overwrites");
+    ok(&["convert", s(&synced), s(&back), "--to", "single"], PW);
+    assert!(back.join("vault.pxc").is_file() && !back.join("packs").exists());
+
+    for vault in [&single, &synced, &back] {
+        let listing = ok(&["list", s(vault), "--tag", "blue"], PW);
+        assert!(listing.contains("note.txt"), "{listing}");
+        let dest = tmp.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        ok(&["export", s(vault), "note.txt", s(&dest)], PW);
+        assert_eq!(fs::read(dest.join("note.txt")).unwrap(), b"some text");
+        fs::remove_dir_all(&dest).unwrap();
+        ok(&["check", s(vault)], PW);
+    }
+    let no = tmp.join("no");
+    let to_single = ["convert", s(&back), s(&no), "--to", "single"];
+    let same = stderr_of(&to_single);
+    assert!(same.contains("has that layout already"), "{same}");
+    let wrong = [&to_single[..], &["--no-padding"]].concat();
+    assert!(stderr_of(&wrong).contains("only goes with"));
+    let _ = fs::remove_dir_all(&tmp);
+}

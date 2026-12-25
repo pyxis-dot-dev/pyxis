@@ -197,3 +197,59 @@ fn quick_unlock_section_matches_the_code() {
     aad.extend_from_slice(&bytes[..55]);
     assert_eq!(binding.aad(), aad);
 }
+
+#[test]
+fn pack_layout_matches_the_document() {
+    use container::{Container, MAX_PACK_PAGE_SIZE, PACKS_DIR, ROOTS_DIR};
+    assert_eq!(vault::EXT_LAYOUT, 0x8002);
+    assert!(DOC.contains("`0x8002` (critical, length `2`): the vault has the pack layout"));
+    assert_eq!((PACKS_DIR, ROOTS_DIR), ("packs", "roots"));
+    assert_eq!(MAX_PACK_PAGE_SIZE, 64 * 1024);
+    assert!(DOC.contains("The page size is at most 64 KiB"));
+
+    let dir = std::env::temp_dir().join(format!("pyxis_format_packs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let create = |hide_used| {
+        let made = Container::create_packs_for_tests(
+            &dir,
+            b"format doc password",
+            Algorithm::DEFAULT,
+            4096,
+            hide_used,
+        );
+        let (_header, _key, lock, mut vault) = made.unwrap();
+        vault.add(&lock, "a.txt", b"some text").unwrap();
+        let mut packs = Vec::new();
+        let mut roots = 0;
+        for file in container::pack_files(&dir).unwrap() {
+            let name = file.path.file_stem().unwrap().to_str().unwrap();
+            let is_hex = |c: char| matches!(c, '0'..='9' | 'a'..='f');
+            assert!(name.len() == 32 && name.chars().all(is_hex));
+            if file.path.starts_with(PACKS_DIR) {
+                assert_eq!(file.path.extension().unwrap(), "pxp");
+                packs.push(file.bytes / 4096);
+            } else {
+                assert!(file.path.starts_with(ROOTS_DIR));
+                assert_eq!(file.path.extension().unwrap(), "pxr");
+                assert_eq!(file.bytes, 4096);
+                roots += 1;
+            }
+        }
+        assert!(!dir.join(store::CONTAINER_FILE).exists());
+        let header = std::fs::read(dir.join(store::HEADER_FILE)).unwrap();
+        let record = [2, 0x80, 2, 0, 0, 0, 1, hide_used.into()];
+        let value = header.windows(record.len()).any(|b| b == record);
+        assert!(value, "type, length and value of the extension");
+        assert_eq!(u32::from_le_bytes(header[30..34].try_into().unwrap()), 8);
+        std::fs::remove_dir_all(&dir).unwrap();
+        (packs, roots)
+    };
+    let (packs, roots) = create(false);
+    // An empty vault, and the file. The first index stays as a retired pack
+    // only once another device may have seen it.
+    assert!(packs.iter().all(|pages| *pages == 16) && packs.len() <= 2);
+    assert!((1..=2).contains(&roots));
+    // Padded to the first step: 8 units of 16 pages.
+    let (packs, _) = create(true);
+    assert_eq!(packs, vec![16; 8]);
+}

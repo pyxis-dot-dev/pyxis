@@ -711,7 +711,10 @@ impl Session {
             c.salvage(
                 dest,
                 password,
-                container::SalvageOptions { include_partial },
+                container::SalvageOptions {
+                    include_partial,
+                    ..Default::default()
+                },
                 progress,
                 should_stop,
             )
@@ -1141,7 +1144,10 @@ impl AppService {
             key,
             &dest,
             dest_password.as_bytes(),
-            container::SalvageOptions { include_partial },
+            container::SalvageOptions {
+                include_partial,
+                ..Default::default()
+            },
             &mut progress,
             &stop,
         );

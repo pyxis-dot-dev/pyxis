@@ -19,11 +19,11 @@
 //! have if we had saved a moment earlier.
 
 use super::{
-    Container, ContainerError, WRITEBACK_KICK_BYTES, expected_file_len, read_at, slot_offset,
+    Container, ContainerError, Disk, WRITEBACK_KICK_BYTES, expected_file_len, read_at, slot_offset,
 };
 use crate::cipher::FILE_RANDOM_LEN;
 use crate::store::{self, CONTAINER_FILE, HEADER_FILE};
-use crate::vault::Header;
+use crate::vault::{EntryId, Header};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -155,8 +155,24 @@ impl Container {
     /// still at our last commit. Every change checks this itself; callers
     /// need it before they destroy something this container is the only
     /// other copy of (wiping an imported original).
+    ///
+    /// In a pack vault no file is ever changed, so nothing can be replaced
+    /// but `vault.pxh`.
     pub fn check_file(&self) -> Result<(), ContainerError> {
-        self.open_whole(&self.mark).map(drop)
+        match self.disk {
+            Disk::File(_) => self.open_whole(&self.mark).map(drop),
+            Disk::Packs(_) => self.check_pack_header(),
+        }
+    }
+
+    /// [`check_file`](Self::check_file), and that the packs with the data of
+    /// this file are in the folder: a sync app may have removed one.
+    pub fn check_saved(&self, id: &EntryId) -> Result<(), ContainerError> {
+        self.check_file()?;
+        let Disk::Packs(packs) = &self.disk else {
+            return Ok(());
+        };
+        packs.check_here(self.params.page_size, &self.index, &self.lookup(id)?.pages)
     }
 
     /// [`open_current`] for a file that must hold every page. One that is
@@ -191,7 +207,7 @@ impl Container {
         let file = self.open_whole(&self.mark)?;
         self.recheck = Recheck::default();
         if !self.has_open_streams() {
-            self.file = file;
+            self.disk = Disk::File(file);
         }
         Ok(())
     }
@@ -214,6 +230,10 @@ impl Container {
     /// on disk may be the other program's by now. If the other program wrote
     /// over the open file instead of replacing it, there is nothing left to
     /// copy and this returns [`ContainerError::ChangedOnDisk`].
+    ///
+    /// Of a pack vault, only what the open version uses is copied. Data that
+    /// was not here is not in the copy either: see
+    /// [`sync_state`](Self::sync_state).
     pub fn save_copy(
         &self,
         header: &Header,
@@ -233,7 +253,10 @@ impl Container {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or(ContainerError::InvalidInput("the copy needs a folder name"))?;
-        let len = self.file.metadata()?.len();
+        let len = match &self.disk {
+            Disk::File(file) => file.metadata()?.len(),
+            Disk::Packs(packs) => packs.len_to_copy(self.params.page_size, &self.index)?,
+        };
         super::grow::check_disk_space(parent, len)?;
 
         let temp = store::temp_path_for(parent, name);
@@ -246,10 +269,8 @@ impl Container {
                 Ok(())
             });
         if copied.is_err() {
-            for file in [HEADER_FILE, CONTAINER_FILE, store::LOCK_FILE] {
-                let _ = fs::remove_file(temp.join(file));
-            }
-            let _ = fs::remove_dir(&temp);
+            // Nothing but what was copied is in this new folder.
+            let _ = fs::remove_dir_all(&temp);
         }
         copied
     }
@@ -262,28 +283,35 @@ impl Container {
         progress: &mut dyn FnMut(u64, u64),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<(), ContainerError> {
-        let mut out = store::create_new_file(&temp.join(CONTAINER_FILE))?;
-        let mut done = 0u64;
-        while done < len {
-            if should_stop() {
-                return Err(ContainerError::Cancelled);
+        match &self.disk {
+            Disk::File(file) => {
+                let mut out = store::create_new_file(&temp.join(CONTAINER_FILE))?;
+                let mut done = 0u64;
+                while done < len {
+                    if should_stop() {
+                        return Err(ContainerError::Cancelled);
+                    }
+                    let n = (len - done).min(u64::from(COPY_CHUNK)) as u32;
+                    out.write_all(&read_at(file, done, n)?)?;
+                    done += u64::from(n);
+                    progress(done, len);
+                }
+                out.sync_all()?;
             }
-            let n = (len - done).min(u64::from(COPY_CHUNK)) as u32;
-            out.write_all(&read_at(&self.file, done, n)?)?;
-            done += u64::from(n);
-            progress(done, len);
+            Disk::Packs(packs) => {
+                let mut progress = |done| progress(done, len);
+                let page_size = self.params.page_size;
+                packs.copy_into(page_size, &self.index, temp, &mut progress, should_stop)?;
+            }
         }
-        out.sync_all()?;
-        drop(out);
         let mut out = store::create_new_file(&temp.join(HEADER_FILE))?;
         out.write_all(&header.to_bytes())?;
         out.sync_all()?;
         drop(out);
 
         // Checked last, so an overwrite during the copy is caught too.
-        if !self
-            .mark
-            .matches(&slot_randoms(&self.file, self.params.page_size)?)
+        if let Disk::File(file) = &self.disk
+            && !(self.mark).matches(&slot_randoms(file, self.params.page_size)?)
         {
             return Err(ContainerError::ChangedOnDisk);
         }

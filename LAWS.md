@@ -2,7 +2,7 @@
 
 Pyxis is an encrypted vault. These are the rules it must never break. Each
 rule is checked by property tests (`proptest`) in
-`crates/pyxis-core/src/laws.rs` (Laws 1–13, 15 & 16) and
+`crates/pyxis-core/src/laws.rs` (Laws 1–13 & 15–17) and
 `crates/pyxis-service/src/laws.rs` (Laws 11 & 14): each test states the rule
 once, then `proptest` tries it against many generated inputs (file sizes, keys,
 passwords, names, paths, malformed containers, kinds of damage). If a case
@@ -44,7 +44,10 @@ Where the laws look:
 
 * **Container vault** (`pyxis-core`): `vault.pxh` (the header, with the wrapped
   master key) and `vault.pxc` (fixed-size encrypted pages). This is what the
-  app and the CLI store your files in.
+  app and the CLI store your files in. A vault for a synced folder, called
+  *pack vault* here, has the same pages in many files that are written once,
+  in `packs/` and `roots/`, in place of `vault.pxc`
+  ([FORMAT.md](docs/FORMAT.md) §4.5).
 * **Chunked & single-file streams** (`pyxis-core`): the chunk format of single
   encrypted files (`PXSF` / `PXCK`), which can also be read piece by piece.
 * **Quick unlock** (`pyxis-core`): the Android biometric `PXQU` blob
@@ -61,9 +64,9 @@ cryptographic law.
 | # | Law | Crate | Tests |
 |---|-----|-------|-------|
 | 1 | Round trip | `pyxis-core` | `law01_round_trip_chunked`, `law01_round_trip_single_file`, `law01_round_trip_container` |
-| 2 | Tamper detection | `pyxis-core` | `law02_tamper_is_detected_chunked`, `law02_tamper_is_detected_single_file`, `law02_tamper_is_detected_container` |
-| 3 | No chunk or page swapping | `pyxis-core` | `law03_chunks_cannot_move_chunked`, `law03_pages_cannot_move_container` |
-| 4 | Unique nonces | `pyxis-core` | `law04_nonces_never_repeat_chunked`, `law04_page_randoms_never_repeat_container` |
+| 2 | Tamper detection | `pyxis-core` | `law02_tamper_is_detected_chunked`, `law02_tamper_is_detected_single_file`, `law02_tamper_is_detected_container`, `law02_tamper_is_detected_packs` |
+| 3 | No chunk or page swapping | `pyxis-core` | `law03_chunks_cannot_move_chunked`, `law03_pages_cannot_move_container`, `law03_pages_cannot_move_packs` |
+| 4 | Unique nonces | `pyxis-core` | `law04_nonces_never_repeat_chunked`, `law04_page_randoms_never_repeat_container`, `law04_page_randoms_never_repeat_packs` |
 | 5 | Wrong password fails | `pyxis-core` | `law05_wrong_password_is_refused` |
 | 6 | Key wrap round trip | `pyxis-core` | `law06_key_wrap_round_trip`, `law06_password_change_and_rekey_keep_files_readable` |
 | 7 | Header integrity | `pyxis-core` | `law07_header_changes_are_caught` |
@@ -76,6 +79,7 @@ cryptographic law.
 | 14 | Untrusted media, archive, disc & scratch safety | `pyxis-service` (with `pyxis-disc`) | `law14_avi_and_pdf_parsers_never_panic`, `law14_pdf_thumbnailer_never_panics`, `law14_disc_parsers_never_panic`, `law14_dvd_tables_never_panic`, `law14_archive_scratch_hides_plaintext_and_detects_tamper` |
 | 15 | Recovery key & keyfile 2FA integrity | `pyxis-core` | `law15_recovery_key_and_keyfile_2fa_integrity` |
 | 16 | Merging loses nothing and revives nothing | `pyxis-core` | `law16_merging_loses_nothing_and_revives_nothing` |
+| 17 | A partly synced vault is a saved one or none | `pyxis-core` | `law17_a_partly_synced_vault_opens_at_a_saved_state_or_not_at_all` |
 
 ## 1. Round trip
 
@@ -86,7 +90,7 @@ under both ciphers. Reading any random-access slice (`read_range`) from a
 chunked stream or a container gives the exact matching slice of the original.
 A container gives the same bytes again after it is closed and reopened, whether
 a file was added whole or streamed in pieces without its length known first
-(`stream_begin`/`stream_write`/`stream_finish`).
+(`stream_begin`/`stream_write`/`stream_finish`). The same holds for a pack vault.
 
 **Why:** a vault that loses or changes a single byte of a photo or video stream
 is broken, however good its crypto is. Boundary sizes are where off-by-one bugs
@@ -99,7 +103,8 @@ changed (any bit flipped), the file is cut short, bytes are added at the end,
 or two chunks change places, decryption fails. It never hands out different
 plaintext. In a container, flipping any bit anywhere in `vault.pxc` (or
 truncating/extending `vault.pxc`) means a file is either refused or read back
-exactly right, and a flip inside the file's own pages is always refused.
+exactly right, and a flip inside the file's own pages is always refused. In a
+pack vault this holds for every file in `packs/` and `roots/`.
 
 **Why:** an attacker (or a bad disk) who can edit the vault must not be able
 to make you see a changed photo or document as if it were yours. Each chunk
@@ -114,7 +119,9 @@ ends on a chunk boundary: refused. A file read as another entry (another id)
 is refused. In a container, a data page copied from another position of the
 same file, from the same position of another file with the same contents, or
 from another page kind (such as an index or thumbnail page), or a superblock
-copied to the other superblock slot, is refused.
+copied to the other superblock slot, is refused. So is, in a pack vault, a page
+moved within its pack or to another one, and a pack or root under the name of
+another.
 
 **Why:** each chunk could be perfectly genuine and the file still wrong if
 pieces can be rearranged or cut off. The chunk index and the "last chunk"
@@ -131,7 +138,8 @@ container: every page ever written (data, index, superblock, thumbnail, dummy
 filler) gets a fresh 16-byte random value `R` that makes its page key used for
 exactly one message, checked across adds, renames, copies, tag changes,
 thumbnails, deletes, `grow_to`, and `compact`, streamed adds and replaces
-(including an aborted stream), and for all pages left on disk.
+(including an aborted stream), and for all pages left on disk. In a pack vault
+that includes the padding and the roots.
 
 **Why:** reusing a nonce with the same key leaks the XOR of two plaintexts,
 and for AES-GCM lets an attacker forge messages. It is the classic way
@@ -209,8 +217,8 @@ a creation floor, new vaults could accidentally be created with weak KDF cost.
 
 **Rule:** with a container vault, no file name, folder name, old name after a
 rename, deleted file name, tag name, or distinctive file payload appears in
-any byte of any file in the vault folder—even after rekey and compaction. The
-names include non-ASCII characters.
+any byte of any file in the vault folder—even after rekey and compaction (which
+pack vaults don't have). The names include non-ASCII characters.
 
 **Why:** names often say as much as the files ("passport.jpg",
 "Divorce/lawyer"). Pyxis promises names, tags, and payloads are all encrypted.
@@ -335,6 +343,9 @@ crashes in between:
 * A merge is one commit: after a crash, the vault is as it was before the merge,
   or fully merged. The other copy is only read.
 
+This holds for both kinds of vault. The states that several devices saved in one
+synced folder are merged by the same code as copies of it.
+
 **Why:** people sync the vault folder themselves, so two devices do change it at
 the same time. A merge that picks a winner loses the other person's work without
 a word, and one that brings back deleted files makes a delete worthless.
@@ -362,6 +373,29 @@ a word, and one that brings back deleted files makes a delete worthless.
 
 The rule itself, without files, is tested on many more histories in
 `crates/pyxis-core/src/container/merge/rule_tests.rs`.
+
+## 17. A partly synced vault is a saved one or none
+
+**Rule:** several devices change a pack vault, and any part of the files in its
+folder has arrived on another one, some of them not to their end. Then the vault
+opens there at a state that one of the devices saved, with all its names and
+tags, or it says that it is not completely synced and does not open. Each file in
+it reads back as it was saved or says that its data is not here; it never gives
+other bytes. Once all files have arrived, the vault opens with everything that
+was saved, also if somebody opened it in between.
+
+**Why:** sync apps bring files in any order and stop in the middle. An index of
+one state with the data of another would show wrong files, or lose some at the
+next save.
+
+**Limits:**
+
+* This is about pack vaults. A `vault.pxc` that arrives in parts is refused or
+  read-only (Law 2), but a sync app that mixes two versions of it can damage it.
+* The state that opens can be an older one, or the one of a single device. Pyxis
+  then says that something is missing if there is a trace of it: a root that
+  cannot be read, a file without its data, or a second state. A state of which
+  nothing has arrived cannot be noticed.
 
 ## Review rule: plaintext never touches disk
 

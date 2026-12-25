@@ -88,10 +88,13 @@ pub enum Problem {
     /// Another program (a sync app) replaced `vault.pxc` while it was open
     /// here. The app offers to keep the open version as a copy.
     VaultFileReplaced,
+    /// Something in a vault for a synced folder has not arrived yet, or was
+    /// lost.
+    NotSynced,
 }
 
 impl Problem {
-    pub const ALL: [Problem; 29] = [
+    pub const ALL: [Problem; 30] = [
         Problem::WrongPassword,
         Problem::NotAVault,
         Problem::UnsupportedVersion,
@@ -121,6 +124,7 @@ impl Problem {
         Problem::InvalidRecoveryKey,
         Problem::NoRecoveryKey,
         Problem::VaultFileReplaced,
+        Problem::NotSynced,
     ];
 
     /// The stable code ("disk-full"). Shared with ui/errors.js.
@@ -155,6 +159,7 @@ impl Problem {
             Problem::InvalidRecoveryKey => "invalid-recovery-key",
             Problem::NoRecoveryKey => "no-recovery-key",
             Problem::VaultFileReplaced => "vault-file-replaced",
+            Problem::NotSynced => "not-synced",
         }
     }
 
@@ -228,6 +233,9 @@ impl Problem {
             Problem::VaultFileReplaced => {
                 "Another program, probably a sync app, replaced this vault's file while it was \
                  open here. Your last change was not saved."
+            }
+            Problem::NotSynced => {
+                "This vault is not completely in this folder yet, or part of it was lost."
             }
         }
     }
@@ -311,6 +319,10 @@ impl Problem {
             Problem::VaultFileReplaced => {
                 "Lock the vault and unlock it again to see the new version. To keep the version \
                  that is open now, save it as a copy first."
+            }
+            Problem::NotSynced => {
+                "Wait until your sync app has finished, then lock the vault and unlock it \
+                 again. If nothing changes, the missing files may still be on another device."
             }
         }
     }
@@ -531,6 +543,13 @@ fn explain_container(e: &ContainerError) -> Explained {
         }
         ContainerError::ChangedOnDisk => Explained::new(Problem::VaultFileReplaced, e.to_string()),
         ContainerError::HeaderChanged => Explained::new(Problem::VaultChanged, e.to_string()),
+        ContainerError::NotHere => Explained::with_message(
+            Problem::NotSynced,
+            "The data of this file is not in this folder: it has not been synced yet, or it was \
+             lost.",
+            e.to_string(),
+        ),
+        ContainerError::NotSynced => Explained::new(Problem::NotSynced, e.to_string()),
     }
 }
 
