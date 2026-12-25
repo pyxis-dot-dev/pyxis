@@ -896,6 +896,25 @@ fn synced_vault_merges_by_itself_and_is_compacted() {
     assert!(ok(&["list", s(&vault)], PW).contains("4 file(s)"));
     ok(&["rm", s(&vault), "first.bin"], PW);
 
+    // Deleting a folder does not take along what nobody here has seen.
+    ok(&["mkdir", s(&vault), "trip"], PW);
+    ok(&["mv", s(&vault), "mine.bin", "trip/"], PW);
+    fs::remove_dir_all(&laptop).unwrap();
+    sync_folder(&vault, &laptop);
+    ok(&["cp", s(&laptop), "theirs.bin", "trip/theirs.bin"], PW);
+    ok(&["mkdir", s(&vault), "here"], PW);
+    sync_folder(&laptop, &vault);
+    assert!(!ok(&["list", s(&vault)], PW).contains("trip/theirs.bin"));
+    let out = run(&["rm", s(&vault), "trip", "-r"], PW);
+    assert!(out.status.success());
+    let note = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(note.contains("still there"), "{note}");
+    let list = ok(&["list", s(&vault)], PW);
+    assert!(
+        list.contains("trip/theirs.bin") && !list.contains("mine.bin"),
+        "{list}"
+    );
+
     let size = || -> u64 {
         let packs = fs::read_dir(vault.join("packs")).unwrap();
         packs.map(|p| p.unwrap().metadata().unwrap().len()).sum()
@@ -905,13 +924,13 @@ fn synced_vault_merges_by_itself_and_is_compacted() {
     assert!(refused.contains("needs --yes"), "{refused}");
     let part = vault.join(format!("roots/{}.pxr", "5".repeat(32)));
     fs::write(&part, "part of a file").unwrap();
-    let refused = stderr_of(&["compact", s(&vault), "--yes"]);
-    assert!(refused.contains("--drop-unread"), "{refused}");
     assert_eq!(size(), before);
-    fs::remove_file(part).unwrap();
-    let out = ok(&["compact", s(&vault), "--yes"], PW);
+    let out = ok(&["compact", s(&vault), "--yes", "--drop-unread"], PW);
     assert!(out.contains("Compacted."), "{out}");
     assert!(size() < before);
+    // It has just come, so the rest of it may be on its way.
+    assert!(part.exists());
+    fs::remove_file(part).unwrap();
     assert!(ok(&["list", s(&vault)], PW).contains("3 file(s)"));
     let out = ok(&["compact", s(&vault), "--yes"], PW);
     assert!(out.contains("as small as it can be"), "{out}");

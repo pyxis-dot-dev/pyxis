@@ -226,21 +226,31 @@ struct Cloud {
 }
 
 impl Cloud {
-    /// `had` is what the device had after the last sync.
-    fn upload(&mut self, dir: &Path, had: &mut HashSet<String>) {
+    /// Takes those of the changes that `picks` accepts. `had` is what the
+    /// device had after the last sync.
+    fn upload(
+        &mut self,
+        dir: &Path,
+        had: &mut HashSet<String>,
+        mut picks: impl FnMut(&str) -> bool,
+    ) {
         let now = on_disk(dir);
-        for name in had.iter().filter(|name| !now.contains_key(*name)) {
-            self.files.remove(name);
-            self.deleted.insert(name.clone());
+        let is_gone = |name: &String| !now.contains_key(name);
+        for name in had.extract_if(|name| is_gone(name) && picks(name)) {
+            self.files.remove(&name);
+            self.deleted.insert(name);
         }
-        for (name, bytes) in &now {
-            if let Some(old) = self.files.get(name) {
-                assert!(old == bytes, "{name} was changed");
-            } else if !self.deleted.contains(name) {
-                self.files.insert(name.clone(), bytes.clone());
+        for (name, bytes) in now {
+            if let Some(old) = self.files.get(&name) {
+                assert!(*old == bytes, "{name} was changed");
+            } else if !self.deleted.contains(&name) {
+                if !picks(&name) {
+                    continue;
+                }
+                self.files.insert(name.clone(), bytes);
             }
+            had.insert(name);
         }
-        *had = now.into_keys().collect();
     }
 
     /// Brings the files that `picks` accepts.
@@ -694,7 +704,7 @@ impl Devices {
         for _ in 0..2 {
             for (dir, had) in self.dirs.iter().zip(&mut self.had) {
                 fs::create_dir_all(dir).unwrap();
-                self.cloud.upload(dir, had);
+                self.cloud.upload(dir, had, |_| true);
                 self.cloud.download(dir, had, |_| true);
             }
         }
@@ -844,7 +854,7 @@ proptest! {
             let at = dice.roll(2);
             let (dir, had) = (&devices.dirs[at], &mut devices.had[at]);
             if dice.roll(2) == 0 {
-                devices.cloud.upload(dir, had);
+                devices.cloud.upload(dir, had, |_| true);
                 let keep = 1 + dice.roll(10);
                 devices.cloud.download(dir, had, |_| dice.roll(10) < keep);
             }
@@ -1442,6 +1452,10 @@ fn a_root_with_a_wrong_value_does_not_count() {
         states.current[0].root.clone()
     };
     let good = root(&v);
+    let replaced = read_states(&v.c.disk, &key, &params)
+        .unwrap()
+        .replaced
+        .len();
     let page = &good.index_pages[0];
     type Change<'a> = &'a dyn Fn(&mut Root);
     let changes: &[Change] = &[
@@ -1465,11 +1479,9 @@ fn a_root_with_a_wrong_value_does_not_count() {
         let name = format!("roots/{}", file_name(&bad.id, ROOT_ENDING));
         put(&v.dir, &name, &bytes);
         let opened = read_states(&v.c.disk, &key, &params).unwrap();
-        assert_eq!(
-            (opened.current.len(), opened.unread.len()),
-            (1, 1),
-            "change {i}"
-        );
+        // Some can still be told to be of a state that was replaced.
+        let others = opened.unread.len() + opened.replaced.len() - replaced;
+        assert_eq!((opened.current.len(), others), (1, 1), "change {i}");
         assert_eq!(opened.current[0].id(), good.id);
         // The name is part of what is authenticated.
         fs::remove_file(v.dir.join(&name)).unwrap();

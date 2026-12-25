@@ -248,7 +248,6 @@ impl Container {
                 .sum()
         };
         let padding = units(&|state| state == PackState::Padding);
-        let expired = units(&|state| state.is_expired(now));
         let drafts = packs.streams.values().chain([&packs.draft]);
         let written: u64 = (drafts.flat_map(|draft| &draft.written))
             .map(|(_, pages)| u64::from(pages / UNIT))
@@ -261,7 +260,8 @@ impl Container {
         };
         let new = (new / u64::from(MAX_PACK_PAGES) * u64::from(MAX_PACK_PAGES) + u64::from(last))
             / u64::from(UNIT);
-        let used = units(&|state| state != PackState::Padding) + written + new;
+        let is_used = |state: PackState| state != PackState::Padding && !state.is_expired(now);
+        let used = units(&is_used) + written + new;
         let limit = if n_alloc > n_index {
             MAX_UNITS_TO_FILL
         } else {
@@ -272,7 +272,6 @@ impl Container {
         }
         let mut new_padding = 0;
         if self.params.layout == (Layout::Packs { hide_used: true }) {
-            let used = used - expired;
             let padded = capacity_pages_at_least(used as u32)?;
             if padded > self.index.packs.padded {
                 new_padding = u64::from(padded).saturating_sub(used + padding);
@@ -350,9 +349,8 @@ impl Container {
         }));
         let units =
             |packs: &mut dyn Iterator<Item = &PackInfo>| packs.map(|p| p.pages / UNIT).sum();
+        // Nobody needs the others, so they may be deleted at any time.
         let used: u32 = units(&mut (table.list.iter()).filter(|p| !p.state.is_expired(now)));
-        // Nobody needs these, so they may be deleted at any time.
-        let expired: u32 = units(&mut (table.list.iter()).filter(|p| p.state.is_expired(now)));
         let old_padded = match why {
             Why::Change => self.index.packs.padded.max(next.packs.padded),
             Why::Compaction => 0,
@@ -377,7 +375,7 @@ impl Container {
         let (sizes, padded, fitted) = loop {
             let sizes = index_pack_sizes(filled, index_pages);
             let used = used + sizes.iter().map(|pages| pages / UNIT).sum::<u32>();
-            if used + expired > MAX_UNITS {
+            if used > MAX_UNITS {
                 return Err(TOO_LARGE);
             }
             let padded = if hide_used {
@@ -385,8 +383,8 @@ impl Container {
             } else {
                 0
             };
-            let limit = MAX_UNITS_TO_FILL.saturating_sub(expired);
-            let fitted = fit_padding(&padding, padded, used, limit, padded > old_padded);
+            let is_larger = padded > old_padded;
+            let fitted = fit_padding(&padding, padded, used, MAX_UNITS_TO_FILL, is_larger);
             n_padding = n_padding.max(fitted.kept.len() + n_dropped(&fitted) + fitted.new);
             let rows = listed + sizes.len() + n_padding;
             let len = index.len() + TABLE_FIXED_LEN + rows * ROW_LEN + body.len();

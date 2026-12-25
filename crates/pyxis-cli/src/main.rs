@@ -309,9 +309,10 @@ enum Command {
         /// Do not ask first (vaults for a synced folder).
         #[arg(long)]
         yes: bool,
-        /// Also delete saved changes that cannot be read, because they are
-        /// damaged or did not arrive completely, unless they came here in the
-        /// last 24 hours (vaults for a synced folder).
+        /// Also delete saved changes that could not be read for a month,
+        /// because they are damaged or did not arrive completely. Only if no
+        /// device is still uploading them: files can get lost that nobody has
+        /// touched (vaults for a synced folder).
         #[arg(long)]
         drop_unread: bool,
     },

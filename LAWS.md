@@ -416,6 +416,8 @@ and sometimes compacts the vault at once. Then:
   replaced or deleted.
 * The devices come to an end: a merge that leads to nothing new is not saved, so
   they do not answer each other's saves for ever.
+* Nothing is deleted while what replaces it has not arrived. Then the old files
+  may be all there is.
 * Each state that was a current one in the last 30 days still opens completely,
   unless the vault was compacted.
 
@@ -427,12 +429,14 @@ them destroys files on all devices, as soon as the sync app passes it on.
 
 * A device that has got the deletion of a pack, but not yet the save that no
   longer needs it, cannot read the files in it until that save arrives.
-* A compaction does not wait for other devices. If a part of a save of another
-  one is here and the rest is not, it refuses. The user can choose to have that
-  part deleted, once it is a day old. A save of which nothing has arrived cannot
-  be noticed; it can be merged later.
-* A root that cannot be read stops the cleanup, since it may still be on its way.
-  If it is damaged, the vault keeps growing until the user compacts it.
+* A compaction deletes at once. Until the sync app has uploaded the new files,
+  the device that did it may have the only complete copy.
+* A part of a save that never becomes complete stays. The user can choose to have
+  it deleted by a compaction once it has been here for 30 days. If a device is
+  still uploading that save, files can get lost, also ones that nobody changed.
+* A root that cannot be read, or a file whose data is missing, stops the cleanup
+  after 30 days. If it is lost for good, the vault keeps growing until the user
+  deletes that file, or has the root deleted.
 * If the clock of a device is wrong, packs can be deleted earlier or later than
   after 30 days. That has the first limit above, and loses nothing.
 * Two devices that added the same file on their own, with equal names and
@@ -440,8 +444,8 @@ them destroys files on all devices, as soon as the sync app passes it on.
   the other because of that. The states then stay apart, with nothing lost, until
   one of the files is changed.
 
-The last part of the rule, crashes during a compaction, and saves that arrive in
-parts have tests of their own in
+The last part of the rule, crashes during a compaction, and saves of which a part
+stays away for long have tests of their own in
 `crates/pyxis-core/src/container/packs/tests/clean.rs`.
 
 ## Review rule: plaintext never touches disk

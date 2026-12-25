@@ -245,6 +245,7 @@ pub(crate) fn read_states(
             Err(_) => states.unread.push(id),
         }
     }
+    let mut without_index = Vec::new();
     // A state mostly has a greater generation than those it replaced.
     roots.sort_by_key(|root| std::cmp::Reverse(root.rank()));
     for root in roots {
@@ -265,7 +266,18 @@ pub(crate) fn read_states(
                 states.current.push(State { root, index });
             }
             Err(e @ ContainerError::UnsupportedFormat(_)) => return Err(e),
-            Err(_) => states.unread.push(root.id),
+            Err(_) => without_index.push(root),
+        }
+    }
+    // Of a state that was replaced, nothing more is needed. If its root could
+    // not be deleted, its packs may have been.
+    for root in without_index {
+        let is_replaced =
+            (states.current.iter()).any(|state| root.is_replaced_by(&state.index.stamps.writers));
+        if is_replaced {
+            states.replaced.push(root);
+        } else {
+            states.unread.push(root.id);
         }
     }
     Ok(states)

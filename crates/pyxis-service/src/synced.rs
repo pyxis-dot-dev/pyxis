@@ -59,7 +59,8 @@ pub struct CleanupDetails {
     pub proposed_bytes: u64,
     /// About how much has to be uploaded for it.
     pub written_bytes: u64,
-    /// Saved changes that can't be read, and that would be deleted.
+    /// Saved changes that could not be read for a month. They stay, unless
+    /// the user wants them deleted.
     pub unread: u64,
 }
 
@@ -236,8 +237,8 @@ impl AppService {
     }
 
     /// Makes the open vault as small as it can be, and deletes everything it
-    /// does not need. All devices must have synced before. Saved changes that
-    /// can't be read are only deleted with `drop_unread`.
+    /// does not need. All devices should have synced before. Saved changes that
+    /// could not be read for a month are only deleted with `drop_unread`.
     pub fn clean_up(&self, drop_unread: bool) -> Result<(), AppError> {
         self.ensure_not_rekeying()?;
         let cancel = self.reset_cancel();

@@ -219,10 +219,7 @@ fn cleaning_up_makes_the_folder_smaller() {
 
     let part = dir.join(format!("roots/{}.pxr", "5".repeat(32)));
     fs::write(&part, b"part of a file").unwrap();
-    assert_eq!(svc.cleanup_details().unwrap().unwrap().unread, 1);
-    let refused = svc.clean_up(false).unwrap_err();
-    assert!(refused.message.contains("cannot be read"), "{refused:?}");
-    assert_eq!(size(), plan.current_bytes + 14);
+    assert_eq!(svc.cleanup_details().unwrap().unwrap().unread, 0);
     svc.clean_up(true).unwrap();
     // It may still be on its way.
     assert!(part.exists());

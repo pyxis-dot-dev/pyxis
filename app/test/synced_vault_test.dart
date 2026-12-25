@@ -324,6 +324,22 @@ void main() {
     backend.fakeCopies = const [_otherDevice];
     await comeBack();
     expect(find.textContaining('Another device changed'), findsOneWidget);
+    await tester.tap(merge);
+    await comeBack();
+    expect(banner, findsNothing);
+    // Another change, with the same words.
+    backend.fakeCopies = const [
+      FfiMergeCopy(
+        path: '/vault/roots/2.pxr',
+        name: '',
+        isFolder: false,
+        isOtherDevice: true,
+        needsPassword: false,
+        needsKeyfile: false,
+      ),
+    ];
+    await comeBack();
+    expect(find.textContaining('Another device changed'), findsOneWidget);
   });
 
   testWidgets('cleaning up asks first', (tester) async {
@@ -351,10 +367,14 @@ void main() {
     // One arrived since the numbers on the button were worked out.
     backend.fakeCleanup = details(unread: 1);
     await tap(tester, button);
-    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tap(tester, confirm);
+    expect(backend.cleanUpCalls, [false]);
+    backend.fakeCleanup = details(unread: 1);
+    await show(tester, ContainerScreen(app: app));
+    await tap(tester, button);
     await tap(tester, find.byKey(const Key('drop-unread')));
     await tap(tester, confirm);
-    expect(backend.cleanUpCalls, [true]);
+    expect(backend.cleanUpCalls, [false, true]);
     expect(find.textContaining('Cleaned up.'), findsOneWidget);
     expect(find.textContaining('nothing to delete'), findsOneWidget);
   });

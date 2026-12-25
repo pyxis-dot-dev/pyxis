@@ -443,10 +443,11 @@ its preview.
 - **Two devices can save at the same time.** The sync app has no conflict to solve, and nothing is lost.
   When you unlock the vault, Pyxis brings the changes together by itself, by the same rules as for a
   conflict copy (below). If both devices changed the same file, both versions stay, and Pyxis tells you
-  their names. Delete the one you do not need.
+  their names, on the device that merged them. Delete the one you do not need.
 - **While the vault is open**, what other devices save is not taken in by itself. When you come back to the
   window, Pyxis looks for it and offers **Merge…**. On the command line, commands that change the vault
-  merge first. The others only tell you that there is something to merge.
+  merge too. Those that delete or replace something merge afterwards, so they never take along what you have
+  not seen. Commands that only read tell you that there is something to merge.
 - **If not everything has arrived yet**, Pyxis opens the latest state it can read and tells you what is
   missing. Such a file is listed but does not open. Let the sync app finish, lock the vault and unlock it
   again. If the sync app is done and something is still missing, look in its trash or version history for
@@ -457,10 +458,12 @@ its preview.
   A device can be away for longer. It then says that the vault is not completely synced until it has
   everything, and what you changed there is merged as always.
 - **To delete it at once**, choose **Clean up now…** in **Vault Info & Maintenance**, or run
-  `pyxis compact <vault>`. Do this only when **all your devices have synced everything**, and with the vault
-  locked on the others. After that, deleted files cannot be recovered. If Pyxis says that saved changes
-  cannot be read, a device has probably not finished its upload. Wait for it, and have them deleted (the
-  checkbox, or `--drop-unread`) only if they are lost.
+  `pyxis compact <vault>`. Do this when **all your devices have synced everything**, and with the vault
+  locked on the others. Then **keep this device connected until your sync app has finished**: until then, it
+  may have the only complete copy. After that, deleted files cannot be recovered.
+- **Parts of a save that never became complete** stay in the folder. If they are still there after a month,
+  **Clean up now…** offers to delete them (`--drop-unread`). Do that only if no device is still uploading:
+  you can lose files with them, also some that you have not changed.
 - **Hide how full it is** (on by default) adds random data, so that the size of the folder says little
   about how much is in it. That takes up to a third more space, and at least 8 MiB. Now and then one save
   uploads more, when the vault reaches its next size. After you delete a lot, the folder shows about how

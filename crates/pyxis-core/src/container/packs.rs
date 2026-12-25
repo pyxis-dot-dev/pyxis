@@ -183,7 +183,10 @@ impl Packs {
     /// The open state has seen what these writers did.
     fn saw(&mut self, writers: &[SeenWriter]) {
         let seen = |root: &mut states::Root| root.is_replaced_by(writers);
-        self.absorbed.extend(self.others.extract_if(.., seen));
+        for root in self.others.extract_if(.., seen) {
+            self.floor = self.floor.max(root.generation);
+            self.absorbed.push(root);
+        }
     }
 
     /// The next save is a later state than the one of this generation.
@@ -193,6 +196,12 @@ impl Packs {
 
     pub(super) fn root(&self) -> RootId {
         self.root.id
+    }
+
+    /// The root of the state that is open, and how many others it stands for.
+    /// Both together tell whether the index is still the same.
+    pub(super) fn version(&self) -> (RootId, usize) {
+        (self.root.id, self.absorbed.len())
     }
 
     pub(super) fn pack_path(&self, id: &PackId) -> PathBuf {

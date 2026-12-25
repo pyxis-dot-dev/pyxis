@@ -256,16 +256,22 @@ fn a_vault_does_not_get_too_large_to_be_read() {
             let mut v = Vault::create(scratch.dir("vault"), hide_used);
             let id = v.add("before.txt", b"before");
             v.add("other.txt", b"other");
-            // As if many files had been replaced.
-            for n in 0..packs {
-                let mut pack = [9; 16];
-                pack[..4].copy_from_slice(&n.to_le_bytes());
-                v.c.index.packs.list.push(PackInfo {
-                    id: pack,
-                    pages: MAX_PACK_PAGES,
-                    state: PackState::Retired { since: 1 },
-                });
-            }
+            // As if many files had been replaced, long ago and just now.
+            let replace_many = |v: &mut Vault, since: i64| {
+                for n in 0..packs {
+                    let mut id = [9; 16];
+                    id[..4].copy_from_slice(&n.to_le_bytes());
+                    id[4..12].copy_from_slice(&i64::to_le_bytes(since));
+                    v.c.index.packs.list.push(PackInfo {
+                        id,
+                        pages: MAX_PACK_PAGES,
+                        state: PackState::Retired { since },
+                    });
+                }
+            };
+            replace_many(&mut v, 1);
+            v.add("between.txt", b"between");
+            replace_many(&mut v, now());
             let refused = v.c.add(&v.lock, "after.txt", b"after").unwrap_err();
             assert!(refused.to_string().contains("1 TiB"), "{refused}");
             assert_eq!(v.c.delete(&v.lock, &id).is_ok(), can_delete);

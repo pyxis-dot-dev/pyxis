@@ -978,7 +978,8 @@ pub struct FfiCleanupDetails {
     pub proposed_bytes: u64,
     /// About how much has to be uploaded for it.
     pub written_bytes: u64,
-    /// Saved changes that can't be read, and that would be deleted.
+    /// Saved changes that could not be read for a month. They stay, unless
+    /// the user wants them deleted.
     pub unread: u64,
 }
 

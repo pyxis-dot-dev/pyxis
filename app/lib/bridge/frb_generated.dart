@@ -11830,8 +11830,8 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
       RustLib.instance.api.crateApiPyxisHandleCheckContainer(that: this);
 
   /// Makes the open vault as small as it can be, and deletes everything it
-  /// does not need. All devices must have synced before. Saved changes that
-  /// can't be read are only deleted with `drop_unread`.
+  /// does not need. All devices should have synced before. Saved changes that
+  /// could not be read for a month are only deleted with `drop_unread`.
   Future<void> cleanUp({required bool dropUnread}) => RustLib.instance.api
       .crateApiPyxisHandleCleanUp(that: this, dropUnread: dropUnread);
 

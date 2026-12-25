@@ -48,10 +48,20 @@ pub(crate) fn open_opened(
     Ok((c, lock))
 }
 
-/// For a command that changes the vault. In a vault for a synced folder, it
-/// first merges what other devices saved at the same time, and deletes what
-/// nobody has needed for a month.
+/// For a command that changes the vault, but deletes nothing in it.
 fn open_to_change(
+    dir: &Path,
+    unlocked: Unlocked,
+) -> Result<(Container, VaultLock), Box<dyn Error>> {
+    let (mut c, lock) = open_to_delete(dir, unlocked)?;
+    catch_up(&mut c, &lock)?;
+    Ok((c, lock))
+}
+
+/// For a command that deletes or replaces files. They are the ones that the
+/// user has seen with `list`. So [`catch_up`] comes after the command: what
+/// another device has added or changed at the same time stays.
+fn open_to_delete(
     dir: &Path,
     unlocked: Unlocked,
 ) -> Result<(Container, VaultLock), Box<dyn Error>> {
@@ -60,8 +70,13 @@ fn open_to_change(
         _lock: lock,
         header: _,
     } = unlocked;
-    let mut c = Container::open(dir, key, &lock)?;
-    let done = c.merge_other_states(&lock, &|| false);
+    Ok((Container::open(dir, key, &lock)?, lock))
+}
+
+/// In a vault for a synced folder, merges what other devices saved at the
+/// same time, and deletes what nobody has needed for a month.
+fn catch_up(c: &mut Container, lock: &VaultLock) -> CliResult {
+    let done = c.merge_other_states(lock, &|| false);
     if !done.merged.is_empty() {
         eprintln!("Merged what other devices saved at the same time.");
     }
@@ -74,9 +89,9 @@ fn open_to_change(
     for e in &done.left {
         eprintln!("Warning: what another device saved could not be merged: {e}");
     }
-    warn_if_not_synced(&c)?;
-    c.delete_expired(&lock)?;
-    Ok((c, lock))
+    warn_if_not_synced(c)?;
+    c.delete_expired(lock)?;
+    Ok(())
 }
 
 /// What a sync app still has to bring, and what is to be merged.
@@ -521,17 +536,16 @@ fn clean_up(
         format_byte_size(plan.written_bytes),
     );
     if plan.unread > 0 && !drop_unread {
-        return Err(format!(
-            "{} saved change(s) of this vault cannot be read. Wait until your sync app has finished. If they are lost, add --drop-unread to delete them for good.",
+        println!(
+            "{} saved change(s) in this folder could not be read for a month. They stay. If no device is still uploading them, add --drop-unread to delete them for good.",
             plan.unread
-        )
-        .into());
+        );
     }
     if !yes {
         confirm(
             pw,
             "compact",
-            "Do this only when every device has synced everything and no other one has the vault open. What a device saved and has not uploaded completely can get lost. Deleted and replaced files cannot be recovered afterwards.",
+            "Do this when every device has synced everything and no other one has the vault open. Until your sync app has uploaded the new files, this device may have the only complete copy. Deleted and replaced files cannot be recovered afterwards.",
         )?;
     }
     let bar = progress_bar(plan.written_bytes, "Compacting");
@@ -770,8 +784,20 @@ pub(crate) fn extract(dir: &Path, id: &EntryId, output: &Path, unlocked: Unlocke
 }
 
 pub(crate) fn remove(dir: &Path, name: &str, recursive: bool, unlocked: Unlocked) -> CliResult {
-    let (mut c, lock) = open_to_change(dir, unlocked)?;
+    let (mut c, lock) = open_to_delete(dir, unlocked)?;
     warn_if_degraded(&c);
+    delete_named(&mut c, &lock, name, recursive)?;
+    catch_up(&mut c, &lock)?;
+    let prefix = format!("{name}/");
+    if (c.list().iter()).any(|e| e.name == name || e.name.starts_with(&prefix)) {
+        eprintln!(
+            "\"{name}\" is still there: another device has changed it, or added something to it."
+        );
+    }
+    Ok(())
+}
+
+fn delete_named(c: &mut Container, lock: &VaultLock, name: &str, recursive: bool) -> CliResult {
     let entries = c.list();
     let exact: Vec<_> = entries.iter().filter(|e| e.name == name).cloned().collect();
     let prefix = format!("{name}/");
@@ -790,14 +816,14 @@ pub(crate) fn remove(dir: &Path, name: &str, recursive: bool, unlocked: Unlocked
             )
             .into());
         }
-        let n = c.delete_tree(&lock, name)?;
+        let n = c.delete_tree(lock, name)?;
         println!(
             "Deleted the folder {name}/ ({n} entr{})",
             if n == 1 { "y" } else { "ies" }
         );
         return Ok(());
     }
-    c.delete(&lock, &exact[0].id)?;
+    c.delete(lock, &exact[0].id)?;
     println!("Deleted {name}");
     Ok(())
 }
@@ -811,9 +837,29 @@ pub(crate) fn move_or_copy(
     auto_grow: bool,
     unlocked: Unlocked,
 ) -> CliResult {
-    let (mut c, lock) = open_to_change(dir, unlocked)?;
+    let replaces = on_conflict == ConflictArg::Replace;
+    let (mut c, lock) = if replaces {
+        open_to_delete(dir, unlocked)?
+    } else {
+        open_to_change(dir, unlocked)?
+    };
     warn_if_degraded(&c);
     c.set_auto_grow(auto_grow);
+    move_or_copy_in(&mut c, &lock, from, to, copy, on_conflict)?;
+    if replaces {
+        catch_up(&mut c, &lock)?;
+    }
+    Ok(())
+}
+
+fn move_or_copy_in(
+    c: &mut Container,
+    lock: &VaultLock,
+    from: &str,
+    to: &str,
+    copy: bool,
+    on_conflict: ConflictArg,
+) -> CliResult {
     let entries = c.list();
     let source = container::find_source(&entries, from)
         .ok_or_else(|| format!("\"{from}\" is not a file or folder in this vault (see `list`)"))?;
@@ -914,7 +960,7 @@ pub(crate) fn move_or_copy(
         }
     }
     let replaced = changes.deletes.len();
-    let outcome = c.apply_changes(&lock, changes).map_err(write_err)?;
+    let outcome = c.apply_changes(lock, changes).map_err(write_err)?;
     let n = if copy {
         outcome.copied.len()
     } else {

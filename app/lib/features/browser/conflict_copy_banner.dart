@@ -32,8 +32,11 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner>
   String? _bothKept;
   bool _isSynced = false;
 
-  /// What was dismissed is not said again.
-  String? _hidden;
+  /// The copies that the text is about.
+  String _copies = '';
+
+  /// What was dismissed is not said again, unless it is about other copies.
+  (String, String)? _hidden;
 
   @override
   void initState() {
@@ -65,6 +68,10 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner>
         _notSynced = status == null ? null : describeSync(status);
         _bothKept = status == null ? null : describeBothKept(status.bothKept);
         _hasOtherDevice = copies.any((c) => c.isOtherDevice);
+        _copies = [
+          for (final c in copies)
+            if (!c.isFolder) c.path,
+        ].join('\n');
         _conflicts = copies
             .where((c) => !c.isFolder && !c.isOtherDevice)
             .length;
@@ -89,8 +96,9 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner>
             '${plural(_conflicts, 'conflict copy', 'conflict copies')} of '
             'this vault. Changes from another device may be missing here.',
     ].join(' ');
-    if (text.isEmpty || text == _hidden) return const SizedBox.shrink();
-    void hide() => setState(() => _hidden = text);
+    final message = (text, _copies);
+    if (text.isEmpty || message == _hidden) return const SizedBox.shrink();
+    void hide() => setState(() => _hidden = message);
     final p = PyxisPalette.of(context);
     return Container(
       key: const Key('conflict-copy-banner'),

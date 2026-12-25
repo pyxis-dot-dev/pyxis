@@ -416,12 +416,15 @@ references than that in all entries. That is 1 TiB with pages of 64 KiB. A write
 63/64 of it, so that files can still be deleted.
 
 **Deleting files.** A retired pack may still be needed by a device that has not got the newer state, so it stays
-for 30 days. When Pyxis opens the vault to change it, and there is only one current state and no root that cannot
-be read, it deletes
+for 30 days. When Pyxis opens the vault to change it, and there is only one current state, no root that cannot be
+read, and no file whose data is missing, it deletes
 
-* first the roots that were replaced and are smaller, by the order above, than the greatest root that was saved
-  at least 30 days ago. So each state that was a current one in this time can still be opened completely;
+* first the roots that a state had replaced that was saved at least 30 days ago: the greatest such state is taken,
+  and its list of writers says which ones. So each state that was a current one in this time can still be opened
+  completely;
 * then the packs that were retired at least 30 days ago, unless one of the roots that stay has its index there.
+
+If data is missing, the old packs may be the only ones that have it, so they stay.
 
 A save leaves a pack out of the list 60 days after it was retired, if its file is gone. A device that was away
 for longer loses nothing: what it has changed is merged as always.
@@ -431,10 +434,11 @@ lowers the padded size to the smallest step that fits, and retires all other pac
 root is saved, it deletes the replaced roots and the retired packs. It is refused while there is more than one
 current state, or data is missing.
 
-It is also refused while there is a root that cannot be read, or a pack that no list has: a save writes its root
-last, so such a pack may belong to one that is still on its way, or be left from a save that was interrupted. The
-user can choose to have these deleted. Even then, those that came into the folder less than a day ago stay. Nothing
-else deletes them.
+Roots that cannot be read, and packs that no list has, stay. A save writes its root last, so such a pack may belong
+to one that is still on its way, or be left from a save that was interrupted. If the first is true, that save may
+have moved pages into it that no other pack has any more. So nothing deletes them but a compaction, if the user
+chooses that, and only if they came into the folder at least 30 days ago. For that, a reader must not rely on the
+modification time alone: a sync app may set the one from the device that wrote the file.
 
 **What a reader refuses** as damaged, besides wrong magic, vault id, or length:
 

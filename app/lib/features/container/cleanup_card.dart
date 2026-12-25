@@ -54,13 +54,11 @@ class _CleanupCardState extends State<CleanupCard> {
     await _load();
     final details = _details;
     if (!mounted || _error != null || details == null) return;
-    final confirmed = await showDialog<bool>(
+    final dropUnread = await showDialog<bool>(
       context: context,
       builder: (_) => _CleanupDialog(details: details),
     );
-    if (confirmed == true && mounted) {
-      await _cleanUp(dropUnread: details.unread > BigInt.zero);
-    }
+    if (dropUnread != null && mounted) await _cleanUp(dropUnread: dropUnread);
   }
 
   Future<void> _cleanUp({required bool dropUnread}) async {
@@ -155,6 +153,8 @@ int _saved(FfiCleanupDetails details) {
   return saved < BigInt.zero ? 0 : saved.toInt();
 }
 
+/// Gives back whether to delete what can't be read as well, or null if nothing
+/// is to be done.
 class _CleanupDialog extends StatefulWidget {
   const _CleanupDialog({required this.details});
 
@@ -187,10 +187,11 @@ class _CleanupDialogState extends State<_CleanupDialog> {
             ),
             const SizedBox(height: 10),
             const Text(
-              'Do this only when all your devices have synced everything and '
-              'the vault is locked on the others. What a device saved and has '
-              'not uploaded completely can get lost. Deleted files can\'t be '
-              'recovered afterwards.',
+              'Do this when all your devices have synced everything and the '
+              'vault is locked on the others. Then keep this device connected '
+              'until your sync app has finished: until then, it may have the '
+              'only complete copy. Deleted files can\'t be recovered '
+              'afterwards.',
             ),
             if (unread > 0)
               CheckboxListTile(
@@ -200,13 +201,13 @@ class _CleanupDialogState extends State<_CleanupDialog> {
                 value: _dropUnread,
                 onChanged: (v) => setState(() => _dropUnread = v ?? false),
                 title: Text(
-                  'Also delete ${plural(unread, 'saved change')} that can\'t '
-                  'be read',
+                  'Also delete ${plural(unread, 'saved change')} that could '
+                  'not be read for a month',
                 ),
                 subtitle: const Text(
-                  'Still being synced, or damaged. If your sync app has not '
-                  'finished, wait. What came here in the last 24 hours stays '
-                  'in any case.',
+                  'Damaged, or never completely uploaded. Not if a device '
+                  'may still be uploading: files can get lost, also some that '
+                  'nobody has changed.',
                   style: TextStyle(fontSize: 12),
                 ),
               ),
@@ -215,14 +216,12 @@ class _CleanupDialogState extends State<_CleanupDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(context).pop(false),
+          onPressed: () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
         FilledButton(
           key: const Key('clean-up-confirm'),
-          onPressed: unread > 0 && !_dropUnread
-              ? null
-              : () => Navigator.of(context).pop(true),
+          onPressed: () => Navigator.of(context).pop(_dropUnread),
           child: const Text('Clean up'),
         ),
       ],

@@ -320,7 +320,8 @@ class FfiCleanupDetails {
   /// About how much has to be uploaded for it.
   final BigInt writtenBytes;
 
-  /// Saved changes that can't be read, and that would be deleted.
+  /// Saved changes that could not be read for a month. They stay, unless
+  /// the user wants them deleted.
   final BigInt unread;
 
   const FfiCleanupDetails({

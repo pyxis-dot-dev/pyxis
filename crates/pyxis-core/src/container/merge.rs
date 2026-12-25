@@ -326,7 +326,7 @@ pub struct MergePlan {
     report: MergeReport,
     merged: Merged,
     /// The states that were compared.
-    ours: [u8; 16],
+    ours: ([u8; 16], usize),
     theirs: [u8; 16],
 }
 
@@ -361,14 +361,15 @@ fn entry_at<'a>([ours, theirs]: &'a Indexes<'_>, (side, pos): At) -> &'a IndexEn
 
 impl Container {
     /// The `R` of the superblock that is open, or the id of the root. Every
-    /// commit has another one.
-    fn commit_id(&self) -> [u8; 16] {
+    /// commit has another one. And how many states were taken in since: they
+    /// change the index as well, without a commit.
+    fn version(&self) -> ([u8; 16], usize) {
         match &self.disk {
             Disk::File(_) => {
                 let slot = u32::from(self.slot_gen[0] != Some(self.generation));
-                self.mark.slot(slot)
+                (self.mark.slot(slot), 0)
             }
-            Disk::Packs(packs) => packs.root(),
+            Disk::Packs(packs) => packs.version(),
         }
     }
 
@@ -429,7 +430,7 @@ impl Container {
         Ok(MergePlan {
             report,
             merged,
-            ours: self.commit_id(),
+            ours: self.version(),
             theirs: other.0.commit,
         })
     }
@@ -549,7 +550,7 @@ impl Container {
             ));
         }
         let newer;
-        let plan = if plan.ours == self.commit_id() {
+        let plan = if plan.ours == self.version() {
             plan
         } else {
             newer = self.plan_merge(other, should_stop)?;

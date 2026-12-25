@@ -5,6 +5,7 @@ use super::*;
 use crate::container::EntryKind;
 use crate::container::packs::states::State;
 use crate::container::stamps::clock;
+use std::collections::BTreeSet;
 
 const DAY: i64 = 24 * 60 * 60;
 
@@ -142,17 +143,25 @@ impl Fleet {
         fleet
     }
 
-    fn upload(&mut self, at: usize) {
+    /// Brings some of what is new from the device to the cloud, and some to
+    /// the device. Of 10, `up` and `down` arrive.
+    fn sync(&mut self, at: usize, up: usize, down: usize) {
         fs::create_dir_all(&self.dirs[at]).unwrap();
-        self.cloud.upload(&self.dirs[at], &mut self.had[at]);
+        let (dir, had, dice) = (&self.dirs[at], &mut self.had[at], &mut self.dice);
+        self.cloud.upload(dir, had, |_| dice.roll(10) < up);
+        self.cloud.download(dir, had, |_| dice.roll(10) < down);
+    }
+
+    /// Whether the cloud has all that any device has.
+    fn is_uploaded(&self) -> bool {
+        (self.dirs.iter().zip(&self.had))
+            .all(|(dir, had)| on_disk(dir).keys().eq(had.iter().collect::<BTreeSet<_>>()))
     }
 
     fn sync_all(&mut self) {
         for _ in 0..2 {
             for at in 0..self.dirs.len() {
-                self.upload(at);
-                self.cloud
-                    .download(&self.dirs[at], &mut self.had[at], |_| true);
+                self.sync(at, 10, 10);
             }
         }
     }
@@ -171,8 +180,34 @@ impl Fleet {
             v => v.unwrap(),
         };
         self.merge(&mut v);
+        let before = self.readable(&v);
         v.c.delete_expired(&v.lock).unwrap();
+        let after = self.readable(&v);
+        for (stamp, data) in self.story.versions(&v.c.index) {
+            let version = (stamp, data);
+            let is_lost = before.contains(&version) && !after.contains(&version);
+            assert!(!is_lost, "{stamp:?} was only in an older state");
+        }
         Some(v)
+    }
+
+    /// The versions whose data is in this folder, whichever state has it.
+    fn readable(&self, v: &Vault) -> HashSet<Version> {
+        let packs = v.c.disk.packs().unwrap();
+        let roots = list_files(&v.dir.join(ROOTS_DIR), ROOT_ENDING).unwrap();
+        let states = (roots.into_iter())
+            .filter_map(|(id, _)| State::read(&v.c.disk, id, &v.c.key, &v.c.params).ok());
+        let mut found = HashSet::new();
+        for state in states {
+            for (e, stamp) in state.index.entries.iter().zip(&state.index.stamps.entries) {
+                let is_here = || packs.check_here(PAGE, &state.index, &e.pages).is_ok();
+                if e.kind == EntryKind::File && is_here() {
+                    let data = &self.story.contents[&(stamp.content, *e.pages_id())];
+                    found.insert((stamp.content, data.clone()));
+                }
+            }
+        }
+        found
     }
 
     fn merge(&mut self, v: &mut Vault) {
@@ -258,12 +293,9 @@ impl Fleet {
         self.at(at);
         let mut all_here = false;
         if self.dice.roll(2) == 0 {
-            self.upload(at);
-            let keep = 1 + self.dice.roll(12);
-            all_here = keep > 9;
-            let dice = &mut self.dice;
-            self.cloud
-                .download(&self.dirs[at], &mut self.had[at], |_| dice.roll(10) < keep);
+            let (up, down) = (1 + self.dice.roll(15), 1 + self.dice.roll(15));
+            self.sync(at, up, down);
+            all_here = down > 9 && self.is_uploaded();
         }
         let mut v = match self.open[at].take() {
             Some(mut v) => {
@@ -280,19 +312,17 @@ impl Fleet {
         };
         if all_here && v.c.other_states().is_empty() {
             assert_all_here(&v);
-            // The others may have saved something, but not uploaded a part of
-            // it.
-            if self.dice.roll(6) == 0 {
-                let before = v.files();
-                if v.compact().is_err() {
-                    // A pack that comes here long after it was retired is in
-                    // no list any more. It cannot be told from one of a save
-                    // that has not arrived completely.
-                    assert_eq!(v.sync().unread, 0);
-                    v.compact_and_drop_unread().unwrap();
-                }
-                assert_same(&v.files(), &before);
+        }
+        // The others may have saved something that has not arrived.
+        let sync = v.sync();
+        if sync.others == 0 && sync.missing.is_empty() && self.dice.roll(8) == 0 {
+            let before = v.files();
+            if all_here {
+                v.compact_and_drop_unread().unwrap();
+            } else {
+                v.compact().unwrap();
             }
+            assert_same(&v.files(), &before);
         }
         for _ in 0..self.dice.roll(4) {
             self.change(&mut v);
@@ -576,6 +606,7 @@ fn a_compacted_vault_has_only_what_it_needs() {
         }
         let files = v.files();
         let before = size_of_packs(&v.dir);
+        let old = on_disk(&v.dir);
         let plan = v.c.cleanup_plan().unwrap().unwrap();
         v.compact().unwrap();
         assert_same(&v.files(), &files);
@@ -585,6 +616,14 @@ fn a_compacted_vault_has_only_what_it_needs() {
         // The plan does not know exactly how long the index gets.
         let proposed = plan.proposed_bytes as usize;
         assert!(proposed.abs_diff(after) <= 40 * 1024, "{proposed} {after}");
+        let written = on_disk(&v.dir).into_iter();
+        let written = written.filter(|(name, _)| !old.contains_key(name));
+        let written: usize = written.map(|(_, bytes)| bytes.len()).sum();
+        let planned = plan.written_bytes as usize;
+        assert!(
+            planned.abs_diff(written) <= 40 * 1024,
+            "{planned} {written}"
+        );
         let mut v = v.reopen();
         assert_same(&v.files(), &files);
         let needed =
@@ -623,10 +662,10 @@ fn a_crash_while_compacting_loses_nothing() {
         assert_same(&v.files(), &files);
         v.add("later", b"later");
         wait(2 * DAY);
-        // Whose the packs without a root are cannot be known.
-        if crash == CrashAt::BeforeSuperblock {
-            assert!(matches!(v.compact(), Err(ContainerError::InvalidInput(_))));
-        }
+        // Whose the packs without a root are cannot be known. After a month,
+        // the user can say that nobody needs them.
+        v.compact_and_drop_unread().unwrap();
+        wait(30 * DAY);
         v.compact_and_drop_unread().unwrap();
         assert_eq!(v.files().len(), files.len() + 1);
         let in_use = v.table().list.iter();
@@ -636,7 +675,7 @@ fn a_crash_while_compacting_loses_nothing() {
 }
 
 #[test]
-fn what_nothing_refers_to_is_deleted_if_it_is_not_new() {
+fn what_nothing_refers_to_is_deleted_after_a_month_if_the_user_says_so() {
     let scratch = Scratch::new();
     let mut v = Vault::create(scratch.dir("vault"), false);
     v.add("a", b"a");
@@ -646,18 +685,236 @@ fn what_nothing_refers_to_is_deleted_if_it_is_not_new() {
     );
     put(&v.dir, &pack, &[7; 16 * PAGE as usize]);
     put(&v.dir, &root, &[7; 4096]);
+    // A sync app may set the time the file has on another device.
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+    for name in [&pack, &root] {
+        let file = File::options().append(true).open(v.dir.join(name)).unwrap();
+        file.set_modified(long_ago).unwrap();
+    }
     let here = |v: &Vault| [&pack, &root].map(|name| v.dir.join(name).exists());
-    assert!(matches!(v.compact(), Err(ContainerError::InvalidInput(_))));
-    assert_eq!(v.c.cleanup_plan().unwrap().unwrap().unread, 1);
-    v.compact_and_drop_unread().unwrap();
-    assert_eq!(here(&v), [true, true]);
+    let old = |v: &Vault| v.c.cleanup_plan().unwrap().map_or(0, |plan| plan.unread);
+    for day in [0, 29] {
+        wait(day * DAY);
+        v.compact_and_drop_unread().unwrap();
+        assert_eq!((here(&v), old(&v)), ([true, true], 0));
+    }
     wait(2 * DAY);
+    assert_eq!(old(&v), 1);
+    v.compact().unwrap();
     v.c.delete_expired(&v.lock).unwrap();
     assert_eq!(here(&v), [true, true]);
     v.compact_and_drop_unread().unwrap();
-    assert_eq!(here(&v), [false, false]);
+    assert_eq!((here(&v), old(&v)), ([false, false], 0));
     assert!(v.sync().is_complete());
     assert_eq!(v.files().len(), 1);
+}
+
+/// A vault with a hundred files in half empty packs, on two devices.
+fn sparse_vault(scratch: &Scratch) -> Devices {
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    let files = (0..200u8).map(|i| (format!("{i}"), LONG as u64, vec![i; LONG]));
+    (v.c.add_batch(&v.lock, &mut Batch(files.collect()))).unwrap();
+    let deletes = v.c.list().iter().step_by(2).map(|e| e.id).collect();
+    let changes = crate::container::ContainerChanges {
+        deletes,
+        ..Default::default()
+    };
+    v.c.apply_changes(&v.lock, changes).unwrap();
+    Devices::new(scratch, v)
+}
+
+fn index_packs(v: &Vault) -> HashSet<String> {
+    (v.c.index_pages.iter())
+        .map(|page| format!("{PACKS_DIR}/{}", file_name(&page.instance, PACK_ENDING)))
+        .collect()
+}
+
+/// What B has compacted may never arrive. Then the old packs are all there is.
+#[test]
+fn nothing_is_deleted_before_what_replaces_it_is_here() {
+    let scratch = Scratch::new();
+    let mut devices = sparse_vault(&scratch);
+    let [a, mut b] = devices.open();
+    let (dir, want, old) = (a.dir.clone(), a.files(), on_disk(&a.dir));
+    drop(a);
+    b.compact().unwrap();
+    let first = index_packs(&b);
+    for (name, bytes) in on_disk(&b.dir) {
+        if name.starts_with(ROOTS_DIR) || first.contains(&name) {
+            put(&dir, &name, &bytes);
+        }
+    }
+    drop(b);
+    for _ in 0..2 {
+        wait(40 * DAY);
+        let mut a = Vault::open_and_merge(&dir);
+        assert!(!a.sync().missing.is_empty());
+        assert!(matches!(a.compact(), Err(ContainerError::InvalidInput(_))));
+        assert!(old.keys().all(|name| dir.join(name).exists()));
+    }
+    devices.sync();
+    let a = Vault::open_and_merge(&dir);
+    assert!(a.sync().is_complete());
+    assert_same(&a.files(), &want);
+}
+
+/// B has only cleaned up. A part of that arrives, and then nothing for a
+/// while. If A deleted it, both would have deleted what the other one kept.
+#[test]
+fn a_part_of_a_save_is_kept_for_the_rest() {
+    let scratch = Scratch::new();
+    let mut devices = sparse_vault(&scratch);
+    let [mut a, mut b] = devices.open();
+    let (want, old) = (a.files(), on_disk(&a.dir));
+    b.compact().unwrap();
+    let last = index_packs(&b);
+    drop(b);
+    let (cloud, had) = (&mut devices.cloud, &mut devices.had);
+    cloud.upload(&devices.dirs[1], &mut had[1], |name| {
+        name.starts_with(PACKS_DIR) && !last.contains(name) && !old.contains_key(name)
+    });
+    cloud.download(&devices.dirs[0], &mut had[0], |_| true);
+    wait(20 * DAY);
+    assert!(a.sync().is_complete());
+    a.compact_and_drop_unread().unwrap();
+    assert_same(&a.files(), &want);
+    drop(a);
+    devices.sync();
+    for dir in devices.dirs.clone() {
+        let v = Vault::open_and_merge(&dir);
+        assert!(v.sync().is_complete());
+        assert_same(&v.files(), &want);
+    }
+}
+
+/// A plan is worked out from the index. That changes when a state is taken
+/// in, and what that one brought must not get lost.
+#[test]
+fn a_plan_is_void_when_a_state_is_taken_in() {
+    let scratch = Scratch::new();
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    let id = v.add("f", &[7; 2000]);
+    let mut devices = Devices::new(&scratch, v);
+    let [mut a, mut b] = devices.open();
+    let c = scratch.dir("c");
+    on_disk(&a.dir)
+        .iter()
+        .for_each(|(name, bytes)| put(&c, name, bytes));
+    b.add("of b", b"b");
+    drop(b);
+    devices.sync();
+    a.c.look_for_states().unwrap();
+    let other = OtherCopy::open_state(&a.c, &a.c.other_states()[0].file).unwrap();
+    let plan = a.c.plan_merge(&other, &|| false).unwrap();
+    let mut c = Vault::open(&c);
+    c.c.set_thumbnail(&c.lock, &id, b"thumbnail").unwrap();
+    on_disk(&c.dir)
+        .iter()
+        .for_each(|(name, bytes)| put(&a.dir, name, bytes));
+    a.c.look_for_states().unwrap();
+    assert_eq!(a.sync().others, 1, "the state of C is taken in");
+    let choices = MergeChoices::default();
+    (a.c)
+        .merge(&a.lock, &other, &plan, &choices, &mut |_, _| {}, &|| false)
+        .unwrap();
+    for a in [a.files(), a.reopen().files()] {
+        assert_eq!(a["f"].1.as_deref(), Some(b"thumbnail".as_slice()));
+        assert_eq!(a.len(), 2);
+    }
+}
+
+/// Also above one that was taken in while the vault was open. If the root of
+/// that one cannot be deleted, it is still known as replaced.
+#[test]
+fn a_save_ranks_above_all_it_replaces() {
+    let scratch = Scratch::new();
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    let id = v.add("f", &[7; LONG]);
+    let mut devices = Devices::new(&scratch, v);
+    let [mut a, mut b] = devices.open();
+    for i in 0..5 {
+        b.c.set_thumbnail(&b.lock, &id, &[i; 10]).unwrap();
+    }
+    let (generation, root) = (b.c.generation, b.c.root_path_for_test());
+    let root = format!("{ROOTS_DIR}/{}", root.file_name().unwrap().display());
+    drop(b);
+    devices.sync();
+    a.c.look_for_states().unwrap();
+    assert!(a.sync().is_complete());
+    a.add("later", b"later");
+    assert!(a.c.generation > generation);
+    let bytes = fs::read(a.dir.join(&root)).unwrap();
+    a.compact().unwrap();
+    put(&a.dir, &root, &bytes);
+    let dir = a.dir.clone();
+    drop(a);
+    wait(40 * DAY);
+    let a = Vault::open_and_merge(&dir);
+    assert!(a.sync().is_complete());
+    assert!(!dir.join(&root).exists());
+}
+
+/// The time starts when a state is replaced, not when a later one is saved
+/// that does not know of it.
+#[test]
+fn a_state_stays_for_a_month_after_it_was_replaced() {
+    let scratch = Scratch::new();
+    let v = Vault::create(scratch.dir("vault"), false);
+    let mut devices = Devices::new(&scratch, v);
+    let [mut a, mut b] = devices.open();
+    a.add("of a", b"a");
+    let root = a.c.root_path_for_test();
+    let want = a.files();
+    wait(DAY);
+    for i in 0..5 {
+        b.add(&format!("{i} of b"), b"b");
+    }
+    drop((a, b));
+    wait(39 * DAY);
+    devices.sync();
+    for day in [0, 1, 28] {
+        wait(day * DAY);
+        drop(Vault::open_and_merge(&devices.dirs[0]));
+        assert!(root.exists(), "day {day}");
+    }
+    // It opens completely, should the later ones get lost.
+    let id = root.file_stem().unwrap().to_str().unwrap().to_owned();
+    let copy = scratch.dir("copy");
+    for (name, bytes) in on_disk(&devices.dirs[0]) {
+        if !name.starts_with(ROOTS_DIR) || name.contains(&id) {
+            put(&copy, &name, &bytes);
+        }
+    }
+    let old = Vault::open(&copy);
+    assert!(old.sync().is_complete());
+    assert_same(&old.files(), &want);
+    wait(2 * DAY);
+    drop(Vault::open_and_merge(&devices.dirs[0]));
+    assert!(!root.exists());
+}
+
+/// Two equal states stay until the next change. Deleted data does not.
+#[test]
+fn equal_states_do_not_stop_the_cleanup() {
+    let scratch = Scratch::new();
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    let id = v.add("secret", &[7; LONG]);
+    let note = v.add("note", b"note");
+    let secret = v.c.pack_pages_for_test(&id)[0].0.clone();
+    v.delete(&id);
+    let mut devices = Devices::new(&scratch, v);
+    let [mut a, mut b] = devices.open();
+    a.c.set_thumbnail(&a.lock, &note, b"1").unwrap();
+    b.c.set_thumbnail(&b.lock, &note, b"2").unwrap();
+    drop((a, b));
+    devices.sync();
+    wait(40 * DAY);
+    let v = Vault::open_and_merge(&devices.dirs[0]);
+    assert!(!secret.exists());
+    assert_all_here(&v);
+    let v = v.reopen();
+    assert_all_here(&v);
+    assert!(v.files()["note"].1.is_some());
 }
 
 /// Padding that arrives after a merge of the state it is from is still
@@ -711,42 +968,4 @@ fn late_padding_is_not_forgotten() {
     a.c.delete_expired(&a.lock).unwrap();
     assert_eq!(here(&a), 0);
     assert!(a.sync().is_complete());
-}
-
-/// A save writes its root last. If that has not arrived, a compaction must
-/// not take the packs for rubbish.
-#[test]
-fn packs_that_arrive_before_their_root_are_not_deleted_unasked() {
-    let scratch = Scratch::new();
-    let mut v = Vault::create(scratch.dir("vault"), false);
-    v.add("a", b"a");
-    let devices = Devices::new(&scratch, v);
-    let [mut a, mut b] = devices.open();
-    let before: HashSet<_> = on_disk(&b.dir).into_keys().collect();
-    b.add("of b", &[2; LONG]);
-    drop(b);
-    let new = on_disk(&devices.dirs[1]);
-    let new: Vec<_> = new
-        .into_iter()
-        .filter(|(name, _)| !before.contains(name))
-        .collect();
-    let (packs, roots): (Vec<_>, Vec<_>) =
-        (new.into_iter()).partition(|(name, _)| name.starts_with(PACKS_DIR));
-    assert!(!packs.is_empty() && roots.len() == 1);
-    packs
-        .iter()
-        .for_each(|(name, bytes)| put(&a.dir, name, bytes));
-    wait(2 * DAY);
-    assert_eq!(a.sync().unread, 0);
-    assert_eq!(a.c.cleanup_plan().unwrap().unwrap().unread, 1);
-    assert!(matches!(a.compact(), Err(ContainerError::InvalidInput(_))));
-    roots
-        .iter()
-        .for_each(|(name, bytes)| put(&a.dir, name, bytes));
-    let dir = a.dir.clone();
-    drop(a);
-    let mut a = Vault::open_and_merge(&dir);
-    a.compact().unwrap();
-    assert!(a.sync().is_complete());
-    assert_eq!(a.files().len(), 2);
 }
