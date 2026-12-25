@@ -311,6 +311,10 @@ impl Container {
             return Err(e);
         }
 
+        // Retired pages behind the new end need no protection: they are cut
+        // off now, and a later grow may use their numbers.
+        self.pinned.retain(|&p| p < target_pages);
+
         if crash == Some(CrashAt::AfterSuperblockBeforeTruncate) {
             return Err(ContainerError::SimulatedCrash);
         }

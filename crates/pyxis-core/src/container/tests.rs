@@ -3130,3 +3130,27 @@ fn stream_grows_the_container_when_allowed() {
     let c = reopen(&dir, &header, &lock);
     assert_eq!(*c.read(&id).unwrap(), data);
 }
+
+/// A compaction retires pages behind the new end. They are gone with the end
+/// of the file, so a grow right after it may use their numbers again. While
+/// they stayed pinned, that grow could find no page for its index ("full").
+#[test]
+fn a_compaction_keeps_no_page_behind_the_new_end() {
+    let s = Scratch::new();
+    let dir = s.vault();
+    let (_h, _k, lock, mut c) = create_at(&dir, Algorithm::XChaCha20Poly1305, 64);
+    let mut ids: Vec<_> = (0..14)
+        .map(|i| c.add(&lock, &format!("{i}"), &[i as u8; 10]).unwrap())
+        .collect();
+    // Two of the files left must move from pages 8 and 9.
+    ids.sort_by_key(|id| !(8..10).contains(&c.data_pages(id)[0]));
+    for id in ids.split_off(5) {
+        c.delete(&lock, &id).unwrap();
+    }
+    assert!(ids[..2].iter().all(|id| c.data_pages(id)[0] >= 8));
+    c.compact(&lock).unwrap().unwrap();
+    assert_eq!(c.page_count(), 8);
+    assert!(c.pinned.iter().all(|&p| p < 8), "{:?}", c.pinned);
+    c.grow(&lock).unwrap();
+    assert!(ids.iter().all(|id| c.read(id).unwrap().len() == 10));
+}
