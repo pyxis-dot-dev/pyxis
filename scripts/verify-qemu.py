@@ -3247,7 +3247,8 @@ def run_recover_flow(vm: "VM", kv: dict[str, str], artifacts: str,
     vm.qmp.command("device_add", driver="usb-storage", bus="xhci.0",
                    drive="pxrecover", id="pxrecoverdev", serial="pxvrecover",
                    removable=True)
-    step(f"{py} preprecover ui_rec_prep {RECOVER_UUID} pxvrecover; {py} cursor; "
+    step(f"{UI_STOP}; {py} preprecover ui_rec_prep {RECOVER_UUID} pxvrecover; "
+         f"{py} cursor; "
          "systemctl restart pyxis-ui.service", "R0", 150)
     wait_drawn()
     step(f"{py} uiwait ui_rec_listed listed 60 {RECOVER_UUID}", "R1", 90)
@@ -3323,7 +3324,7 @@ def run_recover_b_flow(vm: "VM", kv: dict[str, str], artifacts: str,
             "file": {"driver": "file", "filename": image, "read-only": False}})
         vm.qmp.command("device_add", driver="usb-storage", bus="xhci.0",
                        drive=node, id=dev, serial=serial, removable=True)
-    step(f"{py} preprecover ui_recb_prep {RECOVER_B_UUID} pxvrecb; "
+    step(f"{UI_STOP}; {py} preprecover ui_recb_prep {RECOVER_B_UUID} pxvrecb; "
          f"{py} preprecover ui_recb_prept {RECOVER_TARGET_UUID} pxvrect; "
          f"{py} cursor; systemctl restart pyxis-ui.service", "B0", 200)
     wait_drawn()
@@ -3484,6 +3485,13 @@ def run_ui_flow(vm: "VM", kv: dict[str, str], artifacts: str = "") -> None:
                 "echo PXV_UIDIAG_END", "U7", 60)
 
 
+# The start screen mounts every allowed stick it sees. Left running while root
+# allows and mounts the sticks for the next flow, it can win the race for one,
+# and root's own device_mount then answers "already mounted" (conflict). So the
+# UI is stopped first; each setup step ends by restarting it.
+UI_STOP = "systemctl stop pyxis-ui.service"
+
+
 def run_import_flow(vm: "VM", kv: dict[str, str], artifacts: str,
                     step, press, type_text, shot, wait_drawn) -> None:
     """F7: after the F9 flow's panic lock. An empty FAT stick is plugged in;
@@ -3500,7 +3508,7 @@ def run_import_flow(vm: "VM", kv: dict[str, str], artifacts: str,
     vm.qmp.command("device_add", driver="usb-storage", bus="xhci.0",
                    drive="pximport", id="pximportdev", serial="pxvimport",
                    removable=True)
-    step(f"{py} prepimport ui_imp_prep {IMPORT_UUID}; {py} cursor; "
+    step(f"{UI_STOP}; {py} prepimport ui_imp_prep {IMPORT_UUID}; {py} cursor; "
          "systemctl restart pyxis-ui.service", "I0", 150)
     wait_drawn()
     step(f"{py} uiwait ui_imp_listed listed 60", "I1", 90)
