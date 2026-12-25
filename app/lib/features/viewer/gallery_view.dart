@@ -58,6 +58,7 @@ class VaultGalleryView extends StatefulWidget {
     this.onOpenVideo,
     this.onOpenAudio,
     this.onOpenArchive,
+    this.onOpenDisc,
     this.onOpenPdf,
     this.onOpenText,
   });
@@ -69,6 +70,7 @@ class VaultGalleryView extends StatefulWidget {
   final void Function(FfiEntryInfo entry)? onOpenVideo;
   final void Function(FfiEntryInfo entry)? onOpenAudio;
   final void Function(FfiEntryInfo entry)? onOpenArchive;
+  final void Function(FfiEntryInfo entry)? onOpenDisc;
   final void Function(FfiEntryInfo entry)? onOpenPdf;
   final void Function(FfiEntryInfo entry)? onOpenText;
 
@@ -151,6 +153,8 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
       widget.onOpenAudio!(entry);
     } else if (entry.kind == 'archive' && widget.onOpenArchive != null) {
       widget.onOpenArchive!(entry);
+    } else if (entry.kind == 'disc' && widget.onOpenDisc != null) {
+      widget.onOpenDisc!(entry);
     } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
       widget.onOpenPdf!(entry);
     } else if (entry.kind == 'text' && widget.onOpenText != null) {
@@ -174,6 +178,8 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
       widget.onOpenAudio!(entry);
     } else if (entry.kind == 'archive' && widget.onOpenArchive != null) {
       widget.onOpenArchive!(entry);
+    } else if (entry.kind == 'disc' && widget.onOpenDisc != null) {
+      widget.onOpenDisc!(entry);
     } else if (entry.kind == 'pdf' && widget.onOpenPdf != null) {
       widget.onOpenPdf!(entry);
     } else if (entry.kind == 'text' && widget.onOpenText != null) {
@@ -773,6 +779,7 @@ class _TileThumb extends StatelessWidget {
     if (!canThumb) {
       final isAudio = entry.kind == 'audio';
       final isArchive = entry.kind == 'archive';
+      final isDisc = entry.kind == 'disc';
       final isPdf = entry.kind == 'pdf';
       final isText = entry.kind == 'text';
       return Container(
@@ -787,13 +794,15 @@ class _TileThumb extends StatelessWidget {
                       ? 'music'
                       : isArchive
                           ? 'archive'
+                          : isDisc
+                          ? 'disc'
                           : isPdf
                               ? 'file-pdf'
                               : isText
                                   ? 'file-text'
                                   : 'file',
           size: iconSize,
-          color: (isAudio || isArchive || isPdf || isText)
+          color: (isAudio || isArchive || isDisc || isPdf || isText)
               ? p.accent
               : p.muted,
         ),

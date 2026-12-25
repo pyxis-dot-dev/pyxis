@@ -418,6 +418,31 @@ it can, but cannot guarantee it:
   zeroize its `ActivePdfSession` without stalling the UI thread — if a slow page render exceeds
   250 ms, the decrypted PDF buffer is dropped and zeroized immediately when that render returns
   (before PNG encoding).
+* **Disc images (`.iso`) in the vault, read-only**: Pyxis reads ISO 9660 with Joliet and Rock
+  Ridge (SUSP, continuation areas, deep-directory relocation) using its own pure-Rust parser
+  (`crates/pyxis-disc`, `unsafe_code = "forbid"`, no third-party ISO/UDF crates). It reads 2 KiB
+  sectors straight from the encrypted entry through `VaultEntryReader` and never changes the
+  `.iso`. An El Torito boot catalog is shown as information only; nothing on a disc is run or
+  booted. A member is decrypted into `Zeroizing` RAM only when it is opened, under the same caps as
+  the vault's own viewers (pictures 100 MiB, text 16 MiB, PDFs as above, with the PDF bytes staying
+  in Rust). Video, audio, archives and nested discs on a disc do not open in place: they are
+  extracted into the vault first. Extraction streams each member into a new vault entry through the
+  archive extractor's commit path (ciphertext only, same conflict, cancel and Lock behaviour).
+  Member names are untrusted: every path goes through `sanitize_member_path` (Vault Law 11), a
+  refused name is skipped together with everything under it, and names are never logged or put into
+  a media URI. The parser is bounded: at most 200,000 entries on desktop / 50,000 on Android,
+  nesting depth 32, 256 MiB / 64 MiB of directory records read, 8 continuation hops per record and
+  1,024 extents per file. Files may claim at most 8× the image size plus 64 MiB in total, every
+  extent must lie inside the image, and directory loops are detected by sector address. Parsing runs
+  under `catch_unwind` and is property-tested against damaged images (Vault Law 14). The open disc
+  is addressed by a random 128-bit token, compared in constant time, held on the `Session`, and
+  dropped on close, when another disc opens, and on Lock. The disc browser has no export on any
+  platform.
+  **Honest limits:** (1) the parser runs in-process (memory-safe and bounded, but not
+  OS-sandboxed); (2) zisofs-compressed Rock Ridge files are listed but cannot be opened or
+  extracted, and UDF-only discs (most DVD and Blu-ray video) are refused for now; (3) decoded
+  picture textures in Flutter cannot be wiped explicitly (see the image viewer), although the
+  decrypted bytes are zero-filled when the preview closes.
 * **In-vault Text & Markdown editor & full-text search (`crates/pyxis-service/src/text.rs`)**: text
   and Markdown files (capped at **16 MiB**, UTF-8 validated, NUL-byte/binary files refused) are
   decrypted strictly into RAM, rendered offline in Markdown preview with **zero** network image

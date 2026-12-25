@@ -2173,6 +2173,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pyxis-disc"
+version = "0.1.2"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "pyxis-ffi"
 version = "0.1.2"
 dependencies = [
@@ -2210,6 +2217,7 @@ dependencies = [
  "lopdf",
  "proptest",
  "pyxis-core",
+ "pyxis-disc",
  "rars",
  "rustix",
  "serde",

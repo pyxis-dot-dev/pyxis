@@ -226,7 +226,7 @@ pub struct ExtractContext {
 
 impl ExtractContext {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         session: Arc<Session>,
         dest_root: String,
         conflict_mode: ConflictMode,
@@ -529,7 +529,7 @@ pub struct MemberSink {
     pub writer: VaultEntryWriter,
 }
 
-fn folder_entry_path(e: &ListedEntry) -> Option<&str> {
+pub(crate) fn folder_entry_path(e: &ListedEntry) -> Option<&str> {
     if e.kind == EntryKind::Folder {
         Some(e.name.as_str())
     } else if ops::is_folder_marker(&e.name) {
@@ -539,7 +539,7 @@ fn folder_entry_path(e: &ListedEntry) -> Option<&str> {
     }
 }
 
-fn record_folder_ancestors(folder: &str, set: &mut HashSet<String>) {
+pub(crate) fn record_folder_ancestors(folder: &str, set: &mut HashSet<String>) {
     let mut cur = folder;
     while !cur.is_empty() {
         set.insert(cur.to_string());
@@ -563,7 +563,7 @@ fn find_free_entry_name(
     desired.to_string()
 }
 
-fn find_free_folder_name(
+pub(crate) fn find_free_folder_name(
     parent: &str,
     stem: &str,
     files: &HashSet<String>,
@@ -582,7 +582,7 @@ fn find_free_folder_name(
     base
 }
 
-fn archive_stem(name: &str) -> String {
+pub(crate) fn archive_stem(name: &str) -> String {
     let leaf = ops::leaf(name);
     let stem = match leaf.rfind('.') {
         Some(dot) if dot > 0 => &leaf[..dot],

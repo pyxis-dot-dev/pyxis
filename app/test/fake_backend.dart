@@ -407,6 +407,7 @@ class FakePyxisBackend implements PyxisBackend {
   Future<void> lock() async {
     lockCalls++;
     unlocked = false;
+    discOpen = false;
     if (throwOnLock) {
       throw const FfiError(
         code: 'other',
@@ -1037,6 +1038,196 @@ class FakePyxisBackend implements PyxisBackend {
           : BigInt.zero,
       cancelled: false,
     );
+  }
+
+  // ---- Disc images -------------------------------------------------------
+
+  static const fakeDiscToken = 'fake-disc-token';
+  final List<String?> closedDiscTokens = [];
+  FfiDiscExtractRequest? lastDiscExtractRequest;
+  final List<int> discFoldersListed = [];
+  bool discOpen = false;
+  Uint8List? lastDiscImageBytes;
+
+  static FfiDiscMember _discMember(
+    int index,
+    String name,
+    String kind, {
+    int size = 0,
+    int childCount = 0,
+    String? problem,
+  }) => FfiDiscMember(
+    index: index,
+    name: name,
+    kind: kind,
+    isDir: kind == 'folder',
+    size: BigInt.from(size),
+    modified: null,
+    hidden: false,
+    childCount: childCount,
+    problem: problem,
+  );
+
+  /// root(0): docs/(1) [readme.md(3)], photo.jpg(2), manual.pdf(4),
+  /// movie.mp4(5), bad name(6, refused).
+  final Map<int, FfiDiscFolder> fakeDiscFolders = {
+    0: FfiDiscFolder(
+      index: 0,
+      parent: null,
+      path: '',
+      children: [
+        _discMember(1, 'docs', 'folder', childCount: 1),
+        _discMember(4, 'manual.pdf', 'pdf', size: 4096),
+        _discMember(5, 'movie.mp4', 'video', size: 1 << 20),
+        _discMember(2, 'photo.jpg', 'image', size: 2048),
+        _discMember(6, 'CON', 'file', size: 10, problem: 'Unsafe name.'),
+      ],
+    ),
+    1: FfiDiscFolder(
+      index: 1,
+      parent: 0,
+      path: 'docs',
+      children: [_discMember(3, 'readme.md', 'text', size: 12)],
+    ),
+  };
+
+  @override
+  Future<FfiDiscInfo> inspectDisc(String entryId) async {
+    final err = nextError;
+    if (err != null) {
+      nextError = null;
+      throw err;
+    }
+    discOpen = true;
+    return FfiDiscInfo(
+      token: fakeDiscToken,
+      entryId: entryId,
+      volumeLabel: 'HOLIDAY_2026',
+      systemId: '',
+      publisher: '',
+      preparer: '',
+      application: '',
+      created: null,
+      modified: null,
+      names: 'joliet',
+      joliet: true,
+      rockRidge: false,
+      udf: false,
+      boot: const [],
+      fileCount: 5,
+      folderCount: 1,
+      totalBytes: BigInt.from(4096 + 2048 + 12 + 10 + (1 << 20)),
+      imageBytes: BigInt.from(2 << 20),
+      skipped: const FfiDiscSkipped(
+        symlinks: 1,
+        special: 0,
+        malformed: 0,
+        loops: 0,
+        tooDeep: 0,
+        outOfRange: 0,
+        unsupported: 0,
+      ),
+      root: fakeDiscFolders[0]!,
+    );
+  }
+
+  void _checkDiscToken(String token) {
+    if (token != fakeDiscToken || !discOpen) {
+      throw const FfiError(
+        code: 'other',
+        message: 'That disc image is no longer open.',
+        hint: '',
+        detail: '',
+      );
+    }
+  }
+
+  @override
+  Future<FfiDiscFolder> listDiscFolder({
+    required String token,
+    required int index,
+  }) async {
+    _checkDiscToken(token);
+    discFoldersListed.add(index);
+    return fakeDiscFolders[index]!;
+  }
+
+  @override
+  Future<MediaBytes> getDiscImage({
+    required String token,
+    required int index,
+  }) async {
+    _checkDiscToken(token);
+    final media = MediaBytes(
+      bytes: Uint8List.fromList(const [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, //
+        0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+        0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63,
+        0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD,
+        0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+      ]),
+      mime: 'image/png',
+    );
+    lastDiscImageBytes = media.bytes;
+    return media;
+  }
+
+  @override
+  Future<String> readDiscText({
+    required String token,
+    required int index,
+  }) async {
+    _checkDiscToken(token);
+    return '# Hello disc';
+  }
+
+  @override
+  Future<FfiPdfOpenResult> openDiscPdf({
+    required String token,
+    required int index,
+    String? password,
+  }) async {
+    _checkDiscToken(token);
+    return openPdf(entryId: 'disc-$index', password: password);
+  }
+
+  @override
+  Future<FfiDiscExtractResult> extractDisc(
+    FfiDiscExtractRequest request,
+  ) async {
+    _checkDiscToken(request.token);
+    lastDiscExtractRequest = request;
+    return FfiDiscExtractResult(
+      destFolder: request.createSubfolder
+          ? (request.destFolder.isEmpty
+                ? 'holiday'
+                : '${request.destFolder}/holiday')
+          : request.destFolder,
+      extractedFiles: BigInt.from(
+        request.items.isEmpty ? 4 : request.items.length,
+      ),
+      createdFolders: BigInt.one,
+      skipped: const [FfiArchiveIssue(name: 'CON', reason: 'Unsafe name.')],
+      failed: const [],
+      cancelled: false,
+      discSkipped: const FfiDiscSkipped(
+        symlinks: 1,
+        special: 0,
+        malformed: 0,
+        loops: 0,
+        tooDeep: 0,
+        outOfRange: 0,
+        unsupported: 0,
+      ),
+    );
+  }
+
+  @override
+  Future<void> closeDisc({String? token}) async {
+    closedDiscTokens.add(token);
+    if (token == null || token == fakeDiscToken) discOpen = false;
   }
 
   @override

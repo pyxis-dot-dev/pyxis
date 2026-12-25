@@ -28,6 +28,7 @@ pub mod avi;
 pub mod config;
 pub mod contain;
 pub mod devicesave;
+pub mod disc;
 pub mod errors;
 pub mod exif;
 pub mod files;
@@ -113,6 +114,9 @@ pub struct Session {
     pub image_thumb_persist_scheduled: AtomicBool,
     /// Currently open in-memory PDF viewing session (dropped & zeroized on Lock).
     pub(crate) active_pdf: Mutex<Option<Arc<pdf::ActivePdfSession>>>,
+    /// The disc image (`.iso`) open in the disc browser. Dropped, and its
+    /// names wiped, on Lock.
+    pub(crate) active_disc: Mutex<Option<Arc<disc::ActiveDisc>>>,
     /// Active keyfile SHA-256 digest when the unlocked vault uses Keyfile 2FA
     /// (kept strictly in RAM so password changes / rekey / recovery-key setup
     /// work seamlessly while unlocked; wiped on Lock / drop).
@@ -151,6 +155,7 @@ impl Session {
             pending_image_thumbs: Mutex::new(HashMap::new()),
             image_thumb_persist_scheduled: AtomicBool::new(false),
             active_pdf: Mutex::new(None),
+            active_disc: Mutex::new(None),
             keyfile_digest: Mutex::new(keyfile_digest),
             dir,
             key: Mutex::new(Some(key)),
@@ -310,6 +315,7 @@ impl Session {
         if let Some(pdf) = pdf {
             pdf.cancel_and_drain();
         }
+        drop(guard(&self.active_disc).take());
         *guard(&self.keyfile_digest) = None;
     }
 }
@@ -927,7 +933,7 @@ fn summarize(mut errors: Vec<String>, max: usize) -> Vec<String> {
     errors
 }
 
-fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
         return a
             .bytes()
