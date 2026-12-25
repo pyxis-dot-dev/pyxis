@@ -52,9 +52,11 @@ fn every_label_in_the_code_is_documented() {
         include_str!("../src/container.rs"),
         include_str!("../src/container/compact.rs"),
         include_str!("../src/container/grow.rs"),
+        include_str!("../src/container/merge/rule.rs"),
         include_str!("../src/container/mutate.rs"),
         include_str!("../src/container/recover.rs"),
         include_str!("../src/container/rekey.rs"),
+        include_str!("../src/container/stamps.rs"),
         include_str!("../src/quick.rs"),
         include_str!("../src/recovery.rs"),
     ];
@@ -69,8 +71,8 @@ fn every_label_in_the_code_is_documented() {
         }
     }
     assert!(
-        labels >= 8,
-        "expected container-page, header-mac, recovery-slot, keyfile-kek, recovery-checksum, single-file, quick-unlock, and subkey labels"
+        labels >= 10,
+        "expected container-page, header-mac, recovery-slot, keyfile-kek, recovery-checksum, single-file, quick-unlock, subkey, merge-entry, and merge-stamp labels"
     );
 }
 
@@ -83,6 +85,7 @@ fn domain_separation_labels_are_byte_identical() {
         include_str!("../src/cipher.rs"),
         include_str!("../src/single_file.rs"),
         include_str!("../src/container.rs"),
+        include_str!("../src/container/merge/rule.rs"),
         include_str!("../src/quick.rs"),
         include_str!("../src/recovery.rs"),
     ]
@@ -96,6 +99,9 @@ fn domain_separation_labels_are_byte_identical() {
         "b\"pyxis/v1/recovery-slot\"",
         "b\"pyxis/v1/keyfile-kek\"",
         "b\"pyxis/v1/recovery-checksum\"",
+        // Two devices that merge must arrive at the same ids.
+        "b\"pyxis/v1/merge-entry\"",
+        "b\"pyxis/v1/merge-stamp\"",
     ] {
         assert!(all.contains(label), "label changed or missing: {label}");
     }

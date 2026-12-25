@@ -2,7 +2,7 @@
 
 Pyxis is an encrypted vault. These are the rules it must never break. Each
 rule is checked by property tests (`proptest`) in
-`crates/pyxis-core/src/laws.rs` (Laws 1–13 & 15) and
+`crates/pyxis-core/src/laws.rs` (Laws 1–13, 15 & 16) and
 `crates/pyxis-service/src/laws.rs` (Laws 11 & 14): each test states the rule
 once, then `proptest` tries it against many generated inputs (file sizes, keys,
 passwords, names, paths, malformed containers, kinds of damage). If a case
@@ -75,6 +75,7 @@ cryptographic law.
 | 13 | Crash-safe compaction & page relocation | `pyxis-core` | `law13_compact_relocates_pages_and_survives_crashes` |
 | 14 | Untrusted media, archive, disc & scratch safety | `pyxis-service` (with `pyxis-disc`) | `law14_avi_and_pdf_parsers_never_panic`, `law14_pdf_thumbnailer_never_panics`, `law14_disc_parsers_never_panic`, `law14_dvd_tables_never_panic`, `law14_archive_scratch_hides_plaintext_and_detects_tamper` |
 | 15 | Recovery key & keyfile 2FA integrity | `pyxis-core` | `law15_recovery_key_and_keyfile_2fa_integrity` |
+| 16 | Merging loses nothing and revives nothing | `pyxis-core` | `law16_merging_loses_nothing_and_revives_nothing` |
 
 ## 1. Round trip
 
@@ -316,6 +317,51 @@ on disk.
 trust. Any flaw in slot authentication, checksum validation, keyfile mixing, or
 revocation on `rekey` would either lock users out permanently or leave an
 unintended backdoor open.
+
+## 16. Merging loses nothing and revives nothing
+
+**Rule:** several devices start from one vault, change their own copy (add,
+edit, rename, tag, delete) and merge each other's copies in any order, with
+crashes in between:
+
+* Every version of a file that was saved on any device is still there after the
+  merges, unless a device that had it replaced or deleted it. If two devices
+  changed the same file, both versions stay. If one deleted a file that another
+  changed, the changed version stays.
+* A version that was replaced or deleted by a device that had it does not come
+  back, except for what the limits below say.
+* Once every device has merged the others' copies, all have the same files with
+  the same names and contents.
+* A merge is one commit: after a crash, the vault is as it was before the merge,
+  or fully merged. The other copy is only read.
+
+**Why:** people sync the vault folder themselves, so two devices do change it at
+the same time. A merge that picks a winner loses the other person's work without
+a word, and one that brings back deleted files makes a delete worthless.
+
+**Limits:**
+
+* Deleting one of the two versions of a file that was changed on two devices
+  counts as saving the other one again. If a second device changed that other
+  one in the meantime, both are kept, although the older one was replaced.
+* A vault from before change stamps, or one that an older Pyxis saved in between,
+  does not say what it has seen. A file that only one copy has then stays and is
+  reported, so a deleted file can come back, and a version can be there twice.
+  Pyxis itself saves without stamps if the vault is full and cannot grow, or the
+  index is at its size limit. A merge never does the first of these.
+* Two devices that added the same file under the same name get one file out of
+  it. If a third device saw the two apart and deleted both, the file can come
+  back.
+* If two devices settle the same conflict between three versions, each on its
+  own, the version they both kept can be there twice.
+* Names can need one more round of merging than contents until all devices agree,
+  if several files had the same name.
+* A device that never merges the others' changes, or a vault that has
+  forgotten writers (more than 100,000, [FORMAT.md](docs/FORMAT.md) §4.4), is
+  outside this law.
+
+The rule itself, without files, is tested on many more histories in
+`crates/pyxis-core/src/container/merge/rule_tests.rs`.
 
 ## Review rule: plaintext never touches disk
 

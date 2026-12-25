@@ -16,8 +16,8 @@
 use crate::chunked::{ChunkedReader, decrypt_stream, encrypt_stream};
 use crate::cipher::{Algorithm, FILE_RANDOM_LEN, FileCipher, VaultKey, derive_aes_entry_key};
 use crate::container::{
-    self, Container, ContainerError, CrashAt, SuperblockHealth, data_offset, data_payload_bytes,
-    payload_size, slot_offset,
+    self, Container, ContainerError, CrashAt, OtherCopy, SuperblockHealth, data_offset,
+    data_payload_bytes, payload_size, slot_offset,
 };
 use crate::quick::{
     KEYSTORE_IV_LEN, KEYSTORE_SEALED_LEN, KeyLevel, QUICK_LEN, QuickBinding, QuickBlob, QuickError,
@@ -31,7 +31,7 @@ use crate::{KdfParams, single_file};
 use proptest::prelude::*;
 use proptest::sample::Index;
 use proptest::test_runner::Config;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -1084,8 +1084,8 @@ proptest! {
         sb.extend_from_slice(&generation.to_le_bytes());
         sb.extend_from_slice(&count.to_le_bytes());
         sb.extend_from_slice(&tail);
-        let _ = container::decode_superblock(&params, &sb);
-        let _ = container::decode_superblock(&params, &tail);
+        let _ = container::decode_superblock(&params, [0; 16], &sb);
+        let _ = container::decode_superblock(&params, [0; 16], &tail);
         for version in [1u8, 2, 3] {
             let mut ix = b"PXCI".to_vec();
             ix.push(version);
@@ -1623,5 +1623,206 @@ proptest! {
         let unlocked_rekeyed =
             vault::unlock_with_keyfile(&rekeyed.new_header, PW, Some(&kf1)).unwrap();
         prop_assert_eq!(unlocked_rekeyed.master(), rekeyed.new.master());
+    }
+}
+
+// ---- Law 16: merging ---------------------------------------------------------
+
+/// One device with its own copy of the vault.
+struct Device {
+    dir: PathBuf,
+    lock: store::VaultLock,
+    c: Container,
+}
+
+#[derive(Debug, Clone)]
+enum Change {
+    Add(Index),
+    Edit(Index),
+    Rename(Index, Index),
+    Tag(Index, bool),
+    Delete(Index),
+    /// Take in the copy of another device, perhaps with a crash.
+    Merge(Index, Option<CrashAt>),
+}
+
+fn change() -> impl Strategy<Value = Change> {
+    let i = any::<Index>;
+    let crash = prop_oneof![
+        4 => Just(None),
+        1 => Just(Some(CrashAt::BeforeSuperblock)),
+        1 => Just(Some(CrashAt::SuperblockNotConfirmed)),
+    ];
+    prop_oneof![
+        3 => i().prop_map(Change::Add),
+        4 => i().prop_map(Change::Edit),
+        2 => (i(), i()).prop_map(|(a, b)| Change::Rename(a, b)),
+        1 => (i(), any::<bool>()).prop_map(|(a, on)| Change::Tag(a, on)),
+        2 => i().prop_map(Change::Delete),
+        4 => (i(), crash).prop_map(|(a, crash)| Change::Merge(a, crash)),
+    ]
+}
+
+impl Device {
+    fn open(dir: PathBuf) -> Device {
+        let (lock, _) = store::open_exclusive(&dir).unwrap();
+        let c = reopen(&dir, PW, &lock).unwrap();
+        Device { dir, lock, c }
+    }
+
+    /// Everything a user can see: name, content and tags.
+    fn files(&self) -> BTreeSet<(String, Vec<u8>, Vec<String>)> {
+        let entries = self.c.list().into_iter();
+        entries
+            .map(|e| {
+                let content = self.c.read(&e.id).unwrap().to_vec();
+                (e.name.clone(), content, self.c.tags().get(&e.id).to_vec())
+            })
+            .collect()
+    }
+
+    fn contents(&self) -> BTreeSet<Vec<u8>> {
+        self.files().into_iter().map(|(_, data, _)| data).collect()
+    }
+
+    fn merge(&mut self, other: &Path, crash: Option<CrashAt>) -> Result<(), ContainerError> {
+        let header = store::read_header(other)?;
+        let other = OtherCopy::open_vault(other, vault::unlock(&header, PW)?)?;
+        self.c.merge_crashing(&self.lock, &other, crash)
+    }
+}
+
+/// A name that is free on the device, one of a few so that devices clash.
+fn free_name(c: &Container, i: &Index) -> Option<String> {
+    let names = ["a.txt", "b.txt", "dir/a.txt", "dir/b.txt", "x", "x/y"];
+    let is_free = |name: &&str| {
+        c.list().iter().all(|e| {
+            e.name != **name
+                && !e.name.starts_with(&format!("{name}/"))
+                && !name.starts_with(&format!("{}/", e.name))
+        })
+    };
+    let free: Vec<&str> = names.into_iter().filter(is_free).collect();
+    (!free.is_empty()).then(|| i.get(&free).to_string())
+}
+
+proptest! {
+    #![proptest_config(config(24))]
+
+    /// Law 16: devices change their own copy of a vault and merge in any
+    /// order, with crashes. In the end they all have the same files: every
+    /// version that nobody replaced or deleted, and no other.
+    #[test]
+    fn law16_merging_loses_nothing_and_revives_nothing(
+        alg in algorithm(),
+        n_devices in 2usize..4,
+        changes in proptest::collection::vec((any::<Index>(), change()), 1..24),
+    ) {
+        let scratch = Scratch::new();
+        let first = scratch.0.join("0");
+        drop(create(&first, alg));
+        let mut devices = Vec::new();
+        for n in 0..n_devices {
+            let dir = scratch.0.join(n.to_string());
+            if n > 0 {
+                fs::create_dir_all(&dir).unwrap();
+                for (path, bytes) in all_file_bytes(&first) {
+                    fs::write(dir.join(path.file_name().unwrap()), bytes).unwrap();
+                }
+            }
+            devices.push(Device::open(dir));
+            devices[n].c.set_auto_grow(true);
+        }
+
+        let mut written = BTreeSet::new();
+        let mut replaced = BTreeSet::new();
+        // The second version of a conflict once the first one was deleted.
+        // It counts as saved again then, so it may come back once.
+        let mut settled = BTreeSet::new();
+        for (n, (device, change)) in changes.iter().enumerate() {
+            let k = device.index(n_devices);
+            let dirs: Vec<PathBuf> = devices.iter().map(|d| d.dir.clone()).collect();
+            let Device { c, lock, .. } = &mut devices[k];
+            let ids: Vec<_> = c.list().iter().map(|e| e.id).collect();
+            let picked = |i: &Index| (!ids.is_empty()).then(|| *i.get(&ids));
+            // Each version is one of a kind, and larger than a page.
+            let version = format!("version {n} ").repeat(100).into_bytes();
+            match change {
+                Change::Add(name) => {
+                    if let Some(name) = free_name(c, name) {
+                        c.add(lock, &name, &version).unwrap();
+                        written.insert(version);
+                    }
+                }
+                Change::Edit(i) => {
+                    if let Some(id) = picked(i) {
+                        replaced.insert(c.read(&id).unwrap().to_vec());
+                        c.replace_content(lock, &id, &version).unwrap();
+                        written.insert(version);
+                    }
+                }
+                Change::Rename(i, name) => {
+                    if let (Some(id), Some(name)) = (picked(i), free_name(c, name)) {
+                        c.rename(lock, &id, &name).unwrap();
+                    }
+                }
+                Change::Tag(i, on) => {
+                    if let Some(id) = picked(i) {
+                        c.update_tags(lock, |t: &mut Tags| {
+                            if *on { t.add(&[id], "tag") } else { t.remove(&[id], "tag") }
+                        })
+                        .unwrap();
+                    }
+                }
+                Change::Delete(i) => {
+                    if let Some(id) = picked(i) {
+                        replaced.insert(c.read(&id).unwrap().to_vec());
+                        let before = c.content_stamps_for_test();
+                        c.delete(lock, &id).unwrap();
+                        for (id, stamp) in c.content_stamps_for_test() {
+                            if before[&id] != stamp {
+                                settled.insert(c.read(&id).unwrap().to_vec());
+                            }
+                        }
+                    }
+                }
+                Change::Merge(i, crash) => {
+                    let other = &dirs[i.index(n_devices)];
+                    let before = devices[k].files();
+                    let result = devices[k].merge(other, *crash);
+                    match (&result, crash) {
+                        (Ok(()), _) => continue,
+                        (Err(ContainerError::SimulatedCrash), Some(at)) => {
+                            let crashed = devices.remove(k);
+                            let dir = crashed.dir.clone();
+                            drop(crashed);
+                            devices.insert(k, Device::open(dir));
+                            devices[k].c.set_auto_grow(true);
+                            if *at == CrashAt::BeforeSuperblock {
+                                prop_assert_eq!(devices[k].files(), before);
+                            }
+                        }
+                        _ => prop_assert!(false, "{result:?}"),
+                    }
+                }
+            }
+        }
+
+        // Twice around, and everyone has heard of everything. Once more, and
+        // they agree on the names of files that had the same one.
+        for _ in 0..3 {
+            for k in 0..n_devices {
+                let other = devices[(k + 1) % n_devices].dir.clone();
+                devices[k].merge(&other, None).unwrap();
+            }
+        }
+        let alive: BTreeSet<Vec<u8>> = written.difference(&replaced).cloned().collect();
+        for d in &devices {
+            let contents = d.contents();
+            prop_assert!(alive.is_subset(&contents), "a version got lost");
+            let mut back = contents.difference(&alive);
+            prop_assert!(back.all(|v| settled.contains(v)), "a version came back");
+            prop_assert_eq!(d.files(), devices[0].files());
+        }
     }
 }

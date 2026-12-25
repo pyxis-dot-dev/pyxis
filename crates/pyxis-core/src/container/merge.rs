@@ -1,0 +1,575 @@
+//! Merging another copy of a vault into this one.
+//!
+//! Two devices that change a synced vault at the same time leave two copies
+//! of `vault.pxc`. The sync app keeps one and saves the other next to it.
+//! [`Container::plan_merge`] compares such a copy with the open vault and says
+//! what would happen, and [`Container::merge`] does it in one commit. The
+//! other copy is only read, never changed or deleted. What stays is decided
+//! in `merge/rule.rs`.
+//!
+//! The other copy can also be a vault folder of its own, with its own
+//! password: this vault from before a rekey, or a recovered copy. If the two
+//! never were the same vault, its files are only added.
+//!
+//! After a merge, this vault counts everything in the other copy as seen. So
+//! a file that cannot be read there stops the merge before anything is saved.
+//! If it were left out, the next merge would take it for deleted.
+
+use super::recover::{Inspector, Snapshot};
+use super::stamps::{SeenWriter, WriterId};
+use super::{
+    Container, ContainerError, CrashAt, IndexEntry, IndexSize, LogicalIndex, PageSource,
+    alloc_pages, check_lock, data_room, pages_for_bytes, placeholder_pages,
+};
+use crate::quick::same_key;
+use crate::store::{self, VaultLock};
+use crate::vault::{EntryId, VaultKey};
+use rule::{At, Merged, Side};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+mod rule;
+#[cfg(test)]
+mod tests;
+
+pub use rule::MergeChoices;
+pub(crate) use rule::{aside_id, is_aside};
+
+/// Not [`ContainerError::Damaged`]: that is said of the open vault.
+const UNREADABLE: ContainerError = ContainerError::InvalidInput(
+    "the other copy is damaged or not completely synced yet; nothing was merged",
+);
+
+/// Another copy of a vault, opened for reading only.
+pub struct OtherCopy(Snapshot);
+
+impl OtherCopy {
+    /// A copy of `vault.pxc` with the same key as the open `vault`, such as
+    /// the one a sync app leaves in the folder after a conflict.
+    pub fn open_file(vault: &Container, path: &Path) -> Result<OtherCopy, ContainerError> {
+        Self::newest(Inspector::open_sibling(vault, path)?)?.ok_or(ContainerError::InvalidInput(
+            "this file is not a copy of this vault, is not completely synced yet, or is from before the vault got a new encryption key",
+        ))
+    }
+
+    /// The vault in the folder `dir` if it has the same key as the open
+    /// `vault`. `None` if it needs a password of its own.
+    pub fn open_folder(vault: &Container, dir: &Path) -> Result<Option<OtherCopy>, ContainerError> {
+        let header = store::read_header(dir)?;
+        if header.algorithm != vault.key.algorithm() || header.verify_mac(&vault.key).is_err() {
+            return Ok(None);
+        }
+        Self::open_vault(dir, vault.key_ref_clone()).map(Some)
+    }
+
+    /// The vault in the folder `dir`. Takes no lock and repairs nothing.
+    pub fn open_vault(dir: &Path, key: VaultKey) -> Result<OtherCopy, ContainerError> {
+        Self::newest(Inspector::open_readonly(dir, key)?)?.ok_or(UNREADABLE)
+    }
+
+    fn newest(inspector: Inspector) -> Result<Option<OtherCopy>, ContainerError> {
+        match inspector.into_newest() {
+            Ok(newest) => Ok(newest.map(OtherCopy)),
+            Err(ContainerError::Damaged(_)) => Err(UNREADABLE),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn pages(&self) -> PageSource<'_> {
+        PageSource {
+            file: &self.0.file,
+            key: &self.0.key,
+            params: &self.0.params,
+        }
+    }
+}
+
+/// The files next to `vault.pxc` that may be other copies of it, by name.
+/// Sync apps change the name, but keep the ending.
+pub fn find_copies(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && path.extension().is_some_and(|ext| ext == "pxc")
+            && entry.file_name() != super::CONTAINER_FILE
+        {
+            found.push(path);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// One of the two versions of a file that was changed in both copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeVersion {
+    pub size: u64,
+    /// Seconds since 1970, by the clock of the device that saved it.
+    pub saved_at: Option<i64>,
+    /// The name it gets if both versions are kept.
+    pub name: String,
+}
+
+/// A file that was changed in both copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeConflict {
+    pub id: EntryId,
+    pub ours: MergeVersion,
+    pub theirs: MergeVersion,
+}
+
+/// A file that only one copy has, where it cannot be known whether the other
+/// one deleted it or never had it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeUnsure {
+    pub id: EntryId,
+    pub name: String,
+    pub size: u64,
+    /// This vault has it, and the other copy does not.
+    pub is_ours: bool,
+}
+
+/// What a merge does. All names are decrypted ones, for the screen only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeReport {
+    /// The two are copies of one vault. If not, files are only added.
+    pub same_vault: bool,
+    /// The other copy could be read in full. If not, its last change may be
+    /// missing: perhaps it is not completely synced yet.
+    pub complete: bool,
+    /// Files and folders that come from the other copy. Those of
+    /// [`Self::unsure`] are only listed there.
+    pub added: Vec<String>,
+    /// Files that only the other copy has a newer content of.
+    pub updated: Vec<String>,
+    /// Files and folders that were deleted in the other copy.
+    pub deleted: Vec<String>,
+    /// Files and folders in this vault that get another name (old, new).
+    pub renamed: Vec<(String, String)>,
+    /// How many files and folders in this vault get other tags.
+    pub retagged: usize,
+    /// Both versions are kept unless [`MergeChoices`] says otherwise.
+    pub conflicts: Vec<MergeConflict>,
+    /// Kept unless [`MergeChoices`] says otherwise.
+    pub unsure: Vec<MergeUnsure>,
+    /// Files of another vault that are here already.
+    pub skipped: usize,
+    /// Tags that do not fit in the vault and are left out.
+    pub tags_left_out: usize,
+    /// How much has to be written.
+    pub bytes: u64,
+}
+
+impl MergeReport {
+    /// If the merge changes nothing that can be seen in the vault.
+    pub fn is_nothing_new(&self) -> bool {
+        self.added.is_empty()
+            && self.updated.is_empty()
+            && self.deleted.is_empty()
+            && self.renamed.is_empty()
+            && self.retagged == 0
+            && self.conflicts.is_empty()
+            && self.unsure.iter().all(|file| file.is_ours)
+    }
+
+    fn new(ours: &LogicalIndex, merged: &Merged) -> MergeReport {
+        let mut report = MergeReport {
+            skipped: merged.skipped,
+            tags_left_out: merged.tags_left_out,
+            ..MergeReport::default()
+        };
+        let at: HashMap<EntryId, usize> = (merged.entries.iter().enumerate())
+            .map(|(i, e)| (e.id, i))
+            .collect();
+        let version = |i: usize| MergeVersion {
+            size: merged.entries[i].size,
+            saved_at: Some(merged.stamps.entries[i].saved_at).filter(|&secs| secs != 0),
+            name: merged.entries[i].name.clone(),
+        };
+        // Files that have a place of their own in the report.
+        let mut listed: HashSet<EntryId> = merged.unsure.iter().copied().collect();
+        for (id, aside) in &merged.conflicts {
+            listed.extend([*id, *aside]);
+            let (first, second) = (version(at[id]), version(at[aside]));
+            let (ours, theirs) = match merged.from[at[id]].0 {
+                Side::Ours => (first, second),
+                Side::Theirs => (second, first),
+            };
+            report.conflicts.push(MergeConflict {
+                id: *id,
+                ours,
+                theirs,
+            });
+        }
+        for id in &merged.unsure {
+            let entry = &merged.entries[at[id]];
+            report.unsure.push(MergeUnsure {
+                id: *id,
+                name: entry.name.clone(),
+                size: entry.size,
+                is_ours: ours.by_id.contains_key(id),
+            });
+        }
+        for ((e, from), stamp) in
+            (merged.entries.iter().zip(&merged.from)).zip(&merged.stamps.entries)
+        {
+            if is_written(e, *from, ours) {
+                report.bytes = report.bytes.saturating_add(e.size);
+            }
+            // The same file may have been here under another id.
+            let same = (merged.joined.get(&e.id)).filter(|_| !ours.by_id.contains_key(&e.id));
+            let Some(&pos) = ours.by_id.get(same.unwrap_or(&e.id)) else {
+                if !listed.contains(&e.id) {
+                    report.added.push(e.name.clone());
+                }
+                continue;
+            };
+            let old = &ours.entries[pos];
+            if stamp.content != ours.stamps.entries[pos].content
+                && from.0 == Side::Theirs
+                && same.is_none()
+                && !listed.contains(&e.id)
+            {
+                report.updated.push(e.name.clone());
+            }
+            if old.name != e.name {
+                report.renamed.push((old.name.clone(), e.name.clone()));
+            }
+            report.retagged += usize::from(ours.tags.get(&old.id) != merged.tags.get(&e.id));
+        }
+        let elsewhere: HashSet<&EntryId> = merged.joined.values().collect();
+        for e in &ours.entries {
+            if !at.contains_key(&e.id) && !elsewhere.contains(&e.id) {
+                report.deleted.push(e.name.clone());
+            }
+        }
+        for list in [&mut report.added, &mut report.updated, &mut report.deleted] {
+            list.sort();
+        }
+        report.renamed.sort();
+        report
+            .conflicts
+            .sort_by(|a, b| a.ours.name.cmp(&b.ours.name));
+        report.unsure.sort_by(|a, b| a.name.cmp(&b.name));
+        report
+    }
+}
+
+/// If the content of a merged entry has to be written into this vault: it is
+/// in the other copy, or here under another id. Each page names its entry.
+fn is_written(e: &IndexEntry, from: At, ours: &LogicalIndex) -> bool {
+    let (side, pos) = from;
+    side == Side::Theirs || ours.entries[pos].id != e.id
+}
+
+/// A merge that was worked out, but not saved.
+pub struct MergePlan {
+    report: MergeReport,
+    merged: Merged,
+    /// The states that were compared.
+    ours: [u8; 16],
+    theirs: [u8; 16],
+}
+
+impl MergePlan {
+    pub fn report(&self) -> &MergeReport {
+        &self.report
+    }
+}
+
+impl Container {
+    /// The `R` of the superblock that is open. Every commit has another one.
+    fn commit_id(&self) -> [u8; 16] {
+        let slot = u32::from(self.slot_gen[0] != Some(self.generation));
+        self.mark.slot(slot)
+    }
+
+    /// Works out what merging `other` into this vault would do. Contents are
+    /// read only where two versions of a file may be the same.
+    pub fn plan_merge(
+        &self,
+        other: &OtherCopy,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<MergePlan, ContainerError> {
+        self.check_can_commit()?;
+        self.check_file()?;
+        let theirs = &other.0;
+        let reader = |(side, pos): At| {
+            let (pages, index) = match side {
+                Side::Ours => (self.pages(), &self.index),
+                Side::Theirs => (other.pages(), &theirs.index),
+            };
+            let entry = &index.entries[pos];
+            pages.reader(entry, entry.size)
+        };
+        let mut same_content = |x: At, y: At| {
+            let size = self.index_of(other, x).entries[x.1].size;
+            same_bytes((x.0, reader(x)), (y.0, reader(y)), size, should_stop)
+        };
+        // The vault id is no secret, so it says nothing about a vault with
+        // another key.
+        let same_vault = same_key(&self.key, &theirs.key)
+            && self.params.vault_id == theirs.params.vault_id
+            || shares_history(&self.index, &theirs.index);
+        let merged = if same_vault {
+            rule::merge(&self.index, &theirs.index, &mut same_content)?
+        } else {
+            let dot = self.writer.next();
+            rule::add_all(&self.index, &theirs.index, dot, &mut same_content)?
+        };
+        let report = MergeReport {
+            same_vault,
+            complete: theirs.complete,
+            ..MergeReport::new(&self.index, &merged)
+        };
+        Ok(MergePlan {
+            report,
+            merged,
+            ours: self.commit_id(),
+            theirs: theirs.commit,
+        })
+    }
+
+    fn index_of<'a>(&'a self, other: &'a OtherCopy, at: At) -> &'a LogicalIndex {
+        match at.0 {
+            Side::Ours => &self.index,
+            Side::Theirs => &other.0.index,
+        }
+    }
+
+    /// Does what `plan` says, in one commit: after a crash the vault is as it
+    /// was before, or fully merged. `progress` gets the bytes written so far
+    /// and in all.
+    ///
+    /// The vault may have been saved after the plan was made, if the plan
+    /// still says the same: a new thumbnail or more room changes nothing.
+    pub fn merge(
+        &mut self,
+        lock: &VaultLock,
+        other: &OtherCopy,
+        plan: &MergePlan,
+        choices: &MergeChoices,
+        progress: &mut dyn FnMut(u64, u64),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<(), ContainerError> {
+        self.merge_inner(lock, other, plan, choices, progress, should_stop, None)
+    }
+
+    /// Merges without asking anything, with a pretended crash.
+    #[cfg(test)]
+    pub(crate) fn merge_crashing(
+        &mut self,
+        lock: &VaultLock,
+        other: &OtherCopy,
+        crash: Option<CrashAt>,
+    ) -> Result<(), ContainerError> {
+        let plan = self.plan_merge(other, &|| false)?;
+        let choices = MergeChoices::default();
+        self.merge_inner(
+            lock,
+            other,
+            &plan,
+            &choices,
+            &mut |_, _| {},
+            &|| false,
+            crash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_inner(
+        &mut self,
+        lock: &VaultLock,
+        other: &OtherCopy,
+        plan: &MergePlan,
+        choices: &MergeChoices,
+        progress: &mut dyn FnMut(u64, u64),
+        should_stop: &dyn Fn() -> bool,
+        crash: Option<CrashAt>,
+    ) -> Result<(), ContainerError> {
+        check_lock(lock, &self.dir)?;
+        self.ensure_can_commit()?;
+        if plan.theirs != other.0.commit {
+            return Err(ContainerError::InvalidInput(
+                "the plan is for another copy of the vault",
+            ));
+        }
+        let newer;
+        let plan = if plan.ours == self.commit_id() {
+            plan
+        } else {
+            newer = self.plan_merge(other, should_stop)?;
+            if newer.report != plan.report || !newer.merged.asks_like(&plan.merged) {
+                return Err(ContainerError::InvalidInput(
+                    "the vault was changed after the two copies were compared; compare them again",
+                ));
+            }
+            &newer
+        };
+        let mut merged = plan.merged.clone();
+        merged.decide(choices, &self.index, &other.0.index, self.writer.next())?;
+        if merged.is_like(&self.index) {
+            return Ok(());
+        }
+
+        let room = data_room(self.params.page_size);
+        let mut writes = Vec::new();
+        let mut kept_pages = HashSet::new();
+        let (mut n_pages, mut bytes) = (0u32, 0u64);
+        for (at, entry) in merged.entries.iter_mut().enumerate() {
+            let from = merged.from[at];
+            if !is_written(entry, from, &self.index) {
+                kept_pages.extend(entry.all_pages());
+                continue;
+            }
+            // A thumbnail can be made again, so an unreadable one is left out.
+            let source = &self.index_of(other, from).entries[from.1];
+            let pages = match from.0 {
+                Side::Ours => self.pages(),
+                Side::Theirs => other.pages(),
+            };
+            if should_stop() {
+                return Err(ContainerError::Cancelled);
+            }
+            if pages.thumbnail(source).is_err() {
+                entry.thumb_size = 0;
+            }
+            let n_data = pages_for_bytes(room as u32, entry.size)?;
+            let n_thumb = pages_for_bytes(room as u32, u64::from(entry.thumb_size))?;
+            entry.pages = placeholder_pages(n_data);
+            entry.thumb_pages = placeholder_pages(n_thumb);
+            n_pages = n_pages.saturating_add(n_data).saturating_add(n_thumb);
+            bytes = bytes.saturating_add(entry.size);
+            writes.push((at, n_data, n_thumb));
+        }
+        let mut next =
+            LogicalIndex::to_save(&self.params, merged.entries, merged.tags, merged.stamps)?;
+        // Not `reserve`: that saves without the stamps if the vault is full,
+        // and the next merge would bring back what was deleted.
+        let size = IndexSize::of(&next)?;
+        let n_index = size.pages(&self.params)?;
+        self.ensure_capacity(lock, n_pages.saturating_add(n_index), n_index, 0)?;
+        size.settle(&mut next, &self.params)?;
+
+        // The pages of ours are read through a second handle: writing needs
+        // all of `self`.
+        let (file, key, params) = (
+            self.file.try_clone()?,
+            self.key_ref_clone(),
+            self.params.clone(),
+        );
+        let mut work_free = self.free.clone();
+        let mut done = 0u64;
+        progress(0, bytes);
+        for (at, n_data, n_thumb) in writes {
+            let (side, pos) = merged.from[at];
+            let (pages, source) = match side {
+                Side::Ours => (
+                    PageSource {
+                        file: &file,
+                        key: &key,
+                        params: &params,
+                    },
+                    self.index.entries[pos].clone(),
+                ),
+                Side::Theirs => (other.pages(), other.0.index.entries[pos].clone()),
+            };
+            let entry = &mut next.entries[at];
+            let page_count = self.params.page_count;
+            let to = alloc_pages(&mut work_free, page_count, n_data, &self.pinned)?;
+            let mut reader = Watched {
+                reader: pages.reader(&source, source.size),
+                done,
+                progress: &mut |done| progress(done, bytes),
+                should_stop,
+            };
+            entry.pages = self
+                .stream_entry_pages(&entry.id, source.size, &mut reader, &to, room)
+                .map_err(|e| match e {
+                    ContainerError::Io(e) => read_error(side, e),
+                    e => e,
+                })?;
+            done = reader.done;
+            if n_thumb > 0 {
+                let thumb = pages.thumbnail(&source)?.unwrap_or_default();
+                let to = alloc_pages(&mut work_free, page_count, n_thumb, &self.pinned)?;
+                entry.thumb_pages = self.write_thumb_pages(&entry.id, &thumb, &to, room)?;
+            }
+        }
+        let freed = (self.index.entries.iter())
+            .flat_map(IndexEntry::all_pages)
+            .filter(|page| !kept_pages.contains(page))
+            .collect();
+        self.commit_index(lock, next, work_free, n_index, freed, crash)
+    }
+}
+
+/// If the two were one vault once: they have seen changes of the same writer.
+/// Nobody can read a writer's id without the key of a vault that has it.
+fn shares_history(ours: &LogicalIndex, theirs: &LogicalIndex) -> bool {
+    let known: HashSet<&WriterId> = ours.stamps.writers.iter().map(|w| &w.id).collect();
+    (theirs.stamps.writers.iter()).any(|SeenWriter { id, .. }| known.contains(id))
+}
+
+/// What to say when a file in one of the copies could not be read.
+fn read_error(side: Side, e: io::Error) -> ContainerError {
+    match e.downcast::<ContainerError>() {
+        Ok(ContainerError::Damaged(_)) if side == Side::Theirs => UNREADABLE,
+        Ok(e) => e,
+        Err(e) => e.into(),
+    }
+}
+
+fn same_bytes(
+    (x_side, mut x): (Side, impl Read),
+    (y_side, mut y): (Side, impl Read),
+    size: u64,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<bool, ContainerError> {
+    const CHUNK: usize = 256 * 1024;
+    let mut left = size;
+    let len = CHUNK.min(usize::try_from(size).unwrap_or(CHUNK));
+    let (mut a, mut b) = (Zeroizing::new(vec![0; len]), Zeroizing::new(vec![0; len]));
+    while left > 0 {
+        if should_stop() {
+            return Err(ContainerError::Cancelled);
+        }
+        let n = len.min(usize::try_from(left).unwrap_or(len));
+        x.read_exact(&mut a[..n])
+            .map_err(|e| read_error(x_side, e))?;
+        y.read_exact(&mut b[..n])
+            .map_err(|e| read_error(y_side, e))?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
+/// Reads on while nobody wants to stop, and says how far it got.
+struct Watched<'a, R> {
+    reader: R,
+    done: u64,
+    progress: &'a mut dyn FnMut(u64),
+    should_stop: &'a dyn Fn() -> bool,
+}
+
+impl<R: Read> Read for Watched<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if (self.should_stop)() {
+            return Err(io::Error::other(ContainerError::Cancelled));
+        }
+        let n = self.reader.read(out)?;
+        self.done += n as u64;
+        if n > 0 {
+            (self.progress)(self.done);
+        }
+        Ok(n)
+    }
+}

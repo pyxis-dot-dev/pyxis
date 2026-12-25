@@ -669,3 +669,115 @@ fn container_keyfile_2fa_and_recovery_key_cli() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn copy_vault(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for file in ["vault.pxh", "vault.pxc"] {
+        fs::copy(from.join(file), to.join(file)).unwrap();
+    }
+}
+
+#[test]
+fn container_merge_takes_in_a_conflict_copy() {
+    let tmp = scratch("merge");
+    let (vault, laptop) = (tmp.join("vault"), tmp.join("laptop"));
+    create_container(&vault, None);
+    let put = |vault: &Path, name: &str, data: &str| {
+        let file = tmp.join(name);
+        fs::write(&file, data).unwrap();
+        ok(&["add", s(vault), s(&file), "--auto-grow"], PW);
+    };
+    put(&vault, "old.txt", "will be deleted");
+    put(&vault, "keep.txt", "stays");
+    copy_vault(&vault, &laptop);
+    put(&laptop, "new.txt", "from the laptop");
+    ok(&["rm", s(&laptop), "old.txt"], PW);
+    put(&vault, "mine.txt", "from here");
+
+    let copy = vault.join("vault (conflicted copy).pxc");
+    fs::copy(laptop.join("vault.pxc"), &copy).unwrap();
+    assert!(ok(&["info", s(&vault)], "").contains("conflicted copy"));
+    let names = |vault: &Path| -> Vec<String> {
+        let listing = ok(&["list", s(vault)], PW);
+        let files = listing.lines().filter(|l| l.contains(" bytes "));
+        files
+            .map(|l| l.split_whitespace().last().unwrap().to_owned())
+            .collect()
+    };
+
+    let before = fs::read(vault.join("vault.pxc")).unwrap();
+    let out = ok(&["merge", s(&vault), s(&copy), "--dry-run"], PW);
+    assert!(out.contains("New (1):\n  new.txt\n"), "{out}");
+    let deleted = "Deleted in the other copy (1):\n  old.txt\n";
+    assert!(out.contains(deleted), "{out}");
+    assert!(out.contains("Nothing was changed"), "{out}");
+    assert!(fs::read(vault.join("vault.pxc")).unwrap() == before);
+
+    let out = ok(&["merge", s(&vault), s(&copy)], PW);
+    assert!(
+        out.contains(deleted) && out.contains("you can delete it"),
+        "{out}"
+    );
+    assert_eq!(names(&vault), ["keep.txt", "mine.txt", "new.txt"]);
+    assert!(copy.is_file());
+    let out = ok(&["merge", s(&vault), s(&copy)], PW);
+    assert!(out.contains("nothing new"), "{out}");
+
+    // A folder with the same key needs no second password. It is not
+    // something to delete, and neither is the file in it.
+    let live = vault.join("vault.pxc");
+    let out = ok(&["merge", s(&laptop), s(&live)], PW);
+    assert!(
+        out.contains("Merged.") && !out.contains("delete it"),
+        "{out}"
+    );
+    ok(&["merge", s(&laptop), s(&vault)], PW);
+    assert_eq!(names(&laptop), names(&vault));
+
+    for same in [&vault, &vault.join("vault.pxc")] {
+        let out = run(&["merge", s(&vault), s(same)], PW);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(err.contains("the vault itself"), "{err}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn container_merge_keeps_both_versions_and_opens_another_vault() {
+    let tmp = scratch("merge-both");
+    let (vault, laptop) = (tmp.join("vault"), tmp.join("laptop"));
+    create_container(&vault, None);
+    let note = tmp.join("note.txt");
+    let put = |vault: &Path, data: &str, pw: &str| {
+        fs::write(&note, data).unwrap();
+        ok(&["add", s(vault), s(&note)], pw);
+    };
+    copy_vault(&vault, &laptop);
+    put(&vault, "from here", PW);
+    put(&laptop, "from the laptop", PW);
+    let out = ok(&["merge", s(&vault), s(&laptop)], PW);
+    // Two files with one name: both are there, and one gets another name.
+    assert!(out.contains("New (1):\n  note"), "{out}");
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains("2 file(s)"), "{listing}");
+
+    // Not a copy of this vault: refused as a file, added as a folder with
+    // its own password.
+    let other = tmp.join("other");
+    let other_pw = "another password\n";
+    let args = ["create", s(&other), "--pages", "16", "--page-size", "1024"];
+    ok(&[&args[..], &["--strength", "low"]].concat(), other_pw);
+    put(&other, "a third note", other_pw);
+    let file = other.join("vault.pxc");
+    let refused = run(&["merge", s(&vault), s(&file)], PW);
+    let err = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(err.contains("not a copy of this vault"), "{err}");
+    let refused = run(&["merge", s(&vault), s(&other)], &format!("{PW}{PW}"));
+    let err = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(err.contains("ouldn't unlock the other vault"), "{err}");
+    let both = format!("{PW}{other_pw}");
+    let out = ok(&["merge", s(&vault), s(&other)], &both);
+    assert!(out.contains("This is another vault"), "{out}");
+    assert!(ok(&["list", s(&vault)], PW).contains("3 file(s)"));
+    let _ = fs::remove_dir_all(&tmp);
+}

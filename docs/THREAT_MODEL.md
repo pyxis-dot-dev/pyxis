@@ -170,6 +170,26 @@ So: if an old password leaked together with a copy of the old header, run `rekey
 needed) to protect everything from then on, and treat whatever the attacker may already have copied
 as exposed.
 
+**Merging another copy.** `pyxis merge` and the app's merge screen read a second copy of the vault,
+often one that a sync service delivered:
+
+* A conflict copy is accepted only if its pages open with the key of the vault that is open. Someone
+  without the key cannot put files into the vault that way. They *can* offer an old copy again; since
+  the vault has seen those changes, merging it brings nothing back (Vault Law 16 in
+  [LAWS.md](../LAWS.md)). For a copy without change stamps, which an older Pyxis saved, that is not
+  known: files that are missing on one side are kept and listed.
+* The other copy is opened read-only, and never changed or deleted. If a file in it cannot be read,
+  nothing is merged. If only its last save cannot be read, the one before it is merged, and Pyxis says
+  so. A preview that cannot be read is left out.
+* A vault with a key of its own needs its own password. The key is used to read that copy and is wiped
+  after the merge, when the merge screen closes, at Lock, or when the command ends.
+* A vault that someone gives you together with its password can only add files. For a merge to delete
+  any, it must have seen a change of your vault, and the random names of those (§4.4 in
+  [FORMAT.md](FORMAT.md)) are only in the encrypted part.
+* Nothing decrypted is written: files go from one vault to the other through memory.
+* A merged vault has all versions both copies had, so a conflict can bring back content that you
+  meant to replace. Delete the version you do not want.
+
 ### The container index and generation binding
 
 The logical index (`PXCI`) lives encrypted inside `vault.pxc`, authenticated under the master key

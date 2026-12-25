@@ -24,7 +24,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-fn warn_if_degraded(c: &Container) {
+pub(crate) fn warn_if_degraded(c: &Container) {
     if c.health() == SuperblockHealth::Degraded {
         eprintln!(
             "Warning: this container's two superblock copies do not both check out. \
@@ -34,7 +34,10 @@ changing the vault is refused until it is recovered into a new container."
     }
 }
 
-fn open_opened(dir: &Path, unlocked: Unlocked) -> Result<(Container, VaultLock), Box<dyn Error>> {
+pub(crate) fn open_opened(
+    dir: &Path,
+    unlocked: Unlocked,
+) -> Result<(Container, VaultLock), Box<dyn Error>> {
     let Unlocked {
         key,
         _lock: lock,
@@ -43,7 +46,7 @@ fn open_opened(dir: &Path, unlocked: Unlocked) -> Result<(Container, VaultLock),
     Ok((Container::open(dir, key, &lock)?, lock))
 }
 
-fn write_err(e: ContainerError) -> Box<dyn Error> {
+pub(crate) fn write_err(e: ContainerError) -> Box<dyn Error> {
     match e {
         ContainerError::NeedsGrowth(plan) => needs_growth_message(&plan).into(),
         other => other.into(),
@@ -226,6 +229,9 @@ pub(crate) fn show_info(
     match file_len {
         Some(n) => println!("On disk:    {n} bytes (visible without a password)"),
         None => println!("On disk:    (container file missing)"),
+    }
+    for copy in container::find_copies(dir)? {
+        println!("Other copy: {} (see `pyxis merge`)", copy.display());
     }
     if check_index {
         let unlocked = super::unlock_vault(pw, dir)?;

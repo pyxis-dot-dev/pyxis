@@ -261,6 +261,29 @@ index they were read from (§4.1), and that one writer is marked as a **baseline
 from the same commit arrive at the same stamps that way. The instance is random and stands only in the
 encrypted superblock, so nobody without the key can make a vault that claims to share this history.
 
+**Merging.** Of two copies `A` and `B`, the version of a file in `A` stays if `B` holds the same
+content stamp, or has not seen that stamp. Names and tags follow the same rule; of two names, the one
+that was set later stays. A merge adds nothing to the format, only entries and stamps whose ids follow
+from what was merged, so that all devices arrive at the same ones:
+
+* If two versions of an entry stay, the one with the greater (saved time, stamp) keeps the entry id. The
+  other becomes an entry of its own, with its stamps unchanged and the id
+  `"\0alt"` ‖ SHA-256(`pyxis/v1/merge-entry` ‖ entry id ‖ writer id ‖ count (u32))`[0..12]`.
+  Its first 4 bytes only tell a reader where to look for such versions. An older Pyxis sees an ordinary file.
+* If the two versions are the same content, one stays. Its stamp is a new one: count 1 of the writer
+  SHA-256(`pyxis/v1/merge-stamp` ‖ entry id ‖ the joined stamps, sorted)`[0..16]`. If just one of the two
+  stamps is from a baseline, which stands for a lost stamp and not for a change, the other one is kept
+  instead, and of two such stamps the greater one.
+* If the same file was added in both copies (another entry id, but the same name and content), the entry
+  with the smallest id stays. Its content stamp is made in the same way, always a new one. A tag that only
+  the other entry has moves to this one, with a stamp made from the one it had.
+* The merged list of writers has every writer of both copies with the greater last count.
+
+Two vaults are copies of one vault if they have the same key and vault id, or a writer in common: a rekey
+keeps the writers. A vault id alone proves nothing, because it is not encrypted. If they are not, files
+are only added, never removed. A file that is added gets the id a version of it that was set aside would
+have, so that adding it again changes nothing.
+
 **Forgetting.** At most 100,000 writers are kept that no stamp in the index names; beyond that, those
 that changed something longest ago are dropped. A file they deleted then looks new if a very old copy
 is merged: it can come back, but nothing is lost.
@@ -280,6 +303,8 @@ is merged: it can come back, but nothing is lost.
 | AES-256-GCM subkey | HKDF-SHA256(ikm = master, salt = R, info) | `pyxis/v1/entry-subkey/aes-256-gcm` ‖ `02` ‖ entry id |
 | Single file (§7) | Argon2id(password, salt) | `pyxis/v1/single-file` |
 | Quick unlock (§8) | Hardware Keystore + QUK wrap | `pyxis/v1/quick-unlock` |
+| Entry id of a version set aside by a merge (§4.4) | SHA-256, no key | `pyxis/v1/merge-entry` |
+| Stamp made by a merge (§4.4) | SHA-256, no key | `pyxis/v1/merge-stamp` |
 
 ---
 

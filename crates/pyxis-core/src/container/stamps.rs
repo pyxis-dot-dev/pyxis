@@ -27,8 +27,10 @@
 //! The stamps are one optional index section, kept or dropped as a whole.
 //! See `docs/FORMAT.md` §4.4.
 
+use super::merge::{aside_id, is_aside};
 use super::{IndexEntry, IndexReader, LogicalIndex, PageRef};
 use crate::tags::{MAX_TAGS_PER_ENTRY, Tags};
+use crate::vault::EntryId;
 use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,7 +51,7 @@ pub(crate) const ENTRY_LEN: usize = 8 + 2 * (4 + 4) + 1;
 pub(crate) type WriterId = [u8; 16];
 
 /// One change: the `count`-th one (from 1) of a writer.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct Dot {
     pub(crate) writer: WriterId,
     pub(crate) count: u32,
@@ -68,8 +70,9 @@ pub(crate) struct SeenWriter {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct EntryStamp {
     /// When the content was saved, in seconds since 1970 by the clock of the
-    /// device that saved it (0: unknown). For people to read; a merge never
-    /// drops a version because of it.
+    /// device that saved it (0: unknown). For people to read. A merge never
+    /// drops a version because of it, only picks which of two that both stay
+    /// keeps the entry.
     pub(crate) saved_at: i64,
     pub(crate) content: Dot,
     pub(crate) name: Dot,
@@ -215,7 +218,16 @@ impl Stamps {
             writers: old.stamps.writers.clone(),
             entries: stamps,
         };
-        if changed || kept != old.entries.len() {
+        if kept != old.entries.len() {
+            changed = true;
+            let stay: HashSet<&EntryId> = entries.iter().map(|e| &e.id).collect();
+            let deleted: Vec<(EntryId, Dot)> = (old.entries.iter().zip(&old.stamps.entries))
+                .filter(|(e, _)| !stay.contains(&e.id))
+                .map(|(e, stamp)| (e.id, stamp.content))
+                .collect();
+            next.settle_conflicts(entries, &deleted, dot);
+        }
+        if changed {
             next.saw(dot);
         }
         next
@@ -229,6 +241,40 @@ impl Stamps {
             baseline: false,
             last: dot.count,
         });
+    }
+
+    /// Of the two versions a merge leaves of a file that was changed on two
+    /// devices, the user deleted one (it is in `deleted`, with its content
+    /// stamp). The other one gets `dot`, as if it was saved again: if another
+    /// device meanwhile deletes that one and keeps the first, a merge must
+    /// find two versions to keep, and not two that were deleted.
+    ///
+    /// `entries` are the ones that are left, with their stamps in `self`.
+    pub(crate) fn settle_conflicts(
+        &mut self,
+        entries: &[IndexEntry],
+        deleted: &[(EntryId, Dot)],
+        dot: Dot,
+    ) {
+        let left = Versions::of(
+            entries
+                .iter()
+                .zip(&self.entries)
+                .map(|(e, s)| (&e.id, s.content)),
+        );
+        let gone = Versions::of(deleted.iter().map(|(id, content)| (id, *content)));
+        let mut chosen = Vec::new();
+        for (id, _) in deleted {
+            chosen.extend(left.set_aside_from(id));
+        }
+        for (pos, e) in entries.iter().enumerate() {
+            if gone.set_aside_from(&e.id).next().is_some() {
+                chosen.push(pos);
+            }
+        }
+        for pos in chosen {
+            self.entries[pos].content = dot;
+        }
     }
 
     /// No change was ever saved into this vault.
@@ -374,6 +420,32 @@ impl Stamps {
         r.done().then_some(Stamps {
             writers,
             entries: stamps,
+        })
+    }
+}
+
+/// Versions of files, to look for those that a merge set aside.
+struct Versions {
+    /// By id: the position in the list, and the content stamp.
+    aside: HashMap<EntryId, (usize, Dot)>,
+    contents: HashSet<Dot>,
+}
+
+impl Versions {
+    fn of<'a>(list: impl Iterator<Item = (&'a EntryId, Dot)>) -> Versions {
+        let aside: HashMap<_, _> = (list.enumerate())
+            .filter(|(_, (id, _))| is_aside(id))
+            .map(|(pos, (id, content))| (*id, (pos, content)))
+            .collect();
+        let contents = aside.values().map(|(_, content)| *content).collect();
+        Versions { aside, contents }
+    }
+
+    /// Where the versions are that were set aside from the entry `id`.
+    fn set_aside_from(&self, id: &EntryId) -> impl Iterator<Item = usize> {
+        self.contents.iter().filter_map(|content| {
+            let (pos, held) = self.aside.get(&aside_id(id, content))?;
+            (held == content).then_some(*pos)
         })
     }
 }

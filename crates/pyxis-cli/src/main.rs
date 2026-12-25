@@ -1,4 +1,5 @@
 mod container_cli;
+mod merge_cli;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -269,6 +270,27 @@ enum Command {
     /// Compact an experimental container vault, rewriting live pages
     /// toward the front and shrinking to the smallest bucket that fits.
     Compact { dir: PathBuf },
+    /// Take the changes of another copy of the vault into it. OTHER is the
+    /// file a sync app left next to vault.pxc after a conflict ("vault
+    /// (conflicted copy).pxc"), or the folder of another copy or another
+    /// vault. It is only read, never changed. A file that was changed in
+    /// both copies is kept twice: nothing is lost, and you decide later.
+    /// If the other vault has its own password, `--password-stdin` reads it
+    /// from the second line.
+    Merge {
+        dir: PathBuf,
+        other: PathBuf,
+        /// Only show what would happen.
+        #[arg(long)]
+        dry_run: bool,
+        /// Grow automatically if the merged files would not fit (see
+        /// `add --auto-grow`).
+        #[arg(long)]
+        auto_grow: bool,
+        /// The keyfile of the other vault, if it has its own.
+        #[arg(long)]
+        other_keyfile: Option<PathBuf>,
+    },
     /// Tags: add, remove, list, rename or delete labels on files. Tags are
     /// stored encrypted in the container index, never in file names.
     Tag {
@@ -556,6 +578,20 @@ fn run(cli: Cli) -> CliResult {
             to_pages,
         } => container_cli::grow(pw, &dir, to.as_deref(), by.as_deref(), to_pages),
         Command::Compact { dir } => container_cli::compact(pw, &dir),
+        Command::Merge {
+            dir,
+            other,
+            dry_run,
+            auto_grow,
+            other_keyfile,
+        } => merge_cli::merge(
+            pw,
+            &dir,
+            &other,
+            dry_run,
+            auto_grow,
+            other_keyfile.as_deref(),
+        ),
         Command::Rm {
             dir,
             name,

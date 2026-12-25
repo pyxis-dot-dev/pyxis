@@ -20,16 +20,17 @@
 
 use super::{
     CONTAINER_FILE, Container, ContainerError, ContainerParams, EntryKind, HEADER_FILE, IndexEntry,
-    KIND_DATA, KIND_INDEX, KIND_THUMB, LogicalIndex, PageRef, SuperParsed, SuperblockHealth,
-    check_lock, create_inner, create_staged_container, data_offset, data_room, decode_index,
-    expected_file_len, index_room, open_page, pages_for_bytes, read_at, validate_superblock_pair,
-    vault_path_exists,
+    KIND_DATA, KIND_INDEX, KIND_THUMB, LogicalIndex, PageRef, PageSource, SuperParsed,
+    SuperblockHealth, check_lock, create_inner, create_staged_container, data_offset, data_room,
+    decode_index, expected_file_len, index_room, open_page, pages_for_bytes, read_at,
+    validate_superblock_pair, vault_path_exists,
 };
+use crate::cipher::FILE_RANDOM_LEN;
 use crate::store::{self, VaultLock};
 use crate::vault::{EntryId, VaultError, VaultKey};
 use crate::{KdfParams, container::capacity_buckets, new_password_ok};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -260,7 +261,19 @@ impl Container {
     }
 }
 
-struct Inspector {
+/// The newest state of a container file that can be read.
+pub(super) struct Snapshot {
+    pub(super) file: File,
+    pub(super) key: VaultKey,
+    pub(super) params: ContainerParams,
+    pub(super) index: LogicalIndex,
+    /// The `R` of its superblock, which no other state has.
+    pub(super) commit: [u8; FILE_RANDOM_LEN],
+    /// If not, there may have been a newer one.
+    pub(super) complete: bool,
+}
+
+pub(super) struct Inspector {
     file: File,
     key: VaultKey,
     /// Create-time header parameters (page_count may be smaller than live).
@@ -288,7 +301,7 @@ impl Inspector {
     /// Open a source vault strictly read-only, with no `.pyxis.lock` and no
     /// in-place rekey recovery. Authenticates the header MAC before touching
     /// any page.
-    fn open_readonly(dir: &Path, key: VaultKey) -> Result<Inspector, ContainerError> {
+    pub(super) fn open_readonly(dir: &Path, key: VaultKey) -> Result<Inspector, ContainerError> {
         let header_path = dir.join(HEADER_FILE);
         let header_meta = fs::symlink_metadata(&header_path)?;
         if header_meta.file_type().is_symlink() || !header_meta.file_type().is_file() {
@@ -304,17 +317,7 @@ impl Inspector {
             ));
         }
         header.verify_mac(&key)?;
-        let container_path = dir.join(CONTAINER_FILE);
-        let container_meta = fs::symlink_metadata(&container_path)?;
-        if container_meta.file_type().is_symlink() || !container_meta.file_type().is_file() {
-            return Err(ContainerError::InvalidInput(
-                "vault.pxc must be a regular file",
-            ));
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(false)
-            .open(&container_path)?;
+        let file = open_container_file(&dir.join(CONTAINER_FILE))?;
         let kdf = header.kdf()?;
         Ok(Inspector {
             file,
@@ -328,17 +331,7 @@ impl Inspector {
     fn from_open(container: &Container) -> Result<Inspector, ContainerError> {
         let header = store::read_header(&container.dir)?;
         let params = header.container().clone();
-        let container_path = container.dir.join(CONTAINER_FILE);
-        let container_meta = fs::symlink_metadata(&container_path)?;
-        if container_meta.file_type().is_symlink() || !container_meta.file_type().is_file() {
-            return Err(ContainerError::InvalidInput(
-                "vault.pxc must be a regular file",
-            ));
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(false)
-            .open(&container_path)?;
+        let file = open_container_file(&container.dir.join(CONTAINER_FILE))?;
         let kdf = header.kdf()?;
         Ok(Inspector {
             file,
@@ -347,6 +340,51 @@ impl Inspector {
             algorithm: header.algorithm,
             kdf,
         })
+    }
+
+    /// Another file with the key of the open `container`, such as the one a
+    /// sync app leaves next to it after a conflict.
+    pub(super) fn open_sibling(
+        container: &Container,
+        path: &Path,
+    ) -> Result<Inspector, ContainerError> {
+        let mut inspector = Self::from_open(container)?;
+        inspector.file = open_container_file(path)?;
+        Ok(inspector)
+    }
+
+    /// `None` if no superblock can be read with this key.
+    pub(super) fn into_newest(mut self) -> Result<Option<Snapshot>, ContainerError> {
+        let slots = self.inspect_slots();
+        match self.load_root(&slots)? {
+            LoadedRoot::Usable {
+                parsed,
+                index,
+                health,
+                ..
+            } => Ok(Some(Snapshot {
+                params: self.live_params(parsed.page_count),
+                file: self.file,
+                key: self.key,
+                index: *index,
+                commit: parsed.commit,
+                complete: health == SuperblockHealth::Clean,
+            })),
+            LoadedRoot::None if slots.iter().any(Result::is_ok) => {
+                Err(ContainerError::Damaged("the index did not authenticate"))
+            }
+            LoadedRoot::None => {
+                for slot in slots {
+                    match slot {
+                        Err(ContainerError::Damaged(_)) => {}
+                        Err(ContainerError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                        Err(e) => return Err(e),
+                        Ok(_) => {}
+                    }
+                }
+                Ok(None)
+            }
+        }
     }
 
     fn live_params(&self, page_count: u32) -> ContainerParams {
@@ -489,40 +527,12 @@ impl Inspector {
         Ok(blob)
     }
 
-    fn read_data_page(
-        &self,
-        params: &ContainerParams,
-        pref: &PageRef,
-        kind: u8,
-    ) -> Result<(EntryId, u64, Zeroizing<Vec<u8>>), ContainerError> {
-        let env = read_at(
-            &self.file,
-            data_offset(params.page_size, pref.index),
-            params.page_size,
-        )?;
-        let plain = open_page(&self.key, params, kind, pref.index, &pref.instance, &env)?;
-        if plain.len() < 29 || plain[0] != kind {
-            return Err(ContainerError::Damaged("data page has the wrong kind"));
+    fn pages<'a>(&'a self, params: &'a ContainerParams) -> PageSource<'a> {
+        PageSource {
+            file: &self.file,
+            key: &self.key,
+            params,
         }
-        // The length check above pins these fields; map_err keeps any
-        // (unreachable) conversion failure an error, not a panic.
-        let id: EntryId = plain[1..17]
-            .try_into()
-            .map_err(|_| ContainerError::Damaged("data page is truncated"))?;
-        let offset = u64::from_le_bytes(
-            plain[17..25]
-                .try_into()
-                .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
-        );
-        let n = u32::from_le_bytes(
-            plain[25..29]
-                .try_into()
-                .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
-        ) as usize;
-        if 29 + n > plain.len() {
-            return Err(ContainerError::Damaged("data page length is out of range"));
-        }
-        Ok((id, offset, Zeroizing::new(plain[29..29 + n].to_vec())))
     }
 
     fn check(
@@ -707,10 +717,10 @@ impl Inspector {
             if broken {
                 // Still try later pages so a check can mention a hole, but
                 // the recoverable prefix stops at the first failure.
-                let _ = self.read_data_page(params, pref, kind);
+                let _ = self.pages(params).page(pref, kind);
                 continue;
             }
-            match self.read_data_page(params, pref, kind) {
+            match self.pages(params).page(pref, kind) {
                 Ok((id, offset, chunk)) => {
                     if id != entry.id {
                         broken = true;
@@ -1110,7 +1120,7 @@ impl Inspector {
             self.copy_file(params, entry, entry.size, dest, dest_lock)?;
             if let Some(h) = report.healthy.iter().find(|h| h.id == *id)
                 && h.thumbnail_ok
-                && let Ok(Some(thumb)) = self.read_thumbnail(params, entry)
+                && let Ok(Some(thumb)) = self.pages(params).thumbnail(entry)
             {
                 let _ = dest.set_thumbnail(dest_lock, id, &thumb);
             }
@@ -1164,44 +1174,19 @@ impl Inspector {
         dest: &mut Container,
         dest_lock: &VaultLock,
     ) -> Result<(), ContainerError> {
-        let mut reader = PageReader {
-            inspector: self,
-            params: params.clone(),
-            entry_id: entry.id,
-            pages: entry.pages.clone(),
-            kind: KIND_DATA,
-            size,
-            page: 0,
-            buf: Zeroizing::new(Vec::new()),
-            buf_off: 0,
-            delivered: 0,
-        };
+        let mut reader = self.pages(params).reader(entry, size);
         dest.add_as(dest_lock, entry.id, &entry.name, size, &mut reader)
     }
+}
 
-    fn read_thumbnail(
-        &mut self,
-        params: &ContainerParams,
-        entry: &IndexEntry,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, ContainerError> {
-        if entry.thumb_pages.is_empty() {
-            return Ok(None);
-        }
-        let size = u64::from(entry.thumb_size);
-        let room = data_room(params.page_size) as u64;
-        let mut out = Zeroizing::new(Vec::with_capacity(size as usize));
-        for (i, pref) in entry.thumb_pages.iter().enumerate() {
-            let (id, offset, chunk) = self.read_data_page(params, pref, KIND_THUMB)?;
-            if id != entry.id || offset != i as u64 * room {
-                return Err(ContainerError::Damaged(
-                    "thumbnail page failed its integrity check",
-                ));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        out.truncate(size as usize);
-        Ok(Some(out))
+/// Opens a `vault.pxc` for reading only, and not through a symlink.
+fn open_container_file(path: &Path) -> Result<File, ContainerError> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(ContainerError::InvalidInput(
+            "vault.pxc must be a regular file",
+        ));
     }
+    Ok(File::open(path)?)
 }
 
 /// Simulated failure points for [`Inspector::salvage_into_empty_dir_inner`] tests.
@@ -1307,7 +1292,7 @@ fn split_partial(
 fn ordered_roots(slots: &[Result<SuperParsed, ContainerError>; 2]) -> Vec<&SuperParsed> {
     let mut roots: Vec<&SuperParsed> = slots.iter().filter_map(|s| s.as_ref().ok()).collect();
     roots.sort_by_key(|s| std::cmp::Reverse(s.generation));
-    roots.dedup();
+    roots.dedup_by(|a, b| a.same_root(b));
     roots
 }
 
@@ -1394,72 +1379,6 @@ fn temp_dest(dest: &Path) -> Result<PathBuf, ContainerError> {
 
 fn cleanup_temp(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
-}
-
-/// Streams authenticated page plaintext from the source container. Stops
-/// at `size` bytes (the full file, or an authenticated prefix).
-struct PageReader<'a> {
-    inspector: &'a mut Inspector,
-    params: ContainerParams,
-    entry_id: EntryId,
-    pages: Vec<PageRef>,
-    kind: u8,
-    size: u64,
-    page: usize,
-    buf: Zeroizing<Vec<u8>>,
-    buf_off: usize,
-    delivered: u64,
-}
-
-impl PageReader<'_> {
-    fn fill(&mut self) -> Result<(), ContainerError> {
-        self.buf.clear();
-        self.buf_off = 0;
-        if self.delivered >= self.size {
-            return Ok(());
-        }
-        if self.page >= self.pages.len() {
-            return Err(ContainerError::Damaged(
-                "file data ended before the authenticated length",
-            ));
-        }
-        let room = data_room(self.params.page_size) as u64;
-        let (id, offset, chunk) =
-            self.inspector
-                .read_data_page(&self.params, &self.pages[self.page], self.kind)?;
-        if id != self.entry_id {
-            return Err(ContainerError::Damaged("data page belongs to another file"));
-        }
-        if offset != self.page as u64 * room {
-            return Err(ContainerError::Damaged(
-                "data page offset does not match its position",
-            ));
-        }
-        let remain = self.size - self.delivered;
-        let take = chunk.len().min(remain as usize);
-        self.buf.extend_from_slice(&chunk[..take]);
-        self.page += 1;
-        Ok(())
-    }
-}
-
-impl Read for PageReader<'_> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() || self.delivered >= self.size {
-            return Ok(0);
-        }
-        if self.buf_off >= self.buf.len() {
-            self.fill().map_err(|e| io::Error::other(e.to_string()))?;
-            if self.buf.is_empty() {
-                return Ok(0);
-            }
-        }
-        let n = (self.buf.len() - self.buf_off).min(out.len());
-        out[..n].copy_from_slice(&self.buf[self.buf_off..self.buf_off + n]);
-        self.buf_off += n;
-        self.delivered += n as u64;
-        Ok(n)
-    }
 }
 
 #[cfg(test)]

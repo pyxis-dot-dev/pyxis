@@ -621,6 +621,15 @@ impl Container {
         self.commit_index(lock, old, self.free.clone(), n_index, Vec::new(), None)
     }
 
+    /// Which change each content is from.
+    #[cfg(test)]
+    pub(crate) fn content_stamps_for_test(
+        &self,
+    ) -> std::collections::HashMap<EntryId, super::stamps::Dot> {
+        let stamps = self.index.entries.iter().zip(&self.index.stamps.entries);
+        stamps.map(|(e, stamp)| (e.id, stamp.content)).collect()
+    }
+
     /// Gives this container the history of `source`, which it is a complete
     /// copy of under the same entry ids.
     pub(super) fn adopt_stamps(

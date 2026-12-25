@@ -523,11 +523,7 @@ fn explain_container(e: &ContainerError) -> Explained {
             format!("\"{n}\" already exists"),
             e.to_string(),
         ),
-        ContainerError::Cancelled => Explained::with_message(
-            Problem::Cancelled,
-            "The operation was cancelled. Nothing that would look like a valid vault was left in the destination folder.",
-            e.to_string(),
-        ),
+        ContainerError::Cancelled => Explained::new(Problem::Cancelled, e.to_string()),
         ContainerError::SimulatedCrash => Explained::new(Problem::Other, e.to_string()),
         ContainerError::Tag(t) => explain_tags(t),
         ContainerError::UnsupportedFormat(_) => {
