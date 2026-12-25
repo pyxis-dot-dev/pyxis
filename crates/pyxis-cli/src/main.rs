@@ -599,10 +599,11 @@ fn encrypt_file(
     // doesn't leave an empty file behind.
     check_new_password(password.as_bytes())?;
 
-    // The guard unlinks the partial output on any failure or panic
-    // unwind; disarmed once the full write is flushed.
-    let mut guard = pyxis_core::store::UnlinkOnDrop::new(output);
     let mut out = BufWriter::new(create_new_file(output)?);
+    // The guard unlinks the partial output on any failure or panic
+    // unwind; disarmed once the full write is flushed. Created AFTER
+    // `create_new_file` so an EEXIST error never deletes a pre-existing file.
+    let mut guard = pyxis_core::store::UnlinkOnDrop::new(output);
     let bar = progress_bar(total, "Encrypting");
     let mut source = bar.wrap_read(source);
     let result = single_file::encrypt(
