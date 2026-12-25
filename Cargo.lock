@@ -2312,9 +2312,9 @@ checksum = "f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08"
 
 [[package]]
 name = "rars"
-version = "0.13.2"
+version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1847bb2911a4a532744c10fd7a4eb9c94a287c0e0ae8abb374586993b45cf1e5"
+checksum = "4019f16c394679d94aa98e593fa44b26a1df459290286be64043d6a9fec38163"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
