@@ -1232,12 +1232,20 @@ mod tests {
             "ends by hiding the bar"
         );
         assert!(!updates.is_empty());
+        let mut saw_counted = false;
         for p in updates {
             assert_eq!(p.unit, crate::ProgressUnit::Bytes, "{}", p.label);
             assert_eq!(p.total, archive_len, "{}", p.label);
             assert!(p.done <= p.total);
-            assert!(p.label.starts_with("Extracting ("), "{}", p.label);
+            if p.label.starts_with("Extracting (") {
+                saw_counted = true;
+            } else {
+                // Before the codec finishes scanning the central directory, a
+                // slow reader tick can report the initial "Extracting…" label.
+                assert!(!saw_counted && p.label == "Extracting…", "{}", p.label);
+            }
         }
+        assert!(saw_counted, "expected counted extraction progress updates");
     }
 
     /// A solid RAR5 that uses its whole dictionary needs the decoder to
