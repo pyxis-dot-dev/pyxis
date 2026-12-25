@@ -490,6 +490,9 @@ Code: `crates/pyxis-core/src/wipe.rs`, `crates/pyxis-service/src/importer.rs`.
   authenticated in full and compared with the name, length and hash that were read. A mismatch
   removes the new entry and keeps the original. The encrypted index is committed before any original
   is touched.
+* *Only if the vault still has them.* Before each original goes (on Android: once, just before the other
+  app is asked to delete them), `vault.pxc` on the disk must still be the version the files went into. If
+  a sync app replaced it meanwhile, the remaining originals are kept.
 * *Nothing on Cancel.* Cancel (or Lock) during the import wipes nothing. Cancel during the wipe phase
   stops between two files; a file being wiped is always finished, never left half-overwritten.
 * *Per file* (`wipe_file`): `lstat`; refuse symlinks, folders, devices/pipes, files whose size,

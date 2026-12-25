@@ -190,7 +190,7 @@ impl Container {
         new_kdf: Option<KdfParams>,
     ) -> Result<Header, ContainerError> {
         check_lock(lock, &self.dir)?;
-        self.ensure_can_commit()?;
+        self.ensure_can_write_header()?;
         let header = store::read_header(&self.dir)?;
         let new_header = vault::change_password_with_keyfile(
             &header,
@@ -205,29 +205,31 @@ impl Container {
                 "password change would drop the container parameters",
             ));
         }
-        store::write_header_atomic(&self.dir, &new_header)?;
+        // Deriving the keys took a while.
+        self.check_file()?;
+        store::replace_header(&self.dir, &header, &new_header)?;
         Ok(new_header)
     }
 
-    /// Atomically replaces `vault.pxh` after checking the exclusive lock,
-    /// container health, matching container parameters, and header MAC against
+    /// Atomically replaces the `vault.pxh` that was read as `old_header`,
+    /// after checking the exclusive lock, container health, matching container parameters, and header MAC against
     /// this container's unlocked master key (used for adding/removing Recovery
     /// Key slots or toggling Keyfile 2FA).
     pub fn write_updated_header(
         &self,
         lock: &VaultLock,
+        old_header: &Header,
         new_header: &Header,
     ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
-        self.ensure_can_commit()?;
-        let current = store::read_header(&self.dir)?;
-        if new_header.container() != current.container() {
+        self.ensure_can_write_header()?;
+        if new_header.container() != old_header.container() {
             return Err(ContainerError::Damaged(
                 "header update would change the container parameters",
             ));
         }
         new_header.verify_mac(&self.key)?;
-        store::write_header_atomic(&self.dir, new_header)?;
+        store::replace_header(&self.dir, old_header, new_header)?;
         Ok(())
     }
 

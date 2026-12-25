@@ -154,6 +154,15 @@ impl Session {
         let _ = crate::rw_write(&self.container).take();
     }
 
+    /// Opens `vault.pxc` again after [`release_container`](Self::release_container).
+    pub(crate) fn reopen_container(&self, lock: &store::VaultLock) -> Result<(), AppError> {
+        let container = self.with_key(|key| {
+            Container::open(&self.dir, key.duplicate(), lock).map_err(AppError::of)
+        })?;
+        *crate::rw_write(&self.container) = Some(container);
+        Ok(())
+    }
+
     pub fn container_health(&self) -> Option<SuperblockHealth> {
         self.with_container(|c| c.health())
     }
@@ -196,13 +205,13 @@ impl Session {
         crate::rw_read(&self.container).as_ref().map(f)
     }
 
-    fn with_container_res<T>(
+    pub(crate) fn with_container_res<T>(
         &self,
         f: impl FnOnce(&Container) -> Result<T, ContainerError>,
     ) -> Result<T, AppError> {
         self.with_container(f)
             .ok_or_else(|| AppError::from("The vault's container is not open."))?
-            .map_err(AppError::of)
+            .map_err(|e| self.container_error(e))
     }
 
     fn with_container_mut<T>(&self, f: impl FnOnce(&mut Container) -> T) -> Option<T> {
@@ -215,7 +224,7 @@ impl Session {
     ) -> Result<T, AppError> {
         self.with_container_mut(f)
             .ok_or_else(|| AppError::from("The vault's container is not open."))?
-            .map_err(AppError::of)
+            .map_err(|e| self.container_error(e))
     }
 
     fn with_held_lock<T>(
@@ -282,6 +291,7 @@ impl Session {
 
     pub fn container_write_updated_header(
         &self,
+        old_header: &pyxis_core::vault::Header,
         new_header: &pyxis_core::vault::Header,
     ) -> Result<(), AppError> {
         self.require_mutable()?;
@@ -289,7 +299,7 @@ impl Session {
             return Err(AppError::locked());
         }
         self.with_held_lock(|lock| {
-            self.with_container_res(|c| c.write_updated_header(lock, new_header))
+            self.with_container_res(|c| c.write_updated_header(lock, old_header, new_header))
         })
     }
 
@@ -975,7 +985,7 @@ impl AppService {
 
     /// Android with vaults anywhere: list a recovered vault made outside the
     /// app's own folder on the start screen, as a new vault there would be.
-    fn remember_recovered_vault(&self, dest: &std::path::Path) {
+    pub(crate) fn remember_recovered_vault(&self, dest: &std::path::Path) {
         if crate::Platform::CURRENT != crate::Platform::Android
             || !crate::Platform::CURRENT.vaults_anywhere()
         {

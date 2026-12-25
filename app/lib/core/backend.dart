@@ -230,6 +230,10 @@ abstract class PyxisBackend {
   Future<FfiCompactionPlan?> containerCompactionPlan();
   Future<FfiCompactionPlan?> compactContainer();
   Future<FfiCheckView> checkContainer();
+
+  /// Copies the version open here into a new vault next to this one, or in a
+  /// picked folder. Returns its path, or null if the picker was cancelled.
+  Future<String?> saveOpenVersion({required bool choosePlace});
   Future<String?> pickRecoverDest();
 
   /// Android: where a recovered vault called [name] goes; [place] is the
@@ -548,6 +552,9 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<FfiCompactionPlan?> compactContainer() => _handle.compactContainer();
   @override
   Future<FfiCheckView> checkContainer() => _handle.checkContainer();
+  @override
+  Future<String?> saveOpenVersion({required bool choosePlace}) =>
+      _handle.saveOpenVersion(choosePlace: choosePlace);
   @override
   Future<String?> pickRecoverDest() => _handle.pickRecoverDest();
   @override

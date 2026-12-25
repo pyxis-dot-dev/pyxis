@@ -44,6 +44,7 @@ pub mod providers;
 pub mod quick;
 pub mod readonly_unlock;
 pub mod relocate;
+mod replaced;
 pub mod security;
 pub mod share;
 pub mod strength;
@@ -121,6 +122,8 @@ pub struct Session {
     /// (kept strictly in RAM so password changes / rekey / recovery-key setup
     /// work seamlessly while unlocked; wiped on Lock / drop).
     pub(crate) keyfile_digest: Mutex<Option<Zeroizing<[u8; 32]>>>,
+    /// Told when another program replaced this vault's files (replaced.rs).
+    pub(crate) events: Mutex<Option<Arc<dyn EventSink>>>,
 }
 
 impl Session {
@@ -157,6 +160,7 @@ impl Session {
             active_pdf: Mutex::new(None),
             active_disc: Mutex::new(None),
             keyfile_digest: Mutex::new(keyfile_digest),
+            events: Mutex::new(None),
             dir,
             key: Mutex::new(Some(key)),
         }
@@ -255,6 +259,11 @@ impl Session {
             )),
             Err(e) => Err(AppError::of(e)),
         }
+    }
+
+    /// The bytes of vault.pxh that go with the container open here.
+    pub(crate) fn header_bytes(&self) -> Vec<u8> {
+        guard(&self.header).clone()
     }
 
     /// We changed vault.pxh ourselves (change password): remember the new bytes.
@@ -1078,7 +1087,12 @@ impl AppService {
         let _hold = rw_read(&self.session_ops);
         self.ensure_not_rekeying()?;
         self.with_session(|session| {
-            session.check_on_disk()?;
+            if let Err(e) = session.check_on_disk() {
+                // A sync app replaces both files. If vault.pxc went too, the
+                // version open here is no longer on the disk: offer to keep it.
+                let _ = session.check_container_file();
+                return Err(e);
+            }
             f(session)
         })
     }
@@ -1116,9 +1130,15 @@ impl AppService {
         }
     }
 
-    fn install_session(&self, session: Session, drain: DrainOps) {
-        self.apply_container_grow_from_settings(&session);
+    /// What the app sets on every container it opens.
+    fn configure_container(&self, session: &Session) {
+        self.apply_container_grow_from_settings(session);
         session.set_grow_progress(Some(grow_progress_reporter(self.providers.events.clone())));
+    }
+
+    fn install_session(&self, session: Session, drain: DrainOps) {
+        self.configure_container(&session);
+        *guard(&session.events) = Some(self.providers.events.clone());
         self.end_current_session(drain);
         let _ = self.reset_cancel();
         *guard(&self.session) = Some(Arc::new(session));
@@ -2268,6 +2288,7 @@ impl AppService {
         let imported = importer::import_into_session(session, &plan.items, after, &mut hooks);
         let report = wipe.then(|| {
             let mut r = importer::wipe_originals(
+                session,
                 &imported.candidates,
                 &plan.roots,
                 plan.items.len(),
@@ -2281,6 +2302,7 @@ impl AppService {
         let deleted = (after == importer::After::Delete).then(|| {
             let mut originals = ServiceOriginals { service: self };
             let mut r = importer::delete_originals(
+                session,
                 &imported.candidates,
                 plan.items.len(),
                 imported.cancelled,

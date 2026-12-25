@@ -45,6 +45,9 @@ use zeroize::Zeroizing;
 
 mod compact;
 mod grow;
+mod guard;
+#[cfg(test)]
+mod guard_tests;
 mod mutate;
 mod plan;
 mod recover;
@@ -131,6 +134,9 @@ pub enum CrashAt {
     BeforeSuperblock,
     /// Superblock was committed to disk; the file was not truncated yet.
     AfterSuperblockBeforeTruncate,
+    /// The superblock was written, and then its fsync failed: it may or may
+    /// not be on the disk.
+    SuperblockNotConfirmed,
 }
 
 #[derive(Debug)]
@@ -170,6 +176,13 @@ pub enum ContainerError {
     Tag(crate::tags::TagError),
     /// The superblock or index (named here) was written by a newer Pyxis.
     UnsupportedFormat(&'static str),
+    /// Another program replaced or overwrote `vault.pxc` while it was open
+    /// here (see `container/guard.rs`). The change was not saved. Reads
+    /// still work, and [`Container::save_copy`] can keep this version.
+    ChangedOnDisk,
+    /// Another program replaced `vault.pxh` while we were about to; ours was
+    /// not written.
+    HeaderChanged,
 }
 
 impl fmt::Display for ContainerError {
@@ -212,6 +225,13 @@ impl fmt::Display for ContainerError {
                 f,
                 "this vault's {part} was written by a newer version of Pyxis"
             ),
+            ContainerError::ChangedOnDisk => write!(
+                f,
+                "another program replaced or changed vault.pxc while it was open here"
+            ),
+            ContainerError::HeaderChanged => {
+                write!(f, "{}", store::StoreError::HeaderChanged)
+            }
         }
     }
 }
@@ -238,6 +258,7 @@ impl From<store::StoreError> for ContainerError {
             store::StoreError::Io(e) => ContainerError::Io(e),
             store::StoreError::Vault(e) => ContainerError::Vault(e),
             store::StoreError::Busy => ContainerError::Busy,
+            store::StoreError::HeaderChanged => ContainerError::HeaderChanged,
         }
     }
 }
@@ -336,7 +357,12 @@ fn empty_index() -> LogicalIndex {
 /// it with for as long as they write (and until they drop this).
 pub struct Container {
     dir: PathBuf,
+    /// Where `file` was opened: `vault.pxc` in `dir`, except while a new
+    /// container is staged under a temporary name.
+    path: PathBuf,
     file: File,
+    /// The commit `vault.pxc` must still be at when we write to it.
+    mark: guard::DiskMark,
     key: VaultKey,
     params: ContainerParams,
     generation: u64,
@@ -361,6 +387,8 @@ pub struct Container {
     /// Keeps a long write from piling up in the OS cache (see
     /// [`WRITEBACK_SYNC_BYTES`]).
     writeback: Writeback,
+    /// When a long write must check `vault.pxc` again (see `guard.rs`).
+    recheck: guard::Recheck,
     /// Files being written a piece at a time ([`Container::stream_begin`]).
     /// Their pages are marked used in `free` (so nothing else allocates
     /// them) but are saved as free in every superblock until the stream's
@@ -1467,6 +1495,13 @@ impl Container {
             plaintext,
             &mut log,
         )?;
+        if kind == KIND_SUPER {
+            let mut r = [0u8; FILE_RANDOM_LEN];
+            r.copy_from_slice(&env[..FILE_RANDOM_LEN]);
+            self.mark.writing(loc, r);
+        } else {
+            self.check_file_if_due(env.len() as u64)?;
+        }
         write_at(&mut self.file, offset, &env)?;
         self.note_written(env.len() as u64)?;
         Ok(())
@@ -1659,19 +1694,41 @@ impl Container {
         let instance = [0u8; 16];
         let plain = encode_superblock(&self.params, generation, other_gen, index_pages, free)?;
         let off = slot_offset(self.params.page_size, slot);
-        self.write_envelope(KIND_SUPER, slot, &instance, off, &plain)?;
+        self.write_envelope(KIND_SUPER, slot, &instance, off, &plain)
+    }
+
+    /// Writes both slots of a container that is still being created.
+    fn write_first_super_slot(
+        &mut self,
+        slot: u32,
+        generation: u64,
+        other_gen: u64,
+        index_pages: &[PageRef],
+        free: &[u8],
+    ) -> Result<(), ContainerError> {
+        self.write_super_slot(slot, generation, other_gen, index_pages, free)?;
+        self.mark.confirm();
         Ok(())
     }
 
     fn try_open_slot(
-        file: &mut File,
+        file: &File,
         key: &VaultKey,
         params: &ContainerParams,
         slot: u32,
     ) -> Result<SuperParsed, ContainerError> {
         let env = read_at(file, slot_offset(params.page_size, slot), params.page_size)?;
+        Container::open_slot_envelope(key, params, slot, &env)
+    }
+
+    fn open_slot_envelope(
+        key: &VaultKey,
+        params: &ContainerParams,
+        slot: u32,
+        env: &[u8],
+    ) -> Result<SuperParsed, ContainerError> {
         let instance = [0u8; 16];
-        let plain = open_page(key, params, KIND_SUPER, slot, &instance, &env)?;
+        let plain = open_page(key, params, KIND_SUPER, slot, &instance, env)?;
         decode_superblock(params, &plain)
     }
 }
@@ -1856,7 +1913,7 @@ impl Container {
         // The header MAC, before the key touches any page. Password unlock
         // already checked it; quick unlock (a stored master key) did not.
         header.verify_mac(&key)?;
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(container_path)?;
@@ -1870,8 +1927,17 @@ impl Container {
                 "container file is shorter than two superblock slots",
             ));
         }
-        let slot0 = Container::try_open_slot(&mut file, &key, &params, 0);
-        let slot1 = Container::try_open_slot(&mut file, &key, &params, 1);
+        // The marks come from the same bytes we decrypt, so they always
+        // belong to the index we load.
+        let mut randoms = [[0u8; FILE_RANDOM_LEN]; 2];
+        let mut open_slot = |slot: u32| {
+            let offset = slot_offset(params.page_size, slot);
+            let env = read_at(&file, offset, params.page_size)?;
+            randoms[slot as usize].copy_from_slice(&env[..FILE_RANDOM_LEN]);
+            Container::open_slot_envelope(&key, &params, slot, &env)
+        };
+        let slot0 = open_slot(0);
+        let slot1 = open_slot(1);
         let (chosen, older, health, slot_gen) = pick_superblock(slot0, slot1)?;
         if len < expected_file_len(params.page_size, chosen.page_count) {
             return Err(ContainerError::Damaged(
@@ -1883,7 +1949,9 @@ impl Container {
 
         let mut container = Container {
             dir: dir.to_path_buf(),
+            path: container_path.to_path_buf(),
             file,
+            mark: guard::DiskMark::new(randoms),
             key,
             params: live,
             generation: chosen.generation,
@@ -1896,6 +1964,7 @@ impl Container {
             auto_grow: false,
             grow_progress: None,
             writeback: Writeback::default(),
+            recheck: guard::Recheck::default(),
             streams: stream::Streams::default(),
             #[cfg(test)]
             written_r: Vec::new(),
@@ -3031,7 +3100,7 @@ impl Container {
     ) -> Result<(), ContainerError> {
         let pages = self.index_pages.clone();
         let free = self.free.clone();
-        self.write_super_slot(slot, generation, other_gen, &pages, &free)
+        self.write_first_super_slot(slot, generation, other_gen, &pages, &free)
     }
 
     fn lookup(&self, id: &EntryId) -> Result<&IndexEntry, ContainerError> {
@@ -3050,7 +3119,20 @@ impl Container {
             ))
     }
 
-    pub(crate) fn ensure_can_commit(&self) -> Result<(), ContainerError> {
+    /// Every change starts here, before it writes anything.
+    pub(crate) fn ensure_can_commit(&mut self) -> Result<(), ContainerError> {
+        self.check_can_commit()?;
+        self.check_file_and_adopt()
+    }
+
+    /// [`ensure_can_commit`](Self::ensure_can_commit) for a change that only
+    /// writes `vault.pxh`.
+    pub(crate) fn ensure_can_write_header(&self) -> Result<(), ContainerError> {
+        self.check_can_commit()?;
+        self.check_file()
+    }
+
+    fn check_can_commit(&self) -> Result<(), ContainerError> {
         if self.health != SuperblockHealth::Clean {
             return Err(ContainerError::UncertainState);
         }
@@ -3059,8 +3141,7 @@ impl Container {
                 "this container has used every generation number",
             ));
         }
-        check_allocation(self)?;
-        Ok(())
+        check_allocation(self)
     }
 
     /// True if allocating `n_alloc` pages now would leave too little free
@@ -3124,15 +3205,13 @@ impl Container {
         if crash == Some(CrashAt::BeforeSuperblock) {
             return Err(ContainerError::SimulatedCrash);
         }
+        self.check_file()?;
         let slot = inactive_slot(self.slot_gen, self.generation);
-        self.write_super_slot(
-            slot,
-            new_gen,
-            self.generation,
-            &new_index_pages,
-            &saved_free,
-        )?;
-        self.file.sync_all()?;
+        // Until this has worked, nothing in memory says the change was saved.
+        if let Err(e) = self.publish_root(slot, new_gen, &new_index_pages, &saved_free, crash) {
+            self.pin_unconfirmed_root(&new_index, &new_index_pages);
+            return Err(e);
+        }
         self.writeback = Writeback::default();
         self.generation = new_gen;
         self.slot_gen[slot as usize] = Some(new_gen);
@@ -3153,10 +3232,49 @@ impl Container {
         let previously_pinned = std::mem::replace(&mut self.pinned, retired.into_iter().collect());
         for page in previously_pinned {
             if page < self.params.page_count && bit_get(&self.free, page) {
-                let _ = self.write_dummy(page);
+                // The commit itself is done. After a failure, more writes
+                // could land in another program's version of the file.
+                if self.write_dummy(page).is_err() {
+                    break;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Writes the superblock of a new root and makes sure it is on the disk,
+    /// in the file at our path.
+    fn publish_root(
+        &mut self,
+        slot: u32,
+        new_gen: u64,
+        index_pages: &[PageRef],
+        free: &[u8],
+        crash: Option<CrashAt>,
+    ) -> Result<(), ContainerError> {
+        self.write_super_slot(slot, new_gen, self.generation, index_pages, free)?;
+        if crash == Some(CrashAt::SuperblockNotConfirmed) {
+            return Err(ContainerError::SimulatedCrash);
+        }
+        self.file.sync_all()?;
+        self.confirm_commit()
+    }
+
+    /// Keeps the pages of a root whose superblock may be on the disk although
+    /// its commit failed. The next start may open that root, so its pages must
+    /// stay as they are until a later commit writes over the same slot.
+    fn pin_unconfirmed_root(&mut self, index: &LogicalIndex, index_pages: &[PageRef]) {
+        let pages = |entries: &[IndexEntry], index_pages: &[PageRef]| -> BTreeSet<u32> {
+            entries
+                .iter()
+                .flat_map(|e| e.pages.iter().chain(&e.thumb_pages))
+                .chain(index_pages)
+                .map(|p| p.index)
+                .collect()
+        };
+        let live = pages(&self.index.entries, &self.index_pages);
+        let unconfirmed = pages(&index.entries, index_pages);
+        self.pinned.extend(unconfirmed.difference(&live));
     }
 
     fn load_live_index(&mut self) -> Result<(), ContainerError> {
@@ -3521,7 +3639,9 @@ fn create_inner(
 
     let mut container = Container {
         dir: dir.to_path_buf(),
+        path,
         file,
+        mark: guard::DiskMark::default(),
         key,
         params: params.clone(),
         generation: 1,
@@ -3534,6 +3654,7 @@ fn create_inner(
         auto_grow: false,
         grow_progress: None,
         writeback: Writeback::default(),
+        recheck: guard::Recheck::default(),
         streams: stream::Streams::default(),
         #[cfg(test)]
         written_r: Vec::new(),
@@ -3642,7 +3763,9 @@ pub(crate) fn create_staged_container(
 
     let mut container = Container {
         dir: dir.to_path_buf(),
+        path: container_path.to_path_buf(),
         file,
+        mark: guard::DiskMark::default(),
         key,
         params,
         generation: 1,
@@ -3655,6 +3778,7 @@ pub(crate) fn create_staged_container(
         auto_grow: false,
         grow_progress: None,
         writeback: Writeback::default(),
+        recheck: guard::Recheck::default(),
         streams: stream::Streams::default(),
         #[cfg(test)]
         written_r: Vec::new(),
@@ -3720,8 +3844,8 @@ fn fill_new_container(
         return Err(ContainerError::Cancelled);
     }
     let free = container.free.clone();
-    container.write_super_slot(0, 1, 1, &[], &free)?;
-    container.write_super_slot(1, 1, 1, &[], &free)?;
+    container.write_first_super_slot(0, 1, 1, &[], &free)?;
+    container.write_first_super_slot(1, 1, 1, &[], &free)?;
     let total = container.params.page_count;
     for page in 0..total {
         if should_stop() {

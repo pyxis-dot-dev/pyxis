@@ -390,10 +390,31 @@ runtime libraries are installed:
   `compact`). Read-only `pyxis info <vault>` works anytime without taking the lock.
 
 ### Can I sync my vault folder with Syncthing / Dropbox / Nextcloud?
-- Technically yes—a vault is an ordinary folder (`vault.pxh` and `vault.pxc`)—with two caveats:
-  1. Never mutate the vault from two devices concurrently (no conflict merge).
-  2. Cloud version history retains older snapshots of `vault.pxh` and `vault.pxc` (see
-     [METADATA-PRIVACY.md](METADATA-PRIVACY.md) §2.2 and [THREAT_MODEL.md](THREAT_MODEL.md) §2).
+Yes, a vault is an ordinary folder (`vault.pxh` and `vault.pxc`). Follow these rules:
+
+1. **Lock Pyxis before syncing.** Lock the vault on this device, let the sync app finish, and only
+   then unlock it on another device. A vault that is saved while it uploads can arrive incomplete.
+2. **Change the vault on one device at a time.** Pyxis cannot merge two changed versions yet. If both
+   devices saved changes, your sync app keeps one version and usually saves the other as a "conflict"
+   copy. To open a conflict copy, put it in a folder of its own, named `vault.pxc`, next to a copy of
+   this vault's `vault.pxh`.
+3. Cloud version history keeps older snapshots of `vault.pxh` and `vault.pxc` (see
+   [METADATA-PRIVACY.md](METADATA-PRIVACY.md) §2.2 and [THREAT_MODEL.md](THREAT_MODEL.md) §2).
+
+### "Another program replaced this vault's files"
+Your sync app put a newer version of the vault in place while it was open here. Pyxis stops saving,
+because a save would be lost or would damage the new version.
+
+- **Keep my version as a copy** makes a new vault next to this one, called `<name> (my version)`,
+  with everything that was saved here before the swap. It has the same password. On a computer you can
+  pick another place. The change that was just refused may be missing from it: check, and make it again
+  after unlocking the copy or the new version.
+- **Lock vault** closes the version that was open. Unlock again to see the new one. If you did not keep
+  a copy, the version you had open is gone from Pyxis, also when the vault locks by itself.
+- If the sync app wrote into the existing file instead of replacing it, there is no version left to
+  copy, and Pyxis says so. Look in the sync app's own version history.
+- An import with "Delete originals" keeps every original it has not deleted yet.
+- If the swap happens during a **rekey**, the rekey stops and the version that arrived is opened.
 
 ### Diagnostics log
 If Pyxis feels sluggish or you want to diagnose a stall, open **Settings & Security → About Pyxis →

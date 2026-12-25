@@ -39,6 +39,9 @@ pub trait EventSink: Send + Sync + 'static {
     fn locked_in_background(&self) {}
     fn file_drop(&self, _notice: DropNotice) {}
     fn shared_waiting(&self, _count: usize) {}
+    /// Another program replaced the open vault's files, so nothing more can
+    /// be saved to it. May come more than once.
+    fn vault_file_replaced(&self) {}
 }
 
 /// No-op event sink for tests and headless callers.

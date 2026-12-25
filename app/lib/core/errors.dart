@@ -36,6 +36,7 @@ const Set<String> kPyxisErrorCodes = {
   'keyfile-required',
   'invalid-recovery-key',
   'no-recovery-key',
+  'vault-file-replaced',
 };
 
 /// Normalized structured error shown in plain language with collapsible details.

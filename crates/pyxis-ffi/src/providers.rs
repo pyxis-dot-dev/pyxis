@@ -73,6 +73,10 @@ impl EventSink for FfiEventSink {
             count: count as u64,
         });
     }
+
+    fn vault_file_replaced(&self) {
+        self.emit(PyxisEvent::VaultFileReplaced);
+    }
 }
 
 /// Resolves config and app-data paths matching Tauri's `dev.pyxis.app` layout

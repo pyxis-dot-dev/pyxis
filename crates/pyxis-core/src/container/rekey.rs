@@ -177,7 +177,7 @@ pub(crate) fn rekey_container(
     )
     .map_err(RekeyError::Vault)?;
 
-    match prepare_and_commit(dir, &keys, observer, crash_at, lock) {
+    match prepare_and_commit(dir, &header, &keys, observer, crash_at, lock) {
         Ok(report) => {
             observer.committed();
             #[cfg(test)]
@@ -202,6 +202,7 @@ pub(crate) fn rekey_container(
 
 fn prepare_and_commit(
     dir: &Path,
+    old_header: &vault::Header,
     keys: &vault::RekeyKeys,
     observer: &mut dyn RekeyObserver,
     crash_at: Option<Stage>,
@@ -255,13 +256,16 @@ fn prepare_and_commit(
         .iter()
         .filter(|e| e.kind == EntryKind::File)
         .count();
-    // Close the source before the install so Windows can rename it.
-    drop(source);
-
     observer.progress(new_len, new_len);
     if observer.should_stop() {
         return Err(RekeyError::Cancelled);
     }
+    // The install below deletes the live files. If a sync client put another
+    // version there while we copied, that version is not in our new files.
+    source.check_file()?;
+    store::check_header(dir, old_header)?;
+    // Close the source before the install so Windows can rename it.
+    drop(source);
     #[cfg(test)]
     if crash_at == Some(Stage::TempsVerified) {
         return Err(RekeyError::SimulatedCrash);
@@ -305,8 +309,10 @@ fn writer_for(dir: PathBuf, file: File, key: VaultKey, source: &Container) -> Co
         bit_set(&mut free, i, false);
     }
     Container {
+        path: dir.join(PENDING_CONTAINER),
         dir,
         file,
+        mark: Default::default(),
         key,
         params: source.params.clone(),
         generation: 1,
@@ -319,6 +325,7 @@ fn writer_for(dir: PathBuf, file: File, key: VaultKey, source: &Container) -> Co
         auto_grow: false,
         grow_progress: None,
         writeback: Default::default(),
+        recheck: Default::default(),
         streams: Default::default(),
         #[cfg(test)]
         written_r: Vec::new(),
@@ -446,9 +453,9 @@ fn write_rekeyed_pages(
     if generation == 1 {
         // Empty vault: the initial create state, both slots identical.
         let free = dest.free.clone();
-        dest.write_super_slot(0, 1, 1, &[], &free)
+        dest.write_first_super_slot(0, 1, 1, &[], &free)
             .map_err(RekeyError::from)?;
-        dest.write_super_slot(1, 1, 1, &[], &free)
+        dest.write_first_super_slot(1, 1, 1, &[], &free)
             .map_err(RekeyError::from)?;
     } else {
         // Slot 0 is a create-state ancestor (empty index, all free) so
@@ -457,10 +464,10 @@ fn write_rekeyed_pages(
         for i in page_count..((free_map_len(page_count) as u32) * 8) {
             bit_set(&mut empty_free, i, false);
         }
-        dest.write_super_slot(0, 1, 1, &[], &empty_free)
+        dest.write_first_super_slot(0, 1, 1, &[], &empty_free)
             .map_err(RekeyError::from)?;
         let free = dest.free.clone();
-        dest.write_super_slot(1, generation, other_gen, &index_pages, &free)
+        dest.write_first_super_slot(1, generation, other_gen, &index_pages, &free)
             .map_err(RekeyError::from)?;
     }
     dest.health = SuperblockHealth::Clean;
@@ -677,6 +684,9 @@ impl From<ContainerError> for RekeyError {
             ContainerError::Cancelled => RekeyError::Cancelled,
             ContainerError::NoDiskSpace => RekeyError::NoDiskSpace,
             ContainerError::UncertainState => RekeyError::UncertainState,
+            ContainerError::ChangedOnDisk | ContainerError::HeaderChanged => {
+                RekeyError::ChangedOnDisk
+            }
             #[cfg(test)]
             ContainerError::SimulatedCrash => RekeyError::SimulatedCrash,
             other => RekeyError::Io(io::Error::other(other.to_string())),

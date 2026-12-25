@@ -134,6 +134,13 @@ class PyxisAppController extends ChangeNotifier {
   ProgressState? progress;
   final ProgressRateTracker _progressRate = ProgressRateTracker();
   int sharedWaitingCount = 0;
+
+  /// Another program (a sync app) replaced the open vault's files. Nothing
+  /// more can be saved until the vault is locked and unlocked again.
+  bool vaultReplaced = false;
+
+  /// Where [keepOpenVersion] copied the version that is open here.
+  String? keptVersionPath;
   bool busy = false;
   bool dropOverlayVisible = false;
   bool dropAccepted = false;
@@ -444,7 +451,31 @@ class PyxisAppController extends ChangeNotifier {
         sharedWaitingCount = count.toInt();
         notifyListeners();
       },
+      vaultFileReplaced: () {
+        // A late one, sent while the vault was being locked, is not about
+        // the vault that is opened next.
+        if (vaultReplaced || screen != AppScreen.vault) return;
+        vaultReplaced = true;
+        notifyListeners();
+      },
     );
+  }
+
+  /// Keeps the version of the vault that is open here as a new vault, after
+  /// another program replaced the vault's files.
+  Future<void> keepOpenVersion({bool choosePlace = false}) async {
+    clearError();
+    _setBusy(true);
+    try {
+      final path = await backend.saveOpenVersion(choosePlace: choosePlace);
+      if (path != null && vaultReplaced) keptVersionPath = path;
+    } catch (e) {
+      // Locked meanwhile: the start screen has nothing to say about it.
+      if (vaultReplaced) error = PyxisUiError.from(e);
+    } finally {
+      progress = null;
+      _setBusy(false);
+    }
   }
 
   // ---- Start screen & vault selection ------------------------------------
@@ -1014,6 +1045,8 @@ class PyxisAppController extends ChangeNotifier {
         entryList = null;
         error = null;
         sharedWaitingCount = 0;
+        vaultReplaced = false;
+        keptVersionPath = null;
         dropOverlayVisible = false;
         _thumbVersions.clear();
         notifyListeners();
@@ -1171,6 +1204,8 @@ class PyxisAppController extends ChangeNotifier {
       vaultInfo = null;
       entryList = null;
       sharedWaitingCount = 0;
+      vaultReplaced = false;
+      keptVersionPath = null;
       dropOverlayVisible = false;
       _thumbVersions.clear();
       if (newExposedUuid != null) {
@@ -1406,6 +1441,8 @@ class PyxisAppController extends ChangeNotifier {
 
   Future<void> _enterUnlockedVault() async {
     pendingKeyfileName = null;
+    vaultReplaced = false;
+    keptVersionPath = null;
     settings = backend.getSettings();
     _syncThemeFromSettings();
     autoLock.configure(
@@ -1478,6 +1515,8 @@ class PyxisAppController extends ChangeNotifier {
     error = null;
     progress = null;
     sharedWaitingCount = 0;
+    vaultReplaced = false;
+    keptVersionPath = null;
     dropOverlayVisible = false;
     _thumbVersions.clear();
     settings = backend.getSettings();

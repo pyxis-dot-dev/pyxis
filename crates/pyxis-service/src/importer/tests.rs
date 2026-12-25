@@ -135,6 +135,7 @@ fn run(s: &Setup, hooks: &mut Fake) -> (Imported, WipeReport) {
     let items = plan(s);
     let imported = import_into_session(&s.session, &items, After::Wipe, hooks);
     let report = wipe_originals(
+        &s.session,
         &imported.candidates,
         std::slice::from_ref(&s.src),
         items.len(),
@@ -279,6 +280,38 @@ fn a_file_that_changed_during_the_import_is_kept() {
     assert!(!s.src.join("b.txt").exists());
 }
 
+/// A sync app puts another version of the vault in place of ours.
+fn replace_vault_file(s: &Setup) {
+    let file = s.vault.join("vault.pxc");
+    let mut other = fs::read(&file).unwrap();
+    other[0] ^= 1;
+    fs::write(s.vault.join("arriving"), other).unwrap();
+    fs::rename(s.vault.join("arriving"), &file).unwrap();
+}
+
+#[test]
+fn originals_are_kept_if_the_vault_file_was_replaced_after_the_import() {
+    let s = setup(&[("a.txt", b"alpha"), ("b.txt", b"bravo")]);
+    let items = plan(&s);
+    let mut hooks = Fake::default();
+    let imported = import_into_session(&s.session, &items, After::Wipe, &mut hooks);
+    assert_eq!((imported.added, imported.candidates.len()), (2, 2));
+    replace_vault_file(&s);
+
+    let report = wipe_originals(
+        &s.session,
+        &imported.candidates,
+        &[],
+        items.len(),
+        false,
+        &mut hooks,
+    );
+    assert_eq!((report.wiped, report.kept), (0, 2), "{report:?}");
+    assert!(report.reasons[0].contains("replaced"), "{report:?}");
+    assert_eq!(fs::read(s.src.join("a.txt")).unwrap(), b"alpha");
+    assert_eq!(fs::read(s.src.join("b.txt")).unwrap(), b"bravo");
+}
+
 #[test]
 fn a_file_replaced_after_the_import_is_kept() {
     let s = setup(&[("a.txt", b"alpha")]);
@@ -289,7 +322,7 @@ fn a_file_replaced_after_the_import_is_kept() {
     let path = s.src.join("a.txt");
     fs::remove_file(&path).unwrap();
     fs::write(&path, b"ALPHA").unwrap();
-    let report = wipe_originals(&imported.candidates, &[], 1, false, &mut hooks);
+    let report = wipe_originals(&s.session, &imported.candidates, &[], 1, false, &mut hooks);
     assert_eq!((report.wiped, report.kept), (0, 1), "{report:?}");
     assert_eq!(fs::read(&path).unwrap(), b"ALPHA");
 }
@@ -490,6 +523,29 @@ fn left(s: &Setup) -> Vec<String> {
 }
 
 #[test]
+fn plain_delete_keeps_everything_if_the_vault_file_was_replaced() {
+    let s = setup(&[("a.jpg", b"aaa"), ("b.jpg", b"bbbb")]);
+    let mut hooks = Fake::default();
+    let items = origin_items(&s, &mut hooks);
+    let imported = import_into_session(&s.session, &items, After::Delete, &mut hooks);
+    assert_eq!((imported.added, imported.candidates.len()), (2, 2));
+    replace_vault_file(&s);
+    let mut p = provider(&hooks);
+    let report = delete_originals(
+        &s.session,
+        &imported.candidates,
+        items.len(),
+        false,
+        &mut p,
+        &mut hooks,
+    );
+    assert_eq!((report.deleted, report.kept), (0, 2), "{report:?}");
+    assert_eq!(report.not_deleted[0].error.code, "vault-file-replaced");
+    assert_eq!(p.calls, ["reopen a.jpg", "reopen b.jpg"]);
+    assert_eq!(left(&s), ["a.jpg", "b.jpg"]);
+}
+
+#[test]
 fn plain_delete_happens_only_after_every_file_is_imported_and_checked() {
     let s = setup(&[("a.jpg", b"aaa"), ("b.jpg", b"bbbb")]);
     let mut hooks = Fake::default();
@@ -499,7 +555,14 @@ fn plain_delete_happens_only_after_every_file_is_imported_and_checked() {
     // The import phase never deletes: both originals are still there.
     assert_eq!(left(&s), ["a.jpg", "b.jpg"]);
     let mut p = provider(&hooks);
-    let report = delete_originals(&imported.candidates, items.len(), false, &mut p, &mut hooks);
+    let report = delete_originals(
+        &s.session,
+        &imported.candidates,
+        items.len(),
+        false,
+        &mut p,
+        &mut hooks,
+    );
     assert_eq!((report.deleted, report.kept), (2, 0));
     assert_eq!(report.deleted_files, ["a.jpg", "b.jpg"]);
     // Every original is re-read first, then all are deleted in ONE
@@ -530,7 +593,14 @@ fn plain_delete_never_touches_a_file_whose_check_failed() {
     assert_eq!(imported.added, 0);
     assert!(imported.candidates.is_empty());
     let mut p = provider(&hooks);
-    let report = delete_originals(&imported.candidates, items.len(), false, &mut p, &mut hooks);
+    let report = delete_originals(
+        &s.session,
+        &imported.candidates,
+        items.len(),
+        false,
+        &mut p,
+        &mut hooks,
+    );
     assert!(p.calls.is_empty(), "{:?}", p.calls);
     assert_eq!(
         (report.deleted, report.kept, report.not_imported),
@@ -552,7 +622,14 @@ fn plain_delete_keeps_a_changed_original_and_a_refused_one() {
         refuse: vec!["c.jpg".into()],
         ..provider(&hooks)
     };
-    let report = delete_originals(&imported.candidates, items.len(), false, &mut p, &mut hooks);
+    let report = delete_originals(
+        &s.session,
+        &imported.candidates,
+        items.len(),
+        false,
+        &mut p,
+        &mut hooks,
+    );
     assert_eq!((report.deleted, report.kept), (1, 2));
     assert_eq!(report.deleted_files, ["b.jpg"]);
     let codes: Vec<(&str, &str)> = report
@@ -582,7 +659,14 @@ fn plain_delete_after_cancel_deletes_nothing() {
     let imported = import_into_session(&s.session, &items, After::Delete, &mut hooks);
     assert!(imported.cancelled);
     let mut p = provider(&hooks);
-    let report = delete_originals(&imported.candidates, items.len(), true, &mut p, &mut hooks);
+    let report = delete_originals(
+        &s.session,
+        &imported.candidates,
+        items.len(),
+        true,
+        &mut p,
+        &mut hooks,
+    );
     assert!(p.calls.is_empty());
     assert_eq!((report.deleted, report.kept), (0, 2));
     assert!(
@@ -602,7 +686,14 @@ fn plain_delete_after_cancel_deletes_nothing() {
     let items = origin_items(&s, &mut hooks);
     let imported = import_into_session(&s.session, &items, After::Delete, &mut hooks);
     let mut p = provider(&hooks);
-    let report = delete_originals(&imported.candidates, items.len(), false, &mut p, &mut hooks);
+    let report = delete_originals(
+        &s.session,
+        &imported.candidates,
+        items.len(),
+        false,
+        &mut p,
+        &mut hooks,
+    );
     assert_eq!(report.deleted, 1, "the file in progress finishes");
     assert_eq!(report.not_deleted[0].error.code, "cancelled");
 }

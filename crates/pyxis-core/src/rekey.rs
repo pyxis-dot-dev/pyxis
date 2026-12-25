@@ -34,6 +34,10 @@ pub enum RekeyError {
     /// A degraded container is read-only; rekey is refused until it is
     /// recovered.
     UncertainState,
+    /// Another program replaced `vault.pxc` while it was being re-encrypted
+    /// (see `container/guard.rs`). Its version was left in place; nothing
+    /// was rekeyed.
+    ChangedOnDisk,
     /// Only from tests: "the power went out here" (no cleanup runs).
     #[cfg(test)]
     SimulatedCrash,
@@ -53,6 +57,10 @@ impl fmt::Display for RekeyError {
             RekeyError::UncertainState => write!(
                 f,
                 "this container's two superblock copies do not both check out; changing it is refused until the vault is recovered"
+            ),
+            RekeyError::ChangedOnDisk => write!(
+                f,
+                "another program replaced the vault's files during the rekey; the vault was not rekeyed"
             ),
             #[cfg(test)]
             RekeyError::SimulatedCrash => write!(f, "simulated crash"),
@@ -74,6 +82,7 @@ impl From<StoreError> for RekeyError {
             StoreError::Io(e) => RekeyError::Io(e),
             StoreError::Vault(e) => RekeyError::Vault(e),
             StoreError::Busy => RekeyError::Busy,
+            StoreError::HeaderChanged => RekeyError::ChangedOnDisk,
         }
     }
 }

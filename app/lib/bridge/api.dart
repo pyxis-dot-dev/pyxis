@@ -286,6 +286,12 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required int targetWidthPx,
   });
 
+  /// Keeps the version of the vault that is open here as a new vault next
+  /// to this one (or in a picked folder: `choose_place`, computers only),
+  /// after another program replaced the vault's files. Returns the new
+  /// folder, `None` when the folder picker was cancelled.
+  Future<String?> saveOpenVersion({required bool choosePlace});
+
   Future<FfiSettingsView> saveSettings({required FfiSettingsInput settings});
 
   Future<FfiEntryInfo> saveTextFile({

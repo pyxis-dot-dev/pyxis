@@ -333,7 +333,7 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 | **Phase 2 — Complete Media, Search & Privacy** | In-Vault Audio Player (mini-player + `pyxis://`) · Desktop right-click context menus · Full-text search across notes/Markdown · Pure-Rust EXIF/GPS privacy scrubber · Encrypted duplicate finder | ✅ Completed |
 | **Phase 3 — Cryptographic Superpowers** | Printable 256-bit Recovery Key (Header v3 Slot `2` + Law 15) · Optional Keyfile 2FA · Master-key `mlock`/`VirtualLock` + 30 s auto-clearing clipboard | ✅ Completed |
 | **Phase 4 — Resilience & Workflow** | One-Click Verified Encrypted Backup · Multi-step Session Undo/Redo (`Ctrl+Z`/`Ctrl+Shift+Z`) · Drag-to-Move onto folders & sidebar · Opt-in Strip EXIF on Import | ⬜ Planned |
-| **Phase 5 — Cloud-Friendly Sync** | Cloud-Friendly Sharded Container (`shards/` for Google Drive / OneDrive / Nextcloud / iCloud) · Sync-Conflict Vault Merger | ⬜ Planned |
+| **Phase 5 — Cloud-Friendly Sync** | Cloud-Friendly Sharded Container (`shards/` for Google Drive / OneDrive / Nextcloud / iCloud) · Sync-Conflict Vault Merger | 🚧 Started (swap guard) |
 | **Phase 6 — Moonshots** | Android Direct-to-Vault Camera & Voice Memo Capture (zero `/DCIM`/MediaStore leak) · Post-Quantum Hybrid Sharing (Header v3 Slot `3`, ML-KEM-768 + X25519) | ⬜ Planned |
 
 #### Phase 3 — Cryptographic Superpowers ✅
@@ -389,8 +389,11 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   - Settings toggle to automatically run the pure-Rust EXIF scrubber (`exif.rs`) on imported
     JPEG/PNG/WebP photos before encrypting them into `vault.pxc`.
 
-#### Phase 5 — Cloud-Friendly Sync ⬜
+#### Phase 5 — Cloud-Friendly Sync 🚧
 
+- ✅ **Swap guard:** every save first checks that `vault.pxc` on the disk is still the version that is
+  open. If a sync app replaced it, the save is refused instead of being lost, and the open version can
+  be kept as a separate vault.
 - ⬜ **Cloud-Friendly Sharded Container (Google Drive / OneDrive / Nextcloud / iCloud friendly):**
   - Keep Pyxis **100% offline** (zero `INTERNET` permission on Android; users sync the vault folder
     with Google Drive for Desktop, rclone, FolderSync, Nextcloud, or Syncthing).
@@ -475,7 +478,10 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   key stays the same). Run `rekey` to replace the master key for future commits; snapshots copied
   before the rekey remain readable under the old header and password.
 - **Concurrent access:** `.pyxis.lock` prevents two local writers; do not mutate the same synced
-  vault concurrently from two machines.
+  vault concurrently from two machines. If a sync app replaces `vault.pxc` while it is open, Pyxis
+  refuses to save and offers to keep the open version as a copy. A replacement in the instant after
+  the last check is only noticed at the next change. Not tested with real sync clients, on Windows,
+  or on Android.
 - **Minimum password length is 8 characters** (no strength meter or dictionary check). Existing
   vaults with shorter passwords still open.
 - **"Delete originals" is best effort** on SSDs, CoW/journaling filesystems, snapshots, backups,

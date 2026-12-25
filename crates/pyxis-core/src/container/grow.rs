@@ -497,6 +497,7 @@ impl Container {
         let params = self.params.clone();
         let page_size = self.params.page_size;
         let file = &mut self.file;
+        let (path, mark) = (&self.path, &self.mark);
         let writeback = &mut self.writeback;
         let progress = self.grow_progress.as_ref();
         #[cfg(test)]
@@ -528,6 +529,8 @@ impl Container {
             });
             for batch in rx {
                 let SealedBatch { first, n, buf, rs } = batch?;
+                // Another program's larger file may use these pages.
+                super::guard::open_current(path, page_size, mark)?;
                 #[cfg(test)]
                 written_r.extend(rs);
                 #[cfg(not(test))]

@@ -694,6 +694,9 @@ impl AppService {
         let _running = RekeyRunning(self);
         let cancel = self.reset_cancel();
         let _writers_done = rw_write(&self.session_ops);
+        // Letting go of the container below would lose the version open here
+        // if a sync app has replaced the file.
+        session.check_container_file()?;
         guard(&session.thumbs).clear();
         self.stop_video_server();
 
@@ -728,13 +731,13 @@ impl AppService {
         let locked = session.closed.load(Ordering::SeqCst);
         match outcome {
             Err(e @ RekeyError::Vault(VaultError::WrongPasswordOrCorrupted)) => {
-                *guard(&session.lock) = Some(vault_lock);
+                self.resume_session(&session, vault_lock)?;
                 let mut err = AppError::of(e);
                 err.hint = format!("{} Nothing was changed.", err.hint);
                 Err(err)
             }
             Err(RekeyError::Cancelled) => {
-                *guard(&session.lock) = Some(vault_lock);
+                self.resume_session(&session, vault_lock)?;
                 Ok(RekeyResult {
                     cancelled: true,
                     locked,
@@ -767,6 +770,13 @@ impl AppService {
                         cancelled: false,
                         locked,
                     }),
+                    Err(e @ RekeyError::ChangedOnDisk) => {
+                        let mut err = AppError::of(e);
+                        err.hint = "The version that replaced it is open now. Your sync app may \
+                                    have kept the other one as a conflict copy."
+                            .into();
+                        Err(err)
+                    }
                     Err(e) => {
                         let mut err = AppError::of(e);
                         err.message = format!(
@@ -779,6 +789,24 @@ impl AppService {
                 }
             }
         }
+    }
+
+    /// Carries on with `session` after a rekey that changed nothing. Does
+    /// nothing more than give the lock back if the vault was locked meanwhile.
+    fn resume_session(
+        &self,
+        session: &crate::Session,
+        lock: store::VaultLock,
+    ) -> Result<(), AppError> {
+        let opened = if session.closed.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            session.reopen_container(&lock)
+        };
+        *guard(&session.lock) = Some(lock);
+        opened?;
+        self.configure_container(session);
+        Ok(())
     }
 
     /// Handles an OS drag-and-drop event from the shell.

@@ -395,6 +395,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await _loadVaultDetails();
       if (mounted) setState(() => _message = describeRekey(res));
     } catch (e) {
+      // It may have stopped because a sync app replaced the vault's file.
+      await widget.app.refreshVault();
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
       if (mounted) setState(() => _busy = false);

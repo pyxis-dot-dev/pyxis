@@ -2557,4 +2557,8 @@ sealed class PyxisEvent with _$PyxisEvent {
   }) = PyxisEvent_FileDrop;
   const factory PyxisEvent.sharedWaiting({required BigInt count}) =
       PyxisEvent_SharedWaiting;
+
+  /// Another program replaced the open vault's files. Nothing more can be
+  /// saved to it; the open version can be kept as a copy.
+  const factory PyxisEvent.vaultFileReplaced() = PyxisEvent_VaultFileReplaced;
 }

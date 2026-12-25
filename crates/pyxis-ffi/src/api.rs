@@ -649,6 +649,16 @@ impl PyxisHandle {
             .map_err(Into::into)
     }
 
+    /// Keeps the version of the vault that is open here as a new vault next
+    /// to this one (or in a picked folder: `choose_place`, computers only),
+    /// after another program replaced the vault's files. Returns the new
+    /// folder, `None` when the folder picker was cancelled.
+    pub fn save_open_version(&self, choose_place: bool) -> Result<Option<String>, FfiError> {
+        self.service
+            .save_open_version(choose_place)
+            .map_err(Into::into)
+    }
+
     pub fn pick_recover_dest(&self) -> Result<Option<String>, FfiError> {
         self.service.pick_recover_dest().map_err(Into::into)
     }

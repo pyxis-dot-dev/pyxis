@@ -2902,7 +2902,7 @@ fn stream_round_trips_every_boundary_size() {
         assert!(!c.has_open_streams());
         assert_unique_randoms(c.written_randoms());
         drop(c);
-        let c = reopen(&dir, &header, &lock);
+        let mut c = reopen(&dir, &header, &lock);
         for (id, data) in &ids {
             assert_eq!(*c.read(id).unwrap(), *data);
         }
@@ -2959,7 +2959,7 @@ fn open_stream_pages_are_saved_as_free_so_a_crash_frees_them() {
         assert_eq!(*c.read(&other).unwrap(), b"hello");
         // Crash / lock: the container goes away with the stream open.
         drop(c);
-        let c = reopen(&dir, &header, &lock);
+        let mut c = reopen(&dir, &header, &lock);
         assert!(!c.has_open_streams());
         let names: Vec<String> = c.list().into_iter().map(|e| e.name).collect();
         assert!(names.contains(&"other.txt".to_string()));

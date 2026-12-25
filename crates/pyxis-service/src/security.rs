@@ -168,7 +168,7 @@ impl AppService {
                 })?;
             let (new_header, rec_key) =
                 session.with_key(|k| vault::add_recovery_slot(&header, k).map_err(AppError::of))?;
-            session.container_write_updated_header(&new_header)?;
+            session.container_write_updated_header(&header, &new_header)?;
             session.header_rewritten(new_header.to_bytes());
             self.quick_on_password_changed(&session.dir);
             Ok(rec_key.to_formatted())
@@ -191,7 +191,7 @@ impl AppService {
                 })?;
             let new_header = session
                 .with_key(|k| vault::remove_recovery_slot(&header, k).map_err(AppError::of))?;
-            session.container_write_updated_header(&new_header)?;
+            session.container_write_updated_header(&header, &new_header)?;
             session.header_rewritten(new_header.to_bytes());
             self.quick_on_password_changed(&session.dir);
             Ok(())
@@ -241,7 +241,7 @@ impl AppService {
             keep_recovery,
         )
         .map_err(AppError::of)?;
-        store::write_header_atomic(&dir, &new_header).map_err(AppError::of)?;
+        store::replace_header(&dir, &header, &new_header).map_err(AppError::of)?;
         self.quick_on_password_changed(&dir);
         self.remember_vault(&dir);
         self.clear_pending_keyfile();

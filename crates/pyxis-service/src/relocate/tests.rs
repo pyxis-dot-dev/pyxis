@@ -87,6 +87,28 @@ fn refuses_bad_destinations_and_leaves_the_original_alone() {
 }
 
 #[test]
+fn a_version_that_arrives_during_the_move_is_not_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = vault_in(tmp.path(), "Trip");
+    let target = tmp.path().join("t");
+    fs::create_dir(&target).unwrap();
+    let file = src.join(CONTAINER_FILE);
+    let mut newer = fs::read(&file).unwrap();
+    newer[0] ^= 1;
+    fs::write(src.join("arriving"), &newer).unwrap();
+    // vault.pxc is copied first; it is replaced while the rest is.
+    let e = move_vault(&src, &target, &no_limit, &mut |done, total| {
+        if done == total {
+            fs::rename(src.join("arriving"), &file).unwrap();
+        }
+    })
+    .unwrap_err();
+    assert_eq!(e.code, "vault-changed");
+    assert_eq!(fs::read(&file).unwrap(), newer);
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
 fn a_leftover_temp_folder_is_cleared_only_if_it_is_ours() {
     let tmp = tempfile::tempdir().unwrap();
     let src = vault_in(tmp.path(), "Trip");

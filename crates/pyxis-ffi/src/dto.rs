@@ -109,6 +109,9 @@ pub enum PyxisEvent {
     SharedWaiting {
         count: u64,
     },
+    /// Another program replaced the open vault's files. Nothing more can be
+    /// saved to it; the open version can be kept as a copy.
+    VaultFileReplaced,
 }
 
 #[derive(Debug, Clone)]

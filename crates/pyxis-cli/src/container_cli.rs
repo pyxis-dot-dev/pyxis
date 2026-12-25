@@ -436,6 +436,13 @@ vault's own files (nothing was done)"
             .into());
         }
         println!("Added {name} as {}", store::to_hex(&id));
+        // The vault must still be the one the file went into.
+        if let Err(e) = c.check_file() {
+            return Err(format!(
+                "the original was NOT deleted, because the vault could not be confirmed: {e}"
+            )
+            .into());
+        }
         let options = wipe::WipeOptions {
             expected: Some(stamp),
             allow_hard_links: false,

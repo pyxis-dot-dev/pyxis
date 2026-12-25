@@ -419,8 +419,15 @@ fn error_text(e: &(dyn Error + 'static)) -> String {
         ),
         None => format!("Error: {}\n", x.message),
     };
-    if !x.hint.is_empty() {
-        out.push_str(&format!("What to do: {}\n", x.hint));
+    let hint = match x.problem {
+        // The shared advice (lock, unlock, save a copy) is about the app.
+        problem::Problem::VaultFileReplaced | problem::Problem::VaultChanged => {
+            "Run the command again. It then works on the new version."
+        }
+        _ => x.hint.as_str(),
+    };
+    if !hint.is_empty() {
+        out.push_str(&format!("What to do: {hint}\n"));
     }
     // The details, unless they only repeat the message.
     let same = x.detail.trim_end_matches('.').to_lowercase()
@@ -737,8 +744,7 @@ fn change_password(pw: &mut Passwords, dir: &Path, strength: Option<Strength>) -
         strength.map(Strength::params),
     )?;
 
-    // Replaced safely (temp file + rename); see store::write_header_atomic.
-    store::write_header_atomic(dir, &new_header)?;
+    store::replace_header(dir, &header, &new_header)?;
     println!(
         "Password changed. The vault now opens with the new password. \
          (Only the small header file was rewritten; no files were re-encrypted.)"
@@ -835,7 +841,7 @@ fn generate_keyfile_cmd(output: &Path) -> CliResult {
 fn recovery_create(pw: &mut Passwords, dir: &Path) -> CliResult {
     let unlocked = unlock_vault(pw, dir)?;
     let (new_header, rec_key) = vault::add_recovery_slot(&unlocked.header, &unlocked.key)?;
-    store::write_header_atomic(dir, &new_header)?;
+    store::replace_header(dir, &unlocked.header, &new_header)?;
     let formatted = rec_key.to_formatted();
     println!("{}", *formatted);
     eprintln!(
@@ -853,7 +859,7 @@ fn recovery_remove(pw: &mut Passwords, dir: &Path) -> CliResult {
         return Ok(());
     }
     let new_header = vault::remove_recovery_slot(&unlocked.header, &unlocked.key)?;
-    store::write_header_atomic(dir, &new_header)?;
+    store::replace_header(dir, &unlocked.header, &new_header)?;
     println!(
         "Recovery key removed from vault.pxh. Run `pyxis rekey {}` if an older header copy may exist.",
         dir.display()
@@ -876,7 +882,7 @@ fn recovery_unlock(pw: &mut Passwords, dir: &Path, keep_recovery: bool) -> CliRe
         None,
         keep_recovery,
     )?;
-    store::write_header_atomic(dir, &new_header)?;
+    store::replace_header(dir, &header, &new_header)?;
     println!(
         "Password reset using recovery key. Recovery key is now {}.",
         if keep_recovery {

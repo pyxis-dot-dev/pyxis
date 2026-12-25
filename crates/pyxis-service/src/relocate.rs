@@ -10,7 +10,8 @@
 //! 2. copy into `<destination>/.pyxis-moving-<name>/`: `vault.pxc` first,
 //!    the quick-unlock files, `vault.pxh` last; each through
 //!    `<file>.pxtmp` + fsync + rename, then compared with the original;
-//! 3. check the copied header parses, rename the folder to `<name>`;
+//! 3. check the copied header parses and that nobody (a sync app) replaced
+//!    an original meanwhile, rename the folder to `<name>`;
 //! 4. delete the old files (header first, so a half-deleted old folder is
 //!    never mistaken for a vault), then the old folder if it is empty.
 //!
@@ -26,6 +27,7 @@ use crate::errors::AppError;
 use pyxis_core::problem::Problem;
 use pyxis_core::quick::{QUICK_FILE, QUICK_STATE_FILE};
 use pyxis_core::store::{self, CONTAINER_FILE, HEADER_FILE, LOCK_FILE};
+use pyxis_core::wipe::FileStamp;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -103,10 +105,14 @@ pub fn move_vault(
         .into_iter()
         .filter(|f| src.join(f).is_file())
         .collect();
-    let mut total = 0u64;
-    for f in &files {
-        total += fs::metadata(src.join(f)).map_err(AppError::of)?.len();
-    }
+    let stamps = || -> io::Result<Vec<FileStamp>> {
+        files
+            .iter()
+            .map(|f| Ok(FileStamp::of(&fs::metadata(src.join(f))?)))
+            .collect()
+    };
+    let before = stamps().map_err(AppError::of)?;
+    let total: u64 = before.iter().map(|s| s.len).sum();
     if free(parent).is_some_and(|room| room < total.saturating_add(FREE_MARGIN)) {
         return Err(err(Problem::DiskFull, "Not enough free space there."));
     }
@@ -121,6 +127,12 @@ pub fn move_vault(
         }
         sync_dir(&temp);
         store::read_header(&temp).map_err(AppError::of)?;
+        if stamps().map_err(AppError::of)? != before {
+            return Err(err(
+                Problem::VaultChanged,
+                "Another program changed the vault while it was being copied. Nothing was moved.",
+            ));
+        }
         fs::rename(&temp, &dest).map_err(AppError::of)?;
         sync_dir(parent);
         Ok::<(), AppError>(())

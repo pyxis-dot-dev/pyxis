@@ -731,6 +731,17 @@ class FakePyxisBackend implements PyxisBackend {
     partial: const [],
   );
 
+  /// What [saveOpenVersion] answers, and what it was asked.
+  Future<String?> Function()? saveOpenVersionOverride;
+  final List<bool> saveOpenVersionCalls = [];
+
+  @override
+  Future<String?> saveOpenVersion({required bool choosePlace}) async {
+    saveOpenVersionCalls.add(choosePlace);
+    final answer = saveOpenVersionOverride;
+    return answer != null ? answer() : '/tmp/Test Vault (my version)';
+  }
+
   @override
   Future<String?> pickRecoverDest() async => '/tmp/recovered';
 

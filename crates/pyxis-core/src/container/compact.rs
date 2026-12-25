@@ -315,7 +315,13 @@ impl Container {
             return Err(ContainerError::SimulatedCrash);
         }
 
-        let new_len = expected_file_len(self.params.page_size, target_pages);
+        self.cut_to_page_count()
+    }
+
+    /// Drops what lies behind the last page of the committed container.
+    pub(super) fn cut_to_page_count(&mut self) -> Result<(), ContainerError> {
+        self.check_file()?;
+        let new_len = expected_file_len(self.params.page_size, self.params.page_count);
         self.file.set_len(new_len)?;
         self.file.sync_all()?;
         Ok(())

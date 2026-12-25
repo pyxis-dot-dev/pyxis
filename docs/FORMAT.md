@@ -245,6 +245,11 @@ Readers return exactly the logical size. Padding inside a page is never returned
 ### 6.1 Atomic writes
 Writes to standalone files use `.pxtmp` temporary files, fsync, and atomic rename.
 
+`vault.pxc` is written in place, so a writer must notice when another program replaces the file under
+it. Every superblock write has a fresh `R` (§4.1), so the two slots' `R`s name one commit. Before each
+change, a writer opens `vault.pxc` by its path again and refuses to go on unless both `R`s are the ones
+it last read or wrote. It checks again just before and just after it writes the superblock.
+
 ### 6.2 Capacity growth and compaction
 Live reserved capacity is the authenticated superblock's `page_count`. Growth snaps to a fixed
 page-count ladder (starting at 8, with ~25% steps: 8, 10, 12, 16, 20, 24, 32, ...).

@@ -357,8 +357,8 @@ impl Inspector {
 
     fn inspect_slots(&mut self) -> [Result<SuperParsed, ContainerError>; 2] {
         let p = &self.header_params;
-        let s0 = Container::try_open_slot(&mut self.file, &self.key, p, 0);
-        let s1 = Container::try_open_slot(&mut self.file, &self.key, p, 1);
+        let s0 = Container::try_open_slot(&self.file, &self.key, p, 0);
+        let s1 = Container::try_open_slot(&self.file, &self.key, p, 1);
         [s0, s1]
     }
 

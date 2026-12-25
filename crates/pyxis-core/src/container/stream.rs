@@ -290,6 +290,7 @@ impl Container {
         let n_index =
             pages_for_bytes(index_room(self.params.page_size) as u32, index_bytes as u64)?;
         self.ensure_capacity(lock, n_index.saturating_add(1), n_index, 0)?;
+        self.check_file()?;
 
         let page = alloc_pages(&mut self.free, self.params.page_count, 1, &self.pinned)?[0];
         let stream = self.stream_mut(sid)?;
