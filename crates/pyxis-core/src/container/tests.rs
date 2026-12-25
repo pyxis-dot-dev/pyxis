@@ -1620,7 +1620,7 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
 
     // Unknown optional fields and sections (from a newer Pyxis) are skipped.
     let blob = v3_blob_with_extras(&c, Some((0x0042, b"future")), Some((0x0077, b"x")));
-    let decoded = decode_index(&params, generation, &[0u8; 16], &blob).unwrap();
+    let decoded = decode_index(&params, generation, &[], &blob).unwrap();
     assert_eq!(decoded.entries.len(), 2);
     for (a, b) in decoded.entries.iter().zip(&c.index.entries) {
         assert_eq!((a.id, &a.name, a.size), (b.id, &b.name, b.size));
@@ -1634,7 +1634,7 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     ] {
         let blob = v3_blob_with_extras(&c, entry, section);
         assert!(matches!(
-            decode_index(&params, generation, &[0u8; 16], &blob),
+            decode_index(&params, generation, &[], &blob),
             Err(ContainerError::UnsupportedFormat("index"))
         ));
     }
@@ -1643,12 +1643,12 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     let mut blob = ours.clone();
     blob[4] = INDEX_VERSION + 1;
     assert!(matches!(
-        decode_index(&params, generation, &[0u8; 16], &blob),
+        decode_index(&params, generation, &[], &blob),
         Err(ContainerError::UnsupportedFormat("index"))
     ));
     blob[4] = 0;
     assert!(matches!(
-        decode_index(&params, generation, &[0u8; 16], &blob),
+        decode_index(&params, generation, &[], &blob),
         Err(ContainerError::Damaged(_))
     ));
 
@@ -1657,7 +1657,7 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     let rec_len_at = 4 + 1 + 16 + 8 + 4;
     blob[rec_len_at..rec_len_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
-        decode_index(&params, generation, &[0u8; 16], &blob),
+        decode_index(&params, generation, &[], &blob),
         Err(ContainerError::Damaged(_))
     ));
 }

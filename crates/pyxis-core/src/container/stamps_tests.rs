@@ -88,6 +88,10 @@ fn assert_same_stamps(a: &Stamps, b: &Stamps) {
     assert!(a.entries == b.entries, "entry stamps differ");
 }
 
+fn index_page(instance: [u8; 16]) -> [PageRef; 1] {
+    [PageRef { index: 0, instance }]
+}
+
 fn without_stamps(c: &mut Container, lock: &VaultLock) {
     c.rewrite_as_old_version_for_test(lock, INDEX_VERSION)
         .unwrap();
@@ -551,7 +555,7 @@ fn sample_index() -> LogicalIndex {
     tags.add(&[[1; 16], [3; 16]], "beach").unwrap();
     tags.add(&[[1; 16]], "2026").unwrap();
     let entries = vec![entry(1, "one"), entry(2, "two"), entry(3, "three")];
-    let stamps = Stamps::baseline(&[9; 16], &entries, &tags);
+    let stamps = Stamps::baseline(&index_page([9; 16]), &entries, &tags);
     let before = LogicalIndex::new(INDEX_VERSION, entries.clone(), tags.clone(), stamps);
     let mut entries = entries;
     entries[1].name = "zwei".to_owned();
@@ -591,7 +595,7 @@ fn the_section_is_laid_out_as_documented() {
     };
     renamed.saved_at = 0x0102;
 
-    let (none, first) = ([0; 8], [0, 0, 1, 0, 0, 0]);
+    let (none, first) = ([0; 8], [0, 0, 0, 0, 1, 0, 0, 0]);
     let want: [&[u8]; 24] = [
         &[1],
         &[2, 0, 0, 0],
@@ -612,7 +616,7 @@ fn the_section_is_laid_out_as_documented() {
         // renamed to "zwei"
         &[2, 1, 0, 0, 0, 0, 0, 0],
         &first,
-        &[1, 0, 5, 0, 0, 0],
+        &[1, 0, 0, 0, 5, 0, 0, 0],
         &[0],
         // "three", with one tag
         &none,
@@ -628,7 +632,7 @@ fn the_section_is_laid_out_as_documented() {
     assert_eq!(INDEX_SECTION_STAMPS, 2);
     assert!(doc.contains("### 4.4 Change stamps (index section `2`, optional)"));
     assert!(doc.contains("section format 1 (u8)"));
-    assert!(doc.contains("At most 4,096 writers are kept"));
+    assert!(doc.contains("At most 100,000 writers are kept"));
 }
 
 #[test]
@@ -788,6 +792,29 @@ fn a_full_vault_gives_up_its_stamps_and_not_the_change() {
     assert_same_stamps(&open(&dir).1.index.stamps, &live);
 }
 
+/// A save without stamps forgets what this copy has seen. If the writer went
+/// on after it, its next stamp would claim all it had stamped before, and a
+/// merge would take those versions, which another copy still has, for
+/// replaced.
+#[test]
+fn a_save_without_stamps_ends_the_writer() {
+    let scratch = Scratch::new();
+    let (lock, mut c) = create(&scratch.vault(), 8);
+    let before = c.writer.next().writer;
+    let ids: Vec<_> = (0..5)
+        .map(|i| {
+            let name = format!("{i}{}", "n".repeat(99));
+            c.add(&lock, &name, b"x").unwrap()
+        })
+        .collect();
+    assert!(c.index.stamps.writers[0].baseline);
+    for id in &ids[2..] {
+        c.delete(&lock, id).unwrap();
+    }
+    assert!(!c.index.stamps.writers.last().unwrap().baseline);
+    assert_eq!(last_seen(&c.index.stamps, &before), None);
+}
+
 /// Importing and extracting give up the stamps as adding one file does.
 #[test]
 fn a_full_vault_takes_as_many_files_whichever_way_they_come() {
@@ -940,7 +967,7 @@ fn an_index_at_the_size_limit_is_saved_without_stamps() {
             thumb_pages: Vec::new(),
         })
         .collect();
-    let stamps = Stamps::baseline(&[1; 16], &entries, &Tags::new());
+    let stamps = Stamps::baseline(&index_page([1; 16]), &entries, &Tags::new());
     let params = ContainerParams {
         vault_id: [0; 16],
         page_size: 1 << 20,
@@ -954,7 +981,7 @@ fn an_index_at_the_size_limit_is_saved_without_stamps() {
 
     let blob = encode_index(&params, 7, &index).unwrap();
     assert_eq!(blob.len(), size.plain);
-    let read = decode_index(&params, 7, &[5; 16], &blob).unwrap();
+    let read = decode_index(&params, 7, &index_page([5; 16]), &blob).unwrap();
     assert_eq!(read.stamps.writers[0].id, [5; 16]);
 }
 
@@ -972,8 +999,8 @@ fn only_writers_without_a_change_in_the_vault_are_forgotten() {
         name: dot(name),
         tags: vec![dot(tag)],
     };
-    stamps.entries = vec![stamp(0, 1, 2), stamp(9, 9, 6000)];
-    stamps.writers = (0..6001)
+    stamps.entries = vec![stamp(0, 1, 2), stamp(9, 9, 102_000)];
+    stamps.writers = (0..102_001)
         .map(|n| SeenWriter {
             id: dot(n).writer,
             baseline: n == 5,
@@ -982,10 +1009,10 @@ fn only_writers_without_a_change_in_the_vault_are_forgotten() {
         .collect();
     let all = stamps.writers.clone();
     stamps.forget_old_writers();
-    // 4096 idle ones stay, the newest, and the five that are still needed.
-    assert_eq!(stamps.writers.len(), 4096 + 5);
+    // 100,000 idle ones stay, the newest, and the five that are still needed.
+    assert_eq!(stamps.writers.len(), 100_000 + 5);
     let mut kept: Vec<_> = [0, 1, 2, 9].map(|n: usize| all[n].clone()).into();
-    kept.extend_from_slice(&all[6000 - 4096..]);
+    kept.extend_from_slice(&all[2_000..]);
     assert_eq!(stamps.writers, kept);
     let again = stamps.clone();
     stamps.forget_old_writers();
@@ -1059,28 +1086,36 @@ fn an_emptied_vault_remembers_its_deletes_through_a_rekey() {
 }
 
 #[test]
-fn a_writer_too_many_is_known_before_the_change_is_made() {
+fn the_room_for_a_new_writer_is_known_before_the_change_is_made() {
     let mut index = sample_index();
-    let writer = Writer::new();
-    let len = |index: &LogicalIndex| {
+    let mut writer = Writer::new();
+    for _ in 0..3 {
         let (entries, tags) = (&index.entries, &index.tags);
-        index.stamps.len_after_change_by(&writer, entries, tags)
-    };
-    let more = (0..65_534 - index.stamps.writers.len()).map(|n| SeenWriter {
-        id: u128::to_le_bytes(1_000_000 + n as u128),
-        baseline: false,
-        last: 1,
-    });
-    index.stamps.writers.extend(more);
-    assert!(len(&index).is_some());
-    let one_more = SeenWriter {
-        id: [0xaa; 16],
-        baseline: false,
-        last: 1,
-    };
-    index.stamps.writers.push(one_more);
-    assert!(len(&index).is_none());
-    let dot = writer.next();
-    let after = Stamps::after_change(&index, &index.entries[1..], &index.tags, dot);
-    assert!(after.encode(&index.entries[1..], &index.tags).is_none());
+        let expected = index.stamps.len_after_change_by(&writer, entries, tags);
+        index.stamps.saw(writer.next());
+        let len = index.stamps.encode(entries, tags).map(|s| s.len());
+        assert!(len.is_some() && len == expected);
+        // The first change of the next writer needs room, its second none.
+        if writer.next().count == 1 {
+            writer = writer.after_saving(&index.stamps);
+        } else {
+            writer = Writer::new();
+        }
+    }
+}
+
+/// Everyone can read the `R` of a superblock. Named after it, a vault from
+/// someone else could claim to have seen all the files of this one, and to
+/// have deleted them.
+#[test]
+fn the_name_of_a_baseline_cannot_be_read_without_the_key() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (lock, mut c) = create(&dir, 64);
+    c.add(&lock, "a", b"a").unwrap();
+    without_stamps(&mut c, &lock);
+    let name = c.index.stamps.writers[0].id;
+    let raw = fs::read(dir.join(CONTAINER_FILE)).unwrap();
+    assert_ne!(name, [0; 16]);
+    assert!(!raw.windows(16).any(|bytes| bytes == name));
 }

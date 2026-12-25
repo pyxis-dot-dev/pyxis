@@ -235,7 +235,8 @@ that one copy lacks was deleted there or never arrived. So each change has a sta
 * **Count** goes up by one with each commit that changes something, from 1. All that a commit changes
   has the same stamp.
 * After a commit that failed, a new writer takes over. The failed one may be on the disk all the same
-  and get to another device, and this copy must not claim to have seen it.
+  and get to another device, and this copy must not claim to have seen it. A new writer also takes
+  over after a save without this section, so that no stamp is given out twice.
 * A copy that lists a writer with last count *n* has **seen** all its changes up to *n*. A stamp that
   a copy has seen but no entry there holds was replaced or deleted.
 
@@ -245,7 +246,7 @@ writer count (u32) ‖ per writer:  id (16) ‖ baseline (u8: 0 or 1) ‖ last c
 entry count (u32)  ‖ per entry, in index order:
     content saved at (i64, seconds since 1970, 0 if unknown)
     content stamp ‖ name stamp ‖ tag count (u8) ‖ one stamp per tag, in the order of the tags table
-stamp = writer number (u16, its place in the list above, from 0) ‖ count (u32)
+stamp = writer number (u32, its place in the list above, from 0) ‖ count (u32)
 ```
 
 The saved time is for people to read: it never decides what a merge keeps. A new thumbnail, growing
@@ -255,11 +256,12 @@ and compacting are not changes. A rekey and a complete `recover` copy keep the s
 would be too large with it (16 MiB, or more index pages than the superblock can list), or if the vault
 is full, cannot grow, and has room for the change only without it. A section that is damaged,
 does not fit the entries, or has another format number counts as missing too; the vault stays
-readable. All entries then get the stamp `(R, 1)`, where `R` is the first 16 bytes of the superblock
-the index was read from (§4.1), and that one writer is marked as a **baseline**. Two devices that start
-from the same commit arrive at the same stamps that way.
+readable. All entries then get the stamp `(B, 1)`, where `B` is the instance of the first page of the
+index they were read from (§4.1), and that one writer is marked as a **baseline**. Two devices that start
+from the same commit arrive at the same stamps that way. The instance is random and stands only in the
+encrypted superblock, so nobody without the key can make a vault that claims to share this history.
 
-**Forgetting.** At most 4,096 writers are kept that no stamp in the index names; beyond that, those
+**Forgetting.** At most 100,000 writers are kept that no stamp in the index names; beyond that, those
 that changed something longest ago are dropped. A file they deleted then looks new if a very old copy
 is merged: it can come back, but nothing is lost.
 

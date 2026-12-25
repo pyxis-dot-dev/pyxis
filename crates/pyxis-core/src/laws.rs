@@ -1084,8 +1084,8 @@ proptest! {
         sb.extend_from_slice(&generation.to_le_bytes());
         sb.extend_from_slice(&count.to_le_bytes());
         sb.extend_from_slice(&tail);
-        let _ = container::decode_superblock(&params, [0; 16], &sb);
-        let _ = container::decode_superblock(&params, [0; 16], &tail);
+        let _ = container::decode_superblock(&params, &sb);
+        let _ = container::decode_superblock(&params, &tail);
         for version in [1u8, 2, 3] {
             let mut ix = b"PXCI".to_vec();
             ix.push(version);
@@ -1093,9 +1093,9 @@ proptest! {
             ix.extend_from_slice(&generation.to_le_bytes());
             ix.extend_from_slice(&count.to_le_bytes());
             ix.extend_from_slice(&tail);
-            let _ = container::decode_index(&params, generation, &[0; 16], &ix);
+            let _ = container::decode_index(&params, generation, &[], &ix);
         }
-        let _ = container::decode_index(&params, generation, &[0; 16], &tail);
+        let _ = container::decode_index(&params, generation, &[], &tail);
         let _ = Tags::decode_plain(&tail);
     }
 

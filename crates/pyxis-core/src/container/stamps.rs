@@ -15,8 +15,10 @@
 //!
 //! **Baselines.** An index without stamps (from an older Pyxis, which also
 //! drops them when it saves) gets one stamp for everything in it, named after
-//! the commit it was read from (the superblock's `R`). Two devices that start
-//! from the same commit so agree on it without talking to each other.
+//! the commit it was read from. Two devices that start from the same commit so
+//! agree on it without talking to each other. The name is the random instance
+//! of the first index page: nobody can read it without the key, so nobody
+//! else can make a vault that claims to know this one's files.
 //!
 //! **Forgetting.** Only a writer with no change left in the vault can be
 //! forgotten ([`Stamps::forget_old_writers`]). Its deleted files then look
@@ -25,7 +27,7 @@
 //! The stamps are one optional index section, kept or dropped as a whole.
 //! See `docs/FORMAT.md` §4.4.
 
-use super::{IndexEntry, IndexReader, LogicalIndex};
+use super::{IndexEntry, IndexReader, LogicalIndex, PageRef};
 use crate::tags::{MAX_TAGS_PER_ENTRY, Tags};
 use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
 use std::collections::{HashMap, HashSet};
@@ -35,15 +37,14 @@ use zeroize::Zeroizing;
 /// First byte of the section. A reader that finds another number ignores the
 /// whole section.
 const FORMAT: u8 = 1;
-/// Writers are numbered with a u16 in the section.
-const MAX_WRITERS: usize = u16::MAX as usize;
-/// Writers kept although none of their changes is still in the vault. At ten
-/// sessions with changes a day this is more than a year.
-const MAX_IDLE_WRITERS: usize = 4096;
+/// Writers kept although none of their changes is still in the vault. A
+/// session with changes is one, and so is every file that a merge joined from
+/// two copies of it.
+const MAX_IDLE_WRITERS: usize = 100_000;
 
 const WRITER_LEN: usize = 16 + 1 + 4;
 /// An entry without tags: saved time, content and name stamps, tag count.
-pub(crate) const ENTRY_LEN: usize = 8 + 2 * (2 + 4) + 1;
+pub(crate) const ENTRY_LEN: usize = 8 + 2 * (4 + 4) + 1;
 
 pub(crate) type WriterId = [u8; 16];
 
@@ -68,7 +69,7 @@ pub(crate) struct SeenWriter {
 pub(crate) struct EntryStamp {
     /// When the content was saved, in seconds since 1970 by the clock of the
     /// device that saved it (0: unknown). For people to read; a merge never
-    /// decides by it.
+    /// drops a version because of it.
     pub(crate) saved_at: i64,
     pub(crate) content: Dot,
     pub(crate) name: Dot,
@@ -90,6 +91,8 @@ pub(crate) struct Stamps {
 /// all the same, and another device may get that version. A writer that went
 /// on counting would claim that this copy has seen the failed change, and a
 /// merge would drop it. So a new writer takes over ([`Container::commit`]).
+/// The same goes for a save without stamps: this copy no longer says which
+/// changes it has seen, and one more by the same writer would claim them all.
 ///
 /// [`Container::commit`]: super::Container::commit
 pub(crate) struct Writer {
@@ -135,16 +138,17 @@ fn now() -> i64 {
 }
 
 impl Stamps {
-    /// The stamps of an index that was saved without any, in the commit
-    /// whose superblock starts with `commit`.
-    pub(crate) fn baseline(commit: &WriterId, entries: &[IndexEntry], tags: &Tags) -> Stamps {
+    /// The stamps of an index that was saved without any, on `index_pages`.
+    pub(crate) fn baseline(index_pages: &[PageRef], entries: &[IndexEntry], tags: &Tags) -> Stamps {
+        // Each page gets a new random instance whenever it is written.
+        let id = index_pages.first().map_or([0; 16], |page| page.instance);
         let dot = Dot {
-            writer: *commit,
+            writer: id,
             count: 1,
         };
         Stamps {
             writers: vec![SeenWriter {
-                id: *commit,
+                id,
                 baseline: true,
                 last: 1,
             }],
@@ -207,21 +211,24 @@ impl Stamps {
             }
             stamps.push(stamp);
         }
-        changed |= kept != old.entries.len();
-
-        let mut writers = old.stamps.writers.clone();
-        if changed {
-            writers.retain(|w| w.id != dot.writer);
-            writers.push(SeenWriter {
-                id: dot.writer,
-                baseline: false,
-                last: dot.count,
-            });
-        }
-        Stamps {
-            writers,
+        let mut next = Stamps {
+            writers: old.stamps.writers.clone(),
             entries: stamps,
+        };
+        if changed || kept != old.entries.len() {
+            next.saw(dot);
         }
+        next
+    }
+
+    /// The change `dot` is part of this copy's history now.
+    pub(crate) fn saw(&mut self, dot: Dot) {
+        self.writers.retain(|w| w.id != dot.writer);
+        self.writers.push(SeenWriter {
+            id: dot.writer,
+            baseline: false,
+            last: dot.count,
+        });
     }
 
     /// No change was ever saved into this vault.
@@ -255,32 +262,27 @@ impl Stamps {
     }
 
     /// The length of the section once `writer` has made another change, as
-    /// long as it adds and changes no entries. `None` if there will be none.
+    /// long as it adds and changes no entries. `None` if there is none.
     pub(crate) fn len_after_change_by(
         &self,
         writer: &Writer,
         entries: &[IndexEntry],
         tags: &Tags,
     ) -> Option<usize> {
-        let section = self.encode(entries, tags)?;
-        if self.writers.iter().any(|w| w.id == writer.id) {
-            Some(section.len())
-        } else {
-            (self.writers.len() < MAX_WRITERS).then_some(section.len() + WRITER_LEN)
-        }
+        let is_known = self.writers.iter().any(|w| w.id == writer.id);
+        let len = self.encode(entries, tags)?.len();
+        Some(len + if is_known { 0 } else { WRITER_LEN })
     }
 
     /// The section, with the entries' stamps in the order of `entries`.
-    /// `None` if they cannot be written: too many writers for the format.
+    /// `None` if they do not belong together.
     pub(crate) fn encode(&self, entries: &[IndexEntry], tags: &Tags) -> Option<Zeroizing<Vec<u8>>> {
-        if self.writers.len() > MAX_WRITERS || self.entries.len() != entries.len() {
+        if self.entries.len() != entries.len() {
             return None;
         }
-        let number: HashMap<&WriterId, u16> = self
-            .writers
-            .iter()
-            .enumerate()
-            .map(|(n, w)| (&w.id, n as u16))
+        let number: HashMap<&WriterId, u32> = (self.writers.iter())
+            .zip(0..)
+            .map(|(w, n)| (&w.id, n))
             .collect();
         let put = |out: &mut Vec<u8>, dot: &Dot| -> Option<()> {
             out.extend_from_slice(&number.get(&dot.writer)?.to_le_bytes());
@@ -323,7 +325,7 @@ impl Stamps {
             return None;
         }
         let count = r.u32().ok()? as usize;
-        if count > MAX_WRITERS {
+        if count > section.len() / WRITER_LEN {
             return None;
         }
         let mut writers = Vec::with_capacity(count);
@@ -342,7 +344,7 @@ impl Stamps {
             writers.push(SeenWriter { id, baseline, last });
         }
         let dot = |r: &mut IndexReader<'_>| -> Option<Dot> {
-            let writer: &SeenWriter = writers.get(usize::from(r.u16().ok()?))?;
+            let writer: &SeenWriter = writers.get(r.u32().ok()? as usize)?;
             let count = r.u32().ok()?;
             (1..=writer.last).contains(&count).then_some(Dot {
                 writer: writer.id,

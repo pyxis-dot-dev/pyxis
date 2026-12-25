@@ -111,7 +111,7 @@ pub fn page_count_for_contents(
         });
     }
     // As long as the stamps of files that were added one after the other.
-    let stamps = Stamps::baseline(&[0u8; 16], &preview, tags);
+    let stamps = Stamps::baseline(&[], &preview, tags);
     let params = ContainerParams {
         vault_id: [0u8; vault::ID_LEN],
         page_size,

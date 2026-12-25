@@ -943,10 +943,8 @@ fn encode_superblock(
     padded(payload, &body)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SuperParsed {
-    /// The `R` this slot was sealed with. No other superblock has it.
-    pub(crate) commit: [u8; FILE_RANDOM_LEN],
     pub(crate) generation: u64,
     pub(crate) other_gen: u64,
     pub(crate) page_count: u32,
@@ -954,20 +952,8 @@ pub(crate) struct SuperParsed {
     pub(crate) free: Vec<u8>,
 }
 
-impl SuperParsed {
-    /// The two slots of a new container hold the same root, sealed twice.
-    fn same_root(&self, other: &SuperParsed) -> bool {
-        self.generation == other.generation
-            && self.other_gen == other.other_gen
-            && self.page_count == other.page_count
-            && self.index_pages == other.index_pages
-            && self.free == other.free
-    }
-}
-
 pub(crate) fn decode_superblock(
     params: &ContainerParams,
-    commit: [u8; FILE_RANDOM_LEN],
     plain: &[u8],
 ) -> Result<SuperParsed, ContainerError> {
     let mut i = 0;
@@ -1032,7 +1018,6 @@ pub(crate) fn decode_superblock(
     let map_len = free_map_len(page_count);
     let free = take(&mut i, map_len)?.to_vec();
     Ok(SuperParsed {
-        commit,
         generation,
         other_gen,
         page_count,
@@ -1277,12 +1262,11 @@ impl<'a> IndexReader<'a> {
     }
 }
 
-/// `commit` is the `R` of the superblock that leads to this index: it names
-/// the stamps of an index that has none.
+/// `plain` is what was read from `pages`.
 pub(crate) fn decode_index(
     params: &ContainerParams,
     generation: u64,
-    commit: &[u8; FILE_RANDOM_LEN],
+    pages: &[PageRef],
     plain: &[u8],
 ) -> Result<LogicalIndex, ContainerError> {
     let mut r = IndexReader {
@@ -1385,7 +1369,7 @@ pub(crate) fn decode_index(
     tags.mark_clean();
     let stamps = stamps_section
         .and_then(|section| Stamps::decode(section, &entries, &tags))
-        .unwrap_or_else(|| Stamps::baseline(commit, &entries, &tags));
+        .unwrap_or_else(|| Stamps::baseline(pages, &entries, &tags));
     Ok(LogicalIndex::new(version, entries, tags, stamps))
 }
 
@@ -1915,9 +1899,7 @@ impl Container {
     ) -> Result<SuperParsed, ContainerError> {
         let instance = [0u8; 16];
         let plain = open_page(key, params, KIND_SUPER, slot, &instance, env)?;
-        let mut commit = [0u8; FILE_RANDOM_LEN];
-        commit.copy_from_slice(&env[..FILE_RANDOM_LEN]);
-        decode_superblock(params, commit, &plain)
+        decode_superblock(params, &plain)
     }
 }
 
@@ -2165,7 +2147,7 @@ impl Container {
         if container.free.len() != free_map_len(container.params.page_count) {
             return Err(ContainerError::Damaged("free-map size mismatch"));
         }
-        if let Err(first) = container.load_live_index(&chosen.commit) {
+        if let Err(first) = container.load_live_index() {
             // The chosen (usually newer) root authenticated but its pages
             // did not. Prefer a still-readable older root as Degraded
             // rather than claiming the vault is gone.
@@ -3304,9 +3286,12 @@ impl Container {
         new_index.tags.mark_clean();
         if new_index.stamps_section.take().is_none() {
             // Saved without stamps: from here on it is what the next start
-            // will read.
-            let commit = self.mark.slot(slot);
-            new_index.stamps = Stamps::baseline(&commit, &new_index.entries, &new_index.tags);
+            // will read. That goes for the writer too. If this one went on, a
+            // merge would take the versions it stamped, which other copies
+            // still have, for replaced.
+            self.writer = stamps::Writer::new();
+            new_index.stamps =
+                Stamps::baseline(&new_index_pages, &new_index.entries, &new_index.tags);
         }
         self.index = new_index;
         self.index_pages = new_index_pages;
@@ -3364,13 +3349,13 @@ impl Container {
         self.pinned.extend(unconfirmed.difference(&live));
     }
 
-    fn load_live_index(&mut self, commit: &[u8; FILE_RANDOM_LEN]) -> Result<(), ContainerError> {
+    fn load_live_index(&mut self) -> Result<(), ContainerError> {
         if self.index_pages.is_empty() {
             return Ok(());
         }
         let pages = self.index_pages.clone();
         let blob = self.read_index_blob(&pages)?;
-        self.index = decode_index(&self.params, self.generation, commit, &blob)?;
+        self.index = decode_index(&self.params, self.generation, &pages, &blob)?;
         Ok(())
     }
 
@@ -3390,7 +3375,7 @@ impl Container {
         gens[older_slot as usize] = Some(older.generation);
         self.slot_gen = gens;
         self.pinned.clear();
-        match self.load_live_index(&older.commit) {
+        match self.load_live_index() {
             Ok(()) => Ok(true),
             Err(_) => Ok(false),
         }
@@ -3465,7 +3450,7 @@ fn validate_superblock_pair(a: &SuperParsed, b: &SuperParsed) -> Result<(), Cont
         if a.generation == 0 {
             return Err(ContainerError::Damaged("superblock generation is zero"));
         }
-        if !a.same_root(b) {
+        if a != b {
             return Err(ContainerError::Damaged(
                 "the two superblock copies have the same generation but do not match",
             ));

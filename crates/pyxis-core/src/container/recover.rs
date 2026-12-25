@@ -437,7 +437,7 @@ impl Inspector {
             return Ok(super::empty_index());
         }
         let blob = self.read_index_blob(params, &root.index_pages)?;
-        decode_index(params, root.generation, &root.commit, &blob)
+        decode_index(params, root.generation, &root.index_pages, &blob)
     }
 
     fn read_index_blob(
@@ -1307,7 +1307,7 @@ fn split_partial(
 fn ordered_roots(slots: &[Result<SuperParsed, ContainerError>; 2]) -> Vec<&SuperParsed> {
     let mut roots: Vec<&SuperParsed> = slots.iter().filter_map(|s| s.as_ref().ok()).collect();
     roots.sort_by_key(|s| std::cmp::Reverse(s.generation));
-    roots.dedup_by(|a, b| a.same_root(b));
+    roots.dedup();
     roots
 }
 

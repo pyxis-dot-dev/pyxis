@@ -219,7 +219,7 @@ steps (each power of two also has the 1.25× and 1.5× sizes).
   the vault is opened; [FORMAT.md](FORMAT.md) §4.4). None of it is visible without the password.
   Someone who has the password can tell when files were saved, and which were changed in the same
   session. They cannot tell which device it was. The index gets longer by about 21 bytes per session
-  and 21 per file, which shows from outside only if the vault has to grow for it.
+  and 25 per file, which shows from outside only if the vault has to grow for it.
 
 **Not implemented (deliberately omitted or deferred):** internal multi-bucket padding
 (64 KiB / 256 KiB / … within a page), a create-time UI hint separate from reserved

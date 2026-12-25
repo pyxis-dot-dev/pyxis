@@ -62,11 +62,6 @@ impl DiskMark {
         self.unconfirmed.clear();
     }
 
-    /// The `R` in `slot`: the name of the commit it holds.
-    pub(crate) fn slot(&self, slot: u32) -> SlotRandom {
-        self.slots[slot as usize]
-    }
-
     /// No superblock was written yet: a container that is being created
     /// under a temporary name.
     fn is_blank(&self) -> bool {
