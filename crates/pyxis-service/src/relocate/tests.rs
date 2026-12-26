@@ -25,6 +25,14 @@ fn bytes_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = (fs::read_dir(dir).unwrap())
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
 fn moves_the_encrypted_files_and_deletes_the_old_ones() {
     let tmp = tempfile::tempdir().unwrap();
@@ -33,13 +41,22 @@ fn moves_the_encrypted_files_and_deletes_the_old_ones() {
     let target = tmp.path().join("sd");
     fs::create_dir(&target).unwrap();
     let mut last = (0, 0);
-    let moved = move_vault(&src, &target, &no_limit, &mut |d, t| last = (d, t)).unwrap();
+    let moved = move_vault(&src, &target, &no_limit, &mut |d, t| {
+        last = (d, t);
+        // Copied to where it is to be, and no vault until all is there.
+        assert_eq!(names_in(&target), ["Trip"]);
+        assert!(is_leftover(&target.join("Trip")));
+    })
+    .unwrap();
     assert_eq!(moved.dest, target.join("Trip"));
     assert!(!moved.old_left);
     assert_eq!(bytes_of(&moved.dest), before, "identical encrypted files");
     assert!(last.0 == last.1 && last.1 > 0, "progress reached the total");
     assert!(!src.exists(), "old folder gone");
-    assert!(!target.join(format!("{MOVE_TEMP_PREFIX}Trip")).exists());
+    assert_eq!(
+        names_in(&moved.dest),
+        [QUICK_FILE, CONTAINER_FILE, HEADER_FILE]
+    );
     // Still opens as a vault.
     let (_lock, header) = store::open_exclusive(&moved.dest).unwrap();
     assert!(pyxis_core::vault::unlock(&header, b"testpass1").is_ok());
@@ -58,24 +75,19 @@ fn moves_the_packs_and_roots_of_a_synced_vault() {
     let target = tmp.path().join("sd");
     fs::create_dir(&target).unwrap();
     // What is left of a move that was interrupted.
-    let left = target.join(format!("{MOVE_TEMP_PREFIX}Trip"));
+    let left = target.join("Trip");
     fs::create_dir_all(left.join(PACKS_DIR)).unwrap();
-    fs::write(left.join(PACKS_DIR).join("00.pxp.pxtmp"), b"half").unwrap();
+    fs::write(left.join(PACKS_DIR).join("00.pxp"), b"half").unwrap();
+    fs::write(left.join(MOVING_FILE), b"").unwrap();
 
     let before = pack_files(&src).unwrap();
     let moved = move_vault(&src, &target, &no_limit, &mut |_, _| {}).unwrap();
-    assert!(!moved.old_left && !src.exists() && !left.exists());
+    assert!(!moved.old_left && !src.exists() && !is_leftover(&left));
     assert_eq!(pack_files(&moved.dest).unwrap(), before);
     let (lock, _header) = store::open_exclusive(&moved.dest).unwrap();
     let c = Container::open(&moved.dest, key, &lock).unwrap();
     assert!(c.sync_state().unwrap().unwrap().is_complete());
     assert_eq!(*c.read(&c.list()[0].id).unwrap(), b"text");
-
-    // Only files that a move makes are cleared away.
-    fs::create_dir_all(left.join(ROOTS_DIR)).unwrap();
-    fs::write(left.join(ROOTS_DIR).join("photo.jpg"), b"mine").unwrap();
-    assert!(remove_leftover(&left).is_err());
-    assert!(left.join(ROOTS_DIR).join("photo.jpg").exists());
 }
 
 #[test]
@@ -98,7 +110,7 @@ fn refuses_bad_destinations_and_leaves_the_original_alone() {
     fs::create_dir(&room).unwrap();
     let e = move_vault(&src, &room, &|_| Some(1000), &mut |_, _| {}).unwrap_err();
     assert_eq!(e.code, "disk-full");
-    assert!(!room.join("Trip").exists() && !room.join(format!("{MOVE_TEMP_PREFIX}Trip")).exists());
+    assert!(!room.join("Trip").exists());
     // A failure mid-copy (here: the destination vanishes) removes the partial copy.
     let gone = tmp.path().join("gone");
     fs::create_dir(&gone).unwrap();
@@ -142,19 +154,38 @@ fn a_version_that_arrives_during_the_move_is_not_deleted() {
 }
 
 #[test]
-fn a_leftover_temp_folder_is_cleared_only_if_it_is_ours() {
+fn an_interrupted_copy_is_cleared_only_if_it_is_surely_one() {
     let tmp = tempfile::tempdir().unwrap();
     let src = vault_in(tmp.path(), "Trip");
     let target = tmp.path().join("t");
-    let temp = target.join(format!("{MOVE_TEMP_PREFIX}Trip"));
-    fs::create_dir_all(&temp).unwrap();
-    fs::write(temp.join("vault.pxc.pxtmp"), b"half").unwrap();
-    fs::write(temp.join("notes.txt"), b"mine").unwrap();
-    assert!(move_vault(&src, &target, &no_limit, &mut |_, _| {}).is_err());
-    assert!(temp.join("notes.txt").exists(), "foreign file kept");
-    fs::remove_file(temp.join("notes.txt")).unwrap();
+    let left = target.join("Trip");
+    let refused = |why: &str| {
+        let before = names_in(&left);
+        let e = move_vault(&src, &target, &no_limit, &mut |_, _| {}).unwrap_err();
+        assert_eq!(e.code, "already-exists", "{why}");
+        assert_eq!(names_in(&left), before, "{why}");
+        assert!(src.join(HEADER_FILE).is_file(), "{why}");
+    };
+    fs::create_dir_all(left.join(ROOTS_DIR)).unwrap();
+    fs::write(left.join(CONTAINER_FILE), b"half").unwrap();
+    refused("a sync app may be bringing this vault");
+
+    fs::write(left.join(MOVING_FILE), b"").unwrap();
+    fs::write(left.join(HEADER_FILE), b"header").unwrap();
+    refused("a complete copy, which may have been used");
+    fs::remove_file(left.join(HEADER_FILE)).unwrap();
+
+    let photo = left.join(ROOTS_DIR).join("photo.jpg");
+    fs::write(&photo, b"mine").unwrap();
+    refused("a file of the user");
+    assert!(photo.exists());
+    fs::remove_file(photo).unwrap();
+
+    fs::write(left.join("vault.pxh.0123.pxtmp"), b"half").unwrap();
     let moved = move_vault(&src, &target, &no_limit, &mut |_, _| {}).unwrap();
-    assert!(moved.dest.join(HEADER_FILE).is_file() && !temp.exists());
+    assert_eq!(moved.dest, left);
+    assert!(!src.exists());
+    assert_eq!(names_in(&left), [QUICK_FILE, CONTAINER_FILE, HEADER_FILE]);
 }
 
 #[test]
