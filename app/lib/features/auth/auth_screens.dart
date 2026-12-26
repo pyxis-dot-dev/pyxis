@@ -8,6 +8,7 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/settings/recovery_dialogs.dart';
 import 'package:pyxis/features/auth/pyxis_os_screens.dart';
+import 'package:pyxis/features/container/remote_vault.dart';
 import 'package:pyxis/features/container/synced_vault.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
@@ -148,6 +149,36 @@ class _StartScreenState extends State<StartScreen> {
     if (confirmed == true) {
       await widget.controller.moveMobileVault(vault.path ?? vault.name);
     }
+  }
+
+  Future<void> _openRemoteVault() async {
+    if (await askForRemoteVault(context)) {
+      await widget.controller.pickRemoteVault();
+    }
+  }
+
+  Future<void> _forgetRemoteVault(FfiVaultEntry vault) async {
+    final path = vault.path;
+    if (path != null && await confirmForgetRemoteVault(context, vault.name)) {
+      await widget.controller.forgetRemoteVault(path);
+    }
+  }
+
+  Widget? _vaultAction(FfiVaultEntry vault) {
+    final c = widget.controller;
+    if (vault.remote) {
+      return IconButton(
+        icon: const PyxisIcon('x', size: 18),
+        tooltip: 'Remove from the list…',
+        onPressed: c.busy ? null : () => _forgetRemoteVault(vault),
+      );
+    }
+    if (!c.platformInfo.vaultsAnywhere) return null;
+    return IconButton(
+      icon: const PyxisIcon('folder-input', size: 18),
+      tooltip: 'Move vault…',
+      onPressed: c.busy ? null : () => _moveVault(vault),
+    );
   }
 
   @override
@@ -295,21 +326,13 @@ class _StartScreenState extends State<StartScreen> {
                               leading: const PyxisIcon('lock', size: 18),
                               title: Text(v.name),
                               subtitle: Text(
-                                v.place,
+                                v.remote ? 'On a server, view only' : v.place,
                                 style: TextStyle(
                                   color: p.muted,
                                   fontSize: 12,
                                 ),
                               ),
-                              trailing: c.platformInfo.vaultsAnywhere
-                                  ? IconButton(
-                                      icon: const PyxisIcon('folder-input', size: 18),
-                                      tooltip: 'Move vault…',
-                                      onPressed: c.busy
-                                          ? null
-                                          : () => _moveVault(v),
-                                    )
-                                  : null,
+                              trailing: _vaultAction(v),
                               onTap: c.busy
                                   ? null
                                   : () {
@@ -352,6 +375,20 @@ class _StartScreenState extends State<StartScreen> {
                         label: const Text('Open vault from folder…'),
                       ),
                     ),
+                  ],
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      key: const Key('open-remote-vault'),
+                      onPressed: c.busy ? null : _openRemoteVault,
+                      icon: const PyxisIcon('folder-input', size: 18),
+                      label: const Text('Open vault on a server…'),
+                    ),
+                  ),
+                  if (c.progress != null) ...[
+                    const SizedBox(height: 14),
+                    RemoteWait(app: c),
                   ],
                 ],
                 const SizedBox(height: 28),
@@ -442,6 +479,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
     final p = PyxisPalette.of(context);
     final c = widget.controller;
     final folder = c.pendingFolder;
+    final isRemote = folder?.remote ?? false;
     final qs = c.quickStatus;
 
     return Scaffold(
@@ -620,7 +658,11 @@ class _UnlockScreenState extends State<UnlockScreen> {
                   const SizedBox(height: 14),
                   PyxisErrorBanner(error: c.error!, onDismiss: c.clearError),
                 ],
-                if (folder?.hasRecoveryKey == true) ...[
+                if (isRemote && c.busy) ...[
+                  const SizedBox(height: 14),
+                  RemoteWait(app: c),
+                ],
+                if (folder?.hasRecoveryKey == true && !isRemote) ...[
                   const SizedBox(height: 14),
                   OutlinedButton.icon(
                     onPressed: c.busy
@@ -632,7 +674,9 @@ class _UnlockScreenState extends State<UnlockScreen> {
                     label: const Text('Unlock with Recovery Key…'),
                   ),
                 ],
-                if (!isPyxisOs && widget.onOpenRecover != null) ...[
+                if (!isPyxisOs &&
+                    !isRemote &&
+                    widget.onOpenRecover != null) ...[
                   const SizedBox(height: 18),
                   TextButton(
                     onPressed: c.busy ? null : widget.onOpenRecover,

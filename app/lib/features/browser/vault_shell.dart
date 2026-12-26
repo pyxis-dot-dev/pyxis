@@ -471,6 +471,7 @@ class _VaultShellState extends State<VaultShell> {
     final items = browser.visibleItems;
     final features = app.vaultInfo?.features;
     final readOnly = app.vaultInfo?.readOnly ?? false;
+    final isRemote = app.vaultInfo?.remote ?? false;
     final isDegraded =
         readOnly && (app.vaultInfo?.warning?.isNotEmpty ?? false);
     final isCurrentRoute = ModalRoute.of(context)?.isCurrent ?? true;
@@ -602,7 +603,7 @@ class _VaultShellState extends State<VaultShell> {
                     ),
                   ),
                   child: Text(
-                    'Read-only',
+                    isRemote ? 'View only' : 'Read-only',
                     style: TextStyle(fontSize: 11, color: p.warning),
                   ),
                 ),
@@ -625,6 +626,15 @@ class _VaultShellState extends State<VaultShell> {
                     style: TextStyle(fontSize: 12, color: p.muted),
                   ),
                 ),
+              ),
+            if (isRemote)
+              IconButton(
+                key: const Key('look-for-changes'),
+                icon: const PyxisIcon('refresh-cw', size: 19),
+                tooltip: 'Look for changes from other devices',
+                onPressed: app.busy
+                    ? null
+                    : () => unawaited(app.refreshRemote()),
               ),
             if (!readOnly && (features?.import_ ?? true))
               PopupMenuButton<String>(
@@ -764,9 +774,12 @@ class _VaultShellState extends State<VaultShell> {
                   ),
                 if (app.vaultReplaced)
                   VaultReplacedBanner(app: app)
-                else if (widget.onOpenMerge != null &&
-                    !(app.vaultInfo?.readOnly ?? false))
-                  ConflictCopyBanner(app: app, onMerge: widget.onOpenMerge!),
+                else if (widget.onOpenMerge != null && (!readOnly || isRemote))
+                  ConflictCopyBanner(
+                    key: ValueKey(app.remoteLooks),
+                    app: app,
+                    onMerge: widget.onOpenMerge!,
+                  ),
                 // Progress bar
                 if (app.progress != null)
                   ProgressPanel(

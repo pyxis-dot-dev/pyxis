@@ -220,6 +220,7 @@ class FakePyxisBackend implements PyxisBackend {
       kind: 'empty',
       requiresKeyfile: false,
       hasRecoveryKey: false,
+      remote: false,
     );
   }
 
@@ -231,6 +232,7 @@ class FakePyxisBackend implements PyxisBackend {
       kind: 'vault',
       requiresKeyfile: requiresKeyfile,
       hasRecoveryKey: hasRecoveryKey,
+      remote: false,
     );
   }
 
@@ -242,6 +244,7 @@ class FakePyxisBackend implements PyxisBackend {
       kind: 'vault',
       requiresKeyfile: requiresKeyfile,
       hasRecoveryKey: hasRecoveryKey,
+      remote: false,
     );
   }
 
@@ -262,17 +265,20 @@ class FakePyxisBackend implements PyxisBackend {
       kind: 'vault',
       requiresKeyfile: requiresKeyfile,
       hasRecoveryKey: hasRecoveryKey,
+      remote: false,
     );
   }
 
   @override
   Future<FfiFolderInfo> openKnownVault(String path) async {
     selectedPath = path;
+    if (path == remotePath) return remoteFolder;
     return FfiFolderInfo(
       path: path,
       kind: 'vault',
       requiresKeyfile: requiresKeyfile,
       hasRecoveryKey: hasRecoveryKey,
+      remote: false,
     );
   }
 
@@ -299,8 +305,67 @@ class FakePyxisBackend implements PyxisBackend {
       kind: create ? 'empty' : 'vault',
       requiresKeyfile: false,
       hasRecoveryKey: false,
+      remote: false,
     );
   }
+
+  static const remotePath = '/data/remote/00ff';
+
+  /// The vault in another app that is open, or that can be chosen.
+  FfiRemoteDetails? remote;
+  int refreshCalls = 0;
+  int interruptCalls = 0;
+  final List<String> forgotten = [];
+
+  /// What [pickRemoteVault] and [refreshRemote] wait for.
+  Future<void>? remoteAnswer;
+
+  FfiFolderInfo get remoteFolder => FfiFolderInfo(
+    path: remote!.name,
+    kind: 'vault',
+    requiresKeyfile: false,
+    hasRecoveryKey: hasRecoveryKey,
+    remote: true,
+  );
+
+  Future<void> _askRemote() async {
+    await remoteAnswer;
+    final err = nextError;
+    nextError = null;
+    if (err != null) throw err;
+  }
+
+  @override
+  Future<FfiFolderInfo?> pickRemoteVault() async {
+    await _askRemote();
+    return remote == null ? null : remoteFolder;
+  }
+
+  @override
+  Future<void> forgetRemoteVault(String path) async {
+    forgotten.add(path);
+    mobileVaultList = [
+      for (final v in mobileVaultList)
+        if (v.path != path) v,
+    ];
+  }
+
+  @override
+  Future<void> refreshRemote() async {
+    refreshCalls++;
+    await _askRemote();
+  }
+
+  @override
+  Future<FfiRemoteDetails?> remoteDetails() async => remote;
+
+  @override
+  Future<void> clearRemoteCache() async {
+    remote = FfiRemoteDetails(name: remote!.name, cachedBytes: BigInt.zero);
+  }
+
+  @override
+  void interruptRemote() => interruptCalls++;
 
   @override
   Future<FfiMoveResult?> moveVault(String vault) async =>
@@ -494,7 +559,8 @@ class FakePyxisBackend implements PyxisBackend {
   Future<FfiVaultInfo> vaultInfo() async => FfiVaultInfo(
     algorithm: 'XChaCha20-Poly1305',
     algorithmId: 1,
-    readOnly: readOnly,
+    readOnly: readOnly || remote != null,
+    remote: remote != null,
     warning: vaultWarning,
     reservedBytes: BigInt.from(16 * 1024 * 1024),
     pageSize: 65536,

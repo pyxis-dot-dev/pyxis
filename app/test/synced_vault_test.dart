@@ -184,7 +184,7 @@ void main() {
   ) async {
     final (backend, app) = await start(tester, platform: 'android');
     backend.mobileVaultList = const [
-      FfiVaultEntry(name: 'Photos', place: 'Device storage'),
+      FfiVaultEntry(name: 'Photos', place: 'Device storage', remote: false),
     ];
     await app.refreshMobileVaults();
     await show(tester, StartScreen(controller: app));

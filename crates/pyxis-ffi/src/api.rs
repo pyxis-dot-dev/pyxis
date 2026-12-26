@@ -19,9 +19,9 @@ use crate::dto::{
     FfiExtractRequest, FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMergeCopy,
     FfiMergeDecision, FfiMergePreview, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult,
     FfiPdfSearchHit, FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus,
-    FfiRekeyResult, FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView,
-    FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry,
-    FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
+    FfiRekeyResult, FfiRemoteDetails, FfiSalvageView, FfiSaveResult, FfiSettingsInput,
+    FfiSettingsView, FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails,
+    FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -237,6 +237,47 @@ impl PyxisHandle {
             .open_known_vault(path)
             .map(Into::into)
             .map_err(Into::into)
+    }
+
+    /// Android: lets the user choose a vault for a synced folder that another
+    /// app has, such as one for a server. It can only be viewed.
+    pub fn pick_remote_vault(&self) -> Result<Option<FfiFolderInfo>, FfiError> {
+        self.service
+            .pick_remote_vault()
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    /// Takes such a vault off the list, and deletes what is on this device of
+    /// it. `path` is what `mobile_vaults` says.
+    pub fn forget_remote_vault(&self, path: String) -> Result<(), FfiError> {
+        self.service.forget_remote_vault(&path).map_err(Into::into)
+    }
+
+    /// Looks what other devices have saved in the open vault since then.
+    pub fn refresh_remote(&self) -> Result<(), FfiError> {
+        self.service.refresh_remote().map_err(Into::into)
+    }
+
+    /// `None` if the open vault is not in another app.
+    pub fn remote_details(&self) -> Result<Option<FfiRemoteDetails>, FfiError> {
+        self.service
+            .remote_details()
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    /// Deletes what is on this device of the open vault.
+    pub fn clear_remote_cache(&self) -> Result<(), FfiError> {
+        self.service.clear_remote_cache().map_err(Into::into)
+    }
+
+    /// Everything that waits for the other app fails now. Called before
+    /// `lock` and `on_app_paused`, which else would have to wait for a free
+    /// worker thread.
+    #[frb(sync)]
+    pub fn interrupt_remote(&self) {
+        self.service.interrupt_remote();
     }
 
     pub fn open_last_vault(&self) -> Result<FfiFolderInfo, FfiError> {

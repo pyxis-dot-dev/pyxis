@@ -16,8 +16,9 @@
 use crate::dto::FfiError;
 use pyxis_core::store;
 use pyxis_core::vault::EntryId;
-use pyxis_service::disc::{DiscMemberReader, DiscVideoItem};
-use pyxis_service::{AppService, Session, guard, video};
+use pyxis_service::disc::{DiscMemberReader, DiscVideoItem, io_error};
+use pyxis_service::remote::with_cancel;
+use pyxis_service::{AppError, AppService, Session, guard, video};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{Read, Seek, SeekFrom};
@@ -139,7 +140,8 @@ struct MpvStreamCookie {
     id: EntryId,
     pos: AtomicU64,
     size: u64,
-    cancelled: AtomicBool,
+    /// Also ends a read that waits for another app (`remote::with_cancel`).
+    cancelled: Arc<AtomicBool>,
     source: StreamSource,
 }
 
@@ -148,9 +150,10 @@ impl MpvStreamCookie {
         self.cancelled.load(Ordering::SeqCst) || self.session.closed.load(Ordering::SeqCst)
     }
 
-    fn note_damaged(&self) {
-        if !self.session.closed.load(Ordering::SeqCst) {
-            note_video_problem(&self.session, &self.id, "damaged");
+    /// Remembers why a read failed, unless that was because the stream ended.
+    fn note_failed(&self, e: &AppError) {
+        if !self.stopped() {
+            note_video_problem(&self.session, &self.id, video::read_problem(e));
         }
     }
 }
@@ -268,8 +271,9 @@ fn open_entry_stream(service: &AppService, uri: &str) -> Option<MpvStreamCookie>
         }
         None
     };
-    let Ok((name, size)) = session.container_meta(&id) else {
-        return refuse("damaged");
+    let (name, size) = match session.container_meta(&id) {
+        Ok(meta) => meta,
+        Err(e) => return refuse(video::read_problem(&e)),
     };
     if video::playable_mime(&name).is_none() {
         return refuse("unsupported");
@@ -287,7 +291,7 @@ fn open_entry_stream(service: &AppService, uri: &str) -> Option<MpvStreamCookie>
         id,
         pos: AtomicU64::new(0),
         size,
-        cancelled: AtomicBool::new(false),
+        cancelled: Arc::default(),
         source: StreamSource::Entry {
             page_room,
             cache: Mutex::new(StreamPageCache::new()),
@@ -308,7 +312,7 @@ fn open_disc_stream(
         id: stream.disc_id,
         pos: AtomicU64::new(0),
         size: stream.reader.len(),
-        cancelled: AtomicBool::new(false),
+        cancelled: Arc::default(),
         source: StreamSource::Disc(Mutex::new(Some(Box::new(stream.reader)))),
     })
 }
@@ -322,15 +326,17 @@ fn read_disc(
 ) -> Option<usize> {
     let mut slot = reader.lock().unwrap_or_else(|e| e.into_inner());
     let r = slot.as_mut()?;
-    let got = r.seek(SeekFrom::Start(pos)).and_then(|_| r.read(out));
+    let got = with_cancel(&state.cancelled, || {
+        r.seek(SeekFrom::Start(pos)).and_then(|_| r.read(out))
+    });
     if state.stopped() {
         drop(slot.take());
         return None;
     }
     match got {
         Ok(n) => Some(n),
-        Err(_) => {
-            state.note_damaged();
+        Err(e) => {
+            state.note_failed(&io_error(&e));
             None
         }
     }
@@ -451,13 +457,13 @@ unsafe extern "C" fn pyxis_read_fn(cookie: *mut c_void, buf: *mut c_char, nbytes
             if page_len == 0 {
                 break;
             }
-            let decrypted = match state
-                .session
-                .container_read_range(&state.id, page_start, page_len)
-            {
+            let read = with_cancel(&state.cancelled, || {
+                (state.session).container_read_range(&state.id, page_start, page_len)
+            });
+            let decrypted = match read {
                 Ok(bytes) => bytes,
-                Err(_) => {
-                    state.note_damaged();
+                Err(e) => {
+                    state.note_failed(&e);
                     return -1;
                 }
             };

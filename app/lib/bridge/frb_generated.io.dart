@@ -118,6 +118,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiQuickPolicy dco_decode_box_autoadd_ffi_quick_policy(dynamic raw);
 
   @protected
+  FfiRemoteDetails dco_decode_box_autoadd_ffi_remote_details(dynamic raw);
+
+  @protected
   FfiSaveResult dco_decode_box_autoadd_ffi_save_result(dynamic raw);
 
   @protected
@@ -346,6 +349,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiRekeyResult dco_decode_ffi_rekey_result(dynamic raw);
 
   @protected
+  FfiRemoteDetails dco_decode_ffi_remote_details(dynamic raw);
+
+  @protected
   FfiSalvageView dco_decode_ffi_salvage_view(dynamic raw);
 
   @protected
@@ -559,6 +565,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiQuickPolicy? dco_decode_opt_box_autoadd_ffi_quick_policy(dynamic raw);
 
   @protected
+  FfiRemoteDetails? dco_decode_opt_box_autoadd_ffi_remote_details(dynamic raw);
+
+  @protected
   FfiSaveResult? dco_decode_opt_box_autoadd_ffi_save_result(dynamic raw);
 
   @protected
@@ -723,6 +732,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiQuickPolicy sse_decode_box_autoadd_ffi_quick_policy(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiRemoteDetails sse_decode_box_autoadd_ffi_remote_details(
     SseDeserializer deserializer,
   );
 
@@ -987,6 +1001,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiRekeyResult sse_decode_ffi_rekey_result(SseDeserializer deserializer);
+
+  @protected
+  FfiRemoteDetails sse_decode_ffi_remote_details(SseDeserializer deserializer);
 
   @protected
   FfiSalvageView sse_decode_ffi_salvage_view(SseDeserializer deserializer);
@@ -1266,6 +1283,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  FfiRemoteDetails? sse_decode_opt_box_autoadd_ffi_remote_details(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FfiSaveResult? sse_decode_opt_box_autoadd_ffi_save_result(
     SseDeserializer deserializer,
   );
@@ -1469,6 +1491,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ffi_quick_policy(
     FfiQuickPolicy self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_remote_details(
+    FfiRemoteDetails self,
     SseSerializer serializer,
   );
 
@@ -1845,6 +1873,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_ffi_remote_details(
+    FfiRemoteDetails self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_ffi_salvage_view(
     FfiSalvageView self,
     SseSerializer serializer,
@@ -2204,6 +2238,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_ffi_quick_policy(
     FfiQuickPolicy? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_remote_details(
+    FfiRemoteDetails? self,
     SseSerializer serializer,
   );
 

@@ -253,6 +253,18 @@ fn delete_outcome(reason: &str) -> Result<(), AppError> {
     }
 }
 
+/// `None` if the user did not choose anything.
+fn picked_tree(picked: PickedTreeReply) -> Option<PickedTreeInfo> {
+    let uri = picked.uri.filter(|uri| uri.starts_with("content://"))?;
+    let name = (picked.name.filter(|n| !n.is_empty()))
+        .unwrap_or_else(|| format!("Folder {}", platform::utc_stamp(now_secs())));
+    Some(PickedTreeInfo {
+        uri,
+        root_id: picked.root_id?,
+        name,
+    })
+}
+
 impl FilePickerProvider for AndroidFilePicker {
     fn pick_files(&self) -> Result<Option<Vec<PickedEntry>>, AppError> {
         let picked: UrisReply = call_plugin("pickFiles", serde_json::json!({}))?;
@@ -267,16 +279,18 @@ impl FilePickerProvider for AndroidFilePicker {
 
     fn pick_tree(&self) -> Result<Option<PickedTreeInfo>, AppError> {
         let picked: PickedTreeReply = call_plugin("pickTree", serde_json::json!({}))?;
-        Ok(match (picked.uri, picked.root_id) {
-            (Some(uri), Some(root_id)) if uri.starts_with("content://") => {
-                let name = picked
-                    .name
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| format!("Folder {}", platform::utc_stamp(now_secs())));
-                Some(PickedTreeInfo { uri, root_id, name })
-            }
-            _ => None,
-        })
+        Ok(picked_tree(picked))
+    }
+
+    fn pick_remote_tree(&self) -> Result<Option<PickedTreeInfo>, AppError> {
+        let picked: PickedTreeReply = call_plugin("pickRemoteTree", serde_json::json!({}))?;
+        Ok(picked_tree(picked))
+    }
+
+    fn release_tree(&self, tree_uri: &str) -> Result<(), AppError> {
+        let _: serde_json::Value =
+            call_plugin("releaseTree", serde_json::json!({ "tree": tree_uri }))?;
+        Ok(())
     }
 
     fn list_tree_children(

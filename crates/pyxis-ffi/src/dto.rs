@@ -35,6 +35,7 @@ use pyxis_service::pdf::{PdfOpenResult, PdfPageSize, PdfSearchHit};
 use pyxis_service::platform::{Platform, PlatformInfo};
 use pyxis_service::quick::flow::{PolicyChange, Status};
 use pyxis_service::quick::policy::Policy;
+use pyxis_service::remote::RemoteDetails;
 use pyxis_service::strength::{Estimate, PresetView, StrengthChoices};
 use pyxis_service::synced::{CleanupDetails, SyncStatus, SyncedDetails};
 use pyxis_service::tagcmds::TagChange;
@@ -161,6 +162,8 @@ pub struct FfiFolderInfo {
     pub kind: String,
     pub requires_keyfile: bool,
     pub has_recovery_key: bool,
+    /// The vault is in another app, and can only be viewed.
+    pub remote: bool,
 }
 
 impl From<FolderInfo> for FfiFolderInfo {
@@ -170,6 +173,7 @@ impl From<FolderInfo> for FfiFolderInfo {
             kind: v.kind.to_owned(),
             requires_keyfile: v.requires_keyfile,
             has_recovery_key: v.has_recovery_key,
+            remote: v.remote,
         }
     }
 }
@@ -179,6 +183,25 @@ pub struct FfiVaultEntry {
     pub name: String,
     pub place: String,
     pub path: Option<String>,
+    /// It is in another app.
+    pub remote: bool,
+}
+
+/// The open vault, if it is in another app.
+#[derive(Debug, Clone)]
+pub struct FfiRemoteDetails {
+    pub name: String,
+    /// What is on this device of it, encrypted.
+    pub cached_bytes: u64,
+}
+
+impl From<RemoteDetails> for FfiRemoteDetails {
+    fn from(v: RemoteDetails) -> Self {
+        Self {
+            name: v.name,
+            cached_bytes: v.cached_bytes,
+        }
+    }
 }
 
 impl From<VaultEntry> for FfiVaultEntry {
@@ -187,6 +210,7 @@ impl From<VaultEntry> for FfiVaultEntry {
             name: v.name,
             place: v.place,
             path: v.path,
+            remote: v.remote,
         }
     }
 }
@@ -242,6 +266,8 @@ pub struct FfiVaultInfo {
     pub algorithm: String,
     pub algorithm_id: u8,
     pub read_only: bool,
+    /// It is in another app.
+    pub remote: bool,
     pub warning: Option<String>,
     pub reserved_bytes: Option<u64>,
     pub page_size: Option<u32>,
@@ -257,6 +283,7 @@ impl From<VaultInfo> for FfiVaultInfo {
             algorithm: v.algorithm.to_owned(),
             algorithm_id: v.algorithm_id,
             read_only: v.read_only,
+            remote: v.remote,
             warning: v.warning,
             reserved_bytes: v.reserved_bytes,
             page_size: v.page_size,

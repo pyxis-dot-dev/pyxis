@@ -27,6 +27,7 @@ class ConflictCopyBanner extends StatefulWidget {
 class _ConflictCopyBannerState extends State<ConflictCopyBanner>
     with WidgetsBindingObserver {
   int _conflicts = 0;
+  int _others = 0;
   bool _hasOtherDevice = false;
   String? _notSynced;
   String? _bothKept;
@@ -51,6 +52,8 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner>
     super.dispose();
   }
 
+  bool get _isRemote => widget.app.vaultInfo?.remote ?? false;
+
   /// Changes from other devices may have arrived in the meantime.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -65,7 +68,10 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner>
       if (!mounted) return;
       setState(() {
         _isSynced = status != null;
-        _notSynced = status == null ? null : describeSync(status);
+        _others = status == null ? 0 : status.others.toInt();
+        _notSynced = status == null
+            ? null
+            : describeSync(status, remote: _isRemote);
         _bothKept = status == null ? null : describeBothKept(status.bothKept);
         _hasOtherDevice = copies.any((c) => c.isOtherDevice);
         _copies = [
@@ -88,6 +94,10 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner>
     final text = [
       ?_bothKept,
       ?_notSynced,
+      if (_isRemote && _others > 0)
+        'Other devices changed this vault at the same time, and not all of '
+            'those changes are shown here. Open the vault on a computer to '
+            'merge them.',
       if (_hasOtherDevice)
         'Another device changed this vault at the same time. Its changes are '
             'not in here yet.',

@@ -341,14 +341,20 @@ class _ConvertScreenState extends State<ConvertScreen> {
 }
 
 /// What to know about a vault that is not completely synced. Null if it is.
-String? describeSync(FfiSyncStatus status) {
+/// With [remote] another app has the vault, and nothing is synced to here.
+String? describeSync(FfiSyncStatus status, {bool remote = false}) {
   final lines = [
     if (status.unread > BigInt.zero)
       '${plural(status.unread.toInt(), 'saved change')} can\'t be read yet.',
     if (status.missing.isNotEmpty)
-      'The data of ${plural(status.missing.length, 'file')} is not here yet.',
+      'The data of ${plural(status.missing.length, 'file')} is not '
+          '${remote ? 'there' : 'here'} yet.',
   ];
   if (lines.isEmpty) return null;
+  if (remote) {
+    return 'Not everything in this vault has been uploaded. ${lines.join(' ')} '
+        'Look for changes again later.';
+  }
   return 'This vault is not completely synced. ${lines.join(' ')} Wait until '
       'your sync app has finished, then lock the vault and unlock it again.';
 }
