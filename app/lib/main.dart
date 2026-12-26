@@ -107,6 +107,8 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     PyxisAndroidChannel.setOnShareReceived(() {
       unawaited(_app.onAppResumed());
     });
+    _app.autoLock.onHoldChanged = (holding) =>
+        unawaited(PyxisAndroidChannel.keepScreenOn(holding));
   }
 
   void _recordGlobalActivity() {

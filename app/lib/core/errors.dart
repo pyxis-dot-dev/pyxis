@@ -38,6 +38,8 @@ const Set<String> kPyxisErrorCodes = {
   'no-recovery-key',
   'vault-file-replaced',
   'not-synced',
+  'unreachable',
+  'view-only',
 };
 
 /// Normalized structured error shown in plain language with collapsible details.

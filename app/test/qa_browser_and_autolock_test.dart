@@ -175,8 +175,11 @@ void main() {
       autoLock.configure(autoLockMinutes: 1, playbackKeepsUnlocked: false);
       autoLock.setUnlocked(true);
 
+      final changes = <bool>[];
+      autoLock.onHoldChanged = changes.add;
       final release = autoLock.beginHold();
       final release2 = autoLock.beginHold();
+      expect(changes, [true]);
       now += 120000;
       autoLock.tick();
       expect(locks, 0);
@@ -187,8 +190,10 @@ void main() {
       release();
       expect(locks, 0);
       expect(autoLock.isHolding, isTrue);
+      expect(changes, [true]);
 
       release2();
+      expect(changes, [true, false]);
       expect(locks, 1);
     });
 

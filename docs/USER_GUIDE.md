@@ -487,6 +487,46 @@ its preview.
 - **To go back to a backup**, restore it into a new folder. In the old folder, the newer files win.
 - Change the password on one device, and let the sync finish before you change it on another one.
 
+### Opening a vault on a server from an Android phone
+A [vault for a synced folder](#vaults-for-a-synced-folder) can stay on a server, such as a seedbox or a home
+server with SFTP. Pyxis on Android opens it there and downloads only what you look at. It never goes online
+itself: another app connects to the server and shows its folders in Android's file picker.
+
+1. **On the phone, install an app that connects to your server** and works with Android's file picker. For
+   SFTP, that is **SFTP-SAF** from F-Droid. Add your server in it.
+2. **Get the vault onto the server.** You can copy a vault that is on the phone straight there, see below. Or
+   make one on a computer with **For a synced folder**, and upload its folder or keep it in sync.
+3. **In Pyxis, choose Open vault on a server…** Your server is in the menu **☰** of the file picker. Pick the
+   vault's folder there, the one with `vault.pxh` in it. From then on it is on the start screen. A vault that
+   you copied there with this phone is on it already.
+
+**To copy a vault from the phone to the server**, open it and choose **Copy into a new vault…** in **Vault Info
+& Maintenance**. Enter a name, set **Where to keep it** to **Choose folder, or a server…**, and tap **Copy**.
+Then pick a folder on your server; the vault gets a folder of its own in it.
+
+- The copy goes straight to the server, so it needs no space on the phone. Pyxis uploads all of the vault and
+  downloads it once to check that it arrived, so **use Wi-Fi**. For a large vault, a computer is better.
+- **Stay in Pyxis until it is done.** If you leave the app, the vault locks and the copy stops.
+- If the copy is stopped or fails, Pyxis deletes what is on the server of it. If it can't, it says so, and you
+  can delete that folder yourself. The vault on the phone is never changed.
+- Open the new vault and look at your files before you delete the old one.
+
+About a vault on a server:
+
+- **You can only look at it.** To add or change something, open the vault on a computer.
+- **What other devices save** shows when you unlock the vault, or when you tap **Look for changes**. If two
+  devices saved at the same time, open the vault on a computer once: it merges the changes.
+- **What is downloaded stays on the phone, encrypted**, so that it need not be downloaded again: at most 1 GiB,
+  and never more than a quarter of the free space. **Vault info** shows how much it is and can delete it.
+- **Without a connection, the vault does not open**, because Pyxis could not tell whether what it has is still
+  the newest state. If the connection breaks while the vault is open, only what was downloaded can be seen.
+- **Pictures without a preview** show an icon, and Pyxis makes no previews of videos: it would have to download
+  all of them. Previews that were made on a computer are shown.
+- The first time you unlock it, or open a file, can take a few seconds. A video starts before it is downloaded.
+- **To take it off the list**, tap **×** next to it. That deletes what was downloaded, not the vault.
+
+On Linux, `rclone mount` does the same for the desktop app and the command line.
+
 ### Merging a conflict copy or another vault
 If your sync app left a conflict copy in the vault folder, Pyxis says so when you unlock the vault.
 Choose **Merge…** there, or **Merge another copy…** in **Vault Info & Maintenance** (top-bar **`i`**

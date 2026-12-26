@@ -8,6 +8,7 @@
 //! more work, or arrives later, is offered like any other copy (`merge.rs`).
 
 use crate::errors::AppError;
+use crate::remote::NewSynced;
 use crate::{AppService, Session};
 use pyxis_core::container::{self, Container, MAX_PACK_PAGE_SIZE, PACK_PAGE_SIZE, SyncState};
 use pyxis_core::problem::Problem;
@@ -119,19 +120,27 @@ impl Session {
         let Some((hide_used, large, used_bytes)) = of_vault.flatten() else {
             return Ok(None);
         };
-        let files = container::pack_files(&self.dir).map_err(AppError::of)?;
+        let total_bytes = match &self.remote {
+            Some(remote) => remote.total_bytes(),
+            None => {
+                let files = container::pack_files(&self.dir).map_err(AppError::of)?;
+                files.iter().map(|f| f.bytes).sum()
+            }
+        };
         Ok(Some(SyncedDetails {
             hide_used,
             large,
-            total_bytes: files.iter().map(|f| f.bytes).sum(),
+            total_bytes,
             used_bytes,
         }))
     }
 
     /// `None` for a vault with a single file.
     pub fn sync_status(&self) -> Result<Option<SyncStatus>, AppError> {
-        self.with_container_mut_res(|c| {
-            c.look_for_states()?;
+        if self.remote.is_none() {
+            self.with_container_mut_res(Container::look_for_states)?;
+        }
+        self.with_container_res(|c| {
             let Some(sync) = c.sync_state()? else {
                 return Ok(None);
             };
@@ -179,6 +188,9 @@ impl AppService {
     /// That is also how a vault for a synced folder gets a new master key, or
     /// becomes a `large` one (see [`create_synced_vault`](Self::create_synced_vault)).
     ///
+    /// `dest` can be what [`copy_dest_from_name`](Self::copy_dest_from_name)
+    /// gave for a folder of another app.
+    ///
     /// Nothing is made if anything in the vault can't be read, is still being
     /// synced, or was saved by another device and not merged yet.
     pub fn convert_vault(
@@ -190,6 +202,7 @@ impl AppService {
     ) -> Result<(), AppError> {
         self.ensure_not_rekeying()?;
         let session = self.current_session().ok_or_else(AppError::locked)?;
+        session.require_local()?;
         if layout != Layout::SingleFile {
             self.check_synced_allowed()?;
         } else if !session.is_synced() {
@@ -199,12 +212,27 @@ impl AppService {
             ));
         }
         let dest = PathBuf::from(dest);
-        self.check_vault_location(&dest)?;
+        let in_another_app = self.remote.take_chosen(&dest);
+        if in_another_app.is_none() {
+            self.check_vault_location(&dest)?;
+        }
         let digest = session.current_keyfile_digest();
         // A password with a typing error would lock the user out of the copy.
         let header = store::read_header(&session.dir).map_err(AppError::of)?;
         vault::unlock_with_keyfile(&header, password.as_bytes(), digest.as_deref())
             .map_err(AppError::of)?;
+        if let Some(chosen) = in_another_app {
+            let Layout::Packs { hide_used } = layout else {
+                return Err(AppError::kind(Problem::NotOnThisDevice));
+            };
+            let new = NewSynced {
+                password: password.as_bytes(),
+                keyfile_digest: digest.as_deref(),
+                hide_used,
+                page_size: page_size(large),
+            };
+            return self.copy_to_app(&chosen, &session, &new);
+        }
         let cancel = self.reset_cancel();
         let mut progress = |done: u32, total: u32| {
             if !session.closed.load(Ordering::SeqCst) {
@@ -244,6 +272,7 @@ impl AppService {
     pub fn cleanup_details(&self) -> Result<Option<CleanupDetails>, AppError> {
         self.ensure_not_rekeying()?;
         self.with_session(|session| {
+            session.require_local()?;
             let plan = session.with_container_mut_res(|c| {
                 c.look_for_states()?;
                 c.cleanup_plan()

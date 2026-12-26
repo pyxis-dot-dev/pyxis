@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -184,7 +185,7 @@ void main() {
   ) async {
     final (backend, app) = await start(tester, platform: 'android');
     backend.mobileVaultList = const [
-      FfiVaultEntry(name: 'Photos', place: 'Device storage'),
+      FfiVaultEntry(name: 'Photos', place: 'Device storage', remote: false),
     ];
     await app.refreshMobileVaults();
     await show(tester, StartScreen(controller: app));
@@ -237,11 +238,60 @@ void main() {
       find.widgetWithText(TextField, 'Name of the new vault'),
       'Synced',
     );
-    await tap(tester, find.byKey(const Key('convert-run')));
+    final holds = <bool>[];
+    app.autoLock.onHoldChanged = holds.add;
+    final copied = Completer<void>();
+    backend.convertAnswer = copied.future;
+    await tester.tap(find.byKey(const Key('convert-run')));
+    await tester.pump();
+    final note = find.textContaining('Stay in Pyxis');
+    expect(note, findsOneWidget);
+    expect(holds, [true]);
+    copied.complete();
+    await tester.pumpAndSettle();
+    expect(note, findsNothing);
+    expect(holds, [true, false]);
+    expect(find.byKey(const Key('convert-done')), findsOneWidget);
     final (dest, _, toSynced, hideUsed, large) = backend.convertCalls.single;
     expect(dest, contains('Synced'));
     expect(toSynced, isTrue);
     expect((hideUsed, large), (false, true));
+  });
+
+  testWidgets('only a copy for a synced folder can go to a server', (
+    tester,
+  ) async {
+    final (backend, app) = await unlocked(tester, platform: 'android');
+    backend.remoteCopyFolder = 'media';
+    Future<void> copy({required bool toSynced}) async {
+      await show(tester, ConvertScreen(app: app, toSynced: toSynced));
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Name of the new vault'),
+        'Trip',
+      );
+      await tester.enterText(
+        find.byKey(const Key('convert-password')),
+        _password,
+      );
+      await tap(tester, find.byKey(const Key('convert-place')));
+    }
+
+    await copy(toSynced: false);
+    expect(find.textContaining('a server'), findsNothing);
+    await tap(tester, find.text('Choose folder…').last);
+    expect(find.textContaining('SFTP-SAF'), findsNothing);
+
+    await copy(toSynced: true);
+    await tap(tester, find.text('Choose folder, or a server…').last);
+    expect(find.textContaining('SFTP-SAF'), findsOneWidget);
+    await tap(tester, find.byKey(const Key('convert-run')));
+    expect(backend.lastRecoverPlace, 'pick');
+    // The button is far below it.
+    expect(
+      find.textContaining('"Trip" in the folder "media"').hitTestable(),
+      findsOneWidget,
+    );
+    expect(find.textContaining('in the list of vaults'), findsOneWidget);
   });
 
   testWidgets('pyxisOS offers no copy with the other layout', (tester) async {

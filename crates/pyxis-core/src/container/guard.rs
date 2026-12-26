@@ -247,6 +247,7 @@ impl Container {
         should_stop: &dyn Fn() -> bool,
     ) -> Result<(), ContainerError> {
         header.verify_mac(&self.key)?;
+        self.disk.check_local()?;
         if fs::symlink_metadata(dest).is_ok() {
             return Err(ContainerError::AlreadyExists);
         }

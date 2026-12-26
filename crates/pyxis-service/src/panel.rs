@@ -307,13 +307,14 @@ impl AppService {
     /// After a successful unlock/create: remember the folder (if that setting
     /// is on) and save the settings file.
     pub fn remember_vault(&self, dir: &Path) {
-        let list_it = crate::Platform::CURRENT == crate::Platform::Android
-            && crate::Platform::CURRENT.vaults_anywhere()
-            && self
-                .vaults_root()
-                .ok()
-                .flatten()
-                .is_none_or(|root| dir.parent() != Some(root.as_path()));
+        let list_it = self.is_remote(dir)
+            || crate::Platform::CURRENT == crate::Platform::Android
+                && crate::Platform::CURRENT.vaults_anywhere()
+                && self
+                    .vaults_root()
+                    .ok()
+                    .flatten()
+                    .is_none_or(|root| dir.parent() != Some(root.as_path()));
         let changed = {
             let mut s = guard(&self.settings);
             let last = s.remember(dir);
@@ -386,9 +387,9 @@ impl AppService {
             delete_after_import: s.delete_after_import
                 && crate::Platform::CURRENT.allows(crate::Feature::DeleteOriginals),
             last_vault: s.last_vault_path().map(|p| LastVault {
-                name: p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
+                name: self
+                    .remote_name(&p)
+                    .or_else(|| Some(p.file_name()?.to_string_lossy().into_owned()))
                     .unwrap_or_else(|| p.display().to_string()),
                 path: p.display().to_string(),
             }),
@@ -562,7 +563,7 @@ impl AppService {
         }
         *guard(&self.pending) = Some(path.clone());
         self.clear_pending_keyfile();
-        Ok(FolderInfo::for_dir(&path, path.display().to_string(), kind))
+        Ok(self.folder_info(&path))
     }
 
     /// Facts about the app.
@@ -592,7 +593,10 @@ impl AppService {
             let (algorithm, master_key_locked) =
                 session.with_key(|k| Ok((k.algorithm().display_name(), k.is_memory_locked())))?;
             Ok(VaultDetails {
-                folder: session.dir.display().to_string(),
+                folder: match &session.remote {
+                    Some(remote) => remote.name().to_owned(),
+                    None => session.dir.display().to_string(),
+                },
                 algorithm,
                 kdf_memory_kib: kdf.mem_kib,
                 kdf_iterations: kdf.iterations,

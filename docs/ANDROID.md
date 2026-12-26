@@ -16,6 +16,7 @@ iOS is not planned (it requires a Mac and a paid developer account).
 - [SDK & build flavors](#sdk--build-flavors)
 - [What is different on Android](#what-is-different-on-android)
 - [Vaults anywhere (sideload build)](#vaults-anywhere-sideload-build)
+- [Vaults on a server, through another app](#vaults-on-a-server-through-another-app)
 - [Going to the background, and the file picker](#going-to-the-background-and-the-file-picker)
 - [Add folder (Storage Access Framework)](#add-folder-storage-access-framework)
 - [Share sheet ("Share → Pyxis")](#share-sheet-share--pyxis)
@@ -50,6 +51,7 @@ controls that would lead to an error. The rules are plain functions unit-tested 
 | --- | --- | --- |
 | Where vaults live | Any folder you choose | Any folder on the phone or SD card (needs "All files access"), or inside Pyxis (`<app data>/vaults/<name>`, deleted on uninstall). Play Store build: inside Pyxis only |
 | Folder picker | Yes | Android's folder picker, for a vault's folder (sideload build only) |
+| Vault on a server | Through a mounted folder | Through another app's folders (`ACTION_OPEN_DOCUMENT_TREE`), view only, vaults for a synced folder only |
 | Move vault… | Yes | Yes (sideload build only) |
 | Add files | Native file dialog | Android's picker (`ACTION_OPEN_DOCUMENT`, read and write; `content://` files, opened by Rust via JNI) |
 | Add folder | Yes | Yes: Android's folder picker (Storage Access Framework), walked by Rust (`crates/pyxis-service/src/tree.rs`) |
@@ -71,7 +73,8 @@ Vault names: 1 to 64 characters after trimming, no leading or trailing dot, none
 is refused. In the Play Store build, anything outside `<app data>/vaults` is also refused.
 
 Error codes (`crates/pyxis-core/src/problem.rs`, mirrored in `app/lib/core/errors.dart`):
-`not-on-this-device`, `not-enough-memory`, `delete-not-allowed`, and `original-changed`.
+`not-on-this-device`, `not-enough-memory`, `delete-not-allowed`, `original-changed`, `unreachable`, and
+`view-only`.
 
 Images, thumbnails, text/Markdown notes, and rendered PDF pages are returned from Rust to Flutter
 as raw bytes in RAM (never written to disk and zero-wiped on cache eviction or Lock). Videos and
@@ -95,7 +98,8 @@ computer) can open it with the password.
   a vault's folder; **New vault** lets you choose `Where to keep it` (`Documents/Pyxis (default)`,
   `Choose folder…`, or `Inside Pyxis (app storage)`).
 - **Folder picker:** Only folders on internal storage or an SD card / USB drive have a real path;
-  Downloads, cloud drives, and other apps' folders are refused.
+  Downloads, cloud drives, and other apps' folders are refused. Vaults for a synced folder are the exception:
+  they can be opened in another app's folder and copied there (see below).
 - **Move** (while locked, never decrypts; `crates/pyxis-service/src/relocate.rs`): copies
   into `<destination>/<name>` (fsync, byte-for-byte comparison), `vault.pxh` last, and only then
   deletes the old files. Any failure removes the partial copy and leaves the original intact. While
@@ -125,6 +129,40 @@ When `PYXIS_PLAY_STORE=1` is set, `app/android/app/build.gradle.kts` sets
 
 ---
 
+## Vaults on a server, through another app
+
+**Open vault on a server…** (both builds) opens a [vault for a synced folder](FORMAT.md) that another app has:
+one that connects to a server and shows its folders in Android's picker (a `DocumentsProvider`), such as
+SFTP-SAF. Pyxis still has no `INTERNET` permission. How to use it: [USER_GUIDE.md](USER_GUIDE.md) §9.
+
+- **Permission:** `ACTION_OPEN_DOCUMENT_TREE`, with a persisted **read** grant for that one folder
+  (`takePersistableUriPermission`). It is given back when the vault is taken off the list.
+- **The copy** (`crates/pyxis-service/src/remote/mirror.rs`): `<app data>/remote/<random id>/` has the vault's
+  `vault.pxh` and `roots/`, `remote.json` (the folder's address and name in the other app), and `pages/`. It
+  is brought up to date before each unlock and with **Look for changes**. If that fails, the vault does not open:
+  the copy may be an old state. Copies that are not on the list any more are deleted.
+- **The data** (`remote/fetch.rs`): pages of the packs are fetched when something reads them, by at most 3
+  threads that each keep one file open and read ahead. All page reads go through `PackSource`
+  (`crates/pyxis-core/src/container/packs/source.rs`); every page is authenticated there like one from a file.
+  No answer for 30 seconds counts as unreachable. Lock, Cancel and leaving the app end all waits.
+- **The cache** (`remote/cache.rs`): fetched pages stay in `pages/`, encrypted as they came, up to 1 GiB, and never
+  more than a quarter of the free space. What was not used for longest goes first.
+- **Copying a vault there** (`remote/copy.rs`, `remote/upload.rs`): **Copy into a new vault…** for a synced folder
+  can go to a folder of another app. The picked folder is read and written with a grant that is not persisted;
+  only reading is kept if the copy worked and the vault is put on the list. Each pack is made in memory, written
+  through a `PackTarget` (`crates/pyxis-core/src/container/packs/target.rs`) by one of 3 threads, then read back
+  and compared, and written again up to 4 times if that fails. The read-back is needed: when SFTP-SAF's
+  connection breaks, it opens another one and goes on, and what was on its way is missing in the middle of the
+  file, without an error and with the right length. No more than 64 MiB wait at a time. The empty vault that the
+  copy starts with (at most 32 MiB, encrypted) is on the phone until the end. When the other app also lists all
+  packs and the root with the right length, `vault.pxh` is written, so an unfinished copy is no vault. If the
+  copy fails, is cancelled, or the vault locks, the new folder is deleted.
+- **View only:** everything that would change the vault is refused in Rust (`view-only`). So is what would
+  download all of it: check, recover, duplicates, and copying into a new vault. Previews are made only from
+  pictures of up to 1 MiB.
+
+---
+
 ## Going to the background, and the file picker
 
 Android's file picker is another app's Activity, so opening it pauses Pyxis—which normally locks the
@@ -137,6 +175,10 @@ handles this cleanly:
 - While a ticket is held, and for at most **5 minutes** after it was taken, pausing does not lock.
   If the picker is still open when the 5 minutes expire, a timer locks the vault anyway.
 - Once the picker returns, backgrounding locks immediately again.
+- A vault that is still being opened when Pyxis goes to the background does not open.
+- Long work that holds the auto-lock off (`AutoLockController.beginHold`: adding files, exports, merging, copying the vault)
+  also keeps the screen on, since a screen that turns off locks the vault and ends the work. Leaving Pyxis still
+  does that.
 - Shares do not touch the guard: sharing into Pyxis brings it to the foreground.
 - Background locking is triggered by Flutter's `WidgetsBindingObserver.didChangeAppLifecycleState`
   in `app/lib/main.dart` (`AppLifecycleState.paused` → `onAppPaused()` → Rust

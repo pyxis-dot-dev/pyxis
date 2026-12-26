@@ -769,9 +769,9 @@ impl AppService {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let bytes_read = Arc::new(AtomicU64::new(0));
-        let reader = VaultEntryReader::new(session, id, size, cancel, bytes_read);
+        let reader = VaultEntryReader::new(session.clone(), id, size, cancel, bytes_read);
 
-        let res = catch_unwind(AssertUnwindSafe(move || match format {
+        let inspect = AssertUnwindSafe(move || match format {
             ArchiveFormat::Zip => zip_codec::inspect(reader, limits),
             ArchiveFormat::SevenZ => {
                 sevenz_codec::inspect(reader, password.as_deref().map(String::as_str), limits)
@@ -779,13 +779,13 @@ impl AppService {
             ArchiveFormat::Rar => {
                 rar_codec::inspect(reader, password.as_deref().map(String::as_bytes), limits)
             }
-        }));
-        match res {
+        });
+        session.or_unreachable(|| match catch_unwind(inspect) {
             Ok(inner) => inner,
             Err(_) => Err(AppError::from(
                 "This archive appears damaged and could not be inspected safely.",
             )),
-        }
+        })
     }
 
     /// Extracts a vault archive directly into the unlocked vault (zero plaintext on disk).

@@ -419,6 +419,10 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
     [LAWS.md](LAWS.md)), and Pyxis says that something is still missing.
   - Padding hides how full the vault is. That is on by default, and adds one larger upload now and then.
   - What several devices saved at the same time is merged by the rule above, without copying any data.
+  - On Android, such a vault can stay on a server. Pyxis opens it through another app that connects there
+    (SFTP-SAF, for example), downloads only what is looked at, and still has no permission for the network.
+    A vault on the phone can be copied straight there. Otherwise view only for now
+    ([docs/ANDROID.md](docs/ANDROID.md)).
   - `pyxis convert` and **Copy into a new vault…** in the app copy a vault from one layout to the other, or
     into one of the same kind with a new master key.
   - Up to 1 TiB, or 4 TiB if it is made for that (`--large`, **For more than 1 TiB**). Measured with the

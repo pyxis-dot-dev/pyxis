@@ -69,6 +69,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<void> clearPendingKeyfile();
 
+  /// Deletes what is on this device of the open vault.
+  Future<void> clearRemoteCache();
+
   Future<void> closeDisc({String? token});
 
   /// Lets go of the other copy and its key.
@@ -89,15 +92,26 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   Future<FfiCompactionPlan?> containerCompactionPlan();
 
   /// Copies everything in the open vault into a new one at `dest`: for a
-  /// synced folder (`hide_used`: padded, `large`: for up to 4 TiB), or with a single file. Same
-  /// password and keyfile, a new master key, no recovery key. The open
-  /// vault is not changed.
+  /// synced folder (`hide_used`: padded, `large`: for up to 4 TiB), or with
+  /// a single file. Same password and keyfile, a new master key, no recovery
+  /// key. The open vault is not changed. `dest` is a folder, or the path that
+  /// `copy_dest_from_name` gave.
   Future<void> convertVault({
     required String dest,
     required String password,
     required bool toSynced,
     required bool hideUsed,
     required bool large,
+  });
+
+  /// Android: where a copy of the open vault goes that is called `name`,
+  /// kept where `place` says (`app`, `default`, or `pick`). One for a synced
+  /// folder can also go to a folder of another app. `None` when the folder
+  /// picker was cancelled.
+  Future<FfiCopyDest?> copyDestFromName({
+    required String name,
+    String? place,
+    required bool toSynced,
   });
 
   Future<FfiCreateArchiveResult> createArchive({
@@ -164,6 +178,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiSettingsView> forgetLastVault();
 
+  /// Takes such a vault off the list, and deletes what is on this device of
+  /// it. `path` is what `mobile_vaults` says.
+  Future<void> forgetRemoteVault({required String path});
+
   /// pyxisOS (F9): drop a verified key that will not be used.
   void forgetVerified();
 
@@ -201,6 +219,11 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   /// Opens a vault `.iso` for browsing (replaces the disc open before).
   Future<FfiDiscInfo> inspectDisc({required String entryId});
+
+  /// Everything that waits for the other app fails now. Called before
+  /// `lock` and `on_app_paused`, which else would have to wait for a free
+  /// worker thread.
+  void interruptRemote();
 
   Future<List<FfiEstimate>> kdfBenchmark();
 
@@ -269,6 +292,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<String?> pickRecoverDest();
 
+  /// Android: lets the user choose a vault for a synced folder that another
+  /// app has, such as one for a server. It can only be viewed.
+  Future<FfiFolderInfo?> pickRemoteVault();
+
   Future<FfiFolderInfo?> pickVault();
 
   FfiPlatformInfo platformInfo();
@@ -326,7 +353,13 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   /// `None` when the folder picker was cancelled.
   Future<String?> recoverDestFromName({required String name, String? place});
 
+  /// Looks what other devices have saved in the open vault since then.
+  Future<void> refreshRemote();
+
   Future<FfiRekeyResult> rekeyVault({required String password});
+
+  /// `None` if the open vault is not in another app.
+  Future<FfiRemoteDetails?> remoteDetails();
 
   Future<void> removeRecoveryKey({required String currentPassword});
 

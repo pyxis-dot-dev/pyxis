@@ -416,6 +416,28 @@ class FfiConflictInfo {
 
 enum FfiConflictMode { keepBoth, skip, replace }
 
+/// Where a copy of the open vault is to go.
+class FfiCopyDest {
+  /// For `convert_vault`.
+  final String path;
+
+  /// If it is in another app: the name of the folder that was chosen there.
+  final String? remoteFolder;
+
+  const FfiCopyDest({required this.path, this.remoteFolder});
+
+  @override
+  int get hashCode => path.hashCode ^ remoteFolder.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiCopyDest &&
+          runtimeType == other.runtimeType &&
+          path == other.path &&
+          remoteFolder == other.remoteFolder;
+}
+
 /// Request to create an in-vault archive. Intentionally does not implement
 /// `Debug` or `Clone` so the raw FFI `password` string cannot be formatted
 /// into logs or duplicated on the heap before `From` wraps it in `Zeroizing`.
@@ -1244,11 +1266,15 @@ class FfiFolderInfo {
   final bool requiresKeyfile;
   final bool hasRecoveryKey;
 
+  /// The vault is in another app, and can only be viewed.
+  final bool remote;
+
   const FfiFolderInfo({
     required this.path,
     required this.kind,
     required this.requiresKeyfile,
     required this.hasRecoveryKey,
+    required this.remote,
   });
 
   @override
@@ -1256,7 +1282,8 @@ class FfiFolderInfo {
       path.hashCode ^
       kind.hashCode ^
       requiresKeyfile.hashCode ^
-      hasRecoveryKey.hashCode;
+      hasRecoveryKey.hashCode ^
+      remote.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1266,7 +1293,8 @@ class FfiFolderInfo {
           path == other.path &&
           kind == other.kind &&
           requiresKeyfile == other.requiresKeyfile &&
-          hasRecoveryKey == other.hasRecoveryKey;
+          hasRecoveryKey == other.hasRecoveryKey &&
+          remote == other.remote;
 }
 
 class FfiGrowPendingView {
@@ -2170,6 +2198,27 @@ class FfiRekeyResult {
           locked == other.locked;
 }
 
+/// The open vault, if it is in another app.
+class FfiRemoteDetails {
+  final String name;
+
+  /// What is on this device of it, encrypted.
+  final BigInt cachedBytes;
+
+  const FfiRemoteDetails({required this.name, required this.cachedBytes});
+
+  @override
+  int get hashCode => name.hashCode ^ cachedBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiRemoteDetails &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          cachedBytes == other.cachedBytes;
+}
+
 class FfiSalvageView {
   final String dest;
   final bool usedOlderGeneration;
@@ -2721,10 +2770,19 @@ class FfiVaultEntry {
   final String place;
   final String? path;
 
-  const FfiVaultEntry({required this.name, required this.place, this.path});
+  /// It is in another app.
+  final bool remote;
+
+  const FfiVaultEntry({
+    required this.name,
+    required this.place,
+    this.path,
+    required this.remote,
+  });
 
   @override
-  int get hashCode => name.hashCode ^ place.hashCode ^ path.hashCode;
+  int get hashCode =>
+      name.hashCode ^ place.hashCode ^ path.hashCode ^ remote.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2733,7 +2791,8 @@ class FfiVaultEntry {
           runtimeType == other.runtimeType &&
           name == other.name &&
           place == other.place &&
-          path == other.path;
+          path == other.path &&
+          remote == other.remote;
 }
 
 class FfiVaultFeatures {
@@ -2791,6 +2850,9 @@ class FfiVaultInfo {
   final String algorithm;
   final int algorithmId;
   final bool readOnly;
+
+  /// It is in another app.
+  final bool remote;
   final String? warning;
   final BigInt? reservedBytes;
   final int? pageSize;
@@ -2803,6 +2865,7 @@ class FfiVaultInfo {
     required this.algorithm,
     required this.algorithmId,
     required this.readOnly,
+    required this.remote,
     this.warning,
     this.reservedBytes,
     this.pageSize,
@@ -2817,6 +2880,7 @@ class FfiVaultInfo {
       algorithm.hashCode ^
       algorithmId.hashCode ^
       readOnly.hashCode ^
+      remote.hashCode ^
       warning.hashCode ^
       reservedBytes.hashCode ^
       pageSize.hashCode ^
@@ -2833,6 +2897,7 @@ class FfiVaultInfo {
           algorithm == other.algorithm &&
           algorithmId == other.algorithmId &&
           readOnly == other.readOnly &&
+          remote == other.remote &&
           warning == other.warning &&
           reservedBytes == other.reservedBytes &&
           pageSize == other.pageSize &&

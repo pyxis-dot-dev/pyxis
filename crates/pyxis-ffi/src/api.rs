@@ -13,23 +13,24 @@
 
 use crate::dto::{
     FfiAddResult, FfiAppInfo, FfiArchiveInspection, FfiCapacityStatus, FfiCheckResult,
-    FfiCheckView, FfiCleanupDetails, FfiCompactionPlan, FfiCreateArchiveRequest,
+    FfiCheckView, FfiCleanupDetails, FfiCompactionPlan, FfiCopyDest, FfiCreateArchiveRequest,
     FfiCreateArchiveResult, FfiDeleteResult, FfiDiscExtractRequest, FfiDiscExtractResult,
     FfiDiscFolder, FfiDiscInfo, FfiEntryInfo, FfiEntryList, FfiError, FfiEstimate, FfiExportResult,
     FfiExtractRequest, FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMergeCopy,
     FfiMergeDecision, FfiMergePreview, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult,
     FfiPdfSearchHit, FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus,
-    FfiRekeyResult, FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView,
-    FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry,
-    FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
+    FfiRekeyResult, FfiRemoteDetails, FfiSalvageView, FfiSaveResult, FfiSettingsInput,
+    FfiSettingsView, FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails,
+    FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
 use crate::providers::{FfiEventSink, build_providers};
 use flutter_rust_bridge::frb;
+use pyxis_core::problem::Problem;
 use pyxis_core::vault::Layout;
 use pyxis_service::panel::DragDropKind;
-use pyxis_service::{AppService, DrainOps};
+use pyxis_service::{AppError, AppService, DrainOps};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -237,6 +238,47 @@ impl PyxisHandle {
             .open_known_vault(path)
             .map(Into::into)
             .map_err(Into::into)
+    }
+
+    /// Android: lets the user choose a vault for a synced folder that another
+    /// app has, such as one for a server. It can only be viewed.
+    pub fn pick_remote_vault(&self) -> Result<Option<FfiFolderInfo>, FfiError> {
+        self.service
+            .pick_remote_vault()
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    /// Takes such a vault off the list, and deletes what is on this device of
+    /// it. `path` is what `mobile_vaults` says.
+    pub fn forget_remote_vault(&self, path: String) -> Result<(), FfiError> {
+        self.service.forget_remote_vault(&path).map_err(Into::into)
+    }
+
+    /// Looks what other devices have saved in the open vault since then.
+    pub fn refresh_remote(&self) -> Result<(), FfiError> {
+        self.service.refresh_remote().map_err(Into::into)
+    }
+
+    /// `None` if the open vault is not in another app.
+    pub fn remote_details(&self) -> Result<Option<FfiRemoteDetails>, FfiError> {
+        self.service
+            .remote_details()
+            .map(|o| o.map(Into::into))
+            .map_err(Into::into)
+    }
+
+    /// Deletes what is on this device of the open vault.
+    pub fn clear_remote_cache(&self) -> Result<(), FfiError> {
+        self.service.clear_remote_cache().map_err(Into::into)
+    }
+
+    /// Everything that waits for the other app fails now. Called before
+    /// `lock` and `on_app_paused`, which else would have to wait for a free
+    /// worker thread.
+    #[frb(sync)]
+    pub fn interrupt_remote(&self) {
+        self.service.interrupt_remote();
     }
 
     pub fn open_last_vault(&self) -> Result<FfiFolderInfo, FfiError> {
@@ -681,7 +723,8 @@ impl PyxisHandle {
     /// Copies everything in the open vault into a new one at `dest`: for a
     /// synced folder (`hide_used`: padded, `large`: for up to 4 TiB), or with
     /// a single file. Same password and keyfile, a new master key, no recovery
-    /// key. The open vault is not changed.
+    /// key. The open vault is not changed. `dest` is a folder, or the path that
+    /// `copy_dest_from_name` gave.
     pub fn convert_vault(
         &self,
         dest: String,
@@ -785,6 +828,20 @@ impl PyxisHandle {
         self.service
             .recover_dest_from_name(&name, place)
             .map_err(Into::into)
+    }
+
+    /// Android: where a copy of the open vault goes that is called `name`,
+    /// kept where `place` says (`app`, `default`, or `pick`). One for a synced
+    /// folder can also go to a folder of another app. `None` when the folder
+    /// picker was cancelled.
+    pub fn copy_dest_from_name(
+        &self,
+        name: String,
+        place: Option<String>,
+        to_synced: bool,
+    ) -> Result<Option<FfiCopyDest>, FfiError> {
+        let dest = (self.service).copy_dest_from_name(&name, place, to_synced)?;
+        Ok(dest.map(Into::into))
     }
 
     pub fn recover_container(
@@ -1151,6 +1208,9 @@ fn media_reply_to_bytes(mut reply: pyxis_service::media::Reply) -> Result<MediaB
             mime: reply.content_type.to_owned(),
         });
     }
+    if reply.status == 504 {
+        return Err(AppError::kind(Problem::Unreachable).into());
+    }
     let code = match reply.status {
         400 => "invalid-input",
         401 | 423 => "locked",
@@ -1421,6 +1481,7 @@ mod tests {
             (422, "tampered"),
             (423, "locked"),
             (503, "busy"),
+            (504, "unreachable"),
             (500, "other"),
         ] {
             let err = media_reply_to_bytes(Reply {

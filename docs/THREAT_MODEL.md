@@ -638,7 +638,7 @@ Unix, written atomically. It holds only:
 * the container growth preference (`containerGrow`: ask or auto);
 * whether to remember the last vault, and, if so, **the path of the last vault folder you unlocked or
   created** (never a password, key, file name or anything from inside the vault).
-* Android sideload build only: the same, for every vault folder outside the app you opened
+* Android only: the same, for every vault folder outside the app and every vault on a server you opened
   (`knownVaults`, at most 32 paths, for the start screen's list; dropped when remembering is off).
 
 The path tells anyone who can read your user account's files where your vault is (they could also
@@ -714,7 +714,8 @@ through Dart.
   (Flutter `WidgetsBindingObserver` `AppLifecycleState.paused`: home, app switcher, screen off, a
   call), Rust locks: the key is wiped, caches are cleared, and Flutter pops pushed routes back to
   the lock screen, whatever the "lock when hidden" setting says. A rekey past its commit point
-  finishes first (as on a computer), then the UI locks. Android may also kill the app in the
+  finishes first (as on a computer), then the UI locks. A vault that is still being opened does
+  not open. Android may also kill the app in the
   background; the vault is then simply locked. **One exception:** Add files
   opens Android's file picker, which is another app's screen and so sends
   Pyxis to the background. While that picker is open (a ticket taken right
@@ -752,6 +753,24 @@ through Dart.
   entries, each folder once) and the same name rules as on a computer; a
   folder picker open counts like the file picker for the background-lock
   exception (5 minutes at most).
+* **A vault on a server** is read through another app that you chose, such as an SFTP app. That app and the
+  server see what a sync service would see (§2, *Vaults for a synced folder*), and also **which parts are
+  read and when**: opening a file reads the packs with its data. They never get a key, a password or anything
+  decrypted, and every page they give is authenticated. They can keep data back, which shows as "can't be
+  reached" or as not completely uploaded, and they can show an **older state** of the vault, which nothing can
+  detect. On the phone, in Pyxis's private storage (`<app data>/remote/`, not in backups):
+  * the vault's header and roots, and what was read of the packs, **encrypted as it came**, up to 1 GiB.
+    Someone with that copy and the password can read it, also after the password was changed on the server.
+    **Delete what was downloaded** and **Remove from the list** delete the parts that were read, but as
+    everywhere on flash storage, old blocks may survive;
+  * the folder's address in the other app and its name. **The address can contain the server's name, your user
+    name there and the path.** It is never logged or put into an error message. It is deleted when the vault is
+    removed from the list, or once it is locked if "Remember last vault" is off.
+  A vault can also be **copied there**. That app gets only encrypted files, and Pyxis may write in the folder you
+  pick until it is closed. Pyxis reads every file back and compares it before the copy counts as done, because an
+  app that loses its connection can leave a gap without saying so. What a server damages after that is noticed
+  when you open the file. A copy that was not finished is no vault, but if it can't be deleted, its encrypted
+  files stay on the server, and Pyxis says so.
 * **Memory.** Argon2 "Paranoid" (1 GiB) can't be chosen for a new vault,
   and before unlocking Pyxis checks that the vault's Argon2 memory plus 64
   MiB is free, so a phone doesn't kill the app mid-unlock. Decrypted
