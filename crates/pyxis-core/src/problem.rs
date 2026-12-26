@@ -91,10 +91,15 @@ pub enum Problem {
     /// Something in a vault for a synced folder has not arrived yet, or was
     /// lost.
     NotSynced,
+    /// The place where the vault is stored (another app, a server) did not
+    /// answer. Nothing is wrong with the vault.
+    Unreachable,
+    /// A vault that is stored in another app can only be viewed.
+    ViewOnly,
 }
 
 impl Problem {
-    pub const ALL: [Problem; 30] = [
+    pub const ALL: [Problem; 32] = [
         Problem::WrongPassword,
         Problem::NotAVault,
         Problem::UnsupportedVersion,
@@ -125,6 +130,8 @@ impl Problem {
         Problem::NoRecoveryKey,
         Problem::VaultFileReplaced,
         Problem::NotSynced,
+        Problem::Unreachable,
+        Problem::ViewOnly,
     ];
 
     /// The stable code ("disk-full"). Shared with ui/errors.js.
@@ -160,6 +167,8 @@ impl Problem {
             Problem::NoRecoveryKey => "no-recovery-key",
             Problem::VaultFileReplaced => "vault-file-replaced",
             Problem::NotSynced => "not-synced",
+            Problem::Unreachable => "unreachable",
+            Problem::ViewOnly => "view-only",
         }
     }
 
@@ -236,6 +245,10 @@ impl Problem {
             }
             Problem::NotSynced => {
                 "This vault is not completely in this folder yet, or part of it was lost."
+            }
+            Problem::Unreachable => "The place where this vault is stored can't be reached.",
+            Problem::ViewOnly => {
+                "This vault is stored in another app. Pyxis can show it, but not change it."
             }
         }
     }
@@ -324,6 +337,11 @@ impl Problem {
                 "Wait until your sync app has finished, then lock the vault and unlock it \
                  again. If nothing changes, the missing files may still be on another device."
             }
+            Problem::Unreachable => {
+                "Check the internet connection, and that the app that connects to the storage \
+                 can open the folder. Nothing is wrong with the vault itself."
+            }
+            Problem::ViewOnly => "To change it, open the vault on a computer.",
         }
     }
 }
@@ -550,6 +568,8 @@ fn explain_container(e: &ContainerError) -> Explained {
             e.to_string(),
         ),
         ContainerError::NotSynced => Explained::new(Problem::NotSynced, e.to_string()),
+        ContainerError::Unreachable => Explained::new(Problem::Unreachable, e.to_string()),
+        ContainerError::ViewOnly => Explained::new(Problem::ViewOnly, e.to_string()),
     }
 }
 

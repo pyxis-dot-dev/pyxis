@@ -402,6 +402,7 @@ impl Inspector {
     }
 
     fn from_open(container: &Container) -> Result<Inspector, ContainerError> {
+        container.disk.check_local()?;
         let header = store::read_header(&container.dir)?;
         let params = header.container().clone();
         let (disk, root) = match &container.disk {

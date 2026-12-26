@@ -15,6 +15,7 @@
 
 use crate::chunked::{ChunkedReader, decrypt_stream, encrypt_stream};
 use crate::cipher::{Algorithm, FILE_RANDOM_LEN, FileCipher, VaultKey, derive_aes_entry_key};
+use crate::container::packs::tests::remote::{Answer, Server, mirror, open_from};
 use crate::container::packs::tests::{Files, Vault, World, clean::Fleet, on_disk, put};
 use crate::container::{
     self, Container, ContainerError, CrashAt, OtherCopy, SuperblockHealth, data_offset,
@@ -2085,6 +2086,24 @@ proptest! {
                     }
                 }
                 Err(ContainerError::NotSynced) => {}
+                Err(e) => prop_assert!(false, "{}", e),
+            }
+            // The same if only the roots are here, and the packs are read from
+            // a server. That one may stop answering at any time.
+            let here = scratch.0.join("mirror");
+            mirror(&dir, &here);
+            let server = Server::new(&dir);
+            let local = Vault::try_open(&dir).ok().map(|vault| vault.files());
+            let remote = open_from(&here, server.clone()).ok().map(|vault| vault.files());
+            prop_assert!(local == remote);
+            server.answer(world.dice.roll(12), Answer::Unreachable);
+            match open_from(&here, server.clone()) {
+                Ok(vault) => {
+                    server.answer(0, Answer::Right);
+                    prop_assert!(Some(vault.files()) == local);
+                }
+                Err(ContainerError::Unreachable) => {}
+                Err(ContainerError::NotSynced) => prop_assert!(local.is_none()),
                 Err(e) => prop_assert!(false, "{}", e),
             }
             for (name, bytes) in &all {

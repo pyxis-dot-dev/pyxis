@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 mod clean;
 mod save;
+mod source;
 mod states;
 mod table;
 #[cfg(test)]
@@ -44,6 +45,7 @@ mod tidy;
 
 pub use clean::{CleanupPlan, Expired};
 pub(super) use save::{MAX_PAGES_TO_FILL, too_large};
+pub use source::{Ahead, PackPage, PackSource, SourceError, is_root_name, pack_id, pack_name};
 pub use states::{OtherState, SyncState};
 pub(super) use states::{State, read_states};
 pub(super) use table::{
@@ -68,6 +70,8 @@ pub(crate) const PACK_PAGE_COUNT: u32 = 8;
 
 pub const PACKS_DIR: &str = "packs";
 pub const ROOTS_DIR: &str = "roots";
+/// Length of a root file, whatever the page size of the vault is.
+pub const ROOT_LEN: u32 = 4096;
 const PACK_ENDING: &str = "pxp";
 const ROOT_ENDING: &str = "pxr";
 /// Pack files that stay open for reading.
@@ -77,6 +81,9 @@ const MAX_HANDLES: usize = 16;
 pub(crate) struct Packs {
     /// The vault folder.
     dir: PathBuf,
+    /// Where the packs are, if they are not in that folder. The vault can't be
+    /// changed then.
+    source: Option<Arc<dyn PackSource>>,
     /// The packs that were read last, the latest at the end.
     handles: Mutex<Vec<(PackId, Arc<File>)>>,
     /// What the change that is being made has written.
@@ -137,6 +144,7 @@ impl Packs {
     pub(super) fn new(dir: &Path) -> Box<Packs> {
         Box::new(Packs {
             dir: dir.to_path_buf(),
+            source: None,
             handles: Mutex::new(Vec::new()),
             draft: Draft::default(),
             streams: BTreeMap::new(),
@@ -165,7 +173,9 @@ impl Packs {
 
     /// The same files, for reading only.
     pub(super) fn reader(&self) -> Box<Packs> {
-        Packs::new(&self.dir)
+        let mut packs = Packs::new(&self.dir);
+        packs.source.clone_from(&self.source);
+        packs
     }
 
     /// `index`, the one that is open, now stands for the state `other` as
@@ -223,7 +233,16 @@ impl Packs {
         &self,
         page_size: u32,
         page: &PageRef,
+        ahead: Ahead<'_>,
     ) -> Result<Vec<u8>, ContainerError> {
+        if let Some(source) = &self.source {
+            let page = source.read(page.into(), ahead)?;
+            return if page.len() == page_size as usize {
+                Ok(page)
+            } else {
+                Err(ContainerError::NotHere)
+            };
+        }
         let file = self.open_pack(&page.instance)?;
         let offset = u64::from(page.index) * u64::from(page_size);
         read_at(&file, offset, page_size).map_err(|e| match e.kind() {
@@ -232,8 +251,16 @@ impl Packs {
         })
     }
 
+    /// What was read of this page is not right. Whether to read it again.
+    pub(super) fn forget(&self, page: &PageRef) -> bool {
+        match &self.source {
+            Some(source) => source.forget(page.into()),
+            None => self.forget_handle(&page.instance),
+        }
+    }
+
     /// Whether the pack was open. The next read opens it anew.
-    pub(super) fn forget_handle(&self, id: &PackId) -> bool {
+    fn forget_handle(&self, id: &PackId) -> bool {
         let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
         let before = handles.len();
         handles.retain(|(open, _)| open != id);
@@ -362,6 +389,7 @@ impl Packs {
     }
 
     fn write_new(&self, folder: &str, name: &str, bytes: &[u8]) -> Result<(), ContainerError> {
+        self.check_local()?;
         let folder = self.dir.join(folder);
         match store::create_private_dir(&folder) {
             Ok(()) => store::sync_dir(&self.dir),
@@ -432,17 +460,20 @@ impl Packs {
     /// root that lists it, it is not part of the vault.
     fn delete_pack(&self, id: &PackId) -> bool {
         self.forget_handle(id);
-        delete(&self.pack_path(id))
+        self.check_local().is_ok() && delete(&self.pack_path(id))
     }
 
     /// Whether the file is gone.
     fn delete_root(&self, id: &RootId) -> bool {
-        delete(&self.root_path(id))
+        self.check_local().is_ok() && delete(&self.root_path(id))
     }
 
     /// The packs that are completely there: (id, pages).
     fn list_packs(&self, page_size: u32) -> io::Result<Vec<(PackId, u32)>> {
-        let mut packs = list_files(&self.dir.join(PACKS_DIR), PACK_ENDING)?;
+        let mut packs = match &self.source {
+            Some(source) => source.packs(),
+            None => list_files(&self.dir.join(PACKS_DIR), PACK_ENDING)?,
+        };
         packs.retain(|(_, len)| len.is_multiple_of(u64::from(page_size)));
         Ok(packs
             .into_iter()
@@ -487,6 +518,7 @@ impl Packs {
         progress: &mut dyn FnMut(u64),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<(), ContainerError> {
+        self.check_local()?;
         let copy = Packs::new(dest);
         let mut done = 0;
         for id in self.packs_to_copy(page_size, index)?.0 {
@@ -558,6 +590,11 @@ fn file_name(id: &[u8; 16], ending: &str) -> String {
     format!("{}.{ending}", store::to_hex(id))
 }
 
+/// The id that is the name of a file with this ending.
+fn id_of(name: &str, ending: &str) -> Option<[u8; 16]> {
+    store::from_hex(name.strip_suffix(ending)?.strip_suffix('.')?)
+}
+
 /// A file of a pack vault, other than `vault.pxh`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackFile {
@@ -592,10 +629,9 @@ fn list_files(folder: &Path, ending: &str) -> io::Result<Vec<([u8; 16], u64)>> {
     for item in listing {
         let item = item?;
         let name = item.file_name();
-        let id = (name.to_str())
-            .and_then(|name| name.strip_suffix(ending)?.strip_suffix('.'))
-            .and_then(store::from_hex);
-        let Some(id) = id else { continue };
+        let Some(id) = name.to_str().and_then(|name| id_of(name, ending)) else {
+            continue;
+        };
         match item.metadata() {
             Ok(meta) if meta.file_type().is_file() => found.push((id, meta.len())),
             Ok(_) => {}

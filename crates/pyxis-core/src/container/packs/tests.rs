@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) mod clean;
 pub(super) mod disk;
+pub(crate) mod remote;
 
 const PW: &[u8] = b"testpass";
 const PAGE: u32 = 1024;
