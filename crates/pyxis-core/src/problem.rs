@@ -96,10 +96,18 @@ pub enum Problem {
     Unreachable,
     /// A vault that is stored in another app can only be viewed.
     ViewOnly,
+    /// The remote server rejected the transport credentials (SFTP, WebDAV, S3).
+    RemoteAuthFailed,
+    /// First SFTP connection to a host whose SSH host key is not pinned yet.
+    HostKeyUnknown,
+    /// The SFTP server's SSH host key no longer matches the pinned fingerprint.
+    HostKeyChanged,
+    /// TLS handshake/certificate validation failed or a non-HTTPS endpoint was refused.
+    TlsError,
 }
 
 impl Problem {
-    pub const ALL: [Problem; 32] = [
+    pub const ALL: [Problem; 36] = [
         Problem::WrongPassword,
         Problem::NotAVault,
         Problem::UnsupportedVersion,
@@ -132,6 +140,10 @@ impl Problem {
         Problem::NotSynced,
         Problem::Unreachable,
         Problem::ViewOnly,
+        Problem::RemoteAuthFailed,
+        Problem::HostKeyUnknown,
+        Problem::HostKeyChanged,
+        Problem::TlsError,
     ];
 
     /// The stable code ("disk-full"). Shared with ui/errors.js.
@@ -169,6 +181,10 @@ impl Problem {
             Problem::NotSynced => "not-synced",
             Problem::Unreachable => "unreachable",
             Problem::ViewOnly => "view-only",
+            Problem::RemoteAuthFailed => "remote-auth-failed",
+            Problem::HostKeyUnknown => "host-key-unknown",
+            Problem::HostKeyChanged => "host-key-changed",
+            Problem::TlsError => "tls-error",
         }
     }
 
@@ -248,7 +264,15 @@ impl Problem {
             }
             Problem::Unreachable => "The place where this vault is stored can't be reached.",
             Problem::ViewOnly => {
-                "This vault is stored in another app. Pyxis can show it, but not change it."
+                "This vault is opened read-only. Pyxis can show it, but not change it."
+            }
+            Problem::RemoteAuthFailed => "The remote server rejected the login credentials.",
+            Problem::HostKeyUnknown => "This SFTP server's host key has not been verified yet.",
+            Problem::HostKeyChanged => {
+                "The SFTP server's host key does not match the fingerprint saved for this vault."
+            }
+            Problem::TlsError => {
+                "Pyxis could not establish a trusted HTTPS connection to the server."
             }
         }
     }
@@ -342,6 +366,19 @@ impl Problem {
                  can open the folder. Nothing is wrong with the vault itself."
             }
             Problem::ViewOnly => "To change it, open the vault on a computer.",
+            Problem::RemoteAuthFailed => {
+                "Check the username, password, SSH key, or access key and try again."
+            }
+            Problem::HostKeyUnknown => {
+                "Compare the SHA-256 fingerprint with your server before trusting it."
+            }
+            Problem::HostKeyChanged => {
+                "If you did not rebuild or change this server, do not connect. Otherwise remove \
+                 the saved profile and add it again to verify the new fingerprint."
+            }
+            Problem::TlsError => {
+                "Use an HTTPS endpoint with a valid certificate, and check the device clock."
+            }
         }
     }
 }

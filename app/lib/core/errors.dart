@@ -40,6 +40,10 @@ const Set<String> kPyxisErrorCodes = {
   'not-synced',
   'unreachable',
   'view-only',
+  'remote-auth-failed',
+  'host-key-unknown',
+  'host-key-changed',
+  'tls-error',
 };
 
 /// Normalized structured error shown in plain language with collapsible details.

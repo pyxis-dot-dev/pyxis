@@ -625,6 +625,8 @@ pub struct Container {
     /// is staged under a temporary name.
     path: PathBuf,
     disk: Disk,
+    /// True when opened read-only (no lock, zero writes) or from a `PackSource`.
+    read_only: bool,
     /// The commit `vault.pxc` must still be at when we write to it.
     mark: guard::DiskMark,
     key: VaultKey,
@@ -2219,6 +2221,7 @@ impl Container {
             dir: dir.to_path_buf(),
             path: dir.join(CONTAINER_FILE),
             disk,
+            read_only: false,
             mark: guard::DiskMark::default(),
             key,
             free: match params.layout {
@@ -2494,13 +2497,26 @@ impl Container {
                 "only a vault for a synced folder can be opened from somewhere else",
             ));
         }
-        Container::open_packs(dir, params, key, Some(source))
+        Container::open_packs(dir, params, key, Some(source), true)
     }
 
-    /// Whether this vault can only be read, because its packs are not in the
-    /// vault folder.
+    /// Opens an existing vault (either single-file `vault.pxc` or pack layout)
+    /// strictly read-only without acquiring `.pyxis.lock` or opening any file
+    /// for writing. Safe on read-only filesystems and removable USB drives.
+    pub fn open_readonly(dir: &Path, key: VaultKey) -> Result<Container, ContainerError> {
+        let header_path = dir.join(HEADER_FILE);
+        let container_path = dir.join(CONTAINER_FILE);
+        let params = read_checked_header(&header_path, &key)?.container().clone();
+        if params.layout != Layout::SingleFile {
+            return Container::open_packs(dir, params, key, None, true);
+        }
+        Container::open_single_file(dir, &container_path, params, key, true)
+    }
+
+    /// Whether this vault can only be read (remote `PackSource` or opened
+    /// strictly read-only via [`Container::open_readonly`]).
     pub fn is_view_only(&self) -> bool {
-        self.disk.check_local().is_err()
+        self.read_only || self.disk.check_local().is_err()
     }
 
     /// Opens a container from explicit header and container paths (used to
@@ -2515,12 +2531,26 @@ impl Container {
         check_lock(lock, dir)?;
         let params = read_checked_header(header_path, &key)?.container().clone();
         if params.layout != Layout::SingleFile {
-            return Container::open_packs(dir, params, key, None);
+            return Container::open_packs(dir, params, key, None, false);
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(container_path)?;
+        Container::open_single_file(dir, container_path, params, key, false)
+    }
+
+    fn open_single_file(
+        dir: &Path,
+        container_path: &Path,
+        params: ContainerParams,
+        key: VaultKey,
+        read_only: bool,
+    ) -> Result<Container, ContainerError> {
+        let file = if read_only {
+            File::open(container_path)?
+        } else {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(container_path)?
+        };
         let len = file.metadata()?.len();
         // Superblock slots are the first two pages. Live capacity is in
         // the authenticated superblock and may be larger than the header
@@ -2553,6 +2583,7 @@ impl Container {
 
         let mut container = Container {
             path: container_path.to_path_buf(),
+            read_only,
             mark: guard::DiskMark::new(randoms),
             generation: chosen.generation,
             slot_gen,
@@ -3678,6 +3709,9 @@ impl Container {
     }
 
     fn check_can_commit(&self) -> Result<(), ContainerError> {
+        if self.read_only {
+            return Err(ContainerError::ViewOnly);
+        }
         self.disk.check_local()?;
         if self.health != SuperblockHealth::Clean {
             return Err(ContainerError::UncertainState);

@@ -588,6 +588,134 @@ class FfiDeleteResult {
           errors == other.errors;
 }
 
+class FfiDirectHostKeyChallenge {
+  final String host;
+  final int port;
+  final String keyType;
+  final String fingerprintSha256;
+  final bool isMismatch;
+
+  const FfiDirectHostKeyChallenge({
+    required this.host,
+    required this.port,
+    required this.keyType,
+    required this.fingerprintSha256,
+    required this.isMismatch,
+  });
+
+  @override
+  int get hashCode =>
+      host.hashCode ^
+      port.hashCode ^
+      keyType.hashCode ^
+      fingerprintSha256.hashCode ^
+      isMismatch.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDirectHostKeyChallenge &&
+          runtimeType == other.runtimeType &&
+          host == other.host &&
+          port == other.port &&
+          keyType == other.keyType &&
+          fingerprintSha256 == other.fingerprintSha256 &&
+          isMismatch == other.isMismatch;
+}
+
+/// Non-secret metadata for a direct remote pack-vault profile (Android TV).
+class FfiDirectProfile {
+  final String id;
+  final String label;
+
+  /// `"sftp"`, `"webdav"`, or `"s3"`.
+  final String protocol;
+  final String host;
+  final int? port;
+  final String username;
+  final String remotePath;
+  final String? bucket;
+  final String? region;
+  final bool pathStyle;
+  final String? pinnedHostKeySha256;
+
+  /// `"saved_keystore"` or `"ask_every_time"`.
+  final String credentialMode;
+
+  const FfiDirectProfile({
+    required this.id,
+    required this.label,
+    required this.protocol,
+    required this.host,
+    this.port,
+    required this.username,
+    required this.remotePath,
+    this.bucket,
+    this.region,
+    required this.pathStyle,
+    this.pinnedHostKeySha256,
+    required this.credentialMode,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      label.hashCode ^
+      protocol.hashCode ^
+      host.hashCode ^
+      port.hashCode ^
+      username.hashCode ^
+      remotePath.hashCode ^
+      bucket.hashCode ^
+      region.hashCode ^
+      pathStyle.hashCode ^
+      pinnedHostKeySha256.hashCode ^
+      credentialMode.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDirectProfile &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          label == other.label &&
+          protocol == other.protocol &&
+          host == other.host &&
+          port == other.port &&
+          username == other.username &&
+          remotePath == other.remotePath &&
+          bucket == other.bucket &&
+          region == other.region &&
+          pathStyle == other.pathStyle &&
+          pinnedHostKeySha256 == other.pinnedHostKeySha256 &&
+          credentialMode == other.credentialMode;
+}
+
+class FfiDirectTestResult {
+  final bool ok;
+  final String message;
+  final FfiDirectHostKeyChallenge? hostKeyChallenge;
+
+  const FfiDirectTestResult({
+    required this.ok,
+    required this.message,
+    this.hostKeyChallenge,
+  });
+
+  @override
+  int get hashCode =>
+      ok.hashCode ^ message.hashCode ^ hostKeyChallenge.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiDirectTestResult &&
+          runtimeType == other.runtimeType &&
+          ok == other.ok &&
+          message == other.message &&
+          hostKeyChallenge == other.hostKeyChallenge;
+}
+
 class FfiDiscBootEntry {
   final String platform;
   final bool bootable;

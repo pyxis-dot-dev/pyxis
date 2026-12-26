@@ -78,7 +78,27 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
     _sources.setActiveSource(TvVaultSource.remote(profile));
     if (profile.credentialMode == TvCredentialMode.savedKeystore &&
         _sources.onOpenRemoteVault != null) {
-      await _sources.onOpenRemoteVault!(profile);
+      final info = await _sources.onOpenRemoteVault!(profile);
+      if (info != null) {
+        await widget.app.openResolvedFolder(info);
+        return;
+      }
+      return;
+    }
+    if (profile.credentialMode == TvCredentialMode.askEveryTime &&
+        _sources.onOpenRemoteVault != null) {
+      // Transition straight to TvUnlockScreen where the user enters both the
+      // server credential and the vault passphrase before connecting.
+      await widget.app.openResolvedFolder(
+        FfiFolderInfo(
+          path: profile.label,
+          kind: 'vault',
+          requiresKeyfile: false,
+          hasRecoveryKey: false,
+          remote: true,
+        ),
+      );
+      return;
     }
     await widget.app.openKnownVault('remote://${profile.id}');
   }
@@ -86,7 +106,11 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
   Future<void> _selectUsb(TvUsbVault vault) async {
     _sources.setActiveSource(TvVaultSource.usb(vault));
     if (_sources.onOpenUsbVault != null) {
-      await _sources.onOpenUsbVault!(vault);
+      final info = await _sources.onOpenUsbVault!(vault);
+      if (info != null) {
+        await widget.app.openResolvedFolder(info);
+        return;
+      }
     }
     await widget.app.openKnownVault(vault.vaultPath);
   }
@@ -100,9 +124,23 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
     if (remote != null &&
         remote.credentialMode == TvCredentialMode.askEveryTime &&
         _sources.onOpenRemoteVault != null) {
-      await _sources.onOpenRemoteVault!(remote, serverSecret: serverSecret);
+      final info = await _sources.onOpenRemoteVault!(
+        remote,
+        serverSecret: serverSecret,
+      );
+      if (info == null) return false;
+      await widget.app.openResolvedFolder(info);
     }
-    return widget.app.unlockWithPassword(passphrase);
+    final ok = active?.isUsb == true
+        ? await widget.app.unlockReadonlyWithPassword(passphrase)
+        : await widget.app.unlockWithPassword(passphrase);
+    if (ok && remote != null) {
+      final details = await widget.app.backend.remoteDetails();
+      if (details != null) {
+        _sources.setCachedCiphertextBytes(details.cachedBytes.toInt());
+      }
+    }
+    return ok;
   }
 
   void _backToSources() {

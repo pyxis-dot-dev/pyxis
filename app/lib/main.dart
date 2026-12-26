@@ -101,6 +101,63 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     _browser = BrowserController(_app);
     if (isPyxisTvActive) {
       _tvSources = TvSourcesController(
+        onTestConnection: (profile, secret) async {
+          final res = await widget.backend.directRemoteTest(
+            profile: profile.toFfi(),
+            credential: secret,
+          );
+          final ch = res.hostKeyChallenge;
+          if (ch != null) {
+            return TvConnectionTestResult.challenge(
+              TvHostKeyChallenge(
+                host: ch.host,
+                port: ch.port,
+                keyType: ch.keyType,
+                fingerprintSha256: ch.fingerprintSha256,
+                isMismatch: ch.isMismatch,
+              ),
+              message: res.message,
+            );
+          }
+          return res.ok
+              ? TvConnectionTestResult.success(res.message)
+              : TvConnectionTestResult.failure(res.message);
+        },
+        onSaveProfile: (profile, secret) async {
+          await widget.backend.directRemoteSave(
+            profile: profile.toFfi(),
+            credential: secret,
+          );
+        },
+        onDeleteProfile: (profileId) =>
+            widget.backend.directRemoteDelete(profileId),
+        onUpdateCredentialMode: (profile, nextMode, {secret}) async {
+          await widget.backend.directRemoteSetCredentialMode(
+            profileId: profile.id,
+            mode: nextMode.id,
+            credential: secret,
+          );
+        },
+        onSetCacheLimit: (limit) async {
+          widget.backend.setRemoteCacheLimit(limit.bytes);
+        },
+        onClearCache: () => widget.backend.clearRemoteCache(),
+        onRefreshRemoteVault: (_) async {
+          await _app.refreshRemote();
+          final details = await widget.backend.remoteDetails();
+          if (details != null) {
+            _tvSources?.setCachedCiphertextBytes(details.cachedBytes.toInt());
+          }
+        },
+        onOpenRemoteVault: (profile, {serverSecret}) async {
+          final ok = await _app.selectDirectRemoteVault(
+            profile.id,
+            serverCredential: serverSecret,
+          );
+          return ok ? _app.pendingFolder : null;
+        },
+        onOpenUsbVault: (vault) =>
+            widget.backend.selectFolderPath(vault.vaultPath),
         onRefreshUsb: () async {
           final found = await PyxisAndroidChannel.listUsbVaults();
           return [
@@ -113,6 +170,13 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               ),
           ];
         },
+      );
+      unawaited(
+        widget.backend.directRemoteList().then((profiles) {
+          _tvSources?.replaceRemoteProfiles([
+            for (final p in profiles) TvRemoteProfile.fromFfi(p),
+          ]);
+        }).catchError((Object _) {}),
       );
       if (Platform.isAndroid) {
         unawaited(_tvSources!.refreshUsb());

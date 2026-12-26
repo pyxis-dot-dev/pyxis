@@ -335,6 +335,116 @@ class FakePyxisBackend implements PyxisBackend {
     if (err != null) throw err;
   }
 
+  /// Saved direct remote vault profiles (Android TV).
+  final List<FfiDirectProfile> directProfiles = [];
+  int? remoteCacheLimitBytes;
+  int unlockReadonlyCalls = 0;
+
+  @override
+  void setRemoteCacheLimit(int? limitBytes) {
+    remoteCacheLimitBytes = limitBytes;
+    if (limitBytes == 0 && remote != null) {
+      remote = FfiRemoteDetails(name: remote!.name, cachedBytes: BigInt.zero);
+    }
+  }
+
+  @override
+  Future<List<FfiDirectProfile>> directRemoteList() async =>
+      List<FfiDirectProfile>.unmodifiable(directProfiles);
+
+  @override
+  Future<FfiDirectTestResult> directRemoteTest({
+    required FfiDirectProfile profile,
+    String? credential,
+  }) async {
+    await _askRemote();
+    return const FfiDirectTestResult(
+      ok: true,
+      message: 'Connection verified.',
+      hostKeyChallenge: null,
+    );
+  }
+
+  @override
+  Future<FfiDirectProfile> directRemoteSave({
+    required FfiDirectProfile profile,
+    String? credential,
+  }) async {
+    await _askRemote();
+    final idx = directProfiles.indexWhere((p) => p.id == profile.id);
+    if (idx >= 0) {
+      directProfiles[idx] = profile;
+    } else {
+      directProfiles.add(profile);
+    }
+    return profile;
+  }
+
+  @override
+  Future<void> directRemoteDelete(String profileId) async {
+    directProfiles.removeWhere((p) => p.id == profileId);
+  }
+
+  @override
+  Future<FfiDirectProfile> directRemoteSetCredentialMode({
+    required String profileId,
+    required String mode,
+    String? credential,
+  }) async {
+    final idx = directProfiles.indexWhere((p) => p.id == profileId);
+    if (idx < 0) {
+      throw const FfiError(
+        code: 'not-found',
+        message: 'Remote profile not found.',
+        hint: '',
+        detail: '',
+      );
+    }
+    final old = directProfiles[idx];
+    final updated = FfiDirectProfile(
+      id: old.id,
+      label: old.label,
+      protocol: old.protocol,
+      host: old.host,
+      port: old.port,
+      username: old.username,
+      remotePath: old.remotePath,
+      bucket: old.bucket,
+      region: old.region,
+      pathStyle: old.pathStyle,
+      pinnedHostKeySha256: old.pinnedHostKeySha256,
+      credentialMode: mode,
+    );
+    directProfiles[idx] = updated;
+    return updated;
+  }
+
+  @override
+  Future<FfiFolderInfo> directRemoteSelect({
+    required String profileId,
+    String? serverCredential,
+  }) async {
+    await _askRemote();
+    final p = directProfiles.firstWhere(
+      (item) => item.id == profileId,
+      orElse: () => throw const FfiError(
+        code: 'not-found',
+        message: 'Remote profile not found.',
+        hint: '',
+        detail: '',
+      ),
+    );
+    selectedPath = '/data/remote/${p.id}';
+    remote = FfiRemoteDetails(name: p.label, cachedBytes: BigInt.zero);
+    return FfiFolderInfo(
+      path: p.label,
+      kind: 'vault',
+      requiresKeyfile: requiresKeyfile,
+      hasRecoveryKey: hasRecoveryKey,
+      remote: true,
+    );
+  }
+
   @override
   Future<FfiFolderInfo?> pickRemoteVault() async {
     await _askRemote();
@@ -503,6 +613,12 @@ class FakePyxisBackend implements PyxisBackend {
     }
     pendingKeyfile = null;
     unlocked = true;
+  }
+
+  @override
+  Future<void> unlockReadonly(String password) async {
+    unlockReadonlyCalls++;
+    await unlock(password);
   }
 
   /// The password verified against the read-only copy (F9), if any.

@@ -27,6 +27,13 @@ zip = { version = "9", default-features = false, features = ["deflate", "aes-cry
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "aes256"] }
 rars = { version = "0.13", default-features = false, features = ["write", "encryption"] }
 hayro = "0.9"
+# Direct remote vault backends (SFTP, WebDAV HTTPS, S3-compatible), compiled
+# ONLY when `--features remote-direct` is enabled (Android TV flavor). Never
+# compiled into default desktop, CLI, offline phone (`dev.pyxis.app`), or pyxisOS.
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net"] }
+russh = { version = "0.67", optional = true, default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = { version = "4.0", optional = true }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["fs", "std", "time"] }
@@ -35,6 +42,10 @@ rustix = { version = "1", default-features = false, features = ["fs", "std", "ti
 default = []
 # Play Store build switch (forwarded from the host shell).
 play-store = []
+# Direct SFTP / WebDAV (HTTPS) / S3-compatible remote vault clients (Android TV).
+remote-direct = ["dep:tokio", "dep:russh", "dep:russh-sftp", "dep:reqwest"]
+# Android TV read-only form-factor enforcement.
+android-tv = []
 
 [dev-dependencies]
 # The synthetic ISO builder, for the disc laws (Vault Laws 11 and 14).

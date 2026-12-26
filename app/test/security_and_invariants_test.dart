@@ -562,6 +562,10 @@ void main() {
       expect(gradle, contains('applicationId = "dev.pyxis.tv"'));
       expect(gradle, contains('abiFilters += listOf("arm64-v8a")'));
       expect(gradle, contains('src/playstore/AndroidManifest.xml'));
+      expect(gradle, contains('src/phone/jniLibs'));
+      expect(gradle, contains('src/tv/jniLibs'));
+      expect(gradle, contains('features.add("remote-direct")'));
+      expect(gradle, contains('features.add("android-tv")'));
     });
 
     test('RemoteCredsPlugin enforces hardware-backed AES-GCM, strict alias, and secret wiping', () {

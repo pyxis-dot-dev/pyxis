@@ -156,6 +156,45 @@ class TvRemoteProfile {
     );
   }
 
+  FfiDirectProfile toFfi() => FfiDirectProfile(
+    id: id,
+    label: label,
+    protocol: protocol.id,
+    host: host,
+    port: port,
+    username: username,
+    remotePath: remotePath,
+    bucket: bucket,
+    region: region,
+    pathStyle: true,
+    pinnedHostKeySha256: pinnedHostKeySha256,
+    credentialMode: credentialMode.id,
+  );
+
+  static TvRemoteProfile fromFfi(FfiDirectProfile ffi) {
+    final protocol = TvRemoteProtocol.values.firstWhere(
+      (p) => p.id == ffi.protocol,
+      orElse: () => TvRemoteProtocol.sftp,
+    );
+    final mode = TvCredentialMode.values.firstWhere(
+      (m) => m.id == ffi.credentialMode,
+      orElse: () => TvCredentialMode.savedKeystore,
+    );
+    return TvRemoteProfile(
+      id: ffi.id,
+      label: ffi.label,
+      protocol: protocol,
+      host: ffi.host,
+      port: ffi.port,
+      username: ffi.username,
+      remotePath: ffi.remotePath,
+      bucket: ffi.bucket,
+      region: ffi.region,
+      pinnedHostKeySha256: ffi.pinnedHostKeySha256,
+      credentialMode: mode,
+    );
+  }
+
   @override
   String toString() =>
       'TvRemoteProfile(id: $id, label: $label, protocol: ${protocol.id}, '
@@ -397,6 +436,19 @@ class TvSourcesController extends ChangeNotifier {
 
   void setActiveSource(TvVaultSource? source) {
     _activeSource = source;
+    notifyListeners();
+  }
+
+  void replaceRemoteProfiles(List<TvRemoteProfile> profiles) {
+    _remoteProfiles
+      ..clear()
+      ..addAll(profiles);
+    notifyListeners();
+  }
+
+  void setCachedCiphertextBytes(int bytes) {
+    if (_cachedCiphertextBytes == bytes) return;
+    _cachedCiphertextBytes = bytes;
     notifyListeners();
   }
 

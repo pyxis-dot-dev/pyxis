@@ -14,14 +14,15 @@
 use crate::dto::{
     FfiAddResult, FfiAppInfo, FfiArchiveInspection, FfiCapacityStatus, FfiCheckResult,
     FfiCheckView, FfiCleanupDetails, FfiCompactionPlan, FfiCopyDest, FfiCreateArchiveRequest,
-    FfiCreateArchiveResult, FfiDeleteResult, FfiDiscExtractRequest, FfiDiscExtractResult,
-    FfiDiscFolder, FfiDiscInfo, FfiEntryInfo, FfiEntryList, FfiError, FfiEstimate, FfiExportResult,
-    FfiExtractRequest, FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMergeCopy,
-    FfiMergeDecision, FfiMergePreview, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult,
-    FfiPdfSearchHit, FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus,
-    FfiRekeyResult, FfiRemoteDetails, FfiSalvageView, FfiSaveResult, FfiSettingsInput,
-    FfiSettingsView, FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails,
-    FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
+    FfiCreateArchiveResult, FfiDeleteResult, FfiDirectProfile, FfiDirectTestResult,
+    FfiDiscExtractRequest, FfiDiscExtractResult, FfiDiscFolder, FfiDiscInfo, FfiEntryInfo,
+    FfiEntryList, FfiError, FfiEstimate, FfiExportResult, FfiExtractRequest, FfiExtractResult,
+    FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMergeCopy, FfiMergeDecision, FfiMergePreview,
+    FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit, FfiPlatformInfo,
+    FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiRemoteDetails,
+    FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView, FfiStrengthChoices,
+    FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo,
+    FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -273,6 +274,83 @@ impl PyxisHandle {
         self.service.clear_remote_cache().map_err(Into::into)
     }
 
+    /// Sets the encrypted ciphertext cache limit in bytes (`Some(0)` = RAM only).
+    #[frb(sync)]
+    pub fn set_remote_cache_limit(&self, limit_bytes: Option<u64>) {
+        self.service.set_remote_cache_limit(limit_bytes);
+    }
+
+    /// Lists saved direct remote vault profiles (Android TV).
+    pub fn direct_remote_list(&self) -> Result<Vec<FfiDirectProfile>, FfiError> {
+        self.service
+            .direct_remote_list()
+            .map(|v| v.into_iter().map(Into::into).collect())
+            .map_err(Into::into)
+    }
+
+    /// Tests connectivity, host key pinning, and vault presence for a direct remote profile.
+    pub fn direct_remote_test(
+        &self,
+        profile: FfiDirectProfile,
+        credential: Option<String>,
+    ) -> Result<FfiDirectTestResult, FfiError> {
+        let credential = credential.map(Zeroizing::new);
+        let profile = profile.try_into()?;
+        self.service
+            .direct_remote_test(profile, credential)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Saves a direct remote vault profile (and optionally wraps its transport credential).
+    pub fn direct_remote_save(
+        &self,
+        profile: FfiDirectProfile,
+        credential: Option<String>,
+    ) -> Result<FfiDirectProfile, FfiError> {
+        let credential = credential.map(Zeroizing::new);
+        let profile = profile.try_into()?;
+        self.service
+            .direct_remote_save(profile, credential)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Deletes a saved direct remote vault profile, its mirror/cache, and any Keystore alias.
+    pub fn direct_remote_delete(&self, profile_id: String) -> Result<(), FfiError> {
+        self.service
+            .direct_remote_delete(&profile_id)
+            .map_err(Into::into)
+    }
+
+    /// Switches a saved profile between `saved_keystore` and `ask_every_time`.
+    pub fn direct_remote_set_credential_mode(
+        &self,
+        profile_id: String,
+        mode: String,
+        credential: Option<String>,
+    ) -> Result<FfiDirectProfile, FfiError> {
+        let credential = credential.map(Zeroizing::new);
+        let mode = crate::dto::parse_direct_credential_mode(&mode)?;
+        self.service
+            .direct_remote_set_credential_mode(&profile_id, mode, credential)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Syncs a direct remote vault mirror and selects it as the pending vault for `unlock`.
+    pub fn direct_remote_select(
+        &self,
+        profile_id: String,
+        server_credential: Option<String>,
+    ) -> Result<FfiFolderInfo, FfiError> {
+        let server_credential = server_credential.map(Zeroizing::new);
+        self.service
+            .direct_remote_select(&profile_id, server_credential)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
     /// Everything that waits for the other app fails now. Called before
     /// `lock` and `on_app_paused`, which else would have to wait for a free
     /// worker thread.
@@ -343,6 +421,13 @@ impl PyxisHandle {
     pub fn unlock(&self, password: String) -> Result<(), FfiError> {
         let password = Zeroizing::new(password);
         self.service.unlock(password).map_err(Into::into)
+    }
+
+    /// Opens the pending local vault (e.g. USB drive on Android TV) strictly
+    /// read-only without creating `.pyxis.lock` or writing to the volume.
+    pub fn unlock_readonly(&self, password: String) -> Result<(), FfiError> {
+        let password = Zeroizing::new(password);
+        self.service.unlock_readonly(password).map_err(Into::into)
     }
 
     /// pyxisOS (F9): check the password against the read-only vault folder

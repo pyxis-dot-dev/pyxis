@@ -159,6 +159,28 @@ abstract class PyxisBackend {
   /// Null if the open vault is not in another app.
   Future<FfiRemoteDetails?> remoteDetails();
   Future<void> clearRemoteCache();
+  void setRemoteCacheLimit(int? limitBytes);
+
+  /// Direct remote vault profiles (Android TV: SFTP, WebDAV HTTPS, S3).
+  Future<List<FfiDirectProfile>> directRemoteList();
+  Future<FfiDirectTestResult> directRemoteTest({
+    required FfiDirectProfile profile,
+    String? credential,
+  });
+  Future<FfiDirectProfile> directRemoteSave({
+    required FfiDirectProfile profile,
+    String? credential,
+  });
+  Future<void> directRemoteDelete(String profileId);
+  Future<FfiDirectProfile> directRemoteSetCredentialMode({
+    required String profileId,
+    required String mode,
+    String? credential,
+  });
+  Future<FfiFolderInfo> directRemoteSelect({
+    required String profileId,
+    String? serverCredential,
+  });
 
   /// Ends every wait for the other app. Comes before [lock] and
   /// [onAppPaused], which could else not start: every worker may be waiting.
@@ -182,6 +204,10 @@ abstract class PyxisBackend {
     String? strength,
   });
   Future<void> unlock(String password);
+
+  /// Opens the pending local vault (e.g. USB drive on Android TV) strictly
+  /// read-only without creating `.pyxis.lock`.
+  Future<void> unlockReadonly(String password);
 
   /// pyxisOS (F9): check the password against the read-only folder picked
   /// with [selectFolderPath]; nothing is written there.
@@ -471,6 +497,44 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<void> clearRemoteCache() => _handle.clearRemoteCache();
   @override
+  void setRemoteCacheLimit(int? limitBytes) => _handle.setRemoteCacheLimit(
+    limitBytes: limitBytes == null ? null : BigInt.from(limitBytes),
+  );
+  @override
+  Future<List<FfiDirectProfile>> directRemoteList() =>
+      _handle.directRemoteList();
+  @override
+  Future<FfiDirectTestResult> directRemoteTest({
+    required FfiDirectProfile profile,
+    String? credential,
+  }) => _handle.directRemoteTest(profile: profile, credential: credential);
+  @override
+  Future<FfiDirectProfile> directRemoteSave({
+    required FfiDirectProfile profile,
+    String? credential,
+  }) => _handle.directRemoteSave(profile: profile, credential: credential);
+  @override
+  Future<void> directRemoteDelete(String profileId) =>
+      _handle.directRemoteDelete(profileId: profileId);
+  @override
+  Future<FfiDirectProfile> directRemoteSetCredentialMode({
+    required String profileId,
+    required String mode,
+    String? credential,
+  }) => _handle.directRemoteSetCredentialMode(
+    profileId: profileId,
+    mode: mode,
+    credential: credential,
+  );
+  @override
+  Future<FfiFolderInfo> directRemoteSelect({
+    required String profileId,
+    String? serverCredential,
+  }) => _handle.directRemoteSelect(
+    profileId: profileId,
+    serverCredential: serverCredential,
+  );
+  @override
   void interruptRemote() => _handle.interruptRemote();
   @override
   Future<void> createVault({
@@ -502,6 +566,9 @@ class FfiPyxisBackend implements PyxisBackend {
   );
   @override
   Future<void> unlock(String password) => _handle.unlock(password: password);
+  @override
+  Future<void> unlockReadonly(String password) =>
+      _handle.unlockReadonly(password: password);
   @override
   Future<void> verifyPasswordReadonly(String password) =>
       _handle.verifyPasswordReadonly(password: password);

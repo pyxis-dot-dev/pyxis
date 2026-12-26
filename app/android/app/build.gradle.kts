@@ -118,43 +118,72 @@ flutter {
 }
 
 // Compile Rust pyxis-ffi for Android (arm64-v8a) via cargo-ndk before packaging JNI libs.
+// Phone and TV write into flavor-isolated jniLibs directories so phone APKs
+// (`dev.pyxis.app`) NEVER package TV's `remote-direct` networking symbols.
 val pyxisWorkspaceDir = rootProject.projectDir.parentFile.parentFile
-val jniLibsDir = file("src/main/jniLibs")
+val phoneJniLibsDir = file("src/phone/jniLibs")
+val tvJniLibsDir = file("src/tv/jniLibs")
 
-fun registerRustBuildTask(taskName: String, release: Boolean) = tasks.register<Exec>(taskName) {
+fun registerRustBuildTask(
+    taskName: String,
+    release: Boolean,
+    tv: Boolean,
+) = tasks.register<Exec>(taskName) {
     workingDir = pyxisWorkspaceDir
+    val outDir = if (tv) tvJniLibsDir else phoneJniLibsDir
     val args = mutableListOf(
         "cargo", "ndk",
         "-t", "arm64-v8a",
-        "-o", jniLibsDir.absolutePath,
+        "-o", outDir.absolutePath,
         "build",
         "-p", "pyxis-ffi",
     )
     if (release) args.add("--release")
-    if (isPlayStoreBuild) {
-        args.add("--features")
-        args.add("play-store")
+    val features = mutableListOf<String>()
+    if (tv) {
+        features.add("remote-direct")
+        features.add("android-tv")
     }
-    // Phase 2: Android TV builds will add `--features remote-direct,android-tv`
-    // (combined with `play-store` when isPlayStoreBuild is true) here once those
-    // Cargo features exist in crates/pyxis-ffi.
+    if (isPlayStoreBuild) {
+        features.add("play-store")
+    }
+    if (features.isNotEmpty()) {
+        args.add("--features")
+        args.add(features.joinToString(","))
+    }
     commandLine(args)
 }
 
-val buildRustDebug = registerRustBuildTask("buildPyxisRustDebug", release = false)
-val buildRustRelease = registerRustBuildTask("buildPyxisRustRelease", release = true)
+val buildRustPhoneDebug = registerRustBuildTask("buildPyxisRustPhoneDebug", release = false, tv = false)
+val buildRustPhoneRelease = registerRustBuildTask("buildPyxisRustPhoneRelease", release = true, tv = false)
+val buildRustTvDebug = registerRustBuildTask("buildPyxisRustTvDebug", release = false, tv = true)
+val buildRustTvRelease = registerRustBuildTask("buildPyxisRustTvRelease", release = true, tv = true)
 
 tasks.matching {
-    it.name.startsWith("merge") &&
+    it.name.startsWith("mergePhone") &&
         it.name.endsWith("JniLibFolders") &&
         it.name.contains("Debug")
 }.configureEach {
-    dependsOn(buildRustDebug)
+    dependsOn(buildRustPhoneDebug)
 }
 tasks.matching {
-    it.name.startsWith("merge") &&
+    it.name.startsWith("mergePhone") &&
         it.name.endsWith("JniLibFolders") &&
         (it.name.contains("Profile") || it.name.contains("Release"))
 }.configureEach {
-    dependsOn(buildRustRelease)
+    dependsOn(buildRustPhoneRelease)
+}
+tasks.matching {
+    it.name.startsWith("mergeTv") &&
+        it.name.endsWith("JniLibFolders") &&
+        it.name.contains("Debug")
+}.configureEach {
+    dependsOn(buildRustTvDebug)
+}
+tasks.matching {
+    it.name.startsWith("mergeTv") &&
+        it.name.endsWith("JniLibFolders") &&
+        (it.name.contains("Profile") || it.name.contains("Release"))
+}.configureEach {
+    dependsOn(buildRustTvRelease)
 }
