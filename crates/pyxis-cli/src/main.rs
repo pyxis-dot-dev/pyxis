@@ -1,3 +1,4 @@
+mod add_cli;
 mod container_cli;
 mod merge_cli;
 
@@ -169,11 +170,22 @@ enum Command {
         #[arg(long)]
         check_index: bool,
     },
-    /// Encrypt a file into a vault
+    /// Encrypt one or more files or folders into a vault
     Add {
         dir: PathBuf,
-        file: PathBuf,
-        /// After the file is encrypted, fsynced and checked (decrypted again
+        /// One or more files or folders to encrypt into the vault.
+        /// Folders are walked recursively (symlinks and special files are
+        /// skipped) and keep their folder structure inside the vault.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Put the imported files or folders inside this vault folder
+        /// (e.g. "Photos/2026"). Default: the top level of the vault.
+        #[arg(long)]
+        into: Option<String>,
+        /// What to do when a file with the same name is already in the vault.
+        #[arg(long, value_enum, default_value = "fail")]
+        on_conflict: ConflictArg,
+        /// After each file is encrypted, fsynced and checked (decrypted again
         /// and compared), delete the original with a best-effort wipe: one
         /// pass of random bytes, truncate, rename, delete. NOT reliable on
         /// SSDs, copy-on-write or journaling file systems, snapshots,
@@ -581,26 +593,34 @@ fn run(cli: Cli) -> CliResult {
         }
         Command::Add {
             dir,
-            file,
+            paths,
+            into,
+            on_conflict,
             wipe_originals,
             yes,
             auto_grow,
         } => {
-            if wipe_originals && inside_folder(&dir, &file) {
-                return Err(
-                    "that file is inside the vault's folder; --wipe-originals would destroy the vault's own files (nothing was done)"
-                        .into(),
-                );
-            }
-            if wipe_originals && !yes {
-                confirm_wipe(pw, &file)?;
+            let into_prefix = add_cli::clean_into_prefix(into.as_deref())?;
+            if wipe_originals {
+                for p in &paths {
+                    if add_cli::path_inside_vault(&dir, p) {
+                        return Err(
+                            "that file is inside the vault's folder; --wipe-originals would destroy the vault's own files (nothing was done)"
+                                .into(),
+                        );
+                    }
+                }
+                if !yes {
+                    add_cli::confirm_wipe_paths(pw, &paths)?;
+                }
             }
             let unlocked = unlock_vault(pw, &dir)?;
-            container_cli::add(
-                pw,
+            add_cli::add_paths(
                 &dir,
-                &file,
-                wipe_originals.then_some(true),
+                &paths,
+                &into_prefix,
+                on_conflict,
+                wipe_originals,
                 auto_grow,
                 unlocked,
             )

@@ -7,7 +7,7 @@
 
 use super::{
     CliResult, ConflictArg, Passwords, TagAction, Unlocked, check_new_password, confirm,
-    confirm_wipe, create_new_file, describe_kdf, inside_folder, progress_bar, warn_about_strength,
+    create_new_file, describe_kdf, progress_bar, warn_about_strength,
 };
 use pyxis_core::container::{
     self, CheckReport, Container, ContainerChanges, ContainerConflictKind, ContainerError,
@@ -18,9 +18,8 @@ use pyxis_core::kdf::Strength;
 use pyxis_core::ops;
 use pyxis_core::store::{self, VaultLock};
 use pyxis_core::vault::{Algorithm, EntryId, Header, Layout};
-use pyxis_core::wipe;
 use std::error::Error;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -49,7 +48,7 @@ pub(crate) fn open_opened(
 }
 
 /// For a command that changes the vault, but deletes nothing in it.
-fn open_to_change(
+pub(crate) fn open_to_change(
     dir: &Path,
     unlocked: Unlocked,
 ) -> Result<(Container, VaultLock), Box<dyn Error>> {
@@ -61,7 +60,7 @@ fn open_to_change(
 /// For a command that deletes or replaces files. They are the ones that the
 /// user has seen with `list`. So [`catch_up`] comes after the command: what
 /// another device has added or changed at the same time stays.
-fn open_to_delete(
+pub(crate) fn open_to_delete(
     dir: &Path,
     unlocked: Unlocked,
 ) -> Result<(Container, VaultLock), Box<dyn Error>> {
@@ -75,7 +74,7 @@ fn open_to_delete(
 
 /// In a vault for a synced folder, merges what other devices saved at the
 /// same time, and deletes what nobody has needed for a month.
-fn catch_up(c: &mut Container, lock: &VaultLock) -> CliResult {
+pub(crate) fn catch_up(c: &mut Container, lock: &VaultLock) -> CliResult {
     let done = c.merge_other_states(lock, &|| false);
     if !done.merged.is_empty() {
         eprintln!("Merged what other devices saved at the same time.");
@@ -580,107 +579,6 @@ fn clean_up(
         "Compacted. The files of this vault take {} now.",
         format_byte_size(bytes)
     );
-    Ok(())
-}
-
-pub(crate) fn add(
-    pw: &mut Passwords,
-    dir: &Path,
-    file: &Path,
-    wipe: Option<bool>,
-    auto_grow: bool,
-    unlocked: Unlocked,
-) -> CliResult {
-    let name = file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("that path has no usable file name")?;
-    if wipe.is_some() && inside_folder(dir, file) {
-        return Err(
-            "that file is inside the vault's folder; --wipe-originals would destroy the \
-vault's own files (nothing was done)"
-                .into(),
-        );
-    }
-    // Stat BEFORE open: opening a FIFO or device would block or stream an
-    // unknown length, and we refuse those rather than start a write.
-    let meta = fs::metadata(file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
-    if !meta.is_file() {
-        return Err(
-            "the container format needs a regular file of known size before writing (named pipes, devices and other special files are refused so a full container cannot be left half-written)"
-                .into(),
-        );
-    }
-    if wipe == Some(false) {
-        confirm_wipe(pw, file)?;
-    }
-    let input = File::open(file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
-    let total = meta.len();
-    let stamp = wipe::FileStamp::of(&meta);
-    let (mut c, lock) = open_to_change(dir, unlocked)?;
-    warn_if_degraded(&c);
-    c.set_auto_grow(auto_grow);
-    let bar = progress_bar(total, "Encrypting");
-    let mut hashing = wipe::HashingReader::new(input);
-    let result = {
-        let mut wrapped = bar.wrap_read(&mut hashing);
-        c.add_from_reader(&lock, name, total, &mut wrapped)
-    };
-    bar.finish_and_clear();
-    let id = result.map_err(write_err)?;
-    if wipe.is_some() {
-        let (len, imported_hash) = hashing.finish();
-        let mut sink = wipe::HashingWriter::new();
-        let contents_ok = c.export(&id, &mut sink).map_err(|e| e.to_string());
-        let contents_ok = contents_ok.and_then(|_| {
-            let (got_len, got) = sink.finish();
-            if got_len == len && got == imported_hash {
-                Ok(())
-            } else {
-                Err("the stored contents differ".into())
-            }
-        });
-        if let Err(e) = contents_ok {
-            let _ = c.delete(&lock, &id);
-            return Err(format!(
-                "the check after encrypting failed ({e}); nothing was added and the original was kept"
-            )
-            .into());
-        }
-        println!("Added {name} as {}", store::to_hex(&id));
-        // The vault must still be the one the file went into.
-        if let Err(e) = c.check_file() {
-            return Err(format!(
-                "the original was NOT deleted, because the vault could not be confirmed: {e}"
-            )
-            .into());
-        }
-        let options = wipe::WipeOptions {
-            expected: Some(stamp),
-            allow_hard_links: false,
-            expected_hash: Some(imported_hash),
-        };
-        let bar = progress_bar(total, "Wiping");
-        let outcome = wipe::wipe_file(file, &options, &mut |done| bar.set_position(done));
-        bar.finish_and_clear();
-        return match outcome {
-            wipe::WipeOutcome::Wiped => {
-                println!("Wiped the original (best effort).");
-                Ok(())
-            }
-            wipe::WipeOutcome::WipedBestEffort(notes) => {
-                println!("Wiped the original (best effort), with notes:");
-                for note in notes {
-                    println!("  {note}");
-                }
-                Ok(())
-            }
-            wipe::WipeOutcome::Failed(why) => {
-                Err(format!("{name} was added, but the original was NOT deleted: {why}").into())
-            }
-        };
-    }
-    println!("Added {name} as {}", store::to_hex(&id));
     Ok(())
 }
 
