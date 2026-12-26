@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
+mod copy;
+
 const PASSWORD: &str = "remote-test-pass";
 const PAGE: u32 = 1024;
 
@@ -30,9 +32,27 @@ struct OtherApp {
     opened: AtomicUsize,
     /// The permissions that Pyxis holds.
     granted: AtomicUsize,
+    /// The id of the folder that the user chooses next.
+    chosen: Mutex<String>,
+    /// How it writes.
+    writes: copy::Writes,
 }
 
 impl OtherApp {
+    fn path(&self, uri: &str) -> PathBuf {
+        self.server
+            .join(uri.strip_prefix("content://app/").unwrap())
+    }
+
+    fn picked(&self) -> PickedTreeInfo {
+        let id = guard(&self.chosen).clone();
+        PickedTreeInfo {
+            uri: format!("content://app/tree/{id}"),
+            root_id: id,
+            name: "Photos".into(),
+        }
+    }
+
     fn answer(&self) -> Result<(), AppError> {
         while self.hangs.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(5));
@@ -50,17 +70,43 @@ impl OtherApp {
 impl FilePickerProvider for OtherApp {
     fn pick_remote_tree(&self) -> Result<Option<PickedTreeInfo>, AppError> {
         self.granted.fetch_add(1, Ordering::SeqCst);
-        Ok(Some(PickedTreeInfo {
-            uri: "content://app/tree".into(),
-            root_id: "root".into(),
-            name: "Photos".into(),
-        }))
+        Ok(Some(self.picked()))
     }
 
     fn release_tree(&self, tree_uri: &str) -> Result<(), AppError> {
-        assert_eq!(tree_uri, "content://app/tree");
+        assert!(tree_uri.starts_with("content://app/tree/root"));
         self.granted.fetch_sub(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn pick_new_vault_tree(&self) -> Result<Option<PickedTreeInfo>, AppError> {
+        Ok(Some(self.picked()))
+    }
+
+    fn keep_tree(&self, tree_uri: &str) -> Result<(), AppError> {
+        assert!(tree_uri.starts_with("content://app/tree/root"));
+        self.granted.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn create_document(
+        &self,
+        _tree: &str,
+        parent: Option<&str>,
+        name: &str,
+        mime: &str,
+    ) -> Result<(String, String), AppError> {
+        self.answer()?;
+        self.writes.create(self, parent, name, mime)
+    }
+
+    fn open_content_write(&self, uri: &str) -> Result<File, AppError> {
+        self.answer()?;
+        self.writes.open(&self.path(uri))
+    }
+
+    fn discard_document(&self, uri: &str) -> bool {
+        self.answer().is_ok() && self.writes.discard(&self.path(uri))
     }
 
     fn list_tree_children(&self, _tree: &str, folder: &str) -> Result<Vec<DocChild>, AppError> {
@@ -78,7 +124,11 @@ impl FilePickerProvider for OtherApp {
                     uri: format!("content://app{folder}/{name}"),
                     name,
                     mime: if meta.is_dir() { DIR_MIME } else { "" }.into(),
-                    size: if meta.is_dir() { 0 } else { meta.len() },
+                    size: if meta.is_dir() {
+                        0
+                    } else {
+                        self.writes.len_of(meta.len())
+                    },
                     flags: 0,
                 }
             })
@@ -88,8 +138,7 @@ impl FilePickerProvider for OtherApp {
     fn open_content_read(&self, uri: &str) -> Result<File, AppError> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         self.answer()?;
-        let path = uri.strip_prefix("content://app/").unwrap();
-        File::open(self.server.join(path)).map_err(AppError::of)
+        File::open(self.path(uri)).map_err(AppError::of)
     }
 }
 
@@ -121,6 +170,8 @@ impl World {
             is_forbidden: AtomicBool::new(false),
             opened: AtomicUsize::new(0),
             granted: AtomicUsize::new(0),
+            chosen: Mutex::new("root".into()),
+            writes: copy::Writes::default(),
         });
         fs::create_dir(&app.server).unwrap();
         fs::create_dir(tmp.path().join("phone")).unwrap();
@@ -188,6 +239,7 @@ fn phone(tmp: &Path, app: &Arc<OtherApp>, pyxis_os: bool) -> Arc<AppService> {
         patience: Duration::from_millis(700),
         ..Limits::default()
     });
+    *guard(&phone.remote.patience) = Some(copy::PATIENCE);
     phone
 }
 

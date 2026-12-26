@@ -8,6 +8,7 @@
 //! more work, or arrives later, is offered like any other copy (`merge.rs`).
 
 use crate::errors::AppError;
+use crate::remote::NewSynced;
 use crate::{AppService, Session};
 use pyxis_core::container::{self, Container, MAX_PACK_PAGE_SIZE, PACK_PAGE_SIZE, SyncState};
 use pyxis_core::problem::Problem;
@@ -187,6 +188,9 @@ impl AppService {
     /// That is also how a vault for a synced folder gets a new master key, or
     /// becomes a `large` one (see [`create_synced_vault`](Self::create_synced_vault)).
     ///
+    /// `dest` can be what [`copy_dest_from_name`](Self::copy_dest_from_name)
+    /// gave for a folder of another app.
+    ///
     /// Nothing is made if anything in the vault can't be read, is still being
     /// synced, or was saved by another device and not merged yet.
     pub fn convert_vault(
@@ -208,12 +212,27 @@ impl AppService {
             ));
         }
         let dest = PathBuf::from(dest);
-        self.check_vault_location(&dest)?;
+        let in_another_app = self.remote.take_chosen(&dest);
+        if in_another_app.is_none() {
+            self.check_vault_location(&dest)?;
+        }
         let digest = session.current_keyfile_digest();
         // A password with a typing error would lock the user out of the copy.
         let header = store::read_header(&session.dir).map_err(AppError::of)?;
         vault::unlock_with_keyfile(&header, password.as_bytes(), digest.as_deref())
             .map_err(AppError::of)?;
+        if let Some(chosen) = in_another_app {
+            let Layout::Packs { hide_used } = layout else {
+                return Err(AppError::kind(Problem::NotOnThisDevice));
+            };
+            let new = NewSynced {
+                password: password.as_bytes(),
+                keyfile_digest: digest.as_deref(),
+                hide_used,
+                page_size: page_size(large),
+            };
+            return self.copy_to_app(&chosen, &session, &new);
+        }
         let cancel = self.reset_cancel();
         let mut progress = |done: u32, total: u32| {
             if !session.closed.load(Ordering::SeqCst) {

@@ -3,7 +3,8 @@
 //! Android lets the user choose a folder of such an app, and Pyxis then reads
 //! the vault in it through that app. Pyxis itself never goes to the network.
 //! Only vaults for a synced folder work, because their files never change and
-//! can be read a page at a time. They can be viewed and not changed.
+//! can be read a page at a time. They can be viewed and not changed. But the
+//! open vault can be copied into a new one there ([`copy`]).
 //!
 //! What was read is kept in the app's own folder, `<app data>/remote/<id>`, as
 //! it came: encrypted ([`mirror`], [`cache`]). Before the vault is unlocked,
@@ -12,9 +13,13 @@
 //! an old state of it, and nothing would say so.
 
 mod cache;
+mod copy;
 mod fetch;
 mod mirror;
+mod upload;
 
+pub use copy::CopyDest;
+pub(crate) use copy::NewSynced;
 pub use fetch::with_cancel;
 
 use crate::errors::AppError;
@@ -59,9 +64,13 @@ pub(crate) struct RemoteState {
     found: Mutex<Option<Found>>,
     /// Something waits for the other app that `cancel` ends.
     is_waiting: AtomicBool,
+    /// Where the next copy goes.
+    chosen: Mutex<Option<copy::Chosen>>,
     /// Tests can't wait for half a minute.
     #[cfg(test)]
     limits: Mutex<Option<Limits>>,
+    #[cfg(test)]
+    patience: Mutex<Option<upload::Patience>>,
 }
 
 struct Found {
@@ -212,10 +221,17 @@ impl AppService {
         let root = self.remote_root()?;
         let known = mirror::all_in(&root)
             .into_iter()
-            .find(|(_, p)| p.uri == place.uri);
+            .find(|(_, p)| p.is_same_folder(&place));
         let is_new = known.is_none();
         let dir = match known {
-            Some((dir, _)) => dir,
+            Some((dir, old)) => {
+                if old != place {
+                    // The permission for the old address may be gone.
+                    place.update(&dir).map_err(AppError::of)?;
+                    self.release_unused_tree(&root, &old.uri);
+                }
+                dir
+            }
             None => {
                 let dir = root.join(store::to_hex(&vault::new_entry_id()));
                 place.save(&dir).map_err(AppError::of)?;
@@ -453,8 +469,10 @@ impl AppService {
         self.quick_forget(dir);
         // It is only a copy. If a file of it can't be deleted now, it is tried
         // again the next time.
-        let _ = self.providers.picker.release_tree(&place.uri);
         let _ = mirror::delete(dir);
+        if let Some(root) = dir.parent() {
+            self.release_unused_tree(root, &place.uri);
+        }
     }
 }
 

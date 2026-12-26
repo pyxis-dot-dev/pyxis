@@ -41,12 +41,23 @@ pub(super) struct Place {
     pub(super) name: String,
 }
 
+/// The app that has the folder with this address.
+fn app_of(uri: &str) -> Option<&str> {
+    uri.strip_prefix("content://")?.split('/').next()
+}
+
 impl Place {
     pub(super) fn new(uri: String, root: String, name: String) -> Place {
         let version = PLACE_VERSION;
         #[rustfmt::skip]
         let place = Place { version, uri, root, name };
         place
+    }
+
+    /// Whether it is the same folder, maybe with another address: the user can
+    /// choose it, or one that it is in.
+    pub(super) fn is_same_folder(&self, other: &Place) -> bool {
+        self.root == other.root && app_of(&self.uri) == app_of(&other.uri)
     }
 
     /// Where the vault that is mirrored in `dir` is.
@@ -62,6 +73,11 @@ impl Place {
             fs::create_dir_all(parent)?;
         }
         store::create_private_dir(dir)?;
+        self.update(dir)
+    }
+
+    /// The copy in `dir` is of the vault in this folder.
+    pub(super) fn update(&self, dir: &Path) -> io::Result<()> {
         store::write_file_atomic(dir, PLACE_FILE, &serde_json::to_vec(self)?)
     }
 }
@@ -77,7 +93,7 @@ pub(super) fn unreachable() -> AppError {
     AppError::kind(Problem::Unreachable)
 }
 
-type Job<T> = Box<dyn FnOnce() -> Result<T, AppError> + Send>;
+pub(super) type Job<T> = Box<dyn FnOnce() -> Result<T, AppError> + Send>;
 
 impl Reach {
     pub(super) fn opener(&self) -> Opener {
@@ -87,7 +103,7 @@ impl Reach {
 
     /// Does the jobs on other threads, which the other app may keep for ever.
     /// `each` gets the results in any order. The first error ends it.
-    fn run<T: Send + 'static>(
+    pub(super) fn run<T: Send + 'static>(
         &self,
         jobs: Vec<Job<T>>,
         should_stop: &dyn Fn() -> bool,
@@ -136,7 +152,7 @@ impl Reach {
         done
     }
 
-    fn list(&self, place: &Place, folder: &str) -> Job<Vec<DocChild>> {
+    pub(super) fn list(&self, place: &Place, folder: &str) -> Job<Vec<DocChild>> {
         let (picker, uri, folder) = (self.picker.clone(), place.uri.clone(), folder.to_owned());
         Box::new(move || {
             twice(|| picker.list_tree_children(&uri, &folder)).map_err(|e| match e.code {

@@ -1005,9 +1005,20 @@ impl AppService {
         let Some((root, in_app)) = self.new_vault_root(app_root, place)? else {
             return Ok(None);
         };
-        let dir = crate::platform::vault_dir(&root, name)?;
+        self.new_vault_path(&root, in_app, name).map(Some)
+    }
+
+    /// The path of a new vault called `name` in `root`, which is made if it is
+    /// not there. `in_app` if that is the app's own folder for vaults.
+    pub(crate) fn new_vault_path(
+        &self,
+        root: &std::path::Path,
+        in_app: bool,
+        name: &str,
+    ) -> Result<String, AppError> {
+        let dir = crate::platform::vault_dir(root, name)?;
         if in_app {
-            crate::Platform::CURRENT.check_vault_location(Some(&root), &dir)?;
+            crate::Platform::CURRENT.check_vault_location(Some(root), &dir)?;
         } else {
             self.check_vault_location(&dir)?;
         }
@@ -1017,8 +1028,8 @@ impl AppService {
                 format!("There is already a folder called \"{name}\" there. Choose another name."),
             ));
         }
-        std::fs::create_dir_all(&root).map_err(AppError::of)?;
-        Ok(Some(dir.display().to_string()))
+        std::fs::create_dir_all(root).map_err(AppError::of)?;
+        Ok(dir.display().to_string())
     }
 
     /// Copy every fully authenticated entry into a new container at `dest`.

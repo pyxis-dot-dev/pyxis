@@ -98,8 +98,20 @@ pub trait FilePickerProvider: Send + Sync + 'static {
     }
 
     /// Android: gives back what [`pick_remote_tree`](Self::pick_remote_tree)
-    /// got.
+    /// or [`keep_tree`](Self::keep_tree) got.
     fn release_tree(&self, _tree_uri: &str) -> Result<(), AppError> {
+        Err(AppError::kind(Problem::NotOnThisDevice))
+    }
+
+    /// Android: SAF folder picker for a new vault, on the phone or in another
+    /// app. Files can be made in it until Pyxis is closed.
+    fn pick_new_vault_tree(&self) -> Result<Option<PickedTreeInfo>, AppError> {
+        Err(AppError::kind(Problem::NotOnThisDevice))
+    }
+
+    /// Android: what [`pick_new_vault_tree`](Self::pick_new_vault_tree) gave
+    /// can be read until [`release_tree`](Self::release_tree).
+    fn keep_tree(&self, _tree_uri: &str) -> Result<(), AppError> {
         Err(AppError::kind(Problem::NotOnThisDevice))
     }
 
