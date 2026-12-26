@@ -247,6 +247,9 @@ impl Session {
     /// Conflict copies in the vault's folder, then the folders next to it
     /// with a copy of this vault, such as "Photos (my version)".
     fn find_copies(&self) -> Result<Vec<MergeCopy>, AppError> {
+        if self.remote.is_some() {
+            return Ok(Vec::new());
+        }
         let files = container::find_copies(&self.dir).map_err(AppError::of)?;
         let copy = |path: &Path, name, modified| MergeCopy {
             path: path.display().to_string(),

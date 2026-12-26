@@ -45,6 +45,7 @@ pub mod providers;
 pub mod quick;
 pub mod readonly_unlock;
 pub mod relocate;
+pub mod remote;
 mod replaced;
 pub mod security;
 pub mod share;
@@ -131,6 +132,8 @@ pub struct Session {
     /// Files of which both versions were kept when this session started
     /// (synced.rs).
     pub(crate) both_kept: Vec<(vault::EntryId, vault::EntryId)>,
+    /// Set if the vault is in another app (remote.rs).
+    pub(crate) remote: Option<Arc<remote::Remote>>,
 }
 
 impl Session {
@@ -170,6 +173,7 @@ impl Session {
             events: Mutex::new(None),
             merge: Mutex::default(),
             both_kept: Vec::new(),
+            remote: None,
             dir,
             key: Mutex::new(Some(key)),
         }
@@ -326,6 +330,9 @@ impl Session {
     /// Ends this session: in-flight requests stop, and RAM caches are emptied.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        if let Some(remote) = &self.remote {
+            remote.close();
+        }
         guard(&self.thumbs).clear();
         guard(&self.video_problems).clear();
         guard(&self.pending_image_thumbs).clear();
@@ -386,6 +393,10 @@ pub struct AppService {
     /// pyxisOS: a key checked against a read-only vault, waiting for its
     /// writable exposure (readonly_unlock.rs). Dropped on lock and new folder.
     pub(crate) verified: Mutex<Option<readonly_unlock::VerifiedKey>>,
+    pub(crate) remote: remote::RemoteState,
+    /// No longer set if the app went to the background after a vault began to
+    /// open. See [`Self::unless_app_left`].
+    may_open: AtomicBool,
     /// True when running on pyxisOS (runtime-detected): disables plaintext
     /// export (LAW-03.5), disables the loopback HTTP media server (LAW-05.4),
     /// and pins scratch to `/run/pyxis/scratch` with no fallback (LAW-02.3).
@@ -443,6 +454,8 @@ impl AppService {
             watchdog: Arc::new(watchdog::Watchdog::default()),
             pending_keyfile: Mutex::new(None),
             verified: Mutex::new(None),
+            remote: remote::RemoteState::default(),
+            may_open: AtomicBool::new(true),
             pyxis_os: platform::detect_pyxis_os(),
             #[cfg(test)]
             pyxis_os_scratch_override: None,
@@ -507,6 +520,8 @@ pub struct FolderInfo {
     pub requires_keyfile: bool,
     /// Non-secret header hint: true if this vault has a Recovery Key slot (type 2).
     pub has_recovery_key: bool,
+    /// The vault is in another app, and can only be viewed.
+    pub remote: bool,
 }
 
 impl FolderInfo {
@@ -523,6 +538,7 @@ impl FolderInfo {
             kind,
             requires_keyfile,
             has_recovery_key,
+            remote: false,
         }
     }
 }
@@ -535,6 +551,8 @@ pub struct VaultInfo {
     /// 1 or 2, as stored in the header
     pub algorithm_id: u8,
     pub read_only: bool,
+    /// It is in another app.
+    pub remote: bool,
     pub warning: Option<String>,
     pub reserved_bytes: Option<u64>,
     pub page_size: Option<u32>,
@@ -650,6 +668,8 @@ pub struct VaultEntry {
     pub name: String,
     pub place: String,
     pub path: Option<String>,
+    /// It is in another app.
+    pub remote: bool,
 }
 
 /// What the UI gets after "Move vault…".
@@ -1035,19 +1055,6 @@ pub(crate) struct NewVault<'a> {
 
 pub(crate) type CreatedVault = (vault::Header, VaultKey, store::VaultLock, Container);
 
-fn session_from_key(
-    dir: PathBuf,
-    key: VaultKey,
-    lock: store::VaultLock,
-) -> Result<Session, AppError> {
-    let mut container = Container::open(&dir, key.duplicate(), &lock).map_err(AppError::of)?;
-    let both_kept = synced::catch_up(&mut container, &lock)?;
-    Ok(Session {
-        both_kept,
-        ..Session::new(dir, key, lock, container)
-    })
-}
-
 fn confirm_video_entry(session: &Session, id: &vault::EntryId) -> Result<(), AppError> {
     let (name, _) = session.container_meta(id)?;
     if media::kind_of(&name) != "video" {
@@ -1168,6 +1175,26 @@ impl AppService {
         session.set_grow_progress(Some(grow_progress_reporter(self.providers.events.clone())));
     }
 
+    fn open_session(
+        &self,
+        dir: PathBuf,
+        key: VaultKey,
+        lock: store::VaultLock,
+    ) -> Result<Session, AppError> {
+        if let Some((container, remote)) = self.open_remote(&dir, &key, &lock)? {
+            return Ok(Session {
+                remote: Some(Arc::new(remote)),
+                ..Session::new(dir, key, lock, container)
+            });
+        }
+        let mut container = Container::open(&dir, key.duplicate(), &lock).map_err(AppError::of)?;
+        let both_kept = synced::catch_up(&mut container, &lock)?;
+        Ok(Session {
+            both_kept,
+            ..Session::new(dir, key, lock, container)
+        })
+    }
+
     fn install_session(&self, session: Session, drain: DrainOps) {
         self.configure_container(&session);
         *guard(&session.events) = Some(self.providers.events.clone());
@@ -1194,10 +1221,33 @@ impl AppService {
         lock: store::VaultLock,
         drain: DrainOps,
     ) -> Result<(), AppError> {
-        let session = session_from_key(dir, key, lock)?;
+        let session = self.open_session(dir, key, lock)?;
         session.set_keyfile_digest(keyfile_digest);
         self.install_session(session, drain);
         Ok(())
+    }
+
+    /// Runs `open`, which opens a vault, and locks it again if the app went to
+    /// the background in the meantime. That can be long, if the vault is in
+    /// another app.
+    pub(crate) fn unless_app_left(
+        &self,
+        open: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        self.may_open.store(true, Ordering::SeqCst);
+        open()?;
+        if self.may_open.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.end_current_session(DrainOps::Yes);
+        Err(AppError::kind(Problem::Cancelled))
+    }
+
+    /// The app went to the background. Comes before looking whether a vault is
+    /// open, so that one can't open unnoticed in between.
+    pub fn app_left(&self) {
+        self.may_open.store(false, Ordering::SeqCst);
+        self.stop_waiting_for_remote();
     }
 
     pub(crate) fn release_if_already_open(&self, dir: &Path) {
@@ -1243,6 +1293,7 @@ impl AppService {
     /// Android/iOS: the app went to the background.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn lock_in_background(self: &Arc<Self>) {
+        self.app_left();
         if self.current_session().is_none() {
             return;
         }
@@ -1300,6 +1351,9 @@ impl AppService {
     }
 
     pub fn check_vault_location(&self, dir: &Path) -> Result<(), AppError> {
+        if self.is_remote(dir) {
+            return Ok(());
+        }
         let root = self.vaults_root()?;
         Platform::CURRENT.check_vault_location(root.as_deref(), dir)
     }
@@ -1376,7 +1430,7 @@ impl AppService {
 
     pub fn mobile_vaults(&self) -> Result<Vec<VaultEntry>, AppError> {
         let Some(root) = self.vaults_root()? else {
-            return Ok(Vec::new());
+            return Ok(self.remote_vaults());
         };
         let known = if Platform::CURRENT.vaults_anywhere() {
             guard(&self.settings).known_vaults.clone()
@@ -1407,11 +1461,15 @@ impl AppService {
                 name,
                 place: String::new(),
                 path: None,
+                remote: false,
             })
             .collect();
         for text in known {
             let dir = PathBuf::from(&text);
-            if dir.parent() == Some(root.as_path()) || !dir.join(HEADER_FILE).is_file() {
+            if dir.parent() == Some(root.as_path())
+                || !dir.join(HEADER_FILE).is_file()
+                || self.is_remote(&dir)
+            {
                 continue;
             }
             out.push(VaultEntry {
@@ -1421,8 +1479,10 @@ impl AppService {
                     .unwrap_or_default(),
                 place: relocate::short_place(&dir),
                 path: Some(text),
+                remote: false,
             });
         }
+        out.extend(self.remote_vaults());
         Ok(out)
     }
 
@@ -1440,11 +1500,7 @@ impl AppService {
         }
         *guard(&self.pending) = Some(dir.clone());
         self.clear_pending_keyfile();
-        Ok(FolderInfo::for_dir(
-            &dir,
-            dir.display().to_string(),
-            "vault",
-        ))
+        Ok(self.folder_info(&dir))
     }
 
     pub fn move_vault(&self, vault: String) -> Result<Option<MoveResult>, AppError> {
@@ -1470,6 +1526,9 @@ impl AppService {
             platform::vault_dir(&root, &vault)?
         };
         self.check_vault_location(&src)?;
+        if self.is_remote(&src) {
+            return Err(remote::view_only());
+        }
         #[cfg(target_os = "android")]
         let parent = self.providers.picker.pick_real_folder()?;
         #[cfg(not(target_os = "android"))]
@@ -1678,6 +1737,11 @@ impl AppService {
         let dir = guard(&self.pending).clone().ok_or("Pick a folder first.")?;
         self.check_vault_location(&dir)?;
         self.release_if_already_open(&dir);
+        self.unless_app_left(|| self.open_with_password(dir, &password))
+    }
+
+    fn open_with_password(&self, dir: PathBuf, password: &str) -> Result<(), AppError> {
+        self.update_if_remote(&dir)?;
         let (lock, header) = store::open_exclusive(&dir).map_err(AppError::of)?;
         self.check_layout(&header)?;
         if Platform::CURRENT.checks_unlock_memory() {
@@ -1697,8 +1761,7 @@ impl AppService {
         self.quick_on_password_typed(&dir);
         self.remember_vault(&dir);
         self.clear_pending_keyfile();
-        self.start_session_with_keyfile(dir, key, session_kf, lock, DrainOps::Yes)?;
-        Ok(())
+        self.start_session_with_keyfile(dir, key, session_kf, lock, DrainOps::Yes)
     }
 
     /// Always starts and returns the loopback server base URL for the open session
@@ -1843,7 +1906,7 @@ impl AppService {
         self.with_session(|session| {
             let algorithm = session.with_key(|k| Ok(k.algorithm()))?;
             let cap = session.capacity_status();
-            let warning = if session.is_read_only() {
+            let warning = if session.is_degraded() {
                 Some(
                     "This container's two superblock copies do not both check out. The vault is open read-only. Check which files are still authentic, or recover them into a new container."
                         .into(),
@@ -1859,6 +1922,7 @@ impl AppService {
                 algorithm: algorithm.display_name(),
                 algorithm_id: algorithm.id(),
                 read_only: session.is_read_only(),
+                remote: session.remote.is_some(),
                 warning,
                 reserved_bytes: cap.as_ref().map(|c| c.reserved_bytes),
                 page_size: cap.as_ref().map(|c| c.page_size),

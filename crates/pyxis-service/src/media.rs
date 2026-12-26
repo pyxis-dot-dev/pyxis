@@ -30,8 +30,9 @@
 //!   60000x60000 image would otherwise need ~14 GB of RAM to decode);
 //! * `Cache-Control: no-store` asks the webview not to keep a copy on disk.
 
-use crate::Session;
+use crate::{AppError, Session};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, codecs::jpeg::JpegEncoder};
+use pyxis_core::problem::Problem;
 use pyxis_core::store;
 use pyxis_core::vault::EntryId;
 use std::collections::{HashMap, VecDeque};
@@ -466,6 +467,18 @@ fn parse_path(path: &str) -> Option<(Variant, EntryId)> {
     Some((variant, store::from_hex(id_text)?))
 }
 
+/// Why a file could not be read. Only a file that is really damaged is called
+/// that.
+pub(crate) fn read_failed(session: &Session, e: &AppError) -> Reply {
+    if session.closed.load(Ordering::SeqCst) {
+        Reply::error(401, "the vault is locked")
+    } else if e.code == Problem::Unreachable.code() {
+        Reply::error(503, "the vault can't be reached")
+    } else {
+        Reply::error(422, "the file failed its integrity check")
+    }
+}
+
 /// Handles one `pyxis://` request. `session` is `None` while the vault is locked.
 pub fn serve(session: Option<&Session>, path: &str) -> Reply {
     let Some((variant, id)) = parse_path(path) else {
@@ -499,10 +512,7 @@ fn serve_container(session: &Session, variant: Variant, id: &EntryId) -> Reply {
     let (name, size) = match session.container_meta(id) {
         Ok(meta) => meta,
         Err(e) if e.code == "not-found" => return Reply::error(404, "not found"),
-        Err(_) if session.closed.load(Ordering::SeqCst) => {
-            return Reply::error(401, "the vault is locked");
-        }
-        Err(_) => return Reply::error(422, "the file failed its integrity check"),
+        Err(e) => return read_failed(session, &e),
     };
     if variant == Variant::Thumb && kind_of(&name) == "video" {
         return serve_container_video_thumb(session, id);
@@ -521,12 +531,12 @@ fn serve_container(session: &Session, variant: Variant, id: &EntryId) -> Reply {
     {
         return reply;
     }
+    if variant == Variant::Thumb && size > session.max_preview_source() {
+        return Reply::error(404, "no preview yet");
+    }
     let data = match session.container_read(id) {
         Ok(data) => data,
-        Err(_) if session.closed.load(Ordering::SeqCst) => {
-            return Reply::error(401, "the vault is locked");
-        }
-        Err(_) => return Reply::error(422, "the file failed its integrity check"),
+        Err(e) => return read_failed(session, &e),
     };
     if session.closed.load(Ordering::SeqCst) {
         return Reply::error(401, "the vault is locked");
@@ -569,8 +579,10 @@ fn serve_stored_container_thumb(session: &Session, id: &EntryId) -> Option<Reply
             Some(reply)
         }
         Ok(None) => None,
-        Err(_) if session.closed.load(Ordering::SeqCst) => {
-            Some(Reply::error(401, "the vault is locked"))
+        Err(e)
+            if session.closed.load(Ordering::SeqCst) || e.code == Problem::Unreachable.code() =>
+        {
+            Some(read_failed(session, &e))
         }
         // Damaged pages: fall back to generating from the full image so
         // this session can still show a preview. The stored pages are
@@ -607,7 +619,11 @@ fn serve_container_video_thumb(session: &Session, id: &EntryId) -> Reply {
             reply
         }
         Ok(None) => Reply::error(404, "no video thumbnail yet"),
-        Err(_) if session.closed.load(Ordering::SeqCst) => Reply::error(401, "the vault is locked"),
+        Err(e)
+            if session.closed.load(Ordering::SeqCst) || e.code == Problem::Unreachable.code() =>
+        {
+            read_failed(session, &e)
+        }
         Err(_) => Reply::error(404, "no video thumbnail yet"),
     }
 }
@@ -619,12 +635,12 @@ fn serve_container_pdf_thumb(session: &Session, id: &EntryId, size: u64) -> Repl
     if size > crate::pdf::max_pdf_thumb_bytes() {
         return Reply::error(413, "PDF is too large for a thumbnail");
     }
+    if size > session.max_preview_source() {
+        return Reply::error(404, "no preview yet");
+    }
     let data = match session.container_read(id) {
         Ok(data) => data,
-        Err(_) if session.closed.load(Ordering::SeqCst) => {
-            return Reply::error(401, "the vault is locked");
-        }
-        Err(_) => return Reply::error(422, "the file failed its integrity check"),
+        Err(e) => return read_failed(session, &e),
     };
     if session.closed.load(Ordering::SeqCst) {
         return Reply::error(401, "the vault is locked");

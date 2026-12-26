@@ -34,7 +34,7 @@ pub struct Ahead<'a> {
 }
 
 impl<'a> Ahead<'a> {
-    pub(crate) const NOTHING: Ahead<'static> = Ahead {
+    pub const NOTHING: Ahead<'static> = Ahead {
         pages: &[],
         needed: 0,
     };

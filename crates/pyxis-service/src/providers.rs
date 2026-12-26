@@ -91,7 +91,20 @@ pub trait FilePickerProvider: Send + Sync + 'static {
         Err(AppError::kind(Problem::NotOnThisDevice))
     }
 
-    /// Android: list children of a folder inside a picked SAF tree.
+    /// Android: SAF folder picker for a vault in another app. The permission
+    /// to read it is kept until [`release_tree`](Self::release_tree).
+    fn pick_remote_tree(&self) -> Result<Option<PickedTreeInfo>, AppError> {
+        Err(AppError::kind(Problem::NotOnThisDevice))
+    }
+
+    /// Android: gives back what [`pick_remote_tree`](Self::pick_remote_tree)
+    /// got.
+    fn release_tree(&self, _tree_uri: &str) -> Result<(), AppError> {
+        Err(AppError::kind(Problem::NotOnThisDevice))
+    }
+
+    /// Android: list children of a folder inside a picked SAF tree. Fails if
+    /// the app that has the folder can't say what is in it.
     fn list_tree_children(
         &self,
         _tree_uri: &str,

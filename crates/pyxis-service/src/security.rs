@@ -240,6 +240,10 @@ impl AppService {
 
         let dir = guard(&self.pending).clone().ok_or("Pick a folder first.")?;
         self.check_vault_location(&dir)?;
+        if self.is_remote(&dir) {
+            // It would have to write the new password to the vault.
+            return Err(crate::remote::view_only());
+        }
         self.release_if_already_open(&dir);
         let (lock, header) = store::open_exclusive(&dir).map_err(AppError::of)?;
         self.check_layout(&header)?;

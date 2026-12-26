@@ -270,10 +270,11 @@ pub(crate) fn disc_error(e: DiscError) -> AppError {
     }
 }
 
-pub(crate) fn io_error(io: &io::Error) -> AppError {
+pub fn io_error(io: &io::Error) -> AppError {
     match io.kind() {
         io::ErrorKind::PermissionDenied => AppError::locked(),
         io::ErrorKind::Interrupted => AppError::from("Cancelled."),
+        io::ErrorKind::HostUnreachable => AppError::kind(Problem::Unreachable),
         _ => AppError::with(
             Problem::Damaged,
             format!("The disc image could not be read: {io}"),

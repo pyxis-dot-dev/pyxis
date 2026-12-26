@@ -64,9 +64,10 @@
 //! session, the id and the `Range` header text and returns a plain `Reply`,
 //! which the unit tests at the bottom check directly.
 
-use crate::Session;
 use crate::avi;
-use crate::media::{Reply, extension};
+use crate::media::{Reply, extension, read_failed};
+use crate::{AppError, Session};
+use pyxis_core::problem::Problem;
 use pyxis_core::vault::EntryId;
 use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
@@ -149,7 +150,7 @@ pub fn validate_video_container(
     validate_container(name, total, |start, len| {
         session
             .container_read_range(id, start, len)
-            .map_err(|_| "damaged")
+            .map_err(|e| read_problem(&e))
     })
 }
 
@@ -282,9 +283,21 @@ pub fn parse_range(header: Option<&str>, total: u64) -> Wanted {
 
 // ---- Answering a /video/<id> request ----------------------------------------------
 
+/// What [`note_problem`] says about a file that could not be read.
+pub fn read_problem(e: &AppError) -> &'static str {
+    if e.code == Problem::Unreachable.code() {
+        "unreachable"
+    } else {
+        "damaged"
+    }
+}
+
 /// Remembers why a video failed, so the page can show the right message.
 /// (A `<video>` element's error event doesn't tell the page the HTTP status.)
 fn note_problem(session: &Session, id: &EntryId, problem: &'static str) {
+    if session.closed.load(Ordering::SeqCst) {
+        return;
+    }
     let mut problems = crate::guard(&session.video_problems);
     // Keep the map small; it's only a hint for the error message.
     if problems.len() >= 256 {
@@ -353,12 +366,9 @@ pub fn plan(
     let (name, total) = match session.container_meta(id) {
         Ok(meta) => meta,
         Err(e) if e.code == "not-found" => return Err(Reply::error(404, "not found")),
-        Err(_) if session.closed.load(Ordering::SeqCst) => {
-            return Err(Reply::error(401, "the vault is locked"));
-        }
-        Err(_) => {
-            note_problem(session, id, "damaged");
-            return Err(Reply::error(422, "the file failed its integrity check"));
+        Err(e) => {
+            note_problem(session, id, read_problem(&e));
+            return Err(read_failed(session, &e));
         }
     };
     let Some(mime) = playable_mime(&name) else {
@@ -372,6 +382,7 @@ pub fn plan(
         note_problem(session, id, problem);
         return Err(match problem {
             "damaged" => Reply::error(422, "the file failed its integrity check"),
+            "unreachable" => Reply::error(503, "the vault can't be reached"),
             "copy-protected" => Reply::error(415, "the video is copy-protected"),
             _ => Reply::error(415, "not a valid AVI video"),
         });
@@ -422,13 +433,10 @@ pub fn read_source(
     let len = len.min(MAX_RESPONSE_BYTES);
     let body = match session.container_read_range(id, start, len) {
         Ok(body) => body,
-        Err(_) if session.closed.load(Ordering::SeqCst) => {
-            return Err(Reply::error(401, "the vault is locked"));
-        }
         Err(e) if e.code == "not-found" => return Err(Reply::error(404, "not found")),
-        Err(_) => {
-            note_problem(session, id, "damaged");
-            return Err(Reply::error(422, "the file failed its integrity check"));
+        Err(e) => {
+            note_problem(session, id, read_problem(&e));
+            return Err(read_failed(session, &e));
         }
     };
     // One last check: if Lock was pressed while we decrypted, don't hand out
