@@ -57,6 +57,8 @@ SHA256SUMS.txt
 
 # Flutter native build outputs (rebuilt by CMake / Gradle cargo-ndk hooks)
 /app/android/app/src/main/jniLibs/
+/app/android/app/src/phone/jniLibs/
+/app/android/app/src/tv/jniLibs/
 /app/android/local.properties
 /app/android/key.properties
 key.properties
