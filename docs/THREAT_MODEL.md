@@ -766,6 +766,10 @@ through Dart.
   * the folder's address in the other app and its name. **The address can contain the server's name, your user
     name there and the path.** It is never logged or put into an error message. It is deleted when the vault is
     removed from the list, or once it is locked if "Remember last vault" is off.
+  A vault can also be **copied there**. That app gets only encrypted files, and Pyxis may write in the folder you
+  pick until it is closed. Pyxis checks that all files are there with their length, but does not read them back:
+  a server that damages them is noticed when you open them. A copy that was not finished is no vault, but if it
+  can't be deleted, its encrypted files stay on the server, and Pyxis says so.
 * **Memory.** Argon2 "Paranoid" (1 GiB) can't be chosen for a new vault,
   and before unlocking Pyxis checks that the vault's Argon2 memory plus 64
   MiB is free, so a phone doesn't kill the app mid-unlock. Decrypted

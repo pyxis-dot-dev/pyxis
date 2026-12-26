@@ -98,7 +98,8 @@ computer) can open it with the password.
   a vault's folder; **New vault** lets you choose `Where to keep it` (`Documents/Pyxis (default)`,
   `Choose folder…`, or `Inside Pyxis (app storage)`).
 - **Folder picker:** Only folders on internal storage or an SD card / USB drive have a real path;
-  Downloads, cloud drives, and other apps' folders are refused.
+  Downloads, cloud drives, and other apps' folders are refused. Vaults for a synced folder are the exception:
+  they can be opened in another app's folder and copied there (see below).
 - **Move** (while locked, never decrypts; `crates/pyxis-service/src/relocate.rs`): copies
   into `<destination>/<name>` (fsync, byte-for-byte comparison), `vault.pxh` last, and only then
   deletes the old files. Any failure removes the partial copy and leaves the original intact. While
@@ -146,6 +147,14 @@ SFTP-SAF. Pyxis still has no `INTERNET` permission. How to use it: [USER_GUIDE.m
   No answer for 30 seconds counts as unreachable. Lock, Cancel and leaving the app end all waits.
 - **The cache** (`remote/cache.rs`): fetched pages stay in `pages/`, encrypted as they came, up to 1 GiB, and never
   more than a quarter of the free space. What was not used for longest goes first.
+- **Copying a vault there** (`remote/copy.rs`, `remote/upload.rs`): **Copy into a new vault…** for a synced folder
+  can go to a folder of another app. The picked folder is read and written with a grant that is not persisted;
+  only reading is kept if the copy worked and the vault is put on the list. Each pack is made in memory, written
+  through a `PackTarget` (`crates/pyxis-core/src/container/packs/target.rs`) by one of 3 threads, and written
+  again up to 4 times if that fails. No more than 64 MiB wait at a time. The empty vault that the copy starts
+  with (at most 32 MiB, encrypted) is on the phone until the end. When the other app lists all packs and the
+  root with the right length, `vault.pxh` is written, so an unfinished copy is no vault. If the copy fails, is
+  cancelled, or the vault locks, the new folder is deleted.
 - **View only:** everything that would change the vault is refused in Rust (`view-only`). So is what would
   download all of it: check, recover, duplicates, and copying into a new vault. Previews are made only from
   pictures of up to 1 MiB.

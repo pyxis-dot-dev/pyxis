@@ -492,12 +492,26 @@ A [vault for a synced folder](#vaults-for-a-synced-folder) can stay on a server,
 server with SFTP. Pyxis on Android opens it there and downloads only what you look at. It never goes online
 itself: another app connects to the server and shows its folders in Android's file picker.
 
-1. **Get the vault onto the server.** Make it on a computer with **For a synced folder**, or copy an ordinary
-   vault into one (**Copy into a new vault…**). Then upload the folder, or keep it in sync.
-2. **On the phone, install an app that connects to your server** and works with Android's file picker. For
+1. **On the phone, install an app that connects to your server** and works with Android's file picker. For
    SFTP, that is **SFTP-SAF** from F-Droid. Add your server in it.
+2. **Get the vault onto the server.** You can copy a vault that is on the phone straight there, see below. Or
+   make one on a computer with **For a synced folder**, and upload its folder or keep it in sync.
 3. **In Pyxis, choose Open vault on a server…** Your server is in the menu **☰** of the file picker. Pick the
-   vault's folder there, the one with `vault.pxh` in it. From then on it is on the start screen.
+   vault's folder there, the one with `vault.pxh` in it. From then on it is on the start screen. A vault that
+   you copied there with this phone is on it already.
+
+**To copy a vault from the phone to the server**, open it and choose **Copy into a new vault…** in **Vault Info
+& Maintenance**. Enter a name, set **Where to keep it** to **Choose folder, or a server…**, and tap **Copy**.
+Then pick a folder on your server; the vault gets a folder of its own in it.
+
+- The copy goes straight to the server, so it needs no space on the phone. It takes as long as uploading all of
+  the vault. For a large vault, a computer is better.
+- **Stay in Pyxis until it is done.** If you leave the app, the vault locks and the copy stops.
+- If the copy is stopped or fails, Pyxis deletes what is on the server of it. If it can't, it says so, and you
+  can delete that folder yourself. The vault on the phone is never changed.
+- Open the new vault and look at your files before you delete the old one.
+
+About a vault on a server:
 
 - **You can only look at it.** To add or change something, open the vault on a computer.
 - **What other devices save** shows when you unlock the vault, or when you tap **Look for changes**. If two
