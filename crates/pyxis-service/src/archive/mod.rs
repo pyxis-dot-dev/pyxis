@@ -1302,6 +1302,78 @@ mod tests {
         assert_eq!(read_by_name(&svc, "Out/two.bin"), member);
     }
 
+    /// A 7z archive with an LZMA2 dictionary right at the configured cap must
+    /// extract (previously `lzma2_get_memory_usage` added 104 KiB of decoder
+    /// overhead and tripped `MaxMemLimited`, breaking 7-Zip Ultra's 64 MiB
+    /// dictionary on Android and 256 MiB on desktop), and a dictionary above
+    /// the cap must return a plain-language error instead of raw `MaxMemLimited`.
+    #[test]
+    fn sevenz_with_a_dictionary_at_the_limit_extracts_and_over_limit_is_plain() {
+        let (_cfg, _vault, svc) = unlocked_service();
+        svc.current_session().unwrap().set_auto_grow(true);
+        let dict: u32 = 4 * 1024 * 1024;
+        let payload = b"sevenz dictionary boundary payload 0123456789".repeat(256);
+
+        let mut w = sevenz_rust2::ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        let mut lzma = sevenz_rust2::encoder_options::Lzma2Options::from_level(1);
+        lzma.set_dictionary_size(dict);
+        w.set_content_methods(vec![lzma.into()]);
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("data.bin"),
+            Some(Cursor::new(payload.clone())),
+        )
+        .unwrap();
+        let raw = w.finish().unwrap().into_inner();
+        let archive = add_bytes(&svc, "dict4m.7z", &raw);
+
+        // Exactly at the dictionary cap: extracts cleanly.
+        let at_limit = ArchiveLimits {
+            max_sevenz_decoder_mem_kib: (dict / 1024) as usize,
+            ..ArchiveLimits::default()
+        };
+        let res = svc
+            .extract_archive_with_limits(
+                ExtractRequest {
+                    entry_id: archive.clone(),
+                    dest_folder: "Out".into(),
+                    create_subfolder: false,
+                    password: None,
+                    conflict_mode: ConflictMode::KeepBoth,
+                    delete_archive: false,
+                },
+                at_limit,
+            )
+            .unwrap();
+        assert_eq!(res.extracted_files, 1);
+        assert_eq!(read_by_name(&svc, "Out/data.bin"), payload);
+
+        // Above the dictionary cap: refused cleanly with sizes, never raw `MaxMemLimited`.
+        let too_tight = ArchiveLimits {
+            max_sevenz_decoder_mem_kib: 1024,
+            ..ArchiveLimits::default()
+        };
+        let err = svc
+            .extract_archive_with_limits(
+                ExtractRequest {
+                    entry_id: archive,
+                    dest_folder: "Out2".into(),
+                    create_subfolder: false,
+                    password: None,
+                    conflict_mode: ConflictMode::KeepBoth,
+                    delete_archive: false,
+                },
+                too_tight,
+            )
+            .unwrap_err();
+        assert!(!err.message.contains("MaxMemLimited"), "{}", err.message);
+        assert!(
+            err.message.contains("4.1 MiB") || err.message.contains("4 MiB"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("1 MiB"), "{}", err.message);
+    }
+
     fn add_bytes(svc: &AppService, name: &str, data: &[u8]) -> String {
         let s = svc.current_session().unwrap();
         let mut cursor = Cursor::new(data);
