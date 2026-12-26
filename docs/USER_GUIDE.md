@@ -361,7 +361,7 @@ the global `--keyfile <PATH>` flag for vaults using Keyfile 2FA:
 | `pyxis recovery create <vault>` | Add or rotate an optional 256-bit Printable Recovery Key (Header v3 Slot `2`) |
 | `pyxis recovery remove <vault>` | Remove the Recovery Key slot from the current `vault.pxh` |
 | `pyxis recovery unlock <vault>` | Emergency unlock with a Recovery Key to set a new password (and optional `--keyfile`) |
-| `pyxis add <vault> <path>... [--auto-grow] [--wipe-originals] [--yes]` | Encrypt files/folders into the vault |
+| `pyxis add <vault> <path>... [--into <folder>] [--on-conflict fail\|skip\|keep-both\|replace] [--auto-grow] [--wipe-originals] [--yes]` | Encrypt files or folders recursively into the vault |
 | `pyxis list <vault> [--tag <name>]` | List entry ids, sizes, and vault paths |
 | `pyxis extract <vault> <id> <out-file>` | Decrypt one entry by id |
 | `pyxis export <vault> <vault-path> <dest-dir>` | Decrypt a file or folder tree into `<dest-dir>` |
