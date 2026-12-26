@@ -139,8 +139,9 @@ class NewVaultPlaceFields extends StatelessWidget {
               child: Text(
                 'To put it on a server, choose a folder of an app that '
                 'connects there, such as SFTP-SAF. The copy goes straight to '
-                'the server and takes no space on this phone. Pyxis makes a '
-                'new folder for the vault in the one you choose.',
+                'the server and takes no space on this phone. Use Wi-Fi: '
+                'everything is uploaded, and downloaded once to check it. '
+                'Pyxis makes a new folder for the vault in the one you choose.',
                 style: TextStyle(
                   color: PyxisPalette.of(context).muted,
                   fontSize: 12,
@@ -200,6 +201,7 @@ class ConvertScreen extends StatefulWidget {
 class _ConvertScreenState extends State<ConvertScreen> {
   final TextEditingController _password = TextEditingController();
   final TextEditingController _name = TextEditingController();
+  final ScrollController _scroll = ScrollController();
   late String _place = _app.platformInfo.vaultsAnywhere ? 'default' : 'app';
   late bool _hideUsed = widget.from?.hideUsed ?? true;
   late bool _large = widget.from?.large ?? false;
@@ -218,7 +220,15 @@ class _ConvertScreenState extends State<ConvertScreen> {
     _password.clear();
     _password.dispose();
     _name.dispose();
+    _scroll.dispose();
     super.dispose();
+  }
+
+  /// The progress and the result are at the top, and the button is not.
+  void _showTop() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scroll.hasClients) _scroll.jumpTo(0);
+    });
   }
 
   static PyxisUiError _invalid(String message) =>
@@ -239,11 +249,13 @@ class _ConvertScreenState extends State<ConvertScreen> {
   }
 
   Future<void> _convert() async {
+    FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
       _error = null;
       _doneAt = null;
     });
+    _showTop();
     _app.autoLock.beginHold();
     try {
       if (_password.text.isEmpty) {
@@ -272,7 +284,10 @@ class _ConvertScreenState extends State<ConvertScreen> {
     } finally {
       _app.autoLock.endHold();
       _app.clearProgress();
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+        if (_error != null || _doneAt != null) _showTop();
+      }
     }
   }
 
@@ -283,6 +298,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
     final screen = Scaffold(
       appBar: AppBar(title: Text(widget.title)),
       body: ListView(
+        controller: _scroll,
         padding: const EdgeInsets.all(20),
         children: [
           if (_busy)

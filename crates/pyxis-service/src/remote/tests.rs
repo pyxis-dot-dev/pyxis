@@ -138,7 +138,7 @@ impl FilePickerProvider for OtherApp {
     fn open_content_read(&self, uri: &str) -> Result<File, AppError> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         self.answer()?;
-        File::open(self.path(uri)).map_err(AppError::of)
+        self.writes.read(&self.path(uri))
     }
 }
 

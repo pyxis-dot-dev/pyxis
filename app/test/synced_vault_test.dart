@@ -286,8 +286,9 @@ void main() {
     expect(find.textContaining('SFTP-SAF'), findsOneWidget);
     await tap(tester, find.byKey(const Key('convert-run')));
     expect(backend.lastRecoverPlace, 'pick');
+    // The button is far below it.
     expect(
-      find.textContaining('"Trip" in the folder "media"'),
+      find.textContaining('"Trip" in the folder "media"').hitTestable(),
       findsOneWidget,
     );
     expect(find.textContaining('in the list of vaults'), findsOneWidget);

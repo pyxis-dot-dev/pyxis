@@ -504,8 +504,8 @@ itself: another app connects to the server and shows its folders in Android's fi
 & Maintenance**. Enter a name, set **Where to keep it** to **Choose folder, or a server…**, and tap **Copy**.
 Then pick a folder on your server; the vault gets a folder of its own in it.
 
-- The copy goes straight to the server, so it needs no space on the phone. It takes as long as uploading all of
-  the vault. For a large vault, a computer is better.
+- The copy goes straight to the server, so it needs no space on the phone. Pyxis uploads all of the vault and
+  downloads it once to check that it arrived, so **use Wi-Fi**. For a large vault, a computer is better.
 - **Stay in Pyxis until it is done.** If you leave the app, the vault locks and the copy stops.
 - If the copy is stopped or fails, Pyxis deletes what is on the server of it. If it can't, it says so, and you
   can delete that folder yourself. The vault on the phone is never changed.

@@ -2,9 +2,10 @@
 //!
 //! Its packs go there while they are made, a few at the same time: the other
 //! app may wait for its server after every piece that it writes. What could
-//! not be written is written again. `vault.pxh` comes last, when the other app
-//! says that everything else is there. So what is not finished is no vault,
-//! and it gets deleted.
+//! not be written is written again. Each file is read back: when an app loses
+//! its connection and finds another one, a part can be missing in the middle,
+//! and it does not say so. `vault.pxh` comes last, when everything else is
+//! there. So what is not finished is no vault, and it gets deleted.
 //!
 //! Everything here is encrypted. Of what goes wrong only the kind is told, and
 //! not the address of a file, which may have the name of a server in it.
@@ -18,7 +19,7 @@ use crate::tree::{DIR_MIME, DocChild};
 use pyxis_core::container::{ContainerError, PACKS_DIR, PackTarget, ROOTS_DIR, pack_name};
 use pyxis_core::problem::Problem;
 use std::collections::{HashSet, VecDeque};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ const THREADS: usize = 3;
 /// Bytes that wait to be written, or are being written. A new file is taken
 /// when there are no more.
 const MAX_HELD: usize = 48 << 20;
-/// What is written at once.
+/// What is written or read at once.
 const PIECE: usize = 256 << 10;
 /// How often somebody who waits looks whether it was cancelled.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
@@ -40,8 +41,8 @@ pub(super) struct Patience {
     pub(super) stuck: Duration,
     /// The pauses before a file is written again.
     pub(super) pauses: [Duration; 4],
-    /// How long the other app may take to say how long the files are that it
-    /// has.
+    /// How long the other app may take until the files are there that were
+    /// written.
     pub(super) settle: Duration,
     /// How long to wait for a file that is being written, if it is not wanted
     /// any more.
@@ -90,7 +91,7 @@ impl NewVault {
         if there.iter().any(|child| child.name == name) {
             return Err(AppError::with(
                 Problem::AlreadyExists,
-                format!("There is already a folder called \"{name}\" there. Choose another name."),
+                format!("There is already a folder called \"{name}\" there."),
             ));
         }
         let top = make_folder(&reach, &place, &tree.root_id, None, name, should_stop)?;
@@ -119,8 +120,9 @@ impl NewVault {
         &self.place
     }
 
-    /// Starts to write files there. `progress` gets the bytes that are written,
-    /// and is only called by who waits for them.
+    /// Starts to write files there. `progress` gets the bytes that are written
+    /// (one that is not read back yet counts half), and is only called by who
+    /// waits for them.
     pub(super) fn uploads(
         &self,
         patience: Patience,
@@ -380,7 +382,7 @@ struct Upload {
 
 #[derive(Clone, Copy)]
 struct Writing {
-    /// When it was started, or something was last written.
+    /// When it was started, or something was last written or read back.
     since: Instant,
     bytes: u64,
 }
@@ -553,12 +555,13 @@ impl Shared {
         }
     }
 
-    /// This thread has written so many bytes of its file. Whether to go on.
-    fn wrote(&self, me: usize, bytes: usize) -> bool {
+    /// This thread has written and read back so many bytes of its file, in
+    /// all. Whether to go on.
+    fn moved(&self, me: usize, bytes: usize) -> bool {
         let mut state = guard(&self.state);
         state.writing[me] = Some(Writing {
             since: Instant::now(),
-            bytes: bytes as u64,
+            bytes: bytes as u64 / 2,
         });
         !state.is_over
     }
@@ -570,7 +573,7 @@ impl Shared {
                 Err(e) if e.code != Problem::DiskFull.code() => {}
                 _ => break,
             }
-            if !self.pause(me, pause) {
+            if !self.pause(me, 0, pause) {
                 break;
             }
             result = self.try_to_store(me, upload, true);
@@ -578,10 +581,11 @@ impl Shared {
         result
     }
 
-    /// False if there is no need to go on afterwards.
-    fn pause(&self, me: usize, pause: Duration) -> bool {
+    /// False if there is no need to go on afterwards. `bytes` is as for
+    /// [`moved`](Self::moved).
+    fn pause(&self, me: usize, bytes: usize, pause: Duration) -> bool {
         let until = Instant::now() + pause;
-        while self.wrote(me, 0) {
+        while self.moved(me, bytes) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return true;
@@ -614,13 +618,13 @@ impl Shared {
         let mut file = picker.open_content_write(&uri).map_err(|_| cannot_save())?;
         let mut written = 0;
         let result = (upload.bytes.chunks(PIECE)).try_for_each(|piece| {
-            if !self.wrote(me, written) {
+            if !self.moved(me, written) {
                 return Err(std::io::ErrorKind::Interrupted.into());
             }
             written += piece.len();
             file.write_all(piece)
         });
-        self.wrote(me, written);
+        self.moved(me, written);
         result
             .and_then(|()| finish_file(file))
             .map_err(|e| match e.kind() {
@@ -631,6 +635,54 @@ impl Shared {
                     )
                 }
                 _ => cannot_save(),
-            })
+            })?;
+        self.read_back(me, &uri, &upload.bytes)
+    }
+
+    /// Whether the other app has exactly these bytes.
+    fn read_back(&self, me: usize, uri: &str, bytes: &[u8]) -> Result<(), AppError> {
+        let settle = self.patience.settle;
+        let (mut same, mut since) = (0, Instant::now());
+        loop {
+            let before = same;
+            if !self.compare(me, uri, bytes, &mut same) {
+                return Err(cannot_save());
+            }
+            if same == bytes.len() {
+                return Ok(());
+            }
+            // The app may still be writing the rest, or have lost its
+            // connection.
+            if same > before {
+                since = Instant::now();
+            }
+            if since.elapsed() >= settle || !self.pause(me, bytes.len() + same, settle / 15) {
+                return Err(cannot_save());
+            }
+        }
+    }
+
+    /// Goes on reading after the first `same` bytes, as far as that works.
+    /// False if it found something else than `bytes`.
+    fn compare(&self, me: usize, uri: &str, bytes: &[u8], same: &mut usize) -> bool {
+        let Ok(mut file) = self.picker.open_content_read(uri) else {
+            return true;
+        };
+        if *same > 0 && file.seek(SeekFrom::Start(*same as u64)).is_err() {
+            // It is a pipe, which starts at the beginning.
+            *same = 0;
+        }
+        let mut piece = vec![0; PIECE];
+        for want in bytes[*same..].chunks(PIECE) {
+            let got = &mut piece[..want.len()];
+            if !self.moved(me, bytes.len() + *same) || file.read_exact(got).is_err() {
+                return true;
+            }
+            if got != want {
+                return false;
+            }
+            *same += want.len();
+        }
+        true
     }
 }

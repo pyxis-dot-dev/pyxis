@@ -4,6 +4,7 @@ use super::*;
 use crate::remote::upload::Patience;
 use crate::synced::SyncStatus;
 use pyxis_core::vault::Layout;
+use std::io::{Seek, Write};
 
 pub(super) const PATIENCE: Patience = Patience {
     stuck: Duration::from_millis(700),
@@ -28,6 +29,11 @@ pub(super) struct Writes {
     renames: AtomicBool,
     /// The files are shorter than what was written.
     loses: AtomicBool,
+    /// So many of the next files have a gap when they are read, and it did not
+    /// say so.
+    gaps: Mutex<usize>,
+    /// So many of the next files are not all there yet when they are read.
+    late: Mutex<usize>,
     /// Deletes no folder with something in it.
     is_careful: AtomicBool,
     deletes_nothing: AtomicBool,
@@ -95,6 +101,23 @@ impl Writes {
             return File::open(path).map_err(AppError::of);
         }
         File::create(path).map_err(AppError::of)
+    }
+
+    pub(super) fn read(&self, path: &Path) -> Result<File, AppError> {
+        if takes_one(&self.gaps) {
+            let mut bytes = fs::read(path).unwrap();
+            let middle = bytes.len() / 2;
+            bytes[middle..][..32].fill(0);
+            fs::write(path, bytes).unwrap();
+        }
+        if takes_one(&self.late) {
+            let bytes = fs::read(path).unwrap();
+            let mut part = tempfile::tempfile().unwrap();
+            part.write_all(&bytes[..bytes.len() / 2]).unwrap();
+            part.rewind().unwrap();
+            return Ok(part);
+        }
+        File::open(path).map_err(AppError::of)
     }
 
     pub(super) fn discard(&self, path: &Path) -> bool {
@@ -277,17 +300,23 @@ fn a_name_that_is_taken_or_not_allowed_is_refused() {
 
 #[test]
 fn files_that_could_not_be_written_are_written_again() {
-    let world = with_open_vault();
-    *guard(&world.app.writes.failures) = 3;
-    *guard(&world.app.writes.lost_answers) = 2;
-    copy(&world, "Trip", false).unwrap();
-    let names = guard(&world.app.writes.made).clone();
-    assert!(names.iter().all(|name| !name.contains("(1)")), "{names:?}");
-    world.phone.lock();
-    let path = world.phone.mobile_vaults().unwrap()[0].path.clone();
-    world.phone.open_known_vault(path.unwrap()).unwrap();
-    world.phone.unlock(password()).unwrap();
-    assert_has_all(&world);
+    type Fault = fn(&Writes) -> [&Mutex<usize>; 2];
+    let faults: [Fault; 2] = [|w| [&w.failures, &w.lost_answers], |w| [&w.gaps, &w.late]];
+    for fault in faults {
+        let world = with_open_vault();
+        let counts = fault(&world.app.writes);
+        *guard(counts[0]) = 3;
+        *guard(counts[1]) = 2;
+        copy(&world, "Trip", false).unwrap();
+        assert!(counts.iter().all(|count| *guard(count) == 0));
+        let names = guard(&world.app.writes.made).clone();
+        assert!(names.iter().all(|name| !name.contains("(1)")), "{names:?}");
+        world.phone.lock();
+        let path = world.phone.mobile_vaults().unwrap()[0].path.clone();
+        world.phone.open_known_vault(path.unwrap()).unwrap();
+        world.phone.unlock(password()).unwrap();
+        assert_has_all(&world);
+    }
 }
 
 #[test]
@@ -295,8 +324,9 @@ fn a_copy_that_does_not_work_leaves_nothing() {
     type Fault = fn(&Writes);
     let set = |flag: &AtomicBool| flag.store(true, Ordering::SeqCst);
     let world = with_open_vault();
-    let faults: [(&str, Fault); 4] = [
+    let faults: [(&str, Fault); 5] = [
         ("unreachable", |w| *guard(&w.failures) = 1000),
+        ("unreachable", |w| *guard(&w.gaps) = 1000),
         #[cfg(target_os = "linux")]
         ("disk-full", |w| w.is_full.store(true, Ordering::SeqCst)),
         ("unreachable", |w| w.loses.store(true, Ordering::SeqCst)),
@@ -316,6 +346,7 @@ fn a_copy_that_does_not_work_leaves_nothing() {
             assert_eq!(on_server(&world), [] as [PathBuf; 0], "{want}");
             assert_eq!(world.mirrors(), 0);
             *guard(&writes.failures) = 0;
+            *guard(&writes.gaps) = 0;
             for flag in [&writes.is_full, &writes.loses, &writes.renames] {
                 flag.store(false, Ordering::SeqCst);
             }

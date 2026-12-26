@@ -150,11 +150,13 @@ SFTP-SAF. Pyxis still has no `INTERNET` permission. How to use it: [USER_GUIDE.m
 - **Copying a vault there** (`remote/copy.rs`, `remote/upload.rs`): **Copy into a new vault…** for a synced folder
   can go to a folder of another app. The picked folder is read and written with a grant that is not persisted;
   only reading is kept if the copy worked and the vault is put on the list. Each pack is made in memory, written
-  through a `PackTarget` (`crates/pyxis-core/src/container/packs/target.rs`) by one of 3 threads, and written
-  again up to 4 times if that fails. No more than 64 MiB wait at a time. The empty vault that the copy starts
-  with (at most 32 MiB, encrypted) is on the phone until the end. When the other app lists all packs and the
-  root with the right length, `vault.pxh` is written, so an unfinished copy is no vault. If the copy fails, is
-  cancelled, or the vault locks, the new folder is deleted.
+  through a `PackTarget` (`crates/pyxis-core/src/container/packs/target.rs`) by one of 3 threads, then read back
+  and compared, and written again up to 4 times if that fails. The read-back is needed: when SFTP-SAF's
+  connection breaks, it opens another one and goes on, and what was on its way is missing in the middle of the
+  file, without an error and with the right length. No more than 64 MiB wait at a time. The empty vault that the
+  copy starts with (at most 32 MiB, encrypted) is on the phone until the end. When the other app also lists all
+  packs and the root with the right length, `vault.pxh` is written, so an unfinished copy is no vault. If the
+  copy fails, is cancelled, or the vault locks, the new folder is deleted.
 - **View only:** everything that would change the vault is refused in Rust (`view-only`). So is what would
   download all of it: check, recover, duplicates, and copying into a new vault. Previews are made only from
   pictures of up to 1 MiB.
