@@ -1,6 +1,5 @@
 use super::*;
 use std::fs::OpenOptions;
-use std::io::Write;
 use std::sync::atomic::AtomicUsize;
 use tempfile::TempDir;
 
@@ -11,7 +10,9 @@ const PAGES: u32 = 20;
 #[derive(Clone, Copy, PartialEq)]
 enum App {
     Works,
-    /// Gives the whole file, from its start to its end.
+    /// Gives the whole file, from its start to its end. Not on Windows, where
+    /// a pipe says that it can seek, and does not. Only Android has such apps.
+    #[cfg(unix)]
     Pipes,
     /// What a file is like whose app has an error: it can't be read.
     Breaks,
@@ -71,6 +72,7 @@ impl Server {
         let path = self.dir.path().join(uri);
         match app {
             App::Works => Ok(File::open(path).unwrap()),
+            #[cfg(unix)]
             App::Pipes => Ok(pipe(std::fs::read(path).unwrap())),
             App::Breaks => Ok(OpenOptions::new().append(true).open(path).unwrap()),
             App::CutsOff => {
@@ -117,21 +119,13 @@ impl Server {
 
 #[cfg(unix)]
 fn pipe(bytes: Vec<u8>) -> File {
+    use std::io::Write;
     let (reader, mut writer) = io::pipe().unwrap();
     std::thread::spawn(move || {
         // Ends when nobody reads it any more.
         let _ = writer.write_all(&bytes);
     });
     File::from(std::os::fd::OwnedFd::from(reader))
-}
-
-#[cfg(windows)]
-fn pipe(bytes: Vec<u8>) -> File {
-    let (reader, mut writer) = io::pipe().unwrap();
-    std::thread::spawn(move || {
-        let _ = writer.write_all(&bytes);
-    });
-    File::from(std::os::windows::io::OwnedHandle::from(reader))
 }
 
 fn read(fetcher: &Fetcher, page: PackPage) -> Result<Vec<u8>, SourceError> {
@@ -185,6 +179,7 @@ fn what_was_fetched_is_there_the_next_time() {
     check(&fetcher, page(2, 7));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_pipe_gives_also_the_pages_before() {
     let server = Server::new();
@@ -310,7 +305,11 @@ fn it_connects_again_after_a_connection_that_hangs() {
 
 #[test]
 fn many_readers_at_once() {
-    for app in [App::Works, App::Pipes] {
+    for app in [
+        App::Works,
+        #[cfg(unix)]
+        App::Pipes,
+    ] {
         let server = Server::new();
         *guard(&server.app) = app;
         let fetcher = server.fetcher_with(Duration::from_secs(30));

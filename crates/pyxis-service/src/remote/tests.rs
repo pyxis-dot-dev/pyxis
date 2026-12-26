@@ -3,7 +3,7 @@ use crate::providers::{FilePickerProvider, HostProviders, PickedTreeInfo, Static
 use crate::tree::{DIR_MIME, DocChild};
 use crate::{DrainOps, media};
 use pyxis_core::container::{PACKS_DIR, ROOTS_DIR};
-use pyxis_core::store::CONTAINER_FILE;
+use pyxis_core::store::{CONTAINER_FILE, LOCK_FILE};
 use pyxis_core::vault::Algorithm;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -331,6 +331,11 @@ fn it_shows_a_vault_and_fetches_only_what_is_read() {
             .any(|f| f.parent().unwrap().ends_with(PAGES_DIR))
     );
     for file in files {
+        if file.ends_with(LOCK_FILE) {
+            // Windows lets nobody read it while the vault is open.
+            assert_eq!(file.metadata().unwrap().len(), 0);
+            continue;
+        }
         let bytes = fs::read(&file).unwrap();
         for secret in [
             "SECRET-CONTENT",
