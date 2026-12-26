@@ -1,6 +1,6 @@
 [package]
 name = "pyxis-service"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 license.workspace = true
@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-pyxis-core = { version = "0.2.0", path = "../pyxis-core" }
+pyxis-core = { version = "0.3.0", path = "../pyxis-core" }
 # Our own ISO 9660 / Joliet / Rock Ridge parsers (no third-party code). No
 # `version` pin: scripts/release.sh only rewrites `pyxis-core` pins.
 pyxis-disc = { path = "../pyxis-disc" }
