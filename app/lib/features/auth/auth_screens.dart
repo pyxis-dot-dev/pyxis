@@ -457,7 +457,10 @@ class _UnlockScreenState extends State<UnlockScreen> {
     if (password.isEmpty || widget.controller.busy) return;
     final ok = await widget.controller.unlockWithPassword(password);
     if (!mounted) return;
-    if (ok || widget.controller.error?.code == 'wrong-password') {
+    final error = widget.controller.error;
+    // No error: it was cancelled, perhaps because the user left the app. The
+    // next one to look at it must not find the password there.
+    if (ok || error == null || error.code == 'wrong-password') {
       _passwordCtrl.clear();
     }
     if (!ok) _refocusPassword();

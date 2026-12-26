@@ -382,7 +382,7 @@ pub fn plan(
         note_problem(session, id, problem);
         return Err(match problem {
             "damaged" => Reply::error(422, "the file failed its integrity check"),
-            "unreachable" => Reply::error(503, "the vault can't be reached"),
+            "unreachable" => Reply::error(504, "the vault can't be reached"),
             "copy-protected" => Reply::error(415, "the video is copy-protected"),
             _ => Reply::error(415, "not a valid AVI video"),
         });

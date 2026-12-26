@@ -20,8 +20,8 @@ Future<bool> askForRemoteVault(BuildContext context) async {
           'app that connects to your server and shows its folders in '
           'Android\'s file picker, such as SFTP-SAF from F-Droid.\n\n'
           '1. Set up your server in that app.\n'
-          '2. Choose the vault\'s folder there: the one with vault.pxh in it.'
-          '\n\n'
+          '2. Choose the vault\'s folder there: the one with vault.pxh in it. '
+          'The menu at the top left of the file picker lists your server.\n\n'
           'Only vaults made "For a synced folder" work. You can look at '
           'everything, but not change it. Only what you open is downloaded, '
           'and it stays encrypted on this phone.',

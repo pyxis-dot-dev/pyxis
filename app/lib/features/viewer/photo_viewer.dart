@@ -916,9 +916,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   }
 }
 
-/// Individual photo page inside [PageView] featuring instant cached-thumbnail
-/// preview, smooth full-res fade-in, animated focal-point double-tap zoom, and
-/// pinch-to-zoom that yields cleanly to horizontal page swipes at 1.0x scale.
+/// Why the photo [name] does not show.
 String _describeProblem(Object error, String name) {
   final problem = PyxisUiError.from(error);
   return problem.code == 'unreachable'
@@ -926,6 +924,9 @@ String _describeProblem(Object error, String name) {
       : 'Could not display $name';
 }
 
+/// Individual photo page inside [PageView] featuring instant cached-thumbnail
+/// preview, smooth full-res fade-in, animated focal-point double-tap zoom, and
+/// pinch-to-zoom that yields cleanly to horizontal page swipes at 1.0x scale.
 class _ZoomablePhotoPage extends StatefulWidget {
   const _ZoomablePhotoPage({
     super.key,

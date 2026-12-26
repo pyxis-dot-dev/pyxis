@@ -48,7 +48,7 @@ const CACHE_PART: u64 = 4;
 
 const MAX_PREVIEW_SOURCE: u64 = 1 << 20;
 
-const LOOK_LABEL: &str = "Looking what is new in the vault…";
+const LOOK_LABEL: &str = "Checking what is new in the vault…";
 
 /// What the app knows about vaults in other apps while it runs.
 #[derive(Default)]

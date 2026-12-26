@@ -27,9 +27,10 @@ use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
 use crate::providers::{FfiEventSink, build_providers};
 use flutter_rust_bridge::frb;
+use pyxis_core::problem::Problem;
 use pyxis_core::vault::Layout;
 use pyxis_service::panel::DragDropKind;
-use pyxis_service::{AppService, DrainOps};
+use pyxis_service::{AppError, AppService, DrainOps};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1192,6 +1193,9 @@ fn media_reply_to_bytes(mut reply: pyxis_service::media::Reply) -> Result<MediaB
             mime: reply.content_type.to_owned(),
         });
     }
+    if reply.status == 504 {
+        return Err(AppError::kind(Problem::Unreachable).into());
+    }
     let code = match reply.status {
         400 => "invalid-input",
         401 | 423 => "locked",
@@ -1462,6 +1466,7 @@ mod tests {
             (422, "tampered"),
             (423, "locked"),
             (503, "busy"),
+            (504, "unreachable"),
             (500, "other"),
         ] {
             let err = media_reply_to_bytes(Reply {

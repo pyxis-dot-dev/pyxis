@@ -109,7 +109,7 @@ void main() {
     final picked = app.pickRemoteVault();
     backend.events.add(
       PyxisEvent.progress(
-        label: 'Looking what is new in the vault…',
+        label: 'Checking what is new in the vault…',
         done: BigInt.one,
         total: BigInt.two,
         cancellable: true,
@@ -167,16 +167,21 @@ void main() {
     expect(find.text('Photos'), findsOneWidget);
     expect(find.text('Unlock with Recovery Key…'), findsNothing);
     expect(find.text('Check or recover damaged vault…'), findsNothing);
+    final field = find.byType(TextField);
+    final unlock = find.widgetWithText(FilledButton, 'Unlock');
+    String typed() => tester.widget<TextField>(field).controller!.text;
+    await tester.enterText(field, _password);
     backend.nextError = _unreachable;
-    expect(await app.unlockWithPassword(_password), isFalse);
-    await tester.pumpAndSettle();
+    await tap(tester, unlock);
     expect(find.textContaining("can't be reached"), findsOneWidget);
     expect(find.textContaining('damaged'), findsNothing);
+    expect(typed(), _password);
 
     // The user, or going to the background, has ended it.
     backend.nextError = _cancelled;
-    expect(await app.unlockWithPassword(_password), isFalse);
+    await tap(tester, unlock);
     expect(app.error, isNull);
+    expect(typed(), isEmpty);
     expect(await app.unlockWithPassword(_password), isTrue);
   });
 
@@ -199,6 +204,11 @@ void main() {
     );
     expect(find.text('View only'), findsOneWidget);
     expect(find.byTooltip('Add to vault'), findsNothing);
+    tester.view.physicalSize = const Size(400, 900);
+    await tester.pumpAndSettle();
+    expect(find.text('View only'), findsNothing);
+    tester.view.physicalSize = const Size(1000, 3000);
+    await tester.pumpAndSettle();
     final banner = find.byKey(const Key('conflict-copy-banner'));
     expect(banner, findsOneWidget);
     expect(find.textContaining('has been uploaded'), findsOneWidget);

@@ -473,7 +473,7 @@ pub(crate) fn read_failed(session: &Session, e: &AppError) -> Reply {
     if session.closed.load(Ordering::SeqCst) {
         Reply::error(401, "the vault is locked")
     } else if e.code == Problem::Unreachable.code() {
-        Reply::error(503, "the vault can't be reached")
+        Reply::error(504, "the vault can't be reached")
     } else {
         Reply::error(422, "the file failed its integrity check")
     }

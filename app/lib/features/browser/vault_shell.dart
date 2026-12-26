@@ -591,7 +591,9 @@ class _VaultShellState extends State<VaultShell> {
                   style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
                 ),
               ),
-              if (readOnly) ...[
+              // On a phone, the vault's name needs the room: the list of vaults
+              // says that one on a server is for viewing only.
+              if (readOnly && !(isRemote && isMobile)) ...[
                 const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),

@@ -745,11 +745,11 @@ fn it_makes_no_previews_of_large_pictures_and_says_when_it_is_offline() {
     world.phone.clear_remote_cache().unwrap();
     session.forget_all_media();
     world.go_offline(true);
-    assert_eq!(get("full", "large.png"), 503);
-    assert_eq!(get("thumb", "has-one.png"), 503);
+    assert_eq!(get("full", "large.png"), 504);
+    assert_eq!(get("thumb", "has-one.png"), 504);
     let clip = id_of(&session, "clip.mp4");
     let reply = crate::video::read_source(&session, &clip, 0, 100).unwrap_err();
-    assert_eq!(reply.status, 503);
+    assert_eq!(reply.status, 504);
     let problem = world.phone.video_problem(&store::to_hex(&clip)).unwrap();
     assert_eq!(problem, Some("unreachable"));
 }
