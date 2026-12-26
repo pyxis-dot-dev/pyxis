@@ -204,7 +204,7 @@ sudo pacman -S --needed clang cmake ninja pkgconf gtk3 xz mpv
 # The `pyxis` command-line tool
 cargo install --path crates/pyxis-cli
 
-# Local checks: fmt, clippy, Rust tests + the 15 laws, Flutter analyze & test
+# Local checks: fmt, clippy, Rust tests + the 18 laws, Flutter analyze & test
 ./test.sh --quick                 # Rust + Flutter (skips the Android cross-check)
 ./test.sh                         # full suite, including the Android Rust FFI check
 
@@ -263,6 +263,16 @@ pyxis grow my-vault --by 128MiB
 pyxis compact my-vault
 pyxis check my-vault
 pyxis recover my-vault my-vault-clean             # copy authentic entries into a new vault
+
+# Take in a sync app's conflict copy, or another vault (it is only read)
+pyxis merge my-vault "my-vault/vault (conflicted copy).pxc" --dry-run
+pyxis merge my-vault old-vault
+
+# A vault for a synced folder: small uploads, and several devices can save
+pyxis create synced-vault --synced
+pyxis convert my-vault my-synced-vault --to synced  # copy an existing one
+pyxis merge synced-vault                            # bring together what several devices saved
+pyxis compact synced-vault                          # delete old data now, not after 30 days
 
 # Encrypt a single file (no vault)
 pyxis encrypt in.jpg out.pxsf

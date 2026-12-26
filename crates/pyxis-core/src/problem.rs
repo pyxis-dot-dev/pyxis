@@ -85,10 +85,16 @@ pub enum Problem {
     InvalidRecoveryKey,
     /// This vault does not have a recovery key slot enabled.
     NoRecoveryKey,
+    /// Another program (a sync app) replaced `vault.pxc` while it was open
+    /// here. The app offers to keep the open version as a copy.
+    VaultFileReplaced,
+    /// Something in a vault for a synced folder has not arrived yet, or was
+    /// lost.
+    NotSynced,
 }
 
 impl Problem {
-    pub const ALL: [Problem; 28] = [
+    pub const ALL: [Problem; 30] = [
         Problem::WrongPassword,
         Problem::NotAVault,
         Problem::UnsupportedVersion,
@@ -117,6 +123,8 @@ impl Problem {
         Problem::KeyfileRequired,
         Problem::InvalidRecoveryKey,
         Problem::NoRecoveryKey,
+        Problem::VaultFileReplaced,
+        Problem::NotSynced,
     ];
 
     /// The stable code ("disk-full"). Shared with ui/errors.js.
@@ -150,6 +158,8 @@ impl Problem {
             Problem::KeyfileRequired => "keyfile-required",
             Problem::InvalidRecoveryKey => "invalid-recovery-key",
             Problem::NoRecoveryKey => "no-recovery-key",
+            Problem::VaultFileReplaced => "vault-file-replaced",
+            Problem::NotSynced => "not-synced",
         }
     }
 
@@ -220,6 +230,13 @@ impl Problem {
                 "That recovery key is invalid, has a typo, or doesn't belong to this vault."
             }
             Problem::NoRecoveryKey => "This vault does not have a recovery key enabled.",
+            Problem::VaultFileReplaced => {
+                "Another program, probably a sync app, replaced this vault's file while it was \
+                 open here. Your last change was not saved."
+            }
+            Problem::NotSynced => {
+                "This vault is not completely in this folder yet, or part of it was lost."
+            }
         }
     }
 
@@ -298,6 +315,14 @@ impl Problem {
             Problem::NoRecoveryKey => {
                 "Unlock the vault with your password (and keyfile, if required). Recovery keys \
                  are optional and can be enabled in Settings → Security."
+            }
+            Problem::VaultFileReplaced => {
+                "Lock the vault and unlock it again to see the new version. To keep the version \
+                 that is open now, save it as a copy first."
+            }
+            Problem::NotSynced => {
+                "Wait until your sync app has finished, then lock the vault and unlock it \
+                 again. If nothing changes, the missing files may still be on another device."
             }
         }
     }
@@ -510,16 +535,21 @@ fn explain_container(e: &ContainerError) -> Explained {
             format!("\"{n}\" already exists"),
             e.to_string(),
         ),
-        ContainerError::Cancelled => Explained::with_message(
-            Problem::Cancelled,
-            "The operation was cancelled. Nothing that would look like a valid vault was left in the destination folder.",
-            e.to_string(),
-        ),
+        ContainerError::Cancelled => Explained::new(Problem::Cancelled, e.to_string()),
         ContainerError::SimulatedCrash => Explained::new(Problem::Other, e.to_string()),
         ContainerError::Tag(t) => explain_tags(t),
         ContainerError::UnsupportedFormat(_) => {
             Explained::new(Problem::UnsupportedVersion, e.to_string())
         }
+        ContainerError::ChangedOnDisk => Explained::new(Problem::VaultFileReplaced, e.to_string()),
+        ContainerError::HeaderChanged => Explained::new(Problem::VaultChanged, e.to_string()),
+        ContainerError::NotHere => Explained::with_message(
+            Problem::NotSynced,
+            "The data of this file is not in this folder: it has not been synced yet, or it was \
+             lost.",
+            e.to_string(),
+        ),
+        ContainerError::NotSynced => Explained::new(Problem::NotSynced, e.to_string()),
     }
 }
 
@@ -544,6 +574,7 @@ pub fn explain(err: &(dyn Error + 'static)) -> Explained {
                 "This vault is already open in another program.",
                 e.to_string(),
             ),
+            StoreError::HeaderChanged => Explained::new(Problem::VaultChanged, e.to_string()),
         };
     }
     if let Some(e) = err.downcast_ref::<ChunkError>() {
@@ -570,6 +601,18 @@ pub fn explain(err: &(dyn Error + 'static)) -> Explained {
             RekeyError::UncertainState => Explained::with_message(
                 Problem::Damaged,
                 "This container's two superblock copies do not both check out. Listing and export still work; changing the vault is refused until it is recovered.",
+                e.to_string(),
+            ),
+            RekeyError::ChangedOnDisk => Explained::with_message(
+                Problem::VaultFileReplaced,
+                "Another program, probably a sync app, replaced this vault's file during the \
+                 rekey, so the vault was not rekeyed.",
+                e.to_string(),
+            ),
+            RekeyError::SyncedVault => Explained::with_message(
+                Problem::InvalidInput,
+                "A vault for a synced folder can't get a new master key in place. Copy it into a \
+                 new vault instead: the copy has a new master key.",
                 e.to_string(),
             ),
             #[cfg(test)]
@@ -754,6 +797,7 @@ mod tests {
         assert_eq!(code_of(ContainerError::Cancelled), "cancelled");
         assert_eq!(code_of(RekeyError::NoDiskSpace), "disk-full");
         assert_eq!(code_of(RekeyError::UncertainState), "damaged");
+        assert_eq!(code_of(RekeyError::SyncedVault), "invalid-input");
     }
 
     #[test]

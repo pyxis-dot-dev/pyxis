@@ -8,6 +8,7 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/settings/recovery_dialogs.dart';
 import 'package:pyxis/features/auth/pyxis_os_screens.dart';
+import 'package:pyxis/features/container/synced_vault.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Start screen: Desktop vault/folder picker + Remembered last vault, or
@@ -118,6 +119,34 @@ class _StartScreenState extends State<StartScreen> {
           place: _mobilePlace,
         );
       }
+    }
+  }
+
+  Future<void> _moveVault(FfiVaultEntry vault) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Move "${vault.name}"?'),
+        content: const Text(
+          'Pyxis copies the vault to the folder you choose next, then deletes '
+          'it here.\n\nIf a sync app keeps this folder, let it finish first, on '
+          'your other devices too: what arrives after the move stays in the '
+          'old folder.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Choose folder…'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await widget.controller.moveMobileVault(vault.path ?? vault.name);
     }
   }
 
@@ -278,7 +307,7 @@ class _StartScreenState extends State<StartScreen> {
                                       tooltip: 'Move vault…',
                                       onPressed: c.busy
                                           ? null
-                                          : () => c.moveMobileVault(v.path ?? v.name),
+                                          : () => _moveVault(v),
                                     )
                                   : null,
                               onTap: c.busy
@@ -718,6 +747,9 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
   bool _obscure = true;
   String _algorithm = 'xchacha20poly1305';
   late String _strength;
+  bool _synced = false;
+  bool _hideUsed = true;
+  bool _large = false;
   String? _localError;
 
   @override
@@ -753,6 +785,9 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
       password: pass,
       algorithm: _algorithm,
       strength: _strength,
+      synced: _synced,
+      hideUsed: _hideUsed,
+      large: _large,
     );
     if (ok && mounted) {
       _passwordCtrl.clear();
@@ -853,6 +888,38 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                   enabled: !c.busy,
                   onChanged: (v) => setState(() => _strength = v),
                 ),
+                // pyxisOS can't open these vaults yet.
+                if (!isPyxisOs) ...[
+                  const SizedBox(height: 8),
+                  CheckboxListTile(
+                    key: const Key('create-synced'),
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: _synced,
+                    onChanged: c.busy
+                        ? null
+                        : (v) => setState(() => _synced = v ?? false),
+                    title: const Text('For a synced folder'),
+                    subtitle: const Text(
+                      kSyncedVaultHelp,
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  if (_synced) ...[
+                    HideUsedTile(
+                      value: _hideUsed,
+                      onChanged: c.busy
+                          ? null
+                          : (v) => setState(() => _hideUsed = v),
+                    ),
+                    LargeVaultTile(
+                      value: _large,
+                      onChanged: c.busy
+                          ? null
+                          : (v) => setState(() => _large = v),
+                    ),
+                  ],
+                ],
                 const SizedBox(height: 16),
                 ListenableBuilder(
                   listenable: c,

@@ -1,11 +1,14 @@
 # Metadata-private storage
 
-**Status: Implemented and sole vault format.** Container storage (`vault.pxh` + `vault.pxc`) is
+**Status: Implemented, and the default vault format.** Container storage (`vault.pxh` + `vault.pxc`) is
 implemented in `pyxis-core` and used across the CLI, desktop app, and Android app — including
 bucketed capacity growth (`grow` / `--auto-grow`), compaction (`compact`), crash-safe master-key
 rekey (`rekey`), integrity checking (`check`), and salvage recovery (`recover`). This document
 describes the design and the tradeoffs the core actually made. External review is still required
 before any production confidence or privacy claims.
+
+A vault made **for a synced folder** (opt-in) has many files that are written once in place of `vault.pxc`
+([FORMAT.md](FORMAT.md) §4.5). It hides less; §13 says what is given up and why.
 
 Related reading: [FORMAT.md](FORMAT.md) (on-disk layout),
 [THREAT_MODEL.md](THREAT_MODEL.md) §2 (what a listing reveals),
@@ -114,7 +117,7 @@ chunk", not "exactly one 3.1 MiB file was added".
 ## 4. Implementation phases
 
 The storage and locking milestones below were implemented in order. The
-pre-allocated container (`vault.pxh` + `vault.pxc`) is the sole vault format.
+pre-allocated container (`vault.pxh` + `vault.pxc`) was the sole vault format then, and is the default now.
 
 ### Phase 0 — Single-writer lock (`.pyxis.lock`)
 
@@ -128,7 +131,7 @@ Recovery runs when the lock is taken (`open_exclusive`) or when
 
 ### Phase 1 — Container (`vault.pxh` + `vault.pxc`)
 
-The only vault kind: every vault is `vault.pxh` (header) plus `vault.pxc`
+The usual vault kind: `vault.pxh` (header) plus `vault.pxc`
 (container). The app create screen has a reserved-capacity picker that
 reports allocated size (not guessed usable bytes) and can cancel a long
 allocation.
@@ -214,6 +217,12 @@ steps (each power of two also has the 1.25× and 1.5× sizes).
   persisted on first generation when slack remains; they do not trigger
   a grow.
 * **Names:** the current name lives in the encrypted index.
+* **Change stamps:** for merging copies that were changed separately, the encrypted index records when
+  each file's content was saved, and which session made which change (random ids, a new one each time
+  the vault is opened; [FORMAT.md](FORMAT.md) §4.4). None of it is visible without the password.
+  Someone who has the password can tell when files were saved, and which were changed in the same
+  session. They cannot tell which device it was. The index gets longer by about 21 bytes per session
+  and 25 per file, which shows from outside only if the vault has to grow for it.
 
 **Not implemented (deliberately omitted or deferred):** internal multi-bucket padding
 (64 KiB / 256 KiB / … within a page), a create-time UI hint separate from reserved
@@ -342,6 +351,11 @@ best-effort hygiene, like today's wipe of import originals. It does
   that happens silently on every delete. The old larger file may still
   exist in backups.
 
+* A vault for a synced folder keeps deleted data on purpose, for 30 days or
+  until a compaction, for devices that have not synced yet
+  ([FORMAT.md](FORMAT.md) §4.5). Then it deletes the files. That is no
+  guarantee either, for the reasons above.
+
 Do not advertise "secure delete" for metadata-private vaults.
 
 ---
@@ -426,13 +440,28 @@ degraded).
 * **Disk vs privacy.** Reserved pages and size buckets use extra space.
   That is the price of not leaking exact lengths and used counts.
 * **Sync.** A folder of separate files uploads and versions per file. A
-  large container tends to resync a much bigger object. Metadata-private
-  vaults may be a poor fit for "just sync this folder" without that
-  warning.
+  large container tends to resync a much bigger object: for a `vault.pxc` of
+  1 GiB, a sync app uploads 12 to 23 MiB for one small change if it sends only
+  the changed blocks of 4 MiB, and 1 GiB if it sends whole files (measured).
+  So there is an opt-in layout for synced folders with files that are written
+  once. The same small change uploads 1 MiB there. The price is privacy:
+  * Saves can be counted and dated, and each shows its size as 1, 2, 4, 8 or
+    16 MiB or a sum of those (4 to 64 MiB in a vault that was made for more
+    than 1 TiB, which its header shows). One snapshot is enough for that; for `vault.pxc`
+    it takes repeat snapshots (§2.2), which a sync service has anyway.
+  * How much is in use stays hidden if the vault is padded, which is the
+    default: the size of the folder follows the same ladder as in §5. The
+    padding is in packs of its own, of at most 1/32 of the vault, so that it
+    can be taken away in parts when real data comes in.
+  * Deletions show. When old packs are deleted after 30 days, the folder
+    shrinks by their size, and new padding is only added when the vault
+    outgrows its step or is compacted. Making up for each deletion would
+    upload as much as was deleted, and that is what this layout is there to
+    avoid.
 * **Complexity & compatibility.** A container requires crash-safe allocation
   plus internal padding, and old readers must refuse unknown format versions
-  rather than guess. The container layout is the single, uniform format
-  across the CLI, desktop app, and Android.
+  rather than guess. The container layout is the default across the CLI,
+  desktop app, and Android, and the only one on pyxisOS.
 
 ---
 

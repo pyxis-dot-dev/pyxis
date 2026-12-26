@@ -46,6 +46,14 @@ String formatDuration(Duration d) {
   return '$minutes:$ss';
 }
 
+/// "2026-12-25 09:30" in local time, from seconds since 1970.
+String formatDateTime(int seconds) {
+  final t = DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${t.year}-${two(t.month)}-${two(t.day)} '
+      '${two(t.hour)}:${two(t.minute)}';
+}
+
 /// Natural case-insensitive comparison (`img2.jpg` before `img10.jpg`).
 int naturalCompare(String a, String b) {
   var ia = 0;

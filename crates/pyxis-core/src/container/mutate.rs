@@ -14,13 +14,12 @@
 //! leaves `vault.pxc` untouched. A full master-key rekey of every page
 //! is in `rekey.rs`.
 
-use super::{
-    Container, ContainerError, ContainerSource, CrashAt, EntryKind, INDEX_VERSION, IndexEntry,
-    KIND_DATA, KIND_THUMB, LogicalIndex, alloc_pages, bit_set, check_lock, encode_index,
-    index_room, pages_for_bytes, plan_relocate,
-};
 #[cfg(test)]
-use super::{INDEX_VERSION_V1, encode_index_version};
+use super::INDEX_VERSION_V1;
+use super::{
+    Container, ContainerError, ContainerSource, CrashAt, EntryKind, IndexEntry, KIND_DATA,
+    KIND_THUMB, LogicalIndex, NO_MOVES, Stamps, check_lock, index_version, plan_relocate,
+};
 use crate::KdfParams;
 use crate::ops;
 use crate::store::{self, VaultLock};
@@ -190,7 +189,7 @@ impl Container {
         new_kdf: Option<KdfParams>,
     ) -> Result<Header, ContainerError> {
         check_lock(lock, &self.dir)?;
-        self.ensure_can_commit()?;
+        self.ensure_can_write_header()?;
         let header = store::read_header(&self.dir)?;
         let new_header = vault::change_password_with_keyfile(
             &header,
@@ -205,29 +204,31 @@ impl Container {
                 "password change would drop the container parameters",
             ));
         }
-        store::write_header_atomic(&self.dir, &new_header)?;
+        // Deriving the keys took a while.
+        self.check_file()?;
+        store::replace_header(&self.dir, &header, &new_header)?;
         Ok(new_header)
     }
 
-    /// Atomically replaces `vault.pxh` after checking the exclusive lock,
-    /// container health, matching container parameters, and header MAC against
+    /// Atomically replaces the `vault.pxh` that was read as `old_header`,
+    /// after checking the exclusive lock, container health, matching container parameters, and header MAC against
     /// this container's unlocked master key (used for adding/removing Recovery
     /// Key slots or toggling Keyfile 2FA).
     pub fn write_updated_header(
         &self,
         lock: &VaultLock,
+        old_header: &Header,
         new_header: &Header,
     ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
-        self.ensure_can_commit()?;
-        let current = store::read_header(&self.dir)?;
-        if new_header.container() != current.container() {
+        self.ensure_can_write_header()?;
+        if new_header.container() != old_header.container() {
             return Err(ContainerError::Damaged(
                 "header update would change the container parameters",
             ));
         }
         new_header.verify_mac(&self.key)?;
-        store::write_header_atomic(&self.dir, new_header)?;
+        store::replace_header(&self.dir, old_header, new_header)?;
         Ok(())
     }
 
@@ -291,6 +292,16 @@ impl Container {
     }
 
     fn apply_inner(
+        &mut self,
+        lock: &VaultLock,
+        changes: ContainerChanges,
+        crash: Option<CrashAt>,
+    ) -> Result<ContainerOutcome, ContainerError> {
+        let applied = self.write_changes(lock, changes, crash);
+        self.discard_failed(applied)
+    }
+
+    fn write_changes(
         &mut self,
         lock: &VaultLock,
         changes: ContainerChanges,
@@ -361,6 +372,8 @@ impl Container {
                 pages: src.pages.clone(),
                 thumb_size: src.thumb_size,
                 thumb_pages: src.thumb_pages.clone(),
+                pages_id: None,
+                moves: NO_MOVES,
             })
             .collect();
         let placeholders_start = new_entries.len();
@@ -386,107 +399,66 @@ impl Container {
             return Ok(ContainerOutcome::default());
         }
 
-        let new_gen = self
-            .generation
-            .checked_add(1)
-            .ok_or(ContainerError::InvalidInput(
-                "this container has used every generation number",
-            ))?;
-        let preview_blob = encode_index(&self.params, new_gen, &new_entries, &new_tags)?;
-        let n_index = pages_for_bytes(
-            index_room(self.params.page_size) as u32,
-            preview_blob.len() as u64,
-        )?;
         let n_copy_pages: u32 = copy_jobs
             .iter()
             .map(|(_, _, _, src)| src.pages.len() as u32 + src.thumb_pages.len() as u32)
             .sum();
-        let extra_free: u32 = deletes
-            .iter()
-            .map(|id| {
-                self.lookup(id)
-                    .map(|e| e.pages.len() as u32 + e.thumb_pages.len() as u32)
-                    .unwrap_or(0)
-            })
-            .sum();
-        self.ensure_capacity(lock, n_copy_pages + n_index, n_index, extra_free)?;
-        let new_gen = self.next_generation()?;
+        let mut next = self.next_index(new_entries, new_tags)?;
+        let n_index = self.reserve(lock, &mut next, n_copy_pages)?;
 
         let mut work_free = self.free.clone();
         let mut copied_out = Vec::new();
         for (idx, (src_id, new_id, name, src)) in copy_jobs.iter().enumerate() {
-            let data_pages = alloc_pages(
-                &mut work_free,
-                self.params.page_count,
-                src.pages.len() as u32,
-                &self.pinned,
-            )?;
+            let data_pages = self.take_pages(&mut work_free, src.pages.len() as u32)?;
             let mut new_pages = Vec::with_capacity(data_pages.len());
             for (page, pref) in data_pages.iter().zip(src.pages.iter()) {
                 let (got_id, offset, chunk) = self.read_data_page(pref, KIND_DATA)?;
-                if got_id != *src_id {
+                if got_id != *src.pages_id() {
                     return Err(ContainerError::Damaged("data page belongs to another file"));
                 }
                 new_pages.push(self.write_data_page(KIND_DATA, *page, new_id, offset, &chunk)?);
             }
-            let thumb_nums = alloc_pages(
-                &mut work_free,
-                self.params.page_count,
-                src.thumb_pages.len() as u32,
-                &self.pinned,
-            )?;
+            let thumb_nums = self.take_pages(&mut work_free, src.thumb_pages.len() as u32)?;
             let mut new_thumbs = Vec::with_capacity(thumb_nums.len());
             for (page, pref) in thumb_nums.iter().zip(src.thumb_pages.iter()) {
                 let (got_id, offset, chunk) = self.read_data_page(pref, KIND_THUMB)?;
-                if got_id != *src_id {
+                if got_id != *src.pages_id() {
                     return Err(ContainerError::Damaged(
                         "thumbnail page belongs to another file",
                     ));
                 }
                 new_thumbs.push(self.write_data_page(KIND_THUMB, *page, new_id, offset, &chunk)?);
             }
-            let slot = &mut new_entries[placeholders_start + idx];
+            let slot = &mut next.entries[placeholders_start + idx];
             slot.pages = new_pages;
             slot.thumb_pages = new_thumbs;
             copied_out.push((*src_id, *new_id, name.clone()));
         }
 
-        let blob = encode_index(&self.params, new_gen, &new_entries, &new_tags)?;
-        let n_index_real =
-            pages_for_bytes(index_room(self.params.page_size) as u32, blob.len() as u64)?;
-        if n_index_real != n_index {
-            return Err(ContainerError::Damaged("index size changed while writing"));
-        }
-        let index_page_nums = alloc_pages(
-            &mut work_free,
-            self.params.page_count,
-            n_index,
-            &self.pinned,
-        )?;
-        let new_index_pages = self.write_index_pages(&index_page_nums, &blob)?;
-        let mut retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
+        let mut freed = Vec::new();
         for id in &deletes {
-            let removed = self.lookup(id)?;
-            retired.extend(removed.pages.iter().map(|p| p.index));
-            retired.extend(removed.thumb_pages.iter().map(|p| p.index));
+            freed.extend(self.lookup(id)?.all_pages());
         }
-        for page in &retired {
-            bit_set(&mut work_free, *page, true);
-        }
-        self.commit(
-            lock,
-            LogicalIndex::new(INDEX_VERSION, new_entries, new_tags),
-            new_index_pages,
-            work_free,
-            retired,
-            crash,
-        )?;
+        self.commit_index(lock, next, work_free, n_index, freed, crash)?;
         Ok(ContainerOutcome { copied: copied_out })
     }
 
     /// Creates an empty folder record in one copy-on-write commit.
     pub fn mkdir(&mut self, lock: &VaultLock, folder: &str) -> Result<EntryId, ContainerError> {
-        self.mkdir_inner(lock, folder, None)
+        let id = self.fresh_unused_id(&BTreeSet::new())?;
+        self.mkdir_inner(lock, id, folder, None)?;
+        Ok(id)
+    }
+
+    /// [`mkdir`](Self::mkdir) for a folder that keeps its id from another
+    /// container.
+    pub(super) fn mkdir_as(
+        &mut self,
+        lock: &VaultLock,
+        id: EntryId,
+        folder: &str,
+    ) -> Result<(), ContainerError> {
+        self.mkdir_inner(lock, id, folder, None)
     }
 
     #[cfg(test)]
@@ -496,15 +468,18 @@ impl Container {
         folder: &str,
         crash: CrashAt,
     ) -> Result<EntryId, ContainerError> {
-        self.mkdir_inner(lock, folder, Some(crash))
+        let id = self.fresh_unused_id(&BTreeSet::new())?;
+        self.mkdir_inner(lock, id, folder, Some(crash))?;
+        Ok(id)
     }
 
     fn mkdir_inner(
         &mut self,
         lock: &VaultLock,
+        id: EntryId,
         folder: &str,
         crash: Option<CrashAt>,
-    ) -> Result<EntryId, ContainerError> {
+    ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
         self.ensure_can_commit()?;
         let folder = folder.strip_suffix('/').unwrap_or(folder);
@@ -533,7 +508,6 @@ impl Container {
             }
             parent = ops::parent(&parent).to_owned();
         }
-        let id = self.fresh_unused_id(&BTreeSet::new())?;
         let mut new_entries = self.index.entries.clone();
         new_entries.push(IndexEntry {
             id,
@@ -543,6 +517,8 @@ impl Container {
             pages: Vec::new(),
             thumb_size: 0,
             thumb_pages: Vec::new(),
+            pages_id: None,
+            moves: NO_MOVES,
         });
         self.replace_index(
             lock,
@@ -550,8 +526,7 @@ impl Container {
             self.index.tags.clone(),
             Vec::new(),
             crash,
-        )?;
-        Ok(id)
+        )
     }
 
     /// Deletes a folder record and every entry under it, in one commit.
@@ -612,16 +587,19 @@ impl Container {
         let out = f(&mut tags)?;
         let known = &self.index.by_id;
         tags.prune(|id| known.contains_key(id));
-        if crash.is_none() && !tags.is_dirty() && self.index.version == INDEX_VERSION {
+        if crash.is_none()
+            && !tags.is_dirty()
+            && self.index.version == index_version(self.params.layout)
+        {
             return Ok(out);
         }
         self.replace_index(lock, self.index.entries.clone(), tags, Vec::new(), crash)?;
         Ok(out)
     }
 
-    /// Test helper: rewrite the live index as an older version (1: no
-    /// tags table; 2: unframed records) so a later open simulates an older
-    /// container. For version 1, tags must be empty.
+    /// Test helper: rewrite the live index like an older Pyxis (version 1: no
+    /// tags table; 2: unframed records; 3: no change stamps). For version 1,
+    /// tags must be empty.
     #[cfg(test)]
     pub(crate) fn rewrite_as_old_version_for_test(
         &mut self,
@@ -640,93 +618,63 @@ impl Container {
                 "cannot write a version-1 index while tags exist",
             ));
         }
-        let new_gen = self
-            .generation
-            .checked_add(1)
-            .ok_or(ContainerError::InvalidInput(
-                "this container has used every generation number",
-            ))?;
-        let blob = encode_index_version(
-            &self.params,
-            new_gen,
-            &self.index.entries,
-            &old_tags,
+        let mut old = LogicalIndex::new(
             version,
-        )?;
-        let n_index = pages_for_bytes(index_room(self.params.page_size) as u32, blob.len() as u64)?;
-        self.ensure_capacity(lock, n_index, n_index, 0)?;
-        let new_gen = self.next_generation()?;
-        let blob = encode_index_version(
-            &self.params,
-            new_gen,
-            &self.index.entries,
-            &old_tags,
-            version,
-        )?;
-        let mut work_free = self.free.clone();
-        let index_page_nums = alloc_pages(
-            &mut work_free,
-            self.params.page_count,
-            n_index,
-            &self.pinned,
-        )?;
-        let new_index_pages = self.write_index_pages(&index_page_nums, &blob)?;
-        let retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
-        for page in &retired {
-            bit_set(&mut work_free, *page, true);
-        }
-        let mut tags = old_tags;
-        tags.mark_clean();
-        self.commit(
-            lock,
-            LogicalIndex::new(version, self.index.entries.clone(), tags),
-            new_index_pages,
-            work_free,
-            retired,
-            None,
-        )
+            self.index.entries.clone(),
+            old_tags,
+            self.index.stamps.clone(),
+        );
+        let n_index = self.reserve(lock, &mut old, 0)?;
+        self.commit_index(lock, old, self.free.clone(), n_index, Vec::new(), None)
     }
 
-    fn replace_index(
+    /// Which change each content is from.
+    #[cfg(test)]
+    pub(crate) fn content_stamps_for_test(
+        &self,
+    ) -> std::collections::HashMap<EntryId, super::stamps::Dot> {
+        let stamps = self.index.entries.iter().zip(&self.index.stamps.entries);
+        stamps.map(|(e, stamp)| (e.id, stamp.content)).collect()
+    }
+
+    /// Gives this container the history of `source`, which it is a complete
+    /// copy of under the same entry ids.
+    pub(super) fn adopt_stamps(
+        &mut self,
+        lock: &VaultLock,
+        source: &LogicalIndex,
+    ) -> Result<(), ContainerError> {
+        self.ensure_can_commit()?;
+        let stamps = self.index.entries.iter().map(|e| {
+            let pos = source.by_id.get(&e.id)?;
+            source.stamps.entries.get(*pos).cloned()
+        });
+        let stamps = Stamps {
+            writers: source.stamps.writers.clone(),
+            entries: stamps
+                .collect::<Option<_>>()
+                .ok_or(ContainerError::NotFound)?,
+        };
+        let entries = self.index.entries.clone();
+        let mut next =
+            LogicalIndex::to_save(&self.params, entries, self.index.tags.clone(), stamps)?;
+        let n_index = self.reserve(lock, &mut next, 0)?;
+        self.commit_index(lock, next, self.free.clone(), n_index, Vec::new(), None)
+    }
+
+    /// A change that writes no data pages. `freed` are the pages of what it
+    /// removes.
+    pub(super) fn replace_index(
         &mut self,
         lock: &VaultLock,
         new_entries: Vec<IndexEntry>,
         new_tags: Tags,
-        extra_retired: Vec<u32>,
+        freed: Vec<u32>,
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
-        let new_gen = self
-            .generation
-            .checked_add(1)
-            .ok_or(ContainerError::InvalidInput(
-                "this container has used every generation number",
-            ))?;
-        let blob = encode_index(&self.params, new_gen, &new_entries, &new_tags)?;
-        let n_index = pages_for_bytes(index_room(self.params.page_size) as u32, blob.len() as u64)?;
-        self.ensure_capacity(lock, n_index, n_index, extra_retired.len() as u32)?;
-        let new_gen = self.next_generation()?;
-        let blob = encode_index(&self.params, new_gen, &new_entries, &new_tags)?;
-        let mut work_free = self.free.clone();
-        let index_page_nums = alloc_pages(
-            &mut work_free,
-            self.params.page_count,
-            n_index,
-            &self.pinned,
-        )?;
-        let new_index_pages = self.write_index_pages(&index_page_nums, &blob)?;
-        let mut retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
-        retired.extend(extra_retired);
-        for page in &retired {
-            bit_set(&mut work_free, *page, true);
-        }
-        self.commit(
-            lock,
-            LogicalIndex::new(INDEX_VERSION, new_entries, new_tags),
-            new_index_pages,
-            work_free,
-            retired,
-            crash,
-        )
+        let mut next = self.next_index(new_entries, new_tags)?;
+        let n_index = self.reserve(lock, &mut next, 0)?;
+        self.commit_index(lock, next, self.free.clone(), n_index, freed, crash)
     }
 
     fn fresh_unused_id(&self, extra: &BTreeSet<EntryId>) -> Result<EntryId, ContainerError> {

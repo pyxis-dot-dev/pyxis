@@ -52,11 +52,12 @@ const String kRekeyOptionHelp =
     'Rekey makes a brand-new key, so that stops working. Recommended if your old password '
     'may have leaked.';
 
-const List<String> kPasswordChanged = [
+/// [newMasterKey] says how this vault gets a new master key.
+List<String> passwordChanged(String newMasterKey) => [
   'Password changed. Your vault now opens with the new password.',
   'Copies of the vault made before this change (backups, cloud sync history) still open '
-      'with the old password, as expected. If your old password may have been exposed, use '
-      'Rekey in Settings: after that, an old copy of the header file plus the old password '
+      'with the old password, as expected. If your old password may have been exposed, '
+      '$newMasterKey: after that, an old copy of the header file plus the old password '
       'can\'t open your vault\'s files any more, including anything you add later.',
 ];
 

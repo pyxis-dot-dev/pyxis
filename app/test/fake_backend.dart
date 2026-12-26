@@ -341,6 +341,73 @@ class FakePyxisBackend implements PyxisBackend {
     unlocked = true;
   }
 
+  // ---- Vaults for a synced folder ----
+
+  /// Set while the open vault is one for a synced folder.
+  FfiSyncStatus? fakeSync;
+
+  /// What [createSyncedVault] was asked for: `hideUsed`, `large`.
+  final List<(bool, bool)> createSyncedCalls = [];
+
+  /// What [convertVault] was asked for: destination, password, `toSynced`,
+  /// `hideUsed`, `large`.
+  final List<(String, String, bool, bool, bool)> convertCalls = [];
+
+  @override
+  Future<void> createSyncedVault({
+    required String password,
+    required bool hideUsed,
+    required bool large,
+    String? algorithm,
+    String? strength,
+  }) async {
+    await createVault(
+      password: password,
+      algorithm: algorithm,
+      strength: strength,
+    );
+    createSyncedCalls.add((hideUsed, large));
+    fakeSync = FfiSyncStatus(
+      unread: BigInt.zero,
+      others: BigInt.zero,
+      missing: const [],
+      bothKept: const [],
+    );
+  }
+
+  @override
+  Future<FfiSyncStatus?> syncStatus() async => fakeSync;
+
+  FfiCleanupDetails? fakeCleanup;
+
+  /// What [cleanUp] was asked for: `dropUnread`.
+  final List<bool> cleanUpCalls = [];
+
+  @override
+  Future<FfiCleanupDetails?> cleanupDetails() async => fakeCleanup;
+
+  @override
+  Future<void> cleanUp({required bool dropUnread}) async {
+    cleanUpCalls.add(dropUnread);
+    fakeCleanup = null;
+  }
+
+  @override
+  Future<void> convertVault({
+    required String dest,
+    required String password,
+    required bool toSynced,
+    required bool hideUsed,
+    required bool large,
+  }) async {
+    if (nextError != null) {
+      final err = nextError!;
+      nextError = null;
+      throw err;
+    }
+    convertCalls.add((dest, password, toSynced, hideUsed, large));
+  }
+
   @override
   Future<void> unlock(String password) async {
     if (nextError != null) {
@@ -439,8 +506,8 @@ class FakePyxisBackend implements PyxisBackend {
       moveCopy: !readOnly,
       folders: !readOnly,
       tags: !readOnly,
-      rekey: !readOnly,
-      grow: !readOnly,
+      rekey: !readOnly && fakeSync == null,
+      grow: !readOnly && fakeSync == null,
       import_: !readOnly,
       delete: !readOnly,
       export_: true,
@@ -682,12 +749,22 @@ class FakePyxisBackend implements PyxisBackend {
     kdfIterations: 3,
     kdfParallelism: 1,
     strength: 'Balanced',
-    reservedBytes: BigInt.from(16 * 1024 * 1024),
-    pageCount: 256,
-    freePages: 200,
-    pageSize: 65536,
-    nextPageCount: 512,
-    nextReservedBytes: BigInt.from(32 * 1024 * 1024),
+    reservedBytes: fakeSync == null ? BigInt.from(16 * 1024 * 1024) : null,
+    pageCount: fakeSync == null ? 256 : null,
+    freePages: fakeSync == null ? 200 : null,
+    pageSize: fakeSync == null ? 65536 : null,
+    nextPageCount: fakeSync == null ? 512 : null,
+    nextReservedBytes: fakeSync == null
+        ? BigInt.from(32 * 1024 * 1024)
+        : null,
+    synced: fakeSync == null
+        ? null
+        : FfiSyncedDetails(
+            hideUsed: true,
+            large: false,
+            totalBytes: BigInt.from(8 * 1024 * 1024),
+            usedBytes: BigInt.from(3 * 1024 * 1024),
+          ),
     hasRecoveryKey: hasRecoveryKey,
     requiresKeyfile: requiresKeyfile,
     memoryLocked: memoryLocked,
@@ -717,9 +794,12 @@ class FakePyxisBackend implements PyxisBackend {
   Future<FfiCheckView> checkContainer() async => FfiCheckView(
     headerOk: true,
     slots: [
-      FfiSlotView(authentic: true, generation: BigInt.from(4), reason: null),
-      FfiSlotView(authentic: true, generation: BigInt.from(3), reason: null),
+      if (fakeSync == null) ...[
+        FfiSlotView(authentic: true, generation: BigInt.from(4), reason: null),
+        FfiSlotView(authentic: true, generation: BigInt.from(3), reason: null),
+      ],
     ],
+    syncStatus: fakeSync,
     health: 'clean',
     generation: BigInt.from(4),
     usedOlderGeneration: false,
@@ -730,6 +810,58 @@ class FakePyxisBackend implements PyxisBackend {
     damaged: const [],
     partial: const [],
   );
+
+  /// What [saveOpenVersion] answers, and what it was asked.
+  Future<String?> Function()? saveOpenVersionOverride;
+  final List<bool> saveOpenVersionCalls = [];
+
+  @override
+  Future<String?> saveOpenVersion({required bool choosePlace}) async {
+    saveOpenVersionCalls.add(choosePlace);
+    final answer = saveOpenVersionOverride;
+    return answer != null ? answer() : '/tmp/Test Vault (my version)';
+  }
+
+  // ---- Merging another copy ----
+
+  List<FfiMergeCopy> fakeCopies = [];
+  FfiMergeCopy? nextPickedCopy;
+
+  /// What [openMerge] answers, or throws.
+  FfiMergePreview Function(String path, String? password)? openMergeAnswer;
+
+  /// What [runMerge] does; every call is recorded in [merges].
+  void Function(FfiMergeDecision decision, bool grow)? onRunMerge;
+  final List<(FfiMergeDecision, bool)> merges = [];
+  int closeMergeCalls = 0;
+
+  /// [runMerge] waits for it.
+  Future<void>? mergeGate;
+
+  @override
+  Future<List<FfiMergeCopy>> mergeCopies() async => fakeCopies;
+
+  @override
+  Future<FfiMergeCopy?> pickMergeFolder() async => nextPickedCopy;
+
+  @override
+  Future<String?> pickMergeKeyfile() async => nextPickedKeyfileName;
+
+  @override
+  Future<FfiMergePreview> openMerge(String path, {String? password}) async =>
+      openMergeAnswer!(path, password);
+
+  @override
+  Future<void> runMerge(FfiMergeDecision decision, {required bool grow}) async {
+    merges.add((decision, grow));
+    await mergeGate;
+    onRunMerge?.call(decision, grow);
+  }
+
+  @override
+  Future<void> closeMerge() async {
+    closeMergeCalls++;
+  }
 
   @override
   Future<String?> pickRecoverDest() async => '/tmp/recovered';
@@ -770,6 +902,7 @@ class FakePyxisBackend implements PyxisBackend {
     partialRecovered: const [],
     lost: const [],
     partialSkipped: const [],
+    droppedKeyfile: false,
   );
 
   @override
@@ -833,6 +966,7 @@ class FakePyxisBackend implements PyxisBackend {
             partialRecovered: const [],
             lost: const [],
             partialSkipped: const [],
+            droppedKeyfile: false,
           );
     password = destPassword;
     readOnly = false;

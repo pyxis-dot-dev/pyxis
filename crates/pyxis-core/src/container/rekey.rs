@@ -47,16 +47,16 @@
 //! never touches the disk.
 
 use super::{
-    CONTAINER_FILE, Container, ContainerError, EntryKind, HEADER_FILE, INDEX_VERSION, IndexEntry,
-    KIND_DATA, KIND_THUMB, LogicalIndex, SuperblockHealth, bit_set, check_lock, data_room,
-    empty_index, encode_index, expected_file_len, free_map_len, index_room, pages_for_bytes,
+    CONTAINER_FILE, Container, ContainerError, Disk, EntryKind, HEADER_FILE, IndexEntry, IndexSize,
+    KIND_DATA, KIND_THUMB, LogicalIndex, SuperblockHealth, bit_set, check_lock, count_free,
+    data_room, encode_index, expected_file_len, free_map_len,
 };
 use crate::rekey::{RekeyError, RekeyObserver, RekeyOptions, RekeyReport};
 use crate::store::{self, VaultLock};
-use crate::vault::{self, VaultKey};
+use crate::vault::{self, ContainerParams, Layout, VaultKey};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Prepared new header, while a container rekey is in progress.
 pub const PENDING_HEADER: &str = "vault.pxh.rekey";
@@ -168,6 +168,9 @@ pub(crate) fn rekey_container(
     recover(dir, lock)?;
 
     let header = store::read_header(dir)?;
+    if header.container().layout != Layout::SingleFile {
+        return Err(RekeyError::SyncedVault);
+    }
     let keys = vault::rekey_header_with_keyfile(
         &header,
         password,
@@ -177,7 +180,7 @@ pub(crate) fn rekey_container(
     )
     .map_err(RekeyError::Vault)?;
 
-    match prepare_and_commit(dir, &keys, observer, crash_at, lock) {
+    match prepare_and_commit(dir, &header, &keys, observer, crash_at, lock) {
         Ok(report) => {
             observer.committed();
             #[cfg(test)]
@@ -202,6 +205,7 @@ pub(crate) fn rekey_container(
 
 fn prepare_and_commit(
     dir: &Path,
+    old_header: &vault::Header,
     keys: &vault::RekeyKeys,
     observer: &mut dyn RekeyObserver,
     crash_at: Option<Stage>,
@@ -232,7 +236,7 @@ fn prepare_and_commit(
         return Err(RekeyError::SimulatedCrash);
     }
 
-    let mut dest = writer_for(dir.to_path_buf(), file, keys.new.duplicate(), &source);
+    let mut dest = writer_for(dir, file, keys.new.duplicate(), &source);
     write_rekeyed_pages(&mut source, &mut dest, observer, crash_at)?;
     if observer.should_stop() {
         drop(dest);
@@ -245,7 +249,7 @@ fn prepare_and_commit(
     header_file.write_all(&keys.new_header.to_bytes())?;
     header_file.sync_all()?;
     drop(header_file);
-    dest.file.sync_all()?;
+    dest.disk.file()?.sync_all()?;
     drop(dest);
     store::sync_dir(dir);
 
@@ -255,13 +259,16 @@ fn prepare_and_commit(
         .iter()
         .filter(|e| e.kind == EntryKind::File)
         .count();
-    // Close the source before the install so Windows can rename it.
-    drop(source);
-
     observer.progress(new_len, new_len);
     if observer.should_stop() {
         return Err(RekeyError::Cancelled);
     }
+    // The install below deletes the live files. If a sync client put another
+    // version there while we copied, that version is not in our new files.
+    source.check_file()?;
+    store::check_header(dir, old_header)?;
+    // Close the source before the install so Windows can rename it.
+    drop(source);
     #[cfg(test)]
     if crash_at == Some(Stage::TempsVerified) {
         return Err(RekeyError::SimulatedCrash);
@@ -298,34 +305,10 @@ fn prepare_and_commit(
     Ok(RekeyReport { reencrypted })
 }
 
-fn writer_for(dir: PathBuf, file: File, key: VaultKey, source: &Container) -> Container {
-    let page_count = source.page_count();
-    let mut free = vec![0xffu8; free_map_len(page_count)];
-    for i in page_count..((free_map_len(page_count) as u32) * 8) {
-        bit_set(&mut free, i, false);
-    }
+fn writer_for(dir: &Path, file: File, key: VaultKey, source: &Container) -> Container {
     Container {
-        dir,
-        file,
-        key,
-        params: source.params.clone(),
-        generation: 1,
-        slot_gen: [Some(1), Some(1)],
-        health: SuperblockHealth::Clean,
-        index: empty_index(),
-        index_pages: Vec::new(),
-        free,
-        pinned: Default::default(),
-        auto_grow: false,
-        grow_progress: None,
-        writeback: Default::default(),
-        streams: Default::default(),
-        #[cfg(test)]
-        written_r: Vec::new(),
-        #[cfg(test)]
-        batch_crash_at_commit: None,
-        #[cfg(test)]
-        stream_crash_at_commit: false,
+        path: dir.join(PENDING_CONTAINER),
+        ..Container::on(dir, Disk::File(file), key, source.params.clone())
     }
 }
 
@@ -386,14 +369,19 @@ fn write_rekeyed_pages(
         new_entries.push(new_entry);
     }
 
-    let tags = source.index.tags.clone();
-    let empty = new_entries.is_empty() && tags.iter().next().is_none();
+    let mut next = source
+        .index
+        .moved(&dest.params, new_entries)
+        .map_err(RekeyError::from)?;
+    // A vault that had files and lost them all is not a new one: the stamps
+    // tell a merge that they were deleted.
+    let empty = next.entries.is_empty() && next.stamps.is_empty();
     let (index_pages, generation, other_gen) = if empty {
         (Vec::new(), 1, 1)
     } else {
-        let blob = encode_index(&dest.params, 2, &new_entries, &tags).map_err(RekeyError::from)?;
-        let n_index = pages_for_bytes(index_room(page_size) as u32, blob.len() as u64)
+        let n_index = index_pages_after_rekey(&mut next, &work_free, &dest.params)
             .map_err(RekeyError::from)?;
+        let blob = encode_index(&dest.params, 2, &next).map_err(RekeyError::from)?;
         // Prefer the source's index page numbers if they are still free.
         let mut allocated = Vec::new();
         for pref in &source.index_pages {
@@ -433,8 +421,9 @@ fn write_rekeyed_pages(
     }
 
     dest.free = work_free;
-    dest.index = LogicalIndex::new(INDEX_VERSION, new_entries, tags);
-    dest.index.tags.mark_clean();
+    next.tags.mark_clean();
+    next.stamps_section = None;
+    dest.index = next;
     dest.index_pages = index_pages.clone();
     dest.generation = generation;
     dest.slot_gen = if generation == 1 {
@@ -446,9 +435,9 @@ fn write_rekeyed_pages(
     if generation == 1 {
         // Empty vault: the initial create state, both slots identical.
         let free = dest.free.clone();
-        dest.write_super_slot(0, 1, 1, &[], &free)
+        dest.write_first_super_slot(0, 1, 1, &[], &free)
             .map_err(RekeyError::from)?;
-        dest.write_super_slot(1, 1, 1, &[], &free)
+        dest.write_first_super_slot(1, 1, 1, &[], &free)
             .map_err(RekeyError::from)?;
     } else {
         // Slot 0 is a create-state ancestor (empty index, all free) so
@@ -457,15 +446,32 @@ fn write_rekeyed_pages(
         for i in page_count..((free_map_len(page_count) as u32) * 8) {
             bit_set(&mut empty_free, i, false);
         }
-        dest.write_super_slot(0, 1, 1, &[], &empty_free)
+        dest.write_first_super_slot(0, 1, 1, &[], &empty_free)
             .map_err(RekeyError::from)?;
         let free = dest.free.clone();
-        dest.write_super_slot(1, generation, other_gen, &index_pages, &free)
+        dest.write_first_super_slot(1, generation, other_gen, &index_pages, &free)
             .map_err(RekeyError::from)?;
     }
     dest.health = SuperblockHealth::Clean;
-    dest.file.sync_all()?;
+    dest.disk.file()?.sync_all()?;
     Ok(())
+}
+
+/// Pages the index takes. Its stamps are left out if they would use up the
+/// free pages that the next change needs: a rekey cannot grow the vault.
+fn index_pages_after_rekey(
+    next: &mut LogicalIndex,
+    free: &[u8],
+    params: &ContainerParams,
+) -> Result<u32, ContainerError> {
+    let size = IndexSize::of(next)?;
+    let with_stamps = size.pages(params)?;
+    let without = size.without_stamps();
+    let enough = with_stamps.saturating_mul(2) <= count_free(free, params.page_count);
+    if enough || without.pages(params)? == with_stamps {
+        return Ok(with_stamps);
+    }
+    without.settle(next, params)
 }
 
 fn bit_get_free(map: &[u8], page: u32, page_count: u32) -> bool {
@@ -677,6 +683,9 @@ impl From<ContainerError> for RekeyError {
             ContainerError::Cancelled => RekeyError::Cancelled,
             ContainerError::NoDiskSpace => RekeyError::NoDiskSpace,
             ContainerError::UncertainState => RekeyError::UncertainState,
+            ContainerError::ChangedOnDisk | ContainerError::HeaderChanged => {
+                RekeyError::ChangedOnDisk
+            }
             #[cfg(test)]
             ContainerError::SimulatedCrash => RekeyError::SimulatedCrash,
             other => RekeyError::Io(io::Error::other(other.to_string())),

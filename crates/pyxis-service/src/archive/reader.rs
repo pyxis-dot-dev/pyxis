@@ -237,7 +237,7 @@ mod tests {
     fn a_page_window_decrypts_each_page_once() {
         let data = pattern(50_000);
         let (_dir, session, r) = reader_over(&data);
-        let room = session.capacity_status().unwrap().payload_per_page as usize;
+        let room = session.payload_per_page().unwrap() as usize;
         let mut r = r.with_page_window(room);
         let mut out = Vec::new();
         let mut small = [0u8; 100];

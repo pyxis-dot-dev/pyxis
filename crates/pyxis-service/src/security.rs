@@ -38,19 +38,28 @@ fn map_recovery_parse_err(e: RecoveryKeyError) -> AppError {
     AppError::with(Problem::InvalidRecoveryKey, e.to_string())
 }
 
+/// A keyfile's display filename and digest.
+pub(crate) type Keyfile = (String, Zeroizing<[u8; 32]>);
+
+fn map_keyfile_err(e: std::io::Error) -> AppError {
+    if e.kind() == std::io::ErrorKind::InvalidInput {
+        AppError::with(Problem::InvalidInput, e.to_string())
+    } else {
+        AppError::of(e)
+    }
+}
+
+fn read_keyfile(path: &Path) -> Result<Keyfile, AppError> {
+    let digest = recovery::keyfile_digest_path(path).map_err(map_keyfile_err)?;
+    Ok((display_name_for_path(path), digest))
+}
+
 impl AppService {
     /// Reads and hashes a local keyfile path into `pending_keyfile` (used by
     /// desktop pickers, CLI/headless callers, and tests). Returns a safe display
     /// filename — never the full path or raw bytes.
     pub fn set_pending_keyfile_path(&self, path: PathBuf) -> Result<String, AppError> {
-        let digest = recovery::keyfile_digest_path(&path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::InvalidInput {
-                AppError::with(Problem::InvalidInput, e.to_string())
-            } else {
-                AppError::of(e)
-            }
-        })?;
-        let name = display_name_for_path(&path);
+        let (name, digest) = read_keyfile(&path)?;
         *guard(&self.pending_keyfile) = Some((name.clone(), digest));
         Ok(name)
     }
@@ -64,6 +73,15 @@ impl AppService {
     /// into Rust RAM (`pending_keyfile`), and returns a safe display filename.
     /// Returns `Ok(None)` if the user cancelled the picker.
     pub fn pick_keyfile(&self) -> Result<Option<String>, AppError> {
+        let Some((name, digest)) = self.choose_keyfile()? else {
+            return Ok(None);
+        };
+        *guard(&self.pending_keyfile) = Some((name.clone(), digest));
+        Ok(Some(name))
+    }
+
+    /// Lets the user choose a keyfile. Returns its display filename and digest.
+    pub(crate) fn choose_keyfile(&self) -> Result<Option<Keyfile>, AppError> {
         let _ticket = self.picker.begin();
         if Platform::CURRENT == Platform::Android {
             let Some(entries) = self.providers.picker.pick_files()? else {
@@ -73,19 +91,11 @@ impl AppService {
                 return Ok(None);
             };
             return match first {
-                PickedEntry::Path(path) => self.set_pending_keyfile_path(path).map(Some),
+                PickedEntry::Path(path) => read_keyfile(&path).map(Some),
                 PickedEntry::ContentUri(uri) => {
                     let mut file = self.providers.picker.open_content_read(&uri)?;
-                    let digest = recovery::keyfile_digest(&mut file).map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::InvalidInput {
-                            AppError::with(Problem::InvalidInput, e.to_string())
-                        } else {
-                            AppError::of(e)
-                        }
-                    })?;
-                    let name = display_name_for_uri(&uri);
-                    *guard(&self.pending_keyfile) = Some((name.clone(), digest));
-                    Ok(Some(name))
+                    let digest = recovery::keyfile_digest(&mut file).map_err(map_keyfile_err)?;
+                    Ok(Some((display_name_for_uri(&uri), digest)))
                 }
             };
         }
@@ -97,7 +107,7 @@ impl AppService {
         else {
             return Ok(None);
         };
-        self.set_pending_keyfile_path(path).map(Some)
+        read_keyfile(&path).map(Some)
     }
 
     /// Generates a fresh 64-byte CSPRNG keyfile, saves it to a user-chosen
@@ -168,7 +178,7 @@ impl AppService {
                 })?;
             let (new_header, rec_key) =
                 session.with_key(|k| vault::add_recovery_slot(&header, k).map_err(AppError::of))?;
-            session.container_write_updated_header(&new_header)?;
+            session.container_write_updated_header(&header, &new_header)?;
             session.header_rewritten(new_header.to_bytes());
             self.quick_on_password_changed(&session.dir);
             Ok(rec_key.to_formatted())
@@ -191,7 +201,7 @@ impl AppService {
                 })?;
             let new_header = session
                 .with_key(|k| vault::remove_recovery_slot(&header, k).map_err(AppError::of))?;
-            session.container_write_updated_header(&new_header)?;
+            session.container_write_updated_header(&header, &new_header)?;
             session.header_rewritten(new_header.to_bytes());
             self.quick_on_password_changed(&session.dir);
             Ok(())
@@ -232,6 +242,7 @@ impl AppService {
         self.check_vault_location(&dir)?;
         self.release_if_already_open(&dir);
         let (lock, header) = store::open_exclusive(&dir).map_err(AppError::of)?;
+        self.check_layout(&header)?;
         let (new_header, key) = vault::reset_password_with_recovery_key(
             &header,
             &rec,
@@ -241,7 +252,7 @@ impl AppService {
             keep_recovery,
         )
         .map_err(AppError::of)?;
-        store::write_header_atomic(&dir, &new_header).map_err(AppError::of)?;
+        store::replace_header(&dir, &header, &new_header).map_err(AppError::of)?;
         self.quick_on_password_changed(&dir);
         self.remember_vault(&dir);
         self.clear_pending_keyfile();

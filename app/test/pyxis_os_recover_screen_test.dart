@@ -369,6 +369,7 @@ void main() {
               FfiIssueView(name: 'broken.png', reason: 'damaged page'),
             ],
             partialSkipped: const [],
+            droppedKeyfile: false,
           );
         };
 
@@ -976,6 +977,7 @@ void main() {
             partialRecovered: const [],
             lost: const [],
             partialSkipped: const [],
+            droppedKeyfile: false,
           );
         };
 

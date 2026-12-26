@@ -8,6 +8,7 @@
 //! container API. A degraded container is opened read-only.
 
 use crate::errors::AppError;
+use crate::synced::SyncStatus;
 use crate::{AppService, Session, guard};
 use hmac::{Hmac, Mac};
 use pyxis_core::container::{
@@ -92,14 +93,16 @@ pub struct VaultFeatures {
 }
 
 impl VaultFeatures {
-    fn of(read_only: bool) -> VaultFeatures {
+    /// `synced`: the vault has the layout for a synced folder. It grows by
+    /// itself, and can't get a new master key yet.
+    fn of(read_only: bool, synced: bool) -> VaultFeatures {
         VaultFeatures {
             rename: !read_only,
             move_copy: !read_only,
             folders: !read_only,
             tags: !read_only,
-            rekey: !read_only,
-            grow: !read_only,
+            rekey: !read_only && !synced,
+            grow: !read_only && !synced,
             import: !read_only,
             delete: !read_only,
             export: true,
@@ -154,6 +157,15 @@ impl Session {
         let _ = crate::rw_write(&self.container).take();
     }
 
+    /// Opens `vault.pxc` again after [`release_container`](Self::release_container).
+    pub(crate) fn reopen_container(&self, lock: &store::VaultLock) -> Result<(), AppError> {
+        let container = self.with_key(|key| {
+            Container::open(&self.dir, key.duplicate(), lock).map_err(AppError::of)
+        })?;
+        *crate::rw_write(&self.container) = Some(container);
+        Ok(())
+    }
+
     pub fn container_health(&self) -> Option<SuperblockHealth> {
         self.with_container(|c| c.health())
     }
@@ -164,10 +176,19 @@ impl Session {
     }
 
     pub fn features(&self) -> VaultFeatures {
-        VaultFeatures::of(self.is_read_only())
+        VaultFeatures::of(self.is_read_only(), self.is_synced())
     }
 
+    /// Bytes of a file in each of its pages.
+    pub fn payload_per_page(&self) -> Option<u32> {
+        self.with_container(|c| container::data_payload_bytes(c.page_size()))
+    }
+
+    /// `None` for a vault for a synced folder: it reserves nothing.
     pub fn capacity_status(&self) -> Option<CapacityStatus> {
+        if self.is_synced() {
+            return None;
+        }
         self.with_container(|c| {
             let params = c.params().clone();
             let next =
@@ -192,30 +213,30 @@ impl Session {
         }
     }
 
-    fn with_container<T>(&self, f: impl FnOnce(&Container) -> T) -> Option<T> {
+    pub(crate) fn with_container<T>(&self, f: impl FnOnce(&Container) -> T) -> Option<T> {
         crate::rw_read(&self.container).as_ref().map(f)
     }
 
-    fn with_container_res<T>(
+    pub(crate) fn with_container_res<T>(
         &self,
         f: impl FnOnce(&Container) -> Result<T, ContainerError>,
     ) -> Result<T, AppError> {
         self.with_container(f)
             .ok_or_else(|| AppError::from("The vault's container is not open."))?
-            .map_err(AppError::of)
+            .map_err(|e| self.container_error(e))
     }
 
     fn with_container_mut<T>(&self, f: impl FnOnce(&mut Container) -> T) -> Option<T> {
         crate::rw_write(&self.container).as_mut().map(f)
     }
 
-    fn with_container_mut_res<T>(
+    pub(crate) fn with_container_mut_res<T>(
         &self,
         f: impl FnOnce(&mut Container) -> Result<T, ContainerError>,
     ) -> Result<T, AppError> {
         self.with_container_mut(f)
             .ok_or_else(|| AppError::from("The vault's container is not open."))?
-            .map_err(AppError::of)
+            .map_err(|e| self.container_error(e))
     }
 
     fn with_held_lock<T>(
@@ -282,6 +303,7 @@ impl Session {
 
     pub fn container_write_updated_header(
         &self,
+        old_header: &pyxis_core::vault::Header,
         new_header: &pyxis_core::vault::Header,
     ) -> Result<(), AppError> {
         self.require_mutable()?;
@@ -289,7 +311,7 @@ impl Session {
             return Err(AppError::locked());
         }
         self.with_held_lock(|lock| {
-            self.with_container_res(|c| c.write_updated_header(lock, new_header))
+            self.with_container_res(|c| c.write_updated_header(lock, old_header, new_header))
         })
     }
 
@@ -495,6 +517,32 @@ impl Session {
         })
     }
 
+    /// Merges another copy into the vault ([`crate::merge`]).
+    pub(crate) fn container_merge(
+        &self,
+        other: &container::OtherCopy,
+        plan: &container::MergePlan,
+        choices: &container::MergeChoices,
+        progress: &mut dyn FnMut(u64, u64),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<(), AppError> {
+        self.require_mutable()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        self.with_held_lock(|lock| {
+            self.with_container_mut_res(|c| {
+                c.merge(lock, other, plan, choices, progress, should_stop)
+            })
+        })?;
+        // Contents changed under ids that stay the same. `thumbs` goes first:
+        // whoever holds it may be about to add a preview to the pending ones.
+        guard(&self.thumbs).clear();
+        guard(&self.pending_image_thumbs).clear();
+        guard(&self.video_problems).clear();
+        Ok(())
+    }
+
     pub fn container_entry_info(&self, id: &EntryId) -> Result<crate::EntryInfo, AppError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -614,6 +662,24 @@ impl Session {
         })
     }
 
+    /// The same for a vault for a synced folder.
+    pub(crate) fn container_clean_up(
+        &self,
+        drop_unread: bool,
+        progress: &mut dyn FnMut(u64, u64),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<(), AppError> {
+        self.require_mutable()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        self.with_held_lock(|lock| {
+            self.with_container_mut_res(|c| {
+                c.compact_packs(lock, drop_unread, progress, should_stop)
+            })
+        })
+    }
+
     /// Where grow progress goes (auto-grow during an import, or Grow…).
     pub fn set_grow_progress(&self, f: Option<pyxis_core::container::GrowProgressFn>) {
         let _ = self.with_container_mut(|c| c.set_grow_progress(f));
@@ -675,7 +741,10 @@ impl Session {
             c.salvage(
                 dest,
                 password,
-                container::SalvageOptions { include_partial },
+                container::SalvageOptions {
+                    include_partial,
+                    ..Default::default()
+                },
                 progress,
                 should_stop,
             )
@@ -726,7 +795,8 @@ pub struct PartialView {
 #[serde(rename_all = "camelCase")]
 pub struct CheckView {
     pub header_ok: bool,
-    pub slots: [SlotView; 2],
+    /// Empty for a vault for a synced folder: it has none.
+    pub slots: Vec<SlotView>,
     pub health: Option<&'static str>,
     pub generation: Option<u64>,
     pub used_older_generation: bool,
@@ -736,6 +806,8 @@ pub struct CheckView {
     pub healthy: Vec<HealthyView>,
     pub damaged: Vec<IssueView>,
     pub partial: Vec<PartialView>,
+    /// Of a vault for a synced folder.
+    pub sync: Option<SyncStatus>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -748,6 +820,11 @@ pub struct SalvageView {
     pub partial_recovered: Vec<PartialView>,
     pub lost: Vec<IssueView>,
     pub partial_skipped: Vec<PartialView>,
+    /// What the source did not have in one state, if it is a vault for a
+    /// synced folder. The new vault has nothing of the rest.
+    pub sync: Option<SyncStatus>,
+    /// The source needs a keyfile. The new vault does not.
+    pub dropped_keyfile: bool,
 }
 
 fn kind_name(kind: EntryKind) -> &'static str {
@@ -766,13 +843,19 @@ fn health_name(h: SuperblockHealth) -> &'static str {
 
 fn check_view(report: CheckReport) -> CheckView {
     let fully_ok = report.is_fully_ok();
+    let slots = match &report.sync {
+        Some(_) => &[],
+        None => &report.slots[..],
+    };
     CheckView {
         header_ok: report.header_ok,
-        slots: report.slots.map(|s| SlotView {
-            authentic: s.authentic,
-            generation: s.generation,
-            reason: s.reason.map(str::to_string),
-        }),
+        slots: (slots.iter())
+            .map(|s| SlotView {
+                authentic: s.authentic,
+                generation: s.generation,
+                reason: s.reason.map(str::to_string),
+            })
+            .collect(),
         health: report.health.map(health_name),
         generation: report.generation,
         used_older_generation: report.used_older_generation,
@@ -800,6 +883,7 @@ fn check_view(report: CheckReport) -> CheckView {
             })
             .collect(),
         partial: report.partial.iter().map(partial_view).collect(),
+        sync: report.sync.as_ref().map(SyncStatus::from),
     }
 }
 
@@ -814,7 +898,7 @@ fn partial_view(e: &PartialEntry) -> PartialView {
     }
 }
 
-fn salvage_view(report: SalvageReport) -> SalvageView {
+fn salvage_view(report: SalvageReport, dropped_keyfile: bool) -> SalvageView {
     SalvageView {
         dest: report.dest.display().to_string(),
         used_older_generation: report.used_older_generation,
@@ -841,6 +925,8 @@ fn salvage_view(report: SalvageReport) -> SalvageView {
             })
             .collect(),
         partial_skipped: report.partial_skipped.iter().map(partial_view).collect(),
+        sync: report.sync.as_ref().map(SyncStatus::from),
+        dropped_keyfile,
     }
 }
 
@@ -954,6 +1040,7 @@ impl AppService {
                 }
             };
             let stop = || cancel.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst);
+            let header = store::read_header(&session.dir).map_err(AppError::of)?;
             let report = session.container_salvage(
                 &dest,
                 password.as_bytes(),
@@ -964,7 +1051,7 @@ impl AppService {
             if session.closed.load(Ordering::SeqCst) {
                 return Err(AppError::locked());
             }
-            Ok(salvage_view(report))
+            Ok(salvage_view(report, header.requires_keyfile()))
         });
         // The last "Recovering… n/n" update must not stay up as a progress bar.
         self.emit_progress(String::new(), 0, 0);
@@ -975,7 +1062,7 @@ impl AppService {
 
     /// Android with vaults anywhere: list a recovered vault made outside the
     /// app's own folder on the start screen, as a new vault there would be.
-    fn remember_recovered_vault(&self, dest: &std::path::Path) {
+    pub(crate) fn remember_recovered_vault(&self, dest: &std::path::Path) {
         if crate::Platform::CURRENT != crate::Platform::Android
             || !crate::Platform::CURRENT.vaults_anywhere()
         {
@@ -1071,6 +1158,7 @@ impl AppService {
         }
 
         let header = store::read_header(&source).map_err(AppError::of)?;
+        self.check_layout(&header)?;
         if crate::Platform::CURRENT.checks_unlock_memory() {
             crate::platform::check_unlock_memory(
                 header.kdf().map_err(AppError::of)?.mem_kib,
@@ -1105,12 +1193,16 @@ impl AppService {
             key,
             &dest,
             dest_password.as_bytes(),
-            container::SalvageOptions { include_partial },
+            container::SalvageOptions {
+                include_partial,
+                ..Default::default()
+            },
             &mut progress,
             &stop,
         );
         self.emit_progress(String::new(), 0, 0);
-        Ok(salvage_view(report.map_err(AppError::of)?))
+        let report = report.map_err(AppError::of)?;
+        Ok(salvage_view(report, header.requires_keyfile()))
     }
 
     /// Scans the open vault for exact byte-for-byte duplicate files using a

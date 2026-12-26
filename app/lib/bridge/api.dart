@@ -58,9 +58,21 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiCheckView> checkContainer();
 
+  /// Makes the open vault as small as it can be, and deletes everything it
+  /// does not need. All devices should have synced before. Saved changes that
+  /// could not be read for a month are only deleted with `drop_unread`.
+  Future<void> cleanUp({required bool dropUnread});
+
+  /// What `clean_up` would do. `None` if there is nothing to gain, or if the
+  /// vault is not one for a synced folder.
+  Future<FfiCleanupDetails?> cleanupDetails();
+
   Future<void> clearPendingKeyfile();
 
   Future<void> closeDisc({String? token});
+
+  /// Lets go of the other copy and its key.
+  Future<void> closeMerge();
 
   Future<void> closePdf({String? docToken});
 
@@ -76,8 +88,31 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiCompactionPlan?> containerCompactionPlan();
 
+  /// Copies everything in the open vault into a new one at `dest`: for a
+  /// synced folder (`hide_used`: padded, `large`: for up to 4 TiB), or with a single file. Same
+  /// password and keyfile, a new master key, no recovery key. The open
+  /// vault is not changed.
+  Future<void> convertVault({
+    required String dest,
+    required String password,
+    required bool toSynced,
+    required bool hideUsed,
+    required bool large,
+  });
+
   Future<FfiCreateArchiveResult> createArchive({
     required FfiCreateArchiveRequest request,
+  });
+
+  /// Makes a vault for a synced folder: many files that never change. With
+  /// `hide_used` its size does not say how much is in it. With `large` it
+  /// can have 4 TiB instead of 1, but every save writes 4 MiB or more.
+  Future<void> createSyncedVault({
+    required String password,
+    String? algorithm,
+    String? strength,
+    required bool hideUsed,
+    required bool large,
   });
 
   Future<FfiEntryInfo> createTextFile({
@@ -178,6 +213,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<void> lock();
 
+  /// The copies of the open vault next to it: conflict copies a sync app
+  /// left in its folder, and vault folders with the same key.
+  Future<List<FfiMergeCopy>> mergeCopies();
+
   Future<FfiFolderInfo> mobileChooseVault({
     required String name,
     required bool create,
@@ -211,11 +250,22 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiFolderInfo> openLastVault();
 
+  /// Opens a copy read-only and says what merging it would do.
+  Future<FfiMergePreview> openMerge({required String path, String? password});
+
   Future<FfiPdfOpenResult> openPdf({required String entryId, String? password});
 
   Future<FfiFolderInfo?> pickFolder();
 
   Future<String?> pickKeyfile();
+
+  /// Lets the user pick another vault folder to merge (computers only).
+  /// `None` when the picker was cancelled.
+  Future<FfiMergeCopy?> pickMergeFolder();
+
+  /// Lets the user choose the keyfile of the other vault. Returns its name,
+  /// or `None` when the picker was cancelled.
+  Future<String?> pickMergeKeyfile();
 
   Future<String?> pickRecoverDest();
 
@@ -286,6 +336,19 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required int targetWidthPx,
   });
 
+  /// Does what the last `open_merge` said, in one save. `grow`: the vault
+  /// may grow for it (else the error is `container-needs-growth`).
+  Future<void> runMerge({
+    required FfiMergeDecision decision,
+    required bool grow,
+  });
+
+  /// Keeps the version of the vault that is open here as a new vault next
+  /// to this one (or in a picked folder: `choose_place`, computers only),
+  /// after another program replaced the vault's files. Returns the new
+  /// folder, `None` when the folder picker was cancelled.
+  Future<String?> saveOpenVersion({required bool choosePlace});
+
   Future<FfiSettingsView> saveSettings({required FfiSettingsInput settings});
 
   Future<FfiEntryInfo> saveTextFile({
@@ -322,6 +385,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   /// Subscribes Flutter to outbound Rust events (progress, background lock,
   /// drag-and-drop notices, Android share-sheet notifications).
   Stream<PyxisEvent> subscribeEvents();
+
+  /// What a sync app still has to bring to the open vault. `None` if it is
+  /// not one for a synced folder.
+  Future<FfiSyncStatus?> syncStatus();
 
   Future<FfiTagChange> tagsAdd({
     required List<FfiItemRef> items,

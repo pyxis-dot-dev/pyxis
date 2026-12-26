@@ -347,7 +347,7 @@ extension PyxisEventPatterns on PyxisEvent {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PyxisEvent_Progress value)?  progress,TResult Function( PyxisEvent_WindowHidden value)?  windowHidden,TResult Function( PyxisEvent_LockedInBackground value)?  lockedInBackground,TResult Function( PyxisEvent_FileDrop value)?  fileDrop,TResult Function( PyxisEvent_SharedWaiting value)?  sharedWaiting,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PyxisEvent_Progress value)?  progress,TResult Function( PyxisEvent_WindowHidden value)?  windowHidden,TResult Function( PyxisEvent_LockedInBackground value)?  lockedInBackground,TResult Function( PyxisEvent_FileDrop value)?  fileDrop,TResult Function( PyxisEvent_SharedWaiting value)?  sharedWaiting,TResult Function( PyxisEvent_VaultFileReplaced value)?  vaultFileReplaced,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case PyxisEvent_Progress() when progress != null:
@@ -355,7 +355,8 @@ return progress(_that);case PyxisEvent_WindowHidden() when windowHidden != null:
 return windowHidden(_that);case PyxisEvent_LockedInBackground() when lockedInBackground != null:
 return lockedInBackground(_that);case PyxisEvent_FileDrop() when fileDrop != null:
 return fileDrop(_that);case PyxisEvent_SharedWaiting() when sharedWaiting != null:
-return sharedWaiting(_that);case _:
+return sharedWaiting(_that);case PyxisEvent_VaultFileReplaced() when vaultFileReplaced != null:
+return vaultFileReplaced(_that);case _:
   return orElse();
 
 }
@@ -373,7 +374,7 @@ return sharedWaiting(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PyxisEvent_Progress value)  progress,required TResult Function( PyxisEvent_WindowHidden value)  windowHidden,required TResult Function( PyxisEvent_LockedInBackground value)  lockedInBackground,required TResult Function( PyxisEvent_FileDrop value)  fileDrop,required TResult Function( PyxisEvent_SharedWaiting value)  sharedWaiting,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PyxisEvent_Progress value)  progress,required TResult Function( PyxisEvent_WindowHidden value)  windowHidden,required TResult Function( PyxisEvent_LockedInBackground value)  lockedInBackground,required TResult Function( PyxisEvent_FileDrop value)  fileDrop,required TResult Function( PyxisEvent_SharedWaiting value)  sharedWaiting,required TResult Function( PyxisEvent_VaultFileReplaced value)  vaultFileReplaced,}){
 final _that = this;
 switch (_that) {
 case PyxisEvent_Progress():
@@ -381,7 +382,8 @@ return progress(_that);case PyxisEvent_WindowHidden():
 return windowHidden(_that);case PyxisEvent_LockedInBackground():
 return lockedInBackground(_that);case PyxisEvent_FileDrop():
 return fileDrop(_that);case PyxisEvent_SharedWaiting():
-return sharedWaiting(_that);}
+return sharedWaiting(_that);case PyxisEvent_VaultFileReplaced():
+return vaultFileReplaced(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -395,7 +397,7 @@ return sharedWaiting(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PyxisEvent_Progress value)?  progress,TResult? Function( PyxisEvent_WindowHidden value)?  windowHidden,TResult? Function( PyxisEvent_LockedInBackground value)?  lockedInBackground,TResult? Function( PyxisEvent_FileDrop value)?  fileDrop,TResult? Function( PyxisEvent_SharedWaiting value)?  sharedWaiting,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PyxisEvent_Progress value)?  progress,TResult? Function( PyxisEvent_WindowHidden value)?  windowHidden,TResult? Function( PyxisEvent_LockedInBackground value)?  lockedInBackground,TResult? Function( PyxisEvent_FileDrop value)?  fileDrop,TResult? Function( PyxisEvent_SharedWaiting value)?  sharedWaiting,TResult? Function( PyxisEvent_VaultFileReplaced value)?  vaultFileReplaced,}){
 final _that = this;
 switch (_that) {
 case PyxisEvent_Progress() when progress != null:
@@ -403,7 +405,8 @@ return progress(_that);case PyxisEvent_WindowHidden() when windowHidden != null:
 return windowHidden(_that);case PyxisEvent_LockedInBackground() when lockedInBackground != null:
 return lockedInBackground(_that);case PyxisEvent_FileDrop() when fileDrop != null:
 return fileDrop(_that);case PyxisEvent_SharedWaiting() when sharedWaiting != null:
-return sharedWaiting(_that);case _:
+return sharedWaiting(_that);case PyxisEvent_VaultFileReplaced() when vaultFileReplaced != null:
+return vaultFileReplaced(_that);case _:
   return null;
 
 }
@@ -420,14 +423,15 @@ return sharedWaiting(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)?  progress,TResult Function()?  windowHidden,TResult Function()?  lockedInBackground,TResult Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult Function( BigInt count)?  sharedWaiting,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)?  progress,TResult Function()?  windowHidden,TResult Function()?  lockedInBackground,TResult Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult Function( BigInt count)?  sharedWaiting,TResult Function()?  vaultFileReplaced,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case PyxisEvent_Progress() when progress != null:
 return progress(_that.label,_that.done,_that.total,_that.cancellable,_that.bytes);case PyxisEvent_WindowHidden() when windowHidden != null:
 return windowHidden();case PyxisEvent_LockedInBackground() when lockedInBackground != null:
 return lockedInBackground();case PyxisEvent_FileDrop() when fileDrop != null:
 return fileDrop(_that.phase,_that.count,_that.accepted);case PyxisEvent_SharedWaiting() when sharedWaiting != null:
-return sharedWaiting(_that.count);case _:
+return sharedWaiting(_that.count);case PyxisEvent_VaultFileReplaced() when vaultFileReplaced != null:
+return vaultFileReplaced();case _:
   return orElse();
 
 }
@@ -445,14 +449,15 @@ return sharedWaiting(_that.count);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)  progress,required TResult Function()  windowHidden,required TResult Function()  lockedInBackground,required TResult Function( String phase,  BigInt count,  bool accepted)  fileDrop,required TResult Function( BigInt count)  sharedWaiting,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)  progress,required TResult Function()  windowHidden,required TResult Function()  lockedInBackground,required TResult Function( String phase,  BigInt count,  bool accepted)  fileDrop,required TResult Function( BigInt count)  sharedWaiting,required TResult Function()  vaultFileReplaced,}) {final _that = this;
 switch (_that) {
 case PyxisEvent_Progress():
 return progress(_that.label,_that.done,_that.total,_that.cancellable,_that.bytes);case PyxisEvent_WindowHidden():
 return windowHidden();case PyxisEvent_LockedInBackground():
 return lockedInBackground();case PyxisEvent_FileDrop():
 return fileDrop(_that.phase,_that.count,_that.accepted);case PyxisEvent_SharedWaiting():
-return sharedWaiting(_that.count);}
+return sharedWaiting(_that.count);case PyxisEvent_VaultFileReplaced():
+return vaultFileReplaced();}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -466,14 +471,15 @@ return sharedWaiting(_that.count);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)?  progress,TResult? Function()?  windowHidden,TResult? Function()?  lockedInBackground,TResult? Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult? Function( BigInt count)?  sharedWaiting,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)?  progress,TResult? Function()?  windowHidden,TResult? Function()?  lockedInBackground,TResult? Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult? Function( BigInt count)?  sharedWaiting,TResult? Function()?  vaultFileReplaced,}) {final _that = this;
 switch (_that) {
 case PyxisEvent_Progress() when progress != null:
 return progress(_that.label,_that.done,_that.total,_that.cancellable,_that.bytes);case PyxisEvent_WindowHidden() when windowHidden != null:
 return windowHidden();case PyxisEvent_LockedInBackground() when lockedInBackground != null:
 return lockedInBackground();case PyxisEvent_FileDrop() when fileDrop != null:
 return fileDrop(_that.phase,_that.count,_that.accepted);case PyxisEvent_SharedWaiting() when sharedWaiting != null:
-return sharedWaiting(_that.count);case _:
+return sharedWaiting(_that.count);case PyxisEvent_VaultFileReplaced() when vaultFileReplaced != null:
+return vaultFileReplaced();case _:
   return null;
 
 }
@@ -756,5 +762,37 @@ as BigInt,
 
 
 }
+
+/// @nodoc
+
+
+class PyxisEvent_VaultFileReplaced extends PyxisEvent {
+  const PyxisEvent_VaultFileReplaced(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_VaultFileReplaced);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PyxisEvent.vaultFileReplaced()';
+}
+
+
+}
+
+
+
 
 // dart format on

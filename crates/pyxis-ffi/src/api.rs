@@ -13,19 +13,21 @@
 
 use crate::dto::{
     FfiAddResult, FfiAppInfo, FfiArchiveInspection, FfiCapacityStatus, FfiCheckResult,
-    FfiCheckView, FfiCompactionPlan, FfiCreateArchiveRequest, FfiCreateArchiveResult,
-    FfiDeleteResult, FfiDiscExtractRequest, FfiDiscExtractResult, FfiDiscFolder, FfiDiscInfo,
-    FfiEntryInfo, FfiEntryList, FfiError, FfiEstimate, FfiExportResult, FfiExtractRequest,
-    FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMoveResult, FfiOpRequest,
-    FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit, FfiPlatformInfo, FfiQuickPolicy,
-    FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiSalvageView, FfiSaveResult,
-    FfiSettingsInput, FfiSettingsView, FfiStrengthChoices, FfiTagChange, FfiUndoItem,
-    FfiVaultDetails, FfiVaultEntry, FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
+    FfiCheckView, FfiCleanupDetails, FfiCompactionPlan, FfiCreateArchiveRequest,
+    FfiCreateArchiveResult, FfiDeleteResult, FfiDiscExtractRequest, FfiDiscExtractResult,
+    FfiDiscFolder, FfiDiscInfo, FfiEntryInfo, FfiEntryList, FfiError, FfiEstimate, FfiExportResult,
+    FfiExtractRequest, FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMergeCopy,
+    FfiMergeDecision, FfiMergePreview, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult,
+    FfiPdfSearchHit, FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus,
+    FfiRekeyResult, FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView,
+    FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry,
+    FfiVaultInfo, FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
 use crate::providers::{FfiEventSink, build_providers};
 use flutter_rust_bridge::frb;
+use pyxis_core::vault::Layout;
 use pyxis_service::panel::DragDropKind;
 use pyxis_service::{AppService, DrainOps};
 use std::collections::HashMap;
@@ -276,6 +278,23 @@ impl PyxisHandle {
         let password = Zeroizing::new(password);
         self.service
             .create_vault(password, algorithm, strength, page_size, page_count)
+            .map_err(Into::into)
+    }
+
+    /// Makes a vault for a synced folder: many files that never change. With
+    /// `hide_used` its size does not say how much is in it. With `large` it
+    /// can have 4 TiB instead of 1, but every save writes 4 MiB or more.
+    pub fn create_synced_vault(
+        &self,
+        password: String,
+        algorithm: Option<String>,
+        strength: Option<String>,
+        hide_used: bool,
+        large: bool,
+    ) -> Result<(), FfiError> {
+        let password = Zeroizing::new(password);
+        self.service
+            .create_synced_vault(password, algorithm, strength, hide_used, large)
             .map_err(Into::into)
     }
 
@@ -647,6 +666,108 @@ impl PyxisHandle {
             .check_container()
             .map(Into::into)
             .map_err(Into::into)
+    }
+
+    /// Keeps the version of the vault that is open here as a new vault next
+    /// to this one (or in a picked folder: `choose_place`, computers only),
+    /// after another program replaced the vault's files. Returns the new
+    /// folder, `None` when the folder picker was cancelled.
+    pub fn save_open_version(&self, choose_place: bool) -> Result<Option<String>, FfiError> {
+        self.service
+            .save_open_version(choose_place)
+            .map_err(Into::into)
+    }
+
+    /// Copies everything in the open vault into a new one at `dest`: for a
+    /// synced folder (`hide_used`: padded, `large`: for up to 4 TiB), or with
+    /// a single file. Same password and keyfile, a new master key, no recovery
+    /// key. The open vault is not changed.
+    pub fn convert_vault(
+        &self,
+        dest: String,
+        password: String,
+        to_synced: bool,
+        hide_used: bool,
+        large: bool,
+    ) -> Result<(), FfiError> {
+        let password = Zeroizing::new(password);
+        let layout = if to_synced {
+            Layout::Packs { hide_used }
+        } else {
+            Layout::SingleFile
+        };
+        self.service
+            .convert_vault(dest, password, layout, large)
+            .map_err(Into::into)
+    }
+
+    /// What a sync app still has to bring to the open vault. `None` if it is
+    /// not one for a synced folder.
+    pub fn sync_status(&self) -> Result<Option<FfiSyncStatus>, FfiError> {
+        let status = self.service.sync_status()?;
+        Ok(status.map(Into::into))
+    }
+
+    /// What `clean_up` would do. `None` if there is nothing to gain, or if the
+    /// vault is not one for a synced folder.
+    pub fn cleanup_details(&self) -> Result<Option<FfiCleanupDetails>, FfiError> {
+        let details = self.service.cleanup_details()?;
+        Ok(details.map(Into::into))
+    }
+
+    /// Makes the open vault as small as it can be, and deletes everything it
+    /// does not need. All devices should have synced before. Saved changes that
+    /// could not be read for a month are only deleted with `drop_unread`.
+    pub fn clean_up(&self, drop_unread: bool) -> Result<(), FfiError> {
+        self.service.clean_up(drop_unread).map_err(Into::into)
+    }
+
+    // ---- Merging another copy of the vault ---------------------------------
+
+    /// The copies of the open vault next to it: conflict copies a sync app
+    /// left in its folder, and vault folders with the same key.
+    pub fn merge_copies(&self) -> Result<Vec<FfiMergeCopy>, FfiError> {
+        let copies = self.service.merge_copies()?;
+        Ok(copies.into_iter().map(Into::into).collect())
+    }
+
+    /// Lets the user pick another vault folder to merge (computers only).
+    /// `None` when the picker was cancelled.
+    pub fn pick_merge_folder(&self) -> Result<Option<FfiMergeCopy>, FfiError> {
+        let picked = self.service.pick_merge_folder()?;
+        Ok(picked.map(Into::into))
+    }
+
+    /// Lets the user choose the keyfile of the other vault. Returns its name,
+    /// or `None` when the picker was cancelled.
+    pub fn pick_merge_keyfile(&self) -> Result<Option<String>, FfiError> {
+        self.service.pick_merge_keyfile().map_err(Into::into)
+    }
+
+    /// Opens a copy read-only and says what merging it would do.
+    pub fn open_merge(
+        &self,
+        path: String,
+        password: Option<String>,
+    ) -> Result<FfiMergePreview, FfiError> {
+        let password = password.map(Zeroizing::new);
+        self.service
+            .open_merge(&path, password)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Does what the last `open_merge` said, in one save. `grow`: the vault
+    /// may grow for it (else the error is `container-needs-growth`).
+    pub fn run_merge(&self, decision: FfiMergeDecision, grow: bool) -> Result<(), FfiError> {
+        self.service
+            .run_merge(&decision.into(), grow)
+            .map_err(Into::into)
+    }
+
+    /// Lets go of the other copy and its key.
+    pub fn close_merge(&self) {
+        self.service.close_merge();
     }
 
     pub fn pick_recover_dest(&self) -> Result<Option<String>, FfiError> {

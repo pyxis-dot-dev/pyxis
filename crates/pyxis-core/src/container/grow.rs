@@ -8,13 +8,13 @@
 //! extra trailing bytes are ignored and overwritten on the next grow.
 
 use super::{
-    Container, ContainerError, CrashAt, EntryKind, GrowProgress, GrowProgressFn, IndexEntry,
-    LogicalIndex, MIN_PAGE_COUNT, alloc_pages, bit_set, check_lock, count_free, data_payload_bytes,
-    encode_index, encode_superblock, expected_file_len, free_map_len, index_room, pages_for_bytes,
+    Container, ContainerError, CrashAt, Disk, EntryKind, GrowProgress, GrowProgressFn, IndexEntry,
+    IndexSize, LogicalIndex, MIN_PAGE_COUNT, NO_MOVES, Stamps, bit_set, check_lock, count_free,
+    data_payload_bytes, encode_superblock, expected_file_len, free_map_len, pages_for_bytes,
     placeholder_pages, validate_create_params,
 };
 use crate::store::VaultLock;
-use crate::vault::{self, ContainerParams, new_entry_id};
+use crate::vault::{self, ContainerParams, Layout, new_entry_id};
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -108,15 +108,20 @@ pub fn page_count_for_contents(
             pages: placeholder_pages(n),
             thumb_size: item.thumb_size,
             thumb_pages: placeholder_pages(n_thumb),
+            pages_id: None,
+            moves: NO_MOVES,
         });
     }
+    // As long as the stamps of files that were added one after the other.
+    let stamps = Stamps::baseline(&[], &preview, tags);
     let params = ContainerParams {
         vault_id: [0u8; vault::ID_LEN],
         page_size,
         page_count: MIN_PAGE_COUNT,
+        layout: Layout::SingleFile,
     };
-    let blob = encode_index(&params, 1, &preview, tags)?;
-    let n_index = pages_for_bytes(index_room(page_size) as u32, blob.len() as u64)?;
+    let index = LogicalIndex::to_save(&params, preview, tags.clone(), stamps)?;
+    let n_index = IndexSize::of(&index)?.pages(&params)?;
     let needed = n_data.saturating_add(n_index.saturating_mul(2));
     capacity_pages_at_least(needed)
 }
@@ -265,9 +270,15 @@ impl Container {
         self.auto_grow = enabled;
     }
 
+    /// Pages the live index takes when it is saved again.
+    fn resaved_index_pages(&self) -> Result<u32, ContainerError> {
+        let index = self.index.moved(&self.params, self.index.entries.clone())?;
+        IndexSize::of(&index)?.pages(&self.params)
+    }
+
     /// Pages required so a later allocation of `n_alloc` (plus index slack)
     /// would still fit.
-    fn pages_needed_for(&self, n_alloc: u32, new_index_pages: u32) -> u32 {
+    fn pages_needed_for(&self, n_alloc: u32, new_index_pages: u32) -> Result<u32, ContainerError> {
         let current = self.params.page_count;
         let free_now = count_free(&self.free, current);
         let allocable = free_now.saturating_sub(self.pinned_free_count());
@@ -280,11 +291,21 @@ impl Container {
         if new_index_pages > 0 && after < new_index_pages {
             need = need.saturating_add(new_index_pages - after);
         }
-        need
+        // The grow saves the index as well, and pins the one it replaces.
+        // The new one is longer if the old one had no change stamps yet.
+        let resaved = self.resaved_index_pages()?;
+        let used = current - free_now;
+        let live = self.index_pages.len() as u32;
+        let for_pages = used.saturating_add(resaved).saturating_add(n_alloc);
+        let for_slack = for_pages
+            .saturating_add(new_index_pages)
+            .saturating_sub(live);
+        Ok(need.max(for_pages).max(for_slack))
     }
 
     fn growth_plan_to(&self, proposed: u32) -> GrowthPlan {
-        let already = self.file.metadata().ok().map(|m| m.len());
+        let file = self.disk.file().ok();
+        let already = file.and_then(|f| f.metadata().ok()).map(|m| m.len());
         plan_for(
             &self.dir,
             self.params.page_size,
@@ -306,7 +327,7 @@ impl Container {
         if !self.would_exhaust_slack(n_alloc, new_index_pages, extra_free) {
             return Ok(None);
         }
-        let needed = self.pages_needed_for(n_alloc, new_index_pages);
+        let needed = self.pages_needed_for(n_alloc, new_index_pages)?;
         let proposed = next_capacity_pages(self.params.page_count, needed)?;
         Ok(Some(self.growth_plan_to(proposed)))
     }
@@ -324,6 +345,9 @@ impl Container {
         &self,
         sizes: &[u64],
     ) -> Result<Option<GrowthPlan>, ContainerError> {
+        if let Disk::Packs(_) = self.disk {
+            return Ok(None);
+        }
         let room = data_payload_bytes(self.params.page_size);
         if room == 0 {
             return Err(ContainerError::InvalidInput("page size is too small"));
@@ -341,14 +365,12 @@ impl Container {
                 pages: placeholder_pages(n),
                 thumb_size: 0,
                 thumb_pages: Vec::new(),
+                pages_id: None,
+                moves: NO_MOVES,
             });
         }
-        let new_gen = self.generation.saturating_add(1);
-        let preview_blob = encode_index(&self.params, new_gen, &preview, &self.index.tags)?;
-        let n_index = i64::from(pages_for_bytes(
-            index_room(self.params.page_size) as u32,
-            preview_blob.len() as u64,
-        )?);
+        let next = self.next_index(preview, self.index.tags.clone())?;
+        let n_index = i64::from(IndexSize::of(&next)?.pages(&self.params)?);
         // The same two rules as `would_exhaust_slack`, per commit, with the
         // free / pinned / live-index counts carried from one to the next.
         // Returns how many more free pages the worst commit lacks.
@@ -375,12 +397,7 @@ impl Container {
         // After a grow: every new page is free, the grow wrote a fresh copy
         // of the current index (`grown_index` pages), and the index it
         // replaced is the pin set.
-        let current_blob =
-            encode_index(&self.params, new_gen, &self.index.entries, &self.index.tags)?;
-        let grown_index = i64::from(pages_for_bytes(
-            index_room(self.params.page_size) as u32,
-            current_blob.len() as u64,
-        )?);
+        let grown_index = i64::from(self.resaved_index_pages()?);
         let extra = shortfall(free_now - grown_index + live_now, live_now, grown_index).max(1);
         let needed = i64::from(self.params.page_count) + extra;
         let needed = u32::try_from(needed).map_err(|_| ContainerError::Full)?;
@@ -399,6 +416,9 @@ impl Container {
         new_index_pages: u32,
         extra_free: u32,
     ) -> Result<(), ContainerError> {
+        if let Disk::Packs(_) = self.disk {
+            return self.check_pack_room(n_alloc, new_index_pages);
+        }
         let Some(plan) = self.growth_needed(n_alloc, new_index_pages, extra_free)? else {
             return Ok(());
         };
@@ -442,6 +462,11 @@ impl Container {
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
+        if let Disk::Packs(_) = self.disk {
+            return Err(ContainerError::InvalidInput(
+                "a vault for a synced folder grows by itself",
+            ));
+        }
         self.ensure_can_commit()?;
         if page_count < self.params.page_count {
             return Err(ContainerError::InvalidInput(
@@ -461,20 +486,25 @@ impl Container {
         for i in self.params.page_count..new_count {
             bit_set(&mut new_free, i, true);
         }
-        // Refuse before writing pages if the larger free-map would not
-        // fit in the superblock (tiny pages, huge counts).
+        // The index blob carries the superblock generation, so a grow
+        // must write a new copy-on-write index rather than reuse the
+        // old pages (those still say the previous generation).
         let mut new_params = self.params.clone();
         new_params.page_count = new_count;
+        let next = self.index.moved(&new_params, self.index.entries.clone())?;
+        let n_index = IndexSize::of(&next)?.pages(&new_params)?;
+        // Refuse before writing pages if the larger free-map would not
+        // fit in the superblock (tiny pages, huge counts).
         encode_superblock(
             &new_params,
             self.generation.saturating_add(1),
             self.generation,
-            &self.index_pages,
+            &placeholder_pages(n_index),
             &new_free,
         )?;
 
         let new_len = expected_file_len(self.params.page_size, new_count);
-        let already = self.file.metadata()?.len();
+        let already = self.disk.file()?.metadata()?.len();
         let extra = new_len.saturating_sub(already);
         check_disk_space(&self.dir, extra)?;
 
@@ -496,7 +526,8 @@ impl Container {
         let key = &self.key;
         let params = self.params.clone();
         let page_size = self.params.page_size;
-        let file = &mut self.file;
+        let file = self.disk.file_mut()?;
+        let (path, mark) = (&self.path, &self.mark);
         let writeback = &mut self.writeback;
         let progress = self.grow_progress.as_ref();
         #[cfg(test)]
@@ -510,14 +541,15 @@ impl Container {
                     let n = batch_pages.min(new_count - page);
                     let mut buf = spare_rx.try_recv().unwrap_or_default();
                     buf.resize(n as usize * params.page_size as usize, 0);
-                    let sealed = super::seal_dummy_pages(key, &params, page, &mut buf).map(|rs| {
-                        SealedBatch {
-                            first: page,
-                            n,
-                            buf,
-                            rs,
-                        }
-                    });
+                    let sealed =
+                        super::seal_dummy_pages(key, &params, page, None, &mut buf).map(|rs| {
+                            SealedBatch {
+                                first: page,
+                                n,
+                                buf,
+                                rs,
+                            }
+                        });
                     let failed = sealed.is_err();
                     // The receiver is gone when the writer stopped early.
                     if tx.send(sealed).is_err() || failed {
@@ -528,6 +560,8 @@ impl Container {
             });
             for batch in rx {
                 let SealedBatch { first, n, buf, rs } = batch?;
+                // Another program's larger file may use these pages.
+                super::guard::open_current(path, page_size, mark)?;
                 #[cfg(test)]
                 written_r.extend(rs);
                 #[cfg(not(test))]
@@ -535,13 +569,7 @@ impl Container {
                 let offset = super::data_offset(page_size, first);
                 let written = super::write_at(file, offset, &buf)
                     .and_then(|()| writeback.note(file, buf.len() as u64));
-                if let Err(e) = written {
-                    return Err(if is_disk_full(&e) {
-                        ContainerError::NoDiskSpace
-                    } else {
-                        e.into()
-                    });
-                }
+                written.map_err(write_error)?;
                 if let Some(f) = progress {
                     f(GrowProgress {
                         written: u64::from(first + n - old_count) * page_bytes,
@@ -554,66 +582,10 @@ impl Container {
             Ok(())
         })?;
         self.report_grow(total, total, true);
-        if let Err(e) = self.file.sync_all() {
-            return Err(if is_disk_full(&e) {
-                ContainerError::NoDiskSpace
-            } else {
-                e.into()
-            });
-        }
+        self.disk.file()?.sync_all().map_err(write_error)?;
 
-        // The index blob carries the superblock generation, so a grow
-        // must write a new copy-on-write index rather than reuse the
-        // old pages (those still say the previous generation).
-        self.params.page_count = new_count;
-        let new_gen = self.generation.saturating_add(1);
-        let blob = match encode_index(&self.params, new_gen, &self.index.entries, &self.index.tags)
-        {
-            Ok(b) => b,
-            Err(e) => {
-                self.params.page_count = old_count;
-                return Err(e);
-            }
-        };
-        let n_index =
-            match pages_for_bytes(index_room(self.params.page_size) as u32, blob.len() as u64) {
-                Ok(n) => n,
-                Err(e) => {
-                    self.params.page_count = old_count;
-                    return Err(e);
-                }
-            };
-        let mut work_free = new_free;
-        let index_page_nums = match alloc_pages(&mut work_free, new_count, n_index, &self.pinned) {
-            Ok(p) => p,
-            Err(e) => {
-                self.params.page_count = old_count;
-                return Err(e);
-            }
-        };
-        let new_index_pages = match self.write_index_pages(&index_page_nums, &blob) {
-            Ok(p) => p,
-            Err(e) => {
-                self.params.page_count = old_count;
-                return Err(e);
-            }
-        };
-        let retired: Vec<u32> = self.index_pages.iter().map(|p| p.index).collect();
-        for page in &retired {
-            bit_set(&mut work_free, *page, true);
-        }
-        let result = self.commit(
-            lock,
-            LogicalIndex::new(
-                self.index.version,
-                self.index.entries.clone(),
-                self.index.tags.clone(),
-            ),
-            new_index_pages,
-            work_free,
-            retired,
-            crash,
-        );
+        self.params = new_params;
+        let result = self.commit_index(lock, next, new_free, n_index, Vec::new(), crash);
         if result.is_err() {
             // A crash or failure before the new superblock must leave
             // in-memory state matching the still-live old root.
@@ -625,6 +597,15 @@ impl Container {
 
 fn bit_get_free(map: &[u8], i: u32) -> bool {
     super::bit_get(map, i)
+}
+
+/// What to say when writing failed.
+pub(super) fn write_error(e: std::io::Error) -> ContainerError {
+    if is_disk_full(&e) {
+        ContainerError::NoDiskSpace
+    } else {
+        e.into()
+    }
 }
 
 fn is_disk_full(e: &std::io::Error) -> bool {

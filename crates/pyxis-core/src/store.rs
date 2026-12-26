@@ -37,6 +37,8 @@ pub enum StoreError {
     Vault(VaultError),
     /// Another program (or this one, via a different handle) holds `.pyxis.lock`.
     Busy,
+    /// `vault.pxh` is no longer the one we read: see [`replace_header`].
+    HeaderChanged,
 }
 
 impl fmt::Display for StoreError {
@@ -45,6 +47,10 @@ impl fmt::Display for StoreError {
             StoreError::Io(e) => write!(f, "{e}"),
             StoreError::Vault(e) => write!(f, "{e}"),
             StoreError::Busy => write!(f, "this vault is already open in another program"),
+            StoreError::HeaderChanged => write!(
+                f,
+                "another program replaced vault.pxh meanwhile; it was not changed"
+            ),
         }
     }
 }
@@ -245,15 +251,44 @@ pub fn open_exclusive(dir: &Path) -> Result<(VaultLock, Header), StoreError> {
     Ok((lock, header))
 }
 
-/// Replaces the header safely: write a temporary file, then rename it over the
-/// old one. A rename is a single step, so if the program or computer dies midway
+/// Writes the header safely: write a temporary file, then rename it into
+/// place. A rename is a single step, so if the program or computer dies midway
 /// you still have a complete header (old or new), never half of one.
+///
+/// For a vault that is being created. To change an existing one, use
+/// [`replace_header`].
 pub fn write_header_atomic(dir: &Path, header: &Header) -> io::Result<()> {
+    write_header(dir, header, || Ok(()))
+}
+
+/// Replaces the header `old`, which the caller read from this folder, with
+/// `new`. Refuses if `vault.pxh` is not `old` any more: a sync app may have
+/// installed one with another master key while the user typed a password,
+/// and writing over that one would lock everybody out of the new container.
+pub fn replace_header(dir: &Path, old: &Header, new: &Header) -> Result<(), StoreError> {
+    write_header(dir, new, || check_header(dir, old))
+}
+
+/// Refuses with [`StoreError::HeaderChanged`] unless `vault.pxh` is `expected`.
+pub fn check_header(dir: &Path, expected: &Header) -> Result<(), StoreError> {
+    match read_header(dir) {
+        Ok(now) if now == *expected => Ok(()),
+        Ok(_) | Err(StoreError::Vault(_)) => Err(StoreError::HeaderChanged),
+        Err(StoreError::Io(e)) if e.kind() == ErrorKind::NotFound => Err(StoreError::HeaderChanged),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_header<E: From<io::Error>>(
+    dir: &Path,
+    header: &Header,
+    before_rename: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
     let tmp_path = dir.join(format!("{HEADER_FILE}.pxtmp"));
     match fs::remove_file(&tmp_path) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     }
     let mut file = create_new_file(&tmp_path)?;
     file.write_all(&header.to_bytes())?;
@@ -262,6 +297,10 @@ pub fn write_header_atomic(dir: &Path, header: &Header) -> io::Result<()> {
     // could leave a renamed-but-empty file on some file systems.
     file.sync_all()?;
     drop(file);
+    if let Err(e) = before_rename() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     fs::rename(&tmp_path, dir.join(HEADER_FILE))?;
     sync_dir(dir);
     Ok(())
@@ -686,6 +725,7 @@ mod owner_only_permissions {
                 vault_id: [7u8; 16],
                 page_size: 1024,
                 page_count: 16,
+                layout: vault::Layout::SingleFile,
             },
         )
         .unwrap();

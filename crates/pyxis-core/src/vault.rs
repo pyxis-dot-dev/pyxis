@@ -1,6 +1,7 @@
 //! The vault header: a random master key, locked by a key made from the password.
 
 use crate::cipher::{open_once, seal_once};
+use crate::container::{MAX_PACK_PAGE_SIZE, PACK_PAGE_COUNT};
 use crate::recovery::RecoveryKey;
 use crate::{
     KdfParams, MIN_PASSWORD_CHARS, NONCE_LEN, SALT_LEN, TAG_LEN, derive_key_with_params,
@@ -94,6 +95,12 @@ pub const EXT_CRITICAL: u16 = 0x8000;
 /// user-supplied keyfile (`HKDF-SHA256` with `SHA-256(keyfile)`).
 /// FORMAT: never renumber.
 pub const EXT_REQUIRE_KEYFILE: u16 = EXT_CRITICAL | 0x0001;
+/// Critical extension: the vault has another layout than `vault.pxc` (see
+/// [`Layout`]). FORMAT: never renumber.
+pub const EXT_LAYOUT: u16 = EXT_CRITICAL | 0x0002;
+/// First byte of [`EXT_LAYOUT`]: the pack layout. The second byte says
+/// whether used space is hidden.
+const LAYOUT_PACKS: u8 = 1;
 /// HKDF label of the header MAC key. FORMAT: never change it.
 const HEADER_MAC_LABEL: &[u8] = b"pyxis/v1/header-mac";
 /// HKDF label of the recovery-key slot KEK (Key Slot Type 2). FORMAT: never change it.
@@ -215,13 +222,29 @@ impl fmt::Display for VaultError {
 // Lets VaultError be used with `?` in functions returning Box<dyn Error>.
 impl std::error::Error for VaultError {}
 
+/// Which files a vault folder has, next to `vault.pxh`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layout {
+    /// `vault.pxc`, with room reserved in advance.
+    #[default]
+    SingleFile,
+    /// Many files that are written once and never changed, for a folder that
+    /// is synced.
+    Packs {
+        /// Pad the vault, so that its size does not say how much is in it.
+        hide_used: bool,
+    },
+}
+
 /// Clear, authenticated parameters of a container vault.
 /// `page_count` is reserved capacity (visible), not how many files are stored.
+/// It has no meaning in the pack layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerParams {
     pub vault_id: [u8; 16],
     pub page_size: u32,
     pub page_count: u32,
+    pub layout: Layout,
 }
 
 /// A password key slot: the master key wrapped under an Argon2id KEK.
@@ -415,7 +438,7 @@ impl Header {
         let vault_id: [u8; 16] = r.take_array()?;
         let page_size = r.u32()?;
         let page_count = r.u32()?;
-        let container = checked_container_params(vault_id, page_size, page_count)?;
+        let mut container = checked_container_params(vault_id, page_size, page_count)?;
 
         let n_slots = r.u8()? as usize;
         if !(1..=MAX_SLOTS).contains(&n_slots) {
@@ -442,6 +465,17 @@ impl Header {
             let value = er.take(len)?.to_vec();
             if kind == EXT_REQUIRE_KEYFILE {
                 if !value.is_empty() || extensions.iter().any(|e| e.kind == EXT_REQUIRE_KEYFILE) {
+                    return Err(VaultError::BadHeader);
+                }
+                extensions.push(Extension { kind, value });
+                continue;
+            }
+            if kind == EXT_LAYOUT {
+                if container.layout != Layout::SingleFile {
+                    return Err(VaultError::BadHeader);
+                }
+                container.layout = parse_layout(&value)?;
+                if page_count != PACK_PAGE_COUNT || page_size > MAX_PACK_PAGE_SIZE {
                     return Err(VaultError::BadHeader);
                 }
                 extensions.push(Extension { kind, value });
@@ -551,7 +585,18 @@ pub(crate) fn checked_container_params(
         vault_id,
         page_size,
         page_count,
+        layout: Layout::SingleFile,
     })
+}
+
+/// The value of [`EXT_LAYOUT`]. What we do not know is from a newer Pyxis.
+fn parse_layout(value: &[u8]) -> Result<Layout, VaultError> {
+    match value {
+        [LAYOUT_PACKS, hide_used @ (0 | 1)] => Ok(Layout::Packs {
+            hide_used: *hide_used == 1,
+        }),
+        _ => Err(VaultError::NewerFeature),
+    }
 }
 
 /// Bounds-checks stored Argon2 settings BEFORE Argon2 runs.
@@ -811,13 +856,20 @@ fn wrap_master_key_with_keyfile(
 }
 
 fn empty_header(algorithm: Algorithm, container: ContainerParams) -> Header {
+    let mut extensions = Vec::new();
+    if let Layout::Packs { hide_used } = container.layout {
+        extensions.push(Extension {
+            kind: EXT_LAYOUT,
+            value: vec![LAYOUT_PACKS, u8::from(hide_used)],
+        });
+    }
     Header {
         algorithm,
         version: HEADER_VERSION,
         flags: 0,
         container,
         slots: Vec::new(),
-        extensions: Vec::new(),
+        extensions,
         mac: [0u8; HEADER_MAC_LEN],
     }
 }
@@ -1201,6 +1253,7 @@ mod tests {
             vault_id: [7; 16],
             page_size: 1024,
             page_count: 16,
+            layout: Layout::SingleFile,
         }
     }
 
@@ -1378,6 +1431,54 @@ mod tests {
             Header::from_bytes(&only_mlkem.to_bytes()),
             Err(VaultError::NewerFeature)
         );
+    }
+
+    #[test]
+    fn the_layout_is_in_the_header_and_a_newer_one_is_refused() {
+        let master = [4u8; 32];
+        for hide_used in [false, true] {
+            let packs = ContainerParams {
+                page_count: PACK_PAGE_COUNT,
+                layout: Layout::Packs { hide_used },
+                ..params()
+            };
+            let header = wrap_container_header(Aes, &master, b"pw", CHEAP, packs.clone()).unwrap();
+            let loaded = Header::from_bytes(&header.to_bytes()).unwrap();
+            assert_eq!(loaded, header);
+            assert_eq!(loaded.container, packs);
+            assert!(unlock(&loaded, b"pw").is_ok());
+            let digest = Some(&[3; 32]);
+            let with_keyfile =
+                change_password_with_keyfile(&loaded, b"pw", None, b"new password", digest, None);
+            let loaded = Header::from_bytes(&with_keyfile.unwrap().to_bytes()).unwrap();
+            assert!(loaded.requires_keyfile() && loaded.container == packs);
+
+            // With a value that means something else, or twice.
+            for value in [&b""[..], b"\x01", b"\x01\x02", b"\x02\x00", b"\x01\x00\x00"] {
+                let mut other = header.clone();
+                other.extensions[0].value = value.to_vec();
+                let parsed = Header::from_bytes(&other.to_bytes());
+                assert_eq!(parsed, Err(VaultError::NewerFeature), "{value:?}");
+            }
+            let twice = with_extension(&header, &master, EXT_LAYOUT, b"\x01\x00");
+            let mut more_pages = header.clone();
+            more_pages.container.page_count += 1;
+            let mut large_pages = header.clone();
+            large_pages.container.page_size = 2 * MAX_PACK_PAGE_SIZE;
+            for bad in [twice, more_pages, large_pages] {
+                let parsed = Header::from_bytes(&bad.to_bytes());
+                assert_eq!(parsed, Err(VaultError::BadHeader));
+            }
+        }
+        // It is not taken off without a trace: the MAC covers it.
+        let mut header = fast_header(Aes, &master, b"pw");
+        header.extensions.push(Extension {
+            kind: EXT_LAYOUT,
+            value: vec![1, 0],
+        });
+        header.container.page_count = PACK_PAGE_COUNT;
+        let parsed = Header::from_bytes(&header.to_bytes()).unwrap();
+        assert!(unlock(&parsed, b"pw").is_err());
     }
 
     #[test]

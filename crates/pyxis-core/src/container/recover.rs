@@ -18,20 +18,25 @@
 //! If the source has an unfinished container rekey, check and salvage first
 //! finish or undo that rekey under the held lock, then inspect the live pair.
 
-use super::{
-    CONTAINER_FILE, Container, ContainerError, ContainerParams, EntryKind, HEADER_FILE, IndexEntry,
-    KIND_DATA, KIND_INDEX, KIND_THUMB, LogicalIndex, PageRef, SuperParsed, SuperblockHealth,
-    check_lock, create_inner, create_staged_container, data_offset, data_room, decode_index,
-    expected_file_len, index_room, open_page, pages_for_bytes, read_at, validate_superblock_pair,
-    vault_path_exists,
+use super::merge::take_in;
+use super::packs::{
+    MAX_PAGES_TO_FILL, PACK_PAGE_SIZE, Packs, RootId, State, SyncState, read_states, too_large,
 };
+use super::{
+    CONTAINER_FILE, Container, ContainerError, ContainerParams, DEFAULT_PAGE_SIZE, Disk, EntryKind,
+    HEADER_FILE, IndexEntry, KIND_DATA, KIND_THUMB, LogicalIndex, MAX_PAGE_SIZE, NO_MOVES, PageRef,
+    PageSource, SuperParsed, SuperblockHealth, check_lock, create_inner, create_staged_container,
+    data_room, decode_index, expected_file_len, index_room, pages_for_bytes,
+    validate_superblock_pair, vault_path_exists,
+};
+use crate::cipher::FILE_RANDOM_LEN;
 use crate::store::{self, VaultLock};
-use crate::vault::{EntryId, VaultError, VaultKey};
+use crate::vault::{EntryId, Layout, VaultError, VaultKey};
 use crate::{KdfParams, container::capacity_buckets, new_password_ok};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
 
 /// One superblock slot as a check found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +93,8 @@ pub struct CheckReport {
     pub healthy: Vec<HealthyEntry>,
     pub damaged: Vec<EntryIssue>,
     pub partial: Vec<PartialEntry>,
+    /// Of a pack vault: what the sync app still has to bring.
+    pub sync: Option<SyncState>,
 }
 
 impl CheckReport {
@@ -101,6 +108,7 @@ impl CheckReport {
             && !self.used_older_generation
             && self.damaged.is_empty()
             && self.partial.is_empty()
+            && self.sync.as_ref().is_none_or(SyncState::is_complete)
     }
 }
 
@@ -110,6 +118,13 @@ pub struct SalvageOptions {
     /// Copy a damaged file's authenticated prefix into the new container.
     /// Every included page must authenticate; a hole stops the prefix.
     pub include_partial: bool,
+    /// The layout of the new vault. `None` for the one of the source.
+    pub layout: Option<Layout>,
+    /// The page size of the new vault. `None` for the one of the source, or the
+    /// usual one if that does not fit the layout.
+    pub page_size: Option<u32>,
+    /// Copy nothing unless every file can be read.
+    pub complete: bool,
 }
 
 /// What [`Container::salvage`] wrote (or why an entry was skipped).
@@ -122,6 +137,10 @@ pub struct SalvageReport {
     pub partial_recovered: Vec<PartialEntry>,
     pub lost: Vec<EntryIssue>,
     pub partial_skipped: Vec<PartialEntry>,
+    /// What the source did not have in one state, if it is a pack vault. The
+    /// new vault has nothing of the other states ([`SyncState::others`]), nor
+    /// of those that could not be read.
+    pub sync: Option<SyncState>,
 }
 
 /// Inspect a container that may or may not open as a session. The source
@@ -159,7 +178,7 @@ pub fn salvage(
 ) -> Result<SalvageReport, ContainerError> {
     finish_pending_rekey(dir, lock)?;
     let mut inspector = Inspector::open(dir, key, lock)?;
-    inspector.salvage(dest, password, options, progress, should_stop)
+    inspector.salvage(dest, password, None, options, progress, should_stop)
 }
 
 /// Copy every fully authenticated entry from `source` into an **existing,
@@ -237,7 +256,43 @@ impl Container {
         should_stop: &dyn Fn() -> bool,
     ) -> Result<SalvageReport, ContainerError> {
         let mut inspector = Inspector::from_open(self)?;
-        inspector.salvage(dest, password, options, progress, should_stop)
+        inspector.salvage(dest, password, None, options, progress, should_stop)
+    }
+
+    /// Makes a vault with another layout at `dest`, with everything that is in
+    /// this one and what it knows about past changes, so the two can still be
+    /// merged. This one stays as it is. If anything in it cannot be read,
+    /// nothing is made: [`salvage`](Self::salvage) takes what there is.
+    ///
+    /// The new vault gets a new master key and vault id. `password` and
+    /// `keyfile_digest` open it. A recovery key is not carried over. For
+    /// `page_size`, see [`SalvageOptions::page_size`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn convert(
+        &mut self,
+        dest: &Path,
+        password: &[u8],
+        keyfile_digest: Option<&[u8; 32]>,
+        layout: Layout,
+        page_size: Option<u32>,
+        progress: &mut dyn FnMut(u32, u32),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<SalvageReport, ContainerError> {
+        let options = SalvageOptions {
+            layout: Some(layout),
+            page_size,
+            complete: true,
+            ..SalvageOptions::default()
+        };
+        let mut inspector = Inspector::from_open(self)?;
+        inspector.salvage(
+            dest,
+            password,
+            keyfile_digest,
+            options,
+            progress,
+            should_stop,
+        )
     }
 
     /// Write a new container into an **existing, empty** directory `dest` with
@@ -260,23 +315,50 @@ impl Container {
     }
 }
 
-struct Inspector {
-    file: File,
+/// The newest state of a vault that can be read.
+pub(super) struct Snapshot {
+    pub(super) disk: Disk,
+    pub(super) key: VaultKey,
+    pub(super) params: ContainerParams,
+    pub(super) index: LogicalIndex,
+    /// The `R` of its superblock or the id of its root, which no other state
+    /// has.
+    pub(super) commit: [u8; FILE_RANDOM_LEN],
+    pub(super) generation: u64,
+    /// Another state of the pack vault it is merged into, in the same folder.
+    pub(super) in_same_folder: bool,
+    /// If not, there may have been a newer one.
+    pub(super) complete: bool,
+}
+
+pub(super) struct Inspector {
+    disk: Disk,
     key: VaultKey,
     /// Create-time header parameters (page_count may be smaller than live).
     header_params: ContainerParams,
     algorithm: crate::vault::Algorithm,
     kdf: KdfParams,
+    /// The state of a pack vault to look at, if not the newest one.
+    root: Option<RootId>,
 }
 
-enum LoadedRoot {
-    None,
-    Usable {
-        parsed: SuperParsed,
-        index: Box<LogicalIndex>,
-        used_older: bool,
-        health: SuperblockHealth,
-    },
+/// The state that was found to be the live one.
+struct Usable {
+    generation: u64,
+    commit: [u8; FILE_RANDOM_LEN],
+    /// With the live page count.
+    params: ContainerParams,
+    index: LogicalIndex,
+    used_older: bool,
+    health: SuperblockHealth,
+}
+
+/// The slots of `vault.pxc`, or the roots of a pack vault, and the state they
+/// lead to.
+struct Loaded {
+    slots: [SlotStatus; 2],
+    usable: Option<Usable>,
+    sync: Option<SyncState>,
 }
 
 impl Inspector {
@@ -288,7 +370,7 @@ impl Inspector {
     /// Open a source vault strictly read-only, with no `.pyxis.lock` and no
     /// in-place rekey recovery. Authenticates the header MAC before touching
     /// any page.
-    fn open_readonly(dir: &Path, key: VaultKey) -> Result<Inspector, ContainerError> {
+    pub(super) fn open_readonly(dir: &Path, key: VaultKey) -> Result<Inspector, ContainerError> {
         let header_path = dir.join(HEADER_FILE);
         let header_meta = fs::symlink_metadata(&header_path)?;
         if header_meta.file_type().is_symlink() || !header_meta.file_type().is_file() {
@@ -304,49 +386,107 @@ impl Inspector {
             ));
         }
         header.verify_mac(&key)?;
-        let container_path = dir.join(CONTAINER_FILE);
-        let container_meta = fs::symlink_metadata(&container_path)?;
-        if container_meta.file_type().is_symlink() || !container_meta.file_type().is_file() {
-            return Err(ContainerError::InvalidInput(
-                "vault.pxc must be a regular file",
-            ));
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(false)
-            .open(&container_path)?;
+        let disk = match params.layout {
+            Layout::SingleFile => Disk::File(open_container_file(&dir.join(CONTAINER_FILE))?),
+            Layout::Packs { .. } => Disk::Packs(Packs::new(dir)),
+        };
         let kdf = header.kdf()?;
         Ok(Inspector {
-            file,
+            disk,
             key,
             header_params: params,
             algorithm: header.algorithm,
             kdf,
+            root: None,
         })
     }
 
     fn from_open(container: &Container) -> Result<Inspector, ContainerError> {
         let header = store::read_header(&container.dir)?;
         let params = header.container().clone();
-        let container_path = container.dir.join(CONTAINER_FILE);
-        let container_meta = fs::symlink_metadata(&container_path)?;
-        if container_meta.file_type().is_symlink() || !container_meta.file_type().is_file() {
-            return Err(ContainerError::InvalidInput(
-                "vault.pxc must be a regular file",
-            ));
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(false)
-            .open(&container_path)?;
+        let (disk, root) = match &container.disk {
+            Disk::File(_) => {
+                let file = open_container_file(&container.dir.join(CONTAINER_FILE))?;
+                (Disk::File(file), None)
+            }
+            Disk::Packs(packs) => (Disk::Packs(packs.reader()), Some(packs.root())),
+        };
         let kdf = header.kdf()?;
         Ok(Inspector {
-            file,
+            disk,
             key: container.key_ref_clone(),
             header_params: params,
             algorithm: header.algorithm,
             kdf,
+            root,
         })
+    }
+
+    /// Another file with the key of the open `container`, such as the one a
+    /// sync app leaves next to it after a conflict.
+    pub(super) fn open_sibling(
+        container: &Container,
+        path: &Path,
+    ) -> Result<Inspector, ContainerError> {
+        let mut inspector = Self::from_open(container)?;
+        inspector.disk.file()?;
+        inspector.disk = Disk::File(open_container_file(path)?);
+        Ok(inspector)
+    }
+
+    /// Another current state of the pack vault that is open.
+    pub(super) fn open_state(
+        container: &Container,
+        file: &Path,
+    ) -> Result<Snapshot, ContainerError> {
+        let (key, params) = (container.key_ref_clone(), container.params.clone());
+        let state = Packs::read_other(&container.disk, file, &key, &params)?;
+        Ok(Snapshot {
+            disk: container.disk.reader()?,
+            key,
+            params,
+            commit: state.id(),
+            generation: state.generation(),
+            index: state.index,
+            complete: true,
+            in_same_folder: true,
+        })
+    }
+
+    /// `None` if no superblock can be read with this key.
+    pub(super) fn into_newest(mut self) -> Result<Option<Snapshot>, ContainerError> {
+        let (usable, complete) = if let Disk::File(_) = self.disk {
+            let slots = self.inspect_slots()?;
+            let usable = self.load_root(&slots)?;
+            if usable.is_none() {
+                if slots.iter().any(Result::is_ok) {
+                    return Err(ContainerError::Damaged("the index did not authenticate"));
+                }
+                for slot in slots {
+                    match slot {
+                        Err(ContainerError::Damaged(_)) => {}
+                        Err(ContainerError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                        Err(e) => return Err(e),
+                        Ok(_) => {}
+                    }
+                }
+            }
+            (usable, true)
+        } else {
+            let loaded = self.load()?;
+            let sync = loaded.sync.unwrap_or_default();
+            (loaded.usable, sync.is_complete())
+        };
+        Ok(usable.map(|live| Snapshot {
+            disk: self.disk,
+            key: self.key,
+            params: live.params,
+            index: live.index,
+            commit: live.commit,
+            generation: live.generation,
+            complete: complete && live.health == SuperblockHealth::Clean,
+            in_same_folder: false,
+        }))
     }
 
     fn live_params(&self, page_count: u32) -> ContainerParams {
@@ -355,11 +495,73 @@ impl Inspector {
         p
     }
 
-    fn inspect_slots(&mut self) -> [Result<SuperParsed, ContainerError>; 2] {
-        let p = &self.header_params;
-        let s0 = Container::try_open_slot(&mut self.file, &self.key, p, 0);
-        let s1 = Container::try_open_slot(&mut self.file, &self.key, p, 1);
-        [s0, s1]
+    fn inspect_slots(&mut self) -> Result<Slots, ContainerError> {
+        let (file, p) = (self.disk.file()?, &self.header_params);
+        let s0 = Container::try_open_slot(file, &self.key, p, 0);
+        let s1 = Container::try_open_slot(file, &self.key, p, 1);
+        Ok([s0, s1])
+    }
+
+    /// Finds the live state.
+    fn load(&mut self) -> Result<Loaded, ContainerError> {
+        if let Disk::File(_) = self.disk {
+            let slots = self.inspect_slots()?;
+            return Ok(Loaded {
+                slots: [Self::slot_status(&slots[0]), Self::slot_status(&slots[1])],
+                usable: self.load_root(&slots)?,
+                sync: None,
+            });
+        }
+        let (key, params) = (&self.key, &self.header_params);
+        let mut states = read_states(&self.disk, key, params)?;
+        let at = match self.root {
+            None => 0,
+            Some(root) => match states.current.iter().position(|state| state.id() == root) {
+                Some(at) => at,
+                // Another device has replaced it since it was opened.
+                None => {
+                    states
+                        .current
+                        .push(State::read(&self.disk, root, key, params)?);
+                    states.current.len() - 1
+                }
+            },
+        };
+        let mut sync = SyncState {
+            unread: states.unread.len(),
+            ..SyncState::default()
+        };
+        let mut slot = SlotStatus {
+            authentic: false,
+            generation: None,
+            reason: Some("no saved state of the vault can be read"),
+        };
+        let mut usable = None;
+        if at < states.current.len() {
+            let mut state = states.current.remove(at);
+            let packs = self.disk.packs_mut()?;
+            (states.current).retain(|other| !take_in(&mut state.index, &other.index, packs));
+            sync.others = states.current.len();
+            sync.missing = packs.missing(params.page_size, &state.index)?;
+            slot = SlotStatus {
+                authentic: true,
+                generation: Some(state.generation()),
+                reason: None,
+            };
+            usable = Some(Usable {
+                generation: state.generation(),
+                commit: state.id(),
+                params: params.clone(),
+                index: state.index,
+                used_older: false,
+                health: SuperblockHealth::Clean,
+            });
+        }
+        Ok(Loaded {
+            slots: [slot.clone(), slot],
+            usable,
+            sync: Some(sync),
+        })
     }
 
     fn slot_status(result: &Result<SuperParsed, ContainerError>) -> SlotStatus {
@@ -382,13 +584,10 @@ impl Inspector {
         }
     }
 
-    fn load_root(
-        &mut self,
-        slots: &[Result<SuperParsed, ContainerError>; 2],
-    ) -> Result<LoadedRoot, ContainerError> {
+    fn load_root(&mut self, slots: &Slots) -> Result<Option<Usable>, ContainerError> {
         let newer_first = ordered_roots(slots);
         if newer_first.is_empty() {
-            return Ok(LoadedRoot::None);
+            return Ok(None);
         }
         // Only a slot pair that passes the same pairing rules as Container::open
         // (initial create state or linked consecutive generations) can be Clean.
@@ -401,7 +600,8 @@ impl Inspector {
         let mut last_index_err: Option<&'static str> = None;
         for (i, root) in newer_first.iter().enumerate() {
             let live = self.live_params(root.page_count);
-            if self.file.metadata()?.len() < expected_file_len(live.page_size, live.page_count) {
+            let len = self.disk.file()?.metadata()?.len();
+            if len < expected_file_len(live.page_size, live.page_count) {
                 last_index_err = Some("container file is shorter than the reserved capacity");
                 continue;
             }
@@ -413,19 +613,21 @@ impl Inspector {
                     } else {
                         SuperblockHealth::Clean
                     };
-                    return Ok(LoadedRoot::Usable {
-                        parsed: (*root).clone(),
-                        index: Box::new(index),
+                    return Ok(Some(Usable {
+                        generation: root.generation,
+                        commit: root.commit,
+                        params: live,
+                        index,
                         used_older,
                         health,
-                    });
+                    }));
                 }
                 Err(ContainerError::Damaged(why)) => last_index_err = Some(why),
                 Err(e) => return Err(e),
             }
         }
         let _ = last_index_err;
-        Ok(LoadedRoot::None)
+        Ok(None)
     }
 
     fn load_index(
@@ -436,93 +638,16 @@ impl Inspector {
         if root.index_pages.is_empty() {
             return Ok(super::empty_index());
         }
-        let blob = self.read_index_blob(params, &root.index_pages)?;
-        decode_index(params, root.generation, &blob)
+        let blob = self.pages(params).index_blob(&root.index_pages)?;
+        decode_index(params, root.generation, &root.index_pages, &blob)
     }
 
-    fn read_index_blob(
-        &mut self,
-        params: &ContainerParams,
-        pages: &[PageRef],
-    ) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
-        let mut blob = Zeroizing::new(Vec::new());
-        for (want_seq, pref) in pages.iter().enumerate() {
-            let env = read_at(
-                &self.file,
-                data_offset(params.page_size, pref.index),
-                params.page_size,
-            )?;
-            let plain = open_page(
-                &self.key,
-                params,
-                KIND_INDEX,
-                pref.index,
-                &pref.instance,
-                &env,
-            )?;
-            if plain.len() < 9 || plain[0] != KIND_INDEX {
-                return Err(ContainerError::Damaged("index page has the wrong kind"));
-            }
-            // The length check above pins these fields; map_err keeps any
-            // (unreachable) conversion failure an error, not a panic.
-            let seq = u32::from_le_bytes(
-                plain[1..5]
-                    .try_into()
-                    .map_err(|_| ContainerError::Damaged("index page is truncated"))?,
-            ) as usize;
-            if seq != want_seq {
-                return Err(ContainerError::Damaged("index pages are out of order"));
-            }
-            let n = u32::from_le_bytes(
-                plain[5..9]
-                    .try_into()
-                    .map_err(|_| ContainerError::Damaged("index page is truncated"))?,
-            ) as usize;
-            if 9 + n > plain.len() {
-                return Err(ContainerError::Damaged("index page length is out of range"));
-            }
-            blob.extend_from_slice(&plain[9..9 + n]);
-            if blob.len() > super::MAX_INDEX_BYTES {
-                return Err(ContainerError::Damaged("index is larger than allowed"));
-            }
+    fn pages<'a>(&'a self, params: &'a ContainerParams) -> PageSource<'a> {
+        PageSource {
+            disk: &self.disk,
+            key: &self.key,
+            params,
         }
-        Ok(blob)
-    }
-
-    fn read_data_page(
-        &self,
-        params: &ContainerParams,
-        pref: &PageRef,
-        kind: u8,
-    ) -> Result<(EntryId, u64, Zeroizing<Vec<u8>>), ContainerError> {
-        let env = read_at(
-            &self.file,
-            data_offset(params.page_size, pref.index),
-            params.page_size,
-        )?;
-        let plain = open_page(&self.key, params, kind, pref.index, &pref.instance, &env)?;
-        if plain.len() < 29 || plain[0] != kind {
-            return Err(ContainerError::Damaged("data page has the wrong kind"));
-        }
-        // The length check above pins these fields; map_err keeps any
-        // (unreachable) conversion failure an error, not a panic.
-        let id: EntryId = plain[1..17]
-            .try_into()
-            .map_err(|_| ContainerError::Damaged("data page is truncated"))?;
-        let offset = u64::from_le_bytes(
-            plain[17..25]
-                .try_into()
-                .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
-        );
-        let n = u32::from_le_bytes(
-            plain[25..29]
-                .try_into()
-                .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
-        ) as usize;
-        if 29 + n > plain.len() {
-            return Err(ContainerError::Damaged("data page length is out of range"));
-        }
-        Ok((id, offset, Zeroizing::new(plain[29..29 + n].to_vec())))
     }
 
     fn check(
@@ -530,11 +655,22 @@ impl Inspector {
         progress: &mut dyn FnMut(u32, u32),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<CheckReport, ContainerError> {
-        let slots = self.inspect_slots();
-        let slot_status = [Self::slot_status(&slots[0]), Self::slot_status(&slots[1])];
+        let (loaded, report) = self.check_state(progress, should_stop)?;
+        drop(loaded);
+        Ok(report)
+    }
+
+    /// [`check`](Self::check), with the state that was checked.
+    fn check_state(
+        &mut self,
+        progress: &mut dyn FnMut(u32, u32),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<(Option<Usable>, CheckReport), ContainerError> {
+        let loaded = self.load()?;
+        let no_slot = loaded.slots.iter().all(|slot| !slot.authentic);
         let mut report = CheckReport {
             header_ok: true,
-            slots: slot_status,
+            slots: loaded.slots,
             health: None,
             generation: None,
             used_older_generation: false,
@@ -543,31 +679,29 @@ impl Inspector {
             healthy: Vec::new(),
             damaged: Vec::new(),
             partial: Vec::new(),
+            sync: loaded.sync,
         };
-        match self.load_root(&slots)? {
-            LoadedRoot::None => {
-                report.index_reason = Some(if slots[0].is_err() && slots[1].is_err() {
+        match &loaded.usable {
+            None => {
+                report.index_reason = Some(if report.sync.is_some() {
+                    "no saved state of the vault can be read"
+                } else if no_slot {
                     "neither superblock slot authenticated"
                 } else {
                     "the index pages for the readable superblock did not authenticate"
                 });
                 progress(1, 1);
             }
-            LoadedRoot::Usable {
-                parsed,
-                index,
-                used_older,
-                health,
-            } => {
-                report.health = Some(health);
-                report.generation = Some(parsed.generation);
-                report.used_older_generation = used_older;
+            Some(live) => {
+                report.health = Some(live.health);
+                report.generation = Some(live.generation);
+                report.used_older_generation = live.used_older;
                 report.index_ok = true;
-                let live = self.live_params(parsed.page_count);
-                self.classify_entries(&live, &index, &mut report, progress, should_stop)?;
+                let index = &live.index;
+                self.classify_entries(&live.params, index, &mut report, progress, should_stop)?;
             }
         }
-        Ok(report)
+        Ok((loaded.usable, report))
     }
 
     fn classify_entries(
@@ -707,12 +841,12 @@ impl Inspector {
             if broken {
                 // Still try later pages so a check can mention a hole, but
                 // the recoverable prefix stops at the first failure.
-                let _ = self.read_data_page(params, pref, kind);
+                let _ = self.pages(params).page(pref, kind);
                 continue;
             }
-            match self.read_data_page(params, pref, kind) {
+            match self.pages(params).page(pref, kind) {
                 Ok((id, offset, chunk)) => {
-                    if id != entry.id {
+                    if id != *entry.pages_id() {
                         broken = true;
                         reason = "a data page belongs to another file";
                         continue;
@@ -736,9 +870,12 @@ impl Inspector {
                     prefix_pages += 1;
                     prefix_bytes += chunk.len() as u64;
                 }
-                Err(_) => {
+                Err(e) => {
                     broken = true;
-                    reason = "a data page failed its integrity check";
+                    reason = match e {
+                        ContainerError::NotHere => "its data is still being synced, or was lost",
+                        _ => "a data page failed its integrity check",
+                    };
                 }
             }
         }
@@ -762,32 +899,71 @@ impl Inspector {
         }
     }
 
+    /// Checks the vault, and works out which files to copy into which new one:
+    /// (the check, the state to copy from, the files, page size and layout).
+    fn plan_salvage(
+        &mut self,
+        options: SalvageOptions,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<(CheckReport, Usable, WorkPlan, Shape), ContainerError> {
+        let (live, report) = self.check_state(&mut |_, _| {}, should_stop)?;
+        let live = live.ok_or(ContainerError::Damaged(
+            report
+                .index_reason
+                .unwrap_or("the index could not be authenticated"),
+        ))?;
+        if options.complete {
+            if (report.sync.as_ref()).is_some_and(|sync| !sync.is_complete()) {
+                return Err(ContainerError::InvalidInput(
+                    "not everything that was saved in this vault is here and merged, so it was not copied; let the sync finish, merge what other devices saved, and try again",
+                ));
+            }
+            if !(report.damaged.is_empty() && report.partial.is_empty()) {
+                return Err(ContainerError::InvalidInput(
+                    "some files in this vault cannot be read, so it was not copied; check it first",
+                ));
+            }
+        }
+        let plan = build_plan(&report, options);
+        let (old, layout) = (&live.params, options.layout.unwrap_or(live.params.layout));
+        let page_size = options.page_size.unwrap_or(match (old.layout, layout) {
+            (Layout::SingleFile, Layout::Packs { .. }) => old.page_size.min(PACK_PAGE_SIZE),
+            // One file with such small pages could not become very large.
+            (Layout::Packs { .. }, Layout::SingleFile) if old.page_size >= PACK_PAGE_SIZE => {
+                DEFAULT_PAGE_SIZE
+            }
+            _ => old.page_size,
+        });
+        let (page_size, page_count) = match layout {
+            Layout::SingleFile => dest_size(page_size, &plan, &live.index)?,
+            // Said now, and not after the first TiB was copied.
+            Layout::Packs { .. }
+                if data_pages(page_size, &plan, &live.index).0 > MAX_PAGES_TO_FILL =>
+            {
+                return Err(too_large(page_size));
+            }
+            Layout::Packs { .. } => (page_size, 0),
+        };
+        let new = Shape {
+            page_size,
+            page_count,
+            layout,
+        };
+        Ok((report, live, plan, new))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn salvage(
         &mut self,
         dest: &Path,
         password: &[u8],
+        keyfile_digest: Option<&[u8; 32]>,
         options: SalvageOptions,
         progress: &mut dyn FnMut(u32, u32),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<SalvageReport, ContainerError> {
         refuse_existing_dest(dest)?;
-        let mut report = self.check(&mut |_, _| {}, should_stop)?;
-        if !report.index_ok {
-            return Err(ContainerError::Damaged(
-                report
-                    .index_reason
-                    .unwrap_or("the index could not be authenticated"),
-            ));
-        }
-        let slots = self.inspect_slots();
-        let LoadedRoot::Usable { parsed, index, .. } = self.load_root(&slots)? else {
-            return Err(ContainerError::Damaged(
-                "the index could not be authenticated",
-            ));
-        };
-        let live = self.live_params(parsed.page_count);
-        let plan = build_plan(&report, options);
-        let dest_pages = dest_page_count(live.page_size, &plan, &index)?;
+        let (mut report, live, plan, new) = self.plan_salvage(options, should_stop)?;
         let temp = temp_dest(dest)?;
         if temp.exists() {
             // A leftover from a cancelled or crashed earlier attempt.
@@ -805,11 +981,12 @@ impl Inspector {
         let created = create_inner(
             &temp,
             password,
-            None,
+            keyfile_digest,
             self.algorithm,
             self.kdf,
-            live.page_size,
-            dest_pages,
+            new.page_size,
+            new.page_count,
+            new.layout,
             false,
             create_progress,
             should_stop,
@@ -822,10 +999,10 @@ impl Inspector {
             }
         };
         dest_c.set_auto_grow(true);
+        dest_c.set_unseen(true);
 
         let copy_result = self.copy_plan(
             &live,
-            &index,
             &plan,
             &mut dest_c,
             &dest_lock,
@@ -876,6 +1053,7 @@ impl Inspector {
             partial_recovered,
             lost: report.damaged,
             partial_skipped,
+            sync: report.sync,
         })
     }
 
@@ -901,6 +1079,18 @@ impl Inspector {
         fail_at: Option<StageFail>,
     ) -> Result<SalvageReport, ContainerError> {
         let _ = fail_at;
+        // What is staged here is one file.
+        let options = match options.layout {
+            Some(Layout::Packs { .. }) => {
+                return Err(ContainerError::InvalidInput(
+                    "a vault for a synced folder is not made this way",
+                ));
+            }
+            _ => SalvageOptions {
+                layout: Some(Layout::SingleFile),
+                ..options
+            },
+        };
         check_existing_empty_dest(dest)?;
         if !new_password_ok(password) {
             return Err(VaultError::PasswordTooShort.into());
@@ -908,23 +1098,7 @@ impl Inspector {
         if should_stop() {
             return Err(ContainerError::Cancelled);
         }
-        let mut report = self.check(&mut |_, _| {}, should_stop)?;
-        if !report.index_ok {
-            return Err(ContainerError::Damaged(
-                report
-                    .index_reason
-                    .unwrap_or("the index could not be authenticated"),
-            ));
-        }
-        let slots = self.inspect_slots();
-        let LoadedRoot::Usable { parsed, index, .. } = self.load_root(&slots)? else {
-            return Err(ContainerError::Damaged(
-                "the index could not be authenticated",
-            ));
-        };
-        let live = self.live_params(parsed.page_count);
-        let plan = build_plan(&report, options);
-        let dest_pages = dest_page_count(live.page_size, &plan, &index)?;
+        let (mut report, live, plan, new) = self.plan_salvage(options, should_stop)?;
         if should_stop() {
             return Err(ContainerError::Cancelled);
         }
@@ -962,8 +1136,8 @@ impl Inspector {
                 password,
                 self.algorithm,
                 self.kdf,
-                live.page_size,
-                dest_pages,
+                new.page_size,
+                new.page_count,
                 create_progress,
                 should_stop,
             )?;
@@ -971,7 +1145,6 @@ impl Inspector {
 
             let copy_res = self.copy_plan(
                 &live,
-                &index,
                 &plan,
                 &mut dest_c,
                 &dest_lock,
@@ -988,7 +1161,7 @@ impl Inspector {
                 drop(dest_c);
                 return Err(ContainerError::Cancelled);
             }
-            if let Err(e) = dest_c.file.sync_all() {
+            if let Err(e) = dest_c.disk.file()?.sync_all() {
                 drop(dest_c);
                 return Err(e.into());
             }
@@ -1054,14 +1227,14 @@ impl Inspector {
             partial_recovered,
             lost: report.damaged,
             partial_skipped,
+            sync: report.sync,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn copy_plan(
         &mut self,
-        params: &ContainerParams,
-        index: &LogicalIndex,
+        live: &Usable,
         plan: &WorkPlan,
         dest: &mut Container,
         dest_lock: &VaultLock,
@@ -1070,8 +1243,16 @@ impl Inspector {
         progress: &mut dyn FnMut(u32, u32),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<(), ContainerError> {
+        let (params, index) = (&live.params, &live.index);
         let total = (plan.folders.len() + plan.files.len() + plan.partials.len()) as u32;
         let mut done = 0u32;
+        if let Disk::Packs(_) = dest.disk {
+            let copied = self.copy_at_once(live, plan, dest, report, should_stop, &mut || {
+                done += 1;
+                progress(done, total.max(1));
+            })?;
+            return dest.save_copied(dest_lock, copied);
+        }
         // Folders first so a later file path is not treated as creating
         // an implicit parent that then collides with mkdir.
         let mut folders = plan.folders.clone();
@@ -1083,7 +1264,7 @@ impl Inspector {
                 .map(|e| e.name.matches('/').count())
                 .unwrap_or(0)
         });
-        let mut id_map = std::collections::BTreeMap::new();
+        let mut copied = Vec::new();
         for id in &folders {
             if should_stop() {
                 return Err(ContainerError::Cancelled);
@@ -1093,8 +1274,8 @@ impl Inspector {
                 .iter()
                 .find(|e| e.id == *id)
                 .ok_or(ContainerError::Damaged("entry is missing from the index"))?;
-            let new_id = dest.mkdir(dest_lock, &entry.name)?;
-            id_map.insert(*id, new_id);
+            dest.mkdir_as(dest_lock, *id, &entry.name)?;
+            copied.push(*id);
             done += 1;
             progress(done, total.max(1));
         }
@@ -1107,14 +1288,14 @@ impl Inspector {
                 .iter()
                 .find(|e| e.id == *id)
                 .ok_or(ContainerError::Damaged("entry is missing from the index"))?;
-            let new_id = self.copy_file(params, entry, entry.size, dest, dest_lock)?;
+            self.copy_file(params, entry, entry.size, dest, dest_lock)?;
             if let Some(h) = report.healthy.iter().find(|h| h.id == *id)
                 && h.thumbnail_ok
-                && let Ok(Some(thumb)) = self.read_thumbnail(params, entry)
+                && let Ok(Some(thumb)) = self.pages(params).thumbnail(entry)
             {
-                let _ = dest.set_thumbnail(dest_lock, &new_id, &thumb);
+                let _ = dest.set_thumbnail(dest_lock, id, &thumb);
             }
-            id_map.insert(*id, new_id);
+            copied.push(*id);
             done += 1;
             progress(done, total.max(1));
         }
@@ -1128,28 +1309,98 @@ impl Inspector {
                     .iter()
                     .find(|e| e.id == part.id)
                     .ok_or(ContainerError::Damaged("entry is missing from the index"))?;
-                let new_id =
-                    self.copy_file(params, entry, part.authentic_bytes, dest, dest_lock)?;
-                id_map.insert(part.id, new_id);
+                self.copy_file(params, entry, part.authentic_bytes, dest, dest_lock)?;
+                copied.push(part.id);
                 done += 1;
                 progress(done, total.max(1));
             }
         }
         // Tags for recovered ids (folders and files). Unknown ids are
         // dropped by prune.
-        if !id_map.is_empty() {
-            let tags = index.tags.clone();
+        if !copied.is_empty() {
             dest.update_tags(dest_lock, |dest_tags| {
-                for (old, new) in &id_map {
-                    for tag in tags.get(old) {
-                        let _ = dest_tags.add(&[*new], tag);
+                for id in &copied {
+                    for tag in index.tags.get(id) {
+                        let _ = dest_tags.add(&[*id], tag);
                     }
                 }
                 Ok(())
             })?;
         }
+        // Only a complete copy may claim the source's history: a merge would
+        // take a file that is missing here for one that was deleted, and a
+        // shortened one for the original.
+        if copied.len() == index.entries.len() && plan.partials.is_empty() {
+            dest.adopt_stamps(dest_lock, index)?;
+        }
         progress(total, total.max(1));
         Ok(())
+    }
+
+    /// Writes all files of `plan` into the packs of `dest`, for one save: each
+    /// save of a pack vault makes at least three new files.
+    fn copy_at_once(
+        &self,
+        live: &Usable,
+        plan: &WorkPlan,
+        dest: &mut Container,
+        report: &CheckReport,
+        should_stop: &dyn Fn() -> bool,
+        copied: &mut dyn FnMut(),
+    ) -> Result<LogicalIndex, ContainerError> {
+        let whole: HashSet<&EntryId> = plan.folders.iter().chain(&plan.files).collect();
+        let partial: HashMap<&EntryId, u64> = (plan.partials.iter())
+            .map(|p| (&p.id, p.authentic_bytes))
+            .collect();
+        let has_thumb: HashSet<&EntryId> = (report.healthy.iter())
+            .filter(|h| h.thumbnail_ok)
+            .map(|h| &h.id)
+            .collect();
+        let pages = self.pages(&live.params);
+        let mut entries = Vec::new();
+        for old in &live.index.entries {
+            if should_stop() {
+                return Err(ContainerError::Cancelled);
+            }
+            let size = match partial.get(&old.id) {
+                Some(&size) => size,
+                None if whole.contains(&old.id) => old.size,
+                None => continue,
+            };
+            let mut new = IndexEntry {
+                size,
+                pages: Vec::new(),
+                thumb_size: 0,
+                thumb_pages: Vec::new(),
+                pages_id: None,
+                moves: NO_MOVES,
+                name: old.name.clone(),
+                ..*old
+            };
+            if new.kind == EntryKind::File {
+                let mut reader = pages.reader(old, size);
+                new.pages = dest.write_file(&new.id, size, &mut reader)?;
+            }
+            if has_thumb.contains(&old.id)
+                && let Ok(Some(thumb)) = pages.thumbnail(old)
+            {
+                new.thumb_size = thumb.len() as u32;
+                new.thumb_pages = dest.write_thumbnail(&new.id, &thumb)?;
+            }
+            entries.push(new);
+            copied();
+        }
+        // As in `copy_plan`: only a complete copy may claim the history.
+        let is_complete = entries.len() == live.index.entries.len() && partial.is_empty();
+        let mut tags = live.index.tags.clone();
+        let kept: HashSet<EntryId> = entries.iter().map(|e| e.id).collect();
+        tags.prune(|id| kept.contains(id));
+        if is_complete {
+            let stamps = live.index.stamps.clone();
+            LogicalIndex::to_save(&dest.params, entries, tags, stamps)
+        } else {
+            dest.next_index(entries, tags)
+        }
     }
 
     fn copy_file(
@@ -1159,45 +1410,23 @@ impl Inspector {
         size: u64,
         dest: &mut Container,
         dest_lock: &VaultLock,
-    ) -> Result<EntryId, ContainerError> {
-        let mut reader = PageReader {
-            inspector: self,
-            params: params.clone(),
-            entry_id: entry.id,
-            pages: entry.pages.clone(),
-            kind: KIND_DATA,
-            size,
-            page: 0,
-            buf: Zeroizing::new(Vec::new()),
-            buf_off: 0,
-            delivered: 0,
-        };
-        dest.add_from_reader(dest_lock, &entry.name, size, &mut reader)
+    ) -> Result<(), ContainerError> {
+        let mut reader = self.pages(params).reader(entry, size);
+        dest.add_as(dest_lock, entry.id, &entry.name, size, &mut reader)
     }
+}
 
-    fn read_thumbnail(
-        &mut self,
-        params: &ContainerParams,
-        entry: &IndexEntry,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, ContainerError> {
-        if entry.thumb_pages.is_empty() {
-            return Ok(None);
-        }
-        let size = u64::from(entry.thumb_size);
-        let room = data_room(params.page_size) as u64;
-        let mut out = Zeroizing::new(Vec::with_capacity(size as usize));
-        for (i, pref) in entry.thumb_pages.iter().enumerate() {
-            let (id, offset, chunk) = self.read_data_page(params, pref, KIND_THUMB)?;
-            if id != entry.id || offset != i as u64 * room {
-                return Err(ContainerError::Damaged(
-                    "thumbnail page failed its integrity check",
-                ));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        out.truncate(size as usize);
-        Ok(Some(out))
+/// What the two superblock slots of `vault.pxc` hold.
+type Slots = [Result<SuperParsed, ContainerError>; 2];
+
+/// Opens a `vault.pxc` for reading only, and not through a symlink.
+fn open_container_file(path: &Path) -> Result<File, ContainerError> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(ContainerError::InvalidInput(
+            "vault.pxc must be a regular file",
+        ));
     }
+    Ok(File::open(path)?)
 }
 
 /// Simulated failure points for [`Inspector::salvage_into_empty_dir_inner`] tests.
@@ -1221,6 +1450,13 @@ struct PageProbe {
     prefix_pages: u32,
     authentic_bytes: u64,
     reason: &'static str,
+}
+
+/// Of a new vault.
+struct Shape {
+    page_size: u32,
+    page_count: u32,
+    layout: Layout,
 }
 
 struct WorkPlan {
@@ -1250,43 +1486,54 @@ fn build_plan(report: &CheckReport, options: SalvageOptions) -> WorkPlan {
     }
 }
 
-fn dest_page_count(
-    page_size: u32,
+/// How many pages the data of the files to copy takes, and about how many bytes
+/// their entries do.
+fn data_pages(page_size: u32, plan: &WorkPlan, index: &LogicalIndex) -> (u32, usize) {
+    let room = data_room(page_size) as u32;
+    let pages = |bytes: u64| pages_for_bytes(room, bytes).unwrap_or(u32::MAX);
+    let whole: HashSet<EntryId> = plan.folders.iter().chain(&plan.files).copied().collect();
+    let partial: HashMap<EntryId, u64> =
+        (plan.partials.iter().map(|p| (p.id, p.authentic_bytes))).collect();
+    let (mut data, mut names_len) = (0u32, 0usize);
+    for e in &index.entries {
+        let (bytes, thumb) = if whole.contains(&e.id) {
+            (e.size, e.thumb_size)
+        } else if let Some(bytes) = partial.get(&e.id) {
+            (*bytes, 0)
+        } else {
+            continue;
+        };
+        data = data.saturating_add(pages(bytes));
+        data = data.saturating_add(pages(u64::from(thumb)));
+        names_len = names_len.saturating_add(e.name.len().saturating_add(64));
+    }
+    (data, names_len)
+}
+
+/// Page size and page count for a single file with what is copied. The pages
+/// are larger than asked for if there would be too many of them.
+fn dest_size(
+    mut page_size: u32,
     plan: &WorkPlan,
     index: &LogicalIndex,
-) -> Result<u32, ContainerError> {
-    let room = data_room(page_size) as u32;
-    let mut data = 0u32;
-    let mut names_len = 0usize;
-    let add_entry = |data: &mut u32, names_len: &mut usize, size: u64, thumb: u32, name: &str| {
-        *data = data.saturating_add(pages_for_bytes(room, size).unwrap_or(0));
-        if thumb > 0 {
-            *data = data.saturating_add(pages_for_bytes(room, u64::from(thumb)).unwrap_or(0));
+) -> Result<(u32, u32), ContainerError> {
+    loop {
+        let (data, names_len) = data_pages(page_size, plan, index);
+        let index_bytes = (names_len.saturating_add(4096)) as u64;
+        let n_index = pages_for_bytes(index_room(page_size) as u32, index_bytes.max(1))?;
+        let needed = data
+            .saturating_add(n_index.saturating_mul(2))
+            .saturating_add(2)
+            .max(super::RECOMMENDED_MIN_PAGE_COUNT);
+        let fits = capacity_buckets().iter().copied().find(|&b| b >= needed);
+        if let Some(page_count) = fits {
+            return Ok((page_size, page_count));
         }
-        *names_len = names_len.saturating_add(name.len().saturating_add(64));
-        Ok::<(), ContainerError>(())
-    };
-    for id in plan.folders.iter().chain(plan.files.iter()) {
-        if let Some(e) = index.entries.iter().find(|e| e.id == *id) {
-            add_entry(&mut data, &mut names_len, e.size, e.thumb_size, &e.name)?;
+        if page_size >= MAX_PAGE_SIZE {
+            return Err(ContainerError::Full);
         }
+        page_size = page_size.saturating_mul(2).min(MAX_PAGE_SIZE);
     }
-    for p in &plan.partials {
-        if let Some(e) = index.entries.iter().find(|en| en.id == p.id) {
-            add_entry(&mut data, &mut names_len, p.authentic_bytes, 0, &e.name)?;
-        }
-    }
-    let index_bytes = (names_len.saturating_add(4096)) as u64;
-    let n_index = pages_for_bytes(index_room(page_size) as u32, index_bytes.max(1))?;
-    let needed = data
-        .saturating_add(n_index.saturating_mul(2))
-        .saturating_add(2)
-        .max(super::RECOMMENDED_MIN_PAGE_COUNT);
-    capacity_buckets()
-        .iter()
-        .copied()
-        .find(|&b| b >= needed)
-        .ok_or(ContainerError::Full)
 }
 
 fn split_partial(
@@ -1300,10 +1547,10 @@ fn split_partial(
     }
 }
 
-fn ordered_roots(slots: &[Result<SuperParsed, ContainerError>; 2]) -> Vec<&SuperParsed> {
+fn ordered_roots(slots: &Slots) -> Vec<&SuperParsed> {
     let mut roots: Vec<&SuperParsed> = slots.iter().filter_map(|s| s.as_ref().ok()).collect();
     roots.sort_by_key(|s| std::cmp::Reverse(s.generation));
-    roots.dedup();
+    roots.dedup_by(|a, b| a.same_root(b));
     roots
 }
 
@@ -1392,86 +1639,20 @@ fn cleanup_temp(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// Streams authenticated page plaintext from the source container. Stops
-/// at `size` bytes (the full file, or an authenticated prefix).
-struct PageReader<'a> {
-    inspector: &'a mut Inspector,
-    params: ContainerParams,
-    entry_id: EntryId,
-    pages: Vec<PageRef>,
-    kind: u8,
-    size: u64,
-    page: usize,
-    buf: Zeroizing<Vec<u8>>,
-    buf_off: usize,
-    delivered: u64,
-}
-
-impl PageReader<'_> {
-    fn fill(&mut self) -> Result<(), ContainerError> {
-        self.buf.clear();
-        self.buf_off = 0;
-        if self.delivered >= self.size {
-            return Ok(());
-        }
-        if self.page >= self.pages.len() {
-            return Err(ContainerError::Damaged(
-                "file data ended before the authenticated length",
-            ));
-        }
-        let room = data_room(self.params.page_size) as u64;
-        let (id, offset, chunk) =
-            self.inspector
-                .read_data_page(&self.params, &self.pages[self.page], self.kind)?;
-        if id != self.entry_id {
-            return Err(ContainerError::Damaged("data page belongs to another file"));
-        }
-        if offset != self.page as u64 * room {
-            return Err(ContainerError::Damaged(
-                "data page offset does not match its position",
-            ));
-        }
-        let remain = self.size - self.delivered;
-        let take = chunk.len().min(remain as usize);
-        self.buf.extend_from_slice(&chunk[..take]);
-        self.page += 1;
-        Ok(())
-    }
-}
-
-impl Read for PageReader<'_> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() || self.delivered >= self.size {
-            return Ok(0);
-        }
-        if self.buf_off >= self.buf.len() {
-            self.fill().map_err(|e| io::Error::other(e.to_string()))?;
-            if self.buf.is_empty() {
-                return Ok(0);
-            }
-        }
-        let n = (self.buf.len() - self.buf_off).min(out.len());
-        out[..n].copy_from_slice(&self.buf[self.buf_off..self.buf_off + n]);
-        self.buf_off += n;
-        self.delivered += n as u64;
-        Ok(n)
-    }
-}
-
 #[cfg(test)]
 impl Container {
     pub(crate) fn test_data_offsets(&self, id: &EntryId) -> Vec<u64> {
         let e = self.lookup(id).expect("entry");
         e.pages
             .iter()
-            .map(|p| data_offset(self.params.page_size, p.index))
+            .map(|p| super::data_offset(self.params.page_size, p.index))
             .collect()
     }
 
     pub(crate) fn test_index_offsets(&self) -> Vec<u64> {
         self.index_pages
             .iter()
-            .map(|p| data_offset(self.params.page_size, p.index))
+            .map(|p| super::data_offset(self.params.page_size, p.index))
             .collect()
     }
 }
@@ -1479,7 +1660,8 @@ impl Container {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::SuperblockHealth;
+    use crate::container::data_offset;
+    use crate::container::{MAX_PACK_PAGE_SIZE, SuperblockHealth};
     use crate::store;
     use crate::store::CONTAINER_FILE;
     use crate::vault::Algorithm;
@@ -1831,6 +2013,7 @@ mod tests {
                 PW,
                 SalvageOptions {
                     include_partial: false,
+                    ..SalvageOptions::default()
                 },
                 &mut |_, _| {},
                 &|| false,
@@ -1853,6 +2036,7 @@ mod tests {
                 PW,
                 SalvageOptions {
                     include_partial: true,
+                    ..SalvageOptions::default()
                 },
                 &mut |_, _| {},
                 &|| false,
@@ -2071,6 +2255,7 @@ mod tests {
                 PW,
                 SalvageOptions {
                     include_partial: true,
+                    ..SalvageOptions::default()
                 },
                 &mut |_, _| {},
                 &|| false,
@@ -2807,5 +2992,33 @@ mod tests {
         assert_eq!(dest_c.health(), SuperblockHealth::Clean);
         let got_names: HashSet<String> = dest_c.list().into_iter().map(|e| e.name).collect();
         assert_eq!(got_names, names(&["f1.txt", "f2.txt", "f3.txt", "f4.txt"]));
+    }
+
+    /// How large a new vault has to be is known before anything is copied.
+    #[test]
+    fn the_page_size_goes_up_if_a_single_file_needs_too_many_pages() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("vault");
+        let (_h, _k, lock, mut c) =
+            Container::create_for_tests(&dir, PW, Algorithm::Aes256Gcm, PAGE, PAGES).unwrap();
+        let id = c.add(&lock, "film.mkv", b"film").unwrap();
+        let plan = WorkPlan {
+            folders: Vec::new(),
+            files: vec![id],
+            partials: Vec::new(),
+        };
+        let mut index = c.index.clone();
+        let mut size_for = |tib: u64| {
+            index.entries[0].size = tib << 40;
+            let packs = [PACK_PAGE_SIZE, MAX_PACK_PAGE_SIZE]
+                .map(|page_size| data_pages(page_size, &plan, &index).0 <= MAX_PAGES_TO_FILL);
+            let single = dest_size(DEFAULT_PAGE_SIZE, &plan, &index);
+            (packs, single.map(|(page_size, _)| page_size >> 20).ok())
+        };
+        assert_eq!(size_for(0), ([true, true], Some(1)));
+        assert_eq!(size_for(1), ([false, true], Some(2)));
+        assert_eq!(size_for(3), ([false, true], Some(4)));
+        assert_eq!(size_for(4), ([false, false], Some(8)));
+        assert_eq!(size_for(16), ([false, false], None));
     }
 }

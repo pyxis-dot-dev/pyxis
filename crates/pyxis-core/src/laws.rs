@@ -15,23 +15,24 @@
 
 use crate::chunked::{ChunkedReader, decrypt_stream, encrypt_stream};
 use crate::cipher::{Algorithm, FILE_RANDOM_LEN, FileCipher, VaultKey, derive_aes_entry_key};
+use crate::container::packs::tests::{Files, Vault, World, clean::Fleet, on_disk, put};
 use crate::container::{
-    self, Container, ContainerError, CrashAt, SuperblockHealth, data_offset, data_payload_bytes,
-    payload_size, slot_offset,
+    self, Container, ContainerError, CrashAt, OtherCopy, SuperblockHealth, data_offset,
+    data_payload_bytes, payload_size, slot_offset,
 };
 use crate::quick::{
     KEYSTORE_IV_LEN, KEYSTORE_SEALED_LEN, KeyLevel, QUICK_LEN, QuickBinding, QuickBlob, QuickError,
     header_hash,
 };
 use crate::rekey::{RekeyObserver, RekeyOptions, rekey_with_held_options};
-use crate::store::{self, CONTAINER_FILE};
+use crate::store::{self, CONTAINER_FILE, HEADER_FILE};
 use crate::tags::Tags;
 use crate::vault::{self, ContainerParams, Header, KeySlot, VaultError, clean_entry_path};
 use crate::{KdfParams, single_file};
 use proptest::prelude::*;
 use proptest::sample::Index;
 use proptest::test_runner::Config;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -180,6 +181,25 @@ fn create(dir: &Path, alg: Algorithm) -> (Header, VaultKey, store::VaultLock, Co
     Container::create_for_tests(dir, PW, alg, PAGE, PAGES).unwrap()
 }
 
+/// A vault in one of the two layouts.
+fn create_any(dir: &Path, alg: Algorithm, in_packs: bool) -> (store::VaultLock, Container) {
+    let (_h, _k, lock, mut c) = if in_packs {
+        Container::create_packs_for_tests(dir, PW, alg, PAGE, true).unwrap()
+    } else {
+        create(dir, alg)
+    };
+    c.set_auto_grow(true);
+    (lock, c)
+}
+
+/// The files of a pack vault with this ending.
+fn pack_files(dir: &Path, ending: &str) -> Vec<PathBuf> {
+    let mut files = all_files(dir);
+    files.retain(|path| path.extension().is_some_and(|e| e == ending));
+    files.sort();
+    files
+}
+
 fn reopen(
     dir: &Path,
     password: &[u8],
@@ -195,6 +215,7 @@ fn container_params() -> ContainerParams {
         vault_id: [7u8; 16],
         page_size: PAGE,
         page_count: PAGES,
+        layout: vault::Layout::SingleFile,
     }
 }
 
@@ -213,7 +234,7 @@ struct Quiet;
 impl RekeyObserver for Quiet {}
 
 /// Every file under `dir` (the vault folder and anything beside it).
-fn all_file_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+fn all_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
@@ -222,11 +243,20 @@ fn all_file_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             if path.is_dir() {
                 todo.push(path);
             } else {
-                out.push((path.clone(), fs::read(&path).unwrap()));
+                out.push(path);
             }
         }
     }
     out
+}
+
+/// Every file under `dir` with its content. No vault in there may be open:
+/// Windows does not let anyone read a lock file that is held.
+fn all_file_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let files = all_files(dir).into_iter();
+    files
+        .map(|path| (path.clone(), fs::read(&path).unwrap()))
+        .collect()
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -291,11 +321,11 @@ proptest! {
         take in 0usize..1500,
         streamed in proptest::collection::vec(any::<bool>(), 3),
         step in 1usize..1500,
+        in_packs in any::<bool>(),
     ) {
         let scratch = Scratch::new();
         let dir = scratch.vault();
-        let (_h, _k, lock, mut c) = create(&dir, alg);
-        c.set_auto_grow(true);
+        let (lock, mut c) = create_any(&dir, alg, in_packs);
         let mut ids = Vec::new();
         for (i, data) in files.iter().enumerate() {
             let name = format!("f{i}.bin");
@@ -495,6 +525,55 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(config(64))]
+
+    /// Law 2 (pack vault): after flipping any bit in any file of the vault
+    /// folder, cutting it short, or adding bytes at its end, a file is refused
+    /// or reads back exactly, and a flip in its own page is always refused.
+    #[test]
+    fn law02_tamper_is_detected_packs(
+        alg in algorithm(),
+        files in page_sized_files(1),
+        which in any::<Index>(),
+        at in any::<Index>(),
+        bit in 0u8..8,
+        kind in 0u8..4,
+    ) {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (lock, mut c) = create_any(&dir, alg, true);
+        let data = &files[0];
+        let id = c.add(&lock, "photo.jpg", data).unwrap();
+        let own = c.pack_pages_for_test(&id);
+        drop(c);
+        // 0: flip in a page of the file; 1: flip anywhere; 2: cut; 3: add.
+        let hits_own = kind == 0 && !own.is_empty();
+        if hits_own {
+            let (path, page) = &own[which.index(own.len())];
+            let pos = *page as usize * PAGE as usize + at.index(PAGE as usize);
+            edit_file(path, |b| b[pos] ^= 1 << bit);
+        } else {
+            let mut paths = pack_files(&dir, "pxp");
+            paths.extend(pack_files(&dir, "pxr"));
+            edit_file(which.get(&paths), |b| match kind {
+                0 | 1 => {
+                    let pos = at.index(b.len());
+                    b[pos] ^= 1 << bit;
+                }
+                2 => b.truncate(at.index(b.len())),
+                _ => b.extend_from_slice(&[0x55; 17]),
+            });
+        }
+        let result = reopen(&dir, PW, &lock).and_then(|c| c.read(&id));
+        if hits_own {
+            prop_assert!(result.is_err(), "a changed page was accepted");
+        } else if let Ok(got) = result {
+            prop_assert_eq!(&*got, data, "wrong plaintext after kind {}", kind);
+        }
+    }
+}
+
 // ---- Law 3: no chunk swapping ------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -652,6 +731,69 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(config(64))]
+
+    /// Law 3 (pack vault): a page put in the place of another page of the
+    /// same file, of the same position of another file with the same contents,
+    /// or a pack or root under the name of another one, is refused.
+    #[test]
+    fn law03_pages_cannot_move_packs(
+        alg in algorithm(),
+        // So many that each file stays in its own pack.
+        pages in 9u32..=10,
+        mode in 0u8..4,
+        a in any::<Index>(),
+        b in any::<Index>(),
+    ) {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (lock, mut c) = create_any(&dir, alg, true);
+        let data: Vec<u8> = (0..payload_size(PAGE) * pages).map(|i| (i % 251) as u8).collect();
+        let mine = c.add(&lock, "mine.bin", &data).unwrap();
+        let theirs = c.add(&lock, "theirs.bin", &data).unwrap();
+        let my_pages = c.pack_pages_for_test(&mine);
+        let their_pages = c.pack_pages_for_test(&theirs);
+        drop(c);
+        let i = a.index(my_pages.len());
+        let bytes_of = |(path, page): &(PathBuf, u32)| {
+            let start = *page as usize * PAGE as usize;
+            fs::read(path).unwrap()[start..start + PAGE as usize].to_vec()
+        };
+        match mode {
+            0 | 1 => {
+                let source = if mode == 0 {
+                    &their_pages[i]
+                } else {
+                    &my_pages[(i + 1 + b.index(my_pages.len() - 1)) % my_pages.len()]
+                };
+                let copy = bytes_of(source);
+                let (path, page) = &my_pages[i];
+                let start = *page as usize * PAGE as usize;
+                edit_file(path, |bytes| {
+                    bytes[start..start + PAGE as usize].copy_from_slice(&copy);
+                });
+                let c = reopen(&dir, PW, &lock).unwrap();
+                prop_assert!(c.read(&mine).is_err(), "a page of another place was accepted");
+            }
+            2 => {
+                fs::copy(&their_pages[0].0, &my_pages[0].0).unwrap();
+                let c = reopen(&dir, PW, &lock).unwrap();
+                prop_assert!(c.read(&mine).is_err(), "a renamed pack was accepted");
+            }
+            // An old root under the name of the newest: it does not count.
+            _ => {
+                let newest = reopen(&dir, PW, &lock).unwrap().root_path_for_test();
+                let old = pack_files(&dir, "pxr").into_iter().find(|root| *root != newest);
+                fs::copy(old.unwrap(), &newest).unwrap();
+                let c = reopen(&dir, PW, &lock).unwrap();
+                prop_assert_eq!(c.sync_state().unwrap().unwrap().unread, 1);
+                prop_assert!(c.read(&theirs).is_err());
+            }
+        }
+    }
+}
+
 // ---- Law 4: unique nonces ----------------------------------------------------
 
 proptest! {
@@ -742,6 +884,46 @@ proptest! {
             .map(|i| &bytes[i * PAGE as usize..i * PAGE as usize + FILE_RANDOM_LEN])
             .collect();
         prop_assert_eq!(on_disk.len(), pages as usize, "two pages on disk share an R");
+    }
+}
+
+proptest! {
+    #![proptest_config(config(32))]
+
+    /// Law 4 (pack vault): every page in every pack, dummies too, and every
+    /// root has a random R of its own.
+    #[test]
+    fn law04_page_randoms_never_repeat_packs(
+        alg in algorithm(),
+        files in page_sized_files(3),
+    ) {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (lock, mut c) = create_any(&dir, alg, true);
+        let mut ids = Vec::new();
+        for (i, data) in files.iter().enumerate() {
+            ids.push(c.add(&lock, &format!("f{i}.bin"), data).unwrap());
+        }
+        c.set_thumbnail(&lock, &ids[0], b"\xFF\xD8\xFFthumb").unwrap();
+        c.copy(&lock, &ids[0], "copied.bin").unwrap();
+        c.update_tags(&lock, |t: &mut Tags| t.add(&ids, "trip")).unwrap();
+        let sid = c.stream_begin(&lock, "streamed.bin", None).unwrap();
+        c.stream_write(&lock, sid, &files[0]).unwrap();
+        c.stream_finish(&lock, sid).unwrap();
+        c.delete(&lock, &ids[0]).unwrap();
+        let written = c.written_randoms();
+        let distinct: HashSet<_> = written.iter().collect();
+        prop_assert_eq!(distinct.len(), written.len(), "a page random R was reused");
+        let mut on_disk = HashSet::new();
+        for path in pack_files(&dir, "pxp") {
+            for page in fs::read(path).unwrap().chunks(PAGE as usize) {
+                prop_assert!(on_disk.insert(page[..FILE_RANDOM_LEN].to_vec()), "a shared R");
+            }
+        }
+        for path in pack_files(&dir, "pxr") {
+            let root = fs::read(path).unwrap();
+            prop_assert!(on_disk.insert(root[..FILE_RANDOM_LEN].to_vec()), "a shared R");
+        }
     }
 }
 
@@ -1084,8 +1266,8 @@ proptest! {
         sb.extend_from_slice(&generation.to_le_bytes());
         sb.extend_from_slice(&count.to_le_bytes());
         sb.extend_from_slice(&tail);
-        let _ = container::decode_superblock(&params, &sb);
-        let _ = container::decode_superblock(&params, &tail);
+        let _ = container::decode_superblock(&params, [0; 16], &sb);
+        let _ = container::decode_superblock(&params, [0; 16], &tail);
         for version in [1u8, 2, 3] {
             let mut ix = b"PXCI".to_vec();
             ix.push(version);
@@ -1093,9 +1275,23 @@ proptest! {
             ix.extend_from_slice(&generation.to_le_bytes());
             ix.extend_from_slice(&count.to_le_bytes());
             ix.extend_from_slice(&tail);
-            let _ = container::decode_index(&params, generation, &ix);
+            let _ = container::decode_index(&params, generation, &[], &ix);
         }
-        let _ = container::decode_index(&params, generation, &tail);
+        let _ = container::decode_index(&params, generation, &[], &tail);
+        let in_packs = ContainerParams {
+            layout: vault::Layout::Packs { hide_used: true },
+            ..params
+        };
+        for n_packs in [0u32, count] {
+            let mut ix = b"PXCI\x04".to_vec();
+            ix.extend_from_slice(&in_packs.vault_id);
+            ix.extend_from_slice(&generation.to_le_bytes());
+            ix.extend_from_slice(&count.to_le_bytes());
+            ix.extend_from_slice(&n_packs.to_le_bytes());
+            ix.extend_from_slice(&count.to_le_bytes());
+            ix.extend_from_slice(&tail);
+            let _ = container::decode_index(&in_packs, generation, &[], &ix);
+        }
         let _ = Tags::decode_plain(&tail);
     }
 
@@ -1236,10 +1432,11 @@ proptest! {
         renamed in secret_name(),
         tag in secret_name(),
         payload_secret in secret_name(),
+        in_packs in any::<bool>(),
     ) {
         let scratch = Scratch::new();
         let dir = scratch.vault();
-        let (_h, _k, lock, mut c) = create(&dir, alg);
+        let (lock, mut c) = create_any(&dir, alg, in_packs);
         c.mkdir(&lock, &folder).unwrap();
         let mut ids = Vec::new();
         for (i, name) in names.iter().enumerate() {
@@ -1252,7 +1449,10 @@ proptest! {
         c.delete(&lock, &ids[1]).unwrap();
         let _ = c.compact(&lock).unwrap();
         drop(c);
-        rekey_with_held_options(&lock, &dir, PW, &RekeyOptions::default(), &mut Quiet).unwrap();
+        if !in_packs {
+            rekey_with_held_options(&lock, &dir, PW, &RekeyOptions::default(), &mut Quiet)
+                .unwrap();
+        }
         // Release the exclusive OS lock on `vault.pxh` before reading every
         // file in the folder (required on Windows where byte-range locks are
         // mandatory).
@@ -1623,5 +1823,298 @@ proptest! {
         let unlocked_rekeyed =
             vault::unlock_with_keyfile(&rekeyed.new_header, PW, Some(&kf1)).unwrap();
         prop_assert_eq!(unlocked_rekeyed.master(), rekeyed.new.master());
+    }
+}
+
+// ---- Law 16: merging ---------------------------------------------------------
+
+/// One device with its own copy of the vault.
+struct Device {
+    dir: PathBuf,
+    lock: store::VaultLock,
+    c: Container,
+}
+
+#[derive(Debug, Clone)]
+enum Change {
+    Add(Index),
+    Edit(Index),
+    Rename(Index, Index),
+    Tag(Index, bool),
+    Delete(Index),
+    /// Take in the copy of another device, perhaps with a crash.
+    Merge(Index, Option<CrashAt>),
+}
+
+fn change() -> impl Strategy<Value = Change> {
+    let i = any::<Index>;
+    let crash = prop_oneof![
+        4 => Just(None),
+        1 => Just(Some(CrashAt::BeforeSuperblock)),
+        1 => Just(Some(CrashAt::SuperblockNotConfirmed)),
+    ];
+    prop_oneof![
+        3 => i().prop_map(Change::Add),
+        4 => i().prop_map(Change::Edit),
+        2 => (i(), i()).prop_map(|(a, b)| Change::Rename(a, b)),
+        1 => (i(), any::<bool>()).prop_map(|(a, on)| Change::Tag(a, on)),
+        2 => i().prop_map(Change::Delete),
+        4 => (i(), crash).prop_map(|(a, crash)| Change::Merge(a, crash)),
+    ]
+}
+
+impl Device {
+    fn open(dir: PathBuf) -> Device {
+        let (lock, _) = store::open_exclusive(&dir).unwrap();
+        let c = reopen(&dir, PW, &lock).unwrap();
+        Device { dir, lock, c }
+    }
+
+    /// Everything a user can see: name, content and tags.
+    fn files(&self) -> BTreeSet<(String, Vec<u8>, Vec<String>)> {
+        let entries = self.c.list().into_iter();
+        entries
+            .map(|e| {
+                let content = self.c.read(&e.id).unwrap().to_vec();
+                (e.name.clone(), content, self.c.tags().get(&e.id).to_vec())
+            })
+            .collect()
+    }
+
+    fn contents(&self) -> BTreeSet<Vec<u8>> {
+        self.files().into_iter().map(|(_, data, _)| data).collect()
+    }
+
+    fn merge(&mut self, other: &Path, crash: Option<CrashAt>) -> Result<(), ContainerError> {
+        let header = store::read_header(other)?;
+        let other = OtherCopy::open_vault(other, vault::unlock(&header, PW)?)?;
+        self.c.merge_crashing(&self.lock, &other, crash)
+    }
+}
+
+/// A name that is free on the device, one of a few so that devices clash.
+fn free_name(c: &Container, i: &Index) -> Option<String> {
+    let names = ["a.txt", "b.txt", "dir/a.txt", "dir/b.txt", "x", "x/y"];
+    let is_free = |name: &&str| {
+        c.list().iter().all(|e| {
+            e.name != **name
+                && !e.name.starts_with(&format!("{name}/"))
+                && !name.starts_with(&format!("{}/", e.name))
+        })
+    };
+    let free: Vec<&str> = names.into_iter().filter(is_free).collect();
+    (!free.is_empty()).then(|| i.get(&free).to_string())
+}
+
+proptest! {
+    #![proptest_config(config(24))]
+
+    /// Law 16: devices change their own copy of a vault and merge in any
+    /// order, with crashes. In the end they all have the same files: every
+    /// version that nobody replaced or deleted, and no other.
+    #[test]
+    fn law16_merging_loses_nothing_and_revives_nothing(
+        alg in algorithm(),
+        n_devices in 2usize..4,
+        changes in proptest::collection::vec((any::<Index>(), change()), 1..24),
+        in_packs in any::<bool>(),
+    ) {
+        let scratch = Scratch::new();
+        let first = scratch.0.join("0");
+        drop(create_any(&first, alg, in_packs));
+        let files = all_file_bytes(&first);
+        let mut devices = Vec::new();
+        for n in 0..n_devices {
+            let dir = scratch.0.join(n.to_string());
+            if n > 0 {
+                for (path, bytes) in &files {
+                    let path = dir.join(path.strip_prefix(&first).unwrap());
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, bytes).unwrap();
+                }
+            }
+            devices.push(Device::open(dir));
+            devices[n].c.set_auto_grow(true);
+        }
+
+        let mut written = BTreeSet::new();
+        let mut replaced = BTreeSet::new();
+        // The second version of a conflict once the first one was deleted.
+        // It counts as saved again then, so it may come back once.
+        let mut settled = BTreeSet::new();
+        for (n, (device, change)) in changes.iter().enumerate() {
+            let k = device.index(n_devices);
+            let dirs: Vec<PathBuf> = devices.iter().map(|d| d.dir.clone()).collect();
+            let Device { c, lock, .. } = &mut devices[k];
+            let ids: Vec<_> = c.list().iter().map(|e| e.id).collect();
+            let picked = |i: &Index| (!ids.is_empty()).then(|| *i.get(&ids));
+            // Each version is one of a kind, and larger than a page.
+            let version = format!("version {n} ").repeat(100).into_bytes();
+            match change {
+                Change::Add(name) => {
+                    if let Some(name) = free_name(c, name) {
+                        c.add(lock, &name, &version).unwrap();
+                        written.insert(version);
+                    }
+                }
+                Change::Edit(i) => {
+                    if let Some(id) = picked(i) {
+                        replaced.insert(c.read(&id).unwrap().to_vec());
+                        c.replace_content(lock, &id, &version).unwrap();
+                        written.insert(version);
+                    }
+                }
+                Change::Rename(i, name) => {
+                    if let (Some(id), Some(name)) = (picked(i), free_name(c, name)) {
+                        c.rename(lock, &id, &name).unwrap();
+                    }
+                }
+                Change::Tag(i, on) => {
+                    if let Some(id) = picked(i) {
+                        c.update_tags(lock, |t: &mut Tags| {
+                            if *on { t.add(&[id], "tag") } else { t.remove(&[id], "tag") }
+                        })
+                        .unwrap();
+                    }
+                }
+                Change::Delete(i) => {
+                    if let Some(id) = picked(i) {
+                        replaced.insert(c.read(&id).unwrap().to_vec());
+                        let before = c.content_stamps_for_test();
+                        c.delete(lock, &id).unwrap();
+                        for (id, stamp) in c.content_stamps_for_test() {
+                            if before[&id] != stamp {
+                                settled.insert(c.read(&id).unwrap().to_vec());
+                            }
+                        }
+                    }
+                }
+                Change::Merge(i, crash) => {
+                    let other = &dirs[i.index(n_devices)];
+                    let before = devices[k].files();
+                    let result = devices[k].merge(other, *crash);
+                    match (&result, crash) {
+                        (Ok(()), _) => continue,
+                        (Err(ContainerError::SimulatedCrash), Some(at)) => {
+                            let crashed = devices.remove(k);
+                            let dir = crashed.dir.clone();
+                            drop(crashed);
+                            devices.insert(k, Device::open(dir));
+                            devices[k].c.set_auto_grow(true);
+                            if *at == CrashAt::BeforeSuperblock {
+                                prop_assert_eq!(devices[k].files(), before);
+                            }
+                        }
+                        _ => prop_assert!(false, "{result:?}"),
+                    }
+                }
+            }
+        }
+
+        // Twice around, and everyone has heard of everything. Once more, and
+        // they agree on the names of files that had the same one.
+        for _ in 0..3 {
+            for k in 0..n_devices {
+                let other = devices[(k + 1) % n_devices].dir.clone();
+                devices[k].merge(&other, None).unwrap();
+            }
+        }
+        let alive: BTreeSet<Vec<u8>> = written.difference(&replaced).cloned().collect();
+        for d in &devices {
+            let contents = d.contents();
+            prop_assert!(alive.is_subset(&contents), "a version got lost");
+            let mut back = contents.difference(&alive);
+            prop_assert!(back.all(|v| settled.contains(v)), "a version came back");
+            prop_assert_eq!(d.files(), devices[0].files());
+        }
+    }
+}
+
+// ---- Law 17: a pack vault that is still being synced ---------------------------
+
+proptest! {
+    #![proptest_config(config(24))]
+
+    /// Law 17: with whatever files a sync app has brought so far, a pack
+    /// vault opens at a state that was saved, and each file in it reads back
+    /// as it was or says that it is not here. Or it does not open at all. Once
+    /// everything has arrived, it is what was saved last.
+    #[test]
+    fn law17_a_partly_synced_vault_opens_at_a_saved_state_or_not_at_all(
+        seed in any::<u64>(),
+        hide_used in any::<bool>(),
+        steps in 1usize..7,
+    ) {
+        let scratch = Scratch::new();
+        let mut world = World::new(scratch.vault(), hide_used, seed);
+        for _ in 0..steps {
+            world.step();
+        }
+        let all = on_disk(&scratch.vault());
+        let was_saved = |found: &Files| {
+            world.saved.iter().any(|state| {
+                state.len() == found.len()
+                    && state.iter().zip(found).all(|((name, want), (found, got))| {
+                        name == found
+                            && want.2 == got.2
+                            && got.0.as_ref().is_none_or(|data| want.0.as_ref() == Some(data))
+                            && got.1.as_ref().is_none_or(|thumb| want.1.as_ref() == Some(thumb))
+                    })
+            })
+        };
+        for round in 0..8 {
+            let dir = scratch.0.join(format!("part {round}"));
+            let keep = 1 + world.dice.roll(9);
+            for (name, bytes) in &all {
+                if name != HEADER_FILE && world.dice.roll(10) >= keep {
+                    continue;
+                }
+                // Some are not written to their end yet.
+                let is_whole = name == HEADER_FILE || world.dice.roll(10) > 0;
+                let len = if is_whole { bytes.len() } else { world.dice.roll(bytes.len()) };
+                put(&dir, name, &bytes[..len]);
+            }
+            match Vault::try_open(&dir) {
+                Ok(vault) => {
+                    let found = vault.files();
+                    prop_assert!(was_saved(&found));
+                    let sync = vault.c.sync_state().unwrap().unwrap();
+                    for e in vault.c.list() {
+                        // A pack that is not complete may have what is read.
+                        prop_assert!(found[&e.name].0.is_some() || sync.missing.contains(&e.id));
+                    }
+                }
+                Err(ContainerError::NotSynced) => {}
+                Err(e) => prop_assert!(false, "{}", e),
+            }
+            for (name, bytes) in &all {
+                put(&dir, name, bytes);
+            }
+            let vault = Vault::try_open(&dir).unwrap();
+            prop_assert!(vault.files() == world.want);
+            prop_assert!(vault.c.sync_state().unwrap().unwrap().is_complete());
+        }
+    }
+}
+
+// ---- Law 18: cleaning up a pack vault --------------------------------------------
+
+proptest! {
+    #![proptest_config(config(24))]
+
+    /// Law 18: three devices change a pack vault, get each other's files in
+    /// any order, merge, clean up and compact, with weeks in between and some
+    /// with a wrong clock. In the end they all have every version that nobody
+    /// replaced or deleted, with its data, and no other.
+    #[test]
+    fn law18_cleaning_up_deletes_nothing_that_is_needed(
+        seed in any::<u64>(),
+        steps in 1usize..=30,
+    ) {
+        let mut fleet = Fleet::new(seed);
+        for _ in 0..steps {
+            fleet.step();
+        }
+        fleet.finish();
     }
 }

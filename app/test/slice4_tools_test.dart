@@ -134,7 +134,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(backend.growCalls, 1);
 
-      await tester.ensureVisible(find.text('Run integrity check'));
+      await tester.scrollUntilVisible(
+        find.text('Run integrity check'),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.text('Run integrity check'));
       await tester.pumpAndSettle();

@@ -21,6 +21,11 @@
 //!    the original once more through the handle it then overwrites),
 //!    symlinks, non-regular files and files with other hard links.
 //!
+//! Before each original goes (Android: once, before the one request), the
+//! `vault.pxc` on the disk must still be the version the imports went into.
+//! If a sync app has replaced it, the vault that is really there may not
+//! have the file, so the original is kept.
+//!
 //! Only files from the import list are ever touched: the list Rust built
 //! from the picker / drop / folder walk, never anything the page sends.
 //!
@@ -105,6 +110,8 @@ pub trait Hooks {
 
 /// A file that was imported and verified, and may be wiped.
 pub struct Candidate {
+    /// Its entry in the vault.
+    pub id: EntryId,
     pub item: ImportItem,
     /// What the original looked like when it was opened for the import.
     pub stamp: FileStamp,
@@ -177,12 +184,13 @@ pub fn import_into_session(
         }
         let labels = FileLabels::new(n, items.len(), &item.name);
         match import_one(session, item, &labels, base, total, after, hooks) {
-            Ok((_id, checked)) => {
+            Ok((id, checked)) => {
                 out.added += 1;
                 #[cfg(test)]
-                hooks.added(&_id);
+                hooks.added(&id);
                 if let Some((stamp, hash)) = checked {
                     out.candidates.push(Candidate {
+                        id,
                         item: item.clone(),
                         stamp,
                         hash,
@@ -320,7 +328,7 @@ fn flush_keep_chunk(
             BatchAddStatus::OpenFailed(_) | BatchAddStatus::Failed(_) if cancelled => {}
             BatchAddStatus::OpenFailed(msg) => out.errors.push(msg),
             BatchAddStatus::Failed(err) => {
-                let app_err = AppError::of(err);
+                let app_err = session.container_error(err);
                 if app_err.growth.is_some() {
                     growth.get_or_insert((
                         format!("{}: {app_err}", chunk[i].item.name),
@@ -345,7 +353,7 @@ fn flush_keep_chunk(
         return true;
     }
     if let Some(e) = outcome.error {
-        let e = AppError::of(e);
+        let e = session.container_error(e);
         // Where the batch stopped: everything from there on is not imported.
         let at = first_not_run.unwrap_or(chunk.len().saturating_sub(1));
         if e.growth.is_some() {
@@ -607,6 +615,7 @@ fn inside_vault(dir: &Path, source: &Path) -> bool {
 /// is wiped at all (the user stopped the operation; deleting part of
 /// their originals would be a surprise).
 pub fn wipe_originals(
+    session: &Session,
     candidates: &[Candidate],
     roots: &[PathBuf],
     items_total: usize,
@@ -648,6 +657,15 @@ pub fn wipe_originals(
             report.reasons.push(format!(
                 "{} kept: cancelled before {they} deleted",
                 count_files(left, "file")
+            ));
+            break;
+        }
+        if let Err(e) = session.check_saved(&candidate.id) {
+            let left = candidates.len() - n;
+            report.reasons.push(format!(
+                "{} kept. {}",
+                count_files(left, "file"),
+                not_safe_to_delete(e).message
             ));
             break;
         }
@@ -726,6 +744,7 @@ pub trait Originals {
 /// `items_total` = how many files the user chose. `import_cancelled`:
 /// Cancel during the import means NOTHING is deleted.
 pub fn delete_originals(
+    session: &Session,
     candidates: &[Candidate],
     items_total: usize,
     import_cancelled: bool,
@@ -759,7 +778,7 @@ pub fn delete_originals(
     let total = candidates.iter().map(|c| c.stamp.len).sum::<u64>().max(1);
     let mut done = 0u64;
     // 1. Check every original; only the unchanged ones are deleted.
-    let mut checked: Vec<&ImportItem> = Vec::new();
+    let mut checked: Vec<(&EntryId, &ImportItem)> = Vec::new();
     for (n, candidate) in candidates.iter().enumerate() {
         let item = &candidate.item;
         if hooks.stopped() {
@@ -787,7 +806,7 @@ pub fn delete_originals(
             Ok(hashing.finish() == (candidate.stamp.len, candidate.hash))
         });
         match same {
-            Ok(true) => checked.push(item),
+            Ok(true) => checked.push((&candidate.id, item)),
             Ok(false) => keep(&mut report, item, AppError::kind(Problem::OriginalChanged)),
             Err(e) => keep(&mut report, item, e),
         }
@@ -795,6 +814,16 @@ pub fn delete_originals(
         hooks.wiping(&label, done, total);
     }
     // 2. One request for all of them (one system prompt for a gallery).
+    let saved = checked
+        .iter()
+        .try_for_each(|(id, _)| session.check_saved(id));
+    let mut checked: Vec<&ImportItem> = checked.into_iter().map(|(_, item)| item).collect();
+    if let Err(e) = saved {
+        let e = not_safe_to_delete(e);
+        for item in checked.drain(..) {
+            keep(&mut report, item, e.clone());
+        }
+    }
     if !checked.is_empty() {
         hooks.wiping("Deleting originals…", total, total);
         let mut results = originals.delete_all(&checked).into_iter();
@@ -813,6 +842,24 @@ pub fn delete_originals(
     }
     report.kept = items_total - report.deleted;
     report
+}
+
+/// Why the originals stay when the vault's files could not be confirmed.
+fn not_safe_to_delete(e: AppError) -> AppError {
+    let what = if e.code == Problem::VaultFileReplaced.code() {
+        "replaced the vault's file"
+    } else if e.code == Problem::NotSynced.code() {
+        "removed a file of the vault"
+    } else {
+        return e;
+    };
+    AppError::with(
+        Problem::VaultFileReplaced,
+        format!(
+            "Another program {what}, so the import may not be in the vault. The original was not \
+             deleted."
+        ),
+    )
 }
 
 /// "1 file" / "3 files" (or "1 imported file" / "2 imported files") for the

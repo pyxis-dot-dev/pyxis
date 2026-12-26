@@ -155,6 +155,13 @@ class PyxisAppController extends ChangeNotifier {
   ProgressState? _lastClearedProgress;
   static const int _staleProgressWindowMs = 150;
   int sharedWaitingCount = 0;
+
+  /// Another program (a sync app) replaced the open vault's files. Nothing
+  /// more can be saved until the vault is locked and unlocked again.
+  bool vaultReplaced = false;
+
+  /// Where [keepOpenVersion] copied the version that is open here.
+  String? keptVersionPath;
   bool busy = false;
   bool dropOverlayVisible = false;
   bool dropAccepted = false;
@@ -383,6 +390,17 @@ class PyxisAppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Any file may have other contents now: loads the pictures and the file
+  /// list again, and stops the music.
+  Future<void> reloadAfterMerge() async {
+    await audio.stop();
+    mediaCache.clearOnLock();
+    for (final entry in entryList?.entries ?? const <FfiEntryInfo>[]) {
+      _thumbVersions[entry.id] = (_thumbVersions[entry.id] ?? 0) + 1;
+    }
+    await refreshVault();
+  }
+
   void clearError() {
     if (error != null) {
       error = null;
@@ -547,7 +565,31 @@ class PyxisAppController extends ChangeNotifier {
         sharedWaitingCount = count.toInt();
         notifyListeners();
       },
+      vaultFileReplaced: () {
+        // A late one, sent while the vault was being locked, is not about
+        // the vault that is opened next.
+        if (vaultReplaced || screen != AppScreen.vault) return;
+        vaultReplaced = true;
+        notifyListeners();
+      },
     );
+  }
+
+  /// Keeps the version of the vault that is open here as a new vault, after
+  /// another program replaced the vault's files.
+  Future<void> keepOpenVersion({bool choosePlace = false}) async {
+    clearError();
+    _setBusy(true);
+    try {
+      final path = await backend.saveOpenVersion(choosePlace: choosePlace);
+      if (path != null && vaultReplaced) keptVersionPath = path;
+    } catch (e) {
+      // Locked meanwhile: the start screen has nothing to say about it.
+      if (vaultReplaced) error = PyxisUiError.from(e);
+    } finally {
+      progress = null;
+      _setBusy(false);
+    }
   }
 
   // ---- Start screen & vault selection ------------------------------------
@@ -1117,6 +1159,8 @@ class PyxisAppController extends ChangeNotifier {
         entryList = null;
         error = null;
         sharedWaitingCount = 0;
+        vaultReplaced = false;
+        keptVersionPath = null;
         dropOverlayVisible = false;
         _thumbVersions.clear();
         notifyListeners();
@@ -1274,6 +1318,8 @@ class PyxisAppController extends ChangeNotifier {
       vaultInfo = null;
       entryList = null;
       sharedWaitingCount = 0;
+      vaultReplaced = false;
+      keptVersionPath = null;
       dropOverlayVisible = false;
       _thumbVersions.clear();
       if (newExposedUuid != null) {
@@ -1441,23 +1487,38 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
+  /// With [synced] it is made for a synced folder. With [hideUsed] it is then
+  /// padded, and with [large] it can have 4 TiB instead of 1.
   Future<bool> createVault({
     required String password,
     String? algorithm,
     String? strength,
     int? pageSize,
     int? pageCount,
+    bool synced = false,
+    bool hideUsed = true,
+    bool large = false,
   }) async {
     clearError();
     _setBusy(true);
     try {
-      await backend.createVault(
-        password: password,
-        algorithm: algorithm,
-        strength: strength,
-        pageSize: pageSize,
-        pageCount: pageCount,
-      );
+      if (synced) {
+        await backend.createSyncedVault(
+          password: password,
+          algorithm: algorithm,
+          strength: strength,
+          hideUsed: hideUsed,
+          large: large,
+        );
+      } else {
+        await backend.createVault(
+          password: password,
+          algorithm: algorithm,
+          strength: strength,
+          pageSize: pageSize,
+          pageCount: pageCount,
+        );
+      }
       await _enterUnlockedVault();
       return true;
     } catch (e) {
@@ -1509,6 +1570,8 @@ class PyxisAppController extends ChangeNotifier {
 
   Future<void> _enterUnlockedVault() async {
     pendingKeyfileName = null;
+    vaultReplaced = false;
+    keptVersionPath = null;
     settings = backend.getSettings();
     _syncThemeFromSettings();
     autoLock.configure(
@@ -1581,6 +1644,8 @@ class PyxisAppController extends ChangeNotifier {
     error = null;
     clearProgress();
     sharedWaitingCount = 0;
+    vaultReplaced = false;
+    keptVersionPath = null;
     dropOverlayVisible = false;
     _thumbVersions.clear();
     settings = backend.getSettings();

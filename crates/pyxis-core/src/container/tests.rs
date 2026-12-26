@@ -1318,7 +1318,7 @@ fn delete_drops_the_tags_of_the_removed_entry_from_the_stored_index() {
         .unwrap();
     c.delete(&lock, &photo).unwrap();
     let pages = c.index_pages.clone();
-    let blob = c.read_index_blob(&pages).unwrap();
+    let blob = c.pages().index_blob(&pages).unwrap();
     let has = |needle: &[u8]| blob.windows(needle.len()).any(|w| w == needle);
     assert!(
         !has(b"secret-trip"),
@@ -1583,7 +1583,7 @@ fn v3_blob_with_extras(
     body.extend_from_slice(&(c.index.entries.len() as u32).to_le_bytes());
     for e in &c.index.entries {
         let mut rec = Vec::new();
-        encode_entry_fixed(e, &mut rec).unwrap();
+        encode_entry_fixed(e, PageLists::Pages, &mut rec).unwrap();
         if let Some((k, v)) = entry_extra {
             tlv(&mut rec, k, v);
         }
@@ -1613,12 +1613,14 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     let (params, generation) = (c.params.clone(), c.generation);
 
     // What we write is exactly the plain layout (no extras).
-    let ours = encode_index(&params, generation, &c.index.entries, &c.index.tags).unwrap();
+    let mut ours = c.index.moved(&c.params, c.index.entries.clone()).unwrap();
+    ours.stamps_section = None;
+    let ours = encode_index(&params, generation, &ours).unwrap();
     assert_eq!(ours, v3_blob_with_extras(&c, None, None));
 
     // Unknown optional fields and sections (from a newer Pyxis) are skipped.
     let blob = v3_blob_with_extras(&c, Some((0x0042, b"future")), Some((0x0077, b"x")));
-    let decoded = decode_index(&params, generation, &blob).unwrap();
+    let decoded = decode_index(&params, generation, &[], &blob).unwrap();
     assert_eq!(decoded.entries.len(), 2);
     for (a, b) in decoded.entries.iter().zip(&c.index.entries) {
         assert_eq!((a.id, &a.name, a.size), (b.id, &b.name, b.size));
@@ -1632,7 +1634,7 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     ] {
         let blob = v3_blob_with_extras(&c, entry, section);
         assert!(matches!(
-            decode_index(&params, generation, &blob),
+            decode_index(&params, generation, &[], &blob),
             Err(ContainerError::UnsupportedFormat("index"))
         ));
     }
@@ -1641,12 +1643,12 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     let mut blob = ours.clone();
     blob[4] = INDEX_VERSION + 1;
     assert!(matches!(
-        decode_index(&params, generation, &blob),
+        decode_index(&params, generation, &[], &blob),
         Err(ContainerError::UnsupportedFormat("index"))
     ));
     blob[4] = 0;
     assert!(matches!(
-        decode_index(&params, generation, &blob),
+        decode_index(&params, generation, &[], &blob),
         Err(ContainerError::Damaged(_))
     ));
 
@@ -1655,7 +1657,7 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     let rec_len_at = 4 + 1 + 16 + 8 + 4;
     blob[rec_len_at..rec_len_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
-        decode_index(&params, generation, &blob),
+        decode_index(&params, generation, &[], &blob),
         Err(ContainerError::Damaged(_))
     ));
 }
@@ -2159,8 +2161,9 @@ fn available_disk_bytes_and_pre_grow_disk_space_check() {
         // 1 extra byte succeeds if there is space.
         assert!(super::grow::check_disk_space(&dir, 1).is_ok());
 
-        // Asking for more than available must refuse with NoDiskSpace.
-        let too_much = avail.saturating_add(1);
+        // Asking for more than available must refuse with NoDiskSpace. Other
+        // tests free some space meanwhile, but never this much.
+        let too_much = avail.saturating_add(1 << 40);
         let err = super::grow::check_disk_space(&dir, too_much).unwrap_err();
         assert!(matches!(err, ContainerError::NoDiskSpace), "{err:?}");
         assert!(
@@ -2573,7 +2576,7 @@ fn batch_plan_conflicts_and_apply_keep_lookup_in_sync() {
 }
 
 #[test]
-fn encoded_index_byte_len_matches_encode_index() {
+fn index_size_matches_encode_index() {
     let s = Scratch::new();
     let dir = s.vault();
     let (_h, _k, lock, mut c) = create_at(&dir, Algorithm::XChaCha20Poly1305, 64);
@@ -2595,10 +2598,13 @@ fn encoded_index_byte_len_matches_encode_index() {
     })
     .unwrap();
 
-    let tags_len = c.index.tags.encode_plain().unwrap().len();
-    let est = encoded_index_byte_len(&c.index.entries, tags_len).unwrap();
-    let encoded = encode_index(&c.params, c.generation(), &c.index.entries, &c.index.tags).unwrap();
-    assert_eq!(est, encoded.len());
+    let mut index = c.index.moved(&c.params, c.index.entries.clone()).unwrap();
+    for _ in 0..2 {
+        let size = IndexSize::of(&index).unwrap();
+        let encoded = encode_index(&c.params, c.generation(), &index).unwrap();
+        assert_eq!(size.plain + size.stamps.unwrap_or(0), encoded.len());
+        index.stamps_section = None;
+    }
 }
 
 #[test]
@@ -2902,7 +2908,7 @@ fn stream_round_trips_every_boundary_size() {
         assert!(!c.has_open_streams());
         assert_unique_randoms(c.written_randoms());
         drop(c);
-        let c = reopen(&dir, &header, &lock);
+        let mut c = reopen(&dir, &header, &lock);
         for (id, data) in &ids {
             assert_eq!(*c.read(id).unwrap(), *data);
         }
@@ -2959,7 +2965,7 @@ fn open_stream_pages_are_saved_as_free_so_a_crash_frees_them() {
         assert_eq!(*c.read(&other).unwrap(), b"hello");
         // Crash / lock: the container goes away with the stream open.
         drop(c);
-        let c = reopen(&dir, &header, &lock);
+        let mut c = reopen(&dir, &header, &lock);
         assert!(!c.has_open_streams());
         let names: Vec<String> = c.list().into_iter().map(|e| e.name).collect();
         assert!(names.contains(&"other.txt".to_string()));
@@ -3129,4 +3135,28 @@ fn stream_grows_the_container_when_allowed() {
     drop(c);
     let c = reopen(&dir, &header, &lock);
     assert_eq!(*c.read(&id).unwrap(), data);
+}
+
+/// A compaction retires pages behind the new end. They are gone with the end
+/// of the file, so a grow right after it may use their numbers again. While
+/// they stayed pinned, that grow could find no page for its index ("full").
+#[test]
+fn a_compaction_keeps_no_page_behind_the_new_end() {
+    let s = Scratch::new();
+    let dir = s.vault();
+    let (_h, _k, lock, mut c) = create_at(&dir, Algorithm::XChaCha20Poly1305, 64);
+    let mut ids: Vec<_> = (0..14)
+        .map(|i| c.add(&lock, &format!("{i}"), &[i as u8; 10]).unwrap())
+        .collect();
+    // Two of the files left must move from pages 8 and 9.
+    ids.sort_by_key(|id| !(8..10).contains(&c.data_pages(id)[0]));
+    for id in ids.split_off(5) {
+        c.delete(&lock, &id).unwrap();
+    }
+    assert!(ids[..2].iter().all(|id| c.data_pages(id)[0] >= 8));
+    c.compact(&lock).unwrap().unwrap();
+    assert_eq!(c.page_count(), 8);
+    assert!(c.pinned.iter().all(|&p| p < 8), "{:?}", c.pinned);
+    c.grow(&lock).unwrap();
+    assert!(ids.iter().all(|id| c.read(id).unwrap().len() == 10));
 }

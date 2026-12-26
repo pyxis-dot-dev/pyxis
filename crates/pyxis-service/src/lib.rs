@@ -7,7 +7,7 @@
 //! keys never leave Rust memory: they live inside [`Session`] behind
 //! `Zeroizing` buffers and are wiped on Lock or drop.
 
-use pyxis_core::container::Container;
+use pyxis_core::container::{Container, ContainerError, PACKS_DIR};
 use pyxis_core::problem::Problem;
 use pyxis_core::store::{self, HEADER_FILE};
 use pyxis_core::tags::{self, Tags};
@@ -36,6 +36,7 @@ pub mod import;
 pub mod importer;
 pub mod loopback;
 pub mod media;
+pub mod merge;
 pub mod panel;
 pub mod pdf;
 pub mod picker;
@@ -44,9 +45,11 @@ pub mod providers;
 pub mod quick;
 pub mod readonly_unlock;
 pub mod relocate;
+mod replaced;
 pub mod security;
 pub mod share;
 pub mod strength;
+pub mod synced;
 pub mod tagcmds;
 pub mod text;
 pub mod tree;
@@ -121,6 +124,13 @@ pub struct Session {
     /// (kept strictly in RAM so password changes / rekey / recovery-key setup
     /// work seamlessly while unlocked; wiped on Lock / drop).
     pub(crate) keyfile_digest: Mutex<Option<Zeroizing<[u8; 32]>>>,
+    /// Told when another program replaced this vault's files (replaced.rs).
+    pub(crate) events: Mutex<Option<Arc<dyn EventSink>>>,
+    /// Another copy of the vault that is being merged (merge.rs).
+    pub(crate) merge: Mutex<merge::MergeState>,
+    /// Files of which both versions were kept when this session started
+    /// (synced.rs).
+    pub(crate) both_kept: Vec<(vault::EntryId, vault::EntryId)>,
 }
 
 impl Session {
@@ -157,6 +167,9 @@ impl Session {
             active_pdf: Mutex::new(None),
             active_disc: Mutex::new(None),
             keyfile_digest: Mutex::new(keyfile_digest),
+            events: Mutex::new(None),
+            merge: Mutex::default(),
+            both_kept: Vec::new(),
             dir,
             key: Mutex::new(Some(key)),
         }
@@ -257,6 +270,11 @@ impl Session {
         }
     }
 
+    /// The bytes of vault.pxh that go with the container open here.
+    pub(crate) fn header_bytes(&self) -> Vec<u8> {
+        guard(&self.header).clone()
+    }
+
     /// We changed vault.pxh ourselves (change password): remember the new bytes.
     pub fn header_rewritten(&self, bytes: Vec<u8>) {
         *guard(&self.header) = bytes;
@@ -316,6 +334,7 @@ impl Session {
             pdf.cancel_and_drain();
         }
         drop(guard(&self.active_disc).take());
+        *guard(&self.merge) = merge::MergeState::default();
         *guard(&self.keyfile_digest) = None;
     }
 }
@@ -363,7 +382,7 @@ pub struct AppService {
     pub watchdog: Arc<watchdog::Watchdog>,
     /// Staged keyfile display name + SHA-256 digest (memory only; cleared on
     /// unlock, create, lock, cancel, or folder switch).
-    pub(crate) pending_keyfile: Mutex<Option<(String, Zeroizing<[u8; 32]>)>>,
+    pub(crate) pending_keyfile: Mutex<Option<security::Keyfile>>,
     /// pyxisOS: a key checked against a read-only vault, waiting for its
     /// writable exposure (readonly_unlock.rs). Dropped on lock and new folder.
     pub(crate) verified: Mutex<Option<readonly_unlock::VerifiedKey>>,
@@ -909,6 +928,13 @@ pub fn vault_dir_of_header(file: &Path) -> Result<PathBuf, AppError> {
         .ok_or_else(|| AppError::kind(Problem::NotAVault))?
         .to_path_buf();
     if !dir.join(store::CONTAINER_FILE).is_file() {
+        // A vault for a synced folder has packs instead.
+        let has_packs = dir.join(PACKS_DIR).is_dir();
+        match store::read_header(&dir) {
+            Ok(header) if synced::is_synced(&header) => return Ok(dir),
+            Err(e) if has_packs => return Err(AppError::of(e)),
+            _ => {}
+        }
         return Err(AppError::with(
             Problem::NotAVault,
             format!(
@@ -998,13 +1024,28 @@ pub fn schedule_image_thumb_persist(session: Arc<Session>) {
         });
 }
 
+/// What every new vault needs.
+pub(crate) struct NewVault<'a> {
+    dir: &'a Path,
+    password: &'a [u8],
+    keyfile_digest: Option<&'a [u8; 32]>,
+    algorithm: Algorithm,
+    kdf: pyxis_core::KdfParams,
+}
+
+pub(crate) type CreatedVault = (vault::Header, VaultKey, store::VaultLock, Container);
+
 fn session_from_key(
     dir: PathBuf,
     key: VaultKey,
     lock: store::VaultLock,
 ) -> Result<Session, AppError> {
-    let container = Container::open(&dir, key.duplicate(), &lock).map_err(AppError::of)?;
-    Ok(Session::new(dir, key, lock, container))
+    let mut container = Container::open(&dir, key.duplicate(), &lock).map_err(AppError::of)?;
+    let both_kept = synced::catch_up(&mut container, &lock)?;
+    Ok(Session {
+        both_kept,
+        ..Session::new(dir, key, lock, container)
+    })
 }
 
 fn confirm_video_entry(session: &Session, id: &vault::EntryId) -> Result<(), AppError> {
@@ -1078,7 +1119,12 @@ impl AppService {
         let _hold = rw_read(&self.session_ops);
         self.ensure_not_rekeying()?;
         self.with_session(|session| {
-            session.check_on_disk()?;
+            if let Err(e) = session.check_on_disk() {
+                // A sync app replaces both files. If vault.pxc went too, the
+                // version open here is no longer on the disk: offer to keep it.
+                let _ = session.check_container_file();
+                return Err(e);
+            }
             f(session)
         })
     }
@@ -1105,7 +1151,7 @@ impl AppService {
         }
     }
 
-    fn apply_container_grow_from_settings(&self, session: &Session) {
+    pub(crate) fn apply_container_grow_from_settings(&self, session: &Session) {
         let auto = guard(&self.settings).container_grow == config::ContainerGrow::Auto;
         session.set_auto_grow(auto);
     }
@@ -1116,9 +1162,15 @@ impl AppService {
         }
     }
 
-    fn install_session(&self, session: Session, drain: DrainOps) {
-        self.apply_container_grow_from_settings(&session);
+    /// What the app sets on every container it opens.
+    fn configure_container(&self, session: &Session) {
+        self.apply_container_grow_from_settings(session);
         session.set_grow_progress(Some(grow_progress_reporter(self.providers.events.clone())));
+    }
+
+    fn install_session(&self, session: Session, drain: DrainOps) {
+        self.configure_container(&session);
+        *guard(&session.events) = Some(self.providers.events.clone());
         self.end_current_session(drain);
         let _ = self.reset_cancel();
         *guard(&self.session) = Some(Arc::new(session));
@@ -1544,6 +1596,41 @@ impl AppService {
         page_size: Option<u32>,
         page_count: Option<u32>,
     ) -> Result<(), AppError> {
+        let page_size = page_size.unwrap_or(pyxis_core::container::DEFAULT_PAGE_SIZE);
+        let page_count = page_count.unwrap_or(64);
+        self.create_vault_with(password, algorithm, strength, |new, should_stop| {
+            pyxis_core::container::validate_create_params(page_size, page_count)?;
+            let mut last_sent = 0u32;
+            Container::create_with_keyfile(
+                new.dir,
+                new.password,
+                new.keyfile_digest,
+                new.algorithm,
+                new.kdf,
+                page_size,
+                page_count,
+                &mut |done, total| {
+                    if done == total || done.saturating_sub(last_sent) >= 8 {
+                        last_sent = done;
+                        self.emit_progress_items(
+                            format!("Allocating reserved space… {done}/{total}"),
+                            u64::from(done),
+                            u64::from(total),
+                        );
+                    }
+                },
+                should_stop,
+            )
+        })
+    }
+
+    pub(crate) fn create_vault_with(
+        &self,
+        password: Zeroizing<String>,
+        algorithm: Option<String>,
+        strength: Option<String>,
+        create: impl FnOnce(NewVault<'_>, &dyn Fn() -> bool) -> Result<CreatedVault, ContainerError>,
+    ) -> Result<(), AppError> {
         let algorithm = parse_algorithm(algorithm.as_deref())?;
         let strength = strength::parse_strength(strength.as_deref())?;
         Platform::CURRENT.check_new_vault_strength(strength)?;
@@ -1565,37 +1652,17 @@ impl AppService {
             ));
         }
 
-        let page_size = page_size.unwrap_or(pyxis_core::container::DEFAULT_PAGE_SIZE);
-        let page_count = page_count.unwrap_or(64);
-        pyxis_core::container::validate_create_params(page_size, page_count)
-            .map_err(AppError::of)?;
         let pending_kf = guard(&self.pending_keyfile).clone().map(|(_, d)| d);
         let cancel = self.reset_cancel();
-        let mut last_sent = 0u32;
+        let new = NewVault {
+            dir: &dir,
+            password: password.as_bytes(),
+            keyfile_digest: pending_kf.as_deref(),
+            algorithm,
+            kdf: strength.params(),
+        };
         let (_header, key, lock, container) =
-            pyxis_core::container::Container::create_with_keyfile(
-                &dir,
-                password.as_bytes(),
-                pending_kf.as_deref(),
-                algorithm,
-                strength.params(),
-                page_size,
-                page_count,
-                &mut |done, total| {
-                    if done == total || done.saturating_sub(last_sent) >= 8 {
-                        last_sent = done;
-                        self.providers.events.progress(Progress {
-                            label: format!("Allocating reserved space… {done}/{total}"),
-                            done: done as u64,
-                            total: total as u64,
-                            cancellable: true,
-                            unit: ProgressUnit::Items,
-                        });
-                    }
-                },
-                &|| cancel.load(Ordering::SeqCst),
-            )
-            .map_err(AppError::of)?;
+            create(new, &|| cancel.load(Ordering::SeqCst)).map_err(AppError::of)?;
         self.remember_vault(&dir);
         self.clear_pending_keyfile();
         self.install_session(
@@ -1612,6 +1679,7 @@ impl AppService {
         self.check_vault_location(&dir)?;
         self.release_if_already_open(&dir);
         let (lock, header) = store::open_exclusive(&dir).map_err(AppError::of)?;
+        self.check_layout(&header)?;
         if Platform::CURRENT.checks_unlock_memory() {
             platform::check_unlock_memory(
                 header.kdf().map_err(AppError::of)?.mem_kib,
@@ -2268,6 +2336,7 @@ impl AppService {
         let imported = importer::import_into_session(session, &plan.items, after, &mut hooks);
         let report = wipe.then(|| {
             let mut r = importer::wipe_originals(
+                session,
                 &imported.candidates,
                 &plan.roots,
                 plan.items.len(),
@@ -2281,6 +2350,7 @@ impl AppService {
         let deleted = (after == importer::After::Delete).then(|| {
             let mut originals = ServiceOriginals { service: self };
             let mut r = importer::delete_originals(
+                session,
                 &imported.candidates,
                 plan.items.len(),
                 imported.cancelled,

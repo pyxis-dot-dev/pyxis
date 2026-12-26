@@ -156,6 +156,16 @@ abstract class PyxisBackend {
     int? pageSize,
     int? pageCount,
   });
+
+  /// Makes a vault for a synced folder. With [hideUsed] its size does not
+  /// say how much is in it. With [large] it can have 4 TiB instead of 1.
+  Future<void> createSyncedVault({
+    required String password,
+    required bool hideUsed,
+    required bool large,
+    String? algorithm,
+    String? strength,
+  });
   Future<void> unlock(String password);
 
   /// pyxisOS (F9): check the password against the read-only folder picked
@@ -230,6 +240,53 @@ abstract class PyxisBackend {
   Future<FfiCompactionPlan?> containerCompactionPlan();
   Future<FfiCompactionPlan?> compactContainer();
   Future<FfiCheckView> checkContainer();
+
+  /// What a sync app still has to bring to the open vault. Null if it is not
+  /// one for a synced folder.
+  Future<FfiSyncStatus?> syncStatus();
+
+  /// What [cleanUp] would do. Null if there is nothing to gain, or if the
+  /// vault is not one for a synced folder.
+  Future<FfiCleanupDetails?> cleanupDetails();
+
+  /// Makes a vault for a synced folder as small as it can be, now. All devices
+  /// must have synced before. Saved changes that can't be read are only
+  /// deleted with [dropUnread].
+  Future<void> cleanUp({required bool dropUnread});
+
+  /// Copies everything into a new vault at [dest]: for a synced folder, or
+  /// with a single file. The open vault stays as it is, and the new one has
+  /// another master key.
+  Future<void> convertVault({
+    required String dest,
+    required String password,
+    required bool toSynced,
+    required bool hideUsed,
+    required bool large,
+  });
+
+  /// Copies the version open here into a new vault next to this one, or in a
+  /// picked folder. Returns its path, or null if the picker was cancelled.
+  Future<String?> saveOpenVersion({required bool choosePlace});
+
+  /// The copies of the open vault next to it that can be merged.
+  Future<List<FfiMergeCopy>> mergeCopies();
+
+  /// Another vault folder to merge. Null if the picker was cancelled.
+  Future<FfiMergeCopy?> pickMergeFolder();
+
+  /// Lets the user choose the keyfile of the other vault. Returns its name.
+  Future<String?> pickMergeKeyfile();
+
+  /// Opens a copy read-only and says what merging it would do.
+  Future<FfiMergePreview> openMerge(String path, {String? password});
+
+  /// Does what the last [openMerge] said. Unless [grow] is set, it fails with
+  /// `container-needs-growth` if the vault has to grow for it.
+  Future<void> runMerge(FfiMergeDecision decision, {required bool grow});
+
+  /// Lets go of the other copy and its key.
+  Future<void> closeMerge();
   Future<String?> pickRecoverDest();
 
   /// Android: where a recovered vault called [name] goes; [place] is the
@@ -393,6 +450,20 @@ class FfiPyxisBackend implements PyxisBackend {
     pageCount: pageCount,
   );
   @override
+  Future<void> createSyncedVault({
+    required String password,
+    required bool hideUsed,
+    required bool large,
+    String? algorithm,
+    String? strength,
+  }) => _handle.createSyncedVault(
+    password: password,
+    algorithm: algorithm,
+    strength: strength,
+    hideUsed: hideUsed,
+    large: large,
+  );
+  @override
   Future<void> unlock(String password) => _handle.unlock(password: password);
   @override
   Future<void> verifyPasswordReadonly(String password) =>
@@ -548,6 +619,44 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<FfiCompactionPlan?> compactContainer() => _handle.compactContainer();
   @override
   Future<FfiCheckView> checkContainer() => _handle.checkContainer();
+  @override
+  Future<FfiSyncStatus?> syncStatus() => _handle.syncStatus();
+  @override
+  Future<FfiCleanupDetails?> cleanupDetails() => _handle.cleanupDetails();
+  @override
+  Future<void> cleanUp({required bool dropUnread}) =>
+      _handle.cleanUp(dropUnread: dropUnread);
+  @override
+  Future<void> convertVault({
+    required String dest,
+    required String password,
+    required bool toSynced,
+    required bool hideUsed,
+    required bool large,
+  }) => _handle.convertVault(
+    dest: dest,
+    password: password,
+    toSynced: toSynced,
+    hideUsed: hideUsed,
+    large: large,
+  );
+  @override
+  Future<String?> saveOpenVersion({required bool choosePlace}) =>
+      _handle.saveOpenVersion(choosePlace: choosePlace);
+  @override
+  Future<List<FfiMergeCopy>> mergeCopies() => _handle.mergeCopies();
+  @override
+  Future<FfiMergeCopy?> pickMergeFolder() => _handle.pickMergeFolder();
+  @override
+  Future<String?> pickMergeKeyfile() => _handle.pickMergeKeyfile();
+  @override
+  Future<FfiMergePreview> openMerge(String path, {String? password}) =>
+      _handle.openMerge(path: path, password: password);
+  @override
+  Future<void> runMerge(FfiMergeDecision decision, {required bool grow}) =>
+      _handle.runMerge(decision: decision, grow: grow);
+  @override
+  Future<void> closeMerge() => _handle.closeMerge();
   @override
   Future<String?> pickRecoverDest() => _handle.pickRecoverDest();
   @override

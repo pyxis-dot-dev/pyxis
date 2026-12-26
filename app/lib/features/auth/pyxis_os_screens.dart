@@ -202,7 +202,18 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
                     busy: busy,
                   ),
                 ],
-                if (volume.vaults.isEmpty)
+                for (final name in volume.syncedVaults)
+                  ListTile(
+                    enabled: false,
+                    leading: const PyxisIcon('lock', size: 18),
+                    title: Text(name),
+                    subtitle: const Text(
+                      "Made for a synced folder. pyxisOS can't open such "
+                      'vaults yet.',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ),
+                if (volume.vaults.isEmpty && volume.syncedVaults.isEmpty)
                   Padding(
                     padding: const EdgeInsets.all(14),
                     child: Text(

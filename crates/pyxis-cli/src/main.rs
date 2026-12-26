@@ -1,13 +1,15 @@
 mod container_cli;
+mod merge_cli;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
+use pyxis_core::container::MAX_PACK_PAGE_SIZE;
 use pyxis_core::kdf::{self, Strength};
 use pyxis_core::problem;
 use pyxis_core::rekey;
 use pyxis_core::single_file::{self, Format};
 use pyxis_core::store::{self, from_hex};
-use pyxis_core::vault::{self, Algorithm, VaultKey};
+use pyxis_core::vault::{self, Algorithm, Layout, VaultKey};
 use pyxis_core::{KdfParams, wipe};
 use std::error::Error;
 use std::fs::{self, File};
@@ -84,6 +86,15 @@ impl From<StrengthArg> for Strength {
     }
 }
 
+/// `convert --to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum LayoutArg {
+    /// For a synced folder: many files that never change.
+    Synced,
+    /// One file of a fixed size.
+    Single,
+}
+
 // An enum is a type that's one of several variants. Here: one per command.
 #[derive(Subcommand)]
 enum Command {
@@ -112,9 +123,42 @@ enum Command {
         /// on a write).
         #[arg(long, default_value = "64")]
         pages: u32,
-        /// Size of each reserved page in bytes (default: 1048576).
+        /// Size of each page in bytes (default: 1048576, or 65536 with
+        /// --synced).
         #[arg(long)]
         page_size: Option<u32>,
+        /// For a folder that Syncthing, Dropbox and the like keep in sync:
+        /// the vault is many files that never change, so only what is new is
+        /// uploaded, and changes from several devices can be merged. Needs
+        /// no reserved pages. Older Pyxis versions and pyxisOS can't open it.
+        #[arg(long, conflicts_with = "pages")]
+        synced: bool,
+        /// With --synced: don't pad the vault. It is then smaller, but its
+        /// size shows how much is in it.
+        #[arg(long, requires = "synced")]
+        no_padding: bool,
+        /// With --synced: the vault can have 4 TiB instead of 1. Every save
+        /// then writes at least 4 MiB instead of 1, and every file takes up
+        /// at least 256 KiB. It can't be changed later, only with `convert`.
+        #[arg(long, requires = "synced", conflicts_with = "page_size")]
+        large: bool,
+    },
+    /// Copy a vault into a NEW one with another layout: for a synced folder
+    /// (see `create --synced`), or with a single file of a fixed size. Same
+    /// password, keyfile, files, tags and folders, but a new master key and
+    /// no recovery key. The vault itself is not changed.
+    Convert {
+        dir: PathBuf,
+        dest: PathBuf,
+        #[arg(long, value_enum)]
+        to: LayoutArg,
+        /// With `--to synced`: see `create --no-padding`.
+        #[arg(long)]
+        no_padding: bool,
+        /// With `--to synced`: see `create --large`. A copy of a large vault
+        /// for a synced folder is always large.
+        #[arg(long)]
+        large: bool,
     },
     /// Show a vault's settings (algorithm, Argon2 cost, index). No password
     /// needed, unless you add --check-index.
@@ -268,7 +312,43 @@ enum Command {
     },
     /// Compact an experimental container vault, rewriting live pages
     /// toward the front and shrinking to the smallest bucket that fits.
-    Compact { dir: PathBuf },
+    /// In a vault for a synced folder, delete everything it does not need any
+    /// more, without waiting a month for devices that have not synced yet.
+    Compact {
+        dir: PathBuf,
+        /// Do not ask first (vaults for a synced folder).
+        #[arg(long)]
+        yes: bool,
+        /// Also delete saved changes that could not be read for a month,
+        /// because they are damaged or did not arrive completely. Only if no
+        /// device is still uploading them: files can get lost that nobody has
+        /// touched (vaults for a synced folder).
+        #[arg(long)]
+        drop_unread: bool,
+    },
+    /// Take the changes of another copy of the vault into it. OTHER is the
+    /// file a sync app left next to vault.pxc after a conflict ("vault
+    /// (conflicted copy).pxc"), or the folder of another copy or another
+    /// vault. It is only read, never changed. A file that was changed in
+    /// both copies is kept twice: nothing is lost, and you decide later.
+    /// Without OTHER, a vault for a synced folder takes in what other devices
+    /// saved at the same time.
+    /// If the other vault has its own password, `--password-stdin` reads it
+    /// from the second line.
+    Merge {
+        dir: PathBuf,
+        other: Option<PathBuf>,
+        /// Only show what would happen.
+        #[arg(long)]
+        dry_run: bool,
+        /// Grow automatically if the merged files would not fit (see
+        /// `add --auto-grow`).
+        #[arg(long)]
+        auto_grow: bool,
+        /// The keyfile of the other vault, if it has its own.
+        #[arg(long)]
+        other_keyfile: Option<PathBuf>,
+    },
     /// Tags: add, remove, list, rename or delete labels on files. Tags are
     /// stored encrypted in the container index, never in file names.
     Tag {
@@ -419,8 +499,15 @@ fn error_text(e: &(dyn Error + 'static)) -> String {
         ),
         None => format!("Error: {}\n", x.message),
     };
-    if !x.hint.is_empty() {
-        out.push_str(&format!("What to do: {}\n", x.hint));
+    let hint = match x.problem {
+        // The shared advice (lock, unlock, save a copy) is about the app.
+        problem::Problem::VaultFileReplaced | problem::Problem::VaultChanged => {
+            "Run the command again. It then works on the new version."
+        }
+        _ => x.hint.as_str(),
+    };
+    if !hint.is_empty() {
+        out.push_str(&format!("What to do: {hint}\n"));
     }
     // The details, unless they only repeat the message.
     let same = x.detail.trim_end_matches('.').to_lowercase()
@@ -455,14 +542,39 @@ fn run(cli: Cli) -> CliResult {
             strength,
             pages,
             page_size,
-        } => container_cli::create_container(
-            pw,
-            &dir,
-            algorithm.into(),
-            strength.into(),
-            pages,
-            page_size,
-        ),
+            synced,
+            no_padding,
+            large,
+        } => {
+            let layout = if synced {
+                Layout::Packs {
+                    hide_used: !no_padding,
+                }
+            } else {
+                Layout::SingleFile
+            };
+            let page_size = page_size.or(large.then_some(MAX_PACK_PAGE_SIZE));
+            let (algorithm, strength) = (algorithm.into(), strength.into());
+            container_cli::create_container(pw, &dir, algorithm, strength, pages, page_size, layout)
+        }
+        Command::Convert {
+            dir,
+            dest,
+            to,
+            no_padding,
+            large,
+        } => {
+            let layout = match to {
+                LayoutArg::Synced => Layout::Packs {
+                    hide_used: !no_padding,
+                },
+                LayoutArg::Single if no_padding || large => {
+                    return Err("--no-padding and --large only go with `--to synced`".into());
+                }
+                LayoutArg::Single => Layout::SingleFile,
+            };
+            container_cli::convert(pw, &dir, &dest, layout, large)
+        }
         Command::Info { dir, check_index } => {
             let header = store::read_header(&dir)?;
             container_cli::show_info(pw, &dir, &header, check_index)
@@ -548,7 +660,25 @@ fn run(cli: Cli) -> CliResult {
             by,
             to_pages,
         } => container_cli::grow(pw, &dir, to.as_deref(), by.as_deref(), to_pages),
-        Command::Compact { dir } => container_cli::compact(pw, &dir),
+        Command::Compact {
+            dir,
+            yes,
+            drop_unread,
+        } => container_cli::compact(pw, &dir, yes, drop_unread),
+        Command::Merge {
+            dir,
+            other,
+            dry_run,
+            auto_grow,
+            other_keyfile,
+        } => merge_cli::merge(
+            pw,
+            &dir,
+            other.as_deref(),
+            dry_run,
+            auto_grow,
+            other_keyfile.as_deref(),
+        ),
         Command::Rm {
             dir,
             name,
@@ -699,14 +829,21 @@ fn inside_folder(dir: &Path, file: &Path) -> bool {
 /// must pass `--yes` instead: standard input carries the password there,
 /// and a yes/no mixed into the same stream is too easy to get wrong.
 fn confirm_wipe(pw: &Passwords, file: &Path) -> CliResult {
-    if pw.from_stdin {
-        return Err("--wipe-originals with --password-stdin needs --yes (nothing was done)".into());
-    }
-    eprintln!(
+    let text = format!(
         "After adding it, {} will be overwritten and deleted (best-effort wipe).\n{}",
         file.display(),
         wipe::LIMITS_WARNING
     );
+    confirm(pw, "--wipe-originals", &text)
+}
+
+/// Shows `text` and lets the user type "yes". `what` is what needs `--yes` if
+/// nobody can be asked.
+fn confirm(pw: &Passwords, what: &str, text: &str) -> CliResult {
+    if pw.from_stdin {
+        return Err(format!("{what} with --password-stdin needs --yes (nothing was done)").into());
+    }
+    eprintln!("{text}");
     eprint!("Type \"yes\" to continue: ");
     io::stderr().flush()?;
     let mut answer = String::new();
@@ -738,8 +875,7 @@ fn change_password(pw: &mut Passwords, dir: &Path, strength: Option<Strength>) -
         strength.map(Strength::params),
     )?;
 
-    // Replaced safely (temp file + rename); see store::write_header_atomic.
-    store::write_header_atomic(dir, &new_header)?;
+    store::replace_header(dir, &header, &new_header)?;
     println!(
         "Password changed. The vault now opens with the new password. \
          (Only the small header file was rewritten; no files were re-encrypted.)"
@@ -757,11 +893,23 @@ fn change_password(pw: &mut Passwords, dir: &Path, strength: Option<Strength>) -
         "Note: your files are encrypted with the vault's master key; the password only \
          locks that key. Copies of vault.pxh made before this change (backups, sync \
          history) still open with the old password, as expected. If your old password \
-         may have been exposed, also run `pyxis rekey {}`: it makes a new master \
+         may have been exposed, {}: that makes a new master \
          key, so an old vault.pxh + old password can't open the vault's files any more.",
-        dir.display()
+        new_key_advice(dir, &header)
     );
     Ok(())
+}
+
+/// How to give this vault a new master key.
+fn new_key_advice(dir: &Path, header: &vault::Header) -> String {
+    let dir = dir.display();
+    match header.container().layout {
+        Layout::SingleFile => format!("run `pyxis rekey {dir}`"),
+        Layout::Packs { .. } => format!(
+            "copy it into a new vault with `pyxis convert {dir} <new-folder> --to synced` and \
+             delete the old one"
+        ),
+    }
 }
 
 fn rekey_vault(pw: &mut Passwords, dir: &Path) -> CliResult {
@@ -836,13 +984,14 @@ fn generate_keyfile_cmd(output: &Path) -> CliResult {
 fn recovery_create(pw: &mut Passwords, dir: &Path) -> CliResult {
     let unlocked = unlock_vault(pw, dir)?;
     let (new_header, rec_key) = vault::add_recovery_slot(&unlocked.header, &unlocked.key)?;
-    store::write_header_atomic(dir, &new_header)?;
+    store::replace_header(dir, &unlocked.header, &new_header)?;
     let formatted = rec_key.to_formatted();
     println!("{}", *formatted);
     eprintln!(
         "Warning: shown ONCE only. Write or print this recovery key and store it physically \
-         (safe / deposit box). Never store it inside or next to the vault. Running `pyxis rekey` \
-         revokes this recovery key."
+         (safe / deposit box). Never store it inside or next to the vault. A new master key \
+         revokes it: {}.",
+        new_key_advice(dir, &unlocked.header)
     );
     Ok(())
 }
@@ -854,10 +1003,10 @@ fn recovery_remove(pw: &mut Passwords, dir: &Path) -> CliResult {
         return Ok(());
     }
     let new_header = vault::remove_recovery_slot(&unlocked.header, &unlocked.key)?;
-    store::write_header_atomic(dir, &new_header)?;
+    store::replace_header(dir, &unlocked.header, &new_header)?;
     println!(
-        "Recovery key removed from vault.pxh. Run `pyxis rekey {}` if an older header copy may exist.",
-        dir.display()
+        "Recovery key removed from vault.pxh. If an older copy of that file may exist, {}.",
+        new_key_advice(dir, &unlocked.header)
     );
     Ok(())
 }
@@ -877,7 +1026,7 @@ fn recovery_unlock(pw: &mut Passwords, dir: &Path, keep_recovery: bool) -> CliRe
         None,
         keep_recovery,
     )?;
-    store::write_header_atomic(dir, &new_header)?;
+    store::replace_header(dir, &header, &new_header)?;
     println!(
         "Password reset using recovery key. Recovery key is now {}.",
         if keep_recovery {

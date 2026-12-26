@@ -245,6 +245,8 @@ class FfiCheckResult {
 
 class FfiCheckView {
   final bool headerOk;
+
+  /// Empty for a vault for a synced folder: it has none.
   final List<FfiSlotView> slots;
   final String? health;
   final BigInt? generation;
@@ -255,6 +257,9 @@ class FfiCheckView {
   final List<FfiHealthyView> healthy;
   final List<FfiIssueView> damaged;
   final List<FfiPartialView> partial;
+
+  /// Of a vault for a synced folder.
+  final FfiSyncStatus? syncStatus;
 
   const FfiCheckView({
     required this.headerOk,
@@ -268,6 +273,7 @@ class FfiCheckView {
     required this.healthy,
     required this.damaged,
     required this.partial,
+    this.syncStatus,
   });
 
   @override
@@ -282,7 +288,8 @@ class FfiCheckView {
       fullyOk.hashCode ^
       healthy.hashCode ^
       damaged.hashCode ^
-      partial.hashCode;
+      partial.hashCode ^
+      syncStatus.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -299,7 +306,47 @@ class FfiCheckView {
           fullyOk == other.fullyOk &&
           healthy == other.healthy &&
           damaged == other.damaged &&
-          partial == other.partial;
+          partial == other.partial &&
+          syncStatus == other.syncStatus;
+}
+
+/// What cleaning up a vault for a synced folder would do.
+class FfiCleanupDetails {
+  final BigInt currentBytes;
+
+  /// About how large the folder is then.
+  final BigInt proposedBytes;
+
+  /// About how much has to be uploaded for it.
+  final BigInt writtenBytes;
+
+  /// Saved changes that could not be read for a month. They stay, unless
+  /// the user wants them deleted.
+  final BigInt unread;
+
+  const FfiCleanupDetails({
+    required this.currentBytes,
+    required this.proposedBytes,
+    required this.writtenBytes,
+    required this.unread,
+  });
+
+  @override
+  int get hashCode =>
+      currentBytes.hashCode ^
+      proposedBytes.hashCode ^
+      writtenBytes.hashCode ^
+      unread.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiCleanupDetails &&
+          runtimeType == other.runtimeType &&
+          currentBytes == other.currentBytes &&
+          proposedBytes == other.proposedBytes &&
+          writtenBytes == other.writtenBytes &&
+          unread == other.unread;
 }
 
 class FfiCompactionPlan {
@@ -1404,6 +1451,254 @@ class FfiMainThreadLag {
           events == other.events;
 }
 
+class FfiMergeConflict {
+  final String id;
+  final FfiMergeSide ours;
+  final FfiMergeSide theirs;
+
+  const FfiMergeConflict({
+    required this.id,
+    required this.ours,
+    required this.theirs,
+  });
+
+  @override
+  int get hashCode => id.hashCode ^ ours.hashCode ^ theirs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeConflict &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          ours == other.ours &&
+          theirs == other.theirs;
+}
+
+/// Another copy that can be merged into the open vault.
+class FfiMergeCopy {
+  final String path;
+  final String name;
+
+  /// A vault folder of its own, and not a file in the open vault's folder.
+  final bool isFolder;
+
+  /// What another device saved in the same synced folder at the same time.
+  /// It has no name.
+  final bool isOtherDevice;
+
+  /// Seconds since 1970.
+  final PlatformInt64? modified;
+  final bool needsPassword;
+  final bool needsKeyfile;
+
+  const FfiMergeCopy({
+    required this.path,
+    required this.name,
+    required this.isFolder,
+    required this.isOtherDevice,
+    this.modified,
+    required this.needsPassword,
+    required this.needsKeyfile,
+  });
+
+  @override
+  int get hashCode =>
+      path.hashCode ^
+      name.hashCode ^
+      isFolder.hashCode ^
+      isOtherDevice.hashCode ^
+      modified.hashCode ^
+      needsPassword.hashCode ^
+      needsKeyfile.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeCopy &&
+          runtimeType == other.runtimeType &&
+          path == other.path &&
+          name == other.name &&
+          isFolder == other.isFolder &&
+          isOtherDevice == other.isOtherDevice &&
+          modified == other.modified &&
+          needsPassword == other.needsPassword &&
+          needsKeyfile == other.needsKeyfile;
+}
+
+/// What the user decided. Whatever is not in a list is kept.
+class FfiMergeDecision {
+  /// Conflicts (by id) of which only this vault's version is kept.
+  final List<String> keepOurs;
+
+  /// Conflicts (by id) of which only the other copy's version is kept.
+  final List<String> keepTheirs;
+
+  /// Unsure files (by id) to delete.
+  final List<String> delete;
+
+  const FfiMergeDecision({
+    required this.keepOurs,
+    required this.keepTheirs,
+    required this.delete,
+  });
+
+  @override
+  int get hashCode => keepOurs.hashCode ^ keepTheirs.hashCode ^ delete.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeDecision &&
+          runtimeType == other.runtimeType &&
+          keepOurs == other.keepOurs &&
+          keepTheirs == other.keepTheirs &&
+          delete == other.delete;
+}
+
+/// What a merge would do.
+class FfiMergePreview {
+  /// If not, the files of the other vault are only added.
+  final bool sameVault;
+
+  /// If not, the last change of the other copy may be missing.
+  final bool complete;
+  final bool nothingNew;
+  final List<String> added;
+  final List<String> updated;
+  final List<String> deleted;
+  final List<FfiMergeRename> renamed;
+  final BigInt retagged;
+  final List<FfiMergeConflict> conflicts;
+  final List<FfiMergeUnsure> unsure;
+  final BigInt skipped;
+  final BigInt tagsLeftOut;
+  final BigInt bytes;
+
+  const FfiMergePreview({
+    required this.sameVault,
+    required this.complete,
+    required this.nothingNew,
+    required this.added,
+    required this.updated,
+    required this.deleted,
+    required this.renamed,
+    required this.retagged,
+    required this.conflicts,
+    required this.unsure,
+    required this.skipped,
+    required this.tagsLeftOut,
+    required this.bytes,
+  });
+
+  @override
+  int get hashCode =>
+      sameVault.hashCode ^
+      complete.hashCode ^
+      nothingNew.hashCode ^
+      added.hashCode ^
+      updated.hashCode ^
+      deleted.hashCode ^
+      renamed.hashCode ^
+      retagged.hashCode ^
+      conflicts.hashCode ^
+      unsure.hashCode ^
+      skipped.hashCode ^
+      tagsLeftOut.hashCode ^
+      bytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergePreview &&
+          runtimeType == other.runtimeType &&
+          sameVault == other.sameVault &&
+          complete == other.complete &&
+          nothingNew == other.nothingNew &&
+          added == other.added &&
+          updated == other.updated &&
+          deleted == other.deleted &&
+          renamed == other.renamed &&
+          retagged == other.retagged &&
+          conflicts == other.conflicts &&
+          unsure == other.unsure &&
+          skipped == other.skipped &&
+          tagsLeftOut == other.tagsLeftOut &&
+          bytes == other.bytes;
+}
+
+class FfiMergeRename {
+  final String from;
+  final String to;
+
+  const FfiMergeRename({required this.from, required this.to});
+
+  @override
+  int get hashCode => from.hashCode ^ to.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeRename &&
+          runtimeType == other.runtimeType &&
+          from == other.from &&
+          to == other.to;
+}
+
+/// One of the two versions of a file that was changed in both copies.
+class FfiMergeSide {
+  /// The name it gets if both versions are kept.
+  final String name;
+  final BigInt size;
+
+  /// Seconds since 1970, by the clock of the device that saved it.
+  final PlatformInt64? savedAt;
+
+  const FfiMergeSide({required this.name, required this.size, this.savedAt});
+
+  @override
+  int get hashCode => name.hashCode ^ size.hashCode ^ savedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeSide &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          size == other.size &&
+          savedAt == other.savedAt;
+}
+
+/// A file that only one copy has, where it is not known whether the other
+/// one deleted it.
+class FfiMergeUnsure {
+  final String id;
+  final String name;
+  final BigInt size;
+  final bool isOurs;
+
+  const FfiMergeUnsure({
+    required this.id,
+    required this.name,
+    required this.size,
+    required this.isOurs,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^ name.hashCode ^ size.hashCode ^ isOurs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiMergeUnsure &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          size == other.size &&
+          isOurs == other.isOurs;
+}
+
 class FfiMoveResult {
   final String path;
   final String place;
@@ -1884,6 +2179,13 @@ class FfiSalvageView {
   final List<FfiIssueView> lost;
   final List<FfiPartialView> partialSkipped;
 
+  /// What the source did not have in one state, if it is a vault for a
+  /// synced folder. The new vault has nothing of the rest.
+  final FfiSyncStatus? syncStatus;
+
+  /// The source needs a keyfile. The new vault does not.
+  final bool droppedKeyfile;
+
   const FfiSalvageView({
     required this.dest,
     required this.usedOlderGeneration,
@@ -1892,6 +2194,8 @@ class FfiSalvageView {
     required this.partialRecovered,
     required this.lost,
     required this.partialSkipped,
+    this.syncStatus,
+    required this.droppedKeyfile,
   });
 
   @override
@@ -1902,7 +2206,9 @@ class FfiSalvageView {
       recovered.hashCode ^
       partialRecovered.hashCode ^
       lost.hashCode ^
-      partialSkipped.hashCode;
+      partialSkipped.hashCode ^
+      syncStatus.hashCode ^
+      droppedKeyfile.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1915,7 +2221,9 @@ class FfiSalvageView {
           recovered == other.recovered &&
           partialRecovered == other.partialRecovered &&
           lost == other.lost &&
-          partialSkipped == other.partialSkipped;
+          partialSkipped == other.partialSkipped &&
+          syncStatus == other.syncStatus &&
+          droppedKeyfile == other.droppedKeyfile;
 }
 
 class FfiSaveProblem {
@@ -2191,6 +2499,81 @@ class FfiStrengthChoices {
           defaultPreset == other.defaultPreset;
 }
 
+/// What a sync app still has to bring to the open vault, and what other
+/// devices saved at the same time.
+class FfiSyncStatus {
+  /// Saved changes that can't be read yet.
+  final BigInt unread;
+
+  /// States of the vault that are still to be merged.
+  final BigInt others;
+
+  /// The ids of the files whose data is not here.
+  final List<String> missing;
+
+  /// The names of files of which both versions were kept when the vault was
+  /// unlocked, because two devices had changed them.
+  final List<String> bothKept;
+
+  const FfiSyncStatus({
+    required this.unread,
+    required this.others,
+    required this.missing,
+    required this.bothKept,
+  });
+
+  @override
+  int get hashCode =>
+      unread.hashCode ^ others.hashCode ^ missing.hashCode ^ bothKept.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiSyncStatus &&
+          runtimeType == other.runtimeType &&
+          unread == other.unread &&
+          others == other.others &&
+          missing == other.missing &&
+          bothKept == other.bothKept;
+}
+
+/// Figures about an open vault for a synced folder.
+class FfiSyncedDetails {
+  /// It is padded, so its size does not say how much is in it.
+  final bool hideUsed;
+
+  /// It can have 4 TiB instead of 1.
+  final bool large;
+
+  /// The size of all files in the folder, which others can see.
+  final BigInt totalBytes;
+  final BigInt usedBytes;
+
+  const FfiSyncedDetails({
+    required this.hideUsed,
+    required this.large,
+    required this.totalBytes,
+    required this.usedBytes,
+  });
+
+  @override
+  int get hashCode =>
+      hideUsed.hashCode ^
+      large.hashCode ^
+      totalBytes.hashCode ^
+      usedBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiSyncedDetails &&
+          runtimeType == other.runtimeType &&
+          hideUsed == other.hideUsed &&
+          large == other.large &&
+          totalBytes == other.totalBytes &&
+          usedBytes == other.usedBytes;
+}
+
 class FfiTagChange {
   final BigInt changed;
   final BigInt files;
@@ -2264,6 +2647,10 @@ class FfiVaultDetails {
   final int? pageSize;
   final int? nextPageCount;
   final BigInt? nextReservedBytes;
+
+  /// Of a vault for a synced folder. It has no reserved size, so the
+  /// numbers above are missing.
+  final FfiSyncedDetails? synced;
   final bool hasRecoveryKey;
   final bool requiresKeyfile;
   final bool memoryLocked;
@@ -2281,6 +2668,7 @@ class FfiVaultDetails {
     this.pageSize,
     this.nextPageCount,
     this.nextReservedBytes,
+    this.synced,
     required this.hasRecoveryKey,
     required this.requiresKeyfile,
     required this.memoryLocked,
@@ -2300,6 +2688,7 @@ class FfiVaultDetails {
       pageSize.hashCode ^
       nextPageCount.hashCode ^
       nextReservedBytes.hashCode ^
+      synced.hashCode ^
       hasRecoveryKey.hashCode ^
       requiresKeyfile.hashCode ^
       memoryLocked.hashCode;
@@ -2321,6 +2710,7 @@ class FfiVaultDetails {
           pageSize == other.pageSize &&
           nextPageCount == other.nextPageCount &&
           nextReservedBytes == other.nextReservedBytes &&
+          synced == other.synced &&
           hasRecoveryKey == other.hasRecoveryKey &&
           requiresKeyfile == other.requiresKeyfile &&
           memoryLocked == other.memoryLocked;
@@ -2557,4 +2947,8 @@ sealed class PyxisEvent with _$PyxisEvent {
   }) = PyxisEvent_FileDrop;
   const factory PyxisEvent.sharedWaiting({required BigInt count}) =
       PyxisEvent_SharedWaiting;
+
+  /// Another program replaced the open vault's files. Nothing more can be
+  /// saved to it; the open version can be kept as a copy.
+  const factory PyxisEvent.vaultFileReplaced() = PyxisEvent_VaultFileReplaced;
 }

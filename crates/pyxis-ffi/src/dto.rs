@@ -24,6 +24,10 @@ use pyxis_service::files::{
 };
 use pyxis_service::import::FileProblem;
 use pyxis_service::importer::{DeleteReport, WipeReport};
+use pyxis_service::merge::{
+    MergeConflictItem, MergeCopy, MergeDecision, MergePreview, MergeRename, MergeSide,
+    MergeUnsureItem,
+};
 use pyxis_service::panel::{
     AppInfo, LastVault, RekeyResult, SettingsInput, SettingsView, VaultDetails, VaultSize,
 };
@@ -32,6 +36,7 @@ use pyxis_service::platform::{Platform, PlatformInfo};
 use pyxis_service::quick::flow::{PolicyChange, Status};
 use pyxis_service::quick::policy::Policy;
 use pyxis_service::strength::{Estimate, PresetView, StrengthChoices};
+use pyxis_service::synced::{CleanupDetails, SyncStatus, SyncedDetails};
 use pyxis_service::tagcmds::TagChange;
 use pyxis_service::watchdog::MainThreadLag;
 use pyxis_service::{
@@ -109,6 +114,9 @@ pub enum PyxisEvent {
     SharedWaiting {
         count: u64,
     },
+    /// Another program replaced the open vault's files. Nothing more can be
+    /// saved to it; the open version can be kept as a copy.
+    VaultFileReplaced,
 }
 
 #[derive(Debug, Clone)]
@@ -908,9 +916,85 @@ pub struct FfiVaultDetails {
     pub page_size: Option<u32>,
     pub next_page_count: Option<u32>,
     pub next_reserved_bytes: Option<u64>,
+    /// Of a vault for a synced folder. It has no reserved size, so the
+    /// numbers above are missing.
+    pub synced: Option<FfiSyncedDetails>,
     pub has_recovery_key: bool,
     pub requires_keyfile: bool,
     pub memory_locked: bool,
+}
+
+/// Figures about an open vault for a synced folder.
+#[derive(Debug, Clone)]
+pub struct FfiSyncedDetails {
+    /// It is padded, so its size does not say how much is in it.
+    pub hide_used: bool,
+    /// It can have 4 TiB instead of 1.
+    pub large: bool,
+    /// The size of all files in the folder, which others can see.
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+}
+
+impl From<SyncedDetails> for FfiSyncedDetails {
+    fn from(v: SyncedDetails) -> Self {
+        Self {
+            hide_used: v.hide_used,
+            large: v.large,
+            total_bytes: v.total_bytes,
+            used_bytes: v.used_bytes,
+        }
+    }
+}
+
+/// What a sync app still has to bring to the open vault, and what other
+/// devices saved at the same time.
+#[derive(Debug, Clone)]
+pub struct FfiSyncStatus {
+    /// Saved changes that can't be read yet.
+    pub unread: u64,
+    /// States of the vault that are still to be merged.
+    pub others: u64,
+    /// The ids of the files whose data is not here.
+    pub missing: Vec<String>,
+    /// The names of files of which both versions were kept when the vault was
+    /// unlocked, because two devices had changed them.
+    pub both_kept: Vec<String>,
+}
+
+impl From<SyncStatus> for FfiSyncStatus {
+    fn from(v: SyncStatus) -> Self {
+        Self {
+            unread: v.unread,
+            others: v.others,
+            missing: v.missing,
+            both_kept: v.both_kept,
+        }
+    }
+}
+
+/// What cleaning up a vault for a synced folder would do.
+#[derive(Debug, Clone)]
+pub struct FfiCleanupDetails {
+    pub current_bytes: u64,
+    /// About how large the folder is then.
+    pub proposed_bytes: u64,
+    /// About how much has to be uploaded for it.
+    pub written_bytes: u64,
+    /// Saved changes that could not be read for a month. They stay, unless
+    /// the user wants them deleted.
+    pub unread: u64,
+}
+
+impl From<CleanupDetails> for FfiCleanupDetails {
+    fn from(v: CleanupDetails) -> Self {
+        Self {
+            current_bytes: v.current_bytes,
+            proposed_bytes: v.proposed_bytes,
+            written_bytes: v.written_bytes,
+            unread: v.unread,
+        }
+    }
 }
 
 impl From<VaultDetails> for FfiVaultDetails {
@@ -928,6 +1012,7 @@ impl From<VaultDetails> for FfiVaultDetails {
             page_size: v.page_size,
             next_page_count: v.next_page_count,
             next_reserved_bytes: v.next_reserved_bytes,
+            synced: v.synced.map(Into::into),
             has_recovery_key: v.has_recovery_key,
             requires_keyfile: v.requires_keyfile,
             memory_locked: v.master_key_locked,
@@ -1093,9 +1178,174 @@ impl From<PartialView> for FfiPartialView {
     }
 }
 
+/// Another copy that can be merged into the open vault.
+#[derive(Debug, Clone)]
+pub struct FfiMergeCopy {
+    pub path: String,
+    pub name: String,
+    /// A vault folder of its own, and not a file in the open vault's folder.
+    pub is_folder: bool,
+    /// What another device saved in the same synced folder at the same time.
+    /// It has no name.
+    pub is_other_device: bool,
+    /// Seconds since 1970.
+    pub modified: Option<i64>,
+    pub needs_password: bool,
+    pub needs_keyfile: bool,
+}
+
+impl From<MergeCopy> for FfiMergeCopy {
+    fn from(v: MergeCopy) -> Self {
+        Self {
+            path: v.path,
+            name: v.name,
+            is_folder: v.is_folder,
+            is_other_device: v.is_other_device,
+            modified: v.modified,
+            needs_password: v.needs_password,
+            needs_keyfile: v.needs_keyfile,
+        }
+    }
+}
+
+/// One of the two versions of a file that was changed in both copies.
+#[derive(Debug, Clone)]
+pub struct FfiMergeSide {
+    /// The name it gets if both versions are kept.
+    pub name: String,
+    pub size: u64,
+    /// Seconds since 1970, by the clock of the device that saved it.
+    pub saved_at: Option<i64>,
+}
+
+impl From<MergeSide> for FfiMergeSide {
+    fn from(v: MergeSide) -> Self {
+        Self {
+            name: v.name,
+            size: v.size,
+            saved_at: v.saved_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiMergeConflict {
+    pub id: String,
+    pub ours: FfiMergeSide,
+    pub theirs: FfiMergeSide,
+}
+
+impl From<MergeConflictItem> for FfiMergeConflict {
+    fn from(v: MergeConflictItem) -> Self {
+        Self {
+            id: v.id,
+            ours: v.ours.into(),
+            theirs: v.theirs.into(),
+        }
+    }
+}
+
+/// A file that only one copy has, where it is not known whether the other
+/// one deleted it.
+#[derive(Debug, Clone)]
+pub struct FfiMergeUnsure {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub is_ours: bool,
+}
+
+impl From<MergeUnsureItem> for FfiMergeUnsure {
+    fn from(v: MergeUnsureItem) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+            size: v.size,
+            is_ours: v.is_ours,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiMergeRename {
+    pub from: String,
+    pub to: String,
+}
+
+impl From<MergeRename> for FfiMergeRename {
+    fn from(v: MergeRename) -> Self {
+        Self {
+            from: v.from,
+            to: v.to,
+        }
+    }
+}
+
+/// What a merge would do.
+#[derive(Debug, Clone)]
+pub struct FfiMergePreview {
+    /// If not, the files of the other vault are only added.
+    pub same_vault: bool,
+    /// If not, the last change of the other copy may be missing.
+    pub complete: bool,
+    pub nothing_new: bool,
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    pub deleted: Vec<String>,
+    pub renamed: Vec<FfiMergeRename>,
+    pub retagged: u64,
+    pub conflicts: Vec<FfiMergeConflict>,
+    pub unsure: Vec<FfiMergeUnsure>,
+    pub skipped: u64,
+    pub tags_left_out: u64,
+    pub bytes: u64,
+}
+
+impl From<MergePreview> for FfiMergePreview {
+    fn from(v: MergePreview) -> Self {
+        Self {
+            same_vault: v.same_vault,
+            complete: v.complete,
+            nothing_new: v.nothing_new,
+            added: v.added,
+            updated: v.updated,
+            deleted: v.deleted,
+            renamed: v.renamed.into_iter().map(Into::into).collect(),
+            retagged: v.retagged,
+            conflicts: v.conflicts.into_iter().map(Into::into).collect(),
+            unsure: v.unsure.into_iter().map(Into::into).collect(),
+            skipped: v.skipped,
+            tags_left_out: v.tags_left_out,
+            bytes: v.bytes,
+        }
+    }
+}
+
+/// What the user decided. Whatever is not in a list is kept.
+#[derive(Debug, Clone)]
+pub struct FfiMergeDecision {
+    /// Conflicts (by id) of which only this vault's version is kept.
+    pub keep_ours: Vec<String>,
+    /// Conflicts (by id) of which only the other copy's version is kept.
+    pub keep_theirs: Vec<String>,
+    /// Unsure files (by id) to delete.
+    pub delete: Vec<String>,
+}
+
+impl From<FfiMergeDecision> for MergeDecision {
+    fn from(v: FfiMergeDecision) -> Self {
+        Self {
+            keep_ours: v.keep_ours,
+            keep_theirs: v.keep_theirs,
+            delete: v.delete,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FfiCheckView {
     pub header_ok: bool,
+    /// Empty for a vault for a synced folder: it has none.
     pub slots: Vec<FfiSlotView>,
     pub health: Option<String>,
     pub generation: Option<u64>,
@@ -1106,6 +1356,8 @@ pub struct FfiCheckView {
     pub healthy: Vec<FfiHealthyView>,
     pub damaged: Vec<FfiIssueView>,
     pub partial: Vec<FfiPartialView>,
+    /// Of a vault for a synced folder.
+    pub sync_status: Option<FfiSyncStatus>,
 }
 
 impl From<CheckView> for FfiCheckView {
@@ -1122,6 +1374,7 @@ impl From<CheckView> for FfiCheckView {
             healthy: v.healthy.into_iter().map(Into::into).collect(),
             damaged: v.damaged.into_iter().map(Into::into).collect(),
             partial: v.partial.into_iter().map(Into::into).collect(),
+            sync_status: v.sync.map(Into::into),
         }
     }
 }
@@ -1135,6 +1388,11 @@ pub struct FfiSalvageView {
     pub partial_recovered: Vec<FfiPartialView>,
     pub lost: Vec<FfiIssueView>,
     pub partial_skipped: Vec<FfiPartialView>,
+    /// What the source did not have in one state, if it is a vault for a
+    /// synced folder. The new vault has nothing of the rest.
+    pub sync_status: Option<FfiSyncStatus>,
+    /// The source needs a keyfile. The new vault does not.
+    pub dropped_keyfile: bool,
 }
 
 impl From<SalvageView> for FfiSalvageView {
@@ -1147,6 +1405,8 @@ impl From<SalvageView> for FfiSalvageView {
             partial_recovered: v.partial_recovered.into_iter().map(Into::into).collect(),
             lost: v.lost.into_iter().map(Into::into).collect(),
             partial_skipped: v.partial_skipped.into_iter().map(Into::into).collect(),
+            sync_status: v.sync.map(Into::into),
+            dropped_keyfile: v.dropped_keyfile,
         }
     }
 }
