@@ -465,7 +465,8 @@ it can, but cannot guarantee it:
   for existing archives), **LZMA2 + AES-256 with encrypted headers** for `.7z`, and **RAR5 + AES-256
   with encrypted headers** for `.rar`. Extraction enforces strict zip-slip/traversal rejection, skips
   symlinks and special nodes, disables RAR3 arbitrary VM programs, caps entry count (10,000), nesting
-  depth (32), decoder dictionary RAM (64 MiB Android / 256 MiB desktop), member/total decompressed
+  depth (32), decoder dictionary RAM (RAR5: 64 MiB Android / 256 MiB desktop; 7z: up to 256 MiB
+  single-threaded, bounded by available RAM via `/proc/meminfo`), member/total decompressed
   bytes (16/32 GiB Android, 64/128 GiB desktop), and expansion ratio (100× past 16 MiB), and stops
   immediately on Cancel or Lock.
   **Honest limits:** (1) standard `.zip` files do not encrypt entry filenames in their central
