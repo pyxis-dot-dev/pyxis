@@ -30,6 +30,9 @@ import 'package:pyxis/platform/android_channel.dart';
 import 'package:pyxis/platform/desktop_drop_channel.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
+import 'package:pyxis/platform/pyxis_tv.dart';
+import 'package:pyxis/tv/tv_models.dart';
+import 'package:pyxis/tv/tv_shell.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -86,6 +89,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
   late final PyxisAppController _app;
   late final BrowserController _browser;
+  TvSourcesController? _tvSources;
   AppScreen _lastScreen = AppScreen.start;
   AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
 
@@ -95,9 +99,28 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _app = PyxisAppController(widget.backend, nowMs: widget.nowMs);
     _browser = BrowserController(_app);
+    if (isPyxisTvActive) {
+      _tvSources = TvSourcesController(
+        onRefreshUsb: () async {
+          final found = await PyxisAndroidChannel.listUsbVaults();
+          return [
+            for (final v in found)
+              TvUsbVault(
+                volumeLabel: v.volumeLabel,
+                vaultName: v.vaultName,
+                vaultPath: v.vaultPath,
+                isPackLayout: v.isPackLayout,
+              ),
+          ];
+        },
+      );
+      if (Platform.isAndroid) {
+        unawaited(_tvSources!.refreshUsb());
+      }
+    }
     _app.addListener(_onScreenChanged);
     HardwareKeyboard.instance.addHandler(_onGlobalKeyEvent);
-    if (_app.platformInfo.dropImport && !isPyxisOs) {
+    if (_app.platformInfo.dropImport && !isPyxisOs && !isPyxisTvActive) {
       DesktopDropChannel.register(
         onHover: _app.onDesktopDropHover,
         onDrop: _app.onDesktopDrop,
@@ -106,6 +129,15 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     }
     PyxisAndroidChannel.setOnShareReceived(() {
       unawaited(_app.onAppResumed());
+    });
+    PyxisAndroidChannel.setOnUsbEjected((_) {
+      if (_app.screen == AppScreen.vault) {
+        unawaited(_app.lockVault(reason: 'USB drive removed.'));
+      }
+      final tvSources = _tvSources;
+      if (tvSources != null) {
+        unawaited(tvSources.refreshUsb());
+      }
     });
   }
 
@@ -152,11 +184,13 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_onGlobalKeyEvent);
-    if (_app.platformInfo.dropImport && !isPyxisOs) {
+    if (_app.platformInfo.dropImport && !isPyxisOs && !isPyxisTvActive) {
       DesktopDropChannel.unregister();
     }
+    PyxisAndroidChannel.setOnUsbEjected(null);
     WidgetsBinding.instance.removeObserver(this);
     _app.removeListener(_onScreenChanged);
+    _tvSources?.dispose();
     _browser.dispose();
     _app.dispose();
     unawaited(widget.backend.shutdown());
@@ -471,57 +505,66 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
           );
         },
         home: Builder(
-          builder: (context) => switch (_app.screen) {
-            AppScreen.start => StartScreen(
-              controller: _app,
-              onOpenSettings: () => _openSettings(context),
-            ),
-            AppScreen.unlock => UnlockScreen(
-              controller: _app,
-              onOpenRecover: isPyxisOs
-                  ? null
-                  : () => _openContainerTools(context, recoveryOnly: true),
-            ),
-            AppScreen.create => CreateVaultScreen(controller: _app),
-            AppScreen.vault => VaultShell(
-              app: _app,
-              browser: _browser,
-              showAutoLockBanner: false,
-              onOpenImage: (e) => _openImageViewer(context, entry: e),
-              onOpenVideo: (e) => _openVideoPlayer(context, e),
-              onOpenAudio: _openAudioPlayer,
-              onOpenArchive: (e) => _openArchiveDialog(context, e),
-              onOpenDisc: (e) => _openDiscBrowser(context, e),
-              onOpenPdf: (e) => _openPdfViewer(context, e),
-              onOpenText:
-                  (e, {initialContent, initialLine, initialSearchQuery}) =>
-                      _openTextEditor(
-                        context,
-                        e,
-                        initialContent: initialContent,
-                        initialLine: initialLine,
-                        initialSearchQuery: initialSearchQuery,
-                      ),
-              onStartSlideshow: () =>
-                  _openImageViewer(context, startSlideshow: true),
-              onOpenSettings: () => _openSettings(context),
-              onOpenAppearance: () =>
-                  _push(context, AppearanceScreen(app: _app)),
-              onOpenContainerTools: () => _openContainerTools(context),
-              onOpenMerge: () => _openMerge(context),
-              galleryBuilder: (ctx, items) => VaultGalleryView(
+          builder: (context) {
+            if (isPyxisTvActive && _tvSources != null) {
+              return TvPyxisShell(
                 app: _app,
                 browser: _browser,
-                items: items,
-                onOpenImage: (e) => _openImageViewer(ctx, entry: e),
-                onOpenVideo: (e) => _openVideoPlayer(ctx, e),
-                onOpenAudio: _openAudioPlayer,
-                onOpenArchive: (e) => _openArchiveDialog(ctx, e),
-                onOpenDisc: (e) => _openDiscBrowser(ctx, e),
-                onOpenPdf: (e) => _openPdfViewer(ctx, e),
-                onOpenText: (e) => _openTextEditor(ctx, e),
+                sources: _tvSources,
+              );
+            }
+            return switch (_app.screen) {
+              AppScreen.start => StartScreen(
+                controller: _app,
+                onOpenSettings: () => _openSettings(context),
               ),
-            ),
+              AppScreen.unlock => UnlockScreen(
+                controller: _app,
+                onOpenRecover: isPyxisOs
+                    ? null
+                    : () => _openContainerTools(context, recoveryOnly: true),
+              ),
+              AppScreen.create => CreateVaultScreen(controller: _app),
+              AppScreen.vault => VaultShell(
+                app: _app,
+                browser: _browser,
+                showAutoLockBanner: false,
+                onOpenImage: (e) => _openImageViewer(context, entry: e),
+                onOpenVideo: (e) => _openVideoPlayer(context, e),
+                onOpenAudio: _openAudioPlayer,
+                onOpenArchive: (e) => _openArchiveDialog(context, e),
+                onOpenDisc: (e) => _openDiscBrowser(context, e),
+                onOpenPdf: (e) => _openPdfViewer(context, e),
+                onOpenText:
+                    (e, {initialContent, initialLine, initialSearchQuery}) =>
+                        _openTextEditor(
+                          context,
+                          e,
+                          initialContent: initialContent,
+                          initialLine: initialLine,
+                          initialSearchQuery: initialSearchQuery,
+                        ),
+                onStartSlideshow: () =>
+                    _openImageViewer(context, startSlideshow: true),
+                onOpenSettings: () => _openSettings(context),
+                onOpenAppearance: () =>
+                    _push(context, AppearanceScreen(app: _app)),
+                onOpenContainerTools: () => _openContainerTools(context),
+                onOpenMerge: () => _openMerge(context),
+                galleryBuilder: (ctx, items) => VaultGalleryView(
+                  app: _app,
+                  browser: _browser,
+                  items: items,
+                  onOpenImage: (e) => _openImageViewer(ctx, entry: e),
+                  onOpenVideo: (e) => _openVideoPlayer(ctx, e),
+                  onOpenAudio: _openAudioPlayer,
+                  onOpenArchive: (e) => _openArchiveDialog(ctx, e),
+                  onOpenDisc: (e) => _openDiscBrowser(ctx, e),
+                  onOpenPdf: (e) => _openPdfViewer(ctx, e),
+                  onOpenText: (e) => _openTextEditor(ctx, e),
+                ),
+              ),
+            };
           },
         ),
       ),

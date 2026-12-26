@@ -34,6 +34,8 @@ object PyxisBridge {
  * Security boundary:
  * - Quick-unlock secrets stay strictly between Rust and Android Keystore via [callQuick];
  *   they never cross into the Dart VM.
+ * - Remote transport credentials stay strictly between Rust and Android Keystore via
+ *   [callRemoteCreds]; they never cross into the Dart VM.
  * - SAF `content://` files detach a raw Unix FD via [openContentFd]; file plaintext
  *   never passes through Kotlin or Dart byte arrays.
  */
@@ -42,6 +44,7 @@ class PyxisAndroidHost(
   private val activity: FragmentActivity,
   private val pyxisPlugin: PyxisPlugin,
   private val quickUnlockPlugin: QuickUnlockPlugin,
+  private val remoteCredsPlugin: RemoteCredsPlugin,
 ) {
   @Keep
   @Suppress("unused") // Called from Rust JNI
@@ -68,6 +71,21 @@ class PyxisAndroidHost(
     }
     return try {
       quickUnlockPlugin.dispatch(command, args).toString()
+    } catch (_: Exception) {
+      JSONObject().put("error", "unavailable").toString()
+    }
+  }
+
+  @Keep
+  @Suppress("unused") // Called from Rust JNI
+  fun callRemoteCreds(command: String, argsJson: String): String {
+    val args = try {
+      JSONObject(argsJson)
+    } catch (_: Exception) {
+      JSONObject()
+    }
+    return try {
+      remoteCredsPlugin.dispatch(command, args).toString()
     } catch (_: Exception) {
       JSONObject().put("error", "unavailable").toString()
     }

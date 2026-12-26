@@ -1,0 +1,1098 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/media/audio_controller.dart';
+import 'package:pyxis/platform/pyxis_tv.dart';
+import 'package:pyxis/tv/tv_browser_screen.dart';
+import 'package:pyxis/tv/tv_models.dart';
+import 'package:pyxis/tv/tv_photo_viewer_screen.dart';
+import 'package:pyxis/tv/tv_settings_screen.dart';
+import 'package:pyxis/tv/tv_shell.dart';
+import 'package:pyxis/tv/tv_sources_screen.dart';
+import 'package:pyxis/tv/tv_unlock_screen.dart';
+import 'package:pyxis/tv/tv_video_player_screen.dart';
+
+import '../fake_backend.dart';
+
+void _setTvViewport(WidgetTester tester) {
+  tester.view.physicalSize = const Size(1920, 1080);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.reset);
+}
+
+Widget _wrapTv(Widget child, {PyxisAppController? app}) {
+  if (app == null) {
+    return MaterialApp(theme: buildPyxisTheme(), home: child);
+  }
+  return ListenableBuilder(
+    listenable: app,
+    builder: (_, _) => MaterialApp(
+      theme: buildPyxisTheme(
+        brightness: Brightness.dark,
+        darkSurface: app.darkSurface,
+        accent: app.accentPreset,
+      ),
+      home: child,
+    ),
+  );
+}
+
+List<FfiEntryInfo> _sampleEntries() => [
+  FfiEntryInfo(
+    id: 'img1',
+    name: 'Trips/beach.jpg',
+    size: BigInt.from(204800),
+    kind: 'image',
+    tags: const ['vacation'],
+  ),
+  FfiEntryInfo(
+    id: 'img2',
+    name: 'Trips/mountain.jpg',
+    size: BigInt.from(307200),
+    kind: 'image',
+    tags: const ['vacation', 'nature'],
+  ),
+  FfiEntryInfo(
+    id: 'vid1',
+    name: 'movie.mp4',
+    size: BigInt.from(15000000),
+    kind: 'video',
+    tags: const ['cinema'],
+  ),
+  FfiEntryInfo(
+    id: 'aud1',
+    name: 'Music/track1.flac',
+    size: BigInt.from(5242880),
+    kind: 'audio',
+    tags: const ['music'],
+  ),
+  FfiEntryInfo(
+    id: 'aud2',
+    name: 'Music/track2.flac',
+    size: BigInt.from(6291456),
+    kind: 'audio',
+    tags: const ['music'],
+  ),
+];
+
+void main() {
+  group('TV platform & models', () {
+    test('debugPyxisTvOverride controls isPyxisTvActive in tests', () {
+      addTearDown(() => debugPyxisTvOverride = null);
+      expect(isPyxisTv, isFalse);
+      debugPyxisTvOverride = true;
+      expect(isPyxisTvActive, isTrue);
+      debugPyxisTvOverride = false;
+      expect(isPyxisTvActive, isFalse);
+    });
+
+    test('TvRemoteProfile.toString redacts username and host-key fingerprint', () {
+      const profile = TvRemoteProfile(
+        id: 'p1',
+        label: 'Home NAS',
+        protocol: TvRemoteProtocol.sftp,
+        host: 'nas.local',
+        port: 2222,
+        username: 'secret-user-name',
+        remotePath: '/vaults/family',
+        pinnedHostKeySha256: 'SHA256:super-secret-fingerprint',
+        credentialMode: TvCredentialMode.savedKeystore,
+      );
+      final text = profile.toString();
+      expect(text, contains('Home NAS'));
+      expect(text, isNot(contains('secret-user-name')));
+      expect(text, isNot(contains('super-secret-fingerprint')));
+    });
+
+    test('validateRemoteEndpoint enforces HTTPS for WebDAV and S3', () {
+      expect(
+        validateRemoteEndpoint(
+          TvRemoteProtocol.webdav,
+          'http://nas.example.com/dav',
+        ),
+        contains('HTTPS'),
+      );
+      expect(
+        validateRemoteEndpoint(
+          TvRemoteProtocol.s3,
+          'http://s3.example.com',
+        ),
+        contains('HTTPS'),
+      );
+      expect(
+        validateRemoteEndpoint(
+          TvRemoteProtocol.webdav,
+          'https://nas.example.com/dav',
+        ),
+        isNull,
+      );
+      expect(
+        validateRemoteEndpoint(TvRemoteProtocol.s3, 'https://s3.example.com'),
+        isNull,
+      );
+      expect(
+        validateRemoteEndpoint(TvRemoteProtocol.sftp, 'nas.example.com'),
+        isNull,
+      );
+    });
+  });
+
+  group('TvSourcesScreen & Add Remote Vault wizard', () {
+    testWidgets('renders remote vault cards, USB vault cards, and Scan USB', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      var scanned = false;
+      TvRemoteProfile? pickedRemote;
+      TvUsbVault? pickedUsb;
+
+      final sources = TvSourcesController(
+        initialRemoteProfiles: const [
+          TvRemoteProfile(
+            id: 'r1',
+            label: 'NAS SFTP',
+            protocol: TvRemoteProtocol.sftp,
+            host: 'nas.example.com',
+            port: 22,
+            username: 'tv-ro',
+            remotePath: '/vaults/home',
+            credentialMode: TvCredentialMode.savedKeystore,
+          ),
+          TvRemoteProfile(
+            id: 'r2',
+            label: 'Cloud R2',
+            protocol: TvRemoteProtocol.s3,
+            host: 'https://r2.example.com',
+            username: 'AKIA-RO',
+            bucket: 'family-vault',
+            remotePath: 'pack',
+            credentialMode: TvCredentialMode.askEveryTime,
+          ),
+        ],
+        initialUsbVaults: const [
+          TvUsbVault(
+            volumeLabel: 'SANDISK_256',
+            vaultName: 'Travel Vault',
+            vaultPath: '/storage/USB1/Travel',
+            isPackLayout: false,
+          ),
+        ],
+        onRefreshUsb: () async {
+          scanned = true;
+          return const [
+            TvUsbVault(
+              volumeLabel: 'SANDISK_256',
+              vaultName: 'Travel Vault',
+              vaultPath: '/storage/USB1/Travel',
+              isPackLayout: false,
+            ),
+            TvUsbVault(
+              volumeLabel: 'SSD_1TB',
+              vaultName: 'Archive Pack',
+              vaultPath: '/storage/USB2/Archive',
+              isPackLayout: true,
+            ),
+          ];
+        },
+      );
+      addTearDown(sources.dispose);
+
+      await tester.pumpWidget(
+        _wrapTv(
+          TvSourcesScreen(
+            sources: sources,
+            onSelectRemote: (p) => pickedRemote = p,
+            onSelectUsb: (v) => pickedUsb = v,
+            onOpenSettings: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Remote Vaults'), findsOneWidget);
+      expect(find.text('USB Drives'), findsOneWidget);
+      expect(find.text('NAS SFTP'), findsOneWidget);
+      expect(find.text('SFTP'), findsOneWidget);
+      expect(find.text('Saved'), findsOneWidget);
+      expect(find.text('Cloud R2'), findsOneWidget);
+      expect(find.text('S3'), findsOneWidget);
+      expect(find.text('Ask every time'), findsOneWidget);
+      expect(find.text('Travel Vault'), findsOneWidget);
+      expect(find.text('SANDISK_256'), findsOneWidget);
+      expect(find.text('vault.pxc'), findsOneWidget);
+
+      await tester.tap(find.text('Scan USB'));
+      await tester.pumpAndSettle();
+      expect(scanned, isTrue);
+      expect(find.text('Archive Pack'), findsOneWidget);
+      expect(find.text('Pack vault'), findsOneWidget);
+
+      await tester.tap(find.text('NAS SFTP'));
+      await tester.pump();
+      expect(pickedRemote?.id, 'r1');
+
+      await tester.tap(find.text('Archive Pack'));
+      await tester.pump();
+      expect(pickedUsb?.vaultName, 'Archive Pack');
+    });
+
+    testWidgets(
+      'Add Remote wizard: SFTP host-key approval & mismatch refusal with no bypass',
+      (tester) async {
+        _setTvViewport(tester);
+        var returnMismatch = true;
+        TvRemoteProfile? savedProfile;
+        String? savedSecret;
+
+        final sources = TvSourcesController(
+          onTestConnection: (profile, secret) async {
+            if (returnMismatch) {
+              return const TvConnectionTestResult.challenge(
+                TvHostKeyChallenge(
+                  host: 'nas.example.com',
+                  port: 22,
+                  keyType: 'ssh-ed25519',
+                  fingerprintSha256: 'SHA256:changed-evil-key',
+                  isMismatch: true,
+                ),
+              );
+            }
+            return const TvConnectionTestResult.challenge(
+              TvHostKeyChallenge(
+                host: 'nas.example.com',
+                port: 22,
+                keyType: 'ssh-ed25519',
+                fingerprintSha256: 'SHA256:good-first-connect-key',
+                isMismatch: false,
+              ),
+            );
+          },
+          onSaveProfile: (profile, secret) async {
+            savedProfile = profile;
+            savedSecret = secret;
+          },
+        );
+        addTearDown(sources.dispose);
+
+        await tester.pumpWidget(
+          _wrapTv(
+            TvSourcesScreen(
+              sources: sources,
+              onSelectRemote: (_) {},
+              onSelectUsb: (_) {},
+              onOpenSettings: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('+ Add Remote Vault'));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_label_field')),
+          'Living Room NAS',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_host_field')),
+          'nas.example.com',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_username_field')),
+          'pyxis-ro',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_secret_field')),
+          'sftp-secret-1234',
+        );
+
+        // 1. Mismatch challenge: must refuse with NO "Trust & Pin Key" bypass.
+        await tester.tap(find.text('Test connection'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('SFTP Host Key Changed — Connection Refused'),
+          findsOneWidget,
+        );
+        expect(find.text('SHA256:changed-evil-key'), findsOneWidget);
+        expect(find.text('Trust & Pin Key'), findsNothing);
+        expect(find.textContaining('Trust anyway'), findsNothing);
+        expect(find.text('Close'), findsOneWidget);
+
+        await tester.tap(find.text('Close'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('host-key-changed'), findsOneWidget);
+
+        // 2. First-time host-key verification: user confirms & pins fingerprint.
+        returnMismatch = false;
+        await tester.tap(find.text('Test connection'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Verify SFTP Server Host Key'), findsOneWidget);
+        expect(find.text('SHA256:good-first-connect-key'), findsOneWidget);
+        await tester.tap(find.text('Trust & Pin Key'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('Pinned SFTP host key: SHA256:good-first-connect-key'),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.text('Save Vault'));
+        await tester.pumpAndSettle();
+
+        expect(savedProfile, isNotNull);
+        expect(savedProfile!.label, 'Living Room NAS');
+        expect(savedProfile!.protocol, TvRemoteProtocol.sftp);
+        expect(
+          savedProfile!.pinnedHostKeySha256,
+          'SHA256:good-first-connect-key',
+        );
+        expect(savedProfile!.credentialMode, TvCredentialMode.savedKeystore);
+        expect(savedSecret, 'sftp-secret-1234');
+        expect(sources.remoteProfiles.length, 1);
+      },
+    );
+
+    testWidgets(
+      'Add Remote wizard: WebDAV rejects plain HTTP and supports Ask every time',
+      (tester) async {
+        _setTvViewport(tester);
+        TvRemoteProfile? savedProfile;
+        String? savedSecret = 'sentinel';
+
+        final sources = TvSourcesController(
+          onSaveProfile: (profile, secret) async {
+            savedProfile = profile;
+            savedSecret = secret;
+          },
+        );
+        addTearDown(sources.dispose);
+
+        await tester.pumpWidget(
+          _wrapTv(
+            TvSourcesScreen(
+              sources: sources,
+              onSelectRemote: (_) {},
+              onSelectUsb: (_) {},
+              onOpenSettings: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('+ Add Remote Vault'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('WebDAV (HTTPS)'));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_label_field')),
+          'Nextcloud Vault',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_host_field')),
+          'http://insecure.example.com/dav',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_username_field')),
+          'alice',
+        );
+
+        // Switch to Ask every time -> secret field disappears.
+        await tester.tap(find.text('Ask every time'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('tv_remote_secret_field')), findsNothing);
+
+        // Plain HTTP is refused.
+        await tester.tap(find.text('Save Vault'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Only HTTPS endpoints'), findsOneWidget);
+        expect(savedProfile, isNull);
+
+        // Fix to HTTPS -> succeeds with null secret.
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_host_field')),
+          'https://cloud.example.com/dav',
+        );
+        await tester.tap(find.text('Save Vault'));
+        await tester.pumpAndSettle();
+
+        expect(savedProfile, isNotNull);
+        expect(savedProfile!.protocol, TvRemoteProtocol.webdav);
+        expect(savedProfile!.credentialMode, TvCredentialMode.askEveryTime);
+        expect(savedSecret, isNull);
+      },
+    );
+
+    testWidgets('Add Remote wizard: S3 profile captures bucket and access key', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      TvRemoteProfile? savedProfile;
+
+      final sources = TvSourcesController(
+        onSaveProfile: (profile, _) async => savedProfile = profile,
+      );
+      addTearDown(sources.dispose);
+
+      await tester.pumpWidget(
+        _wrapTv(
+          TvSourcesScreen(
+            sources: sources,
+            onSelectRemote: (_) {},
+            onSelectUsb: (_) {},
+            onOpenSettings: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('+ Add Remote Vault'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('S3-Compatible'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('tv_remote_label_field')),
+        'Backblaze Vault',
+      );
+      await tester.enterText(
+        find.byKey(const Key('tv_remote_host_field')),
+        'https://s3.us-west-004.backblazeb2.com',
+      );
+      await tester.enterText(
+        find.byKey(const Key('tv_remote_bucket_field')),
+        'pyxis-tv-bucket',
+      );
+      await tester.enterText(
+        find.byKey(const Key('tv_remote_username_field')),
+        '004accesskey',
+      );
+      await tester.tap(find.text('Ask every time'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Save Vault'));
+      await tester.pumpAndSettle();
+
+      expect(savedProfile, isNotNull);
+      expect(savedProfile!.protocol, TvRemoteProtocol.s3);
+      expect(savedProfile!.bucket, 'pyxis-tv-bucket');
+      expect(savedProfile!.endpointSummary, contains('s3://pyxis-tv-bucket'));
+    });
+  });
+
+  group('TvUnlockScreen', () {
+    testWidgets(
+      'prompts server credential for askEveryTime and clears controllers on submit & cancel',
+      (tester) async {
+        _setTvViewport(tester);
+        final backend = FakePyxisBackend(platform: 'android');
+        final app = PyxisAppController(backend);
+        addTearDown(() async {
+          app.dispose();
+          await backend.shutdown();
+        });
+
+        String? receivedPassphrase;
+        String? receivedServerSecret;
+        var backedOut = false;
+
+        const profile = TvRemoteProfile(
+          id: 'r-ask',
+          label: 'Remote SFTP',
+          protocol: TvRemoteProtocol.sftp,
+          host: 'nas.local',
+          port: 22,
+          username: 'tv',
+          remotePath: '/vault',
+          credentialMode: TvCredentialMode.askEveryTime,
+        );
+
+        await tester.pumpWidget(
+          _wrapTv(
+            TvUnlockScreen(
+              app: app,
+              source: const TvVaultSource.remote(profile),
+              onBack: () => backedOut = true,
+              onUnlock: ({required passphrase, serverSecret}) async {
+                receivedPassphrase = passphrase;
+                receivedServerSecret = serverSecret;
+                return false;
+              },
+            ),
+            app: app,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Remote SFTP'), findsOneWidget);
+        expect(find.text('SFTP'), findsOneWidget);
+        expect(
+          find.byKey(const Key('tv_unlock_server_secret_field')),
+          findsOneWidget,
+        );
+
+        await tester.enterText(
+          find.byKey(const Key('tv_unlock_server_secret_field')),
+          'ssh-pass-999',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_unlock_passphrase_field')),
+          'vault-pass-999',
+        );
+
+        await tester.tap(find.text('Unlock'));
+        await tester.pumpAndSettle();
+
+        expect(receivedServerSecret, 'ssh-pass-999');
+        expect(receivedPassphrase, 'vault-pass-999');
+
+        // Both secret fields must be immediately cleared on submit.
+        final serverField = tester.widget<TextField>(
+          find.byKey(const Key('tv_unlock_server_secret_field')),
+        );
+        final passField = tester.widget<TextField>(
+          find.byKey(const Key('tv_unlock_passphrase_field')),
+        );
+        expect(serverField.controller!.text, isEmpty);
+        expect(passField.controller!.text, isEmpty);
+
+        // Re-enter secrets and press Cancel: controllers clear and onBack fires.
+        await tester.enterText(
+          find.byKey(const Key('tv_unlock_server_secret_field')),
+          'temp-secret',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_unlock_passphrase_field')),
+          'temp-pass',
+        );
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+
+        expect(backedOut, isTrue);
+        expect(serverField.controller!.text, isEmpty);
+        expect(passField.controller!.text, isEmpty);
+      },
+    );
+
+    testWidgets('shows TV guidance for not-enough-memory error & USB keyfile picker', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      final backend = FakePyxisBackend(platform: 'android')
+        ..requiresKeyfile = true;
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      const usb = TvUsbVault(
+        volumeLabel: 'USB_DRIVE',
+        vaultName: 'Family Archive',
+        vaultPath: '/storage/USB/Family',
+        isPackLayout: false,
+      );
+
+      await tester.pumpWidget(
+        _wrapTv(
+          TvUnlockScreen(
+            app: app,
+            source: const TvVaultSource.usb(usb),
+            requiresKeyfileOverride: true,
+            onBack: () {},
+          ),
+          app: app,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('USB Read-Only'), findsOneWidget);
+      expect(find.text('Select USB Keyfile'), findsOneWidget);
+
+      await tester.tap(find.text('Select USB Keyfile'));
+      await tester.pumpAndSettle();
+      expect(find.text('usb.key'), findsOneWidget);
+
+      app.setError(
+        const FfiError(
+          code: 'not-enough-memory',
+          message: 'Not enough memory to unlock.',
+          hint: '',
+          detail: '',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Balanced (64 MiB)'),
+        findsOneWidget,
+      );
+    });
+  });
+
+  group('TvBrowserScreen (strictly read-only)', () {
+    testWidgets(
+      'supports folder navigation, tags, search, sync notice, and exposes ZERO mutation actions',
+      (tester) async {
+        _setTvViewport(tester);
+        final backend = FakePyxisBackend(
+          platform: 'android',
+          initialEntries: _sampleEntries(),
+          initialFolders: const ['Trips', 'Music'],
+        )..readOnly = true;
+        final app = PyxisAppController(backend);
+        final browser = BrowserController(app);
+        addTearDown(() async {
+          browser.dispose();
+          app.dispose();
+          await backend.shutdown();
+        });
+
+        await app.openKnownVault('/storage/USB/Family');
+        await app.unlockWithPassword('correct-horse-battery');
+
+        FfiEntryInfo? openedPhoto;
+        FfiEntryInfo? openedVideo;
+
+        const profile = TvRemoteProfile(
+          id: 'r1',
+          label: 'Remote Vault',
+          protocol: TvRemoteProtocol.sftp,
+          host: 'nas.local',
+          username: 'ro',
+          remotePath: '/vault',
+        );
+
+        await tester.pumpWidget(
+          _wrapTv(
+            TvBrowserScreen(
+              app: app,
+              browser: browser,
+              source: const TvVaultSource.remote(profile),
+              syncStatus: FfiSyncStatus(
+                unread: BigInt.one,
+                others: BigInt.one,
+                missing: const ['vid1'],
+                bothKept: const [],
+              ),
+              onOpenVideo: (e) => openedVideo = e,
+              onOpenPhoto: (e) => openedPhoto = e,
+              onOpenAudio: (_) {},
+              onOpenSettings: () {},
+              onLock: () {},
+            ),
+            app: app,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Sync-state banner and Read-only badge are visible.
+        expect(find.byKey(const Key('tv_sync_status_banner')), findsOneWidget);
+        expect(find.text('Read-only'), findsOneWidget);
+        expect(find.text('Look for changes'), findsOneWidget);
+
+        // Verify ZERO mutation / export controls exist anywhere.
+        for (final forbidden in const [
+          'Add files',
+          'Add folder',
+          'Import',
+          'Rename',
+          'Move',
+          'Delete',
+          'Edit tags',
+          'Export',
+          'Save to device',
+          'Create archive',
+          'Rekey',
+          'Merge',
+          'New folder',
+          'New note',
+        ]) {
+          expect(
+            find.text(forbidden),
+            findsNothing,
+            reason: 'TV browser must never expose "$forbidden"',
+          );
+        }
+
+        // Open Trips folder.
+        await tester.tap(find.text('Trips'));
+        await tester.pumpAndSettle();
+        expect(browser.currentFolder, 'Trips');
+        expect(find.text('Up one folder'), findsOneWidget);
+        expect(find.text('beach.jpg'), findsOneWidget);
+        expect(find.text('mountain.jpg'), findsOneWidget);
+
+        // Open photo via D-pad / tap.
+        await tester.tap(find.text('beach.jpg'));
+        await tester.pump();
+        expect(openedPhoto?.id, 'img1');
+
+        // Go back up one folder.
+        await tester.tap(find.text('Up one folder'));
+        await tester.pumpAndSettle();
+        expect(browser.currentFolder, isEmpty);
+
+        // Open video.
+        await tester.tap(find.text('movie.mp4'));
+        await tester.pump();
+        expect(openedVideo?.id, 'vid1');
+
+        // Filter by tag.
+        await tester.tap(find.text('Tags'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('nature (1)'));
+        await tester.pumpAndSettle();
+        expect(find.text('mountain.jpg'), findsOneWidget);
+        expect(find.text('movie.mp4'), findsNothing);
+
+        // Search filter.
+        await tester.tap(find.text('All Files'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Search'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('tv_browser_search_field')),
+          'track2',
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('track2.flac'), findsOneWidget);
+        expect(find.text('movie.mp4'), findsNothing);
+      },
+    );
+  });
+
+  group('TvVideoPlayerScreen, TvPhotoViewerScreen & TvAudioPlayerScreen', () {
+    testWidgets('Video player handles D-pad seek, drawer, and Back dismisses HUD then exits', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      final backend = FakePyxisBackend(
+        platform: 'android',
+        initialEntries: _sampleEntries(),
+      );
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+      await app.openKnownVault('/tmp/v');
+      await app.unlockWithPassword('correct-horse-battery');
+
+      final videoEntry = _sampleEntries()[2];
+
+      await tester.pumpWidget(
+        _wrapTv(
+          Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => TvVideoPlayerScreen(
+                          app: app,
+                          playlist: [videoEntry],
+                          initialIndex: 0,
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('OPEN_VIDEO'),
+                ),
+              ),
+            ),
+          ),
+          app: app,
+        ),
+      );
+      await tester.tap(find.text('OPEN_VIDEO'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('tv_video_hud')), findsOneWidget);
+      expect(app.autoLock.isPlaying, isTrue);
+
+      // Right arrow seeks +10s.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(find.text('+10s'), findsOneWidget);
+
+      // Up arrow opens options drawer.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('tv_video_options_drawer')), findsOneWidget);
+
+      // Back closes drawer first, then hides HUD, then pops player.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('tv_video_options_drawer')), findsNothing);
+      expect(find.byKey(const Key('tv_video_hud')), findsOneWidget);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('tv_video_hud')), findsNothing);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.text('OPEN_VIDEO'), findsOneWidget);
+    });
+
+    testWidgets('Photo viewer supports D-pad prev/next, slideshow toggle, overlay, and exit', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      final backend = FakePyxisBackend(
+        platform: 'android',
+        initialEntries: _sampleEntries(),
+      );
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+      await app.openKnownVault('/tmp/v');
+      await app.unlockWithPassword('correct-horse-battery');
+
+      final photos = _sampleEntries().where((e) => e.kind == 'image').toList();
+
+      await tester.pumpWidget(
+        _wrapTv(
+          Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => TvPhotoViewerScreen(
+                          app: app,
+                          images: photos,
+                          initialIndex: 0,
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('OPEN_PHOTOS'),
+                ),
+              ),
+            ),
+          ),
+          app: app,
+        ),
+      );
+      await tester.tap(find.text('OPEN_PHOTOS'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('beach.jpg'), findsWidgets);
+      expect(find.text('1 / 2'), findsOneWidget);
+      expect(find.text('Slideshow OFF'), findsOneWidget);
+
+      // Next photo with Arrow Right.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(find.text('mountain.jpg'), findsWidgets);
+      expect(find.text('2 / 2'), findsOneWidget);
+
+      // Previous photo with Arrow Left.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pumpAndSettle();
+      expect(find.text('1 / 2'), findsOneWidget);
+
+      // Select toggles slideshow ON.
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pump();
+      expect(find.textContaining('Slideshow ON'), findsOneWidget);
+      expect(app.autoLock.isPlaying, isTrue);
+
+      // Arrow Up reveals info / interval overlay.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      expect(find.byKey(const Key('tv_photo_info_overlay')), findsOneWidget);
+
+      // Escape exits cleanly and turns off slideshow playing source.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.text('OPEN_PHOTOS'), findsOneWidget);
+    });
+
+    testWidgets('Full-screen audio player controls and Lock teardown in TvPyxisShell', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      final backend = FakePyxisBackend(
+        platform: 'android',
+        initialEntries: _sampleEntries(),
+        initialFolders: const ['Music'],
+      );
+      final app = PyxisAppController(backend);
+      final sources = TvSourcesController(
+        initialUsbVaults: const [
+          TvUsbVault(
+            volumeLabel: 'USB_AUDIO',
+            vaultName: 'Music Vault',
+            vaultPath: '/storage/USB/Music',
+            isPackLayout: false,
+          ),
+        ],
+      );
+      addTearDown(() async {
+        sources.dispose();
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await tester.pumpWidget(
+        _wrapTv(TvPyxisShell(app: app, sources: sources), app: app),
+      );
+      await tester.pumpAndSettle();
+
+      // Open USB vault -> Unlock -> Browser -> Music folder -> track1.flac
+      await tester.tap(find.text('Music Vault'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('tv_unlock_passphrase_field')),
+        'correct-horse-battery',
+      );
+      await tester.tap(find.text('Unlock'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Music'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('track1.flac'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Now Playing'), findsOneWidget);
+      expect(find.text('Queue (2)'), findsOneWidget);
+      expect(app.audio.isPlaying, isTrue);
+      expect(app.audio.currentTrack?.id, 'aud1');
+
+      // Toggle pause, next track, shuffle, repeat.
+      await tester.tap(find.text('Pause'));
+      await tester.pump();
+      expect(app.audio.isPlaying, isFalse);
+
+      await tester.tap(find.text('Next'));
+      await tester.pump();
+      expect(app.audio.currentTrack?.id, 'aud2');
+
+      await tester.tap(find.text('Shuffle: Off'));
+      await tester.pump();
+      expect(app.audio.shuffle, isTrue);
+
+      await tester.tap(find.text('Repeat: Off'));
+      await tester.pump();
+      expect(app.audio.repeatMode, AudioRepeatMode.all);
+
+      // Trigger vault Lock while audio viewer is pushed: audio stops and shell
+      // pops back to the Sources home screen.
+      await app.lockVault();
+      await tester.pumpAndSettle();
+
+      expect(app.audio.isActive, isFalse);
+      expect(app.audio.isPlaying, isFalse);
+      expect(find.text('Now Playing'), findsNothing);
+      expect(find.text('Remote Vaults'), findsOneWidget);
+    });
+  });
+
+  group('TvSettingsScreen', () {
+    testWidgets('updates cache limit, clears cache, switches credential mode, and updates theme', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      final backend = FakePyxisBackend(platform: 'android');
+      final app = PyxisAppController(backend);
+      final sources = TvSourcesController(
+        initialRemoteProfiles: const [
+          TvRemoteProfile(
+            id: 'r1',
+            label: 'Home SFTP',
+            protocol: TvRemoteProtocol.sftp,
+            host: 'nas.local',
+            username: 'ro',
+            remotePath: '/vault',
+            credentialMode: TvCredentialMode.savedKeystore,
+          ),
+        ],
+        initialCacheLimit: TvCacheLimit.mb512,
+        initialCachedCiphertextBytes: 128 * 1024 * 1024,
+      );
+      addTearDown(() async {
+        sources.dispose();
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      var backed = false;
+      await tester.pumpWidget(
+        _wrapTv(
+          TvSettingsScreen(
+            app: app,
+            sources: sources,
+            onBack: () => backed = true,
+          ),
+          app: app,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('TV Settings'), findsOneWidget);
+      expect(find.text('Cached ciphertext: 128 MB'), findsOneWidget);
+
+      // Change cache limit to 256 MiB.
+      await tester.tap(find.text('256 MiB'));
+      await tester.pumpAndSettle();
+      expect(sources.cacheLimit, TvCacheLimit.mb256);
+
+      // Clear cached ciphertext.
+      await tester.tap(find.text('Delete cached ciphertext'));
+      await tester.pumpAndSettle();
+      expect(sources.cachedCiphertextBytes, 0);
+      expect(find.text('Cached ciphertext: 0 B'), findsOneWidget);
+
+      // Switch credential mode from Saved to Ask every time.
+      await tester.tap(find.text('Switch to Ask every time'));
+      await tester.pumpAndSettle();
+      expect(
+        sources.remoteProfiles.single.credentialMode,
+        TvCredentialMode.askEveryTime,
+      );
+      expect(find.text('Switch to Save on TV'), findsOneWidget);
+
+      // Change auto-lock idle timeout to 5 min.
+      await tester.tap(find.text('5 min'));
+      await tester.pumpAndSettle();
+      expect(app.settings.autoLockMinutes, 5);
+
+      // Change dark surface & accent preset.
+      await tester.scrollUntilVisible(
+        find.text('AMOLED Pure Black'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.text('AMOLED Pure Black'));
+      await tester.pumpAndSettle();
+      expect(app.darkSurface, PyxisDarkSurface.amoled);
+
+      await tester.scrollUntilVisible(
+        find.text('Emerald'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.text('Emerald'));
+      await tester.pumpAndSettle();
+      expect(app.accentPreset, PyxisAccentPreset.emerald);
+
+      await tester.tap(find.text('Back'));
+      await tester.pump();
+      expect(backed, isTrue);
+    });
+  });
+}

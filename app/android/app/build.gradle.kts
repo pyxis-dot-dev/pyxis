@@ -42,6 +42,19 @@ android {
         }
     }
 
+    flavorDimensions += "formFactor"
+    productFlavors {
+        create("phone") {
+            dimension = "formFactor"
+            applicationId = "dev.pyxis.app"
+            isDefault = true
+        }
+        create("tv") {
+            dimension = "formFactor"
+            applicationId = "dev.pyxis.tv"
+        }
+    }
+
     sourceSets {
         getByName("main") {
             if (!isPlayStoreBuild) {
@@ -122,15 +135,26 @@ fun registerRustBuildTask(taskName: String, release: Boolean) = tasks.register<E
         args.add("--features")
         args.add("play-store")
     }
+    // Phase 2: Android TV builds will add `--features remote-direct,android-tv`
+    // (combined with `play-store` when isPlayStoreBuild is true) here once those
+    // Cargo features exist in crates/pyxis-ffi.
     commandLine(args)
 }
 
 val buildRustDebug = registerRustBuildTask("buildPyxisRustDebug", release = false)
 val buildRustRelease = registerRustBuildTask("buildPyxisRustRelease", release = true)
 
-tasks.matching { it.name.startsWith("mergeDebugJniLibFolders") }.configureEach {
+tasks.matching {
+    it.name.startsWith("merge") &&
+        it.name.endsWith("JniLibFolders") &&
+        it.name.contains("Debug")
+}.configureEach {
     dependsOn(buildRustDebug)
 }
-tasks.matching { it.name.startsWith("mergeProfileJniLibFolders") || it.name.startsWith("mergeReleaseJniLibFolders") }.configureEach {
+tasks.matching {
+    it.name.startsWith("merge") &&
+        it.name.endsWith("JniLibFolders") &&
+        (it.name.contains("Profile") || it.name.contains("Release"))
+}.configureEach {
     dependsOn(buildRustRelease)
 }
