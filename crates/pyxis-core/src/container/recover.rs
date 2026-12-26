@@ -12,8 +12,8 @@
 //! Partially readable files are listed and, if requested, copied only as
 //! far as a contiguous authenticated prefix (every included page must
 //! check out). Unauthenticated bytes are never returned or written.
-//! Plaintext never touches the disk: the destination is a new container
-//! written under a temporary folder name and renamed into place.
+//! Plaintext never touches the disk: the destination is a new container.
+//! Its `vault.pxh` is written last, so an unfinished one is no vault.
 //!
 //! If the source has an unfinished container rekey, check and salvage first
 //! finish or undo that rekey under the held lock, then inspect the live pair.
@@ -25,8 +25,8 @@ use super::packs::{
 use super::{
     CONTAINER_FILE, Container, ContainerError, ContainerParams, DEFAULT_PAGE_SIZE, Disk, EntryKind,
     HEADER_FILE, IndexEntry, KIND_DATA, KIND_THUMB, LogicalIndex, MAX_PAGE_SIZE, NO_MOVES, PageRef,
-    PageSource, SuperParsed, SuperblockHealth, check_lock, create_inner, create_staged_container,
-    data_room, decode_index, expected_file_len, index_room, pages_for_bytes,
+    PageSource, SuperParsed, SuperblockHealth, check_lock, create_staged_container,
+    create_unfinished, data_room, decode_index, expected_file_len, index_room, pages_for_bytes,
     validate_superblock_pair, vault_path_exists,
 };
 use crate::cipher::FILE_RANDOM_LEN;
@@ -964,11 +964,6 @@ impl Inspector {
     ) -> Result<SalvageReport, ContainerError> {
         refuse_existing_dest(dest)?;
         let (mut report, live, plan, new) = self.plan_salvage(options, should_stop)?;
-        let temp = temp_dest(dest)?;
-        if temp.exists() {
-            // A leftover from a cancelled or crashed earlier attempt.
-            let _ = fs::remove_dir_all(&temp);
-        }
         if should_stop() {
             return Err(ContainerError::Cancelled);
         }
@@ -978,8 +973,8 @@ impl Inspector {
             // of the overall bar so later copies still have room.
             progress(done, total.saturating_mul(2).max(1));
         };
-        let created = create_inner(
-            &temp,
+        let mut unfinished = create_unfinished(
+            dest,
             password,
             keyfile_digest,
             self.algorithm,
@@ -990,60 +985,28 @@ impl Inspector {
             false,
             create_progress,
             should_stop,
-        );
-        let (_header, _key, dest_lock, mut dest_c) = match created {
-            Ok(v) => v,
-            Err(e) => {
-                cleanup_temp(&temp);
-                return Err(e);
-            }
-        };
-        dest_c.set_auto_grow(true);
-        dest_c.set_unseen(true);
+        )?;
+        unfinished.container.set_auto_grow(true);
 
-        let copy_result = self.copy_plan(
+        let copied = self.copy_plan(
             &live,
             &plan,
-            &mut dest_c,
-            &dest_lock,
+            &mut unfinished.container,
+            &unfinished.lock,
             &mut report,
             options,
             progress,
             should_stop,
         );
-        // Release the destination before the rename so the lock file can
-        // move with the folder. The source was opened read-only.
-        drop(dest_c);
-        drop(dest_lock);
-        if let Err(e) = copy_result {
-            cleanup_temp(&temp);
+        let copied = match copied {
+            Ok(()) if should_stop() => Err(ContainerError::Cancelled),
+            copied => copied,
+        };
+        if let Err(e) = copied {
+            unfinished.abandon();
             return Err(e);
         }
-        store::sync_dir(&temp);
-        if should_stop() {
-            cleanup_temp(&temp);
-            return Err(ContainerError::Cancelled);
-        }
-        refuse_existing_dest(dest)?;
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(ContainerError::from)?;
-        }
-        if let Err(e) = fs::rename(&temp, dest) {
-            // Leave the complete vault under the temporary name rather
-            // than deleting a successful recovery.
-            return Err(ContainerError::Io(io::Error::new(
-                e.kind(),
-                format!(
-                    "the recovered vault was written to {} but could not be moved into place ({e})",
-                    temp.display()
-                ),
-            )));
-        }
-        if let Some(parent) = dest.parent() {
-            store::sync_dir(parent);
-        }
+        drop(unfinished.finish()?);
         let (partial_recovered, partial_skipped) = split_partial(&report.partial, options);
         Ok(SalvageReport {
             dest: dest.to_path_buf(),
@@ -1614,31 +1577,6 @@ fn refuse_existing_dest(dest: &Path) -> Result<(), ContainerError> {
     Ok(())
 }
 
-fn temp_dest(dest: &Path) -> Result<PathBuf, ContainerError> {
-    let name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .ok_or(ContainerError::InvalidInput(
-            "the recovery destination needs a folder name",
-        ))?;
-    if name.starts_with('.') && name.ends_with(".pyxis-recover-tmp") {
-        return Err(ContainerError::InvalidInput(
-            "that destination name is reserved for an in-progress recovery",
-        ));
-    }
-    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
-    let tmp_name = format!(".{name}.pyxis-recover-tmp");
-    Ok(match parent {
-        Some(p) => p.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    })
-}
-
-fn cleanup_temp(dir: &Path) {
-    let _ = fs::remove_dir_all(dir);
-}
-
 #[cfg(test)]
 impl Container {
     pub(crate) fn test_data_offsets(&self, id: &EntryId) -> Vec<u64> {
@@ -2098,15 +2036,77 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ContainerError::Cancelled), "{err}");
         assert!(!other.exists());
-        assert!(
-            !tmp.0.read_dir().unwrap().flatten().any(|e| e
-                .file_name()
-                .to_string_lossy()
-                .contains("pyxis-recover-tmp")),
-            "a cancelled recovery left a temporary folder"
-        );
+        assert_eq!(names_in(&tmp.0), ["recovered", "vault"]);
         drop(c);
         drop(lock);
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = (dir.read_dir().unwrap())
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Renaming a folder with files that are still being uploaded fails or
+    /// loses some of them on a network mount, so there must be no other folder.
+    #[test]
+    fn a_copy_is_made_in_its_folder_and_is_no_vault_until_it_is_complete() {
+        for layout in [Layout::SingleFile, Layout::Packs { hide_used: false }] {
+            for is_there in [false, true] {
+                let tmp = Scratch::new();
+                let (lock, mut c) = create_at(&tmp.vault());
+                c.add(&lock, "a.txt", b"first").unwrap();
+                c.add(&lock, "b.txt", b"second").unwrap();
+                let dest = tmp.dest();
+                if is_there {
+                    fs::create_dir(&dest).unwrap();
+                }
+
+                // Cancelled after the first file.
+                let copied = std::cell::Cell::new(0);
+                let result = c.convert(
+                    &dest,
+                    PW,
+                    None,
+                    layout,
+                    None,
+                    &mut |done, total| {
+                        if total == 2 {
+                            copied.set(done);
+                        }
+                    },
+                    &|| copied.get() == 1,
+                );
+                assert!(matches!(result, Err(ContainerError::Cancelled)));
+                assert_eq!(copied.get(), 1);
+                assert_eq!(dest.exists(), is_there);
+                if is_there {
+                    assert!(names_in(&dest).is_empty());
+                }
+
+                let mut seen = 0;
+                c.convert(
+                    &dest,
+                    PW,
+                    None,
+                    layout,
+                    None,
+                    &mut |_, _| {
+                        seen += 1;
+                        assert_eq!(names_in(&tmp.0), ["recovered", "vault"]);
+                        assert!(!dest.join(HEADER_FILE).exists());
+                    },
+                    &|| false,
+                )
+                .unwrap();
+                assert!(seen > 0);
+                assert_eq!(names_in(&tmp.0), ["recovered", "vault"]);
+                let (_k, _lock, copy) = reopen(&dest);
+                assert_eq!(copy.list().len(), 2);
+            }
+        }
     }
 
     #[test]
