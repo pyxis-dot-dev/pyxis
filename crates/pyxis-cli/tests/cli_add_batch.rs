@@ -109,10 +109,12 @@ fn add_folder_recursively_writes_one_root_and_skips_symlinks() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stdout.contains("Added 3 file(s)"), "{stdout}");
     #[cfg(unix)]
-    assert!(stderr.contains("symbolic link"), "{stderr}");
+    {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("symbolic link"), "{stderr}");
+    }
 
     // All 3 files went into ONE batch commit (1 new root, not 3 or 6).
     let roots_after = fs::read_dir(vault.join("roots")).unwrap().count();
