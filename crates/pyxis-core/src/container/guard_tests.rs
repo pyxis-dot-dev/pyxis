@@ -260,7 +260,9 @@ fn a_missing_or_cut_short_file_is_refused() {
     d.c.add(&d.lock, "a.txt", b"a").unwrap();
 }
 
-/// An unplugged drive or a renamed folder is not another version.
+/// An unplugged drive or a renamed folder is not another version. Windows
+/// does not rename a folder with open files in it.
+#[cfg(not(windows))]
 #[test]
 fn a_vault_folder_that_is_gone_is_an_io_error() {
     let mut d = two_devices();

@@ -241,6 +241,7 @@ fn pack_layout_matches_the_document() {
         let value = header.windows(record.len()).any(|b| b == record);
         assert!(value, "type, length and value of the extension");
         assert_eq!(u32::from_le_bytes(header[30..34].try_into().unwrap()), 8);
+        drop((vault, lock));
         std::fs::remove_dir_all(&dir).unwrap();
         (packs, roots)
     };

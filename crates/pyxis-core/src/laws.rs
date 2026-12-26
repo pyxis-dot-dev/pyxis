@@ -194,10 +194,8 @@ fn create_any(dir: &Path, alg: Algorithm, in_packs: bool) -> (store::VaultLock, 
 
 /// The files of a pack vault with this ending.
 fn pack_files(dir: &Path, ending: &str) -> Vec<PathBuf> {
-    let files = all_file_bytes(dir).into_iter().map(|(path, _)| path);
-    let mut files: Vec<_> = files
-        .filter(|path| path.extension().is_some_and(|e| e == ending))
-        .collect();
+    let mut files = all_files(dir);
+    files.retain(|path| path.extension().is_some_and(|e| e == ending));
     files.sort();
     files
 }
@@ -236,7 +234,7 @@ struct Quiet;
 impl RekeyObserver for Quiet {}
 
 /// Every file under `dir` (the vault folder and anything beside it).
-fn all_file_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+fn all_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
@@ -245,11 +243,20 @@ fn all_file_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             if path.is_dir() {
                 todo.push(path);
             } else {
-                out.push((path.clone(), fs::read(&path).unwrap()));
+                out.push(path);
             }
         }
     }
     out
+}
+
+/// Every file under `dir` with its content. No vault in there may be open:
+/// Windows does not let anyone read a lock file that is held.
+fn all_file_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let files = all_files(dir).into_iter();
+    files
+        .map(|path| (path.clone(), fs::read(&path).unwrap()))
+        .collect()
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1915,11 +1922,12 @@ proptest! {
         let scratch = Scratch::new();
         let first = scratch.0.join("0");
         drop(create_any(&first, alg, in_packs));
+        let files = all_file_bytes(&first);
         let mut devices = Vec::new();
         for n in 0..n_devices {
             let dir = scratch.0.join(n.to_string());
             if n > 0 {
-                for (path, bytes) in all_file_bytes(&first) {
+                for (path, bytes) in &files {
                     let path = dir.join(path.strip_prefix(&first).unwrap());
                     fs::create_dir_all(path.parent().unwrap()).unwrap();
                     fs::write(path, bytes).unwrap();
