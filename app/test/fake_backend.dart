@@ -944,6 +944,19 @@ class FakePyxisBackend implements PyxisBackend {
 
   String? lastRecoverPlace;
 
+  /// The folder in another app that the user picks for the next copy.
+  String? remoteCopyFolder;
+
+  @override
+  Future<FfiCopyDest?> copyDestFromName(
+    String name, {
+    required String place,
+    required bool toSynced,
+  }) async => FfiCopyDest(
+    path: (await recoverDestFromName(name, place: place))!,
+    remoteFolder: remoteCopyFolder,
+  );
+
   @override
   Future<FfiSalvageView> recoverContainer({
     required String dest,

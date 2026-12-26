@@ -69,6 +69,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiCompactionPlan dco_decode_box_autoadd_ffi_compaction_plan(dynamic raw);
 
   @protected
+  FfiCopyDest dco_decode_box_autoadd_ffi_copy_dest(dynamic raw);
+
+  @protected
   FfiCreateArchiveRequest dco_decode_box_autoadd_ffi_create_archive_request(
     dynamic raw,
   );
@@ -188,6 +191,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiConflictMode dco_decode_ffi_conflict_mode(dynamic raw);
+
+  @protected
+  FfiCopyDest dco_decode_ffi_copy_dest(dynamic raw);
 
   @protected
   FfiCreateArchiveRequest dco_decode_ffi_create_archive_request(dynamic raw);
@@ -533,6 +539,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  FfiCopyDest? dco_decode_opt_box_autoadd_ffi_copy_dest(dynamic raw);
+
+  @protected
   FfiDeleteReport? dco_decode_opt_box_autoadd_ffi_delete_report(dynamic raw);
 
   @protected
@@ -659,6 +668,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiCompactionPlan sse_decode_box_autoadd_ffi_compaction_plan(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiCopyDest sse_decode_box_autoadd_ffi_copy_dest(
     SseDeserializer deserializer,
   );
 
@@ -828,6 +842,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiConflictMode sse_decode_ffi_conflict_mode(SseDeserializer deserializer);
+
+  @protected
+  FfiCopyDest sse_decode_ffi_copy_dest(SseDeserializer deserializer);
 
   @protected
   FfiCreateArchiveRequest sse_decode_ffi_create_archive_request(
@@ -1233,6 +1250,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  FfiCopyDest? sse_decode_opt_box_autoadd_ffi_copy_dest(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FfiDeleteReport? sse_decode_opt_box_autoadd_ffi_delete_report(
     SseDeserializer deserializer,
   );
@@ -1401,6 +1423,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ffi_compaction_plan(
     FfiCompactionPlan self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_copy_dest(
+    FfiCopyDest self,
     SseSerializer serializer,
   );
 
@@ -1616,6 +1644,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     FfiConflictMode self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_ffi_copy_dest(FfiCopyDest self, SseSerializer serializer);
 
   @protected
   void sse_encode_ffi_create_archive_request(
@@ -2178,6 +2209,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_ffi_compaction_plan(
     FfiCompactionPlan? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_copy_dest(
+    FfiCopyDest? self,
     SseSerializer serializer,
   );
 

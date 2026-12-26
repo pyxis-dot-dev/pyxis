@@ -416,6 +416,28 @@ class FfiConflictInfo {
 
 enum FfiConflictMode { keepBoth, skip, replace }
 
+/// Where a copy of the open vault is to go.
+class FfiCopyDest {
+  /// For `convert_vault`.
+  final String path;
+
+  /// If it is in another app: the name of the folder that was chosen there.
+  final String? remoteFolder;
+
+  const FfiCopyDest({required this.path, this.remoteFolder});
+
+  @override
+  int get hashCode => path.hashCode ^ remoteFolder.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiCopyDest &&
+          runtimeType == other.runtimeType &&
+          path == other.path &&
+          remoteFolder == other.remoteFolder;
+}
+
 /// Request to create an in-vault archive. Intentionally does not implement
 /// `Debug` or `Clone` so the raw FFI `password` string cannot be formatted
 /// into logs or duplicated on the heap before `From` wraps it in `Zeroizing`.

@@ -308,6 +308,15 @@ abstract class PyxisBackend {
   /// "Where to keep it" choice (`app`, `default`, `pick`). Null if the
   /// folder picker was cancelled.
   Future<String?> recoverDestFromName(String name, {String? place});
+
+  /// Android: where a copy of the open vault called [name] goes, for
+  /// [convertVault]. With [toSynced], the folder that the user picks can also
+  /// be in another app. Null if the folder picker was cancelled.
+  Future<FfiCopyDest?> copyDestFromName(
+    String name, {
+    required String place,
+    required bool toSynced,
+  });
   Future<FfiSalvageView> recoverContainer({
     required String dest,
     required String password,
@@ -690,6 +699,12 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<String?> recoverDestFromName(String name, {String? place}) =>
       _handle.recoverDestFromName(name: name, place: place);
+  @override
+  Future<FfiCopyDest?> copyDestFromName(
+    String name, {
+    required String place,
+    required bool toSynced,
+  }) => _handle.copyDestFromName(name: name, place: place, toSynced: toSynced);
   @override
   Future<FfiSalvageView> recoverContainer({
     required String dest,

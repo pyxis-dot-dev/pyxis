@@ -35,7 +35,7 @@ use pyxis_service::pdf::{PdfOpenResult, PdfPageSize, PdfSearchHit};
 use pyxis_service::platform::{Platform, PlatformInfo};
 use pyxis_service::quick::flow::{PolicyChange, Status};
 use pyxis_service::quick::policy::Policy;
-use pyxis_service::remote::RemoteDetails;
+use pyxis_service::remote::{CopyDest, RemoteDetails};
 use pyxis_service::strength::{Estimate, PresetView, StrengthChoices};
 use pyxis_service::synced::{CleanupDetails, SyncStatus, SyncedDetails};
 use pyxis_service::tagcmds::TagChange;
@@ -200,6 +200,24 @@ impl From<RemoteDetails> for FfiRemoteDetails {
         Self {
             name: v.name,
             cached_bytes: v.cached_bytes,
+        }
+    }
+}
+
+/// Where a copy of the open vault is to go.
+#[derive(Debug, Clone)]
+pub struct FfiCopyDest {
+    /// For `convert_vault`.
+    pub path: String,
+    /// If it is in another app: the name of the folder that was chosen there.
+    pub remote_folder: Option<String>,
+}
+
+impl From<CopyDest> for FfiCopyDest {
+    fn from(v: CopyDest) -> Self {
+        Self {
+            path: v.path,
+            remote_folder: v.remote_folder,
         }
     }
 }

@@ -94,13 +94,24 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   /// Copies everything in the open vault into a new one at `dest`: for a
   /// synced folder (`hide_used`: padded, `large`: for up to 4 TiB), or with
   /// a single file. Same password and keyfile, a new master key, no recovery
-  /// key. The open vault is not changed.
+  /// key. The open vault is not changed. `dest` is a folder, or the path that
+  /// `copy_dest_from_name` gave.
   Future<void> convertVault({
     required String dest,
     required String password,
     required bool toSynced,
     required bool hideUsed,
     required bool large,
+  });
+
+  /// Android: where a copy of the open vault goes that is called `name`,
+  /// kept where `place` says (`app`, `default`, or `pick`). One for a synced
+  /// folder can also go to a folder of another app. `None` when the folder
+  /// picker was cancelled.
+  Future<FfiCopyDest?> copyDestFromName({
+    required String name,
+    String? place,
+    required bool toSynced,
   });
 
   Future<FfiCreateArchiveResult> createArchive({

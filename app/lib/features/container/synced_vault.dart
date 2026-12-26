@@ -81,6 +81,7 @@ class NewVaultPlaceFields extends StatelessWidget {
     required this.placeKey,
     required this.vaultsAnywhere,
     required this.onPlaceChanged,
+    this.canBeRemote = false,
   });
 
   final TextEditingController name;
@@ -92,6 +93,9 @@ class NewVaultPlaceFields extends StatelessWidget {
   final Key placeKey;
   final bool vaultsAnywhere;
   final ValueChanged<String>? onPlaceChanged;
+
+  /// The folder can also be in another app, such as one for a server.
+  final bool canBeRemote;
 
   @override
   Widget build(BuildContext context) {
@@ -110,9 +114,12 @@ class NewVaultPlaceFields extends StatelessWidget {
             isExpanded: true,
             decoration: const InputDecoration(labelText: 'Where to keep it'),
             items: [
-              for (final (value, label) in const [
+              for (final (value, label) in [
                 ('default', 'Documents/Pyxis (default)'),
-                ('pick', 'Choose folder…'),
+                (
+                  'pick',
+                  canBeRemote ? 'Choose folder, or a server…' : 'Choose folder…',
+                ),
                 ('app', 'Inside Pyxis (app storage)'),
               ])
                 DropdownMenuItem(
@@ -126,6 +133,20 @@ class NewVaultPlaceFields extends StatelessWidget {
                     if (v != null) onPlaceChanged(v);
                   },
           ),
+          if (canBeRemote && place == 'pick')
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                'To put it on a server, choose a folder of an app that '
+                'connects there, such as SFTP-SAF. The copy goes straight to '
+                'the server and takes no space on this phone. Pyxis makes a '
+                'new folder for the vault in the one you choose.',
+                style: TextStyle(
+                  color: PyxisPalette.of(context).muted,
+                  fontSize: 12,
+                ),
+              ),
+            ),
           const SizedBox(height: 10),
         ],
       ],
@@ -186,6 +207,9 @@ class _ConvertScreenState extends State<ConvertScreen> {
   PyxisUiError? _error;
   String? _doneAt;
 
+  /// It is there in another app.
+  bool _isRemote = false;
+
   PyxisAppController get _app => widget.app;
   bool get _isAndroid => _app.platformInfo.platform == 'android';
 
@@ -200,11 +224,18 @@ class _ConvertScreenState extends State<ConvertScreen> {
   static PyxisUiError _invalid(String message) =>
       PyxisUiError(code: 'invalid-input', message: message);
 
-  Future<String?> _chooseDest() {
-    if (!_isAndroid) return _app.backend.pickRecoverDest();
+  Future<FfiCopyDest?> _chooseDest() async {
+    if (!_isAndroid) {
+      final path = await _app.backend.pickRecoverDest();
+      return path == null ? null : FfiCopyDest(path: path);
+    }
     final name = _name.text.trim();
     if (name.isEmpty) throw _invalid('Enter a name for the new vault.');
-    return _app.backend.recoverDestFromName(name, place: _place);
+    return _app.backend.copyDestFromName(
+      name,
+      place: _place,
+      toSynced: widget.toSynced,
+    );
   }
 
   Future<void> _convert() async {
@@ -218,10 +249,11 @@ class _ConvertScreenState extends State<ConvertScreen> {
       if (_password.text.isEmpty) {
         throw _invalid('Enter the password of this vault.');
       }
+      final name = _name.text.trim();
       final dest = await _chooseDest();
-      if (dest == null || dest.isEmpty) return;
+      if (dest == null || dest.path.isEmpty) return;
       await _app.backend.convertVault(
-        dest: dest,
+        dest: dest.path,
         password: _password.text,
         toSynced: widget.toSynced,
         hideUsed: _hideUsed,
@@ -229,7 +261,11 @@ class _ConvertScreenState extends State<ConvertScreen> {
       );
       if (!mounted) return;
       _password.clear();
-      setState(() => _doneAt = dest);
+      final folder = dest.remoteFolder;
+      setState(() {
+        _isRemote = folder != null;
+        _doneAt = folder == null ? dest.path : '"$name" in the folder "$folder"';
+      });
     } catch (e) {
       final error = PyxisUiError.from(e);
       if (error.code != 'cancelled' && mounted) setState(() => _error = error);
@@ -294,7 +330,11 @@ class _ConvertScreenState extends State<ConvertScreen> {
                 'The new vault is at $doneAt. It has everything that is in '
                 'this one and opens the same way, but has a new master key '
                 'and no recovery key. This vault is unchanged and still open: '
-                'check the new one before you delete it.',
+                'check the new one before you delete it.'
+                '${_isRemote ? '\n\nTo open the new one, lock this vault and '
+                          'choose it in the list of vaults. This phone can show '
+                          'what is in it. To change it, open it on a '
+                          'computer.' : ''}',
                 style: const TextStyle(fontSize: 13),
               ),
             ),
@@ -308,6 +348,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
               place: _place,
               placeKey: const Key('convert-place'),
               vaultsAnywhere: _app.platformInfo.vaultsAnywhere,
+              canBeRemote: widget.toSynced,
               onPlaceChanged: _busy
                   ? null
                   : (v) => setState(() => _place = v),

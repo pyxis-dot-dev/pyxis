@@ -13,7 +13,7 @@
 
 use crate::dto::{
     FfiAddResult, FfiAppInfo, FfiArchiveInspection, FfiCapacityStatus, FfiCheckResult,
-    FfiCheckView, FfiCleanupDetails, FfiCompactionPlan, FfiCreateArchiveRequest,
+    FfiCheckView, FfiCleanupDetails, FfiCompactionPlan, FfiCopyDest, FfiCreateArchiveRequest,
     FfiCreateArchiveResult, FfiDeleteResult, FfiDiscExtractRequest, FfiDiscExtractResult,
     FfiDiscFolder, FfiDiscInfo, FfiEntryInfo, FfiEntryList, FfiError, FfiEstimate, FfiExportResult,
     FfiExtractRequest, FfiExtractResult, FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMergeCopy,
@@ -723,7 +723,8 @@ impl PyxisHandle {
     /// Copies everything in the open vault into a new one at `dest`: for a
     /// synced folder (`hide_used`: padded, `large`: for up to 4 TiB), or with
     /// a single file. Same password and keyfile, a new master key, no recovery
-    /// key. The open vault is not changed.
+    /// key. The open vault is not changed. `dest` is a folder, or the path that
+    /// `copy_dest_from_name` gave.
     pub fn convert_vault(
         &self,
         dest: String,
@@ -827,6 +828,20 @@ impl PyxisHandle {
         self.service
             .recover_dest_from_name(&name, place)
             .map_err(Into::into)
+    }
+
+    /// Android: where a copy of the open vault goes that is called `name`,
+    /// kept where `place` says (`app`, `default`, or `pick`). One for a synced
+    /// folder can also go to a folder of another app. `None` when the folder
+    /// picker was cancelled.
+    pub fn copy_dest_from_name(
+        &self,
+        name: String,
+        place: Option<String>,
+        to_synced: bool,
+    ) -> Result<Option<FfiCopyDest>, FfiError> {
+        let dest = (self.service).copy_dest_from_name(&name, place, to_synced)?;
+        Ok(dest.map(Into::into))
     }
 
     pub fn recover_container(

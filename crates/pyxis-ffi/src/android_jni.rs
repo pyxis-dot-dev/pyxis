@@ -293,6 +293,17 @@ impl FilePickerProvider for AndroidFilePicker {
         Ok(())
     }
 
+    fn pick_new_vault_tree(&self) -> Result<Option<PickedTreeInfo>, AppError> {
+        let picked: PickedTreeReply = call_plugin("pickNewVaultTree", serde_json::json!({}))?;
+        Ok(picked_tree(picked))
+    }
+
+    fn keep_tree(&self, tree_uri: &str) -> Result<(), AppError> {
+        let _: serde_json::Value =
+            call_plugin("keepTree", serde_json::json!({ "tree": tree_uri }))?;
+        Ok(())
+    }
+
     fn list_tree_children(
         &self,
         tree_uri: &str,

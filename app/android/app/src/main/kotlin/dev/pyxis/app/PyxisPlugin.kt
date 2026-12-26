@@ -140,6 +140,8 @@ class PyxisPlugin(private val activity: FragmentActivity) {
   fun dispatch(command: String, args: JSONObject): JSONObject = when (command) {
     "pickTree" -> pickTree()
     "pickRemoteTree" -> pickRemoteTree()
+    "pickNewVaultTree" -> pickNewVaultTree()
+    "keepTree" -> keepTree(args)
     "releaseTree" -> releaseTree(args)
     "pickSaveFolder" -> pickSaveFolder()
     "pickSaveFile" -> pickSaveFile(args)
@@ -228,6 +230,28 @@ class PyxisPlugin(private val activity: FragmentActivity) {
         // It can be read until Pyxis is closed. After that, listChildren says
         // "not-allowed", and the user has to choose the folder again.
       }
+    }
+    return out
+  }
+
+  // The folder for a new vault, on the phone or in another app. The permission
+  // ends with the app, unless keepTree keeps the part that is for reading.
+  private fun pickNewVaultTree(): JSONObject {
+    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+    intent.addFlags(
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+    )
+    return treeResult(launchForResult(intent))
+  }
+
+  private fun keepTree(args: JSONObject): JSONObject {
+    val out = JSONObject()
+    try {
+      val tree = Uri.parse(args.getString("tree"))
+      resolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (_: SecurityException) {
+      // As in pickRemoteTree.
     }
     return out
   }
