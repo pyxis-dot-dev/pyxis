@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
@@ -17,13 +19,14 @@ class BrowserSidebar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
-    return Container(
-      width: 260,
-      decoration: BoxDecoration(
-        color: p.panel,
-        border: Border(right: BorderSide(color: p.line)),
-      ),
-      child: Column(
+    return Material(
+      color: p.panel,
+      child: Container(
+        width: 260,
+        decoration: BoxDecoration(
+          border: Border(right: BorderSide(color: p.line)),
+        ),
+        child: Column(
         children: [
           Padding(
             padding: const EdgeInsets.all(10),
@@ -57,6 +60,7 @@ class BrowserSidebar extends StatelessWidget {
                   ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -130,10 +134,13 @@ class _FolderTreeListState extends State<_FolderTreeList> {
                         }),
                         child: Padding(
                           padding: const EdgeInsets.only(right: 4),
-                          child: PyxisIcon(
-                            isCollapsed ? 'chevron-right' : 'chevron-left',
-                            size: 14,
-                            color: p.muted,
+                          child: Transform.rotate(
+                            angle: isCollapsed ? 0.0 : math.pi / 2,
+                            child: PyxisIcon(
+                              'chevron-right',
+                              size: 14,
+                              color: p.muted,
+                            ),
                           ),
                         ),
                       )

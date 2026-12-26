@@ -49,6 +49,7 @@ class _VideoSeekBarState extends State<VideoSeekBar> {
   double? _dragFraction;
   DateTime _lastScrub = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _trailingScrub;
+  Timer? _commitTimer;
 
   bool get _active => widget.enabled && widget.duration > Duration.zero;
 
@@ -61,6 +62,7 @@ class _VideoSeekBarState extends State<VideoSeekBar> {
       width <= 0 ? 0 : (dx / width).clamp(0.0, 1.0);
 
   void _scrubTo(double fraction) {
+    _commitTimer?.cancel();
     widget.onInteraction?.call();
     setState(() => _dragFraction = fraction);
     final scrub = widget.onScrub;
@@ -84,11 +86,12 @@ class _VideoSeekBarState extends State<VideoSeekBar> {
 
   void _commit() {
     _trailingScrub?.cancel();
+    _commitTimer?.cancel();
     final f = _dragFraction;
     if (f != null) widget.onSeek(_at(f));
     // Hold the dragged position for a moment so the thumb does not flick back
     // to the old time before the seek's first position report arrives.
-    Timer(const Duration(milliseconds: 250), () {
+    _commitTimer = Timer(const Duration(milliseconds: 250), () {
       if (mounted) setState(() => _dragFraction = null);
     });
   }
@@ -96,6 +99,7 @@ class _VideoSeekBarState extends State<VideoSeekBar> {
   @override
   void dispose() {
     _trailingScrub?.cancel();
+    _commitTimer?.cancel();
     super.dispose();
   }
 
@@ -125,6 +129,7 @@ class _VideoSeekBarState extends State<VideoSeekBar> {
             // then sets its own position.
             onTapCancel: () {
               _trailingScrub?.cancel();
+              _commitTimer?.cancel();
               setState(() => _dragFraction = null);
             },
             onHorizontalDragStart: _active

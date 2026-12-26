@@ -6,6 +6,8 @@ import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/features/browser/progress_panel.dart';
+import 'package:pyxis/features/browser/vault_tree.dart';
 
 String _leafOf(String path) {
   final idx = path.lastIndexOf('/');
@@ -145,23 +147,33 @@ class _CompressDialogState extends State<_CompressDialog> {
     final p = PyxisPalette.of(context);
     final hasPassword = _passCtrl.text.isNotEmpty;
     final supportsHeaderEnc = _format != FfiArchiveFormat.zip;
+    final destLabel = widget.browser.currentFolder.isEmpty
+        ? 'the vault root'
+        : '"${widget.browser.currentFolder}/"';
 
-    return AlertDialog(
-      title: Row(
-        children: [
-          PyxisIcon('archive', size: 20, color: p.accent),
-          const SizedBox(width: 8),
-          Text('Compress ${plural(widget.items.length, 'item')}'),
-        ],
-      ),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextField(
+    return PopScope(
+      canPop: !_busy,
+      child: AlertDialog(
+        title: Row(
+          children: [
+            PyxisIcon('archive', size: 20, color: p.accent),
+            const SizedBox(width: 8),
+            Text('Compress ${plural(widget.items.length, 'item')}'),
+          ],
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Saving archive into $destLabel.',
+                  style: TextStyle(fontSize: 12, color: p.muted),
+                ),
+                const SizedBox(height: 10),
+                TextField(
                 controller: _nameCtrl,
                 enabled: !_busy,
                 decoration: InputDecoration(
@@ -290,7 +302,16 @@ class _CompressDialogState extends State<_CompressDialog> {
               ],
               if (_busy) ...[
                 const SizedBox(height: 10),
-                const LinearProgressIndicator(),
+                ListenableBuilder(
+                  listenable: widget.browser.app,
+                  builder: (_, _) {
+                    final progress = widget.browser.app.progress;
+                    if (progress != null) {
+                      return ProgressPanel(progress: progress);
+                    }
+                    return const LinearProgressIndicator();
+                  },
+                ),
               ],
             ],
           ),
@@ -308,6 +329,7 @@ class _CompressDialogState extends State<_CompressDialog> {
           child: const Text('Compress'),
         ),
       ],
+    ),
     );
   }
 }
@@ -397,11 +419,12 @@ class _ExtractDialogState extends State<_ExtractDialog> {
       _error = null;
     });
 
+    final destFolder = parentFolderOf(widget.entry.name);
     try {
       await widget.browser.extractArchive(
         FfiExtractRequest(
           entryId: widget.entry.id,
-          destFolder: widget.browser.currentFolder,
+          destFolder: destFolder,
           createSubfolder: _createSubfolder,
           password: pw.isEmpty ? null : pw,
           conflictMode: _conflictMode,
@@ -426,28 +449,39 @@ class _ExtractDialogState extends State<_ExtractDialog> {
     final insp = _inspection;
     final readOnly = widget.browser.app.vaultInfo?.readOnly ?? false;
     final needsPassword = insp?.encrypted ?? false;
+    final destFolder = parentFolderOf(widget.entry.name);
+    final destLabel = destFolder.isEmpty ? 'the vault root' : '"$destFolder/"';
 
-    return AlertDialog(
-      title: Row(
-        children: [
-          PyxisIcon('archive', size: 20, color: p.accent),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              _leafOf(widget.entry.name),
-              overflow: TextOverflow.ellipsis,
+    return PopScope(
+      canPop: !_extracting,
+      child: AlertDialog(
+        title: Row(
+          children: [
+            PyxisIcon('archive', size: 20, color: p.accent),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                _leafOf(widget.entry.name),
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
-          ),
-        ],
-      ),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 460),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (_loading) ...[
+          ],
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 460),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (!readOnly && !_loading && insp != null) ...[
+                  Text(
+                    'Extracting into $destLabel.',
+                    style: TextStyle(fontSize: 12, color: p.muted),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                if (_loading) ...[
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 16),
                   child: Center(child: CircularProgressIndicator()),
@@ -591,13 +625,15 @@ class _ExtractDialogState extends State<_ExtractDialog> {
                         ? null
                         : (v) => setState(() => _createSubfolder = v ?? true),
                   ),
-                  Row(
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       Text(
                         'If a file exists:',
                         style: TextStyle(fontSize: 13, color: p.muted),
                       ),
-                      const SizedBox(width: 10),
                       DropdownButton<FfiConflictMode>(
                         value: _conflictMode,
                         onChanged: _extracting
@@ -648,7 +684,16 @@ class _ExtractDialogState extends State<_ExtractDialog> {
               ],
               if (_extracting) ...[
                 const SizedBox(height: 10),
-                const LinearProgressIndicator(),
+                ListenableBuilder(
+                  listenable: widget.browser.app,
+                  builder: (_, _) {
+                    final progress = widget.browser.app.progress;
+                    if (progress != null) {
+                      return ProgressPanel(progress: progress);
+                    }
+                    return const LinearProgressIndicator();
+                  },
+                ),
               ],
             ],
           ),
@@ -667,6 +712,7 @@ class _ExtractDialogState extends State<_ExtractDialog> {
             child: const Text('Extract'),
           ),
       ],
+    ),
     );
   }
 }

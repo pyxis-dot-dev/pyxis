@@ -275,3 +275,14 @@ cat >"${BUILDROOT}/usr/lib/systemd/system/nftables.service.d/10-pyxisos.conf" <<
 [Service]
 RemainAfterExit=yes
 UNIT
+
+# M1: systemd >= 263 makes /run read-only under ProtectSystem=strict (before,
+# it was left writable by mistake). Arch's seatd.service sets strict but does
+# not ask for /run, so seatd could not create /run/seatd.sock and the UI never
+# started. The socket path is fixed in the binary; the rest of the unit's
+# sandbox stays as it is.
+install -d "${BUILDROOT}/usr/lib/systemd/system/seatd.service.d"
+cat >"${BUILDROOT}/usr/lib/systemd/system/seatd.service.d/10-pyxisos.conf" <<'UNIT'
+[Service]
+ReadWritePaths=/run
+UNIT

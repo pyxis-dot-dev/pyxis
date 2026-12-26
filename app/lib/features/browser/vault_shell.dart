@@ -7,6 +7,7 @@ import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/auth/idle_controller.dart';
 import 'package:pyxis/features/auth/pyxis_os_recover_screen.dart';
 import 'package:pyxis/features/auth/pyxis_os_screens.dart';
 import 'package:pyxis/features/browser/archive_dialogs.dart';
@@ -21,6 +22,71 @@ import 'package:pyxis/features/browser/vault_replaced_banner.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/player/audio_mini_player.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
+
+/// Countdown banner shown during the 30-second pre-lock warning window or
+/// while a long-running hold defers an owed auto-lock.
+class AutoLockWarningBanner extends StatelessWidget {
+  const AutoLockWarningBanner({
+    super.key,
+    required this.autoLock,
+    this.asOverlay = false,
+  });
+
+  final AutoLockController autoLock;
+  final bool asOverlay;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    return ListenableBuilder(
+      listenable: autoLock,
+      builder: (_, _) {
+        if (!autoLock.isWarning && !autoLock.lockOwed) {
+          return const SizedBox.shrink();
+        }
+        final String message;
+        if (autoLock.lockOwed) {
+          message =
+              'Inactivity timeout passed. The vault locks when '
+              'the operation finishes.';
+        } else if (autoLock.isHolding) {
+          message =
+              'Inactivity timeout in ${autoLock.countdownText}. The '
+              'operation keeps going; the vault locks when it '
+              'finishes.';
+        } else {
+          message =
+              'Locking in ${autoLock.countdownText} due to inactivity.';
+        }
+        final bg = asOverlay
+            ? Color.alphaBlend(p.warning.withValues(alpha: 0.22), p.panel)
+            : p.warning.withValues(alpha: 0.16);
+        final content = Material(
+          key: const Key('auto-lock-warning-banner'),
+          color: bg,
+          elevation: asOverlay ? 4 : 0,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(message, style: TextStyle(color: p.warning)),
+                ),
+                if (!autoLock.lockOwed)
+                  TextButton(
+                    onPressed: autoLock.recordActivity,
+                    child: const Text('Stay unlocked'),
+                  ),
+              ],
+            ),
+          ),
+        );
+        if (!asOverlay) return content;
+        return SafeArea(bottom: false, child: content);
+      },
+    );
+  }
+}
 
 /// Main unlocked vault screen combining adaptive desktop/mobile navigation,
 /// search/sort/view controls, import/share/progress banners, bulk file actions,
@@ -44,6 +110,7 @@ class VaultShell extends StatefulWidget {
     this.onOpenMerge,
     this.onRecoverOsVault,
     this.galleryBuilder,
+    this.showAutoLockBanner = true,
   });
 
   final PyxisAppController app;
@@ -67,6 +134,7 @@ class VaultShell extends StatefulWidget {
   final VoidCallback? onOpenMerge;
   final VoidCallback? onRecoverOsVault;
   final Widget Function(BuildContext context, List<BrowserItem> items)? galleryBuilder;
+  final bool showAutoLockBanner;
 
   @override
   State<VaultShell> createState() => _VaultShellState();
@@ -97,9 +165,44 @@ class _VaultShellState extends State<VaultShell> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   bool _backArmedToExit = false;
   Timer? _backExitTimer;
+  StreamSubscription<List<String>>? _dropSub;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.browser.addListener(_onBrowserChanged);
+    _dropSub = widget.app.desktopDrops.listen(_onDesktopDropEvent);
+  }
+
+  @override
+  void didUpdateWidget(covariant VaultShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.browser != widget.browser) {
+      oldWidget.browser.removeListener(_onBrowserChanged);
+      widget.browser.addListener(_onBrowserChanged);
+    }
+    if (oldWidget.app != widget.app) {
+      unawaited(_dropSub?.cancel());
+      _dropSub = widget.app.desktopDrops.listen(_onDesktopDropEvent);
+    }
+  }
+
+  void _onBrowserChanged() {
+    if (widget.browser.searchQuery.isEmpty && _searchCtrl.text.isNotEmpty) {
+      _searchCtrl.clear();
+    }
+  }
+
+  void _onDesktopDropEvent(List<String> _) {
+    if (!mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    unawaited(_onDropImport());
+  }
 
   @override
   void dispose() {
+    widget.browser.removeListener(_onBrowserChanged);
+    unawaited(_dropSub?.cancel());
     _backExitTimer?.cancel();
     _searchCtrl.dispose();
     _searchFocus.dispose();
@@ -310,6 +413,12 @@ class _VaultShellState extends State<VaultShell> {
 
   Future<void> _onAddFolder() async {
     final res = await widget.browser.startAddFolder();
+    if (!mounted) return;
+    await handlePendingImportResult(context, widget.browser, res);
+  }
+
+  Future<void> _onDropImport() async {
+    final res = await widget.browser.importDropped();
     if (!mounted) return;
     await handlePendingImportResult(context, widget.browser, res);
   }
@@ -572,54 +681,10 @@ class _VaultShellState extends State<VaultShell> {
           children: [
             Column(
               children: [
-                // Auto-lock countdown warning
-                ListenableBuilder(
-                  listenable: app.autoLock,
-                  builder: (_, _) {
-                    final lock = app.autoLock;
-                    if (!lock.isWarning && !lock.lockOwed) {
-                      return const SizedBox.shrink();
-                    }
-                    final String message;
-                    if (lock.lockOwed) {
-                      message =
-                          'Inactivity timeout passed. The vault locks when '
-                          'the extraction finishes.';
-                    } else if (lock.isHolding) {
-                      message =
-                          'Inactivity timeout in ${lock.countdownText}. The '
-                          'extraction keeps going; the vault locks when it '
-                          'finishes.';
-                    } else {
-                      message =
-                          'Locking in ${lock.countdownText} due to inactivity.';
-                    }
-                    return Material(
-                      color: p.warning.withValues(alpha: 0.16),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 8,
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                message,
-                                style: TextStyle(color: p.warning),
-                              ),
-                            ),
-                            if (!lock.lockOwed)
-                              TextButton(
-                                onPressed: lock.recordActivity,
-                                child: const Text('Stay unlocked'),
-                              ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
+                // Auto-lock countdown warning (disabled here when hosted by
+                // PyxisApp, which renders the global top overlay banner).
+                if (widget.showAutoLockBanner)
+                  AutoLockWarningBanner(autoLock: app.autoLock),
                 // Degraded vault warning banner (F8)
                 if (isDegraded)
                   Container(
@@ -682,6 +747,16 @@ class _VaultShellState extends State<VaultShell> {
                                     }
                                   },
                             child: const Text('Recover this vault…'),
+                          ),
+                        ] else if (!isPyxisOs &&
+                            widget.onOpenContainerTools != null) ...[
+                          const SizedBox(width: 12),
+                          OutlinedButton(
+                            key: const Key('degraded-check-recover-button'),
+                            onPressed: app.busy
+                                ? null
+                                : widget.onOpenContainerTools,
+                            child: const Text('Check & recover…'),
                           ),
                         ],
                       ],
@@ -753,7 +828,7 @@ class _VaultShellState extends State<VaultShell> {
                             style: const TextStyle(fontSize: 13),
                           ),
                         ),
-                        if (browser.lastUndo != null)
+                        if (browser.toastUndoable && browser.lastUndo != null)
                           TextButton(
                             onPressed: browser.undoLast,
                             child: const Text('Undo'),
@@ -823,6 +898,47 @@ class _VaultShellState extends State<VaultShell> {
                                         : null,
                                   ),
                                   onChanged: browser.setSearch,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Tooltip(
+                              message: browser.searchWholeVault
+                                  ? 'Searching all vault — tap for this folder only'
+                                  : 'Searching this folder — tap for all vault',
+                              child: InkWell(
+                                key: const Key('search-scope-toggle'),
+                                borderRadius: BorderRadius.circular(8),
+                                onTap: browser.toggleSearchScope,
+                                child: Container(
+                                  height: 40,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: browser.searchWholeVault
+                                        ? p.accent.withValues(alpha: 0.14)
+                                        : p.panel,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                      color: browser.searchWholeVault
+                                          ? p.accent.withValues(alpha: 0.5)
+                                          : p.line,
+                                    ),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    browser.searchWholeVault
+                                        ? 'All vault'
+                                        : 'This folder',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: browser.searchWholeVault
+                                          ? p.accent
+                                          : p.text,
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -1098,6 +1214,24 @@ class _VaultShellState extends State<VaultShell> {
                             onChanged: browser.setSearch,
                           ),
                         ),
+                        // Search scope toggle (All vault / This folder)
+                        Tooltip(
+                          message: browser.searchWholeVault
+                              ? 'Searching all vault — click for this folder only'
+                              : 'Searching this folder — click for all vault',
+                          child: ChoiceChip(
+                            key: const Key('search-scope-toggle'),
+                            label: Text(
+                              browser.searchWholeVault
+                                  ? 'All vault'
+                                  : 'This folder',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            selected: browser.searchWholeVault,
+                            onSelected: (_) => browser.toggleSearchScope(),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ),
                         // Sort menu
                         PopupMenuButton<SortKey>(
                           tooltip: 'Sort',
@@ -1160,6 +1294,16 @@ class _VaultShellState extends State<VaultShell> {
                         ),
                       ],
                     ),
+                  ),
+                // Active filter summary banner
+                if (browser.searchQuery.isNotEmpty ||
+                    browser.activeTags.isNotEmpty)
+                  _ActiveFilterBanner(
+                    browser: browser,
+                    onClear: () {
+                      _searchCtrl.clear();
+                      browser.clearFilters();
+                    },
                   ),
                 // Selection action bar
                 if (browser.hasSelection)
@@ -1375,7 +1519,9 @@ class _VaultShellState extends State<VaultShell> {
                       child: Text(
                         app.dropAccepted
                             ? 'Drop files to encrypt into "${browser.currentFolder.isEmpty ? 'Vault' : browser.currentFolder}"'
-                            : 'Unlock the vault before dropping files.',
+                            : (app.vaultInfo?.readOnly ?? false)
+                                ? 'This vault is read-only — cannot drop files here.'
+                                : 'Unlock the vault before dropping files.',
                         style: const TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w600,
@@ -1389,6 +1535,60 @@ class _VaultShellState extends State<VaultShell> {
         ),
       ),
       ),
+      ),
+    );
+  }
+}
+
+class _ActiveFilterBanner extends StatelessWidget {
+  const _ActiveFilterBanner({required this.browser, required this.onClear});
+
+  final BrowserController browser;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    final parts = <String>[];
+    final q = browser.searchQuery.trim();
+    if (q.isNotEmpty) {
+      parts.add('"$q"');
+    }
+    if (browser.activeTags.isNotEmpty) {
+      final tags = browser.activeTags.toList()..sort(naturalCompare);
+      parts.add(tags.map((t) => '#$t').join(', '));
+    }
+    final scope = browser.searchWholeVault
+        ? 'all vault'
+        : (browser.currentFolder.isEmpty ? 'Vault' : browser.currentFolder);
+    return Container(
+      key: const Key('active-filter-banner'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+      decoration: BoxDecoration(
+        color: p.accent.withValues(alpha: 0.10),
+        border: Border(bottom: BorderSide(color: p.line)),
+      ),
+      child: Row(
+        children: [
+          PyxisIcon('search', size: 14, color: p.accent),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Showing matches for ${parts.join(' · ')} ($scope)',
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12.5, color: p.text),
+            ),
+          ),
+          TextButton(
+            onPressed: onClear,
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            child: const Text('Clear'),
+          ),
+        ],
       ),
     );
   }

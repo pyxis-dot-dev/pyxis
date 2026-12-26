@@ -16,12 +16,16 @@
 
 use crate::AppError;
 use crate::{AppService, Session, guard, parse_id};
-use pyxis_core::container::{ContainerChanges, ContainerError};
+use pyxis_core::container::{ContainerChanges, ContainerError, EntryKind};
 use pyxis_core::ops::{self, Decision, Source};
 use pyxis_core::store;
-use pyxis_core::vault::EntryId;
+use pyxis_core::vault::{EntryId, clean_entry_path};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, BufWriter, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 /// One selected item, as the page names it.
 #[derive(Deserialize, Debug, Clone)]
@@ -320,14 +324,15 @@ pub struct ExportResult {
     pub cancelled: bool,
 }
 
-/// One file to decrypt out of the vault, found by [`export_jobs`].
+/// One entry to decrypt or create out of the vault, found by [`export_jobs`].
 #[derive(Debug, Clone)]
 pub struct ExportJob {
     pub id: EntryId,
     /// Its full name in the vault ("Trip/day1/a.jpg").
     pub name: String,
+    pub kind: EntryKind,
     pub size: u64,
-    /// The selected folder it was found in ("Trip"); `None` when the file
+    /// The selected folder it was found in ("Trip"); `None` when the entry
     /// itself was selected.
     pub root: Option<String>,
 }
@@ -336,26 +341,31 @@ pub struct ExportJob {
 /// selected file, and every entry inside each selected folder, in order.
 /// A folder that isn't in the vault is an error.
 pub fn export_jobs(session: &Session, srcs: &[Source]) -> Result<Vec<ExportJob>, AppError> {
-    if session.closed.load(std::sync::atomic::Ordering::SeqCst) {
+    if session.closed.load(Ordering::SeqCst) {
         return Err(AppError::locked());
     }
+    let listed = session.container_list()?;
     let mut jobs = Vec::new();
     for source in srcs {
         match source {
             Source::Entry(id) => {
-                let (name, size) = session.container_meta(id)?;
+                let entry = listed
+                    .iter()
+                    .find(|e| e.id == *id)
+                    .ok_or_else(|| AppError::of(ContainerError::NotFound))?;
                 jobs.push(ExportJob {
-                    id: *id,
-                    name,
-                    size,
+                    id: entry.id,
+                    name: entry.name.clone(),
+                    kind: entry.kind,
+                    size: entry.size,
                     root: None,
                 });
             }
             Source::Folder(path) => {
-                let listed = session.container_list()?;
+                let prefix = format!("{path}/");
                 let members: Vec<_> = listed
-                    .into_iter()
-                    .filter(|e| e.name == *path || e.name.starts_with(&format!("{path}/")))
+                    .iter()
+                    .filter(|e| e.name == *path || e.name.starts_with(&prefix))
                     .collect();
                 if members.is_empty() {
                     return Err(AppError::from(format!(
@@ -365,7 +375,8 @@ pub fn export_jobs(session: &Session, srcs: &[Source]) -> Result<Vec<ExportJob>,
                 for entry in members {
                     jobs.push(ExportJob {
                         id: entry.id,
-                        name: entry.name,
+                        name: entry.name.clone(),
+                        kind: entry.kind,
                         size: entry.size,
                         root: Some(path.clone()),
                     });
@@ -376,16 +387,199 @@ pub fn export_jobs(session: &Session, srcs: &[Source]) -> Result<Vec<ExportJob>,
     Ok(jobs)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DesktopExportItem {
+    id: EntryId,
+    vault_name: String,
+    expected_rel: String,
+    dirs: Vec<String>,
+    file: Option<String>,
+    size: u64,
+}
+
+fn is_safe_path_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(seg).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn plan_desktop_item(job: &ExportJob, windows: bool) -> Result<DesktopExportItem, String> {
+    if clean_entry_path(&job.name).is_none() {
+        return Err("that path is not safe to export".into());
+    }
+    if let Some(root) = &job.root
+        && clean_entry_path(root).is_none()
+    {
+        return Err("that folder path is not safe to export".into());
+    }
+
+    let is_marker = ops::is_folder_marker(&job.name);
+    let is_folder = job.kind == EntryKind::Folder || is_marker;
+    let logical_path = if is_marker {
+        ops::parent(&job.name)
+    } else {
+        job.name.as_str()
+    };
+    if logical_path.is_empty() {
+        return Err("that path is not safe to export".into());
+    }
+
+    let raw_parts: Vec<&str> = match &job.root {
+        None => vec![ops::leaf(logical_path)],
+        Some(root) => {
+            if logical_path == root {
+                vec![ops::leaf(root)]
+            } else if let Some(rest) = logical_path
+                .strip_prefix(root.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+            {
+                std::iter::once(ops::leaf(root))
+                    .chain(rest.split('/'))
+                    .collect()
+            } else {
+                return Err("entry path does not match selected folder".into());
+            }
+        }
+    };
+
+    let expected_rel = raw_parts.join("/");
+    let mut clean_parts = Vec::with_capacity(raw_parts.len());
+    for seg in &raw_parts {
+        let clean = crate::safe_file_name_for(seg, windows);
+        if !is_safe_path_segment(&clean) {
+            return Err("that path is not safe to export".into());
+        }
+        clean_parts.push(clean);
+    }
+
+    let (dirs, file, size) = if is_folder {
+        (clean_parts, None, 0)
+    } else {
+        let leaf = clean_parts.pop();
+        (clean_parts, leaf, job.size)
+    };
+
+    Ok(DesktopExportItem {
+        id: job.id,
+        vault_name: job.name.clone(),
+        expected_rel,
+        dirs,
+        file,
+        size,
+    })
+}
+
+/// Ensures every sanitized directory segment in `dirs` exists under `dest` as
+/// a real directory (never following a symlink inside `dest`).
+fn ensure_export_dirs(
+    dest: &Path,
+    dirs: &[String],
+    created_dirs: &mut HashSet<PathBuf>,
+) -> Result<PathBuf, AppError> {
+    let mut cur = dest.to_path_buf();
+    for seg in dirs {
+        if !is_safe_path_segment(seg) {
+            return Err(AppError::from("Unsafe export folder name."));
+        }
+        cur.push(seg);
+        if !cur.starts_with(dest) {
+            return Err(AppError::from("Export path escaped destination folder."));
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::from(
+                        "Refusing to follow a symbolic link in the export folder.",
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(AppError::from(
+                        "A file already exists where this folder needs to be created.",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {
+                    created_dirs.insert(cur.clone());
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur).map_err(AppError::of)?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(AppError::from(
+                            "Cannot create export folder at that location.",
+                        ));
+                    }
+                }
+                Err(e) => return Err(AppError::of(e)),
+            },
+            Err(e) => return Err(AppError::of(e)),
+        }
+    }
+    Ok(cur)
+}
+
+/// Atomically publishes a staged `.gvtmp` file under `parent_dir` using
+/// `leaf_name` (or `name (2).ext`, `name (3).ext`, ... on collision) without
+/// overwriting any existing file or following symlinks.
+fn publish_temp_file(
+    tmp: &Path,
+    parent_dir: &Path,
+    leaf_name: &str,
+) -> Result<(PathBuf, String), AppError> {
+    for attempt in 1..10_000u32 {
+        let name = if attempt == 1 {
+            leaf_name.to_owned()
+        } else {
+            ops::with_number(leaf_name, attempt)
+        };
+        if !is_safe_path_segment(&name) {
+            return Err(AppError::from("Unsafe export file name."));
+        }
+        let candidate = parent_dir.join(&name);
+        if fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            match fs::hard_link(tmp, &candidate) {
+                Ok(()) => {
+                    let _ = fs::remove_file(tmp);
+                    return Ok((candidate, name));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(_) => {
+                    // Filesystems without hard-link support (e.g. FAT32/exFAT):
+                    // re-check existence and rename atomically.
+                    if fs::symlink_metadata(&candidate).is_ok() {
+                        continue;
+                    }
+                    fs::rename(tmp, &candidate).map_err(AppError::of)?;
+                    return Ok((candidate, name));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            fs::rename(tmp, &candidate).map_err(AppError::of)?;
+            return Ok((candidate, name));
+        }
+    }
+    Err(AppError::from(
+        "Could not find a free file name in the export folder.",
+    ))
+}
+
 fn export_container_entries(
     service: &AppService,
     expected: std::sync::Arc<Session>,
     srcs: Vec<Source>,
 ) -> Result<Option<ExportResult>, AppError> {
-    use std::io::Write;
-    let jobs: Vec<_> = export_jobs(&expected, &srcs)?
-        .into_iter()
-        .map(|j| (j.id, j.name, j.size))
-        .collect();
+    let raw_jobs = export_jobs(&expected, &srcs)?;
 
     let Some(dest) = service
         .providers
@@ -398,72 +592,143 @@ fn export_container_entries(
     let cancel = service.reset_cancel();
     let shown = dest.display().to_string();
     let session = service.same_open_session(&expected)?;
+
+    let mut seen = HashSet::new();
+    let mut planned = Vec::with_capacity(raw_jobs.len());
+    let mut skipped = Vec::new();
+    for job in raw_jobs {
+        if !seen.insert(job.id) {
+            continue;
+        }
+        match plan_desktop_item(&job, cfg!(windows)) {
+            Ok(item) => planned.push(item),
+            Err(reason) => skipped.push(ItemProblem {
+                from: job.name,
+                reason,
+            }),
+        }
+    }
+
+    let total_bytes: u64 = planned
+        .iter()
+        .filter(|item| item.file.is_some())
+        .map(|item| item.size)
+        .sum();
+
+    let mut created_dirs = HashSet::new();
     let mut files = 0usize;
     let mut bytes = 0u64;
-    let mut skipped = Vec::new();
+    let mut renamed = Vec::new();
     let mut cancelled = false;
-    for (id, name, size) in jobs {
-        if cancel.load(std::sync::atomic::Ordering::SeqCst)
-            || session.closed.load(std::sync::atomic::Ordering::SeqCst)
-        {
+
+    for item in planned {
+        if cancel.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst) {
             cancelled = true;
             break;
         }
-        let dest_file = dest.join(crate::safe_file_name(&name));
-        // O_EXCL directly under the user-chosen name: the file comes into
-        // existence atomically or not at all — no `.gvtmp` staging, no
-        // rename race. An existing file counts as taken, and O_EXCL never
-        // follows symlinks, so a dangling symlink counts as taken too.
-        let file = match store::create_new_file(&dest_file) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        let parent_dir = match ensure_export_dirs(&dest, &item.dirs, &mut created_dirs) {
+            Ok(dir) => dir,
+            Err(e) => {
                 skipped.push(ItemProblem {
-                    from: name,
-                    reason: "a file with that name already exists".into(),
+                    from: item.vault_name,
+                    reason: e.message,
                 });
                 continue;
             }
+        };
+        let Some(leaf_name) = item.file else {
+            // Folder entry (`EntryKind::Folder` or legacy `.pyxis-folder` marker):
+            // directory was created cleanly above.
+            continue;
+        };
+
+        // Stage into an unpredictable 0o600 `.gvtmp` created with O_EXCL in
+        // `parent_dir`, then publish atomically without overwriting existing
+        // files. Any failure, cancel, lock, or panic unwind unlinks the temp.
+        let tmp_path = crate::export_temp_path(&parent_dir.join(".pyxis"));
+        let tmp_file = match store::create_new_file(&tmp_path) {
+            Ok(f) => f,
             Err(e) => {
                 skipped.push(ItemProblem {
-                    from: name,
+                    from: item.vault_name,
                     reason: AppError::of(e).message,
                 });
                 continue;
             }
         };
-        // From here the file is plaintext on disk: if anything fails (an
-        // error, a cancel, a lock, a panic unwind) the guard unlinks the
-        // partial output.
-        let mut guard = store::UnlinkOnDrop::new(&dest_file);
-        let result = (|| {
-            let mut out = std::io::BufWriter::new(file);
-            session.container_export(&id, &mut out)?;
+        let mut guard = store::UnlinkOnDrop::new(&tmp_path);
+        let write_result = (|| {
+            let mut out = crate::Tracked::new(
+                BufWriter::new(tmp_file),
+                service.providers.events.clone(),
+                "Decrypting…",
+                bytes,
+                total_bytes,
+                cancel.clone(),
+                Some(&session),
+            );
+            let (_, written) = session.container_export(&item.id, &mut out)?;
             out.flush().map_err(AppError::of)?;
-            out.get_ref().sync_all().map_err(AppError::of)?;
+            out.get_ref().get_ref().sync_all().map_err(AppError::of)?;
             drop(out);
-            Ok::<(), AppError>(())
+            Ok::<u64, AppError>(written)
         })();
-        match result {
+        match write_result {
             Err(e) => {
                 drop(guard);
+                if cancel.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
                 skipped.push(ItemProblem {
-                    from: name,
+                    from: item.vault_name,
                     reason: e.message,
                 });
-                continue;
             }
-            Ok(()) => guard.disarm(),
+            Ok(written) => {
+                if cancel.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst) {
+                    drop(guard);
+                    cancelled = true;
+                    break;
+                }
+                match publish_temp_file(&tmp_path, &parent_dir, &leaf_name) {
+                    Ok((_final_path, final_name)) => {
+                        guard.disarm();
+                        let actual_rel = if item.dirs.is_empty() {
+                            final_name
+                        } else {
+                            format!("{}/{final_name}", item.dirs.join("/"))
+                        };
+                        if actual_rel != item.expected_rel {
+                            renamed.push(ExportRenamed {
+                                from: item.vault_name,
+                                to: actual_rel,
+                            });
+                        }
+                        files += 1;
+                        bytes = bytes.saturating_add(written);
+                    }
+                    Err(e) => {
+                        drop(guard);
+                        skipped.push(ItemProblem {
+                            from: item.vault_name,
+                            reason: e.message,
+                        });
+                    }
+                }
+            }
         }
-        files += 1;
-        bytes = bytes.saturating_add(size);
     }
+
+    service.emit_progress(String::new(), 0, 0);
+
     Ok(Some(ExportResult {
         dest: shown,
         files,
-        folders: 0,
+        folders: created_dirs.len(),
         bytes,
         skipped,
-        renamed: Vec::new(),
+        renamed,
         cancelled,
     }))
 }
@@ -885,12 +1150,11 @@ mod tests {
         store::to_hex(&id)
     }
 
-    /// Folder export: files are written DIRECTLY under the user-chosen
-    /// names (never a `.gvtmp`), owner-only, taken names are skipped
-    /// atomically (including dangling symlinks), and a job that fails
-    /// mid-stream leaves nothing behind.
+    /// Folder export preserves subfolders, creates empty folders cleanly,
+    /// disambiguates collisions without overwriting (including dangling
+    /// symlinks), creates owner-only files, and leaves no `.gvtmp` behind.
     #[test]
-    fn folder_export_writes_directly_and_cleans_up_failures() {
+    fn folder_export_preserves_structure_and_disambiguates_collisions() {
         use pyxis_core::container::Container;
         use pyxis_core::vault::Algorithm;
 
@@ -911,7 +1175,7 @@ mod tests {
             .container_add_from_reader("taken.txt", 3, &mut std::io::Cursor::new(b"new"))
             .unwrap();
         let gone = session
-            .container_add_from_reader("gone.txt", 3, &mut std::io::Cursor::new(b"new"))
+            .container_add_from_reader("gone.txt", 3, &mut std::io::Cursor::new(b"sym"))
             .unwrap();
         let _sub = session.container_mkdir("sub").unwrap();
         let _inner = session
@@ -920,7 +1184,8 @@ mod tests {
 
         let dest = tmp.path().join("out");
         std::fs::create_dir_all(&dest).unwrap();
-        // A real file and a dangling symlink both count as taken.
+        // A real file and a dangling symlink both count as taken and must not
+        // be overwritten or followed.
         std::fs::write(dest.join("taken.txt"), b"keep me").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(dest.join("nowhere"), dest.join("gone.txt")).unwrap();
@@ -934,39 +1199,46 @@ mod tests {
         ];
         let result = svc.fm_export(items).unwrap().unwrap();
 
-        // good.txt and inner.txt were written (plus gone.txt on non-Unix where
-        // no dangling symlink was pre-created); taken.txt (existing file),
-        // gone.txt (dangling symlink, Unix) and the folder entry "sub"
-        // (not a file: fails mid-stream) were skipped.
-        #[cfg(unix)]
-        let (expected_files, expected_skips) = (2, 3);
-        #[cfg(not(unix))]
-        let (expected_files, expected_skips) = (3, 2);
-        assert_eq!(result.files, expected_files);
-        assert_eq!(result.skipped.len(), expected_skips);
+        assert_eq!(result.files, 4);
+        assert_eq!(result.folders, 1);
+        assert!(
+            result.skipped.is_empty(),
+            "unexpected skipped: {}",
+            result.skipped.len()
+        );
         assert!(!result.cancelled);
 
         assert_eq!(std::fs::read(dest.join("good.txt")).unwrap(), b"AAA");
-        assert_eq!(std::fs::read(dest.join("inner.txt")).unwrap(), b"BBB");
-        #[cfg(not(unix))]
-        assert_eq!(std::fs::read(dest.join("gone.txt")).unwrap(), b"new");
-        // The taken file was never touched.
         assert_eq!(std::fs::read(dest.join("taken.txt")).unwrap(), b"keep me");
-        // The failed folder job left no partial file.
-        assert!(!dest.join("sub").exists(), "failed job must be unlinked");
-        // And nothing else: no .gvtmp, no leftovers.
-        let mut names: Vec<String> = std::fs::read_dir(&dest)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        let mut expected = vec!["gone.txt", "good.txt", "inner.txt", "taken.txt"];
-        expected.sort_unstable();
+        assert_eq!(std::fs::read(dest.join("taken (2).txt")).unwrap(), b"new");
         assert_eq!(
-            names,
-            expected.into_iter().map(String::from).collect::<Vec<_>>(),
-            "no .gvtmp or partial files may exist"
+            std::fs::read(dest.join("sub").join("inner.txt")).unwrap(),
+            b"BBB"
         );
+        #[cfg(unix)]
+        {
+            assert!(
+                std::fs::symlink_metadata(dest.join("gone.txt"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(dest.join("gone (2).txt")).unwrap(), b"sym");
+            assert_eq!(result.renamed.len(), 2);
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(std::fs::read(dest.join("gone.txt")).unwrap(), b"sym");
+            assert_eq!(result.renamed.len(), 1);
+        }
+
+        // No `.gvtmp` leftovers anywhere under dest.
+        for dir in [&dest, &dest.join("sub")] {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(!name.ends_with(".gvtmp"), "stray temp file: {name}");
+            }
+        }
 
         #[cfg(unix)]
         {
@@ -974,7 +1246,232 @@ mod tests {
             let mode_of =
                 |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode_of(&dest.join("good.txt")), 0o600);
-            assert_eq!(mode_of(&dest.join("inner.txt")), 0o600);
+            assert_eq!(mode_of(&dest.join("taken (2).txt")), 0o600);
+            assert_eq!(mode_of(&dest.join("sub").join("inner.txt")), 0o600);
+        }
+    }
+
+    #[test]
+    fn nested_folder_export_keeps_subfolders_and_duplicate_leaf_names() {
+        use pyxis_core::container::Container;
+        use pyxis_core::vault::Algorithm;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (_h, key, lock, container) =
+            Container::create_for_tests(tmp.path(), b"testpass1", Algorithm::DEFAULT, 1024, 64)
+                .unwrap();
+        let session =
+            std::sync::Arc::new(Session::new(tmp.path().to_path_buf(), key, lock, container));
+
+        session
+            .container_add_from_reader(
+                "Trip/day1/IMG_001.jpg",
+                4,
+                &mut std::io::Cursor::new(b"DAY1"),
+            )
+            .unwrap();
+        session
+            .container_add_from_reader(
+                "Trip/day2/IMG_001.jpg",
+                4,
+                &mut std::io::Cursor::new(b"DAY2"),
+            )
+            .unwrap();
+        session.container_mkdir("Trip/empty_v2").unwrap();
+        session
+            .container_add_from_reader(
+                "Trip/empty_legacy/.pyxis-folder",
+                0,
+                &mut std::io::Cursor::new(b""),
+            )
+            .unwrap();
+
+        let dest = tmp.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        // Capture progress events to verify Tracked byte progress + final clear.
+        let events_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<crate::Progress>::new()));
+        struct LogEvents(std::sync::Arc<std::sync::Mutex<Vec<crate::Progress>>>);
+        impl crate::EventSink for LogEvents {
+            fn progress(&self, p: crate::Progress) {
+                self.0.lock().unwrap().push(p);
+            }
+        }
+        struct PickFolder(std::path::PathBuf);
+        impl crate::providers::FilePickerProvider for PickFolder {
+            fn pick_folder(
+                &self,
+                _title: Option<&str>,
+            ) -> Result<Option<std::path::PathBuf>, AppError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        let svc = AppService::new(crate::providers::HostProviders {
+            picker: std::sync::Arc::new(PickFolder(dest.clone())),
+            events: std::sync::Arc::new(LogEvents(events_log.clone())),
+            ..crate::providers::HostProviders::default()
+        });
+        *crate::guard(&svc.session) = Some(session);
+
+        let result = svc
+            .fm_export(vec![ItemRef::Folder {
+                path: "Trip".into(),
+            }])
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(result.files, 2);
+        assert_eq!(result.bytes, 8);
+        assert_eq!(result.folders, 5); // Trip, Trip/day1, Trip/day2, Trip/empty_v2, Trip/empty_legacy
+        assert!(
+            result.skipped.is_empty(),
+            "unexpected skipped: {}",
+            result.skipped.len()
+        );
+        assert!(result.renamed.is_empty());
+        assert!(!result.cancelled);
+
+        assert_eq!(
+            std::fs::read(dest.join("Trip/day1/IMG_001.jpg")).unwrap(),
+            b"DAY1"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("Trip/day2/IMG_001.jpg")).unwrap(),
+            b"DAY2"
+        );
+        assert!(dest.join("Trip/empty_v2").is_dir());
+        assert!(dest.join("Trip/empty_legacy").is_dir());
+        assert!(
+            !dest.join("Trip/empty_legacy/.pyxis-folder").exists(),
+            "folder markers must create directories, never files"
+        );
+
+        let logged = events_log.lock().unwrap();
+        assert!(
+            logged.iter().any(|p| p.total == 8 && p.done == 8),
+            "expected byte progress reaching 8/8, got {logged:?}"
+        );
+        let last = logged.last().expect("expected final progress clear");
+        assert_eq!((last.label.as_str(), last.done, last.total), ("", 0, 0));
+    }
+
+    #[test]
+    fn reexport_disambiguates_without_double_suffixing() {
+        use pyxis_core::container::Container;
+        use pyxis_core::vault::Algorithm;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (_h, key, lock, container) =
+            Container::create_for_tests(tmp.path(), b"testpass1", Algorithm::DEFAULT, 1024, 64)
+                .unwrap();
+        let session =
+            std::sync::Arc::new(Session::new(tmp.path().to_path_buf(), key, lock, container));
+
+        let photo = session
+            .container_add_from_reader("photo.jpg", 2, &mut std::io::Cursor::new(b"V1"))
+            .unwrap();
+        let numbered = session
+            .container_add_from_reader("photo (2).jpg", 2, &mut std::io::Cursor::new(b"V2"))
+            .unwrap();
+        let no_ext = session
+            .container_add_from_reader("README", 2, &mut std::io::Cursor::new(b"RM"))
+            .unwrap();
+
+        let dest = tmp.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("photo.jpg"), b"OLD").unwrap();
+        std::fs::write(dest.join("photo (2).jpg"), b"OLD2").unwrap();
+        std::fs::write(dest.join("README"), b"OLDRM").unwrap();
+
+        let svc = export_service(session, dest.clone());
+        let result = svc
+            .fm_export(vec![
+                ItemRef::Entry { id: id_text(photo) },
+                ItemRef::Entry {
+                    id: id_text(numbered),
+                },
+                ItemRef::Entry {
+                    id: id_text(no_ext),
+                },
+            ])
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(result.files, 3);
+        assert!(
+            result.skipped.is_empty(),
+            "unexpected skipped: {}",
+            result.skipped.len()
+        );
+        assert_eq!(std::fs::read(dest.join("photo.jpg")).unwrap(), b"OLD");
+        assert_eq!(std::fs::read(dest.join("photo (2).jpg")).unwrap(), b"OLD2");
+        assert_eq!(std::fs::read(dest.join("photo (3).jpg")).unwrap(), b"V1");
+        assert_eq!(std::fs::read(dest.join("photo (4).jpg")).unwrap(), b"V2");
+        assert!(!dest.join("photo (2) (2).jpg").exists());
+        assert_eq!(std::fs::read(dest.join("README")).unwrap(), b"OLDRM");
+        assert_eq!(std::fs::read(dest.join("README (2)")).unwrap(), b"RM");
+        assert_eq!(result.renamed.len(), 3);
+    }
+
+    #[test]
+    fn desktop_export_path_confinement_refuses_traversal_and_symlinks() {
+        // Hostile vault paths must never plan to anything escaping dest.
+        for bad in [
+            "../escape.txt",
+            "Trip/../../escape.txt",
+            "/etc/passwd",
+            "Trip\\..\\escape.txt",
+            "Trip/\u{202E}gpj.exe",
+            "Trip/\0null.txt",
+            ".",
+            "..",
+            ".pyxis-folder",
+        ] {
+            let job = ExportJob {
+                id: [1u8; 16],
+                name: bad.into(),
+                kind: EntryKind::File,
+                size: 1,
+                root: None,
+            };
+            assert!(
+                plan_desktop_item(&job, false).is_err() && plan_desktop_item(&job, true).is_err(),
+                "hostile name must be rejected: {bad:?}"
+            );
+        }
+
+        // Windows mode sanitizes reserved device names and disallowed chars
+        // in both folder segments and leaf names.
+        let win_job = ExportJob {
+            id: [2u8; 16],
+            name: "Trip/CON/aux:1?.txt".into(),
+            kind: EntryKind::File,
+            size: 10,
+            root: Some("Trip".into()),
+        };
+        let planned = plan_desktop_item(&win_job, true).unwrap();
+        assert_eq!(planned.dirs, vec!["Trip", "_CON"]);
+        assert_eq!(planned.file.as_deref(), Some("aux_1_.txt"));
+
+        // Pre-existing symlink directory inside dest is refused (never followed).
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = tmp.path().join("outside");
+            let dest = tmp.path().join("dest");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(&dest).unwrap();
+            std::os::unix::fs::symlink(&outside, dest.join("Trip")).unwrap();
+
+            let mut created = HashSet::new();
+            let err = ensure_export_dirs(&dest, &["Trip".into(), "day1".into()], &mut created)
+                .unwrap_err();
+            assert!(
+                err.message.to_lowercase().contains("symbolic link"),
+                "{}",
+                err.message
+            );
+            assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
         }
     }
 

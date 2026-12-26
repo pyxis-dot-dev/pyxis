@@ -54,8 +54,10 @@ class PyxisAppController extends ChangeNotifier {
     this.backend, {
     MediaMemoryCache? cache,
     SecureClipboardController? secureClipboard,
+    int Function()? nowMs,
   }) : mediaCache = cache ?? MediaMemoryCache(),
-       secureClipboard = secureClipboard ?? SecureClipboardController() {
+       secureClipboard = secureClipboard ?? SecureClipboardController(),
+       _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch) {
     appInfo = backend.appInfo();
     final rawPlatform = backend.platformInfo();
     platformInfo = isPyxisOs
@@ -79,6 +81,7 @@ class PyxisAppController extends ChangeNotifier {
 
     autoLock = AutoLockController(
       onAutoLock: () => lockVault(reason: 'Auto-locked after inactivity.'),
+      nowMs: _nowMs,
     );
     autoLock.configure(
       autoLockMinutes: settings.autoLockMinutes,
@@ -88,8 +91,13 @@ class PyxisAppController extends ChangeNotifier {
     final handle = backend.rawHandle;
     audio = PyxisAudioController(
       handle: handle,
-      onPlaybackActivity: () => autoLock.recordActivity(),
+      onPlaybackActivity: () {
+        if (settings.playbackKeepsUnlocked) {
+          autoLock.recordActivity();
+        }
+      },
     );
+    audio.addListener(_onAudioChanged);
     if (handle != null) {
       mediaSession = MediaSession(
         handle: handle,
@@ -98,7 +106,11 @@ class PyxisAppController extends ChangeNotifier {
           _thumbVersions[entryId] = (_thumbVersions[entryId] ?? 0) + 1;
           notifyListeners();
         },
-        onPlaybackActivity: () => autoLock.recordActivity(),
+        onPlaybackActivity: () {
+          if (settings.playbackKeepsUnlocked) {
+            autoLock.recordActivity();
+          }
+        },
       );
     }
 
@@ -111,9 +123,15 @@ class PyxisAppController extends ChangeNotifier {
   final PyxisBackend backend;
   final MediaMemoryCache mediaCache;
   final SecureClipboardController secureClipboard;
+  final int Function() _nowMs;
   MediaSession? mediaSession;
   late final PyxisAudioController audio;
   late final AutoLockController autoLock;
+  bool _lastAudioPlaying = false;
+
+  final StreamController<List<String>> _desktopDrops =
+      StreamController<List<String>>.broadcast();
+  Stream<List<String>> get desktopDrops => _desktopDrops.stream;
 
   late final FfiAppInfo appInfo;
   late final FfiPlatformInfo platformInfo;
@@ -133,6 +151,9 @@ class PyxisAppController extends ChangeNotifier {
   String? statusBanner;
   ProgressState? progress;
   final ProgressRateTracker _progressRate = ProgressRateTracker();
+  int? _progressClearedAtMs;
+  ProgressState? _lastClearedProgress;
+  static const int _staleProgressWindowMs = 150;
   int sharedWaitingCount = 0;
 
   /// Another program (a sync app) replaced the open vault's files. Nothing
@@ -409,11 +430,90 @@ class PyxisAppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Hides the progress bar of an operation that has finished.
+  void _onAudioChanged() {
+    final playing = audio.isPlaying;
+    if (playing == _lastAudioPlaying) return;
+    _lastAudioPlaying = playing;
+    autoLock.setPlayingSource('audio', playing);
+  }
+
+  /// Desktop OS drag-hover entered the window (no paths available yet).
+  void onDesktopDropHover() {
+    if (!platformInfo.dropImport || isPyxisOs) return;
+    final accepted =
+        screen == AppScreen.vault && !(vaultInfo?.readOnly ?? false);
+    if (!dropOverlayVisible || dropAccepted != accepted) {
+      dropOverlayVisible = true;
+      dropAccepted = accepted;
+      notifyListeners();
+    }
+  }
+
+  /// Desktop OS drag left or was cancelled outside the window.
+  void onDesktopDropLeave() {
+    backend.onDragDrop('leave', const []);
+    if (dropOverlayVisible) {
+      dropOverlayVisible = false;
+      notifyListeners();
+    }
+  }
+
+  /// Desktop OS files were dropped onto the window.
+  void onDesktopDrop(List<String> paths) {
+    if (dropOverlayVisible) {
+      dropOverlayVisible = false;
+      notifyListeners();
+    }
+    if (!platformInfo.dropImport || isPyxisOs || paths.isEmpty) return;
+    if (screen != AppScreen.vault || (vaultInfo?.readOnly ?? false)) return;
+    backend.onDragDrop('drop', paths);
+    if (!_desktopDrops.isClosed) {
+      _desktopDrops.add(paths);
+    }
+  }
+
+  /// Hides the progress bar of an operation that has finished and records a
+  /// short suppression window so trailing buffered stream events from the
+  /// just-finished operation cannot resurrect a stuck progress bar.
   void clearProgress() {
-    if (progress == null) return;
+    final hadProgress = progress != null;
+    if (progress != null) {
+      _lastClearedProgress = progress;
+    }
+    _progressClearedAtMs = _nowMs();
     progress = null;
-    notifyListeners();
+    _progressRate.reset();
+    if (hadProgress) {
+      notifyListeners();
+    }
+  }
+
+  bool _isStaleProgressEvent(String label, int done, int total) {
+    final clearedAt = _progressClearedAtMs;
+    if (clearedAt == null) return false;
+    final elapsed = _nowMs() - clearedAt;
+    if (elapsed < 0 || elapsed >= _staleProgressWindowMs) {
+      _progressClearedAtMs = null;
+      _lastClearedProgress = null;
+      return false;
+    }
+    // A 100% completion event arriving right after the operation already
+    // finished and cleared the bar is always stale.
+    if (total > 0 && done >= total) {
+      return true;
+    }
+    // A duplicate/trailing update from the exact same finished operation.
+    final prev = _lastClearedProgress;
+    if (prev != null &&
+        label == prev.label &&
+        total == prev.total &&
+        done >= prev.done) {
+      return true;
+    }
+    // Genuine new operation started immediately after: lift suppression.
+    _progressClearedAtMs = null;
+    _lastClearedProgress = null;
+    return false;
   }
 
   void _onEvent(PyxisEvent event) {
@@ -425,6 +525,9 @@ class PyxisAppController extends ChangeNotifier {
         // bar instead of leaving an empty one on screen.
         if (label.isEmpty && t == 0) {
           clearProgress();
+          return;
+        }
+        if (_isStaleProgressEvent(label, d, t)) {
           return;
         }
         progress = ProgressState(
@@ -582,7 +685,7 @@ class PyxisAppController extends ChangeNotifier {
     } catch (e) {
       error = PyxisUiError.from(e);
     } finally {
-      progress = null;
+      clearProgress();
       _setBusy(false);
     }
   }
@@ -900,7 +1003,7 @@ class PyxisAppController extends ChangeNotifier {
       notifyListeners();
       return false;
     } finally {
-      progress = null;
+      clearProgress();
       _setBusy(false);
     }
   }
@@ -1239,7 +1342,7 @@ class PyxisAppController extends ChangeNotifier {
       notifyListeners();
       return null;
     } finally {
-      progress = null;
+      clearProgress();
       _setBusy(false);
     }
   }
@@ -1355,7 +1458,7 @@ class PyxisAppController extends ChangeNotifier {
       error = PyxisUiError.from(e);
       return false;
     } finally {
-      progress = null;
+      clearProgress();
       _setBusy(false);
     }
   }
@@ -1420,7 +1523,7 @@ class PyxisAppController extends ChangeNotifier {
       error = PyxisUiError.from(e);
       return false;
     } finally {
-      progress = null;
+      clearProgress();
       _setBusy(false);
     }
   }
@@ -1441,7 +1544,7 @@ class PyxisAppController extends ChangeNotifier {
       error = PyxisUiError.from(e);
       return false;
     } finally {
-      progress = null;
+      clearProgress();
       _setBusy(false);
     }
   }
@@ -1458,7 +1561,7 @@ class PyxisAppController extends ChangeNotifier {
       await refreshQuickStatus();
       return false;
     } finally {
-      progress = null;
+      clearProgress();
       _setBusy(false);
     }
   }
@@ -1537,7 +1640,7 @@ class PyxisAppController extends ChangeNotifier {
     vaultInfo = null;
     entryList = null;
     error = null;
-    progress = null;
+    clearProgress();
     sharedWaitingCount = 0;
     vaultReplaced = false;
     keptVersionPath = null;
@@ -1592,6 +1695,8 @@ class PyxisAppController extends ChangeNotifier {
     // Queued appearance saves check this instead of notifying a dead
     // notifier if they finish after dispose (teardown, app shutdown).
     _appearanceDisposed = true;
+    audio.removeListener(_onAudioChanged);
+    unawaited(_desktopDrops.close());
     unawaited(_eventSub?.cancel());
     unawaited(secureClipboard.clearNow());
     secureClipboard.dispose();

@@ -14,7 +14,6 @@ import 'package:pyxis/features/auth/pyxis_os_screens.dart';
 import 'package:pyxis/features/browser/archive_dialogs.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/vault_shell.dart';
-import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/container/container_screen.dart';
 import 'package:pyxis/features/container/merge_screen.dart';
 import 'package:pyxis/features/diagnostics/diagnostics_screen.dart';
@@ -28,6 +27,7 @@ import 'package:pyxis/features/viewer/photo_viewer.dart';
 import 'package:pyxis/features/viewer/text_editor_screen.dart';
 import 'package:pyxis/media/libmpv_library.dart';
 import 'package:pyxis/platform/android_channel.dart';
+import 'package:pyxis/platform/desktop_drop_channel.dart';
 import 'package:pyxis/platform/pyxis_loader.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
@@ -73,9 +73,10 @@ bool shouldTriggerBackgroundLock({
 }
 
 class PyxisApp extends StatefulWidget {
-  const PyxisApp({super.key, required this.backend});
+  const PyxisApp({super.key, required this.backend, this.nowMs});
 
   final PyxisBackend backend;
+  final int Function()? nowMs;
 
   @override
   State<PyxisApp> createState() => _PyxisAppState();
@@ -92,12 +93,33 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _app = PyxisAppController(widget.backend);
+    _app = PyxisAppController(widget.backend, nowMs: widget.nowMs);
     _browser = BrowserController(_app);
     _app.addListener(_onScreenChanged);
+    HardwareKeyboard.instance.addHandler(_onGlobalKeyEvent);
+    if (_app.platformInfo.dropImport && !isPyxisOs) {
+      DesktopDropChannel.register(
+        onHover: _app.onDesktopDropHover,
+        onDrop: _app.onDesktopDrop,
+        onLeave: _app.onDesktopDropLeave,
+      );
+    }
     PyxisAndroidChannel.setOnShareReceived(() {
       unawaited(_app.onAppResumed());
     });
+  }
+
+  void _recordGlobalActivity() {
+    if (_app.screen == AppScreen.vault) {
+      _app.autoLock.recordActivity();
+    }
+  }
+
+  bool _onGlobalKeyEvent(KeyEvent event) {
+    if (event is KeyDownEvent && _app.screen == AppScreen.vault) {
+      _app.autoLock.recordActivity();
+    }
+    return false;
   }
 
   void _onScreenChanged() {
@@ -129,6 +151,10 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_onGlobalKeyEvent);
+    if (_app.platformInfo.dropImport && !isPyxisOs) {
+      DesktopDropChannel.unregister();
+    }
     WidgetsBinding.instance.removeObserver(this);
     _app.removeListener(_onScreenChanged);
     _browser.dispose();
@@ -257,11 +283,18 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     bool startSlideshow = false,
   }) {
     if (_imageViewerOpen) return;
-    final images = imagesInScope(
-      _browser.entryList,
-      folder: _browser.currentFolder,
-      recursive: _browser.searchWholeVault && _browser.searchQuery.isNotEmpty,
-    );
+    final scoped = _browser.visibleItems
+        .where((item) => !item.isFolder && item.entry!.kind == 'image')
+        .map((item) => item.entry!)
+        .toList();
+    final List<FfiEntryInfo> images;
+    if (entry != null && !scoped.any((e) => e.id == entry.id)) {
+      images = [entry];
+    } else if (scoped.isEmpty) {
+      images = entry != null ? [entry] : const <FfiEntryInfo>[];
+    } else {
+      images = scoped;
+    }
     if (images.isEmpty) return;
     final idx = entry == null
         ? 0
@@ -411,7 +444,27 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
                 ),
                 child: PanicHotkey(
                   controller: _app,
-                  child: child ?? const SizedBox.shrink(),
+                  child: Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: (_) => _recordGlobalActivity(),
+                    onPointerMove: (_) => _recordGlobalActivity(),
+                    onPointerSignal: (_) => _recordGlobalActivity(),
+                    child: Stack(
+                      children: [
+                        child ?? const SizedBox.shrink(),
+                        if (_app.screen == AppScreen.vault)
+                          Positioned(
+                            top: 0,
+                            left: 0,
+                            right: 0,
+                            child: AutoLockWarningBanner(
+                              autoLock: _app.autoLock,
+                              asOverlay: true,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -433,6 +486,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
             AppScreen.vault => VaultShell(
               app: _app,
               browser: _browser,
+              showAutoLockBanner: false,
               onOpenImage: (e) => _openImageViewer(context, entry: e),
               onOpenVideo: (e) => _openVideoPlayer(context, e),
               onOpenAudio: _openAudioPlayer,

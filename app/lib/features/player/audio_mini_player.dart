@@ -22,6 +22,12 @@ String _speedLabel(double rate) {
   return '${rate.toStringAsFixed(2).replaceFirst(RegExp(r'0$'), '')}×';
 }
 
+String _volumeIconName(double volume) {
+  if (volume <= 0.0) return 'volume-x';
+  if (volume < 50.0) return 'volume-1';
+  return 'volume-2';
+}
+
 /// Docked bottom encrypted audio mini-player bar rendered inside `VaultShell`
 /// whenever an audio track is active. Tapping the track info opens the
 /// expandable Now Playing sheet with queue, shuffle, repeat, and speed controls.
@@ -179,6 +185,16 @@ class AudioMiniPlayerBar extends StatelessWidget {
                             ? () => unawaited(audio.next())
                             : null,
                       ),
+                      if (MediaQuery.sizeOf(context).width >= 600)
+                        IconButton(
+                          icon: PyxisIcon(
+                            _volumeIconName(audio.volume),
+                            size: 18,
+                            color: audio.isMuted ? p.muted : p.text,
+                          ),
+                          tooltip: audio.isMuted ? 'Unmute' : 'Mute',
+                          onPressed: () => unawaited(audio.toggleMute()),
+                        ),
                       IconButton(
                         icon: PyxisIcon('x', size: 16, color: p.muted),
                         tooltip: 'Stop audio',
@@ -209,10 +225,19 @@ Future<void> showAudioNowPlayingSheet(
   );
 }
 
-class _AudioNowPlayingSheet extends StatelessWidget {
+class _AudioNowPlayingSheet extends StatefulWidget {
   const _AudioNowPlayingSheet({required this.audio});
 
   final PyxisAudioController audio;
+
+  @override
+  State<_AudioNowPlayingSheet> createState() => _AudioNowPlayingSheetState();
+}
+
+class _AudioNowPlayingSheetState extends State<_AudioNowPlayingSheet> {
+  double? _dragMs;
+
+  PyxisAudioController get audio => widget.audio;
 
   @override
   Widget build(BuildContext context) {
@@ -300,25 +325,35 @@ class _AudioNowPlayingSheet extends StatelessWidget {
                     valueListenable: audio.positionNotifier,
                     builder: (_, pos, _) {
                       final maxMs = durMs > 0 ? durMs.toDouble() : 1.0;
-                      final valMs = pos.inMilliseconds
-                          .toDouble()
+                      final valMs = (_dragMs ?? pos.inMilliseconds.toDouble())
                           .clamp(0.0, maxMs);
+                      final shownPos = _dragMs != null
+                          ? Duration(milliseconds: valMs.round())
+                          : pos;
                       return Column(
                         children: [
                           Slider(
                             value: valMs,
                             max: maxMs,
                             onChanged: durMs > 0
-                                ? (v) => unawaited(
-                                    audio.seek(Duration(milliseconds: v.round())),
-                                  )
+                                ? (v) => setState(() => _dragMs = v)
+                                : null,
+                            onChangeEnd: durMs > 0
+                                ? (v) {
+                                    setState(() => _dragMs = null);
+                                    unawaited(
+                                      audio.seek(
+                                        Duration(milliseconds: v.round()),
+                                      ),
+                                    );
+                                  }
                                 : null,
                           ),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
                               Text(
-                                _formatAudioTime(pos),
+                                _formatAudioTime(shownPos),
                                 style: TextStyle(fontSize: 11, color: p.muted),
                               ),
                               Text(
@@ -389,7 +424,43 @@ class _AudioNowPlayingSheet extends StatelessWidget {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 6),
+                  // Volume & mute control
+                  Row(
+                    children: [
+                      IconButton(
+                        icon: PyxisIcon(
+                          _volumeIconName(audio.volume),
+                          size: 18,
+                          color: audio.isMuted ? p.muted : p.text,
+                        ),
+                        tooltip: audio.isMuted ? 'Unmute' : 'Mute',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => unawaited(audio.toggleMute()),
+                      ),
+                      Expanded(
+                        child: Slider(
+                          value: audio.volume.clamp(0.0, 100.0),
+                          min: 0.0,
+                          max: 100.0,
+                          onChanged: (v) => unawaited(audio.setVolume(v)),
+                        ),
+                      ),
+                      SizedBox(
+                        width: 38,
+                        child: Text(
+                          '${audio.volume.round()}%',
+                          textAlign: TextAlign.end,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: p.muted,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
                   // Speed & Queue header
                   Row(
                     children: [

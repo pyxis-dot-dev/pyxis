@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/theme.dart';
@@ -17,32 +19,103 @@ class DiagnosticsScreen extends StatefulWidget {
 }
 
 class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
-  final List<String> _log = [];
-  int _worstMs = 0;
+  static const int _maxHistory = 500;
+  static final List<String> _sessionLog = <String>[];
+  static int _sessionWorstMs = 0;
+
   int _waitingMs = 0;
+  int _lastFrameMs = 0;
 
   @override
   void initState() {
     super.initState();
+    SchedulerBinding.instance.addTimingsCallback(_onFrameTimings);
     unawaited(_poll());
   }
 
+  @override
+  void dispose() {
+    SchedulerBinding.instance.removeTimingsCallback(_onFrameTimings);
+    super.dispose();
+  }
+
+  void _appendLog(String line) {
+    _sessionLog.add(line);
+    if (_sessionLog.length > _maxHistory) {
+      _sessionLog.removeRange(0, _sessionLog.length - _maxHistory);
+    }
+  }
+
+  void _onFrameTimings(List<FrameTiming> timings) {
+    var updated = false;
+    for (final t in timings) {
+      final totalMs = t.totalSpan.inMilliseconds;
+      _lastFrameMs = totalMs;
+      if (totalMs >= 50) {
+        if (totalMs > _sessionWorstMs) {
+          _sessionWorstMs = totalMs;
+        }
+        _appendLog(
+          'UI frame jank: ${totalMs}ms (build ${t.buildDuration.inMilliseconds}ms, raster ${t.rasterDuration.inMilliseconds}ms)',
+        );
+        updated = true;
+      }
+    }
+    if (updated && mounted) setState(() {});
+  }
+
   Future<void> _poll() async {
+    final sw = Stopwatch()..start();
     try {
       final FfiMainThreadLag lag = await widget.app.backend.diagPing();
+      sw.stop();
       if (!mounted) return;
       setState(() {
         final worst = lag.worstMs.toInt();
-        if (worst > _worstMs) _worstMs = worst;
+        final pingMs = sw.elapsedMilliseconds;
+        if (worst > _sessionWorstMs) _sessionWorstMs = worst;
         _waitingMs = lag.waitingMs.toInt();
         for (final event in lag.events) {
-          _log.add(event);
+          _appendLog(event);
         }
         if (worst > 0) {
-          _log.add('Main-thread probe worst delay: ${worst}ms');
+          _appendLog('Main-thread probe worst delay: ${worst}ms');
+        } else {
+          _appendLog('Diagnostics ping: ${pingMs}ms');
         }
       });
     } catch (_) {}
+  }
+
+  Future<void> _copyLog() async {
+    final buf = StringBuffer()
+      ..writeln('Pyxis Diagnostics (${widget.app.appInfo.version})')
+      ..writeln('Peak main-thread lag: ${_sessionWorstMs}ms')
+      ..writeln('Last frame time: ${_lastFrameMs}ms')
+      ..writeln('Pending wait: ${_waitingMs}ms')
+      ..writeln('---');
+    for (final line in _sessionLog) {
+      buf.writeln(line);
+    }
+    await Clipboard.setData(ClipboardData(text: buf.toString()));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('Diagnostics log copied to clipboard.'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+  }
+
+  void _clearLog() {
+    setState(() {
+      _sessionLog.clear();
+      _sessionWorstMs = 0;
+      _lastFrameMs = 0;
+      _waitingMs = 0;
+    });
   }
 
   @override
@@ -52,6 +125,16 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
       appBar: AppBar(
         title: const Text('Diagnostics'),
         actions: [
+          IconButton(
+            icon: const PyxisIcon('copy', size: 18),
+            tooltip: 'Copy log',
+            onPressed: _copyLog,
+          ),
+          IconButton(
+            icon: const PyxisIcon('trash-2', size: 18),
+            tooltip: 'Clear log',
+            onPressed: _sessionLog.isEmpty ? null : _clearLog,
+          ),
           IconButton(
             icon: const PyxisIcon('rotate-cw', size: 18),
             tooltip: 'Refresh',
@@ -83,7 +166,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          '${_worstMs}ms',
+                          '${_sessionWorstMs}ms',
                           style: const TextStyle(
                             fontSize: 20,
                             fontWeight: FontWeight.w600,
@@ -126,17 +209,17 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(color: p.line),
                 ),
-                child: _log.isEmpty
+                child: _sessionLog.isEmpty
                     ? Text(
                         'No lifecycle events recorded yet.',
                         style: TextStyle(color: p.muted),
                       )
                     : ListView.builder(
-                        itemCount: _log.length,
+                        itemCount: _sessionLog.length,
                         itemBuilder: (_, idx) => Padding(
                           padding: const EdgeInsets.symmetric(vertical: 2),
                           child: SelectableText(
-                            _log[idx],
+                            _sessionLog[idx],
                             style: const TextStyle(
                               fontFamily: 'monospace',
                               fontSize: 12,

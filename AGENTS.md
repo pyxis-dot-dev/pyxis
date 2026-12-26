@@ -55,9 +55,16 @@ Never spawn shells (`sh`, `bash`, `dash`, `zsh`) or pass user/IPC strings to `st
 
 ## 5. Checks & verification
 
-**CI parity is mandatory:** local pre-push verification MUST run the **exact** commands and flags from `.github/workflows/ci.yml` and `.github/workflows/audit.yml` (via `./test.sh`, plus the QEMU gate when the change needs it, see below). Never substitute a hand-picked `-p` crate subset for a `--workspace` CI command — if a CI job or matrix target (e.g., `windows-latest` with `--workspace --exclude pyxis-sysd --all-targets`) cannot be executed verbatim locally, report that exact gap explicitly rather than claiming full parity.
+**Run what the change can break, once.** CI runs the whole suite (everything except the QEMU gate below) on every PR push. Do not repeat it locally for its own sake.
 
-Run the checks matching what you changed:
+- **No local test runs** for changes that cannot alter behaviour: version bumps (`scripts/release.sh bump` already checks that the files agree), docs, comments, formatting, commit messages, and PR text. Push and let CI run.
+- **Code changes:** run the rows of the table below that match what changed, once, on the tree you are about to push. While iterating, run only the tests you are working on (`-p <crate>`, one test file).
+- **Full `./test.sh`:** only when a change spans several rows of the table, and at most once per push.
+- **Never re-run a check that already passed on the same code**, for example after adding a docs or version commit on top.
+- **Batch pushes:** each push to a PR restarts every CI job. Hold a docs-only or trivial follow-up for the next real push, or put it on `main` after the merge.
+- **Match CI when you do run a check:** use the exact commands and flags from `.github/workflows/ci.yml` and `audit.yml`, and CI's Rust version (latest stable; run `rustup check` first, since an older clippy misses lints that fail in CI). If a check cannot run locally (such as `windows-latest`), say so instead of claiming it passed.
+
+Checks by changed area:
 
 | Changed area | Required checks |
 | :--- | :--- |
@@ -88,7 +95,7 @@ A passing unit test is not proof: an OS fix counts only when the gate passes on 
 
 ### How much of the QEMU gate to run, and when
 
-- **Only when the change can alter the booted OS:** `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, or the kiosk-only code in the table above. Other `crates/` and `app/` changes (vault, archives, ordinary UI) need `./test.sh` and CI, not an image rebuild or gate: the gate tests boot and sandbox behaviour, not app features.
+- **Only when the change can alter the booted OS:** `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, or the kiosk-only code in the table above. Other `crates/` and `app/` changes (vault, archives, ordinary UI) need the checks in the table above and CI, not an image rebuild or gate: the gate tests boot and sandbox behaviour, not app features.
 - **While iterating:** run only the group or test your change touches: `--tests quick` (one boot, no USB/network), `--tests probe` (main probe boot: swap, scratch, nft, coredump, stack, panic, toram, phrase, fs, vault, hotkey, verity), `--tests boot` (dm-verity tamper, Secure Boot, low memory), or a single test such as `--tests phrase`. See `pyxisOS/BUILDING.md` for the full test list.
 - **Once per push or merge, not per commit:** run `--tests commit` (everything except the Secure Boot boots, ~6 min) once, on an image built from the commit you push. Commits in between need no gate of their own. Add `secureboot` (`--tests commit,secureboot`, the same as `--tests all`) when the push touches the boot chain: the UKI, its signing or PCR signing, shim/MOK, the kernel command line, the ESP layout, `scripts/build-image.sh`, or the Secure Boot test itself. The `commit` group must keep the swap, core-dump, nftables, and dm-verity tamper tests (`LAW-07.3`). If it fails, fix it in a new commit and gate again.
 - **Batch before you gate:** stack several findings (and any delegate results ready to merge) into one tree, then build once and gate once. Do not rebuild and re-gate per finding. If a batched gate fails, the failing check's finding ID tells you which change broke it; fix that in the batch and gate again.

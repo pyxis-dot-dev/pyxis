@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
@@ -375,6 +376,8 @@ class _CommandPaletteDialog extends StatefulWidget {
 class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
   final TextEditingController _queryCtrl = TextEditingController();
   final FocusNode _inputFocus = FocusNode();
+  final ScrollController _listScrollCtrl = ScrollController();
+  final Map<int, GlobalKey> _itemKeys = {};
   int _selectedIdx = 0;
   Timer? _noteSearchTimer;
   int _searchGen = 0;
@@ -399,7 +402,41 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
     if (!mounted) return;
     final q = _queryCtrl.text.trim();
     setState(() => _selectedIdx = 0);
+    if (_listScrollCtrl.hasClients) {
+      _listScrollCtrl.jumpTo(0.0);
+    }
     _scheduleNoteSearch(q);
+  }
+
+  void _scrollSelectionIntoView(int idx, int totalCount) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_listScrollCtrl.hasClients || totalCount <= 0) return;
+      final pos = _listScrollCtrl.position;
+      final itemCtx = _itemKeys[idx]?.currentContext;
+      if (itemCtx != null) {
+        final renderObj = itemCtx.findRenderObject();
+        if (renderObj != null) {
+          final viewport = RenderAbstractViewport.of(renderObj);
+          final topOffset = viewport.getOffsetToReveal(renderObj, 0.0).offset;
+          final bottomOffset =
+              viewport.getOffsetToReveal(renderObj, 1.0).offset;
+          if (topOffset < pos.pixels) {
+            _listScrollCtrl.jumpTo(
+              topOffset.clamp(pos.minScrollExtent, pos.maxScrollExtent),
+            );
+          } else if (bottomOffset > pos.pixels) {
+            _listScrollCtrl.jumpTo(
+              bottomOffset.clamp(pos.minScrollExtent, pos.maxScrollExtent),
+            );
+          }
+          return;
+        }
+      }
+      final fraction = totalCount <= 1 ? 0.0 : idx / (totalCount - 1);
+      final target = (pos.maxScrollExtent * fraction)
+          .clamp(pos.minScrollExtent, pos.maxScrollExtent);
+      _listScrollCtrl.jumpTo(target);
+    });
   }
 
   void _scheduleNoteSearch(String q) {
@@ -453,6 +490,7 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
     _queryCtrl.removeListener(_onQueryChanged);
     _queryCtrl.dispose();
     _inputFocus.dispose();
+    _listScrollCtrl.dispose();
     super.dispose();
   }
 
@@ -539,13 +577,16 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
                   ),
                 )
               : ListView.builder(
+                  controller: _listScrollCtrl,
                   shrinkWrap: true,
                   padding: const EdgeInsets.symmetric(vertical: 6),
                   itemCount: matches.length,
                   itemBuilder: (_, idx) {
                     final item = matches[idx];
                     final active = idx == safeIdx;
+                    final itemKey = _itemKeys.putIfAbsent(idx, GlobalKey.new);
                     return InkWell(
+                      key: itemKey,
                       onTap: () => _run(item),
                       onHover: (hovering) {
                         if (hovering && _selectedIdx != idx) {
@@ -666,15 +707,16 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.arrowDown): () {
           if (matches.isNotEmpty) {
-            setState(() => _selectedIdx = (safeIdx + 1) % matches.length);
+            final next = (safeIdx + 1) % matches.length;
+            setState(() => _selectedIdx = next);
+            _scrollSelectionIntoView(next, matches.length);
           }
         },
         const SingleActivator(LogicalKeyboardKey.arrowUp): () {
           if (matches.isNotEmpty) {
-            setState(
-              () => _selectedIdx =
-                  (safeIdx - 1 + matches.length) % matches.length,
-            );
+            final next = (safeIdx - 1 + matches.length) % matches.length;
+            setState(() => _selectedIdx = next);
+            _scrollSelectionIntoView(next, matches.length);
           }
         },
         const SingleActivator(LogicalKeyboardKey.enter): () {
