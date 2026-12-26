@@ -100,9 +100,10 @@ computer) can open it with the password.
 - **Folder picker:** Only folders on internal storage or an SD card / USB drive have a real path;
   Downloads, cloud drives, and other apps' folders are refused.
 - **Move** (while locked, never decrypts; `crates/pyxis-service/src/relocate.rs`): copies
-  `vault.pxc` first and `vault.pxh` last into `<destination>/.pyxis-moving-<name>` (temp name,
-  fsync, rename, byte-for-byte comparison), renames that folder to `<name>`, and only then deletes
-  the old files. Any failure removes the partial copy and leaves the original intact.
+  into `<destination>/<name>` (fsync, byte-for-byte comparison), `vault.pxh` last, and only then
+  deletes the old files. Any failure removes the partial copy and leaves the original intact. While
+  the copy is unfinished, it has the file `.pyxis-moving`; if the app is killed, the next move to the
+  same place clears it away.
 - **Visibility:** Other apps with "All files access" can see and copy the encrypted files and the
   vault folder name; choose a neutral name if that matters.
 - **Quick unlock** keys live in the Android Keystore and are deleted on uninstall, so a reinstall

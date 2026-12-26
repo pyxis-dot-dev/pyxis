@@ -438,6 +438,8 @@ its preview.
   files, but a new master key and no recovery key. The old one stays as it is: check the new one, then
   delete the old one yourself. The same way leads back to an ordinary vault. Pyxis makes no copy while
   something is still missing or not merged, because you would delete it with the old vault.
+  The new vault may be on a network mount such as rclone: wait until all is uploaded before you delete the
+  old one. If Pyxis is stopped while it copies, the new folder has no `vault.pxh`: empty it and start again.
 - **If another device saves in the old folder after that**, choose **Merge another copy…** in the new vault
   and pick the old folder. Its changes are taken over.
 - **Two devices can save at the same time.** The sync app has no conflict to solve, and nothing is lost.

@@ -4083,6 +4083,90 @@ fn create_inner(
     progress: &mut dyn FnMut(u32, u32),
     should_stop: &dyn Fn() -> bool,
 ) -> Result<(Header, VaultKey, VaultLock, Container), ContainerError> {
+    create_unfinished(
+        dir,
+        password,
+        keyfile_digest,
+        algorithm,
+        kdf,
+        page_size,
+        page_count,
+        layout,
+        check_kdf,
+        progress,
+        should_stop,
+    )?
+    .finish()
+}
+
+/// A new vault that has everything but `vault.pxh`, so nothing takes its
+/// folder for a vault yet. Either [`finish`](Self::finish) or
+/// [`abandon`](Self::abandon) it.
+///
+/// It is made where it is to be, and not in another folder that is renamed at
+/// the end: a network mount such as rclone uploads files in the background,
+/// and renaming a folder meanwhile fails or loses some of them.
+struct UnfinishedVault {
+    header: Header,
+    lock: VaultLock,
+    container: Container,
+    created_dir: bool,
+}
+
+impl UnfinishedVault {
+    /// Writes `vault.pxh`. If that fails, nothing is left of the vault.
+    fn finish(mut self) -> Result<(Header, VaultKey, VaultLock, Container), ContainerError> {
+        let dir = self.container.dir.clone();
+        // All that `vault.pxh` stands for is there before it is.
+        store::sync_dir(&dir);
+        if dir.join(HEADER_FILE).exists() {
+            self.abandon();
+            return Err(ContainerError::AlreadyExists);
+        }
+        if let Err(e) = store::write_header_atomic(&dir, &self.header) {
+            self.remove(true);
+            return Err(e.into());
+        }
+        if self.created_dir
+            && let Some(parent) = dir.parent()
+        {
+            store::sync_dir(parent);
+        }
+        self.container.set_unseen(false);
+        let key = self.container.key_ref_clone();
+        Ok((self.header, key, self.lock, self.container))
+    }
+
+    /// Removes what was written, and the folder if it was not there before.
+    fn abandon(self) {
+        self.remove(false);
+    }
+
+    fn remove(mut self, attempted_header: bool) {
+        let dir = self.container.dir.clone();
+        let created_file = matches!(self.container.disk, Disk::File(_));
+        self.container.remove_new_packs();
+        drop(self.container);
+        drop(self.lock);
+        cleanup_failed_create(&dir, self.created_dir, created_file, attempted_header);
+    }
+}
+
+/// Creates an empty vault in `dir`, all but its `vault.pxh`.
+#[allow(clippy::too_many_arguments)]
+fn create_unfinished(
+    dir: &Path,
+    password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
+    algorithm: vault::Algorithm,
+    kdf: KdfParams,
+    page_size: u32,
+    page_count: u32,
+    layout: Layout,
+    check_kdf: bool,
+    progress: &mut dyn FnMut(u32, u32),
+    should_stop: &dyn Fn() -> bool,
+) -> Result<UnfinishedVault, ContainerError> {
     let page_count = match layout {
         Layout::SingleFile => page_count,
         Layout::Packs { .. } => PACK_PAGE_COUNT,
@@ -4206,33 +4290,24 @@ fn create_inner(
             });
         }
     };
-    let mut container = Container::on(dir, disk, key, params);
-
-    let mut attempted_header = false;
-    let finished = (|| {
-        container.fill_new(&lock, progress, should_stop)?;
-        if should_stop() {
-            return Err(ContainerError::Cancelled);
+    let mut new = UnfinishedVault {
+        header,
+        lock,
+        container: Container::on(dir, disk, key, params),
+        created_dir,
+    };
+    let filled = new.container.fill_new(&new.lock, progress, should_stop);
+    match filled {
+        Ok(()) if !should_stop() => Ok(new),
+        Ok(()) => {
+            new.abandon();
+            Err(ContainerError::Cancelled)
         }
-        if dir.join(HEADER_FILE).exists() {
-            return Err(ContainerError::AlreadyExists);
+        Err(e) => {
+            new.abandon();
+            Err(e)
         }
-        attempted_header = true;
-        store::write_header_atomic(dir, &header)?;
-        Ok(())
-    })();
-    if let Err(e) = finished {
-        container.remove_new_packs();
-        drop(container);
-        drop(lock);
-        let created_file = layout == Layout::SingleFile;
-        cleanup_failed_create(dir, created_dir, created_file, attempted_header);
-        return Err(e);
     }
-    container.set_unseen(false);
-    store::sync_dir(dir);
-    let key = container.key_ref_clone();
-    Ok((header, key, lock, container))
 }
 
 /// Creates a new container written to an explicit staged file path
