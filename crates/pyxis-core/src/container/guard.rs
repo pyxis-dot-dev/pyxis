@@ -254,43 +254,35 @@ impl Container {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        let name = dest
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or(ContainerError::InvalidInput("the copy needs a folder name"))?;
         let len = match &self.disk {
             Disk::File(file) => file.metadata()?.len(),
             Disk::Packs(packs) => packs.len_to_copy(self.params.page_size, &self.index)?,
         };
         super::grow::check_disk_space(parent, len)?;
 
-        let temp = store::temp_path_for(parent, name);
-        store::create_private_dir(&temp)?;
-        let copied = self
-            .copy_into(header, &temp, len, progress, should_stop)
-            .and_then(|()| {
-                fs::rename(&temp, dest)?;
-                store::sync_dir(parent);
-                Ok(())
-            });
+        // Not copied under another name first: a network mount may fail to
+        // rename a folder that it still uploads.
+        store::create_private_dir(dest)?;
+        let copied = self.copy_into(header, dest, len, progress, should_stop);
         if copied.is_err() {
             // Nothing but what was copied is in this new folder.
-            let _ = fs::remove_dir_all(&temp);
+            let _ = fs::remove_dir_all(dest);
         }
+        store::sync_dir(parent);
         copied
     }
 
     fn copy_into(
         &self,
         header: &Header,
-        temp: &Path,
+        dest: &Path,
         len: u64,
         progress: &mut dyn FnMut(u64, u64),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<(), ContainerError> {
         match &self.disk {
             Disk::File(file) => {
-                let mut out = store::create_new_file(&temp.join(CONTAINER_FILE))?;
+                let mut out = store::create_new_file(&dest.join(CONTAINER_FILE))?;
                 let mut done = 0u64;
                 while done < len {
                     if should_stop() {
@@ -306,10 +298,10 @@ impl Container {
             Disk::Packs(packs) => {
                 let mut progress = |done| progress(done, len);
                 let page_size = self.params.page_size;
-                packs.copy_into(page_size, &self.index, temp, &mut progress, should_stop)?;
+                packs.copy_into(page_size, &self.index, dest, &mut progress, should_stop)?;
             }
         }
-        let mut out = store::create_new_file(&temp.join(HEADER_FILE))?;
+        let mut out = store::create_new_file(&dest.join(HEADER_FILE))?;
         out.write_all(&header.to_bytes())?;
         out.sync_all()?;
         drop(out);
@@ -320,11 +312,11 @@ impl Container {
         {
             return Err(ContainerError::ChangedOnDisk);
         }
-        let lock = store::VaultLock::try_exclusive(temp)?.ok_or(ContainerError::Busy)?;
-        drop(Container::open(temp, self.key_ref_clone(), &lock)?);
+        let lock = store::VaultLock::try_exclusive(dest)?.ok_or(ContainerError::Busy)?;
+        drop(Container::open(dest, self.key_ref_clone(), &lock)?);
         drop(lock);
-        let _ = fs::remove_file(temp.join(store::LOCK_FILE));
-        store::sync_dir(temp);
+        let _ = fs::remove_file(dest.join(store::LOCK_FILE));
+        store::sync_dir(dest);
         Ok(())
     }
 }
