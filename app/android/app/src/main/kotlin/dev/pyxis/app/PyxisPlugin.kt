@@ -16,7 +16,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
@@ -100,6 +102,11 @@ private class PendingDelete(
 
 private const val STORAGE_REQUEST = 4711
 
+// How long another app may take to get a list of files, and how often it is
+// asked for it.
+private const val LOADING_MS = 25_000L
+private const val LOADING_PAUSE_MS = 500L
+
 class PyxisPlugin(private val activity: FragmentActivity) {
   private val resolver: ContentResolver get() = activity.contentResolver
   private val activityLock = Any()
@@ -132,6 +139,10 @@ class PyxisPlugin(private val activity: FragmentActivity) {
 
   fun dispatch(command: String, args: JSONObject): JSONObject = when (command) {
     "pickTree" -> pickTree()
+    "pickRemoteTree" -> pickRemoteTree()
+    "pickNewVaultTree" -> pickNewVaultTree()
+    "keepTree" -> keepTree(args)
+    "releaseTree" -> releaseTree(args)
     "pickSaveFolder" -> pickSaveFolder()
     "pickSaveFile" -> pickSaveFile(args)
     "createDocument" -> createDocument(args)
@@ -199,6 +210,61 @@ class PyxisPlugin(private val activity: FragmentActivity) {
     // Read only; no persistable or write permission is asked for.
     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     return treeResult(launchForResult(intent))
+  }
+
+  // The folder of a vault in another app. The permission to read it is kept
+  // until releaseTree, so the vault can be opened again later.
+  private fun pickRemoteTree(): JSONObject {
+    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+    intent.addFlags(
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+    )
+    val result = launchForResult(intent)
+    val out = treeResult(result)
+    if (out.has("uri")) {
+      try {
+        result?.data?.data?.let {
+          resolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+      } catch (_: SecurityException) {
+        // It can be read until Pyxis is closed. After that, listChildren says
+        // "not-allowed", and the user has to choose the folder again.
+      }
+    }
+    return out
+  }
+
+  // The folder for a new vault, on the phone or in another app. The permission
+  // ends with the app, unless keepTree keeps the part that is for reading.
+  private fun pickNewVaultTree(): JSONObject {
+    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+    intent.addFlags(
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+    )
+    return treeResult(launchForResult(intent))
+  }
+
+  private fun keepTree(args: JSONObject): JSONObject {
+    val out = JSONObject()
+    try {
+      val tree = Uri.parse(args.getString("tree"))
+      resolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (_: SecurityException) {
+      // As in pickRemoteTree.
+    }
+    return out
+  }
+
+  private fun releaseTree(args: JSONObject): JSONObject {
+    val out = JSONObject()
+    try {
+      val tree = Uri.parse(args.getString("tree"))
+      resolver.releasePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (_: SecurityException) {
+      // It was not kept, or the user took it back.
+    }
+    return out
   }
 
   private fun pickSaveFolder(): JSONObject {
@@ -364,9 +430,12 @@ class PyxisPlugin(private val activity: FragmentActivity) {
     null
   }
 
+  // What is in a folder. An app that gets it from a server may first answer
+  // with an empty list and "loading", and says with an error in the extras that
+  // it could not get it. An empty list without those is an empty folder.
   private fun listChildren(args: JSONObject): JSONObject {
     val out = JSONObject()
-    val children = JSONArray()
+    var children = JSONArray()
     try {
       val tree = Uri.parse(args.getString("tree"))
       if (tree.scheme != ContentResolver.SCHEME_CONTENT) throw IllegalArgumentException()
@@ -378,18 +447,36 @@ class PyxisPlugin(private val activity: FragmentActivity) {
         DocumentsContract.Document.COLUMN_SIZE,
         DocumentsContract.Document.COLUMN_FLAGS,
       )
-      resolver.query(listUri, columns, null, null, null)?.use { c ->
-        while (c.moveToNext()) {
-          val id = c.getString(0) ?: continue
-          val child = JSONObject()
-          child.put("id", id)
-          child.put("uri", DocumentsContract.buildDocumentUriUsingTree(tree, id).toString())
-          child.put("name", c.getString(1) ?: "")
-          child.put("mime", c.getString(2) ?: "")
-          child.put("size", if (c.isNull(3)) 0L else c.getLong(3).coerceAtLeast(0L))
-          child.put("flags", if (c.isNull(4)) 0 else c.getInt(4))
-          children.put(child)
+      val giveUpAt = SystemClock.elapsedRealtime() + LOADING_MS
+      while (true) {
+        val cursor = resolver.query(listUri, columns, null, null, null)
+          ?: throw IllegalStateException()
+        val isLoading = cursor.use { c ->
+          // Some apps give other columns than the ones asked for.
+          val at = columns.map { c.getColumnIndex(it) }
+          fun text(n: Int): String? = if (at[n] < 0) null else c.getString(at[n])
+          fun number(n: Int): Long = if (at[n] < 0 || c.isNull(at[n])) 0L else c.getLong(at[n])
+          children = JSONArray()
+          while (c.moveToNext()) {
+            val id = text(0) ?: continue
+            val child = JSONObject()
+            child.put("id", id)
+            child.put("uri", DocumentsContract.buildDocumentUriUsingTree(tree, id).toString())
+            child.put("name", text(1) ?: "")
+            child.put("mime", text(2) ?: "")
+            child.put("size", number(3).coerceAtLeast(0L))
+            child.put("flags", number(4))
+            children.put(child)
+          }
+          val extras: Bundle? = c.extras
+          if (extras?.getCharSequence(DocumentsContract.EXTRA_ERROR) != null) {
+            throw IllegalStateException()
+          }
+          extras?.getBoolean(DocumentsContract.EXTRA_LOADING, false) ?: false
         }
+        if (!isLoading) break
+        if (SystemClock.elapsedRealtime() >= giveUpAt) throw IllegalStateException()
+        Thread.sleep(LOADING_PAUSE_MS)
       }
       out.put("error", "")
     } catch (_: SecurityException) {

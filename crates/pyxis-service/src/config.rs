@@ -511,6 +511,14 @@ impl Settings {
         }
     }
 
+    /// The vault in `dir` is gone from this device.
+    pub fn forget(&mut self, dir: &Path) {
+        self.known_vaults.retain(|known| Path::new(known) != dir);
+        if self.last_vault_path().as_deref() == Some(dir) {
+            self.last_vault = None;
+        }
+    }
+
     /// Is `dir` one of the remembered vault folders?
     pub fn is_known(&self, dir: &Path) -> bool {
         let Some(text) = dir.to_str() else {

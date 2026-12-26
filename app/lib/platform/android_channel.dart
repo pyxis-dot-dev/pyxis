@@ -128,6 +128,13 @@ class PyxisAndroidChannel {
     }
   }
 
+  /// Keeps the screen on while Pyxis is in front, or stops doing so. A screen
+  /// that turns off locks the vault, which ends whatever works on it.
+  static Future<void> keepScreenOn(bool on) async {
+    if (!Platform.isAndroid) return;
+    await _channel.invokeMethod<void>('keepScreenOn', on);
+  }
+
   /// Lists read-only Pyxis vaults found on mounted removable USB drives.
   static Future<List<AndroidUsbVault>> listUsbVaults() async {
     if (!Platform.isAndroid) return const [];

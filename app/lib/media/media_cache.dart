@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:typed_data';
 
@@ -27,6 +28,12 @@ class MediaMemoryCache {
   int _thumbBytes = 0;
   int _fullBytes = 0;
   int _generation = 0;
+
+  /// At most this many thumbnails load at once. The others wait, and the last
+  /// one asked for goes first: it is what the user looks at.
+  int? maxThumbLoads;
+  final List<Completer<bool>> _waitingThumbs = [];
+  int _thumbLoads = 0;
 
   /// Current session generation (incremented on every [clearOnLock]).
   int get generation => _generation;
@@ -62,7 +69,9 @@ class MediaMemoryCache {
 
     final future = () async {
       try {
-        final bytes = await loader();
+        final bytes = isThumb
+            ? await _whenItsTurn(loader)
+            : await loader();
         if (_generation != gen) {
           _wipe(bytes);
           throw StateError('Vault locked while loading media.');
@@ -76,6 +85,29 @@ class MediaMemoryCache {
 
     _inflight[key] = future;
     return future;
+  }
+
+  Future<Uint8List> _whenItsTurn(Future<Uint8List> Function() loader) async {
+    final most = maxThumbLoads;
+    if (most != null && _thumbLoads >= most) {
+      final turn = Completer<bool>();
+      _waitingThumbs.add(turn);
+      if (!await turn.future) {
+        throw StateError('Vault locked while loading media.');
+      }
+    } else {
+      _thumbLoads++;
+    }
+    try {
+      return await loader();
+    } finally {
+      // Whoever goes next takes over the place.
+      if (_waitingThumbs.isNotEmpty) {
+        _waitingThumbs.removeLast().complete(true);
+      } else {
+        _thumbLoads--;
+      }
+    }
   }
 
   /// Inserts [bytes] into the bounded LRU cache, evicting oldest entries until
@@ -130,6 +162,10 @@ class MediaMemoryCache {
   void clearOnLock({bool clearFlutterImageCache = true}) {
     _generation++;
     _inflight.clear();
+    for (final turn in _waitingThumbs) {
+      turn.complete(false);
+    }
+    _waitingThumbs.clear();
     for (final entry in _thumbs.values) {
       _wipe(entry.bytes);
     }

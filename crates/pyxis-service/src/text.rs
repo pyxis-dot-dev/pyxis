@@ -209,11 +209,11 @@ impl AppService {
             if hits.len() >= MAX_TEXT_SEARCH_HITS {
                 break;
             }
-            let Ok(raw) = session.container_read(&entry.id) else {
-                if session.closed.load(Ordering::SeqCst) {
-                    return Err(AppError::locked());
-                }
-                continue;
+            let raw = match session.container_read(&entry.id) {
+                Ok(raw) => raw,
+                Err(_) if session.closed.load(Ordering::SeqCst) => return Err(AppError::locked()),
+                Err(e) if e.code == Problem::Unreachable.code() => return Err(e),
+                Err(_) => continue,
             };
             let raw = Zeroizing::new(raw);
             if raw.contains(&0u8) {

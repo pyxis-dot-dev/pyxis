@@ -149,6 +149,21 @@ abstract class PyxisBackend {
   });
   Future<FfiMoveResult?> moveVault(String vault);
 
+  /// Android: a vault that another app has, such as one for a server.
+  Future<FfiFolderInfo?> pickRemoteVault();
+  Future<void> forgetRemoteVault(String path);
+
+  /// Looks what was saved in the open vault since, if another app has it.
+  Future<void> refreshRemote();
+
+  /// Null if the open vault is not in another app.
+  Future<FfiRemoteDetails?> remoteDetails();
+  Future<void> clearRemoteCache();
+
+  /// Ends every wait for the other app. Comes before [lock] and
+  /// [onAppPaused], which could else not start: every worker may be waiting.
+  void interruptRemote();
+
   Future<void> createVault({
     required String password,
     String? algorithm,
@@ -293,6 +308,15 @@ abstract class PyxisBackend {
   /// "Where to keep it" choice (`app`, `default`, `pick`). Null if the
   /// folder picker was cancelled.
   Future<String?> recoverDestFromName(String name, {String? place});
+
+  /// Android: where a copy of the open vault called [name] goes, for
+  /// [convertVault]. With [toSynced], the folder that the user picks can also
+  /// be in another app. Null if the folder picker was cancelled.
+  Future<FfiCopyDest?> copyDestFromName(
+    String name, {
+    required String place,
+    required bool toSynced,
+  });
   Future<FfiSalvageView> recoverContainer({
     required String dest,
     required String password,
@@ -435,6 +459,19 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<FfiMoveResult?> moveVault(String vault) =>
       _handle.moveVault(vault: vault);
+  @override
+  Future<FfiFolderInfo?> pickRemoteVault() => _handle.pickRemoteVault();
+  @override
+  Future<void> forgetRemoteVault(String path) =>
+      _handle.forgetRemoteVault(path: path);
+  @override
+  Future<void> refreshRemote() => _handle.refreshRemote();
+  @override
+  Future<FfiRemoteDetails?> remoteDetails() => _handle.remoteDetails();
+  @override
+  Future<void> clearRemoteCache() => _handle.clearRemoteCache();
+  @override
+  void interruptRemote() => _handle.interruptRemote();
   @override
   Future<void> createVault({
     required String password,
@@ -662,6 +699,12 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<String?> recoverDestFromName(String name, {String? place}) =>
       _handle.recoverDestFromName(name: name, place: place);
+  @override
+  Future<FfiCopyDest?> copyDestFromName(
+    String name, {
+    required String place,
+    required bool toSynced,
+  }) => _handle.copyDestFromName(name: name, place: place, toSynced: toSynced);
   @override
   Future<FfiSalvageView> recoverContainer({
     required String dest,

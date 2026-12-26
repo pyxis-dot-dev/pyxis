@@ -587,6 +587,11 @@ ThemeData buildPyxisTheme({
     ),
     iconTheme: IconThemeData(color: p.text),
     dividerTheme: DividerThemeData(color: p.line, thickness: 1, space: 1),
+    // The default is the accent colour, and then every bar looks full.
+    progressIndicatorTheme: ProgressIndicatorThemeData(
+      color: p.accent,
+      linearTrackColor: p.line,
+    ),
     switchTheme: SwitchThemeData(
       thumbColor: WidgetStateProperty.resolveWith((states) {
         if (states.contains(WidgetState.selected)) return p.onAccent;

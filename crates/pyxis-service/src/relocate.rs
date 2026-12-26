@@ -7,18 +7,21 @@
 //! for byte, and only then are the old ones deleted:
 //!
 //! 1. take the vault's lock (and finish any interrupted rekey);
-//! 2. copy into `<destination>/.pyxis-moving-<name>/`: `vault.pxc` (or the
-//!    packs and roots) first, the quick-unlock files, `vault.pxh` last; each through
-//!    `<file>.pxtmp` + fsync + rename, then compared with the original;
-//! 3. check the copied header parses and that nobody (a sync app) replaced
-//!    an original meanwhile, rename the folder to `<name>`;
+//! 2. make `<destination>/<name>/` with the note `.pyxis-moving` in it, and
+//!    copy there: `vault.pxc` (or the packs and roots) and the quick-unlock
+//!    files, each fsynced and then compared with the original;
+//! 3. check that nobody (a sync app) replaced an original meanwhile, write
+//!    `vault.pxh`, which makes the folder a vault, and remove the note;
 //! 4. delete the old files (header first, so a half-deleted old folder is
 //!    never mistaken for a vault), then the old folder if it is empty.
 //!
+//! No folder is copied under another name and then renamed: a network mount
+//! that uploads in the background can lose files if its folder is renamed.
+//!
 //! Any failure before step 4 deletes the partial copy and leaves the
-//! original untouched. A left-over `.pyxis-moving-<name>` (app killed
-//! mid-copy) is removed by the next move to the same place, but only if
-//! it holds nothing but these files.
+//! original untouched. A left-over partial copy (app killed mid-copy) is
+//! removed by the next move to the same place, but only if it has the note
+//! and no `vault.pxh`, and holds nothing but these files.
 //!
 //! The old files are deleted, not wiped: they are encrypted, and
 //! overwriting flash storage doesn't reliably erase anyway.
@@ -36,8 +39,9 @@ use std::path::{Path, PathBuf};
 /// Android: where a new vault goes by default, on the phone's storage.
 pub const DEFAULT_PLACE: &str = "Documents/Pyxis";
 
-/// The temporary folder a move copies into (hidden, recognisable).
-pub const MOVE_TEMP_PREFIX: &str = ".pyxis-moving-";
+/// In a folder that a move has not finished copying to. Without it, a folder
+/// with no `vault.pxh` may be one that a sync app is still filling.
+const MOVING_FILE: &str = ".pyxis-moving";
 
 /// What a vault folder holds, in copy order (`vault.pxh` last). A vault for
 /// a synced folder has packs and roots instead of `vault.pxc`.
@@ -97,7 +101,7 @@ pub fn move_vault(
         return Err(err(Problem::InvalidInput, "The vault is already there."));
     }
     let dest = parent.join(name);
-    if fs::symlink_metadata(&dest).is_ok() {
+    if fs::symlink_metadata(&dest).is_ok() && !is_leftover(&dest) {
         return Err(err(
             Problem::AlreadyExists,
             format!("There's already a folder named \"{name}\" there."),
@@ -119,23 +123,26 @@ pub fn move_vault(
         return Err(err(Problem::DiskFull, "Not enough free space there."));
     }
 
-    let temp = parent.join(format!("{MOVE_TEMP_PREFIX}{name}"));
-    remove_leftover(&temp)?;
-    fs::create_dir(&temp).map_err(AppError::of)?;
+    if is_leftover(&dest) {
+        remove_copy(&dest)?;
+    }
+    fs::create_dir(&dest).map_err(AppError::of)?;
     let copied = (|| {
+        drop(store::create_new_file(&dest.join(MOVING_FILE)).map_err(AppError::of)?);
         let mut done = 0u64;
-        for f in &files {
-            let dest = temp.join(f);
-            if let Some(dir) = dest.parent().filter(|dir| !dir.exists()) {
+        for f in files.iter().filter(|f| *f != Path::new(HEADER_FILE)) {
+            let to = dest.join(f);
+            if let Some(dir) = to.parent().filter(|dir| !dir.exists()) {
                 fs::create_dir(dir).map_err(AppError::of)?;
             }
-            copy_checked(&src.join(f), &dest, &mut done, total, progress)?;
+            copy_checked(&src.join(f), &to, &mut done, total, progress)?;
         }
         for dir in VAULT_DIRS {
-            sync_dir(&temp.join(dir));
+            sync_dir(&dest.join(dir));
         }
-        sync_dir(&temp);
-        store::read_header(&temp).map_err(AppError::of)?;
+        sync_dir(&dest);
+        let header = store::read_header_bytes(&src.join(HEADER_FILE)).map_err(AppError::of)?;
+        progress(total, total);
         let is_same = vault_files(src).map_err(AppError::of)? == files;
         if !is_same || stamps().map_err(AppError::of)? != before {
             return Err(err(
@@ -143,12 +150,17 @@ pub fn move_vault(
                 "Another program changed the vault while it was being copied. Nothing was moved.",
             ));
         }
-        fs::rename(&temp, &dest).map_err(AppError::of)?;
+        store::write_file_atomic(&dest, HEADER_FILE, &header).map_err(AppError::of)?;
+        if store::read_header_bytes(&dest.join(HEADER_FILE)).map_err(AppError::of)? != header {
+            return Err(copy_differs());
+        }
+        fs::remove_file(dest.join(MOVING_FILE)).map_err(AppError::of)?;
+        sync_dir(&dest);
         sync_dir(parent);
         Ok::<(), AppError>(())
     })();
     if let Err(e) = copied {
-        let _ = remove_leftover(&temp);
+        let _ = remove_copy(&dest);
         return Err(e);
     }
 
@@ -172,8 +184,15 @@ pub fn move_vault(
     Ok(Moved { dest, old_left })
 }
 
-/// Copies one file through a temp name + fsync + rename, then compares it
-/// with the original byte for byte.
+fn copy_differs() -> AppError {
+    err(
+        Problem::Other,
+        "The copy didn't match the original. Nothing was moved.",
+    )
+}
+
+/// Copies one file and fsyncs it, then compares it with the original byte for
+/// byte. It needs no temporary name: the folder is no vault yet.
 fn copy_checked(
     src: &Path,
     dest: &Path,
@@ -181,11 +200,8 @@ fn copy_checked(
     total: u64,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), AppError> {
-    let mut tmp = dest.as_os_str().to_owned();
-    tmp.push(TMP_SUFFIX);
-    let tmp = PathBuf::from(tmp);
     let mut input = File::open(src).map_err(AppError::of)?;
-    let mut out = store::create_new_file(&tmp).map_err(AppError::of)?;
+    let mut out = store::create_new_file(dest).map_err(AppError::of)?;
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = match input.read(&mut buf) {
@@ -200,13 +216,9 @@ fn copy_checked(
     }
     out.sync_all().map_err(AppError::of)?;
     drop(out);
-    if !same_bytes(src, &tmp).map_err(AppError::of)? {
-        return Err(err(
-            Problem::Other,
-            "The copy didn't match the original. Nothing was moved.",
-        ));
+    if !same_bytes(src, dest).map_err(AppError::of)? {
+        return Err(copy_differs());
     }
-    fs::rename(&tmp, dest).map_err(AppError::of)?;
     Ok(())
 }
 
@@ -241,37 +253,39 @@ fn read_full(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(got)
 }
 
-/// Deletes a move's temp folder, but only if it holds nothing but vault
-/// files (or their temp copies). Missing = fine.
-fn remove_leftover(temp: &Path) -> Result<(), AppError> {
-    let Ok(meta) = fs::symlink_metadata(temp) else {
-        return Ok(());
-    };
+/// Whether `dir` is a copy that an interrupted move did not finish. One with a
+/// `vault.pxh` is a vault, and may have been used since.
+fn is_leftover(dir: &Path) -> bool {
+    let kind = |path: &Path| fs::symlink_metadata(path).map(|meta| meta.file_type());
+    kind(dir).is_ok_and(|kind| kind.is_dir())
+        && kind(&dir.join(MOVING_FILE)).is_ok_and(|kind| kind.is_file())
+        && kind(&dir.join(HEADER_FILE)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Deletes the copy that a move was making in `copy`, but only if it holds
+/// nothing but the files of one.
+fn remove_copy(copy: &Path) -> Result<(), AppError> {
     let in_the_way = || {
         err(
             Problem::AlreadyExists,
-            format!("Remove the folder \"{}\" first.", temp.display()),
+            format!("Remove the folder \"{}\" first.", copy.display()),
         )
     };
-    if !meta.is_dir() {
-        return Err(in_the_way());
-    }
     let mut found = Vec::new();
-    let mut dirs = vec![temp.to_path_buf()];
+    let mut dirs = vec![copy.to_path_buf()];
     let mut at = 0;
     while let Some(dir) = dirs.get(at).cloned() {
         at += 1;
-        let is_vault_dir = dir == temp;
+        let is_vault_dir = dir == copy;
         for item in fs::read_dir(&dir).map_err(AppError::of)? {
             let item = item.map_err(AppError::of)?;
             let kind = item.file_type().map_err(AppError::of)?;
             let name = item.file_name();
             let name = name.to_str().ok_or_else(in_the_way)?;
-            let base = name.strip_suffix(TMP_SUFFIX).unwrap_or(name);
             let is_ours = if is_vault_dir {
-                VAULT_FILES.contains(&base)
+                VAULT_FILES.contains(&name) || name == MOVING_FILE || is_header_temp(name)
             } else {
-                base.ends_with(".pxp") || base.ends_with(".pxr")
+                name.ends_with(".pxp") || name.ends_with(".pxr")
             };
             if kind.is_dir() && is_vault_dir && VAULT_DIRS.contains(&name) {
                 dirs.push(item.path());
@@ -282,6 +296,13 @@ fn remove_leftover(temp: &Path) -> Result<(), AppError> {
             }
         }
     }
+    // The header first and the note last: if this is interrupted too, what is
+    // left is still a leftover.
+    found.sort_by_key(|path| match path.file_name().and_then(|n| n.to_str()) {
+        Some(HEADER_FILE) => 0,
+        Some(MOVING_FILE) => 2,
+        _ => 1,
+    });
     for path in found {
         fs::remove_file(path).map_err(AppError::of)?;
     }
@@ -289,6 +310,12 @@ fn remove_leftover(temp: &Path) -> Result<(), AppError> {
         fs::remove_dir(dir).map_err(AppError::of)?;
     }
     Ok(())
+}
+
+/// What [`store::write_file_atomic`] may leave of `vault.pxh`.
+fn is_header_temp(name: &str) -> bool {
+    name.strip_prefix(HEADER_FILE)
+        .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(TMP_SUFFIX))
 }
 
 fn sync_dir(dir: &Path) {

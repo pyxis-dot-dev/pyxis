@@ -208,6 +208,7 @@ impl AppService {
         self.check_vault_location(&dir)?;
         self.ensure_not_rekeying()?;
         self.release_if_already_open(&dir);
+        self.update_if_remote(&dir)?;
         let (lock, _header) = store::open_exclusive(&dir).map_err(AppError::of)?;
         let ks = self.require_keystore()?;
         let place = self.quick_place(&dir)?;
@@ -229,8 +230,8 @@ impl AppService {
             }
         })?;
         self.remember_vault(&dir);
-        self.start_session(dir, key, lock, DrainOps::Yes)?;
-        Ok(())
+        // Not before: the prompt itself may take the app to the background.
+        self.unless_app_left(|| self.start_session(dir, key, lock, DrainOps::Yes))
     }
 
     /// Switches quick unlock on for the open vault.
@@ -295,6 +296,21 @@ impl AppService {
         let _files = guard(&self.quick.files);
         flow::disable(&place, ks);
         Ok(())
+    }
+
+    /// Hook: the vault in `dir` is taken off this device.
+    pub(crate) fn quick_forget(&self, dir: &Path) {
+        guard(&self.quick.password_here).remove(dir);
+        guard(&self.quick.turned_off).remove(dir);
+        let Some(ks) = self.providers.keystore.as_deref() else {
+            return;
+        };
+        if let Ok(place) = self.quick_place(dir)
+            && place.is_set_up()
+        {
+            let _files = guard(&self.quick.files);
+            flow::disable(&place, ks);
+        }
     }
 
     /// Marks "require password" for the open vault (caller then locks).

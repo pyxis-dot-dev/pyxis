@@ -83,6 +83,11 @@ class MainActivity : FlutterFragmentActivity() {
       when (call.method) {
         "getAppFilesDir" -> result.success(filesDir.absolutePath)
         "isAndroidTv" -> result.success(isAndroidTvDevice())
+        "keepScreenOn" -> {
+          // Not the window's flag: the video player sets and clears that one.
+          window.decorView.keepScreenOn = call.arguments == true
+          result.success(null)
+        }
         "listUsbVaults" -> usbExecutor.execute {
           val vaults = try {
             usbStoragePlugin.listUsbVaults()

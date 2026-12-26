@@ -42,13 +42,20 @@ pub const MAX_CREATE_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub const MAX_CREATE_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Decoder dictionary memory cap in KiB (64 MiB Android / 256 MiB desktop):
-/// the largest RAR5 dictionary and 7z decoder memory allowed. The RAR
-/// decoder itself may use about twice this (see `rar_codec`).
+/// RAR5 decoder dictionary cap in KiB (64 MiB Android / 256 MiB desktop).
+/// The RAR decoder itself may use about twice this plus headroom (see
+/// `rar_codec`).
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub const MAX_DECODER_MEM_KIB: usize = 64 * 1024;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub const MAX_DECODER_MEM_KIB: usize = 256 * 1024;
+
+/// 7z LZMA/LZMA2 decoder dictionary cap in KiB (256 MiB, further bounded by
+/// available system RAM via `/proc/meminfo` when readable; see `sevenz_codec`).
+/// Single-threaded 7z decoding allocates lazily up to 1× the dictionary plus
+/// ~104 KiB of decoder state, so even 7-Zip Ultra (64 MiB) and 128–256 MiB
+/// dictionaries extract cleanly on Android devices with enough free RAM.
+pub const MAX_SEVENZ_DECODER_MEM_KIB: usize = 256 * 1024;
 
 /// Configurable resource limits so unit tests can exercise bomb defenses with small payloads.
 #[derive(Debug, Clone, Copy)]
@@ -61,6 +68,7 @@ pub struct ArchiveLimits {
     pub max_expansion_ratio: u64,
     pub ratio_check_min_bytes: u64,
     pub max_decoder_mem_kib: usize,
+    pub max_sevenz_decoder_mem_kib: usize,
     pub spill_threshold_bytes: u64,
 }
 
@@ -75,6 +83,7 @@ impl Default for ArchiveLimits {
             max_expansion_ratio: MAX_EXPANSION_RATIO,
             ratio_check_min_bytes: RATIO_CHECK_MIN_BYTES,
             max_decoder_mem_kib: MAX_DECODER_MEM_KIB,
+            max_sevenz_decoder_mem_kib: MAX_SEVENZ_DECODER_MEM_KIB,
             spill_threshold_bytes: super::scratch::DEFAULT_SPILL_THRESHOLD,
         }
     }

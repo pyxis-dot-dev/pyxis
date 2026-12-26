@@ -382,8 +382,10 @@ folder has arrived on another one, some of them not to their end. Then the vault
 opens there at a state that one of the devices saved, with all its names and
 tags, or it says that it is not completely synced and does not open. Each file in
 it reads back as it was saved or says that its data is not here; it never gives
-other bytes. Once all files have arrived, the vault opens with everything that
-was saved, also if somebody opened it in between.
+other bytes. The same goes for a vault on a server whose data is only fetched when
+it is needed: a read that fails because the server is away says so, and is never
+taken for damage or for an empty file. Once all files have arrived, the vault
+opens with everything that was saved, also if somebody opened it in between.
 
 **Why:** sync apps bring files in any order and stop in the middle. An index of
 one state with the data of another would show wrong files, or lose some at the
@@ -400,6 +402,9 @@ next save.
 * The state that a device had can be deleted by another one that has cleaned up
   (Law 18). If that deletion arrives before the newer state does, the vault does
   not open until it has arrived.
+* A server can show an older state of a vault that is opened there. Nothing can
+  tell that from the current one. But if the server cannot be reached, the vault
+  does not open, although an older state of it may still be on the device.
 
 ## 18. Cleaning up deletes nothing that is needed
 

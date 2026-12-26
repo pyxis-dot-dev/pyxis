@@ -139,6 +139,8 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
         unawaited(tvSources.refreshUsb());
       }
     });
+    _app.autoLock.onHoldChanged = (holding) =>
+        unawaited(PyxisAndroidChannel.keepScreenOn(holding));
   }
 
   void _recordGlobalActivity() {

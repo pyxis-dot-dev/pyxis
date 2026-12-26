@@ -1,8 +1,8 @@
 //! Reading what files contain from the pages of a container.
 
 use super::{
-    ContainerError, Disk, IndexEntry, KIND_DATA, KIND_INDEX, KIND_THUMB, MAX_INDEX_BYTES, PageRef,
-    data_room, open_page,
+    Ahead, ContainerError, Disk, IndexEntry, KIND_DATA, KIND_INDEX, KIND_THUMB, MAX_INDEX_BYTES,
+    PageRef, data_room, open_page,
 };
 use crate::vault::{ContainerParams, EntryId, VaultKey};
 use std::io::{self, Read};
@@ -17,14 +17,20 @@ pub(crate) struct PageSource<'a> {
 }
 
 impl<'a> PageSource<'a> {
-    fn open(&self, page: &PageRef, kind: u8) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
+    fn open(
+        &self,
+        page: &PageRef,
+        ahead: Ahead<'_>,
+        kind: u8,
+    ) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
         let open = || {
-            let env = self.disk.read_page(self.params.page_size, page)?;
+            let env = self.disk.read_page(self.params.page_size, page, ahead)?;
             let (loc, instance) = (page.index, &page.instance);
             open_page(self.key, self.params, kind, loc, instance, &env)
         };
         match open() {
-            Err(_) if self.disk.forget_handle(page) => open(),
+            Err(ContainerError::Unreachable) => Err(ContainerError::Unreachable),
+            Err(_) if self.disk.forget(page) => open(),
             result => result,
         }
     }
@@ -36,7 +42,8 @@ impl<'a> PageSource<'a> {
     ) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
         let mut blob = Zeroizing::new(Vec::new());
         for (want_seq, page) in pages.iter().enumerate() {
-            let plain = self.open(page, KIND_INDEX)?;
+            let ahead = Ahead::of(pages, want_seq, pages.len());
+            let plain = self.open(page, ahead, KIND_INDEX)?;
             if plain.len() < 9 || plain[0] != KIND_INDEX {
                 return Err(ContainerError::Damaged("index page has the wrong kind"));
             }
@@ -73,7 +80,28 @@ impl<'a> PageSource<'a> {
         pref: &PageRef,
         kind: u8,
     ) -> Result<(EntryId, u64, Zeroizing<Vec<u8>>), ContainerError> {
-        let plain = self.open(pref, kind)?;
+        self.page_before(pref, Ahead::NOTHING, kind)
+    }
+
+    /// [`page`](Self::page) `i` of these, when everything before page `end`
+    /// is going to be read.
+    pub(crate) fn nth_page(
+        &self,
+        pages: &[PageRef],
+        i: usize,
+        end: usize,
+        kind: u8,
+    ) -> Result<(EntryId, u64, Zeroizing<Vec<u8>>), ContainerError> {
+        self.page_before(&pages[i], Ahead::of(pages, i, end), kind)
+    }
+
+    fn page_before(
+        &self,
+        pref: &PageRef,
+        ahead: Ahead<'_>,
+        kind: u8,
+    ) -> Result<(EntryId, u64, Zeroizing<Vec<u8>>), ContainerError> {
+        let plain = self.open(pref, ahead, kind)?;
         if plain.len() < 29 || plain[0] != kind {
             return Err(ContainerError::Damaged("data page has the wrong kind"));
         }
@@ -108,8 +136,9 @@ impl<'a> PageSource<'a> {
         let size = u64::from(entry.thumb_size);
         let room = data_room(self.params.page_size) as u64;
         let mut out = Zeroizing::new(Vec::with_capacity(size as usize));
-        for (i, pref) in entry.thumb_pages.iter().enumerate() {
-            let (id, offset, chunk) = self.page(pref, KIND_THUMB)?;
+        let pages = &entry.thumb_pages;
+        for i in 0..pages.len() {
+            let (id, offset, chunk) = self.nth_page(pages, i, pages.len(), KIND_THUMB)?;
             if id != *entry.pages_id() {
                 return Err(ContainerError::Damaged(
                     "thumbnail page belongs to another file",

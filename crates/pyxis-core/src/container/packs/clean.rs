@@ -96,6 +96,7 @@ impl Container {
         let Disk::Packs(packs) = &self.disk else {
             return Ok(Expired::default());
         };
+        packs.check_local()?;
         if !packs.others.is_empty()
             || !packs.unread.is_empty()
             || !(packs.missing(self.params.page_size, &self.index)?).is_empty()
@@ -141,6 +142,7 @@ impl Container {
         let Disk::Packs(packs) = &self.disk else {
             return Ok(None);
         };
+        packs.check_local()?;
         let sparse = self.sparse_to_empty(&self.index)?;
         let moved: u32 = sparse.iter().map(|(_, _, live)| live.pages).sum();
         let sparse: HashSet<PackId> = sparse.into_iter().map(|(id, _, _)| id).collect();
@@ -175,7 +177,7 @@ impl Container {
         let unlisted = packs.unlisted(&self.index.packs)?;
         let unlisted_bytes: u64 = unlisted.iter().map(|(_, len)| len).sum();
         let roots = 1 + packs.unread.len() as u64;
-        let root_len = u64::from(super::states::ROOT_LEN);
+        let root_len = u64::from(super::ROOT_LEN);
         let plan = CleanupPlan {
             current_bytes,
             proposed_bytes: bytes(pages) + unlisted_bytes + roots * root_len,

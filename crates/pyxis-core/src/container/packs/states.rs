@@ -11,7 +11,8 @@
 //! it did, one lost pack would hide every later change of the vault for ever.
 
 use super::{
-    MAX_PACK_PAGES, PackId, Packs, ROOT_ENDING, ROOTS_DIR, RootId, file_name, list_files, table,
+    MAX_PACK_PAGES, PackId, PackSource, Packs, ROOT_ENDING, ROOT_LEN, ROOTS_DIR, RootId, file_name,
+    list_files, table,
 };
 use crate::container::merge::take_in;
 use crate::container::read::PageSource;
@@ -26,9 +27,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// Length of a root file, whatever the page size of the vault is.
-pub(super) const ROOT_LEN: u32 = 4096;
 const ROOT_MAGIC: &[u8; 4] = b"PXRT";
 const ROOT_VERSION: u8 = 1;
 const MAX_EXTENTS: usize = 128;
@@ -265,7 +265,11 @@ pub(crate) fn read_states(
                 states.replaced.extend(replaced.map(|state| state.root));
                 states.current.push(State { root, index });
             }
-            Err(e @ ContainerError::UnsupportedFormat(_)) => return Err(e),
+            // It may be the newest state: that one is not to be passed over
+            // because a server does not answer.
+            Err(e @ (ContainerError::UnsupportedFormat(_) | ContainerError::Unreachable)) => {
+                return Err(e);
+            }
             Err(_) => without_index.push(root),
         }
     }
@@ -348,13 +352,18 @@ impl SyncState {
 }
 
 impl Container {
-    /// Opens the newest state of a pack vault that can be read.
+    /// Opens the newest state of a pack vault that can be read. Its packs are
+    /// in `source`, or in the folder.
     pub(in crate::container) fn open_packs(
         dir: &Path,
         params: ContainerParams,
         key: VaultKey,
+        source: Option<Arc<dyn PackSource>>,
     ) -> Result<Container, ContainerError> {
         let mut disk = Disk::Packs(Packs::new(dir));
+        if let Some(source) = source {
+            disk.packs_mut()?.read_from(source);
+        }
         let mut states = read_states(&disk, &key, &params)?;
         if states.current.is_empty() {
             return Err(ContainerError::NotSynced);

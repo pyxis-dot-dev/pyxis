@@ -1,7 +1,8 @@
 //! Seekable, zero-disk-temp reader streaming directly from encrypted `vault.pxc` pages.
 
 use super::progress::ByteProgress;
-use crate::Session;
+use crate::{AppError, Session};
+use pyxis_core::problem::Problem;
 use pyxis_core::vault::EntryId;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -110,7 +111,7 @@ impl VaultEntryReader {
         let mut chunk = self
             .session
             .container_read_range(&self.id, start, want)
-            .map_err(|e| io::Error::other(e.message))?;
+            .map_err(|e| io::Error::new(error_kind(&e), e.message))?;
         self.check_active()?;
         let got = chunk.len();
         self.buf_start = start;
@@ -123,6 +124,16 @@ impl VaultEntryReader {
             progress.tick();
         }
         Ok(got)
+    }
+}
+
+/// So whoever gets the error can still tell a vault that can't be reached from
+/// a damaged file.
+fn error_kind(e: &AppError) -> io::ErrorKind {
+    if e.code == Problem::Unreachable.code() {
+        io::ErrorKind::HostUnreachable
+    } else {
+        io::ErrorKind::Other
     }
 }
 

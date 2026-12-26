@@ -171,8 +171,13 @@ impl Session {
     }
 
     /// Degraded containers are opened read-only until recovered into a new container.
-    pub fn is_read_only(&self) -> bool {
+    pub fn is_degraded(&self) -> bool {
         self.container_health() == Some(SuperblockHealth::Degraded)
+    }
+
+    /// A vault in another app is too.
+    pub fn is_read_only(&self) -> bool {
+        self.remote.is_some() || self.is_degraded()
     }
 
     pub fn features(&self) -> VaultFeatures {
@@ -206,7 +211,8 @@ impl Session {
     }
 
     pub fn require_mutable(&self) -> Result<(), AppError> {
-        if self.is_read_only() {
+        self.require_local()?;
+        if self.is_degraded() {
             Err(AppError::of(ContainerError::UncertainState))
         } else {
             Ok(())
@@ -239,7 +245,7 @@ impl Session {
             .map_err(|e| self.container_error(e))
     }
 
-    fn with_held_lock<T>(
+    pub(crate) fn with_held_lock<T>(
         &self,
         f: impl FnOnce(&store::VaultLock) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
@@ -319,6 +325,14 @@ impl Session {
         guard(&self.thumbs).remove(id);
         guard(&self.video_problems).remove(id);
         guard(&self.pending_image_thumbs).remove(id);
+    }
+
+    pub(crate) fn forget_all_media(&self) {
+        // `thumbs` goes first: whoever holds it may be about to add a preview
+        // to the pending ones.
+        guard(&self.thumbs).clear();
+        guard(&self.pending_image_thumbs).clear();
+        guard(&self.video_problems).clear();
     }
 
     /// Queue a freshly made image preview for a later batched write.
@@ -535,11 +549,8 @@ impl Session {
                 c.merge(lock, other, plan, choices, progress, should_stop)
             })
         })?;
-        // Contents changed under ids that stay the same. `thumbs` goes first:
-        // whoever holds it may be about to add a preview to the pending ones.
-        guard(&self.thumbs).clear();
-        guard(&self.pending_image_thumbs).clear();
-        guard(&self.video_problems).clear();
+        // Contents changed under ids that stay the same.
+        self.forget_all_media();
         Ok(())
     }
 
@@ -726,6 +737,7 @@ impl Session {
         progress: &mut dyn FnMut(u32, u32),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<container::CheckReport, AppError> {
+        self.require_local()?;
         self.with_container_mut_res(|c| c.check(progress, should_stop))
     }
 
@@ -737,6 +749,7 @@ impl Session {
         progress: &mut dyn FnMut(u32, u32),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<container::SalvageReport, AppError> {
+        self.require_local()?;
         self.with_container_mut_res(|c| {
             c.salvage(
                 dest,
@@ -992,9 +1005,20 @@ impl AppService {
         let Some((root, in_app)) = self.new_vault_root(app_root, place)? else {
             return Ok(None);
         };
-        let dir = crate::platform::vault_dir(&root, name)?;
+        self.new_vault_path(&root, in_app, name).map(Some)
+    }
+
+    /// The path of a new vault called `name` in `root`, which is made if it is
+    /// not there. `in_app` if that is the app's own folder for vaults.
+    pub(crate) fn new_vault_path(
+        &self,
+        root: &std::path::Path,
+        in_app: bool,
+        name: &str,
+    ) -> Result<String, AppError> {
+        let dir = crate::platform::vault_dir(root, name)?;
         if in_app {
-            crate::Platform::CURRENT.check_vault_location(Some(&root), &dir)?;
+            crate::Platform::CURRENT.check_vault_location(Some(root), &dir)?;
         } else {
             self.check_vault_location(&dir)?;
         }
@@ -1004,8 +1028,8 @@ impl AppService {
                 format!("There is already a folder called \"{name}\" there. Choose another name."),
             ));
         }
-        std::fs::create_dir_all(&root).map_err(AppError::of)?;
-        Ok(Some(dir.display().to_string()))
+        std::fs::create_dir_all(root).map_err(AppError::of)?;
+        Ok(dir.display().to_string())
     }
 
     /// Copy every fully authenticated entry into a new container at `dest`.
@@ -1213,6 +1237,8 @@ impl AppService {
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
+
+        session.require_local()?;
 
         let snapshot: Vec<(EntryId, String, u64, Vec<String>)> =
             session.with_list_and_tags(|entries, tags| {

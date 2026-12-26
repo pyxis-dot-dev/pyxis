@@ -246,6 +246,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   String _describeProblem(String code) => switch (code) {
     'damaged' => 'This video failed its integrity check and cannot be played.',
+    'unreachable' =>
+      'The place where this vault is stored can\'t be reached. Check your '
+          'connection and open the video again.',
     'unsupported' => 'This file type is not a supported video format.',
     'copy-protected' =>
       'This DVD video is copy-protected (CSS). Pyxis cannot play it.',

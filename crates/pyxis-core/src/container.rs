@@ -45,6 +45,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 mod compact;
@@ -77,8 +78,9 @@ pub use merge::{
 };
 pub use mutate::{ContainerChanges, ContainerOutcome};
 pub use packs::{
-    CleanupPlan, Expired, MAX_PACK_PAGE_SIZE, OtherState, PACK_PAGE_SIZE, PACKS_DIR, PackFile,
-    ROOTS_DIR, SyncState, pack_files,
+    Ahead, CleanupPlan, Expired, MAX_PACK_PAGE_SIZE, OtherState, PACK_PAGE_SIZE, PACKS_DIR,
+    PackFile, PackPage, PackSource, PackTarget, ROOT_LEN, ROOTS_DIR, SourceError, SyncState,
+    is_root_name, pack_files, pack_id, pack_name,
 };
 pub use plan::{
     ContainerConflict, ContainerConflictKind, ContainerSource, Planned, available_name,
@@ -230,6 +232,22 @@ pub enum ContainerError {
     /// A pack vault without any state that can be read. Its files are still
     /// being synced, or were lost.
     NotSynced,
+    /// The packs are read from somewhere else than the vault folder (see
+    /// [`PackSource`]), and that place cannot be reached. This says nothing
+    /// about the vault.
+    Unreachable,
+    /// The packs are read from somewhere else than the vault folder. Such a
+    /// vault can only be read.
+    ViewOnly,
+}
+
+impl From<SourceError> for ContainerError {
+    fn from(e: SourceError) -> Self {
+        match e {
+            SourceError::NotHere => ContainerError::NotHere,
+            SourceError::Unreachable => ContainerError::Unreachable,
+        }
+    }
 }
 
 impl fmt::Display for ContainerError {
@@ -284,6 +302,15 @@ impl fmt::Display for ContainerError {
                 f,
                 "no saved state of this vault can be read: its files are still being synced, or were lost"
             ),
+            ContainerError::Unreachable => {
+                write!(f, "the place where this vault is stored cannot be reached")
+            }
+            ContainerError::ViewOnly => {
+                write!(
+                    f,
+                    "this vault is stored somewhere else and can only be viewed"
+                )
+            }
         }
     }
 }
@@ -551,25 +578,38 @@ impl Disk {
         })
     }
 
+    /// [`ContainerError::ViewOnly`] unless the vault folder has all of it.
+    fn check_local(&self) -> Result<(), ContainerError> {
+        match self {
+            Disk::File(_) => Ok(()),
+            Disk::Packs(packs) => packs.check_local(),
+        }
+    }
+
     /// The envelope of a page.
-    fn read_page(&self, page_size: u32, page: &PageRef) -> Result<Vec<u8>, ContainerError> {
+    fn read_page(
+        &self,
+        page_size: u32,
+        page: &PageRef,
+        ahead: Ahead<'_>,
+    ) -> Result<Vec<u8>, ContainerError> {
         match self {
             Disk::File(file) => Ok(read_at(
                 file,
                 data_offset(page_size, page.index),
                 page_size,
             )?),
-            Disk::Packs(packs) => packs.read_page(page_size, page),
+            Disk::Packs(packs) => packs.read_page(page_size, page, ahead),
         }
     }
 
-    /// Whether the file with this page is one that is opened anew next time.
-    /// A sync app may have put the complete one in the place of the one that
-    /// is open.
-    fn forget_handle(&self, page: &PageRef) -> bool {
+    /// What was read of this page is not right. Whether to read it again: a
+    /// sync app may have put the complete file in the place of the one that is
+    /// open.
+    fn forget(&self, page: &PageRef) -> bool {
         match self {
             Disk::File(_) => false,
-            Disk::Packs(packs) => packs.forget_handle(&page.instance),
+            Disk::Packs(packs) => packs.forget(page),
         }
     }
 }
@@ -664,6 +704,22 @@ fn validate_params(page_size: u32, page_count: u32) -> Result<(), ContainerError
         return Err(ContainerError::InvalidInput("page size is too small"));
     }
     Ok(())
+}
+
+/// The header, if it belongs to this key.
+fn read_checked_header(path: &Path, key: &VaultKey) -> Result<Header, ContainerError> {
+    let header = Header::from_bytes(&store::read_header_bytes(path)?)?;
+    let params = header.container();
+    validate_params(params.page_size, params.page_count)?;
+    if key.algorithm() != header.algorithm {
+        return Err(ContainerError::Damaged(
+            "the key does not match this vault's algorithm",
+        ));
+    }
+    // The header MAC, before the key touches any page. Password unlock
+    // already checked it; quick unlock (a stored master key) did not.
+    header.verify_mac(key)?;
+    Ok(header)
 }
 
 pub(crate) fn check_lock(lock: &VaultLock, dir: &Path) -> Result<(), ContainerError> {
@@ -2421,6 +2477,32 @@ impl Container {
         )
     }
 
+    /// Opens a pack vault for viewing whose packs are in `source`. `dir` has
+    /// only `vault.pxh` and the roots, which are a copy: nothing is written to
+    /// it either.
+    pub fn open_from(
+        dir: &Path,
+        key: VaultKey,
+        lock: &VaultLock,
+        source: Arc<dyn PackSource>,
+    ) -> Result<Container, ContainerError> {
+        check_lock(lock, dir)?;
+        let header = read_checked_header(&dir.join(HEADER_FILE), &key)?;
+        let params = header.container().clone();
+        if params.layout == Layout::SingleFile {
+            return Err(ContainerError::InvalidInput(
+                "only a vault for a synced folder can be opened from somewhere else",
+            ));
+        }
+        Container::open_packs(dir, params, key, Some(source))
+    }
+
+    /// Whether this vault can only be read, because its packs are not in the
+    /// vault folder.
+    pub fn is_view_only(&self) -> bool {
+        self.disk.check_local().is_err()
+    }
+
     /// Opens a container from explicit header and container paths (used to
     /// verify a rekey temp pair before it is swapped into place).
     pub(crate) fn open_at(
@@ -2431,20 +2513,9 @@ impl Container {
         lock: &VaultLock,
     ) -> Result<Container, ContainerError> {
         check_lock(lock, dir)?;
-        let bytes = store::read_header_bytes(header_path)?;
-        let header = Header::from_bytes(&bytes)?;
-        let params = header.container().clone();
-        validate_params(params.page_size, params.page_count)?;
-        if key.algorithm() != header.algorithm {
-            return Err(ContainerError::Damaged(
-                "the key does not match this vault's algorithm",
-            ));
-        }
-        // The header MAC, before the key touches any page. Password unlock
-        // already checked it; quick unlock (a stored master key) did not.
-        header.verify_mac(&key)?;
+        let params = read_checked_header(header_path, &key)?.container().clone();
         if params.layout != Layout::SingleFile {
-            return Container::open_packs(dir, params, key);
+            return Container::open_packs(dir, params, key, None);
         }
         let file = OpenOptions::new()
             .read(true)
@@ -3092,8 +3163,8 @@ impl Container {
             ));
         }
         let mut out = Zeroizing::new(Vec::with_capacity((end - start) as usize));
-        for (i, pref) in pages.iter().enumerate().take(last + 1).skip(first) {
-            let (got_id, offset, chunk) = self.read_data_page(pref, KIND_DATA)?;
+        for i in first..=last {
+            let (got_id, offset, chunk) = self.pages().nth_page(pages, i, last + 1, KIND_DATA)?;
             if got_id != *pages_id {
                 return Err(ContainerError::Damaged("data page belongs to another file"));
             }
@@ -3129,8 +3200,9 @@ impl Container {
         let (size, pages, pages_id) = (e.size, &e.pages, e.pages_id());
         let room = data_room(self.params.page_size) as u64;
         let mut written = 0u64;
-        for (i, pref) in pages.iter().enumerate() {
-            let (got_id, offset, chunk) = self.read_data_page(pref, KIND_DATA)?;
+        for i in 0..pages.len() {
+            let n = pages.len();
+            let (got_id, offset, chunk) = self.pages().nth_page(pages, i, n, KIND_DATA)?;
             if got_id != *pages_id {
                 return Err(ContainerError::Damaged("data page belongs to another file"));
             }
@@ -3606,6 +3678,7 @@ impl Container {
     }
 
     fn check_can_commit(&self) -> Result<(), ContainerError> {
+        self.disk.check_local()?;
         if self.health != SuperblockHealth::Clean {
             return Err(ContainerError::UncertainState);
         }
@@ -4010,6 +4083,90 @@ fn create_inner(
     progress: &mut dyn FnMut(u32, u32),
     should_stop: &dyn Fn() -> bool,
 ) -> Result<(Header, VaultKey, VaultLock, Container), ContainerError> {
+    create_unfinished(
+        dir,
+        password,
+        keyfile_digest,
+        algorithm,
+        kdf,
+        page_size,
+        page_count,
+        layout,
+        check_kdf,
+        progress,
+        should_stop,
+    )?
+    .finish()
+}
+
+/// A new vault that has everything but `vault.pxh`, so nothing takes its
+/// folder for a vault yet. Either [`finish`](Self::finish) or
+/// [`abandon`](Self::abandon) it.
+///
+/// It is made where it is to be, and not in another folder that is renamed at
+/// the end: a network mount such as rclone uploads files in the background,
+/// and renaming a folder meanwhile fails or loses some of them.
+struct UnfinishedVault {
+    header: Header,
+    lock: VaultLock,
+    container: Container,
+    created_dir: bool,
+}
+
+impl UnfinishedVault {
+    /// Writes `vault.pxh`. If that fails, nothing is left of the vault.
+    fn finish(mut self) -> Result<(Header, VaultKey, VaultLock, Container), ContainerError> {
+        let dir = self.container.dir.clone();
+        // All that `vault.pxh` stands for is there before it is.
+        store::sync_dir(&dir);
+        if dir.join(HEADER_FILE).exists() {
+            self.abandon();
+            return Err(ContainerError::AlreadyExists);
+        }
+        if let Err(e) = store::write_header_atomic(&dir, &self.header) {
+            self.remove(true);
+            return Err(e.into());
+        }
+        if self.created_dir
+            && let Some(parent) = dir.parent()
+        {
+            store::sync_dir(parent);
+        }
+        self.container.set_unseen(false);
+        let key = self.container.key_ref_clone();
+        Ok((self.header, key, self.lock, self.container))
+    }
+
+    /// Removes what was written, and the folder if it was not there before.
+    fn abandon(self) {
+        self.remove(false);
+    }
+
+    fn remove(mut self, attempted_header: bool) {
+        let dir = self.container.dir.clone();
+        let created_file = matches!(self.container.disk, Disk::File(_));
+        self.container.remove_new_packs();
+        drop(self.container);
+        drop(self.lock);
+        cleanup_failed_create(&dir, self.created_dir, created_file, attempted_header);
+    }
+}
+
+/// Creates an empty vault in `dir`, all but its `vault.pxh`.
+#[allow(clippy::too_many_arguments)]
+fn create_unfinished(
+    dir: &Path,
+    password: &[u8],
+    keyfile_digest: Option<&[u8; 32]>,
+    algorithm: vault::Algorithm,
+    kdf: KdfParams,
+    page_size: u32,
+    page_count: u32,
+    layout: Layout,
+    check_kdf: bool,
+    progress: &mut dyn FnMut(u32, u32),
+    should_stop: &dyn Fn() -> bool,
+) -> Result<UnfinishedVault, ContainerError> {
     let page_count = match layout {
         Layout::SingleFile => page_count,
         Layout::Packs { .. } => PACK_PAGE_COUNT,
@@ -4133,33 +4290,24 @@ fn create_inner(
             });
         }
     };
-    let mut container = Container::on(dir, disk, key, params);
-
-    let mut attempted_header = false;
-    let finished = (|| {
-        container.fill_new(&lock, progress, should_stop)?;
-        if should_stop() {
-            return Err(ContainerError::Cancelled);
+    let mut new = UnfinishedVault {
+        header,
+        lock,
+        container: Container::on(dir, disk, key, params),
+        created_dir,
+    };
+    let filled = new.container.fill_new(&new.lock, progress, should_stop);
+    match filled {
+        Ok(()) if !should_stop() => Ok(new),
+        Ok(()) => {
+            new.abandon();
+            Err(ContainerError::Cancelled)
         }
-        if dir.join(HEADER_FILE).exists() {
-            return Err(ContainerError::AlreadyExists);
+        Err(e) => {
+            new.abandon();
+            Err(e)
         }
-        attempted_header = true;
-        store::write_header_atomic(dir, &header)?;
-        Ok(())
-    })();
-    if let Err(e) = finished {
-        container.remove_new_packs();
-        drop(container);
-        drop(lock);
-        let created_file = layout == Layout::SingleFile;
-        cleanup_failed_create(dir, created_dir, created_file, attempted_header);
-        return Err(e);
     }
-    container.set_unseen(false);
-    store::sync_dir(dir);
-    let key = container.key_ref_clone();
-    Ok((header, key, lock, container))
 }
 
 /// Creates a new container written to an explicit staged file path

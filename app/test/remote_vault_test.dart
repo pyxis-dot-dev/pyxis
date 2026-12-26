@@ -1,0 +1,304 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
+import 'package:pyxis/core/format.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/auth/auth_screens.dart';
+import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/features/browser/vault_shell.dart';
+import 'package:pyxis/features/container/container_screen.dart';
+import 'package:pyxis/media/media_cache.dart';
+
+import 'fake_backend.dart';
+
+const _password = 'correct-horse-battery';
+
+const _unreachable = FfiError(
+  code: 'unreachable',
+  message: "The place where this vault is stored can't be reached.",
+  hint: 'Check the internet connection.',
+  detail: '',
+);
+
+const _cancelled = FfiError(
+  code: 'cancelled',
+  message: 'Cancelled.',
+  hint: '',
+  detail: '',
+);
+
+void main() {
+  Future<(FakePyxisBackend, PyxisAppController)> start(
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1000, 3000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final backend = FakePyxisBackend(platform: 'android')
+      ..hasRecoveryKey = true
+      ..remote = FfiRemoteDetails(
+        name: 'Photos',
+        cachedBytes: BigInt.from(3 * 1024 * 1024),
+      );
+    final app = PyxisAppController(backend);
+    addTearDown(() async {
+      app.dispose();
+      await backend.shutdown();
+    });
+    return (backend, app);
+  }
+
+  Future<void> show(
+    WidgetTester tester,
+    PyxisAppController app,
+    Widget Function() screen,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPyxisTheme(),
+        home: ListenableBuilder(listenable: app, builder: (_, _) => screen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> tap(WidgetTester tester, Finder what) async {
+    await tester.ensureVisible(what);
+    await tester.tap(what);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('a vault on a server is chosen after a word about it', (
+    tester,
+  ) async {
+    final (backend, app) = await start(tester);
+    await show(tester, app, () => StartScreen(controller: app));
+    final open = find.byKey(const Key('open-remote-vault'));
+    await tap(tester, open);
+    expect(find.textContaining('never goes online'), findsOneWidget);
+    await tap(tester, find.text('Cancel'));
+    expect(app.screen, AppScreen.start);
+
+    await tap(tester, open);
+    backend.nextError = _unreachable;
+    await tap(tester, find.text('Choose folder…'));
+    expect(app.screen, AppScreen.start);
+    expect(app.error?.code, 'unreachable');
+
+    await tap(tester, open);
+    backend.nextError = _cancelled;
+    await tap(tester, find.text('Choose folder…'));
+    expect(app.error, isNull);
+
+    await tap(tester, open);
+    await tap(tester, find.text('Choose folder…'));
+    expect(app.screen, AppScreen.unlock);
+    expect(app.busy, isFalse);
+  });
+
+  testWidgets('waiting for the server can be cancelled', (tester) async {
+    final (backend, app) = await start(tester);
+    final answer = Completer<void>();
+    backend.remoteAnswer = answer.future;
+    await show(tester, app, () => StartScreen(controller: app));
+    final picked = app.pickRemoteVault();
+    backend.events.add(
+      PyxisEvent.progress(
+        label: 'Checking what is new in the vault…',
+        done: BigInt.one,
+        total: BigInt.two,
+        cancellable: true,
+        bytes: false,
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Cancel'));
+    expect(backend.cancelCalls, 1);
+    backend.nextError = _cancelled;
+    answer.complete();
+    await picked;
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('progress-panel')), findsNothing);
+    expect(app.error, isNull);
+  });
+
+  testWidgets('the list tells it from other vaults and can lose it', (
+    tester,
+  ) async {
+    final (backend, app) = await start(tester);
+    backend.mobileVaultList = const [
+      FfiVaultEntry(name: 'Here', place: 'Device storage', remote: false),
+      FfiVaultEntry(
+        name: 'Photos',
+        place: '',
+        path: FakePyxisBackend.remotePath,
+        remote: true,
+      ),
+    ];
+    await app.refreshMobileVaults();
+    await show(tester, app, () => StartScreen(controller: app));
+    expect(find.text('On a server, view only'), findsOneWidget);
+    expect(find.byTooltip('Move vault…'), findsOneWidget);
+    final remove = find.byTooltip('Remove from the list…');
+    await tap(tester, remove);
+    await tap(tester, find.text('Cancel'));
+    expect(backend.forgotten, isEmpty);
+    await tap(tester, remove);
+    await tap(tester, find.widgetWithText(FilledButton, 'Remove'));
+    expect(backend.forgotten, [FakePyxisBackend.remotePath]);
+    expect(find.text('Photos'), findsNothing);
+    expect(find.text('Here'), findsOneWidget);
+  });
+
+  testWidgets('unlocking it offers only what works', (tester) async {
+    final (backend, app) = await start(tester);
+    await app.openKnownVault(FakePyxisBackend.remotePath);
+    await show(
+      tester,
+      app,
+      () => UnlockScreen(controller: app, onOpenRecover: () {}),
+    );
+    expect(find.text('Photos'), findsOneWidget);
+    expect(find.text('Unlock with Recovery Key…'), findsNothing);
+    expect(find.text('Check or recover damaged vault…'), findsNothing);
+    final field = find.byType(TextField);
+    final unlock = find.widgetWithText(FilledButton, 'Unlock');
+    String typed() => tester.widget<TextField>(field).controller!.text;
+    await tester.enterText(field, _password);
+    backend.nextError = _unreachable;
+    await tap(tester, unlock);
+    expect(find.textContaining("can't be reached"), findsOneWidget);
+    expect(find.textContaining('damaged'), findsNothing);
+    expect(typed(), _password);
+
+    // The user, or going to the background, has ended it.
+    backend.nextError = _cancelled;
+    await tap(tester, unlock);
+    expect(app.error, isNull);
+    expect(typed(), isEmpty);
+    expect(await app.unlockWithPassword(_password), isTrue);
+  });
+
+  testWidgets('the open vault can look for changes', (tester) async {
+    final (backend, app) = await start(tester);
+    await app.pickRemoteVault();
+    await app.unlockWithPassword(_password);
+    backend.fakeSync = FfiSyncStatus(
+      unread: BigInt.one,
+      others: BigInt.one,
+      missing: const [],
+      bothKept: const [],
+    );
+    final browser = BrowserController(app);
+    addTearDown(browser.dispose);
+    await show(
+      tester,
+      app,
+      () => VaultShell(app: app, browser: browser, onOpenMerge: () {}),
+    );
+    expect(find.text('View only'), findsOneWidget);
+    expect(find.byTooltip('Add to vault'), findsNothing);
+    tester.view.physicalSize = const Size(400, 900);
+    await tester.pumpAndSettle();
+    expect(find.text('View only'), findsNothing);
+    tester.view.physicalSize = const Size(1000, 3000);
+    await tester.pumpAndSettle();
+    final banner = find.byKey(const Key('conflict-copy-banner'));
+    expect(banner, findsOneWidget);
+    expect(find.textContaining('has been uploaded'), findsOneWidget);
+    expect(find.textContaining('on a computer to merge'), findsOneWidget);
+    expect(find.text('Merge…'), findsNothing);
+
+    backend.fakeSync = FfiSyncStatus(
+      unread: BigInt.zero,
+      others: BigInt.zero,
+      missing: const [],
+      bothKept: const [],
+    );
+    final look = find.byKey(const Key('look-for-changes'));
+    backend.nextError = _unreachable;
+    await tap(tester, look);
+    expect(find.textContaining("can't be reached"), findsOneWidget);
+    expect(banner, findsOneWidget);
+    await tap(tester, look);
+    expect(backend.refreshCalls, 2);
+    expect(app.error, isNull);
+    expect(banner, findsNothing);
+  });
+
+  testWidgets('its details offer only what works', (tester) async {
+    final (_, app) = await start(tester);
+    await app.pickRemoteVault();
+    await app.unlockWithPassword(_password);
+    await show(tester, app, () => ContainerScreen(app: app));
+    expect(find.text('Vault details'), findsOneWidget);
+    for (final title in [
+      'Container capacity',
+      'Other copies',
+      'Duplicate files',
+      'Integrity check',
+      'Recover into a new vault',
+    ]) {
+      expect(find.text(title), findsNothing, reason: title);
+    }
+    expect(find.textContaining('encrypted: ${formatSize(3 << 20)}'), findsOneWidget);
+    await tap(tester, find.byKey(const Key('clear-remote-cache')));
+    expect(find.textContaining('encrypted: ${formatSize(0)}'), findsOneWidget);
+  });
+
+  testWidgets('nothing holds up locking', (tester) async {
+    final (backend, app) = await start(tester);
+    await app.pickRemoteVault();
+    await app.unlockWithPassword(_password);
+    await app.lockVault();
+    expect(backend.interruptCalls, 1);
+    await app.onAppPaused();
+    expect(backend.interruptCalls, 2);
+  });
+
+  test('only a few previews load at once, the last one first', () async {
+    final cache = MediaMemoryCache()..maxThumbLoads = 2;
+    final loads = <String, Completer<Uint8List>>{};
+    final done = <String>[];
+    void ask(String id, {bool isThumb = true}) {
+      final bytes = cache.getOrLoad(
+        id,
+        isThumb: isThumb,
+        loader: () => (loads[id] = Completer()).future,
+      );
+      unawaited(
+        bytes.then((_) => done.add(id), onError: (_) => done.add('no $id')),
+      );
+    }
+
+    'abcd'.split('').forEach(ask);
+    ask('photo', isThumb: false);
+    await pumpEventQueue();
+    expect(loads.keys, ['a', 'b', 'photo']);
+    loads['a']!.complete(Uint8List(1));
+    await pumpEventQueue();
+    expect(loads.keys, ['a', 'b', 'photo', 'd']);
+
+    // Locking ends the wait, and the next vault starts anew.
+    cache.clearOnLock(clearFlutterImageCache: false);
+    await pumpEventQueue();
+    expect(done, ['a', 'no c']);
+    loads['b']!.completeError(StateError('locked'));
+    loads['d']!.completeError(StateError('locked'));
+    await pumpEventQueue();
+    'ef'.split('').forEach(ask);
+    await pumpEventQueue();
+    expect(loads.keys, containsAll(['e', 'f']));
+  });
+
+  test('its problems have their own words', () {
+    expect(PyxisUiError.from(_unreachable).code, 'unreachable');
+    expect(PyxisUiError(code: 'view-only').code, 'view-only');
+  });
+}

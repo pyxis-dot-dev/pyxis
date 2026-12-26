@@ -103,7 +103,10 @@ fn open(
     disc: &ActiveDisc,
     item: DiscVideoItem,
 ) -> Result<DiscMemberReader, Refused> {
-    let damaged = |e| ("damaged", disc_error(e));
+    let failed = |e| {
+        let e = disc_error(e);
+        (video::read_problem(&e), e)
+    };
     match item {
         DiscVideoItem::Title(index) => {
             let found = disc
@@ -117,7 +120,7 @@ fn open(
             if dvd.scrambled {
                 return Err(refused("copy-protected"));
             }
-            pyxis_disc::open_title(page_source(session, disc), title).map_err(damaged)
+            pyxis_disc::open_title(page_source(session, disc), title).map_err(failed)
         }
         DiscVideoItem::Member(index) => {
             let entry = file_entry(disc, index).map_err(|e| ("unsupported", e))?;
@@ -125,21 +128,24 @@ fn open(
                 return Err(refused("unsupported"));
             }
             let mut reader =
-                MemberReader::new(page_source(session, disc), entry).map_err(damaged)?;
+                MemberReader::new(page_source(session, disc), entry).map_err(failed)?;
             let total = reader.len();
             video::validate_container(&entry.name, total, |start, len| {
-                read_part(&mut reader, start, len).map_err(|_| "damaged")
+                read_part(&mut reader, start, len).map_err(|e| video::read_problem(&io_error(&e)))
             })
             .map_err(refused)?;
             reader
                 .seek(SeekFrom::Start(0))
-                .map_err(|e| ("damaged", io_error(&e)))?;
+                .map_err(|e| failed(e.into()))?;
             Ok(reader)
         }
     }
 }
 
 fn refused(code: &'static str) -> Refused {
+    if code == Problem::Unreachable.code() {
+        return (code, AppError::kind(Problem::Unreachable));
+    }
     let message = match code {
         "copy-protected" => "This DVD is copy-protected (CSS) and cannot be played.",
         "damaged" => "The disc image could not be read.",

@@ -10,6 +10,7 @@ import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/progress_panel.dart';
 import 'package:pyxis/features/container/cleanup_card.dart';
 import 'package:pyxis/features/container/merge_screen.dart';
+import 'package:pyxis/features/container/remote_vault.dart';
 import 'package:pyxis/features/container/synced_vault.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
@@ -319,6 +320,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
     final details = _details;
     final compact = _compactionPlan;
     final readOnly = widget.app.vaultInfo?.readOnly ?? false;
+    final isRemote = widget.app.vaultInfo?.remote ?? false;
     final isAndroid = widget.app.platformInfo.platform == 'android';
 
     return Scaffold(
@@ -418,6 +420,10 @@ class _ContainerScreenState extends State<ContainerScreen> {
               ),
             ),
             const SizedBox(height: 14),
+          ],
+          // Nothing else can be done with a vault in another app.
+          if (isRemote) RemoteVaultCard(app: widget.app),
+          if (!isRemote && !widget.recoveryOnly && details != null) ...[
             if (details.synced == null) ...[
               Card(
                 child: Padding(
@@ -706,141 +712,143 @@ class _ContainerScreenState extends State<ContainerScreen> {
             ),
             const SizedBox(height: 14),
           ],
-          // Integrity check card
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Integrity check',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    details?.synced == null
-                        ? 'Verifies the vault header, both superblock slots, encrypted index, and every authenticated page.'
-                        : 'Verifies the vault header, encrypted index, and every authenticated page, and whether everything is synced.',
-                    style: TextStyle(color: p.muted, fontSize: 13),
-                  ),
-                  const SizedBox(height: 12),
-                  FilledButton(
-                    onPressed: _loading ? null : _runCheck,
-                    child: const Text('Run integrity check'),
-                  ),
-                  if (_checkReport != null) ...[
-                    const SizedBox(height: 14),
-                    _InfoRow(
-                      'Overall status',
-                      _checkReport!.fullyOk ? 'Healthy (all authentic)' : 'Issues found',
+          if (!isRemote) ...[
+            // Integrity check card
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Integrity check',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                     ),
-                    if (_checkReport!.syncStatus case final sync?)
-                      _InfoRow(
-                        'Synced',
-                        describeSync(sync) ??
-                            (sync.others > BigInt.zero
-                                ? 'Changes from another device are still to be merged'
-                                : 'Completely'),
-                      ),
-                    _InfoRow('Header', _checkReport!.headerOk ? 'OK' : 'Damaged'),
-                    _InfoRow('Index', _checkReport!.indexOk ? 'OK' : 'Damaged'),
-                    _InfoRow(
-                      'Healthy files',
-                      '${_checkReport!.healthy.length}',
+                    const SizedBox(height: 6),
+                    Text(
+                      details?.synced == null
+                          ? 'Verifies the vault header, both superblock slots, encrypted index, and every authenticated page.'
+                          : 'Verifies the vault header, encrypted index, and every authenticated page, and whether everything is synced.',
+                      style: TextStyle(color: p.muted, fontSize: 13),
                     ),
-                    _InfoRow(
-                      'Partial files',
-                      '${_checkReport!.partial.length}',
-                    ),
-                    _InfoRow(
-                      'Damaged files',
-                      '${_checkReport!.damaged.length}',
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 14),
-          // Recovery / salvage card
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Recover into a new vault',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Copies all authentic files from this container into a brand-new encrypted vault without modifying the original.',
-                    style: TextStyle(color: p.muted, fontSize: 13),
-                  ),
-                  const SizedBox(height: 12),
-                  if (isAndroid)
-                    NewVaultPlaceFields(
-                      name: _recoverNameCtrl,
-                      nameLabel: 'New recovered vault name',
-                      nameHint: 'Recovered',
-                      place: _recoverPlace,
-                      placeKey: const Key('recover-place'),
-                      vaultsAnywhere: widget.app.platformInfo.vaultsAnywhere,
-                      onPlaceChanged: _loading
-                          ? null
-                          : (v) => setState(() => _recoverPlace = v),
-                    ),
-                  TextField(
-                    controller: _recoverPassCtrl,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Password for the new recovered vault',
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  CheckboxListTile(
-                    contentPadding: EdgeInsets.zero,
-                    value: _includePartial,
-                    onChanged: (v) =>
-                        setState(() => _includePartial = v ?? false),
-                    title: const Text('Include partially authentic files'),
-                  ),
-                  const SizedBox(height: 8),
-                  OutlinedButton(
-                    onPressed: _loading ? null : _runRecover,
-                    child: Text(
-                      isAndroid
-                          ? 'Recover into new vault'
-                          : 'Choose destination & recover…',
-                    ),
-                  ),
-                  if (_salvageReport != null) ...[
                     const SizedBox(height: 12),
-                    _InfoRow('Destination', _salvageReport!.dest, monospace: true),
-                    _InfoRow(
-                      'Recovered',
-                      '${_salvageReport!.recovered.length}',
+                    FilledButton(
+                      onPressed: _loading ? null : _runCheck,
+                      child: const Text('Run integrity check'),
                     ),
-                    _InfoRow(
-                      'Partial recovered',
-                      '${_salvageReport!.partialRecovered.length}',
-                    ),
-                    _InfoRow('Lost', '${_salvageReport!.lost.length}'),
-                    for (final note in notRecovered(_salvageReport!))
-                      Padding(
-                        padding: const EdgeInsets.only(top: 8),
-                        child: Text(
-                          note,
-                          style: TextStyle(color: p.warning, fontSize: 13),
-                        ),
+                    if (_checkReport != null) ...[
+                      const SizedBox(height: 14),
+                      _InfoRow(
+                        'Overall status',
+                        _checkReport!.fullyOk ? 'Healthy (all authentic)' : 'Issues found',
                       ),
+                      if (_checkReport!.syncStatus case final sync?)
+                        _InfoRow(
+                          'Synced',
+                          describeSync(sync) ??
+                              (sync.others > BigInt.zero
+                                  ? 'Changes from another device are still to be merged'
+                                  : 'Completely'),
+                        ),
+                      _InfoRow('Header', _checkReport!.headerOk ? 'OK' : 'Damaged'),
+                      _InfoRow('Index', _checkReport!.indexOk ? 'OK' : 'Damaged'),
+                      _InfoRow(
+                        'Healthy files',
+                        '${_checkReport!.healthy.length}',
+                      ),
+                      _InfoRow(
+                        'Partial files',
+                        '${_checkReport!.partial.length}',
+                      ),
+                      _InfoRow(
+                        'Damaged files',
+                        '${_checkReport!.damaged.length}',
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
-          ),
+            const SizedBox(height: 14),
+            // Recovery / salvage card
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Recover into a new vault',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Copies all authentic files from this container into a brand-new encrypted vault without modifying the original.',
+                      style: TextStyle(color: p.muted, fontSize: 13),
+                    ),
+                    const SizedBox(height: 12),
+                    if (isAndroid)
+                      NewVaultPlaceFields(
+                        name: _recoverNameCtrl,
+                        nameLabel: 'New recovered vault name',
+                        nameHint: 'Recovered',
+                        place: _recoverPlace,
+                        placeKey: const Key('recover-place'),
+                        vaultsAnywhere: widget.app.platformInfo.vaultsAnywhere,
+                        onPlaceChanged: _loading
+                            ? null
+                            : (v) => setState(() => _recoverPlace = v),
+                      ),
+                    TextField(
+                      controller: _recoverPassCtrl,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Password for the new recovered vault',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: _includePartial,
+                      onChanged: (v) =>
+                          setState(() => _includePartial = v ?? false),
+                      title: const Text('Include partially authentic files'),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      onPressed: _loading ? null : _runRecover,
+                      child: Text(
+                        isAndroid
+                            ? 'Recover into new vault'
+                            : 'Choose destination & recover…',
+                      ),
+                    ),
+                    if (_salvageReport != null) ...[
+                      const SizedBox(height: 12),
+                      _InfoRow('Destination', _salvageReport!.dest, monospace: true),
+                      _InfoRow(
+                        'Recovered',
+                        '${_salvageReport!.recovered.length}',
+                      ),
+                      _InfoRow(
+                        'Partial recovered',
+                        '${_salvageReport!.partialRecovered.length}',
+                      ),
+                      _InfoRow('Lost', '${_salvageReport!.lost.length}'),
+                      for (final note in notRecovered(_salvageReport!))
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Text(
+                            note,
+                            style: TextStyle(color: p.warning, fontSize: 13),
+                          ),
+                        ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );

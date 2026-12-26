@@ -154,6 +154,10 @@ class PyxisAppController extends ChangeNotifier {
   int? _progressClearedAtMs;
   ProgressState? _lastClearedProgress;
   static const int _staleProgressWindowMs = 150;
+
+  /// With a vault that another app has, a preview can take long. More at once
+  /// would leave no worker for what the user opens.
+  static const int _remoteThumbLoads = 3;
   int sharedWaitingCount = 0;
 
   /// Another program (a sync app) replaced the open vault's files. Nothing
@@ -688,6 +692,63 @@ class PyxisAppController extends ChangeNotifier {
       clearProgress();
       _setBusy(false);
     }
+  }
+
+  /// Android: lets the user choose a vault that another app has.
+  Future<void> pickRemoteVault() async {
+    clearError();
+    _setBusy(true);
+    try {
+      final picked = await backend.pickRemoteVault();
+      if (picked != null) await _openFolderInfo(picked);
+    } catch (e) {
+      _setErrorUnlessCancelled(e);
+    } finally {
+      clearProgress();
+      _setBusy(false);
+    }
+  }
+
+  /// Takes a vault that another app has off the list.
+  Future<void> forgetRemoteVault(String path) async {
+    clearError();
+    _setBusy(true);
+    try {
+      await backend.forgetRemoteVault(path);
+      settings = backend.getSettings();
+      await refreshMobileVaults();
+    } catch (e) {
+      error = PyxisUiError.from(e);
+    } finally {
+      _setBusy(false);
+    }
+  }
+
+  /// How often [refreshRemote] has worked. What shows the state of the vault
+  /// looks again when this changes.
+  int remoteLooks = 0;
+
+  /// Shows what other devices have saved in the open vault since, if another
+  /// app has it.
+  Future<void> refreshRemote() async {
+    clearError();
+    _setBusy(true);
+    try {
+      await backend.refreshRemote();
+      if (screen != AppScreen.vault) return;
+      remoteLooks++;
+      await reloadAfterMerge();
+    } catch (e) {
+      if (screen == AppScreen.vault) _setErrorUnlessCancelled(e);
+    } finally {
+      clearProgress();
+      _setBusy(false);
+    }
+  }
+
+  void _setErrorUnlessCancelled(Object raw) {
+    final e = PyxisUiError.from(raw);
+    if (e.code != 'cancelled') error = e;
   }
 
   Future<void> forgetLastVault() async {
@@ -1543,7 +1604,7 @@ class PyxisAppController extends ChangeNotifier {
       await _enterUnlockedVault();
       return true;
     } catch (e) {
-      error = PyxisUiError.from(e);
+      _setErrorUnlessCancelled(e);
       return false;
     } finally {
       clearProgress();
@@ -1581,6 +1642,7 @@ class PyxisAppController extends ChangeNotifier {
     vaultInfo = await backend.vaultInfo();
     entryList = await backend.listEntries();
     sharedWaitingCount = await backend.sharedWaiting();
+    mediaCache.maxThumbLoads = vaultInfo!.remote ? _remoteThumbLoads : null;
     screen = AppScreen.vault;
     autoLock.setUnlocked(true);
     if (platformInfo.quickUnlock) {
@@ -1608,6 +1670,7 @@ class PyxisAppController extends ChangeNotifier {
 
   Future<void> lockVault({String? reason, bool requirePassword = false}) async {
     autoLock.setUnlocked(false);
+    backend.interruptRemote();
     unawaited(secureClipboard.clearNow());
     await audio.stopOnLock();
     await mediaSession?.onVaultLocked();
@@ -1681,6 +1744,7 @@ class PyxisAppController extends ChangeNotifier {
   }
 
   Future<void> onAppPaused() async {
+    backend.interruptRemote();
     await backend.onAppPaused();
   }
 

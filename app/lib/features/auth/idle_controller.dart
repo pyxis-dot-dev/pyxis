@@ -56,6 +56,9 @@ class AutoLockController extends ChangeNotifier {
   final Future<void> Function() onAutoLock;
   final int Function() _nowMs;
 
+  /// Called when the first hold begins (true) and when the last one ends.
+  void Function(bool holding)? onHoldChanged;
+
   Timer? _timer;
   bool _unlocked = false;
   int _minutes = 15;
@@ -119,6 +122,7 @@ class AutoLockController extends ChangeNotifier {
   /// `finally`.
   VoidCallback beginHold() {
     _holds++;
+    if (_holds == 1) onHoldChanged?.call(true);
     var released = false;
     return () {
       if (released) return;
@@ -130,7 +134,9 @@ class AutoLockController extends ChangeNotifier {
   void endHold() {
     if (_holds == 0) return;
     _holds--;
-    if (_holds == 0 && _lockOwed && _unlocked) _lockNow();
+    if (_holds > 0) return;
+    onHoldChanged?.call(false);
+    if (_lockOwed && _unlocked) _lockNow();
   }
 
   /// Tracks playback state per named source (`'video'`, `'audio'`,
