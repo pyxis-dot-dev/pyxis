@@ -215,13 +215,23 @@ fn space_is_checked_before_anything_is_read() {
     let scratch = Scratch::new();
     let dir = scratch.dir("vault");
     let alg = Algorithm::XChaCha20Poly1305;
+    let large = scratch.dir("large");
     let (_h, _k, lock, mut c) =
-        Container::create_packs_for_tests(&dir, PW, alg, MAX_PACK_PAGE_SIZE, false).unwrap();
+        Container::create_packs_for_tests(&large, PW, alg, MAX_PACK_PAGE_SIZE, false).unwrap();
+    let mut add = |size| c.add_from_reader(&lock, "big", size, &mut std::io::empty());
+    let too_large = add(4 << 40).unwrap_err();
+    assert!(too_large.to_string().contains("4 TiB"), "{too_large}");
+    // It could have this much, but the disk has not.
+    let refused = add(3 << 40).unwrap_err();
+    assert!(matches!(refused, ContainerError::NoDiskSpace), "{refused}");
+
+    let (_h, _k, lock, mut c) =
+        Container::create_packs_for_tests(&dir, PW, alg, PACK_PAGE_SIZE, false).unwrap();
     let before = on_disk(&dir);
     // Reading it would be another error.
     let mut add = |size| c.add_from_reader(&lock, "big", size, &mut std::io::empty());
     let too_large = add(1 << 40).unwrap_err();
-    assert!(too_large.to_string().contains("1 TiB"), "{too_large}");
+    assert!(too_large.to_string().contains("than 1 TiB"), "{too_large}");
     let more_than_free = crate::container::available_disk_bytes(&dir).unwrap() + (1 << 34);
     if more_than_free < 900 << 30 {
         let full = add(more_than_free).unwrap_err();
@@ -273,7 +283,7 @@ fn a_vault_does_not_get_too_large_to_be_read() {
             v.add("between.txt", b"between");
             replace_many(&mut v, now());
             let refused = v.c.add(&v.lock, "after.txt", b"after").unwrap_err();
-            assert!(refused.to_string().contains("1 TiB"), "{refused}");
+            assert!(refused.to_string().contains("this large"), "{refused}");
             assert_eq!(v.c.delete(&v.lock, &id).is_ok(), can_delete);
             let v = v.reopen();
             assert!(v.sync().is_complete(), "{packs} packs, {hide_used}");

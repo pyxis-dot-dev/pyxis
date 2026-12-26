@@ -308,8 +308,8 @@ my-vault/
 ```
 
 Ids are 16 bytes from `OsRng`, new for each attempt to write a file; in file names they are 32 lowercase hex
-digits. Files with any other name are ignored. The page size is at most 64 KiB, which is also what new vaults
-have, so a pack is 1 to 16 MiB.
+digits. Files with any other name are ignored. The page size is at most 256 KiB. New vaults have 64 KiB, so a
+pack is 1 to 16 MiB, or 256 KiB if they are made for more than 1 TiB: then a pack is 4 to 64 MiB.
 
 **Pack.** A pack is a row of page envelopes (§4.1) without a header. The location of a page is its number in
 the pack, from 0, and its instance is the pack id. A page reference `(page, instance)` so names the file as
@@ -412,8 +412,8 @@ of its size again and again. For the same reason, no padding takes the place of 
 their 30 days. Until the vault grows beyond its step again, or is compacted, its size shows how much was deleted.
 
 **Size.** A reader refuses more than 2^24 pages in all packs together that are not retired, and more page
-references than that in all entries. That is 1 TiB with pages of 64 KiB. A writer adds no data or padding beyond
-63/64 of it, so that files can still be deleted.
+references than that in all entries. That is 1 TiB with pages of 64 KiB, and 4 TiB with 256 KiB. A writer adds
+no data or padding beyond 63/64 of it, so that files can still be deleted.
 
 **Deleting files.** A retired pack may still be needed by a device that has not got the newer state, so it stays
 for 30 days. When Pyxis opens the vault to change it, and there is only one current state, no root that cannot be
@@ -442,7 +442,7 @@ modification time alone: a sync app may set the one from the device that wrote t
 
 **What a reader refuses** as damaged, besides wrong magic, vault id, or length:
 
-* header: extension `0x8002` twice, a page count other than 8, or a page size above 64 KiB;
+* header: extension `0x8002` twice, a page count other than 8, or a page size above 256 KiB;
 * root: version 0; a count of 0; no extents or more than 128; an empty extent, or one that ends after page 256;
   an index over 16 MiB, or a length that does not fit the number of pages; bytes other than 0 after the end; a
   stamp that is not the last one of its writer in the index;

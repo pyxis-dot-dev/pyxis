@@ -99,6 +99,7 @@ void main() {
       await app.pickFolderForNewOrExisting();
       await show(tester, CreateVaultScreen(controller: app));
       expect(find.byKey(const Key('hide-used')), findsNothing);
+      expect(find.byKey(const Key('large-vault')), findsNothing);
       await create(tester);
       expect(backend.createSyncedCalls, isEmpty);
       expect(app.vaultInfo, isNotNull);
@@ -112,8 +113,18 @@ void main() {
         await tap(tester, find.byKey(const Key('create-synced')));
         if (!hide) await tap(tester, find.byKey(const Key('hide-used')));
         await create(tester);
-        expect(backend.createSyncedCalls, [hide]);
+        expect(backend.createSyncedCalls, [(hide, false)]);
       }
+    });
+
+    testWidgets('for a synced folder can be made for 4 TiB', (tester) async {
+      final (backend, app) = await start(tester);
+      await app.pickFolderForNewOrExisting();
+      await show(tester, CreateVaultScreen(controller: app));
+      await tap(tester, find.byKey(const Key('create-synced')));
+      await tap(tester, find.byKey(const Key('large-vault')));
+      await create(tester);
+      expect(backend.createSyncedCalls, [(true, true)]);
     });
 
     testWidgets('on pyxisOS can only be an ordinary one', (tester) async {
@@ -139,6 +150,7 @@ void main() {
     await tap(tester, find.byKey(const Key('open-convert')));
     expect(find.text('Copy Into a Single-File Vault'), findsOneWidget);
     expect(find.byKey(const Key('hide-used')), findsNothing);
+    expect(find.byKey(const Key('large-vault')), findsNothing);
     await tap(tester, find.byKey(const Key('convert-run')));
     expect(find.textContaining('Enter the password'), findsOneWidget);
     await tester.enterText(
@@ -148,7 +160,7 @@ void main() {
     await tap(tester, find.byKey(const Key('convert-run')));
     expect(find.byKey(const Key('convert-done')), findsOneWidget);
     final call = backend.convertCalls.single;
-    expect(call, ('/tmp/recovered', _password, false, true));
+    expect(call, ('/tmp/recovered', _password, false, true, false));
   });
 
   testWidgets('a synced vault gets a new master key as a copy', (tester) async {
@@ -163,7 +175,7 @@ void main() {
     );
     await tap(tester, find.byKey(const Key('convert-run')));
     final call = backend.convertCalls.single;
-    expect(call, ('/tmp/recovered', _password, true, true));
+    expect(call, ('/tmp/recovered', _password, true, true, false));
     expect(find.textContaining('new master key and no'), findsOneWidget);
   });
 
@@ -217,6 +229,7 @@ void main() {
       _password,
     );
     await tap(tester, find.byKey(const Key('hide-used')));
+    await tap(tester, find.byKey(const Key('large-vault')));
     await tap(tester, find.byKey(const Key('convert-run')));
     expect(find.textContaining('Enter a name'), findsOneWidget);
     expect(backend.convertCalls, isEmpty);
@@ -225,10 +238,10 @@ void main() {
       'Synced',
     );
     await tap(tester, find.byKey(const Key('convert-run')));
-    final (dest, _, toSynced, hideUsed) = backend.convertCalls.single;
+    final (dest, _, toSynced, hideUsed, large) = backend.convertCalls.single;
     expect(dest, contains('Synced'));
     expect(toSynced, isTrue);
-    expect(hideUsed, isFalse);
+    expect((hideUsed, large), (false, true));
   });
 
   testWidgets('pyxisOS offers no copy with the other layout', (tester) async {
@@ -421,7 +434,11 @@ void main() {
       final app = createApp(configDir: config.path, dataDir: config.path);
       try {
         await app.selectFolderPath(path: vault.path);
-        await app.createSyncedVault(password: _password, hideUsed: true);
+        await app.createSyncedVault(
+          password: _password,
+          hideUsed: true,
+          large: true,
+        );
         expect(File('${vault.path}/vault.pxc').existsSync(), isFalse);
         final source = File('${root.path}/hello.txt')
           ..writeAsStringSync('hello');
@@ -429,6 +446,7 @@ void main() {
         await app.importDropped(prefix: '', wipe: false);
         final details = await app.vaultDetails();
         expect(details.synced!.hideUsed, isTrue);
+        expect(details.synced!.large, isTrue);
         expect(details.synced!.totalBytes, greaterThan(BigInt.from(1 << 20)));
         final sync = await app.syncStatus();
         expect((sync!.unread, sync.others), (BigInt.zero, BigInt.zero));
@@ -444,6 +462,7 @@ void main() {
           password: _password,
           toSynced: false,
           hideUsed: true,
+          large: false,
         );
         await app.lock();
         await app.selectFolderPath(path: single);

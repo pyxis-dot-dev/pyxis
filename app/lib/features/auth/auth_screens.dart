@@ -749,6 +749,7 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
   late String _strength;
   bool _synced = false;
   bool _hideUsed = true;
+  bool _large = false;
   String? _localError;
 
   @override
@@ -786,6 +787,7 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
       strength: _strength,
       synced: _synced,
       hideUsed: _hideUsed,
+      large: _large,
     );
     if (ok && mounted) {
       _passwordCtrl.clear();
@@ -903,13 +905,20 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                       style: TextStyle(fontSize: 12),
                     ),
                   ),
-                  if (_synced)
+                  if (_synced) ...[
                     HideUsedTile(
                       value: _hideUsed,
                       onChanged: c.busy
                           ? null
                           : (v) => setState(() => _hideUsed = v),
                     ),
+                    LargeVaultTile(
+                      value: _large,
+                      onChanged: c.busy
+                          ? null
+                          : (v) => setState(() => _large = v),
+                    ),
+                  ],
                 ],
                 const SizedBox(height: 16),
                 ListenableBuilder(

@@ -209,6 +209,8 @@ its purpose, one that others can read: the sync service, and whoever gets into t
   for its preview, and a video of 1 GiB is about 65 packs. So the statement above that the size of single files
   is hidden **does not hold here**: someone who sees that a save added about 700 MiB can conclude that one
   large file, or many at once, went in.
+* **If it was made for more than 1 TiB.** `vault.pxh` says so, and all sizes here are then four times as
+  large: a small change is 4 MiB.
 * **What was read.** A sync app that downloads files on demand tells its service which packs were opened.
 
 **Hidden by the padding** (on by default, off with `--no-padding`): how much of the vault is in use. All

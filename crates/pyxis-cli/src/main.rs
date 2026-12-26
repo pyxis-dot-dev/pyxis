@@ -3,6 +3,7 @@ mod merge_cli;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
+use pyxis_core::container::MAX_PACK_PAGE_SIZE;
 use pyxis_core::kdf::{self, Strength};
 use pyxis_core::problem;
 use pyxis_core::rekey;
@@ -136,6 +137,11 @@ enum Command {
         /// size shows how much is in it.
         #[arg(long, requires = "synced")]
         no_padding: bool,
+        /// With --synced: the vault can have 4 TiB instead of 1. Every save
+        /// then writes at least 4 MiB instead of 1, and every file takes up
+        /// at least 256 KiB. It can't be changed later, only with `convert`.
+        #[arg(long, requires = "synced", conflicts_with = "page_size")]
+        large: bool,
     },
     /// Copy a vault into a NEW one with another layout: for a synced folder
     /// (see `create --synced`), or with a single file of a fixed size. Same
@@ -149,6 +155,10 @@ enum Command {
         /// With `--to synced`: see `create --no-padding`.
         #[arg(long)]
         no_padding: bool,
+        /// With `--to synced`: see `create --large`. A copy of a large vault
+        /// for a synced folder is always large.
+        #[arg(long)]
+        large: bool,
     },
     /// Show a vault's settings (algorithm, Argon2 cost, index). No password
     /// needed, unless you add --check-index.
@@ -534,6 +544,7 @@ fn run(cli: Cli) -> CliResult {
             page_size,
             synced,
             no_padding,
+            large,
         } => {
             let layout = if synced {
                 Layout::Packs {
@@ -542,6 +553,7 @@ fn run(cli: Cli) -> CliResult {
             } else {
                 Layout::SingleFile
             };
+            let page_size = page_size.or(large.then_some(MAX_PACK_PAGE_SIZE));
             let (algorithm, strength) = (algorithm.into(), strength.into());
             container_cli::create_container(pw, &dir, algorithm, strength, pages, page_size, layout)
         }
@@ -550,17 +562,18 @@ fn run(cli: Cli) -> CliResult {
             dest,
             to,
             no_padding,
+            large,
         } => {
             let layout = match to {
                 LayoutArg::Synced => Layout::Packs {
                     hide_used: !no_padding,
                 },
-                LayoutArg::Single if no_padding => {
-                    return Err("--no-padding only goes with `--to synced`".into());
+                LayoutArg::Single if no_padding || large => {
+                    return Err("--no-padding and --large only go with `--to synced`".into());
                 }
                 LayoutArg::Single => Layout::SingleFile,
             };
-            container_cli::convert(pw, &dir, &dest, layout)
+            container_cli::convert(pw, &dir, &dest, layout, large)
         }
         Command::Info { dir, check_index } => {
             let header = store::read_header(&dir)?;

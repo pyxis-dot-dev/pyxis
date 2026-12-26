@@ -98,7 +98,7 @@ fn a_synced_vault_is_made_and_unlocked_and_says_what_it_can() {
     fs::create_dir(&dir).unwrap();
     let svc = service();
     svc.set_pending_folder(dir.clone()).unwrap();
-    svc.create_synced_vault(password(), None, Some("low".into()), true)
+    svc.create_synced_vault(password(), None, Some("low".into()), true, false)
         .unwrap();
     add(&svc, "note.txt", b"text");
     svc.lock();
@@ -275,7 +275,7 @@ fn missing_data_is_reported_as_not_synced() {
     let dest = tmp.path().join("copy");
     let to = dest.display().to_string();
     let refused = svc
-        .convert_vault(to, password(), Layout::SingleFile)
+        .convert_vault(to, password(), Layout::SingleFile, false)
         .unwrap_err();
     assert!(
         refused.message.contains("let the sync finish"),
@@ -294,10 +294,12 @@ fn a_vault_is_copied_into_the_other_layout_and_back() {
     for (dest, layout) in dirs[1..].iter().zip([Layout::SingleFile, shown]) {
         let to = dest.display().to_string();
         let typo = Zeroizing::new("synced-test-pasa".into());
-        let refused = svc.convert_vault(to.clone(), typo, layout).unwrap_err();
+        let refused = svc
+            .convert_vault(to.clone(), typo, layout, false)
+            .unwrap_err();
         assert_eq!(refused.code, "wrong-password");
         assert!(!dest.exists());
-        svc.convert_vault(to, password(), layout).unwrap();
+        svc.convert_vault(to, password(), layout, false).unwrap();
         assert_eq!(names(&svc), ["note.txt"], "the open vault stays open");
         svc.lock();
         svc = open(dest);
@@ -310,6 +312,27 @@ fn a_vault_is_copied_into_the_other_layout_and_back() {
     }
 }
 
+#[test]
+fn a_large_vault_is_made_or_copied_from_another_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [made, copy, usual] = ["made", "copy", "usual"].map(|name| tmp.path().join(name));
+    let is_large = |svc: &AppService| svc.vault_details().unwrap().synced.unwrap().large;
+    fs::create_dir(&made).unwrap();
+    let svc = service();
+    svc.set_pending_folder(made).unwrap();
+    svc.create_synced_vault(password(), None, Some("low".into()), false, true)
+        .unwrap();
+    assert!(is_large(&svc));
+    add(&svc, "note.txt", b"text");
+    let layout = Layout::Packs { hide_used: false };
+    for (dest, large) in [(copy, true), (usual, false)] {
+        svc.convert_vault(dest.display().to_string(), password(), layout, large)
+            .unwrap();
+        let copy = open(&dest);
+        assert_eq!((is_large(&copy), names(&copy).len()), (large, 1));
+    }
+}
+
 /// A copy with a new master key, for when the old one may be known to others.
 #[test]
 fn a_synced_vault_gets_a_new_master_key_as_a_copy() {
@@ -318,13 +341,13 @@ fn a_synced_vault_gets_a_new_master_key_as_a_copy() {
     let new = tmp.path().join("new");
     let to = new.display().to_string();
     let layout = Layout::Packs { hide_used: true };
-    let refused = svc.convert_vault(to.clone(), password(), layout);
+    let refused = svc.convert_vault(to.clone(), password(), layout, false);
     let refused = refused.unwrap_err();
     assert!(refused.message.contains("merge what other devices saved"));
     let other = svc.merge_copies().unwrap().remove(0);
     svc.open_merge(&other.path, None).unwrap();
     svc.run_merge(&MergeDecision::default(), false).unwrap();
-    svc.convert_vault(to, password(), layout).unwrap();
+    svc.convert_vault(to, password(), layout, false).unwrap();
     svc.lock();
 
     // A device saves in the old folder later on.
@@ -344,11 +367,11 @@ fn a_synced_vault_gets_a_new_master_key_as_a_copy() {
     // A single file has a rekey of its own.
     let single = tmp.path().join("single").display().to_string();
     let to = tmp.path().join("other").display().to_string();
-    svc.convert_vault(single.clone(), password(), Layout::SingleFile)
+    svc.convert_vault(single.clone(), password(), Layout::SingleFile, false)
         .unwrap();
     svc.lock();
     let svc = open(Path::new(&single));
-    let refused = svc.convert_vault(to, password(), Layout::SingleFile);
+    let refused = svc.convert_vault(to, password(), Layout::SingleFile, false);
     assert!(refused.unwrap_err().message.contains("use Rekey"));
 }
 
@@ -375,7 +398,7 @@ fn a_recovered_vault_says_what_it_does_not_have() {
     let svc = service();
     svc.set_pending_folder(dir.clone()).unwrap();
     svc.set_pending_keyfile_path(keyfile.clone()).unwrap();
-    svc.create_synced_vault(password(), None, Some("low".into()), true)
+    svc.create_synced_vault(password(), None, Some("low".into()), true, false)
         .unwrap();
     svc.lock();
     assert!(store::read_header(&dir).unwrap().requires_keyfile());
@@ -413,7 +436,7 @@ fn pyxis_os_refuses_the_layout_and_says_why() {
     };
     is_refusal(into(&os).map(drop));
     os.set_pending_folder(empty.clone()).unwrap();
-    is_refusal(os.create_synced_vault(password(), None, Some("low".into()), true));
+    is_refusal(os.create_synced_vault(password(), None, Some("low".into()), true, false));
     assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
 
     // A vault with a single file can't be turned into one either.
@@ -421,7 +444,7 @@ fn pyxis_os_refuses_the_layout_and_says_why() {
         .unwrap();
     let to = tmp.path().join("copy").display().to_string();
     let layout = Layout::Packs { hide_used: true };
-    is_refusal(os.convert_vault(to, password(), layout));
+    is_refusal(os.convert_vault(to, password(), layout, false));
     // Nor can one be merged into it.
     is_refusal(os.pick_merge_folder().map(drop));
 }

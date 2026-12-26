@@ -446,7 +446,8 @@ degraded).
   So there is an opt-in layout for synced folders with files that are written
   once. The same small change uploads 1 MiB there. The price is privacy:
   * Saves can be counted and dated, and each shows its size as 1, 2, 4, 8 or
-    16 MiB or a sum of those. One snapshot is enough for that; for `vault.pxc`
+    16 MiB or a sum of those (4 to 64 MiB in a vault that was made for more
+    than 1 TiB, which its header shows). One snapshot is enough for that; for `vault.pxc`
     it takes repeat snapshots (§2.2), which a sync service has anyway.
   * How much is in use stays hidden if the vault is padded, which is the
     default: the size of the folder follows the same ladder as in §5. The

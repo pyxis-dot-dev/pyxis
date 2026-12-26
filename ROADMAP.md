@@ -421,6 +421,9 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   - What several devices saved at the same time is merged by the rule above, without copying any data.
   - `pyxis convert` and **Copy into a new vault…** in the app copy a vault from one layout to the other, or
     into one of the same kind with a new master key.
+  - Up to 1 TiB, or 4 TiB if it is made for that (`--large`, **For more than 1 TiB**). Measured with the
+    file list of a vault of 4.2 TB and empty files in place of its packs: it opens in 0.3 s and saves a small
+    change in 1.0 to 1.4 s, with 0.6 to 0.8 GB of memory.
   - Rewritable shards of 16–32 MiB, which were planned here first, did not pass a simulation: most
     vaults that were half synced or changed on two devices could not be read any more.
   - Not yet on pyxisOS, which refuses these vaults with a message.

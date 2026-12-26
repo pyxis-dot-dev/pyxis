@@ -346,17 +346,18 @@ class FakePyxisBackend implements PyxisBackend {
   /// Set while the open vault is one for a synced folder.
   FfiSyncStatus? fakeSync;
 
-  /// What [createSyncedVault] was asked for: `hideUsed`.
-  final List<bool> createSyncedCalls = [];
+  /// What [createSyncedVault] was asked for: `hideUsed`, `large`.
+  final List<(bool, bool)> createSyncedCalls = [];
 
   /// What [convertVault] was asked for: destination, password, `toSynced`,
-  /// `hideUsed`.
-  final List<(String, String, bool, bool)> convertCalls = [];
+  /// `hideUsed`, `large`.
+  final List<(String, String, bool, bool, bool)> convertCalls = [];
 
   @override
   Future<void> createSyncedVault({
     required String password,
     required bool hideUsed,
+    required bool large,
     String? algorithm,
     String? strength,
   }) async {
@@ -365,7 +366,7 @@ class FakePyxisBackend implements PyxisBackend {
       algorithm: algorithm,
       strength: strength,
     );
-    createSyncedCalls.add(hideUsed);
+    createSyncedCalls.add((hideUsed, large));
     fakeSync = FfiSyncStatus(
       unread: BigInt.zero,
       others: BigInt.zero,
@@ -397,13 +398,14 @@ class FakePyxisBackend implements PyxisBackend {
     required String password,
     required bool toSynced,
     required bool hideUsed,
+    required bool large,
   }) async {
     if (nextError != null) {
       final err = nextError!;
       nextError = null;
       throw err;
     }
-    convertCalls.add((dest, password, toSynced, hideUsed));
+    convertCalls.add((dest, password, toSynced, hideUsed, large));
   }
 
   @override
@@ -759,6 +761,7 @@ class FakePyxisBackend implements PyxisBackend {
         ? null
         : FfiSyncedDetails(
             hideUsed: true,
+            large: false,
             totalBytes: BigInt.from(8 * 1024 * 1024),
             usedBytes: BigInt.from(3 * 1024 * 1024),
           ),

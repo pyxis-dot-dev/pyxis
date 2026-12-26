@@ -975,7 +975,29 @@ fn convert_makes_a_new_vault_with_the_other_layout() {
     let same = stderr_of(&to_single);
     assert!(same.contains("has that layout already"), "{same}");
     assert!(same.contains("pyxis rekey"), "{same}");
-    let wrong = [&to_single[..], &["--no-padding"]].concat();
-    assert!(stderr_of(&wrong).contains("only goes with"));
+    for option in ["--no-padding", "--large"] {
+        let wrong = [&to_single[..], &[option]].concat();
+        assert!(stderr_of(&wrong).contains("only go with"));
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_synced_vault_can_be_made_for_4_tib() {
+    let tmp = scratch("large");
+    let (usual, large, copy) = (tmp.join("usual"), tmp.join("large"), tmp.join("copy"));
+    let create = ["create", s(&usual), "--synced", "--no-padding"];
+    let out = ok(&[&create[..], &["--strength", "low"]].concat(), PW);
+    assert!(out.contains("Limit:      1 TiB"), "{out}");
+    let to_large = ["convert", s(&usual), s(&large), "--to", "synced", "--large"];
+    let out = ok(&to_large, PW);
+    assert!(out.contains("Limit:      4 TiB"), "{out}");
+    // A copy for a new master key stays one.
+    ok(&["convert", s(&large), s(&copy), "--to", "synced"], PW);
+    assert!(ok(&["info", s(&copy)], PW).contains("Limit:      4 TiB"));
+    let new = tmp.join("new");
+    let create = ["create", s(&new), "--synced", "--large"];
+    let out = ok(&[&create[..], &["--strength", "low"]].concat(), PW);
+    assert!(out.contains("Limit:      4 TiB"), "{out}");
     let _ = fs::remove_dir_all(&tmp);
 }

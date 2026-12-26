@@ -77,8 +77,8 @@ pub use merge::{
 };
 pub use mutate::{ContainerChanges, ContainerOutcome};
 pub use packs::{
-    CleanupPlan, Expired, MAX_PACK_PAGE_SIZE, OtherState, PACKS_DIR, PackFile, ROOTS_DIR,
-    SyncState, pack_files,
+    CleanupPlan, Expired, MAX_PACK_PAGE_SIZE, OtherState, PACK_PAGE_SIZE, PACKS_DIR, PackFile,
+    ROOTS_DIR, SyncState, pack_files,
 };
 pub use plan::{
     ContainerConflict, ContainerConflictKind, ContainerSource, Planned, available_name,
@@ -4017,7 +4017,7 @@ fn create_inner(
     validate_params(page_size, page_count)?;
     if layout != Layout::SingleFile && page_size > MAX_PACK_PAGE_SIZE {
         return Err(ContainerError::InvalidInput(
-            "the page size of a vault for a synced folder must be at most 64 KiB",
+            "the page size of a vault for a synced folder must be at most 256 KiB",
         ));
     }
     if !new_password_ok(password) {

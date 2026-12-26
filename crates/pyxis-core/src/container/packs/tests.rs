@@ -6,9 +6,9 @@ use super::*;
 use crate::container::merge::{MergeChoices, MergeReport, OtherCopy};
 use crate::container::stamps::{Dot, now};
 use crate::container::{
-    BatchAddSource, BatchAddStatus, Container, CrashAt, Disk, HEADER_FILE, PACK_INDEX_VERSION,
-    PageLists, SalvageOptions, SyncState, data_room, decode_index, encode_index_body,
-    encode_index_head,
+    BatchAddSource, BatchAddStatus, Container, CrashAt, DEFAULT_PAGE_SIZE, Disk, HEADER_FILE,
+    PACK_INDEX_VERSION, PageLists, SalvageOptions, SyncState, data_room, decode_index,
+    encode_index_body, encode_index_head,
 };
 use crate::store::VaultLock;
 use crate::vault::{self, Algorithm, EntryId, Layout, VaultError, unlock, unlock_with_keyfile};
@@ -624,7 +624,7 @@ fn a_replaced_state_is_not_opened_again() {
     let id = v.add("note.txt", b"first");
     let single = scratch.dir("single");
     let layout = Layout::SingleFile;
-    v.c.convert(&single, PW, None, layout, &mut |_, _| {}, &|| false)
+    v.c.convert(&single, PW, None, layout, None, &mut |_, _| {}, &|| false)
         .unwrap();
     let copy = scratch.dir("copy");
     for (name, bytes) in on_disk(&v.dir) {
@@ -766,7 +766,7 @@ fn two_devices_that_saved_at_once_agree_after_a_merge() {
         let copy = scratch.dir(&format!("copy {i}"));
         let single = Layout::SingleFile;
         (v.c)
-            .convert(&copy, PW, None, single, &mut |_, _| {}, &|| false)
+            .convert(&copy, PW, None, single, None, &mut |_, _| {}, &|| false)
             .unwrap();
     }
     // The next change replaces both.
@@ -1004,7 +1004,15 @@ fn a_vault_can_change_its_layout_and_back() {
         let mut last = (0, 0);
         let mut progress = |done, all| last = (done, all);
         let report = c
-            .convert(&dest, PW, Some(&digest), layout, &mut progress, &|| false)
+            .convert(
+                &dest,
+                PW,
+                Some(&digest),
+                layout,
+                None,
+                &mut progress,
+                &|| false,
+            )
             .unwrap();
         assert_eq!((report.recovered.len(), last), (3, (3, 3)));
         assert!(files(&c) == want);
@@ -1044,6 +1052,60 @@ fn a_vault_can_change_its_layout_and_back() {
     }
 }
 
+/// A vault for up to 4 TiB has larger pages, and is otherwise like any other.
+#[test]
+fn a_vault_can_be_copied_into_a_large_one_and_back() {
+    let scratch = Scratch::new();
+    let alg = Algorithm::XChaCha20Poly1305;
+    let dir = scratch.dir("usual");
+    let (_h, key, lock, mut c) =
+        Container::create_packs_for_tests(&dir, PW, alg, PACK_PAGE_SIZE, false).unwrap();
+    c.add(&lock, "note.txt", b"note").unwrap();
+    c.add(&lock, "film.mkv", &vec![7; 5 << 20]).unwrap();
+    let want = files(&c);
+    drop((lock, c));
+
+    let packs = Layout::Packs { hide_used: false };
+    let mut last = (dir.clone(), key);
+    for (name, layout, asked, page_size) in [
+        ("large", packs, Some(MAX_PACK_PAGE_SIZE), MAX_PACK_PAGE_SIZE),
+        // Only a new master key.
+        ("large 2", packs, None, MAX_PACK_PAGE_SIZE),
+        ("single", Layout::SingleFile, None, DEFAULT_PAGE_SIZE),
+        ("usual 2", packs, None, PACK_PAGE_SIZE),
+    ] {
+        let (dir, key) = last;
+        let (lock, _) = store::open_exclusive(&dir).unwrap();
+        let mut c = Container::open(&dir, key, &lock).unwrap();
+        let dest = scratch.dir(name);
+        c.convert(&dest, PW, None, layout, asked, &mut |_, _| {}, &|| false)
+            .unwrap();
+        let header = store::read_header(&dest).unwrap();
+        assert_eq!(header.container().page_size, page_size, "{name}");
+        let key = unlock(&header, PW).unwrap();
+        let (lock, _) = store::open_exclusive(&dest).unwrap();
+        let copy = Container::open(&dest, key.duplicate(), &lock).unwrap();
+        assert!(files(&copy) == want, "{name}");
+        last = (dest, key);
+    }
+
+    // What was saved in the old vault later on still gets into the large one.
+    let mut old = Vault::open(&dir);
+    old.add("late.txt", b"late");
+    let mut large = Vault::open(&scratch.dir("large"));
+    let small_packs = on_disk(&large.dir.join(PACKS_DIR));
+    let theirs = OtherCopy::open_vault(&dir, old.c.key_ref_clone()).unwrap();
+    assert!(large.merge(&theirs).unwrap().complete);
+    let large = large.reopen();
+    assert_eq!(large.files(), old.files());
+    // The smallest pack is what a small change costs.
+    let new: Vec<_> = (on_disk(&large.dir.join(PACKS_DIR)).into_iter())
+        .filter(|(name, _)| !small_packs.contains_key(name))
+        .map(|(_, bytes)| bytes.len())
+        .collect();
+    assert_eq!(new, [4 << 20]);
+}
+
 /// A vault and its copy in the other layout still know the same past.
 #[test]
 fn vaults_of_both_layouts_can_be_merged() {
@@ -1056,7 +1118,7 @@ fn vaults_of_both_layouts_can_be_merged() {
     let old = c.add(&lock, "old.txt", b"old").unwrap();
     let dest = scratch.dir("packs");
     let layout = Layout::Packs { hide_used: true };
-    c.convert(&dest, PW, None, layout, &mut |_, _| {}, &|| false)
+    c.convert(&dest, PW, None, layout, None, &mut |_, _| {}, &|| false)
         .unwrap();
     let mut one = Vault {
         dir: scratch.dir("one"),
@@ -1129,7 +1191,7 @@ fn a_vault_with_missing_data_is_checked_and_salvaged_but_not_converted() {
 fn refuses_to_convert(v: &mut Vault, dest: &Path) {
     for layout in [Layout::SingleFile, Layout::Packs { hide_used: true }] {
         let refused =
-            v.c.convert(dest, PW, None, layout, &mut |_, _| {}, &|| false);
+            v.c.convert(dest, PW, None, layout, None, &mut |_, _| {}, &|| false);
         assert!(matches!(refused, Err(ContainerError::InvalidInput(why)) if why.contains("sync")));
         assert!(!dest.exists());
     }
@@ -1171,9 +1233,15 @@ fn a_vault_with_other_or_unread_states_is_not_converted() {
     fs::write(&here, bytes).unwrap();
     let mut a = a.reopen();
     a.merge_states();
-    a.c.convert(&dest, PW, None, Layout::SingleFile, &mut |_, _| {}, &|| {
-        false
-    })
+    a.c.convert(
+        &dest,
+        PW,
+        None,
+        Layout::SingleFile,
+        None,
+        &mut |_, _| {},
+        &|| false,
+    )
     .unwrap();
     assert_same(&Vault::open(&dest).files(), &a.files());
     drop(b);
@@ -1194,7 +1262,8 @@ fn a_cancelled_copy_leaves_nothing() {
         };
         let dest = scratch.dir("copy");
         let layout = Layout::Packs { hide_used: true };
-        let result = v.c.convert(&dest, PW, None, layout, &mut |_, _| {}, &stop);
+        let result =
+            v.c.convert(&dest, PW, None, layout, None, &mut |_, _| {}, &stop);
         match result {
             Err(ContainerError::Cancelled) => {
                 let left: Vec<_> = fs::read_dir(&scratch.0).unwrap().flatten().collect();

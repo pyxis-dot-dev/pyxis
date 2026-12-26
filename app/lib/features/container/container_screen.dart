@@ -406,6 +406,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
                             ? 'For a synced folder, hides how full it is'
                             : 'For a synced folder, its size shows how full it is',
                       ),
+                      _InfoRow('Most it can hold', synced.large ? '4 TiB' : '1 TiB'),
                       _InfoRow(
                         'Size of all its files',
                         formatSize(synced.totalBytes.toInt()),

@@ -282,17 +282,19 @@ impl PyxisHandle {
     }
 
     /// Makes a vault for a synced folder: many files that never change. With
-    /// `hide_used` its size does not say how much is in it.
+    /// `hide_used` its size does not say how much is in it. With `large` it
+    /// can have 4 TiB instead of 1, but every save writes 4 MiB or more.
     pub fn create_synced_vault(
         &self,
         password: String,
         algorithm: Option<String>,
         strength: Option<String>,
         hide_used: bool,
+        large: bool,
     ) -> Result<(), FfiError> {
         let password = Zeroizing::new(password);
         self.service
-            .create_synced_vault(password, algorithm, strength, hide_used)
+            .create_synced_vault(password, algorithm, strength, hide_used, large)
             .map_err(Into::into)
     }
 
@@ -677,15 +679,16 @@ impl PyxisHandle {
     }
 
     /// Copies everything in the open vault into a new one at `dest`: for a
-    /// synced folder (`hide_used`: padded), or with a single file. Same
-    /// password and keyfile, a new master key, no recovery key. The open
-    /// vault is not changed.
+    /// synced folder (`hide_used`: padded, `large`: for up to 4 TiB), or with
+    /// a single file. Same password and keyfile, a new master key, no recovery
+    /// key. The open vault is not changed.
     pub fn convert_vault(
         &self,
         dest: String,
         password: String,
         to_synced: bool,
         hide_used: bool,
+        large: bool,
     ) -> Result<(), FfiError> {
         let password = Zeroizing::new(password);
         let layout = if to_synced {
@@ -694,7 +697,7 @@ impl PyxisHandle {
             Layout::SingleFile
         };
         self.service
-            .convert_vault(dest, password, layout)
+            .convert_vault(dest, password, layout, large)
             .map_err(Into::into)
     }
 

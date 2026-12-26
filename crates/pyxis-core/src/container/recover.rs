@@ -19,13 +19,15 @@
 //! finish or undo that rekey under the held lock, then inspect the live pair.
 
 use super::merge::take_in;
-use super::packs::{Packs, RootId, State, SyncState, read_states};
+use super::packs::{
+    MAX_PAGES_TO_FILL, PACK_PAGE_SIZE, Packs, RootId, State, SyncState, read_states, too_large,
+};
 use super::{
     CONTAINER_FILE, Container, ContainerError, ContainerParams, DEFAULT_PAGE_SIZE, Disk, EntryKind,
-    HEADER_FILE, IndexEntry, KIND_DATA, KIND_THUMB, LogicalIndex, MAX_PACK_PAGE_SIZE, NO_MOVES,
-    PageRef, PageSource, SuperParsed, SuperblockHealth, check_lock, create_inner,
-    create_staged_container, data_room, decode_index, expected_file_len, index_room,
-    pages_for_bytes, validate_superblock_pair, vault_path_exists,
+    HEADER_FILE, IndexEntry, KIND_DATA, KIND_THUMB, LogicalIndex, MAX_PAGE_SIZE, NO_MOVES, PageRef,
+    PageSource, SuperParsed, SuperblockHealth, check_lock, create_inner, create_staged_container,
+    data_room, decode_index, expected_file_len, index_room, pages_for_bytes,
+    validate_superblock_pair, vault_path_exists,
 };
 use crate::cipher::FILE_RANDOM_LEN;
 use crate::store::{self, VaultLock};
@@ -118,6 +120,9 @@ pub struct SalvageOptions {
     pub include_partial: bool,
     /// The layout of the new vault. `None` for the one of the source.
     pub layout: Option<Layout>,
+    /// The page size of the new vault. `None` for the one of the source, or the
+    /// usual one if that does not fit the layout.
+    pub page_size: Option<u32>,
     /// Copy nothing unless every file can be read.
     pub complete: bool,
 }
@@ -260,18 +265,22 @@ impl Container {
     /// nothing is made: [`salvage`](Self::salvage) takes what there is.
     ///
     /// The new vault gets a new master key and vault id. `password` and
-    /// `keyfile_digest` open it. A recovery key is not carried over.
+    /// `keyfile_digest` open it. A recovery key is not carried over. For
+    /// `page_size`, see [`SalvageOptions::page_size`].
+    #[allow(clippy::too_many_arguments)]
     pub fn convert(
         &mut self,
         dest: &Path,
         password: &[u8],
         keyfile_digest: Option<&[u8; 32]>,
         layout: Layout,
+        page_size: Option<u32>,
         progress: &mut dyn FnMut(u32, u32),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<SalvageReport, ContainerError> {
         let options = SalvageOptions {
             layout: Some(layout),
+            page_size,
             complete: true,
             ..SalvageOptions::default()
         };
@@ -917,17 +926,23 @@ impl Inspector {
         }
         let plan = build_plan(&report, options);
         let (old, layout) = (&live.params, options.layout.unwrap_or(live.params.layout));
-        let page_size = match (old.layout, layout) {
-            (Layout::SingleFile, Layout::Packs { .. }) => old.page_size.min(MAX_PACK_PAGE_SIZE),
+        let page_size = options.page_size.unwrap_or(match (old.layout, layout) {
+            (Layout::SingleFile, Layout::Packs { .. }) => old.page_size.min(PACK_PAGE_SIZE),
             // One file with such small pages could not become very large.
-            (Layout::Packs { .. }, Layout::SingleFile) if old.page_size == MAX_PACK_PAGE_SIZE => {
+            (Layout::Packs { .. }, Layout::SingleFile) if old.page_size >= PACK_PAGE_SIZE => {
                 DEFAULT_PAGE_SIZE
             }
             _ => old.page_size,
-        };
-        let page_count = match layout {
-            Layout::SingleFile => dest_page_count(page_size, &plan, &live.index)?,
-            Layout::Packs { .. } => 0,
+        });
+        let (page_size, page_count) = match layout {
+            Layout::SingleFile => dest_size(page_size, &plan, &live.index)?,
+            // Said now, and not after the first TiB was copied.
+            Layout::Packs { .. }
+                if data_pages(page_size, &plan, &live.index).0 > MAX_PAGES_TO_FILL =>
+            {
+                return Err(too_large(page_size));
+            }
+            Layout::Packs { .. } => (page_size, 0),
         };
         let new = Shape {
             page_size,
@@ -1471,43 +1486,54 @@ fn build_plan(report: &CheckReport, options: SalvageOptions) -> WorkPlan {
     }
 }
 
-fn dest_page_count(
-    page_size: u32,
+/// How many pages the data of the files to copy takes, and about how many bytes
+/// their entries do.
+fn data_pages(page_size: u32, plan: &WorkPlan, index: &LogicalIndex) -> (u32, usize) {
+    let room = data_room(page_size) as u32;
+    let pages = |bytes: u64| pages_for_bytes(room, bytes).unwrap_or(u32::MAX);
+    let whole: HashSet<EntryId> = plan.folders.iter().chain(&plan.files).copied().collect();
+    let partial: HashMap<EntryId, u64> =
+        (plan.partials.iter().map(|p| (p.id, p.authentic_bytes))).collect();
+    let (mut data, mut names_len) = (0u32, 0usize);
+    for e in &index.entries {
+        let (bytes, thumb) = if whole.contains(&e.id) {
+            (e.size, e.thumb_size)
+        } else if let Some(bytes) = partial.get(&e.id) {
+            (*bytes, 0)
+        } else {
+            continue;
+        };
+        data = data.saturating_add(pages(bytes));
+        data = data.saturating_add(pages(u64::from(thumb)));
+        names_len = names_len.saturating_add(e.name.len().saturating_add(64));
+    }
+    (data, names_len)
+}
+
+/// Page size and page count for a single file with what is copied. The pages
+/// are larger than asked for if there would be too many of them.
+fn dest_size(
+    mut page_size: u32,
     plan: &WorkPlan,
     index: &LogicalIndex,
-) -> Result<u32, ContainerError> {
-    let room = data_room(page_size) as u32;
-    let mut data = 0u32;
-    let mut names_len = 0usize;
-    let add_entry = |data: &mut u32, names_len: &mut usize, size: u64, thumb: u32, name: &str| {
-        *data = data.saturating_add(pages_for_bytes(room, size).unwrap_or(0));
-        if thumb > 0 {
-            *data = data.saturating_add(pages_for_bytes(room, u64::from(thumb)).unwrap_or(0));
+) -> Result<(u32, u32), ContainerError> {
+    loop {
+        let (data, names_len) = data_pages(page_size, plan, index);
+        let index_bytes = (names_len.saturating_add(4096)) as u64;
+        let n_index = pages_for_bytes(index_room(page_size) as u32, index_bytes.max(1))?;
+        let needed = data
+            .saturating_add(n_index.saturating_mul(2))
+            .saturating_add(2)
+            .max(super::RECOMMENDED_MIN_PAGE_COUNT);
+        let fits = capacity_buckets().iter().copied().find(|&b| b >= needed);
+        if let Some(page_count) = fits {
+            return Ok((page_size, page_count));
         }
-        *names_len = names_len.saturating_add(name.len().saturating_add(64));
-        Ok::<(), ContainerError>(())
-    };
-    for id in plan.folders.iter().chain(plan.files.iter()) {
-        if let Some(e) = index.entries.iter().find(|e| e.id == *id) {
-            add_entry(&mut data, &mut names_len, e.size, e.thumb_size, &e.name)?;
+        if page_size >= MAX_PAGE_SIZE {
+            return Err(ContainerError::Full);
         }
+        page_size = page_size.saturating_mul(2).min(MAX_PAGE_SIZE);
     }
-    for p in &plan.partials {
-        if let Some(e) = index.entries.iter().find(|en| en.id == p.id) {
-            add_entry(&mut data, &mut names_len, p.authentic_bytes, 0, &e.name)?;
-        }
-    }
-    let index_bytes = (names_len.saturating_add(4096)) as u64;
-    let n_index = pages_for_bytes(index_room(page_size) as u32, index_bytes.max(1))?;
-    let needed = data
-        .saturating_add(n_index.saturating_mul(2))
-        .saturating_add(2)
-        .max(super::RECOMMENDED_MIN_PAGE_COUNT);
-    capacity_buckets()
-        .iter()
-        .copied()
-        .find(|&b| b >= needed)
-        .ok_or(ContainerError::Full)
 }
 
 fn split_partial(
@@ -1634,8 +1660,8 @@ impl Container {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::SuperblockHealth;
     use crate::container::data_offset;
+    use crate::container::{MAX_PACK_PAGE_SIZE, SuperblockHealth};
     use crate::store;
     use crate::store::CONTAINER_FILE;
     use crate::vault::Algorithm;
@@ -2966,5 +2992,33 @@ mod tests {
         assert_eq!(dest_c.health(), SuperblockHealth::Clean);
         let got_names: HashSet<String> = dest_c.list().into_iter().map(|e| e.name).collect();
         assert_eq!(got_names, names(&["f1.txt", "f2.txt", "f3.txt", "f4.txt"]));
+    }
+
+    /// How large a new vault has to be is known before anything is copied.
+    #[test]
+    fn the_page_size_goes_up_if_a_single_file_needs_too_many_pages() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("vault");
+        let (_h, _k, lock, mut c) =
+            Container::create_for_tests(&dir, PW, Algorithm::Aes256Gcm, PAGE, PAGES).unwrap();
+        let id = c.add(&lock, "film.mkv", b"film").unwrap();
+        let plan = WorkPlan {
+            folders: Vec::new(),
+            files: vec![id],
+            partials: Vec::new(),
+        };
+        let mut index = c.index.clone();
+        let mut size_for = |tib: u64| {
+            index.entries[0].size = tib << 40;
+            let packs = [PACK_PAGE_SIZE, MAX_PACK_PAGE_SIZE]
+                .map(|page_size| data_pages(page_size, &plan, &index).0 <= MAX_PAGES_TO_FILL);
+            let single = dest_size(DEFAULT_PAGE_SIZE, &plan, &index);
+            (packs, single.map(|(page_size, _)| page_size >> 20).ok())
+        };
+        assert_eq!(size_for(0), ([true, true], Some(1)));
+        assert_eq!(size_for(1), ([false, true], Some(2)));
+        assert_eq!(size_for(3), ([false, true], Some(4)));
+        assert_eq!(size_for(4), ([false, false], Some(8)));
+        assert_eq!(size_for(16), ([false, false], None));
     }
 }

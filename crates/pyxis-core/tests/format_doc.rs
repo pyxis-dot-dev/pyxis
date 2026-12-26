@@ -200,12 +200,14 @@ fn quick_unlock_section_matches_the_code() {
 
 #[test]
 fn pack_layout_matches_the_document() {
-    use container::{Container, MAX_PACK_PAGE_SIZE, PACKS_DIR, ROOTS_DIR};
+    use container::{Container, MAX_PACK_PAGE_SIZE, PACK_PAGE_SIZE, PACKS_DIR, ROOTS_DIR};
     assert_eq!(vault::EXT_LAYOUT, 0x8002);
     assert!(DOC.contains("`0x8002` (critical, length `2`): the vault has the pack layout"));
     assert_eq!((PACKS_DIR, ROOTS_DIR), ("packs", "roots"));
-    assert_eq!(MAX_PACK_PAGE_SIZE, 64 * 1024);
-    assert!(DOC.contains("The page size is at most 64 KiB"));
+    assert_eq!(MAX_PACK_PAGE_SIZE, 256 * 1024);
+    assert!(DOC.contains("The page size is at most 256 KiB"));
+    assert_eq!(PACK_PAGE_SIZE, 64 * 1024);
+    assert!(DOC.contains("New vaults have 64 KiB"));
 
     let dir = std::env::temp_dir().join(format!("pyxis_format_packs_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -43,6 +43,7 @@ pub(crate) mod tests;
 mod tidy;
 
 pub use clean::{CleanupPlan, Expired};
+pub(super) use save::{MAX_PAGES_TO_FILL, too_large};
 pub use states::{OtherState, SyncState};
 pub(super) use states::{State, read_states};
 pub(super) use table::{
@@ -56,8 +57,12 @@ pub(crate) type RootId = [u8; 16];
 
 pub(crate) const MAX_PACK_PAGES: u32 = 256;
 pub(crate) const MIN_PACK_PAGES: u32 = 16;
-/// So that a pack has at most 16 MiB. It is put together in memory.
-pub const MAX_PACK_PAGE_SIZE: u32 = 64 * 1024;
+/// The page size of a new pack vault: a pack has 1 to 16 MiB, and the vault
+/// at most 1 TiB.
+pub const PACK_PAGE_SIZE: u32 = 64 * 1024;
+/// The largest one, for a vault of at most 4 TiB. A pack then has 4 to 64 MiB.
+/// It is put together in memory.
+pub const MAX_PACK_PAGE_SIZE: u32 = 256 * 1024;
 /// What the header of a pack vault has as page count, which means nothing.
 pub(crate) const PACK_PAGE_COUNT: u32 = 8;
 

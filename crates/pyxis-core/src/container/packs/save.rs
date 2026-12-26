@@ -3,7 +3,8 @@
 use super::states::Root;
 use super::table::{EXTENT_LEN, KEPT_FOR, MAX_PAGES, ROW_LEN, TABLE_FIXED_LEN, extents};
 use super::{
-    MAX_PACK_PAGES, MIN_PACK_PAGES, PackId, PackInfo, PackState, PackTable, Packs, pack_size_for,
+    MAX_PACK_PAGE_SIZE, MAX_PACK_PAGES, MIN_PACK_PAGES, PACK_PAGE_SIZE, PackId, PackInfo,
+    PackState, PackTable, Packs, pack_size_for,
 };
 use crate::container::grow::check_disk_space;
 use crate::container::stamps::{Dot, now};
@@ -24,10 +25,20 @@ const MAX_UNITS: u32 = MAX_PAGES as u32 / UNIT;
 /// No data and no padding is added to a vault with more than this. The rest
 /// is for saving other changes, above all deleted files.
 const MAX_UNITS_TO_FILL: u32 = MAX_UNITS - MAX_UNITS / 64;
+/// No vault can have more pages with data.
+pub(in crate::container) const MAX_PAGES_TO_FILL: u32 = MAX_UNITS_TO_FILL * UNIT;
 
-const TOO_LARGE: ContainerError = ContainerError::InvalidInput(
-    "a vault for a synced folder cannot get this large (1 TiB with all it hides and has replaced)",
-);
+pub(in crate::container) fn too_large(page_size: u32) -> ContainerError {
+    ContainerError::InvalidInput(match page_size {
+        PACK_PAGE_SIZE => {
+            "this vault for a synced folder cannot get larger than 1 TiB, with all it hides and has replaced; a new one can be made for up to 4 TiB"
+        }
+        MAX_PACK_PAGE_SIZE => {
+            "a vault for a synced folder cannot get larger than 4 TiB, with all it hides and has replaced"
+        }
+        _ => "a vault for a synced folder cannot get this large with its page size",
+    })
+}
 
 /// What a save writes after the data.
 pub(super) struct Plan {
@@ -268,7 +279,7 @@ impl Container {
             MAX_UNITS
         };
         if used > u64::from(limit) {
-            return Err(TOO_LARGE);
+            return Err(too_large(self.params.page_size));
         }
         let mut new_padding = 0;
         if self.params.layout == (Layout::Packs { hide_used: true }) {
@@ -297,7 +308,7 @@ impl Container {
         let hide_used = self.params.layout == Layout::Packs { hide_used: true };
         let lists = (next.entries.iter()).flat_map(|e| [&e.pages, &e.thumb_pages]);
         if lists.map(Vec::len).sum::<usize>() > MAX_PAGES {
-            return Err(TOO_LARGE);
+            return Err(too_large(self.params.page_size));
         }
         let packs = self.disk.packs()?;
         let (first_pack, filled) = match &packs.draft.filling {
@@ -376,7 +387,7 @@ impl Container {
             let sizes = index_pack_sizes(filled, index_pages);
             let used = used + sizes.iter().map(|pages| pages / UNIT).sum::<u32>();
             if used > MAX_UNITS {
-                return Err(TOO_LARGE);
+                return Err(too_large(self.params.page_size));
             }
             let padded = if hide_used {
                 capacity_pages_at_least(used)?.max(old_padded)

@@ -166,6 +166,7 @@ abstract class RustLibApi extends BaseApi {
     required String password,
     required bool toSynced,
     required bool hideUsed,
+    required bool large,
   });
 
   Future<FfiCreateArchiveResult> crateApiPyxisHandleCreateArchive({
@@ -179,6 +180,7 @@ abstract class RustLibApi extends BaseApi {
     String? algorithm,
     String? strength,
     required bool hideUsed,
+    required bool large,
   });
 
   Future<FfiEntryInfo> crateApiPyxisHandleCreateTextFile({
@@ -1296,6 +1298,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required String password,
     required bool toSynced,
     required bool hideUsed,
+    required bool large,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -1309,6 +1312,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(password, serializer);
           sse_encode_bool(toSynced, serializer);
           sse_encode_bool(hideUsed, serializer);
+          sse_encode_bool(large, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -1321,7 +1325,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_ffi_error,
         ),
         constMeta: kCrateApiPyxisHandleConvertVaultConstMeta,
-        argValues: [that, dest, password, toSynced, hideUsed],
+        argValues: [that, dest, password, toSynced, hideUsed, large],
         apiImpl: this,
       ),
     );
@@ -1330,7 +1334,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiPyxisHandleConvertVaultConstMeta =>
       const TaskConstMeta(
         debugName: "PyxisHandle_convert_vault",
-        argNames: ["that", "dest", "password", "toSynced", "hideUsed"],
+        argNames: ["that", "dest", "password", "toSynced", "hideUsed", "large"],
       );
 
   @override
@@ -1381,6 +1385,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     String? algorithm,
     String? strength,
     required bool hideUsed,
+    required bool large,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -1394,6 +1399,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_opt_String(algorithm, serializer);
           sse_encode_opt_String(strength, serializer);
           sse_encode_bool(hideUsed, serializer);
+          sse_encode_bool(large, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -1406,7 +1412,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_ffi_error,
         ),
         constMeta: kCrateApiPyxisHandleCreateSyncedVaultConstMeta,
-        argValues: [that, password, algorithm, strength, hideUsed],
+        argValues: [that, password, algorithm, strength, hideUsed, large],
         apiImpl: this,
       ),
     );
@@ -1415,7 +1421,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiPyxisHandleCreateSyncedVaultConstMeta =>
       const TaskConstMeta(
         debugName: "PyxisHandle_create_synced_vault",
-        argNames: ["that", "password", "algorithm", "strength", "hideUsed"],
+        argNames: [
+          "that",
+          "password",
+          "algorithm",
+          "strength",
+          "hideUsed",
+          "large",
+        ],
       );
 
   @override
@@ -6462,12 +6475,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiSyncedDetails dco_decode_ffi_synced_details(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return FfiSyncedDetails(
       hideUsed: dco_decode_bool(arr[0]),
-      totalBytes: dco_decode_u_64(arr[1]),
-      usedBytes: dco_decode_u_64(arr[2]),
+      large: dco_decode_bool(arr[1]),
+      totalBytes: dco_decode_u_64(arr[2]),
+      usedBytes: dco_decode_u_64(arr[3]),
     );
   }
 
@@ -8619,10 +8633,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiSyncedDetails sse_decode_ffi_synced_details(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_hideUsed = sse_decode_bool(deserializer);
+    var var_large = sse_decode_bool(deserializer);
     var var_totalBytes = sse_decode_u_64(deserializer);
     var var_usedBytes = sse_decode_u_64(deserializer);
     return FfiSyncedDetails(
       hideUsed: var_hideUsed,
+      large: var_large,
       totalBytes: var_totalBytes,
       usedBytes: var_usedBytes,
     );
@@ -10869,6 +10885,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_bool(self.hideUsed, serializer);
+    sse_encode_bool(self.large, serializer);
     sse_encode_u_64(self.totalBytes, serializer);
     sse_encode_u_64(self.usedBytes, serializer);
   }
@@ -11876,7 +11893,7 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
       .crateApiPyxisHandleContainerCompactionPlan(that: this);
 
   /// Copies everything in the open vault into a new one at `dest`: for a
-  /// synced folder (`hide_used`: padded), or with a single file. Same
+  /// synced folder (`hide_used`: padded, `large`: for up to 4 TiB), or with a single file. Same
   /// password and keyfile, a new master key, no recovery key. The open
   /// vault is not changed.
   Future<void> convertVault({
@@ -11884,12 +11901,14 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
     required String password,
     required bool toSynced,
     required bool hideUsed,
+    required bool large,
   }) => RustLib.instance.api.crateApiPyxisHandleConvertVault(
     that: this,
     dest: dest,
     password: password,
     toSynced: toSynced,
     hideUsed: hideUsed,
+    large: large,
   );
 
   Future<FfiCreateArchiveResult> createArchive({
@@ -11900,18 +11919,21 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
   );
 
   /// Makes a vault for a synced folder: many files that never change. With
-  /// `hide_used` its size does not say how much is in it.
+  /// `hide_used` its size does not say how much is in it. With `large` it
+  /// can have 4 TiB instead of 1, but every save writes 4 MiB or more.
   Future<void> createSyncedVault({
     required String password,
     String? algorithm,
     String? strength,
     required bool hideUsed,
+    required bool large,
   }) => RustLib.instance.api.crateApiPyxisHandleCreateSyncedVault(
     that: this,
     password: password,
     algorithm: algorithm,
     strength: strength,
     hideUsed: hideUsed,
+    large: large,
   );
 
   Future<FfiEntryInfo> createTextFile({

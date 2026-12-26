@@ -6,8 +6,8 @@ use crate::container::stamps::EntryStamp;
 use crate::container::{ContainerError, IndexEntry, IndexReader, PageRef};
 use std::collections::{HashMap, HashSet};
 
-/// A pack vault has at most this many pages (1 TiB with the usual page size),
-/// and its entries as many page references.
+/// A pack vault has at most this many pages (1 TiB with the usual page size, 4
+/// TiB with the largest), and its entries as many page references.
 pub(crate) const MAX_PAGES: usize = 1 << 24;
 
 /// The id, page count, state and time of a pack in the index.

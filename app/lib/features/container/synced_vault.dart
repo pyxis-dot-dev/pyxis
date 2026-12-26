@@ -34,7 +34,36 @@ class HideUsedTile extends StatelessWidget {
       title: const Text('Hide how full it is'),
       subtitle: const Text(
         'Adds random data, so the vault\'s size doesn\'t show how much is in '
-        'it. It takes up to a third more space, and at least 8 MiB.',
+        'it. It takes up to a third more space, and at least 8 MiB (32 MiB for '
+        'a very large vault).',
+        style: TextStyle(fontSize: 12),
+      ),
+    );
+  }
+}
+
+/// Whether a vault for a synced folder can have 4 TiB instead of 1.
+class LargeVaultTile extends StatelessWidget {
+  const LargeVaultTile({super.key, required this.value, required this.onChanged});
+
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final onChanged = this.onChanged;
+    return CheckboxListTile(
+      key: const Key('large-vault'),
+      contentPadding: EdgeInsets.zero,
+      controlAffinity: ListTileControlAffinity.leading,
+      value: value,
+      onChanged: onChanged == null ? null : (v) => onChanged(v ?? false),
+      title: const Text('For more than 1 TiB'),
+      subtitle: const Text(
+        'It can grow to 4 TiB. Best for videos and other big files: every save '
+        'uploads at least 4 MiB instead of 1, and even a tiny file takes up '
+        '256 KiB. A full one needs up to 1 GB of memory, which is too much for '
+        'many phones. You can only change this by copying into a new vault.',
         style: TextStyle(fontSize: 12),
       ),
     );
@@ -152,6 +181,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
   final TextEditingController _name = TextEditingController();
   late String _place = _app.platformInfo.vaultsAnywhere ? 'default' : 'app';
   late bool _hideUsed = widget.from?.hideUsed ?? true;
+  late bool _large = widget.from?.large ?? false;
   bool _busy = false;
   PyxisUiError? _error;
   String? _doneAt;
@@ -195,6 +225,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
         password: _password.text,
         toSynced: widget.toSynced,
         hideUsed: _hideUsed,
+        large: _large,
       );
       if (!mounted) return;
       _password.clear();
@@ -282,11 +313,16 @@ class _ConvertScreenState extends State<ConvertScreen> {
               labelText: 'Password of this vault',
             ),
           ),
-          if (widget.toSynced)
+          if (widget.toSynced) ...[
             HideUsedTile(
               value: _hideUsed,
               onChanged: _busy ? null : (v) => setState(() => _hideUsed = v),
             ),
+            LargeVaultTile(
+              value: _large,
+              onChanged: _busy ? null : (v) => setState(() => _large = v),
+            ),
+          ],
           const SizedBox(height: 14),
           Align(
             alignment: Alignment.centerLeft,

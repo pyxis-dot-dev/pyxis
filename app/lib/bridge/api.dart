@@ -89,7 +89,7 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   Future<FfiCompactionPlan?> containerCompactionPlan();
 
   /// Copies everything in the open vault into a new one at `dest`: for a
-  /// synced folder (`hide_used`: padded), or with a single file. Same
+  /// synced folder (`hide_used`: padded, `large`: for up to 4 TiB), or with a single file. Same
   /// password and keyfile, a new master key, no recovery key. The open
   /// vault is not changed.
   Future<void> convertVault({
@@ -97,6 +97,7 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required String password,
     required bool toSynced,
     required bool hideUsed,
+    required bool large,
   });
 
   Future<FfiCreateArchiveResult> createArchive({
@@ -104,12 +105,14 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   });
 
   /// Makes a vault for a synced folder: many files that never change. With
-  /// `hide_used` its size does not say how much is in it.
+  /// `hide_used` its size does not say how much is in it. With `large` it
+  /// can have 4 TiB instead of 1, but every save writes 4 MiB or more.
   Future<void> createSyncedVault({
     required String password,
     String? algorithm,
     String? strength,
     required bool hideUsed,
+    required bool large,
   });
 
   Future<FfiEntryInfo> createTextFile({

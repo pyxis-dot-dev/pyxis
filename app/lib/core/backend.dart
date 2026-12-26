@@ -158,10 +158,11 @@ abstract class PyxisBackend {
   });
 
   /// Makes a vault for a synced folder. With [hideUsed] its size does not
-  /// say how much is in it.
+  /// say how much is in it. With [large] it can have 4 TiB instead of 1.
   Future<void> createSyncedVault({
     required String password,
     required bool hideUsed,
+    required bool large,
     String? algorithm,
     String? strength,
   });
@@ -261,6 +262,7 @@ abstract class PyxisBackend {
     required String password,
     required bool toSynced,
     required bool hideUsed,
+    required bool large,
   });
 
   /// Copies the version open here into a new vault next to this one, or in a
@@ -451,6 +453,7 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<void> createSyncedVault({
     required String password,
     required bool hideUsed,
+    required bool large,
     String? algorithm,
     String? strength,
   }) => _handle.createSyncedVault(
@@ -458,6 +461,7 @@ class FfiPyxisBackend implements PyxisBackend {
     algorithm: algorithm,
     strength: strength,
     hideUsed: hideUsed,
+    large: large,
   );
   @override
   Future<void> unlock(String password) => _handle.unlock(password: password);
@@ -628,11 +632,13 @@ class FfiPyxisBackend implements PyxisBackend {
     required String password,
     required bool toSynced,
     required bool hideUsed,
+    required bool large,
   }) => _handle.convertVault(
     dest: dest,
     password: password,
     toSynced: toSynced,
     hideUsed: hideUsed,
+    large: large,
   );
   @override
   Future<String?> saveOpenVersion({required bool choosePlace}) =>

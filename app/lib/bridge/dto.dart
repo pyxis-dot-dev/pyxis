@@ -2542,19 +2542,26 @@ class FfiSyncedDetails {
   /// It is padded, so its size does not say how much is in it.
   final bool hideUsed;
 
+  /// It can have 4 TiB instead of 1.
+  final bool large;
+
   /// The size of all files in the folder, which others can see.
   final BigInt totalBytes;
   final BigInt usedBytes;
 
   const FfiSyncedDetails({
     required this.hideUsed,
+    required this.large,
     required this.totalBytes,
     required this.usedBytes,
   });
 
   @override
   int get hashCode =>
-      hideUsed.hashCode ^ totalBytes.hashCode ^ usedBytes.hashCode;
+      hideUsed.hashCode ^
+      large.hashCode ^
+      totalBytes.hashCode ^
+      usedBytes.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2562,6 +2569,7 @@ class FfiSyncedDetails {
       other is FfiSyncedDetails &&
           runtimeType == other.runtimeType &&
           hideUsed == other.hideUsed &&
+          large == other.large &&
           totalBytes == other.totalBytes &&
           usedBytes == other.usedBytes;
 }

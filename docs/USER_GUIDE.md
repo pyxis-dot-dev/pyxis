@@ -354,8 +354,8 @@ the global `--keyfile <PATH>` flag for vaults using Keyfile 2FA:
 | Command | Purpose |
 | :--- | :--- |
 | `pyxis create <dir> [--keyfile <path>] [--algorithm xchacha20poly1305\|aes256gcm] [--strength low\|balanced\|high\|paranoid] [--pages N] [--page-size B]` | Create a new container vault (optionally with Keyfile 2FA) |
-| `pyxis create <dir> --synced [--no-padding] ...` | Create a vault for a synced folder; without padding, its size shows how much is in it |
-| `pyxis convert <vault> <new-vault> --to synced\|single [--no-padding]` | Copy everything into a new vault with a new master key, for a synced folder or with a single file; `<vault>` is not changed |
+| `pyxis create <dir> --synced [--no-padding] [--large] ...` | Create a vault for a synced folder; without padding, its size shows how much is in it; `--large` is for more than 1 TiB |
+| `pyxis convert <vault> <new-vault> --to synced\|single [--no-padding] [--large]` | Copy everything into a new vault with a new master key, for a synced folder or with a single file; `<vault>` is not changed |
 | `pyxis info <vault>` | Show public header metadata, Keyfile 2FA & Recovery Key status, and capacity (no password, no lock) |
 | `pyxis keyfile generate <out>` | Generate a fresh 64-byte random keyfile (mode `0600` on Unix) |
 | `pyxis recovery create <vault>` | Add or rotate an optional 256-bit Printable Recovery Key (Header v3 Slot `2`) |
@@ -465,10 +465,19 @@ its preview.
   **Clean up now…** offers to delete them (`--drop-unread`). Do that only if no device is still uploading:
   you can lose files with them, also some that you have not changed.
 - **Hide how full it is** (on by default) adds random data, so that the size of the folder says little
-  about how much is in it. That takes up to a third more space, and at least 8 MiB. Now and then one save
+  about how much is in it. That takes up to a third more space, and at least 8 MiB (32 MiB in a very
+  large vault). Now and then one save
   uploads more, when the vault reaches its next size. After you delete a lot, the folder shows about how
   much that was, until it grows again or you clean up. What others can see anyway is in
   [THREAT_MODEL.md](THREAT_MODEL.md) §2.
+- **It can have up to 1 TiB**, with the padding and what was deleted in the last 30 days, and 100,000 files.
+  For more, tick **For more than 1 TiB** when you make it (`--large`). It can then have **4 TiB**, but:
+  - Every save uploads at least 4 MiB instead of 1, and up to 16 MiB with tens of thousands of files. Each
+    file takes up at least 256 KiB, and its preview as much again. So it is best for videos and other big
+    files.
+  - Pyxis needs up to 1 GB of memory while a nearly full one is open. That is too much for many phones.
+  - Every device that opens all of it needs room for all of it. Several smaller vaults are often better.
+  - To change it later, copy the vault into a new one.
 - **To move the vault to another folder**, let the sync finish on all devices first. What arrives later
   stays in the old folder.
 - **Never delete or rename files in `packs/` and `roots/`**, and let the sync app sync all of the folder. An

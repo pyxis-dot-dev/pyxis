@@ -1487,8 +1487,8 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
-  /// With [synced] it is made for a synced folder, and with [hideUsed] it is
-  /// then padded.
+  /// With [synced] it is made for a synced folder. With [hideUsed] it is then
+  /// padded, and with [large] it can have 4 TiB instead of 1.
   Future<bool> createVault({
     required String password,
     String? algorithm,
@@ -1497,6 +1497,7 @@ class PyxisAppController extends ChangeNotifier {
     int? pageCount,
     bool synced = false,
     bool hideUsed = true,
+    bool large = false,
   }) async {
     clearError();
     _setBusy(true);
@@ -1507,6 +1508,7 @@ class PyxisAppController extends ChangeNotifier {
           algorithm: algorithm,
           strength: strength,
           hideUsed: hideUsed,
+          large: large,
         );
       } else {
         await backend.createVault(

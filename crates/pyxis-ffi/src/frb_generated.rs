@@ -958,6 +958,7 @@ fn wire__crate__api__PyxisHandle_convert_vault_impl(
             let api_password = <String>::sse_decode(&mut deserializer);
             let api_to_synced = <bool>::sse_decode(&mut deserializer);
             let api_hide_used = <bool>::sse_decode(&mut deserializer);
+            let api_large = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, crate::dto::FfiError>((move || {
@@ -981,6 +982,7 @@ fn wire__crate__api__PyxisHandle_convert_vault_impl(
                         api_password,
                         api_to_synced,
                         api_hide_used,
+                        api_large,
                     )?;
                     std::result::Result::Ok(output_ok)
                 })())
@@ -1068,6 +1070,7 @@ fn wire__crate__api__PyxisHandle_create_synced_vault_impl(
             let api_algorithm = <Option<String>>::sse_decode(&mut deserializer);
             let api_strength = <Option<String>>::sse_decode(&mut deserializer);
             let api_hide_used = <bool>::sse_decode(&mut deserializer);
+            let api_large = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, crate::dto::FfiError>((move || {
@@ -1091,6 +1094,7 @@ fn wire__crate__api__PyxisHandle_create_synced_vault_impl(
                         api_algorithm,
                         api_strength,
                         api_hide_used,
+                        api_large,
                     )?;
                     std::result::Result::Ok(output_ok)
                 })())
@@ -7613,10 +7617,12 @@ impl SseDecode for crate::dto::FfiSyncedDetails {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_hideUsed = <bool>::sse_decode(deserializer);
+        let mut var_large = <bool>::sse_decode(deserializer);
         let mut var_totalBytes = <u64>::sse_decode(deserializer);
         let mut var_usedBytes = <u64>::sse_decode(deserializer);
         return crate::dto::FfiSyncedDetails {
             hide_used: var_hideUsed,
+            large: var_large,
             total_bytes: var_totalBytes,
             used_bytes: var_usedBytes,
         };
@@ -10369,6 +10375,7 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FfiSyncedDetails {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.hide_used.into_into_dart().into_dart(),
+            self.large.into_into_dart().into_dart(),
             self.total_bytes.into_into_dart().into_dart(),
             self.used_bytes.into_into_dart().into_dart(),
         ]
@@ -11585,6 +11592,7 @@ impl SseEncode for crate::dto::FfiSyncedDetails {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <bool>::sse_encode(self.hide_used, serializer);
+        <bool>::sse_encode(self.large, serializer);
         <u64>::sse_encode(self.total_bytes, serializer);
         <u64>::sse_encode(self.used_bytes, serializer);
     }

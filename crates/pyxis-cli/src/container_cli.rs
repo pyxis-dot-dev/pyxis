@@ -11,8 +11,8 @@ use super::{
 };
 use pyxis_core::container::{
     self, CheckReport, Container, ContainerChanges, ContainerConflictKind, ContainerError,
-    DEFAULT_PAGE_SIZE, EntryKind, GrowthPlan, MAX_PACK_PAGE_SIZE, SalvageOptions, SalvageReport,
-    SuperblockHealth, SyncState, format_byte_size,
+    DEFAULT_PAGE_SIZE, EntryKind, GrowthPlan, MAX_PACK_PAGE_SIZE, PACK_PAGE_SIZE, SalvageOptions,
+    SalvageReport, SuperblockHealth, SyncState, format_byte_size,
 };
 use pyxis_core::kdf::Strength;
 use pyxis_core::ops;
@@ -208,6 +208,16 @@ fn describe_layout(layout: Layout) -> &'static str {
     }
 }
 
+/// The most that fits into a vault for a synced folder, if its page size is
+/// one of the two that Pyxis uses.
+fn print_limit(page_size: u32) {
+    match page_size {
+        PACK_PAGE_SIZE => println!("Limit:      1 TiB"),
+        MAX_PACK_PAGE_SIZE => println!("Limit:      4 TiB"),
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_container(
     pw: &mut Passwords,
@@ -227,7 +237,7 @@ pub(crate) fn create_container(
     }
     let page_size = page_size.unwrap_or(match layout {
         Layout::SingleFile => DEFAULT_PAGE_SIZE,
-        Layout::Packs { .. } => MAX_PACK_PAGE_SIZE,
+        Layout::Packs { .. } => PACK_PAGE_SIZE,
     });
     match layout {
         Layout::SingleFile => eprintln!(
@@ -274,7 +284,10 @@ is visible without a password, so a grow reveals that capacity went up by a step
             "Capacity:   {} (visible without a password; grows later in fixed size steps if you confirm)",
             describe_capacity(page_size, pages)
         ),
-        Layout::Packs { .. } => println!("Layout:     {}", describe_layout(layout)),
+        Layout::Packs { .. } => {
+            println!("Layout:     {}", describe_layout(layout));
+            print_limit(page_size);
+        }
     }
     println!(
         "Strength:   {} ({}); unlocking takes about {:.1} s on this computer",
@@ -332,6 +345,7 @@ pub(crate) fn show_info(
     match params.layout {
         Layout::SingleFile => print_reserved(dir, params.page_size),
         Layout::Packs { .. } => {
+            print_limit(params.page_size);
             let files = container::pack_files(dir)?;
             println!(
                 "On disk:    {} bytes in {} files (visible without a password)",
@@ -1217,7 +1231,13 @@ pub(crate) fn recover(
     Ok(())
 }
 
-pub(crate) fn convert(pw: &mut Passwords, dir: &Path, dest: &Path, layout: Layout) -> CliResult {
+pub(crate) fn convert(
+    pw: &mut Passwords,
+    dir: &Path,
+    dest: &Path,
+    layout: Layout,
+    large: bool,
+) -> CliResult {
     // The password unlocks the vault and locks the new one.
     let (lock, header) = store::open_exclusive(dir)?;
     if header.container().layout == Layout::SingleFile && layout == Layout::SingleFile {
@@ -1244,6 +1264,7 @@ pub(crate) fn convert(pw: &mut Passwords, dir: &Path, dest: &Path, layout: Layou
         password.as_bytes(),
         digest,
         layout,
+        large.then_some(MAX_PACK_PAGE_SIZE),
         &mut |done, total| {
             bar.set_length(u64::from(total.max(1)));
             bar.set_position(u64::from(done));
@@ -1263,6 +1284,9 @@ pub(crate) fn convert(pw: &mut Passwords, dir: &Path, dest: &Path, layout: Layou
         dest.display()
     );
     println!("Layout:     {}", describe_layout(layout));
+    if layout != Layout::SingleFile {
+        print_limit(store::read_header(dest)?.container().page_size);
+    }
     println!(
         "It opens with the same password{} and has a new master key. {} was not changed: check the new vault before you delete the old one.",
         if digest.is_some() { " and keyfile" } else { "" },

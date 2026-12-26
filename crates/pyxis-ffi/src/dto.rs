@@ -929,6 +929,8 @@ pub struct FfiVaultDetails {
 pub struct FfiSyncedDetails {
     /// It is padded, so its size does not say how much is in it.
     pub hide_used: bool,
+    /// It can have 4 TiB instead of 1.
+    pub large: bool,
     /// The size of all files in the folder, which others can see.
     pub total_bytes: u64,
     pub used_bytes: u64,
@@ -938,6 +940,7 @@ impl From<SyncedDetails> for FfiSyncedDetails {
     fn from(v: SyncedDetails) -> Self {
         Self {
             hide_used: v.hide_used,
+            large: v.large,
             total_bytes: v.total_bytes,
             used_bytes: v.used_bytes,
         }

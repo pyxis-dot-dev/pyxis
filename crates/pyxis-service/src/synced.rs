@@ -9,7 +9,7 @@
 
 use crate::errors::AppError;
 use crate::{AppService, Session};
-use pyxis_core::container::{self, Container, MAX_PACK_PAGE_SIZE, SyncState};
+use pyxis_core::container::{self, Container, MAX_PACK_PAGE_SIZE, PACK_PAGE_SIZE, SyncState};
 use pyxis_core::problem::Problem;
 use pyxis_core::store::{self, VaultLock};
 use pyxis_core::vault::{self, EntryId, Header, Layout};
@@ -23,12 +23,23 @@ pub(crate) fn is_synced(header: &Header) -> bool {
     matches!(header.container().layout, vault::Layout::Packs { .. })
 }
 
+/// The page size of a new vault for a synced folder.
+fn page_size(large: bool) -> u32 {
+    if large {
+        MAX_PACK_PAGE_SIZE
+    } else {
+        PACK_PAGE_SIZE
+    }
+}
+
 /// Figures about an open vault for a synced folder.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncedDetails {
     /// It is padded, so its size does not say how much is in it.
     pub hide_used: bool,
+    /// It can have 4 TiB instead of 1.
+    pub large: bool,
     /// The size of all files in the folder, which others can see.
     pub total_bytes: u64,
     pub used_bytes: u64,
@@ -98,15 +109,20 @@ impl Session {
     /// `None` for a vault with a single file.
     pub fn synced_details(&self) -> Result<Option<SyncedDetails>, AppError> {
         let of_vault = self.with_container(|c| match c.params().layout {
-            Layout::Packs { hide_used } => Some((hide_used, c.used_bytes())),
+            Layout::Packs { hide_used } => Some((
+                hide_used,
+                c.page_size() == MAX_PACK_PAGE_SIZE,
+                c.used_bytes(),
+            )),
             Layout::SingleFile => None,
         });
-        let Some((hide_used, used_bytes)) = of_vault.flatten() else {
+        let Some((hide_used, large, used_bytes)) = of_vault.flatten() else {
             return Ok(None);
         };
         let files = container::pack_files(&self.dir).map_err(AppError::of)?;
         Ok(Some(SyncedDetails {
             hide_used,
+            large,
             total_bytes: files.iter().map(|f| f.bytes).sum(),
             used_bytes,
         }))
@@ -132,13 +148,15 @@ impl Session {
 impl AppService {
     /// Turns the picked empty folder into a new vault for a folder that is
     /// synced, and unlocks it. With `hide_used` its size does not say how
-    /// much is in it.
+    /// much is in it. With `large` it can have 4 TiB instead of 1, and every
+    /// save writes at least 4 MiB instead of 1.
     pub fn create_synced_vault(
         &self,
         password: Zeroizing<String>,
         algorithm: Option<String>,
         strength: Option<String>,
         hide_used: bool,
+        large: bool,
     ) -> Result<(), AppError> {
         self.check_synced_allowed()?;
         self.create_vault_with(password, algorithm, strength, |new, should_stop| {
@@ -148,7 +166,7 @@ impl AppService {
                 new.keyfile_digest,
                 new.algorithm,
                 new.kdf,
-                MAX_PACK_PAGE_SIZE,
+                page_size(large),
                 hide_used,
                 should_stop,
             )
@@ -158,7 +176,8 @@ impl AppService {
     /// Copies everything in the open vault into a new one at `dest` with this
     /// layout. The open vault is not changed. The new one opens with the same
     /// `password` and keyfile, but has a new master key and no recovery key.
-    /// That is also how a vault for a synced folder gets a new master key.
+    /// That is also how a vault for a synced folder gets a new master key, or
+    /// becomes a `large` one (see [`create_synced_vault`](Self::create_synced_vault)).
     ///
     /// Nothing is made if anything in the vault can't be read, is still being
     /// synced, or was saved by another device and not merged yet.
@@ -167,6 +186,7 @@ impl AppService {
         dest: String,
         password: Zeroizing<String>,
         layout: Layout,
+        large: bool,
     ) -> Result<(), AppError> {
         self.ensure_not_rekeying()?;
         let session = self.current_session().ok_or_else(AppError::locked)?;
@@ -200,6 +220,7 @@ impl AppService {
                 password.as_bytes(),
                 digest,
                 layout,
+                (layout != Layout::SingleFile).then(|| page_size(large)),
                 &mut progress,
                 &stop,
             )
