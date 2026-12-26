@@ -418,6 +418,9 @@ class FakePyxisBackend implements PyxisBackend {
   /// `hideUsed`, `large`.
   final List<(String, String, bool, bool, bool)> convertCalls = [];
 
+  /// [convertVault] is not done before this is.
+  Future<void>? convertAnswer;
+
   @override
   Future<void> createSyncedVault({
     required String password,
@@ -471,6 +474,7 @@ class FakePyxisBackend implements PyxisBackend {
       throw err;
     }
     convertCalls.add((dest, password, toSynced, hideUsed, large));
+    await convertAnswer;
   }
 
   @override

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -237,7 +238,20 @@ void main() {
       find.widgetWithText(TextField, 'Name of the new vault'),
       'Synced',
     );
-    await tap(tester, find.byKey(const Key('convert-run')));
+    final holds = <bool>[];
+    app.autoLock.onHoldChanged = holds.add;
+    final copied = Completer<void>();
+    backend.convertAnswer = copied.future;
+    await tester.tap(find.byKey(const Key('convert-run')));
+    await tester.pump();
+    final note = find.textContaining('Stay in Pyxis');
+    expect(note, findsOneWidget);
+    expect(holds, [true]);
+    copied.complete();
+    await tester.pumpAndSettle();
+    expect(note, findsNothing);
+    expect(holds, [true, false]);
+    expect(find.byKey(const Key('convert-done')), findsOneWidget);
     final (dest, _, toSynced, hideUsed, large) = backend.convertCalls.single;
     expect(dest, contains('Synced'));
     expect(toSynced, isTrue);

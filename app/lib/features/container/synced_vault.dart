@@ -264,6 +264,15 @@ class _ConvertScreenState extends State<ConvertScreen> {
                 );
               },
             ),
+          if (_busy && _isAndroid)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: Text(
+                'Stay in Pyxis until the copy is done. If you leave the app or '
+                'turn the screen off, the vault locks and the copy stops.',
+                style: TextStyle(color: p.warning, fontSize: 13),
+              ),
+            ),
           if (_error != null) ...[
             PyxisErrorBanner(
               error: _error!,

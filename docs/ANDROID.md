@@ -164,6 +164,9 @@ handles this cleanly:
   If the picker is still open when the 5 minutes expire, a timer locks the vault anyway.
 - Once the picker returns, backgrounding locks immediately again.
 - A vault that is still being opened when Pyxis goes to the background does not open.
+- Long work that holds the auto-lock off (`AutoLockController.beginHold`: adding files, exports, merging, copying the vault)
+  also keeps the screen on, since a screen that turns off locks the vault and ends the work. Leaving Pyxis still
+  does that.
 - Shares do not touch the guard: sharing into Pyxis brings it to the foreground.
 - Background locking is triggered by Flutter's `WidgetsBindingObserver.didChangeAppLifecycleState`
   in `app/lib/main.dart` (`AppLifecycleState.paused` → `onAppPaused()` → Rust

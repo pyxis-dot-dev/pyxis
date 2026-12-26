@@ -51,6 +51,11 @@ class MainActivity : FlutterFragmentActivity() {
     channel.setMethodCallHandler { call, result ->
       when (call.method) {
         "getAppFilesDir" -> result.success(filesDir.absolutePath)
+        "keepScreenOn" -> {
+          // Not the window's flag: the video player sets and clears that one.
+          window.decorView.keepScreenOn = call.arguments == true
+          result.success(null)
+        }
         else -> result.notImplemented()
       }
     }
