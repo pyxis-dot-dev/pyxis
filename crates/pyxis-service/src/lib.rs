@@ -1580,10 +1580,15 @@ impl AppService {
                 .picker
                 .ensure_all_files()?
                 .join(relocate::DEFAULT_PLACE),
-            Some("pick") => match self.providers.picker.pick_real_folder()? {
-                Some(dir) => dir,
-                None => return Ok(None),
-            },
+            Some("pick") => {
+                // A vault can be open here (a copy of it, or its recovery): the
+                // picker must not lock it.
+                let _ticket = self.picker.begin();
+                match self.providers.picker.pick_real_folder()? {
+                    Some(dir) => dir,
+                    None => return Ok(None),
+                }
+            }
             Some(_) => return Err("That place isn't one of the choices.".into()),
         };
         #[cfg(not(target_os = "android"))]
