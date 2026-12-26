@@ -303,32 +303,36 @@ fn it_connects_again_after_a_connection_that_hangs() {
     assert_eq!(server.opened(), 2);
 }
 
+fn many_readers(app: App) {
+    let server = Server::new();
+    *guard(&server.app) = app;
+    let fetcher = server.fetcher_with(Duration::from_secs(30));
+    std::thread::scope(|scope| {
+        for reader in 0..8u32 {
+            let fetcher = &fetcher;
+            scope.spawn(move || {
+                for step in 0..60 {
+                    let n = reader * 7 + step * (reader + 1);
+                    let page = page((n % 6 + 1) as u8, n * 5 % PAGES);
+                    check(fetcher, page);
+                }
+            });
+        }
+    });
+    let state = guard(&fetcher.0.state);
+    assert!(state.pages.is_empty() && state.wanted.is_empty());
+    assert!(state.idle.len() <= MAX_IDLE);
+}
+
 #[test]
 fn many_readers_at_once() {
-    for app in [
-        App::Works,
-        #[cfg(unix)]
-        App::Pipes,
-    ] {
-        let server = Server::new();
-        *guard(&server.app) = app;
-        let fetcher = server.fetcher_with(Duration::from_secs(30));
-        std::thread::scope(|scope| {
-            for reader in 0..8u32 {
-                let fetcher = &fetcher;
-                scope.spawn(move || {
-                    for step in 0..60 {
-                        let n = reader * 7 + step * (reader + 1);
-                        let page = page((n % 6 + 1) as u8, n * 5 % PAGES);
-                        check(fetcher, page);
-                    }
-                });
-            }
-        });
-        let state = guard(&fetcher.0.state);
-        assert!(state.pages.is_empty() && state.wanted.is_empty());
-        assert!(state.idle.len() <= MAX_IDLE);
-    }
+    many_readers(App::Works);
+}
+
+#[cfg(unix)]
+#[test]
+fn many_readers_at_once_with_pipes() {
+    many_readers(App::Pipes);
 }
 
 #[test]
