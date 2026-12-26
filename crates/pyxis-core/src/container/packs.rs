@@ -39,6 +39,7 @@ mod save;
 mod source;
 mod states;
 mod table;
+mod target;
 #[cfg(test)]
 pub(crate) mod tests;
 mod tidy;
@@ -52,6 +53,7 @@ pub(super) use table::{
     MAX_PAGES, check_page_use, decode_extents, encode_extents, list_len, max_list_len, table_len,
 };
 pub(crate) use table::{PackInfo, PackState, PackTable};
+pub use target::PackTarget;
 
 /// The random name of a pack, and the instance of all its pages.
 pub(crate) type PackId = [u8; 16];
@@ -84,6 +86,8 @@ pub(crate) struct Packs {
     /// Where the packs are, if they are not in that folder. The vault can't be
     /// changed then.
     source: Option<Arc<dyn PackSource>>,
+    /// Where new packs go, if not to that folder.
+    target: Option<Arc<dyn PackTarget>>,
     /// The packs that were read last, the latest at the end.
     handles: Mutex<Vec<(PackId, Arc<File>)>>,
     /// What the change that is being made has written.
@@ -145,6 +149,7 @@ impl Packs {
         Box::new(Packs {
             dir: dir.to_path_buf(),
             source: None,
+            target: None,
             handles: Mutex::new(Vec::new()),
             draft: Draft::default(),
             streams: BTreeMap::new(),
@@ -367,7 +372,7 @@ impl Packs {
             Some(&pack.id),
             &mut pack.bytes[start..],
         )?;
-        self.write_pack(pack.id, pages, &pack.bytes)
+        self.write_pack(pack.id, pages, pack.bytes)
     }
 
     fn write_padding(
@@ -379,13 +384,16 @@ impl Packs {
     ) -> Result<(), ContainerError> {
         let mut bytes = vec![0; pages as usize * params.page_size as usize];
         seal_dummy_pages(key, params, 0, Some(&id), &mut bytes)?;
-        self.write_pack(id, pages, &bytes)
+        self.write_pack(id, pages, bytes)
     }
 
-    fn write_pack(&mut self, id: PackId, pages: u32, bytes: &[u8]) -> Result<(), ContainerError> {
+    fn write_pack(&mut self, id: PackId, pages: u32, bytes: Vec<u8>) -> Result<(), ContainerError> {
         // Listed first: if writing fails half way, what is there is removed.
         self.draft.written.push((id, pages));
-        self.write_new(PACKS_DIR, &file_name(&id, PACK_ENDING), bytes)
+        match &self.target {
+            Some(target) => target.write(id, bytes),
+            None => self.write_new(PACKS_DIR, &file_name(&id, PACK_ENDING), &bytes),
+        }
     }
 
     fn write_new(&self, folder: &str, name: &str, bytes: &[u8]) -> Result<(), ContainerError> {

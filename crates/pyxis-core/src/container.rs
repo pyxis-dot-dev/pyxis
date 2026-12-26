@@ -79,8 +79,8 @@ pub use merge::{
 pub use mutate::{ContainerChanges, ContainerOutcome};
 pub use packs::{
     Ahead, CleanupPlan, Expired, MAX_PACK_PAGE_SIZE, OtherState, PACK_PAGE_SIZE, PACKS_DIR,
-    PackFile, PackPage, PackSource, ROOT_LEN, ROOTS_DIR, SourceError, SyncState, is_root_name,
-    pack_files, pack_id, pack_name,
+    PackFile, PackPage, PackSource, PackTarget, ROOT_LEN, ROOTS_DIR, SourceError, SyncState,
+    is_root_name, pack_files, pack_id, pack_name,
 };
 pub use plan::{
     ContainerConflict, ContainerConflictKind, ContainerSource, Planned, available_name,

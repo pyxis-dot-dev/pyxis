@@ -288,6 +288,9 @@ impl Container {
                 new_padding = u64::from(padded).saturating_sub(used + padding);
             }
         }
+        if !packs.is_for_folder() {
+            return Ok(());
+        }
         let bytes = (new + new_padding) * u64::from(UNIT) * u64::from(self.params.page_size);
         check_disk_space(&self.dir, bytes)
     }

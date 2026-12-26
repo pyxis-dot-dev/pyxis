@@ -20,7 +20,8 @@
 
 use super::merge::take_in;
 use super::packs::{
-    MAX_PAGES_TO_FILL, PACK_PAGE_SIZE, Packs, RootId, State, SyncState, read_states, too_large,
+    MAX_PAGES_TO_FILL, MIN_PACK_PAGES, PACK_PAGE_SIZE, PackTarget, Packs, RootId, State, SyncState,
+    read_states, too_large,
 };
 use super::{
     CONTAINER_FILE, Container, ContainerError, ContainerParams, DEFAULT_PAGE_SIZE, Disk, EntryKind,
@@ -37,6 +38,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// One superblock slot as a check found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,7 +180,7 @@ pub fn salvage(
 ) -> Result<SalvageReport, ContainerError> {
     finish_pending_rekey(dir, lock)?;
     let mut inspector = Inspector::open(dir, key, lock)?;
-    inspector.salvage(dest, password, None, options, progress, should_stop)
+    inspector.salvage(dest, None, password, None, options, progress, should_stop)
 }
 
 /// Copy every fully authenticated entry from `source` into an **existing,
@@ -256,7 +258,7 @@ impl Container {
         should_stop: &dyn Fn() -> bool,
     ) -> Result<SalvageReport, ContainerError> {
         let mut inspector = Inspector::from_open(self)?;
-        inspector.salvage(dest, password, None, options, progress, should_stop)
+        inspector.salvage(dest, None, password, None, options, progress, should_stop)
     }
 
     /// Makes a vault with another layout at `dest`, with everything that is in
@@ -278,6 +280,78 @@ impl Container {
         progress: &mut dyn FnMut(u32, u32),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<SalvageReport, ContainerError> {
+        self.convert_inner(
+            dest,
+            None,
+            password,
+            keyfile_digest,
+            layout,
+            page_size,
+            progress,
+            should_stop,
+        )
+    }
+
+    /// [`convert`](Self::convert) into a pack vault that is to be somewhere
+    /// else. All its packs go to `target`, and are stored there when this
+    /// returns. Everything else of it is in the new folder `dir` then:
+    /// `vault.pxh` and a root. Whoever brings them there has to do that last,
+    /// `vault.pxh` after everything else. If this fails, `dir` is gone, but
+    /// not what `target` got.
+    #[allow(clippy::too_many_arguments)]
+    pub fn convert_to(
+        &mut self,
+        dir: &Path,
+        target: Arc<dyn PackTarget>,
+        password: &[u8],
+        keyfile_digest: Option<&[u8; 32]>,
+        layout: Layout,
+        page_size: Option<u32>,
+        progress: &mut dyn FnMut(u32, u32),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<SalvageReport, ContainerError> {
+        self.convert_inner(
+            dir,
+            Some(target),
+            password,
+            keyfile_digest,
+            layout,
+            page_size,
+            progress,
+            should_stop,
+        )
+    }
+
+    /// About how many bytes the packs have that [`convert`](Self::convert)
+    /// makes.
+    pub fn converted_len(&self, hide_used: bool, page_size: u32) -> Result<u64, ContainerError> {
+        let room = data_room(page_size) as u32;
+        let mut pages = 1;
+        for entry in &self.index.entries {
+            for len in [entry.size, u64::from(entry.thumb_size)] {
+                pages += u64::from(pages_for_bytes(room, len)?);
+            }
+        }
+        let units = pages.div_ceil(u64::from(MIN_PACK_PAGES));
+        let units = match u32::try_from(units) {
+            Ok(units) if hide_used => u64::from(super::capacity_pages_at_least(units)?),
+            _ => units,
+        };
+        Ok(units * u64::from(MIN_PACK_PAGES) * u64::from(page_size))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn convert_inner(
+        &mut self,
+        dest: &Path,
+        target: Option<Arc<dyn PackTarget>>,
+        password: &[u8],
+        keyfile_digest: Option<&[u8; 32]>,
+        layout: Layout,
+        page_size: Option<u32>,
+        progress: &mut dyn FnMut(u32, u32),
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<SalvageReport, ContainerError> {
         let options = SalvageOptions {
             layout: Some(layout),
             page_size,
@@ -287,6 +361,7 @@ impl Container {
         let mut inspector = Inspector::from_open(self)?;
         inspector.salvage(
             dest,
+            target,
             password,
             keyfile_digest,
             options,
@@ -957,6 +1032,7 @@ impl Inspector {
     fn salvage(
         &mut self,
         dest: &Path,
+        target: Option<Arc<dyn PackTarget>>,
         password: &[u8],
         keyfile_digest: Option<&[u8; 32]>,
         options: SalvageOptions,
@@ -987,18 +1063,24 @@ impl Inspector {
             create_progress,
             should_stop,
         )?;
-        unfinished.container.set_auto_grow(true);
+        let new_c = &mut unfinished.container;
+        new_c.set_auto_grow(true);
 
-        let copied = self.copy_plan(
-            &live,
-            &plan,
-            &mut unfinished.container,
-            &unfinished.lock,
-            &mut report,
-            options,
-            progress,
-            should_stop,
-        );
+        let copied = target
+            .map_or(Ok(()), |target| new_c.write_packs_to(target))
+            .and_then(|()| {
+                self.copy_plan(
+                    &live,
+                    &plan,
+                    new_c,
+                    &unfinished.lock,
+                    &mut report,
+                    options,
+                    progress,
+                    should_stop,
+                )
+            })
+            .and_then(|()| new_c.finish_target(should_stop));
         let copied = match copied {
             Ok(()) if should_stop() => Err(ContainerError::Cancelled),
             copied => copied,
