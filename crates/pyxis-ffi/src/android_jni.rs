@@ -8,9 +8,11 @@
 //!   Android's `ParcelFileDescriptor` directly into Rust `std::fs::File`, so
 //!   file plaintext NEVER passes through Kotlin or Dart byte arrays.
 
-use jni::JNIEnv;
-use jni::JavaVM;
-use jni::objects::{GlobalRef, JObject, JString, JValue};
+use jni::errors::LogErrorAndDefault;
+use jni::objects::{JObject, JString, JValue};
+use jni::refs::Global;
+use jni::strings::JNIStr;
+use jni::{Env, EnvUnowned, JavaVM, jni_sig, jni_str};
 use pyxis_core::problem::Problem;
 use pyxis_core::quick::KeyLevel;
 use pyxis_service::errors::AppError;
@@ -26,83 +28,77 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 struct HostSlot {
     vm: JavaVM,
-    host: GlobalRef,
+    host: Global<JObject<'static>>,
 }
 
-static ANDROID_HOST: OnceLock<Mutex<Option<HostSlot>>> = OnceLock::new();
+static ANDROID_HOST: OnceLock<Mutex<Option<Arc<HostSlot>>>> = OnceLock::new();
 
-fn slot() -> &'static Mutex<Option<HostSlot>> {
+fn slot() -> &'static Mutex<Option<Arc<HostSlot>>> {
     ANDROID_HOST.get_or_init(|| Mutex::new(None))
 }
 
 /// Called once from Kotlin `PyxisBridge.registerHost(host)` during
 /// `MainActivity.configureFlutterEngine`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_pyxis_app_PyxisBridge_nativeRegisterHost(
-    env: JNIEnv,
-    _class: JObject,
-    host: JObject,
+pub extern "system" fn Java_dev_pyxis_app_PyxisBridge_nativeRegisterHost<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JObject<'local>,
+    host: JObject<'local>,
 ) {
-    let Ok(vm) = env.get_java_vm() else {
-        return;
-    };
-    let Ok(global) = env.new_global_ref(host) else {
-        return;
-    };
-    let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(HostSlot { vm, host: global });
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let registered = Arc::new(HostSlot {
+            vm: env.get_java_vm()?,
+            host: env.new_global_ref(host)?,
+        });
+        *slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(registered);
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>();
 }
 
-fn call_host_string(method: &str, command: &str, args_json: &str) -> Result<String, AppError> {
-    let (vm, host) = {
-        let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.as_ref() else {
-            return Err(AppError::with(
-                Problem::Other,
-                "Pyxis's Android part isn't loaded.",
-            ));
-        };
-        let vm = entry.vm.get_java_vm_pointer();
-        // SAFETY: `vm` comes from a live `JavaVM` stored in `HostSlot`.
-        let vm = unsafe { JavaVM::from_raw(vm) }
-            .map_err(|_| AppError::with(Problem::Other, "Android didn't answer as expected."))?;
-        (vm, entry.host.clone())
+/// Calls into Kotlin. `None` if that failed; an exception it threw is cleared.
+///
+/// The lock on the slot is released first: a call can wait for the user.
+fn with_host<T>(
+    call: impl FnOnce(&mut Env<'_>, &JObject<'static>) -> jni::errors::Result<T>,
+) -> Result<Option<T>, AppError> {
+    let registered = slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(registered) = registered else {
+        return Err(AppError::with(
+            Problem::Other,
+            "Pyxis's Android part isn't loaded.",
+        ));
     };
-    let mut env = vm
-        .attach_current_thread()
-        .map_err(|_| AppError::with(Problem::Other, "Android didn't answer as expected."))?;
-    let j_cmd = env
-        .new_string(command)
-        .map_err(|_| AppError::with(Problem::Other, "Android didn't answer as expected."))?;
-    let j_args = env
-        .new_string(args_json)
-        .map_err(|_| AppError::with(Problem::Other, "Android didn't answer as expected."))?;
-    let result = env
-        .call_method(
-            host.as_obj(),
-            method,
-            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            &[JValue::Object(&j_cmd), JValue::Object(&j_args)],
-        )
-        .and_then(|v| v.l())
-        .map_err(|_| {
-            let _ = env.exception_clear();
-            AppError::with(Problem::Other, "Android didn't answer as expected.")
-        })?;
-    if result.is_null() {
-        return Ok("{}".into());
-    }
-    let j_str = JString::from(result);
-    let rust_str: String = env
-        .get_string(&j_str)
-        .map_err(|_| AppError::with(Problem::Other, "Android didn't answer as expected."))?
-        .into();
-    Ok(rust_str)
+    // The error can name a `content://` document, so it goes no further.
+    Ok(registered
+        .vm
+        .attach_current_thread(|env| call(env, &registered.host))
+        .ok())
+}
+
+fn call_host_string(method: &JNIStr, command: &str, args_json: &str) -> Result<String, AppError> {
+    with_host(|env, host| {
+        let j_cmd = env.new_string(command)?;
+        let j_args = env.new_string(args_json)?;
+        let result = env
+            .call_method(
+                host,
+                method,
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(&j_cmd), JValue::Object(&j_args)],
+            )?
+            .into_object()?;
+        if result.is_null() {
+            return Ok("{}".into());
+        }
+        env.cast_local::<JString>(result)?.try_to_string(env)
+    })?
+    .ok_or_else(|| AppError::with(Problem::Other, "Android didn't answer as expected."))
 }
 
 fn open_content_fd(uri: &str, mode: &str) -> Result<File, AppError> {
@@ -112,50 +108,23 @@ fn open_content_fd(uri: &str, mode: &str) -> Result<File, AppError> {
             "This isn't a file Android provided.",
         ));
     }
-    let (vm, host) = {
-        let guard = slot().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.as_ref() else {
-            return Err(AppError::with(
-                Problem::Other,
-                "Pyxis's Android part isn't loaded.",
-            ));
-        };
-        let vm = entry.vm.get_java_vm_pointer();
-        // SAFETY: `vm` comes from a live `JavaVM` stored in `HostSlot`.
-        let vm = unsafe { JavaVM::from_raw(vm) }
-            .map_err(|_| AppError::with(Problem::Other, "Android didn't answer as expected."))?;
-        (vm, entry.host.clone())
-    };
-    let mut env = vm
-        .attach_current_thread()
-        .map_err(|_| AppError::with(Problem::Other, "Android didn't answer as expected."))?;
-    let j_uri = env
-        .new_string(uri)
-        .map_err(|_| AppError::with(Problem::Other, "Android didn't answer as expected."))?;
-    let j_mode = env
-        .new_string(mode)
-        .map_err(|_| AppError::with(Problem::Other, "Android didn't answer as expected."))?;
-    let fd = env
-        .call_method(
-            host.as_obj(),
-            "openContentFd",
-            "(Ljava/lang/String;Ljava/lang/String;)I",
+    let fd = with_host(|env, host| {
+        let j_uri = env.new_string(uri)?;
+        let j_mode = env.new_string(mode)?;
+        env.call_method(
+            host,
+            jni_str!("openContentFd"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)I"),
             &[JValue::Object(&j_uri), JValue::Object(&j_mode)],
-        )
-        .and_then(|v| v.i())
-        .map_err(|_| {
-            let _ = env.exception_clear();
-            AppError::with(
-                Problem::PermissionDenied,
-                "Android couldn't open this file.",
-            )
-        })?;
-    if fd < 0 {
+        )?
+        .into_int()
+    })?;
+    let Some(fd) = fd.filter(|fd| *fd >= 0) else {
         return Err(AppError::with(
             Problem::PermissionDenied,
             "Android couldn't open this file.",
         ));
-    }
+    };
     // SAFETY: Kotlin called `ParcelFileDescriptor.detachFd()`, transferring
     // sole ownership of `fd` to Rust.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -167,7 +136,7 @@ fn call_plugin<T: for<'de> Deserialize<'de>>(
     payload: impl Serialize,
 ) -> Result<T, AppError> {
     let args_json = serde_json::to_string(&payload).map_err(AppError::of)?;
-    let reply_json = call_host_string("callPlugin", command, &args_json)?;
+    let reply_json = call_host_string(jni_str!("callPlugin"), command, &args_json)?;
     serde_json::from_str(&reply_json).map_err(|e| {
         let mut error = AppError::with(Problem::Other, "Android didn't answer as expected.");
         error.detail = platform::scrub_content_uris(&e.to_string());
@@ -533,7 +502,7 @@ fn fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
 impl AndroidKeystore {
     fn call(&self, command: &str, args: &QuickArgs<'_>) -> Result<QuickReply, AppError> {
         let json = Zeroizing::new(serde_json::to_string(args).map_err(AppError::of)?);
-        let reply = Zeroizing::new(call_host_string("callQuick", command, &json)?);
+        let reply = Zeroizing::new(call_host_string(jni_str!("callQuick"), command, &json)?);
         serde_json::from_str(&reply).map_err(|_| {
             AppError::with(
                 Problem::QuickUnlockUnavailable,
@@ -717,7 +686,11 @@ pub(crate) struct AndroidRemoteCreds;
 impl AndroidRemoteCreds {
     fn call(&self, command: &str, args: &RemoteCredArgs<'_>) -> Result<RemoteCredReply, AppError> {
         let payload = Zeroizing::new(serde_json::to_string(args).map_err(AppError::of)?);
-        let raw = Zeroizing::new(call_host_string("callRemoteCreds", command, &payload)?);
+        let raw = Zeroizing::new(call_host_string(
+            jni_str!("callRemoteCreds"),
+            command,
+            &payload,
+        )?);
         serde_json::from_str::<RemoteCredReply>(&raw).map_err(AppError::of)
     }
 }
