@@ -684,19 +684,26 @@ class PyxisAppController extends ChangeNotifier {
   }
 
   /// Opens a direct remote vault profile (Android TV) by syncing its mirror
-  /// and moving to the unlock screen.
+  /// and moving to the unlock screen. False if that failed: see [error].
   Future<bool> selectDirectRemoteVault(
     String profileId, {
     String? serverCredential,
-  }) async {
+  }) => _selectOnTv(
+    () => backend.directRemoteSelect(
+      profileId: profileId,
+      serverCredential: serverCredential,
+    ),
+  );
+
+  /// The same for a vault on a USB drive.
+  Future<bool> selectUsbVault(String path) =>
+      _selectOnTv(() => backend.selectFolderPath(path));
+
+  Future<bool> _selectOnTv(Future<FfiFolderInfo> Function() select) async {
     clearError();
     _setBusy(true);
     try {
-      final info = await backend.directRemoteSelect(
-        profileId: profileId,
-        serverCredential: serverCredential,
-      );
-      await _openFolderInfo(info);
+      await _openFolderInfo(await select());
       return true;
     } catch (e) {
       _setErrorUnlessCancelled(e);

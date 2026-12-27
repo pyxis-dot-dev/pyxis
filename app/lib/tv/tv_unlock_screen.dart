@@ -126,33 +126,6 @@ class _TvUnlockScreenState extends State<TvUnlockScreen> {
     }
   }
 
-  PyxisUiError? _enrichError(PyxisUiError? raw) {
-    if (raw == null) return null;
-    if (raw.code == 'not-enough-memory') {
-      return PyxisUiError(
-        code: raw.code,
-        message: raw.message,
-        hint:
-            'This Android TV device does not have enough free memory for this '
-            'vault\'s Argon2 memory setting. Close other TV apps or change the '
-            'vault password on a desktop using the Balanced (64 MiB) preset.',
-        detail: raw.detail,
-      );
-    }
-    final lowerMsg = '${raw.message} ${raw.detail}'.toLowerCase();
-    if (lowerMsg.contains('unreachable')) {
-      return PyxisUiError(
-        code: raw.code,
-        message: raw.message,
-        hint:
-            'Could not reach the remote server. Check your TV\'s network '
-            'connection and confirm the server is online, then try again.',
-        detail: raw.detail,
-      );
-    }
-    return raw;
-  }
-
   @override
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
@@ -160,7 +133,7 @@ class _TvUnlockScreenState extends State<TvUnlockScreen> {
       listenable: widget.app,
       builder: (context, _) {
         final app = widget.app;
-        final activeError = _enrichError(_localError ?? app.error);
+        final activeError = tvError(_localError ?? app.error);
         final progress = app.progress;
 
         return Focus(

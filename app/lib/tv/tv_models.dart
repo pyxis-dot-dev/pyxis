@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
 
 /// Generates a 32-lowercase-hex direct remote profile ID matching Rust's
 /// `is_valid_profile_id` requirement.
@@ -366,6 +367,27 @@ class TvVaultSource {
 
   bool get requiresServerCredential =>
       remote?.credentialMode == TvCredentialMode.askEveryTime;
+}
+
+/// The same error, with a hint that fits a TV.
+PyxisUiError? tvError(PyxisUiError? raw) {
+  final hint = switch (raw?.code) {
+    'not-enough-memory' =>
+      'This Android TV device does not have enough free memory for this '
+          'vault\'s Argon2 memory setting. Close other TV apps or change the '
+          'vault password on a desktop using the Balanced (64 MiB) preset.',
+    'unreachable' =>
+      'Check your TV\'s network connection and confirm the server is online, '
+          'then try again.',
+    _ => null,
+  };
+  if (raw == null || hint == null) return raw;
+  return PyxisUiError(
+    code: raw.code,
+    message: raw.message,
+    hint: hint,
+    detail: raw.detail,
+  );
 }
 
 /// Validates the host/endpoint field for [protocol].

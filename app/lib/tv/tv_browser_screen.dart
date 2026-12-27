@@ -742,6 +742,7 @@ class _TvMediaGridCard extends StatelessWidget {
     if (item.isFolder) {
       return TvFocusableCard(
         autofocus: autofocus,
+        padding: const EdgeInsets.all(10),
         semanticLabel: 'Folder ${item.name}',
         onActivate: onActivate,
         child: Column(

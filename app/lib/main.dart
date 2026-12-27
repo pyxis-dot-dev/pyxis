@@ -157,8 +157,10 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
           );
           return ok ? _app.pendingFolder : null;
         },
-        onOpenUsbVault: (vault) =>
-            widget.backend.selectFolderPath(vault.vaultPath),
+        onOpenUsbVault: (vault) async =>
+            await _app.selectUsbVault(vault.vaultPath)
+            ? _app.pendingFolder
+            : null,
         onRefreshUsb: () async {
           final found = await PyxisAndroidChannel.listUsbVaults();
           return [

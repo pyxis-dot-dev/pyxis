@@ -75,6 +75,7 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
   }
 
   Future<void> _selectRemote(TvRemoteProfile profile) async {
+    if (widget.app.busy) return;
     _sources.setActiveSource(TvVaultSource.remote(profile));
     if (profile.credentialMode == TvCredentialMode.savedKeystore &&
         _sources.onOpenRemoteVault != null) {
@@ -104,13 +105,12 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
   }
 
   Future<void> _selectUsb(TvUsbVault vault) async {
+    if (widget.app.busy) return;
     _sources.setActiveSource(TvVaultSource.usb(vault));
     if (_sources.onOpenUsbVault != null) {
       final info = await _sources.onOpenUsbVault!(vault);
-      if (info != null) {
-        await widget.app.openResolvedFolder(info);
-        return;
-      }
+      if (info != null) await widget.app.openResolvedFolder(info);
+      return;
     }
     await widget.app.openKnownVault(vault.vaultPath);
   }
@@ -232,6 +232,11 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
             return TvSourcesScreen(
               sources: _sources,
               statusBanner: widget.app.statusBanner,
+              opening: widget.app.busy
+                  ? _sources.activeSource?.displayName
+                  : null,
+              onCancelOpening: widget.app.cancelOperation,
+              error: tvError(widget.app.error),
               onSelectRemote: (profile) => unawaited(_selectRemote(profile)),
               onSelectUsb: (vault) => unawaited(_selectUsb(vault)),
               onOpenSettings: _openSettings,
