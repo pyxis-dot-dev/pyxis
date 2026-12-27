@@ -411,7 +411,7 @@ fn delete_profile_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(feature = "remote-direct")]
 impl AppService {
     pub(super) fn direct_profile_of(&self, dir: &Path) -> Option<DirectProfile> {
-        if self.pyxis_os || dir.parent() != self.remote_root().ok().as_deref() {
+        if self.device.pyxis_os || dir.parent() != self.remote_root().ok().as_deref() {
             return None;
         }
         profile_of(dir)
@@ -539,7 +539,7 @@ impl AppService {
 
     /// Lists all saved direct remote vault profiles.
     pub fn direct_remote_list(&self) -> Result<Vec<DirectProfile>, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
         let root = self.remote_root()?;
@@ -550,7 +550,7 @@ impl AppService {
     /// in RAM (`Zeroizing`) for `profile_id`, and returns ONLY the OpenSSH
     /// public key line (`ssh-ed25519 ... pyxis-tv`) for display.
     pub fn direct_remote_generate_ssh_key(&self, profile_id: &str) -> Result<String, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
         if !is_valid_profile_id(profile_id) {
@@ -574,7 +574,7 @@ impl AppService {
         path: &Path,
         passphrase: Option<Zeroizing<String>>,
     ) -> Result<String, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
         if !is_valid_profile_id(profile_id) {
@@ -638,7 +638,7 @@ impl AppService {
         profile: DirectProfile,
         secret: Option<Zeroizing<String>>,
     ) -> Result<DirectTestResult, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
         let existing_id = is_valid_profile_id(&profile.id);
@@ -705,7 +705,7 @@ impl AppService {
         profile: DirectProfile,
         secret: Option<Zeroizing<String>>,
     ) -> Result<DirectProfile, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
         let profile = validate_and_normalize_profile(profile)?;
@@ -749,7 +749,7 @@ impl AppService {
     /// Permanently deletes a saved direct remote profile, its Keystore key,
     /// `cred.pxrc`, any staged RAM secret, and its local encrypted mirror/cache.
     pub fn direct_remote_delete(&self, profile_id: &str) -> Result<(), AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
         let dir = self.direct_profile_dir(profile_id)?;
@@ -790,7 +790,7 @@ impl AppService {
         mode: DirectCredentialMode,
         secret: Option<Zeroizing<String>>,
     ) -> Result<DirectProfile, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
         let _files = guard(&self.remote.files);
@@ -833,7 +833,7 @@ impl AppService {
         profile_id: &str,
         server_secret: Option<Zeroizing<String>>,
     ) -> Result<FolderInfo, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
         let _operation = self.begin_operation()?;

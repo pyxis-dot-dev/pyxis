@@ -238,8 +238,7 @@ jobs:
         run: cargo clippy --target aarch64-linux-android -p pyxis-ffi --lib -- -D warnings
 
   # The network code of the Android TV app is behind Cargo features, so no
-  # other job compiles it. Most tests in pyxis-service write to a vault, which
-  # this build refuses, so only those that apply to it run.
+  # other job compiles it.
   android-tv:
     name: Android TV Rust (network code)
     runs-on: ubuntu-latest
@@ -296,8 +295,12 @@ jobs:
       - name: cargo clippy with the tests (Linux, warnings are errors)
         run: cargo clippy -p pyxis-service -p pyxis-ffi --features "$TV_FEATURES" --all-targets -- -D warnings
 
-      - name: cargo test (network clients, platform rules, read-only unlock)
-        run: cargo test -p pyxis-service --features "$TV_FEATURES" --lib -- remote::direct platform::tests unlock_readonly
+      # The tests of pyxis-ffi make a vault first, which this build refuses.
+      # Those of each call (Vault Law 20) do not.
+      - name: cargo test (network clients, and what each call does)
+        run: |
+          cargo test -p pyxis-service --features "$TV_FEATURES" --lib
+          cargo test -p pyxis-ffi --features "$TV_FEATURES" --lib calls::
 
       - name: cargo clippy pyxis-ffi library (arm64-v8a)
         run: cargo clippy --target aarch64-linux-android -p pyxis-ffi --lib --features "$TV_FEATURES" -- -D warnings

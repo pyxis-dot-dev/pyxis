@@ -7,7 +7,7 @@
 //! The rules are plain functions of a [`Platform`] value, with no `cfg` in
 //! them, so the Linux test run checks the Android rules too
 //! (`Platform::Android` is just a value there). Only [`Platform::CURRENT`]
-//! depends on what we are compiled for.
+//! and [`ANDROID_TV`] depend on what we are compiled for.
 //!
 //! On a desktop every check here answers "allowed", so the desktop app
 //! behaves exactly as before.
@@ -74,6 +74,8 @@ pub enum Feature {
     /// Android's pickers (src/devicesave.rs). Android only; computers
     /// have Export.
     SaveToDevice,
+    /// Making a vault, or opening one to change it. Not on a TV.
+    SaveVaults,
 }
 
 /// Fixed RAM-only tmpfs scratch directory on pyxisOS (LAW-02.2, LAW-02.3).
@@ -202,13 +204,9 @@ pub const VAULTS_DIR: &str = "vaults";
 /// where vaults stay in the app's private storage.
 pub const ANDROID_ALL_FILES: bool = !cfg!(feature = "play-store");
 
-/// Android TV read-only form-factor build (`--features android-tv`).
+/// Whether this build is the Android TV app (`--features android-tv`), in
+/// which a vault can only be viewed. See [`Device::tv`].
 pub const ANDROID_TV: bool = cfg!(feature = "android-tv");
-
-/// Whether this build is compiled for Android TV (strictly read-only).
-pub const fn is_android_tv() -> bool {
-    ANDROID_TV
-}
 
 impl Platform {
     /// What this build runs on.
@@ -218,27 +216,19 @@ impl Platform {
         Platform::Desktop
     };
 
-    /// May this platform do `feature`?
-    pub const fn allows(self, feature: Feature) -> bool {
-        if ANDROID_TV {
-            return !matches!(
-                feature,
-                Feature::Export
-                    | Feature::SaveToDevice
-                    | Feature::AddFolder
-                    | Feature::DropImport
-                    | Feature::WipeOriginals
-                    | Feature::DeleteOriginals
-                    | Feature::FolderPicker
-            );
-        }
+    /// May this platform do `feature`? Ask [`Device::allows`]: a device can
+    /// allow less.
+    const fn allows(self, feature: Feature) -> bool {
         match self {
             // Everything as before; the plain delete is Android's.
             Platform::Desktop => {
                 !matches!(feature, Feature::DeleteOriginals | Feature::SaveToDevice)
             }
             Platform::Android => match feature {
-                Feature::AddFolder | Feature::DeleteOriginals | Feature::SaveToDevice => true,
+                Feature::AddFolder
+                | Feature::DeleteOriginals
+                | Feature::SaveToDevice
+                | Feature::SaveVaults => true,
                 Feature::FolderPicker
                 | Feature::DropImport
                 | Feature::Export
@@ -247,38 +237,8 @@ impl Platform {
         }
     }
 
-    /// May this platform do `feature`, also honoring pyxisOS restrictions
-    /// (`LAW-03.5`: no plaintext export or Save to device on pyxisOS)?
-    pub const fn allows_with_pyxis_os(self, feature: Feature, pyxis_os: bool) -> bool {
-        if pyxis_os && matches!(feature, Feature::Export | Feature::SaveToDevice) {
-            return false;
-        }
-        self.allows(feature)
-    }
-
-    /// `Ok` if allowed, else the plain-language error the page shows, also
-    /// honoring pyxisOS restrictions (`LAW-03.5`).
-    pub fn check_with_pyxis_os(self, feature: Feature, pyxis_os: bool) -> Result<(), AppError> {
-        if pyxis_os && matches!(feature, Feature::Export | Feature::SaveToDevice) {
-            return Err(AppError::with(
-                Problem::NotOnThisDevice,
-                "Plaintext export is disabled on pyxisOS.",
-            ));
-        }
-        self.check(feature)
-    }
-
-    /// `Ok` if allowed, else the plain-language error the page shows.
-    pub fn check(self, feature: Feature) -> Result<(), AppError> {
-        if self.allows(feature) {
-            return Ok(());
-        }
-        if ANDROID_TV {
-            return Err(AppError::with(
-                Problem::NotOnThisDevice,
-                "Pyxis on Android TV is read-only; this action isn't available on a TV.",
-            ));
-        }
+    /// Why this platform does not do `feature`, in plain language.
+    fn refusal(self, feature: Feature) -> AppError {
         if feature == Feature::DeleteOriginals {
             // Only a computer gets here.
             let mut e = AppError::with(
@@ -288,7 +248,7 @@ impl Platform {
             e.hint = "On a computer, use \"Delete originals after import\" \
                       in Settings."
                 .into();
-            return Err(e);
+            return e;
         }
         if feature == Feature::SaveToDevice {
             // Only a computer gets here.
@@ -297,7 +257,7 @@ impl Platform {
                 "\"Save to device\" is only for Android.",
             );
             e.hint = "On a computer, use Export.".into();
-            return Err(e);
+            return e;
         }
         let message = match feature {
             Feature::FolderPicker => {
@@ -315,21 +275,9 @@ impl Platform {
                 "\"Delete originals after import\" isn't available on Android: overwriting \
                  files on phone storage doesn't reliably erase them."
             }
+            Feature::SaveVaults => "A vault can only be viewed on this device.",
         };
-        Err(AppError::with(Problem::NotOnThisDevice, message))
-    }
-
-    /// Whether "delete the originals" really happens for a request of
-    /// `requested`. Always false on Android, whatever the page asks.
-    pub const fn effective_wipe(self, requested: bool) -> bool {
-        requested && self.allows(Feature::WipeOriginals)
-    }
-
-    /// Whether the plain delete (Android) really happens: the page asked
-    /// for it for this import, the user's setting is on, and the platform
-    /// offers it. Never on a computer, never with the setting off.
-    pub const fn effective_delete(self, requested: bool, setting: bool) -> bool {
-        requested && setting && self.allows(Feature::DeleteOriginals)
+        AppError::with(Problem::NotOnThisDevice, message)
     }
 
     /// May vaults live in any folder? A computer: always. Android: unless
@@ -380,6 +328,77 @@ impl Platform {
             Platform::Desktop => Ok(()),
             Platform::Android => check_android_location(self.vaults_anywhere(), root, dir),
         }
+    }
+}
+
+/// The device Pyxis runs on: its platform, and what allows less than that.
+///
+/// All that depends on the device asks this one, so that a rule of pyxisOS or
+/// of the TV can't be left out in one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Device {
+    pub platform: Platform,
+    /// pyxisOS, which is found out at run time: no plaintext leaves the vault
+    /// (`LAW-03.5`).
+    pub pyxis_os: bool,
+    /// The TV app, a build of its own: a vault can only be viewed.
+    pub tv: bool,
+}
+
+impl Device {
+    pub fn detect() -> Device {
+        Device {
+            platform: Platform::CURRENT,
+            pyxis_os: detect_pyxis_os(),
+            // The tests of this crate say it if they mean a TV, so that they
+            // are the same in both builds. What a real TV app does is tested
+            // in pyxis-ffi, by `calls.rs`.
+            tv: ANDROID_TV && !cfg!(test),
+        }
+    }
+
+    /// May this device do `feature`?
+    pub const fn allows(self, feature: Feature) -> bool {
+        let exports = matches!(feature, Feature::Export | Feature::SaveToDevice);
+        if self.pyxis_os && exports {
+            return false;
+        }
+        // On a TV, none of them.
+        !self.tv && self.platform.allows(feature)
+    }
+
+    /// `Ok` if allowed, else the plain-language error the page shows.
+    pub fn check(self, feature: Feature) -> Result<(), AppError> {
+        if self.allows(feature) {
+            return Ok(());
+        }
+        let exports = matches!(feature, Feature::Export | Feature::SaveToDevice);
+        Err(if self.pyxis_os && exports {
+            AppError::with(
+                Problem::NotOnThisDevice,
+                "Plaintext export is disabled on pyxisOS.",
+            )
+        } else if self.tv {
+            AppError::with(
+                Problem::NotOnThisDevice,
+                "Pyxis on Android TV is read-only; this action isn't available on a TV.",
+            )
+        } else {
+            self.platform.refusal(feature)
+        })
+    }
+
+    /// Whether "delete the originals" really happens for a request of
+    /// `requested`. Always false on Android, whatever the page asks.
+    pub const fn effective_wipe(self, requested: bool) -> bool {
+        requested && self.allows(Feature::WipeOriginals)
+    }
+
+    /// Whether the plain delete (Android) really happens: the page asked
+    /// for it for this import, the user's setting is on, and the platform
+    /// offers it. Never on a computer, never with the setting off.
+    pub const fn effective_delete(self, requested: bool, setting: bool) -> bool {
+        requested && setting && self.allows(Feature::DeleteOriginals)
     }
 }
 
@@ -655,26 +674,23 @@ pub struct PlatformInfo {
 }
 
 impl PlatformInfo {
-    pub fn of(p: Platform) -> PlatformInfo {
-        Self::of_with_pyxis_os(p, false)
-    }
-
-    pub fn of_with_pyxis_os(p: Platform, pyxis_os: bool) -> PlatformInfo {
+    pub fn of(device: Device) -> PlatformInfo {
+        let platform = device.platform;
         PlatformInfo {
-            platform: p,
-            folder_picker: p.allows_with_pyxis_os(Feature::FolderPicker, pyxis_os),
-            add_folder: p.allows_with_pyxis_os(Feature::AddFolder, pyxis_os),
-            drop_import: p.allows_with_pyxis_os(Feature::DropImport, pyxis_os),
-            export: p.allows_with_pyxis_os(Feature::Export, pyxis_os),
-            wipe_originals: p.allows_with_pyxis_os(Feature::WipeOriginals, pyxis_os),
-            delete_originals: p.allows_with_pyxis_os(Feature::DeleteOriginals, pyxis_os),
-            always_lock_in_background: p.always_lock_in_background(),
-            save_to_device: p.allows_with_pyxis_os(Feature::SaveToDevice, pyxis_os),
-            vaults_anywhere: p.vaults_anywhere(),
-            quick_unlock: !pyxis_os
-                && !ANDROID_TV
+            platform,
+            folder_picker: device.allows(Feature::FolderPicker),
+            add_folder: device.allows(Feature::AddFolder),
+            drop_import: device.allows(Feature::DropImport),
+            export: device.allows(Feature::Export),
+            wipe_originals: device.allows(Feature::WipeOriginals),
+            delete_originals: device.allows(Feature::DeleteOriginals),
+            always_lock_in_background: platform.always_lock_in_background(),
+            save_to_device: device.allows(Feature::SaveToDevice),
+            vaults_anywhere: platform.vaults_anywhere(),
+            quick_unlock: !device.pyxis_os
+                && !device.tv
                 && cfg!(target_os = "android")
-                && matches!(p, Platform::Android),
+                && matches!(platform, Platform::Android),
         }
     }
 }
@@ -684,7 +700,8 @@ mod tests {
     use super::*;
 
     /// What a computer has always been able to do.
-    const DESKTOP_FEATURES: [Feature; 5] = [
+    const DESKTOP_FEATURES: [Feature; 6] = [
+        Feature::SaveVaults,
         Feature::FolderPicker,
         Feature::AddFolder,
         Feature::DropImport,
@@ -692,19 +709,18 @@ mod tests {
         Feature::WipeOriginals,
     ];
 
+    /// A computer or a phone, with nothing taken away.
+    fn plain(platform: Platform) -> Device {
+        Device {
+            platform,
+            pyxis_os: false,
+            tv: false,
+        }
+    }
+
     #[test]
     fn the_desktop_allows_everything_as_before() {
-        let d = Platform::Desktop;
-        if ANDROID_TV {
-            for f in DESKTOP_FEATURES {
-                assert!(!d.allows(f) && d.check(f).is_err(), "{f:?}");
-            }
-            assert!(!d.allows(Feature::DeleteOriginals));
-            assert!(!d.allows(Feature::SaveToDevice));
-            assert!(!d.effective_wipe(true));
-            assert!(!d.effective_delete(true, true));
-            return;
-        }
+        let d = plain(Platform::Desktop);
         for f in DESKTOP_FEATURES {
             assert!(d.allows(f) && d.check(f).is_ok(), "{f:?}");
         }
@@ -722,6 +738,7 @@ mod tests {
         let e = d.check(Feature::SaveToDevice).unwrap_err();
         assert_eq!(e.code, "not-on-this-device");
         assert!(e.hint.contains("Export"), "{}", e.hint);
+        let d = d.platform;
         assert!(d.vaults_anywhere());
         assert!(!d.always_lock_in_background() && !d.checks_unlock_memory());
         for s in Strength::ALL {
@@ -738,7 +755,7 @@ mod tests {
 
     #[test]
     fn android_refuses_desktop_only_features_in_plain_words() {
-        let a = Platform::Android;
+        let a = plain(Platform::Android);
         for f in [
             Feature::FolderPicker,
             Feature::DropImport,
@@ -752,10 +769,10 @@ mod tests {
         }
         // The page can ask for a wipe; it never happens.
         assert!(!a.effective_wipe(true) && !a.effective_wipe(false));
-        // Add folder (SAF) and the plain delete are Android phone features,
-        // disabled on Android TV.
-        assert_eq!(a.check(Feature::AddFolder).is_ok(), !ANDROID_TV);
-        assert_eq!(a.check(Feature::DeleteOriginals).is_ok(), !ANDROID_TV);
+        // Add folder (SAF) and the plain delete are Android phone features.
+        assert!(a.check(Feature::AddFolder).is_ok());
+        assert!(a.check(Feature::DeleteOriginals).is_ok());
+        let a = a.platform;
         assert_eq!(a.vaults_anywhere(), ANDROID_ALL_FILES);
         assert!(a.always_lock_in_background());
         assert!(a.checks_unlock_memory());
@@ -982,13 +999,7 @@ mod tests {
 
     #[test]
     fn the_plain_delete_needs_the_platform_the_setting_and_the_request() {
-        let a = Platform::Android;
-        if ANDROID_TV {
-            assert!(a.check(Feature::SaveToDevice).is_err());
-            assert!(!a.effective_delete(true, true));
-            assert!(!a.effective_wipe(true));
-            return;
-        }
+        let a = plain(Platform::Android);
         assert!(a.check(Feature::SaveToDevice).is_ok());
         assert!(a.effective_delete(true, true));
         // Setting off (the default) or not asked for this import: no delete.
@@ -1090,36 +1101,35 @@ mod tests {
 
     #[test]
     fn pyxis_os_disables_export_and_save_to_device() {
-        let d = Platform::Desktop;
-        assert!(!d.allows_with_pyxis_os(Feature::Export, true));
-        assert!(!d.allows_with_pyxis_os(Feature::SaveToDevice, true));
-        let export_err = d.check_with_pyxis_os(Feature::Export, true).unwrap_err();
-        assert_eq!(export_err.code, "not-on-this-device");
-        let save_err = d
-            .check_with_pyxis_os(Feature::SaveToDevice, true)
-            .unwrap_err();
-        assert_eq!(save_err.code, "not-on-this-device");
-        assert!(
-            !save_err.hint.contains("Export"),
-            "pyxisOS must not suggest Export: {}",
-            save_err.hint
-        );
-
-        let info = PlatformInfo::of_with_pyxis_os(d, true);
-        assert!(!info.export);
-        assert!(!info.save_to_device);
-        assert!(!info.quick_unlock);
-
-        // Desktop stays unchanged when pyxis_os is false (unless android-tv).
-        assert_eq!(d.allows_with_pyxis_os(Feature::Export, false), !ANDROID_TV);
-        assert_eq!(PlatformInfo::of_with_pyxis_os(d, false).export, !ANDROID_TV);
+        for platform in [Platform::Desktop, Platform::Android] {
+            let d = Device {
+                pyxis_os: true,
+                ..plain(platform)
+            };
+            for f in [Feature::Export, Feature::SaveToDevice] {
+                let e = d.check(f).unwrap_err();
+                assert_eq!(e.code, "not-on-this-device");
+                assert!(
+                    !e.hint.contains("Export"),
+                    "must not suggest it: {}",
+                    e.hint
+                );
+            }
+            let info = PlatformInfo::of(d);
+            assert!(!info.export && !info.save_to_device && !info.quick_unlock);
+        }
+        assert!(PlatformInfo::of(plain(Platform::Desktop)).export);
     }
 
     #[test]
-    fn android_tv_flag_matches_feature_and_enforces_readonly() {
-        assert_eq!(is_android_tv(), cfg!(feature = "android-tv"));
-        if ANDROID_TV {
-            for p in [Platform::Desktop, Platform::Android] {
+    fn a_tv_allows_nothing_that_changes_or_exports() {
+        for platform in [Platform::Desktop, Platform::Android] {
+            for pyxis_os in [false, true] {
+                let d = Device {
+                    platform,
+                    pyxis_os,
+                    tv: true,
+                };
                 for f in [
                     Feature::Export,
                     Feature::SaveToDevice,
@@ -1128,21 +1138,19 @@ mod tests {
                     Feature::WipeOriginals,
                     Feature::DeleteOriginals,
                     Feature::FolderPicker,
+                    Feature::SaveVaults,
                 ] {
-                    assert!(!p.allows(f), "{p:?} {f:?}");
-                    assert!(!p.allows_with_pyxis_os(f, false), "{p:?} {f:?}");
-                    assert!(!p.allows_with_pyxis_os(f, true), "{p:?} {f:?}");
-                    assert_eq!(p.check(f).unwrap_err().code, "not-on-this-device");
+                    assert_eq!(
+                        d.check(f).unwrap_err().code,
+                        "not-on-this-device",
+                        "{d:?} {f:?}"
+                    );
                 }
-                let info = PlatformInfo::of(p);
-                assert!(!info.export);
-                assert!(!info.save_to_device);
-                assert!(!info.add_folder);
-                assert!(!info.drop_import);
-                assert!(!info.wipe_originals);
-                assert!(!info.delete_originals);
-                assert!(!info.folder_picker);
-                assert!(!info.quick_unlock);
+                assert!(!d.effective_wipe(true) && !d.effective_delete(true, true));
+                let info = PlatformInfo::of(d);
+                assert!(!info.export && !info.save_to_device && !info.quick_unlock);
+                assert!(!info.add_folder && !info.drop_import && !info.folder_picker);
+                assert!(!info.wipe_originals && !info.delete_originals);
             }
         }
     }

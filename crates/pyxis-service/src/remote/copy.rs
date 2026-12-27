@@ -77,7 +77,7 @@ impl AppService {
             path,
             remote_folder: None,
         };
-        if !to_synced || place.as_deref() != Some("pick") || self.pyxis_os {
+        if !to_synced || place.as_deref() != Some("pick") || self.device.pyxis_os {
             let path = self.recover_dest_from_name(name, place)?;
             return Ok(path.map(on_phone));
         }

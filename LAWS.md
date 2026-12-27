@@ -4,7 +4,7 @@ Pyxis is an encrypted vault. These are the rules it must never break. Each
 rule is checked by property tests (`proptest`) in
 `crates/pyxis-core/src/laws.rs` (Laws 1–13 & 15–18) and
 `crates/pyxis-service/src/laws.rs` (Laws 11, 14 & 19; the rest of Law 19 in
-`remote/direct/laws.rs`): each test states the rule
+`remote/direct/laws.rs`, and Law 20 in `crates/pyxis-ffi/src/api/calls.rs`): each test states the rule
 once, then `proptest` tries it against many generated inputs (file sizes, keys,
 passwords, names, paths, malformed containers, kinds of damage). If a case
 breaks the rule, `proptest` shrinks it to a small example and prints it.
@@ -32,6 +32,7 @@ Run them (they take a couple of seconds):
 ```sh
 cargo test -p pyxis-core --lib laws::
 cargo test -p pyxis-service --lib laws::
+cargo test -p pyxis-ffi --lib law20
 ```
 
 Part of Law 19 is about the network code of the Android TV app, which is not
@@ -93,6 +94,7 @@ cryptographic law.
 | 17 | A partly synced vault is a saved one or none | `pyxis-core` | `law17_a_partly_synced_vault_opens_at_a_saved_state_or_not_at_all` |
 | 18 | Cleaning up deletes nothing that is needed | `pyxis-core` | `law18_cleaning_up_deletes_nothing_that_is_needed` |
 | 19 | Only the TV app uses the network, and trusts nothing from it | `pyxis-service` (`law19_remote…` and `law19_hostile…` with `remote-direct`) | `law19_playlists_never_reach_the_player`, `law19_the_playlist_check_never_panics`, `law19_remote_listings_never_panic_or_escape`, `law19_remote_listings_keep_every_name`, `law19_hostile_listings_are_parsed_quickly`, `scripts/check-network-code.py`, `scripts/check-android-app.py` |
+| 20 | A vault that can only be viewed is never changed | `pyxis-ffi` | `law20_a_vault_that_can_only_be_viewed_is_never_changed`, `every_call_does_what_its_label_says` |
 
 ## 1. Round trip
 
@@ -503,6 +505,31 @@ have property tests.
   options and by the check above ([THREAT_MODEL.md](docs/THREAT_MODEL.md)).
 * On a phone, a vault can be opened through another app that has access to the
   network. That app only ever gets encrypted data.
+
+## 20. A vault that can only be viewed is never changed
+
+**Rule:** some vaults can only be viewed: any vault on an Android TV, one that
+another app or a server has, one that was opened read-only, and one of which a
+part of the header area is damaged. Whatever the app asks for, no file of such a
+vault changes, nothing is added to its folder, and a call that is there to change
+a vault is refused. That also holds for a locked vault. On a TV, no vault is made
+or copied either.
+
+**Why:** the app hides the buttons that do not apply, but hiding is only for
+looks. The rule has to hold in every one of the calls that Rust offers to the
+app, and there are more than a hundred, with a new one every few weeks.
+
+**Checked by:** `crates/pyxis-ffi/src/api/calls.rs` has a table with every call
+of the bridge and a label that says what it does to the vault. A call without a
+label fails the test. Each call is tried on each kind of vault, and the files are
+compared before and after. The labels are tried as well: in a vault that can be
+changed, a call must change something exactly if its label says so.
+
+**Limits:**
+
+* What another program does to the vault's files is not in this law.
+* Calls that need a phone or a server fail before they get far in these tests.
+  They are marked `Untried` in the table.
 
 ## Review rule: plaintext never touches disk
 
