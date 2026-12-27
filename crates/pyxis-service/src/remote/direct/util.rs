@@ -14,12 +14,29 @@ pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard cap on XML directory/bucket listing responses (4 MiB).
 pub(super) const MAX_LISTING_BYTES: usize = 4 * 1024 * 1024;
 
+/// Most entries taken from one folder, so that a server can't fill the memory.
+pub(super) const MAX_ENTRIES: usize = 100_000;
+
 /// One entry returned by a remote directory or prefix listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RemoteEntry {
     pub(super) name: String,
     pub(super) size: u64,
     pub(super) is_dir: bool,
+}
+
+/// True if `name`, as a server sent it, is one plain name: not a path, and not
+/// a way out of the folder that was listed.
+pub(super) fn is_single_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0'])
+}
+
+/// The error for a folder with more than [`MAX_ENTRIES`] entries.
+pub(super) fn listing_too_long() -> AppError {
+    AppError::with(
+        Problem::Unreachable,
+        "The server's folder listing is too long.",
+    )
 }
 
 /// Shared multi-threaded Tokio runtime for direct SFTP / WebDAV / S3 I/O.
@@ -437,47 +454,47 @@ pub(super) async fn read_bounded_body(
 // ---- Pure-Rust namespace-tolerant XML extraction helpers -------------------
 
 /// Returns the inner slice of every `<[prefix:]local_tag ...>...</[prefix:]local_tag>`
-/// block found in `xml` (ASCII case-insensitive on the local tag name).
+/// block found in `xml` (ASCII case-insensitive on the local tag name). A block
+/// inside another one is part of that one; a tag that is never closed is ignored.
+///
+/// Reads `xml` once from start to end, whatever a server put in it (Vault Law 19).
 pub(super) fn extract_xml_blocks<'a>(xml: &'a str, local_tag: &str) -> Vec<&'a str> {
-    let mut out = Vec::new();
+    // Where the content of each tag that is still open starts.
+    let mut open: Vec<usize> = Vec::new();
+    let mut found: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0;
-    let bytes = xml.as_bytes();
-    while cursor < bytes.len() {
-        let Some(rel_lt) = xml[cursor..].find('<') else {
+    while let Some(rel_lt) = xml[cursor..].find('<') {
+        let lt = cursor + rel_lt;
+        let Some(rel_gt) = xml[lt..].find('>') else {
             break;
         };
-        let open_start = cursor + rel_lt;
-        let Some(rel_gt) = xml[open_start..].find('>') else {
-            break;
+        let gt = lt + rel_gt;
+        cursor = gt + 1;
+        let body = xml[lt + 1..gt].trim();
+        let (closes, name) = match body.strip_prefix('/') {
+            Some(rest) => (true, rest),
+            None => (false, body),
         };
-        let open_end = open_start + rel_gt;
-        let tag_body = &xml[open_start + 1..open_end];
-        let trimmed = tag_body.trim();
-        if trimmed.starts_with('/')
-            || trimmed.starts_with('?')
-            || trimmed.starts_with('!')
-            || trimmed.ends_with('/')
-        {
-            cursor = open_end + 1;
+        if !closes && (name.starts_with(['?', '!']) || name.ends_with('/')) {
             continue;
         }
-        let tag_name = trimmed
+        let name = name
             .split(|c: char| c.is_ascii_whitespace())
             .next()
             .unwrap_or("");
-        if xml_local_name(tag_name).eq_ignore_ascii_case(local_tag) {
-            let content_start = open_end + 1;
-            if let Some((content_end, close_after)) =
-                find_matching_close(xml, content_start, local_tag)
-            {
-                out.push(&xml[content_start..content_end]);
-                cursor = close_after;
-                continue;
-            }
+        if !xml_local_name(name).eq_ignore_ascii_case(local_tag) {
+            continue;
         }
-        cursor = open_end + 1;
+        if !closes {
+            open.push(cursor);
+        } else if let Some(start) = open.pop() {
+            while found.last().is_some_and(|&(inner, _)| inner > start) {
+                found.pop();
+            }
+            found.push((start, lt));
+        }
     }
-    out
+    found.into_iter().map(|(from, to)| &xml[from..to]).collect()
 }
 
 /// Extracts the unescaped text of the first `<[prefix:]local_tag>` element.
@@ -520,39 +537,8 @@ fn xml_local_name(qualified: &str) -> &str {
     qualified.rsplit(':').next().unwrap_or(qualified)
 }
 
-fn find_matching_close(xml: &str, start: usize, local_tag: &str) -> Option<(usize, usize)> {
-    let mut depth = 1usize;
-    let mut cursor = start;
-    while cursor < xml.len() {
-        let rel_lt = xml[cursor..].find('<')?;
-        let lt = cursor + rel_lt;
-        let rel_gt = xml[lt..].find('>')?;
-        let gt = lt + rel_gt;
-        let body = xml[lt + 1..gt].trim();
-        if let Some(rest) = body.strip_prefix('/') {
-            let name = rest
-                .split(|c: char| c.is_ascii_whitespace())
-                .next()
-                .unwrap_or("");
-            if xml_local_name(name).eq_ignore_ascii_case(local_tag) {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((lt, gt + 1));
-                }
-            }
-        } else if !body.starts_with('?') && !body.starts_with('!') && !body.ends_with('/') {
-            let name = body
-                .split(|c: char| c.is_ascii_whitespace())
-                .next()
-                .unwrap_or("");
-            if xml_local_name(name).eq_ignore_ascii_case(local_tag) {
-                depth += 1;
-            }
-        }
-        cursor = gt + 1;
-    }
-    None
-}
+/// Longest entity that is read, without its `&`: `#x10FFFF;` and some zeros.
+const MAX_ENTITY_LEN: usize = 16;
 
 /// Unescapes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
 /// decimal `&#N;`, and hex `&#xN;`).
@@ -565,7 +551,10 @@ pub(super) fn xml_unescape(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        // Only looks as far as an entity can reach: with many `&` and no `;`,
+        // each would otherwise search the whole rest.
+        let semi = after.bytes().take(MAX_ENTITY_LEN).position(|b| b == b';');
+        if let Some(semi) = semi {
             let entity = &after[..semi];
             let decoded = match entity {
                 "amp" => Some('&'),

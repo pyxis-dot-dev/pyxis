@@ -6,7 +6,9 @@
 //! idle drops, and pipelines 64 KiB SFTP `READ` requests (up to 12 in flight)
 //! over a single handle so WAN RTT does not stall video streaming.
 
-use super::util::{CONNECT_TIMEOUT, READ_TIMEOUT, RemoteEntry};
+use super::util::{
+    CONNECT_TIMEOUT, MAX_ENTRIES, READ_TIMEOUT, RemoteEntry, is_single_name, listing_too_long,
+};
 use super::{DirectHostKeyChallenge, DirectProfile};
 use crate::errors::AppError;
 use crate::guard;
@@ -28,8 +30,6 @@ use zeroize::Zeroizing;
 const SFTP_CHUNK_LEN: usize = 64 * 1024;
 /// Maximum concurrent in-flight SFTP `READ` packets per range request.
 const MAX_INFLIGHT_READS: usize = 12;
-/// Hard cap on entries collected from a single SFTP directory listing.
-const MAX_DIR_ENTRIES: usize = 100_000;
 
 struct SftpHandler {
     host: String,
@@ -339,14 +339,10 @@ impl SftpClient {
             let (sftp, _) = self.session().await?;
             match list_dir_once(&sftp, &path).await {
                 Ok(entries) => return Ok(entries),
-                Err(SftpOpError::NotFound) => return Err(AppError::kind(Problem::NotFound)),
-                Err(SftpOpError::Permission) => {
-                    return Err(AppError::kind(Problem::RemoteAuthFailed));
-                }
                 Err(SftpOpError::Transport) if attempt == 0 => {
                     self.drop_if_same(&sftp).await;
                 }
-                Err(SftpOpError::Transport) => return Err(AppError::kind(Problem::Unreachable)),
+                Err(e) => return Err(e.into()),
             }
         }
         Err(AppError::kind(Problem::Unreachable))
@@ -362,14 +358,10 @@ impl SftpClient {
             let (sftp, max_read_len) = self.session().await?;
             match read_small_once(&sftp, &path, max_bytes, max_read_len).await {
                 Ok(bytes) => return Ok(bytes),
-                Err(SftpOpError::NotFound) => return Err(AppError::kind(Problem::NotFound)),
-                Err(SftpOpError::Permission) => {
-                    return Err(AppError::kind(Problem::RemoteAuthFailed));
-                }
                 Err(SftpOpError::Transport) if attempt == 0 => {
                     self.drop_if_same(&sftp).await;
                 }
-                Err(SftpOpError::Transport) => return Err(AppError::kind(Problem::Unreachable)),
+                Err(e) => return Err(e.into()),
             }
         }
         Err(AppError::kind(Problem::Unreachable))
@@ -389,14 +381,10 @@ impl SftpClient {
             let (sftp, max_read_len) = self.session().await?;
             match read_range_pipelined(&sftp, &path, offset, len, max_read_len).await {
                 Ok(bytes) => return Ok(bytes),
-                Err(SftpOpError::NotFound) => return Err(AppError::kind(Problem::NotFound)),
-                Err(SftpOpError::Permission) => {
-                    return Err(AppError::kind(Problem::RemoteAuthFailed));
-                }
                 Err(SftpOpError::Transport) if attempt == 0 => {
                     self.drop_if_same(&sftp).await;
                 }
-                Err(SftpOpError::Transport) => return Err(AppError::kind(Problem::Unreachable)),
+                Err(e) => return Err(e.into()),
             }
         }
         Err(AppError::kind(Problem::Unreachable))
@@ -406,7 +394,19 @@ impl SftpClient {
 enum SftpOpError {
     NotFound,
     Permission,
+    TooLong,
     Transport,
+}
+
+impl From<SftpOpError> for AppError {
+    fn from(err: SftpOpError) -> Self {
+        match err {
+            SftpOpError::NotFound => AppError::kind(Problem::NotFound),
+            SftpOpError::Permission => AppError::kind(Problem::RemoteAuthFailed),
+            SftpOpError::TooLong => listing_too_long(),
+            SftpOpError::Transport => AppError::kind(Problem::Unreachable),
+        }
+    }
 }
 
 fn classify_sftp_err(err: &SftpError) -> SftpOpError {
@@ -427,25 +427,24 @@ async fn list_dir_once(sftp: &RawSftpSession, path: &str) -> Result<Vec<RemoteEn
         .map_err(|e| classify_sftp_err(&e))?
         .handle;
     let mut entries = Vec::new();
+    // Counts every name, also those that are skipped: a server that never says
+    // that the listing is complete must not keep this going.
+    let mut seen = 0usize;
     let result = loop {
         match sftp.readdir(dir_handle.clone()).await {
             Ok(name_pkt) => {
                 if name_pkt.files.is_empty() {
                     break Ok(());
                 }
+                seen = seen.saturating_add(name_pkt.files.len());
+                if seen > MAX_ENTRIES {
+                    break Err(SftpOpError::TooLong);
+                }
                 for file in name_pkt.files {
-                    if entries.len() >= MAX_DIR_ENTRIES {
-                        break;
-                    }
                     let Ok(name) = std::str::from_utf8(file.filename.as_bytes()) else {
                         continue;
                     };
-                    if name.is_empty()
-                        || matches!(name, "." | "..")
-                        || name.contains('/')
-                        || name.contains('\\')
-                        || name.contains('\0')
-                    {
+                    if !is_single_name(name) {
                         continue;
                     }
                     let is_dir = file.attrs.file_type().is_dir();

@@ -22,7 +22,7 @@ Flutter checks, skipping Android cross-compilation):
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace            # includes all 18 laws in LAWS.md
+cargo test --workspace            # includes the laws in LAWS.md, except Law 19 (Android TV)
 cargo build -p pyxis-ffi
 semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off  # crypto tripwires
 cd app && flutter analyze
@@ -32,8 +32,9 @@ cd app && flutter test            # auto-detects ../target/debug/libpyxis_ffi.so
 `./test.sh` runs the semgrep gate too when `semgrep` is on your `PATH` (install once with
 `pipx install semgrep`); CI always runs it, pinned to `semgrep==1.189.0`.
 
-`cargo test --workspace` runs the **18 property-test laws** across `crates/pyxis-core/src/laws.rs`
-(Laws 1–13 & 15–18) and `crates/pyxis-service/src/laws.rs` (Laws 11 & 14). For a longer soak before a
+`cargo test --workspace` runs the **property-test laws** across `crates/pyxis-core/src/laws.rs`
+(Laws 1–13 & 15–18) and `crates/pyxis-service/src/laws.rs` (Laws 11 & 14). Law 19 needs the
+Android TV features (see [LAWS.md](LAWS.md)). For a longer soak before a
 release, raise the case count (see [LAWS.md](LAWS.md)):
 
 ```bash
@@ -47,8 +48,8 @@ The workflows live in `.github/workflows/`:
 
 - **`ci.yml`** runs on every push to `main` and every pull request (except docs-only changes):
   - **Rust workspace** on **Ubuntu and Windows**: `cargo fmt` (Linux), `cargo clippy
-    --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. *(macOS CI jobs are
-    not currently enabled; macOS can be built locally.)*
+    --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. On Ubuntu also
+    `scripts/check-network-code.py`: only the Android TV app may contain network code (Vault Law 19).
   - **Flutter + Live FFI (Linux):** builds `pyxis-ffi`, runs `flutter pub get`, `flutter analyze`,
     `flutter test` with `PYXIS_FFI_LIB` pointing to the live shared library, and `flutter build linux
     --debug`.
@@ -98,10 +99,9 @@ only its final job gets `contents: write` to create the draft release). Check wo
 On GitHub: **Actions** tab → **Release build** → **Run workflow**, then pick the branch. The run
 builds **unsigned** Flutter desktop release bundles (`pyxis-linux-unsigned`, `pyxis-windows-unsigned`)
 and the `pyxis` CLI for Linux and Windows. Download them from the run's **Artifacts** section within
-7 days (requires GitHub sign-in). *(macOS bundles can be built locally on a
-Mac using the command below.)*
+7 days (requires GitHub sign-in).
 
-- Windows SmartScreen and macOS Gatekeeper warn about unsigned bundles.
+- Windows SmartScreen warns about unsigned bundles.
 - Locally (requires Rust 2024 edition and Flutter stable / Dart `^3.14.2`):
 
 ```bash
@@ -110,7 +110,7 @@ cargo build --release -p pyxis-cli -p pyxis-ffi
 
 # Desktop Flutter bundle (run from app/)
 cd app
-flutter build linux --release     # or: windows / macos
+flutter build linux --release     # or: windows
 ```
 
 For Android APK builds (sideload and Play Store flavors), see [docs/ANDROID.md](docs/ANDROID.md).

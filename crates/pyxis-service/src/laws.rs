@@ -1,8 +1,9 @@
-//! Service-layer laws from `LAWS.md` (Laws 11 and 14), checked as property
+//! Service-layer laws from `LAWS.md` (Laws 11, 14 and 19), checked as property
 //! tests (`proptest`). The core laws (1-13) live in `pyxis-core/src/laws.rs`;
 //! these cover the boundaries only the service owns: archive and disc member
 //! paths, exported file names, the AVI / PDF pre-parsers, the disc image
-//! parsers (`pyxis-disc`), and the encrypted archive scratch spill file.
+//! parsers (`pyxis-disc`), the encrypted archive scratch spill file, and the
+//! check that keeps playlists from the media player.
 //!
 //! Every test is named `lawNN_...` after its law in `LAWS.md`. Set
 //! `PYXIS_LAWS_CASES=<n>` to run every law with `n` cases (a longer soak).
@@ -16,6 +17,7 @@ use crate::avi::{
 };
 use crate::disc::member_path;
 use crate::pdf::{MAX_RENDER_DIM, MAX_RENDER_PIXELS, MIN_RENDER_DIM, compute_render_size};
+use crate::playlist::{PEEK_BYTES, starts_with_text};
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use pyxis_core::ops::FOLDER_MARKER;
@@ -745,5 +747,78 @@ proptest! {
             r.read_to_end(&mut data).unwrap();
             prop_assert_eq!(data.len() as u64, r.len());
         }
+    }
+}
+
+/// The start of a playlist, changed in the ways in which libmpv still knows it
+/// (tried with libmpv itself).
+fn playlist_like() -> impl Strategy<Value = Vec<u8>> {
+    let first_line = prop::sample::select(vec![
+        "#EXTM3U",
+        "[playlist]",
+        "[Reference]",
+        "[InternetShortcut]",
+        "# mpv EDL v0",
+        "ffconcat version 1.0",
+        "<?xml version=\"1.0\"?><MPD>",
+        "<asx version=\"3.0\">",
+        "REM GENRE Pop",
+        "RTSPtext",
+        "v=0",
+        "http://evil.example/a",
+    ]);
+    let blank = "[ \t\n\r\u{b}\u{c}]{0,40}";
+    let upper = proptest::collection::vec(any::<bool>(), 32);
+    let rest = proptest::collection::vec(any::<u8>(), 0..64);
+    (blank, any::<bool>(), first_line, upper, blank, rest, 0u8..3).prop_map(
+        |(before, mark, line, upper, after, rest, encoding)| {
+            let line: String = line
+                .chars()
+                .zip(upper.into_iter().chain(std::iter::repeat(false)))
+                .map(|(c, up)| if up { c.to_ascii_uppercase() } else { c })
+                .collect();
+            let mark = if mark { "\u{FEFF}" } else { "" };
+            let text = format!("{before}{mark}{line}{after}\n");
+            let units = || text.encode_utf16();
+            let mut file = match encoding {
+                0 => text.into_bytes(),
+                1 => [
+                    vec![0xFF, 0xFE],
+                    units().flat_map(u16::to_le_bytes).collect(),
+                ]
+                .concat(),
+                _ => [
+                    vec![0xFE, 0xFF],
+                    units().flat_map(u16::to_be_bytes).collect(),
+                ]
+                .concat(),
+            };
+            // What follows does not have to be text.
+            file.extend(rest);
+            file
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(config(512))]
+
+    /// Law 19: a playlist is never handed to the media player, however it is
+    /// disguised, because the player would open the links in it.
+    #[test]
+    fn law19_playlists_never_reach_the_player(file in playlist_like()) {
+        let head = &file[..file.len().min(PEEK_BYTES as usize)];
+        prop_assert!(starts_with_text(head));
+    }
+
+    /// Law 19: and no bytes make that check panic, also cut off anywhere.
+    #[test]
+    fn law19_the_playlist_check_never_panics(
+        head in proptest::collection::vec(any::<u8>(), 0..64),
+        list in playlist_like(),
+        cut in any::<prop::sample::Index>(),
+    ) {
+        starts_with_text(&head);
+        starts_with_text(&list[..cut.index(list.len())]);
     }
 }

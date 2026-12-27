@@ -7,9 +7,10 @@
 
 use super::DirectProfile;
 use super::util::{
-    MAX_LISTING_BYTES, ParsedEndpoint, RemoteEntry, build_http_client, extract_xml_blocks,
-    extract_xml_text, hex_encode, map_reqwest_error, normalize_rel_segments, percent_encode_aws,
-    read_bounded_body, utc_amz_timestamps, validate_https_endpoint,
+    MAX_ENTRIES, MAX_LISTING_BYTES, ParsedEndpoint, RemoteEntry, build_http_client,
+    extract_xml_blocks, extract_xml_text, hex_encode, is_single_name, listing_too_long,
+    map_reqwest_error, normalize_rel_segments, percent_encode_aws, read_bounded_body,
+    utc_amz_timestamps, validate_https_endpoint,
 };
 use crate::errors::AppError;
 use crate::guard;
@@ -18,6 +19,7 @@ use pyxis_core::problem::Problem;
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue, RANGE};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -222,6 +224,9 @@ impl S3Client {
             })?;
             let page = parse_list_objects_v2_xml(&xml, &list_prefix);
             all_entries.extend(page.entries);
+            if all_entries.len() > MAX_ENTRIES {
+                return Err(listing_too_long());
+            }
             if page.is_truncated
                 && let Some(next) = page.next_continuation_token
                 && !next.is_empty()
@@ -232,10 +237,7 @@ impl S3Client {
             return Ok(all_entries);
         }
 
-        Err(AppError::with(
-            Problem::Unreachable,
-            "The S3 object listing exceeded the maximum page limit.",
-        ))
+        Err(listing_too_long())
     }
 
     pub(super) async fn read_small(
@@ -403,25 +405,14 @@ pub(super) struct ListObjectsPage {
 /// Pure-Rust S3 `ListObjectsV2` XML response parser.
 pub(super) fn parse_list_objects_v2_xml(xml: &str, list_prefix: &str) -> ListObjectsPage {
     let mut entries = Vec::new();
+    let mut folders = HashSet::new();
 
     for block in extract_xml_blocks(xml, "CommonPrefixes") {
         let Some(pref) = extract_xml_text(block, "Prefix") else {
             continue;
         };
         let stripped = pref.strip_prefix(list_prefix).unwrap_or(&pref);
-        let name = stripped.trim_end_matches('/');
-        if name.is_empty()
-            || name.contains('/')
-            || name.contains('\\')
-            || matches!(name, "." | "..")
-        {
-            continue;
-        }
-        entries.push(RemoteEntry {
-            name: name.to_owned(),
-            size: 0,
-            is_dir: true,
-        });
+        folders.insert(stripped.trim_end_matches('/').to_owned());
     }
 
     for block in extract_xml_blocks(xml, "Contents") {
@@ -429,30 +420,12 @@ pub(super) fn parse_list_objects_v2_xml(xml: &str, list_prefix: &str) -> ListObj
             continue;
         };
         let stripped = key.strip_prefix(list_prefix).unwrap_or(&key);
-        if stripped.is_empty() {
-            continue;
-        }
+        // Some tools store a folder as an empty object with a `/` at the end.
         if stripped.ends_with('/') {
-            let name = stripped.trim_end_matches('/');
-            if !name.is_empty()
-                && !name.contains('/')
-                && !name.contains('\\')
-                && !matches!(name, "." | "..")
-                && !entries.iter().any(|e| e.is_dir && e.name == name)
-            {
-                entries.push(RemoteEntry {
-                    name: name.to_owned(),
-                    size: 0,
-                    is_dir: true,
-                });
-            }
+            folders.insert(stripped.trim_end_matches('/').to_owned());
             continue;
         }
-        if stripped.contains('/')
-            || stripped.contains('\\')
-            || matches!(stripped, "." | "..")
-            || stripped.contains('\0')
-        {
+        if !is_single_name(stripped) {
             continue;
         }
         let size = extract_xml_text(block, "Size")
@@ -464,6 +437,17 @@ pub(super) fn parse_list_objects_v2_xml(xml: &str, list_prefix: &str) -> ListObj
             is_dir: false,
         });
     }
+
+    entries.extend(
+        folders
+            .into_iter()
+            .filter(|name| is_single_name(name))
+            .map(|name| RemoteEntry {
+                name,
+                size: 0,
+                is_dir: true,
+            }),
+    );
 
     let is_truncated =
         extract_xml_text(xml, "IsTruncated").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));

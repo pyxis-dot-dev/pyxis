@@ -38,7 +38,7 @@ Most "encrypted folders" protect your files only until you open one. Then the ap
 - 🔒 **Everything is encrypted:** file contents, file and folder names, tags, and thumbnails. Someone who copies your vault can't tell how many files you have, what they're called, or how big each one is.
 - 🖼️ **Use your files without exporting them:** browse photos, stream video and music, read PDFs, write Markdown notes, and open `.zip`/`.7z`/`.rar` archives, all from inside the vault.
 - 📁 **One portable folder:** a vault is just a folder (`vault.pxh` + `vault.pxc`). Keep it on a USB stick or an external drive, or back it up wherever you like.
-- ✈️ **Fully offline:** no account, no cloud, no telemetry. The Android app doesn't even ask for internet permission.
+- ✈️ **Fully offline:** no account, no cloud, no telemetry. The Android app doesn't even ask for internet permission. (An unreleased app for Android TV can open a vault on your own server. It's a separate app, and the only one with [network code](docs/THREAT_MODEL.md#android-tv-a-vault-on-a-server-experimental-not-released).)
 - 🧰 **Grown-up tools included:** change your password instantly, rotate the master key, add a keyfile as a second factor, print a recovery key, check a vault and salvage a damaged one, and find duplicate files.
 
 ---
@@ -109,8 +109,8 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 | :--- | :--- |
 | **Linux desktop** | ✅ Tested |
 | **Windows desktop** | 🧪 Built in CI. It hasn't been tested on real hardware yet, so bug reports are very welcome. |
-| **macOS desktop** | 🛠️ Builds locally from source. There's no release build yet. |
 | **Android** | 🧪 Experimental |
+| **Android TV** | 🛠️ In development, not in the releases yet ([design](docs/ANDROID-TV.md)) |
 | **CLI** | ✅ Tested on Linux and Windows |
 
 ---
@@ -204,14 +204,14 @@ sudo pacman -S --needed clang cmake ninja pkgconf gtk3 xz mpv
 # The `pyxis` command-line tool
 cargo install --path crates/pyxis-cli
 
-# Local checks: fmt, clippy, Rust tests + the 18 laws, Flutter analyze & test
+# Local checks: fmt, clippy, Rust tests + the 19 laws, Flutter analyze & test
 ./test.sh --quick                 # Rust + Flutter (skips the Android cross-check)
 ./test.sh                         # full suite, including the Android Rust FFI check
 
 # Run or bundle the desktop app
 cargo build --release -p pyxis-ffi
 cd app
-flutter run -d linux              # or -d windows / -d macos
+flutter run -d linux              # or -d windows
 flutter build linux --release     # bundle in app/build/linux/x64/release/bundle/
 ```
 

@@ -800,8 +800,56 @@ through Dart.
   summary says so. After a cancel, folders this save created that are
   still empty are deleted too; after a failure they stay. The saved copies are ordinary files: other apps, the
   folder's app (a cloud app may upload them) and backups can read them.
-  Pyxis makes no network requests and declares **no** `INTERNET` permission in
-  `AndroidManifest.xml`.
+  The phone app makes no network requests and does **not** ask for the `INTERNET`
+  permission. CI checks both in the finished app (Vault Law 19). The app for
+  Android TV is different, see below.
+
+### Android TV: a vault on a server (experimental, not released)
+
+The TV app (`dev.pyxis.tv`, [ANDROID-TV.md](ANDROID-TV.md)) is a separate app that
+only reads. It opens a vault on a USB drive, or connects by itself to a server over
+SFTP, WebDAV or S3. It is the **only** Pyxis program with network code (Vault Law 19).
+
+The attacker here is the server, whoever runs it or broke into it, and anyone on the
+way there.
+
+**What they can't do**
+
+* **Read the vault.** The server has encrypted packs only. The vault's password, keyfile and
+  keys never leave the TV, and nothing decrypted is ever sent.
+* **Change it unnoticed.** Each page is authenticated (Vault Laws 2, 3 and 17), as for a
+  vault in a synced folder.
+* **Listen in on the way.** WebDAV and S3 only work over HTTPS. `http://` and redirects are
+  refused, so that a login is never sent somewhere else. SFTP shows the server's
+  key fingerprint before the first login, and refuses a server whose key has changed.
+* **Crash or freeze the app with a listing.** Vault Law 19, with limits for the size of every
+  answer and a time limit for each request.
+
+**What they can do**
+
+* **See what you use.** The server sees your address, when you connect, and which parts of which
+  packs are read and when. Someone on the way sees which server it is, and how much data flows.
+* **Show an older state** of the vault, which nothing can detect, or keep data back, or send so
+  much of it that opening the vault takes long or fills the space Pyxis keeps for downloads.
+* **Use your login, if they are the server.** With SFTP and WebDAV, a password is sent to the
+  server, inside the encrypted connection. (An SSH key and an S3 secret key are not sent.) Use
+  an account that can only read, and only the vault's folder, with a password of its own.
+* **Pretend to be the server, with a false certificate.** HTTPS trusts the usual public
+  certificate authorities. There is no pinning. Someone who gets one of them to sign a false
+  certificate gets the WebDAV login, but still only an encrypted vault.
+
+**What stays on the TV,** in the app's private storage and not in backups:
+
+* the vault's header and roots, and up to 1 GiB of the packs that were read, encrypted as they
+  came. This can be turned off and deleted, as on the phone;
+* for each server its address, your user name there, the path and the fingerprint of its key. They
+  are **not encrypted**, but are never logged;
+* the server login, if you chose to save it, encrypted with a key in the Android Keystore. A TV has
+  no fingerprint reader, so nothing asks before that key is used: someone who controls the TV can
+  use it. **Ask every time** keeps the login in memory only, until the vault is locked.
+
+A TV is also in a room with other people. Passwords are masked, but someone can watch which keys
+you choose on the screen's keyboard.
 
 ## 4. Out of scope
 

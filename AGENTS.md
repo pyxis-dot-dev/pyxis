@@ -68,7 +68,7 @@ Checks by changed area:
 
 | Changed area | Required checks |
 | :--- | :--- |
-| Any Rust (`crates/`, `pyxis-sysd/`) | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
+| Any Rust (`crates/`, `pyxis-sysd/`) | `cargo fmt --all -- --check`, `scripts/check-network-code.py` (if a dependency or socket code changed), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
 | Vault / crypto / FFI (`crates/`) | `cargo test -p pyxis-core --lib laws::`, `cargo test -p pyxis-service --lib laws::`, `semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off` (plus `cargo test -p pyxis-core --test format_doc` if format changed; Android cross-check in `./test.sh` if `pyxis-core`/`pyxis-ffi` changed) |
 | Flutter UI (`app/`) | `cargo build -p pyxis-ffi && (cd app && flutter analyze && flutter test)` (or `./test.sh --quick` for Rust + crypto Semgrep + Flutter together). If `crates/pyxis-ffi` API changed, regenerate bindings per `app/flutter_rust_bridge.yaml`. |
 | pyxisOS (`pyxis-sysd/`, `systemd/`, `mkosi/`) | `scripts/semgrep-pyxis-os.sh` (explicit file list; Semgrep skips untracked files when given directories), image build, and QEMU gate below |
@@ -111,6 +111,18 @@ A passing unit test is not proof: an OS fix counts only when the gate passes on 
 - for every release, on an image signed with the owner's keys. Release images are never built or signed in CI, and a CI image is never shipped.
 
 A finding is ticked in `pyxisOS/REMEDIATION.md` only when its **Done when** check passes on the real image, in whichever gate run covers it (Secure Boot findings need the `secureboot` test). The gate prints per-phase timings at the end.
+
+---
+
+### New features need all three
+
+Many parts of Pyxis share one core, and what nobody checks breaks unnoticed. A new feature, platform, build flavor or Cargo feature merges only with:
+
+1. **A CI job** that compiles and tests it on every PR. Code behind a flag that no job turns on counts as untested.
+2. **A law or a threat model entry** (`LAWS.md`, `docs/THREAT_MODEL.md`, `pyxisOS/laws.md`) that says what it must never do or what it adds for an attacker, or one line in the PR on why neither changes.
+3. **A release path:** what ships it (`release.yml` or another workflow), or a line in `ROADMAP.md` that it is not released yet.
+
+Network code stays in the Android TV app (Vault Law 19). If `scripts/check-network-code.py` fails, do not add to its lists without the owner's approval.
 
 ---
 

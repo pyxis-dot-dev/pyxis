@@ -16,8 +16,8 @@ body:
       options:
         - Desktop app (Linux)
         - Desktop app (Windows)
-        - Desktop app (macOS)
         - Android (experimental)
+        - Android TV (in development)
         - CLI (`pyxis`)
         - Core / Container format (`pyxis-core`)
         - Documentation

@@ -7,9 +7,10 @@
 
 use super::DirectProfile;
 use super::util::{
-    MAX_LISTING_BYTES, ParsedEndpoint, RemoteEntry, base64_encode, build_http_client,
-    extract_xml_blocks, extract_xml_text, map_reqwest_error, normalize_rel_segments,
-    percent_decode, percent_encode_aws, read_bounded_body, validate_https_endpoint, xml_has_tag,
+    MAX_ENTRIES, MAX_LISTING_BYTES, ParsedEndpoint, RemoteEntry, base64_encode, build_http_client,
+    extract_xml_blocks, extract_xml_text, is_single_name, listing_too_long, map_reqwest_error,
+    normalize_rel_segments, percent_decode, percent_encode_aws, read_bounded_body,
+    validate_https_endpoint, xml_has_tag,
 };
 use crate::errors::AppError;
 use crate::guard;
@@ -126,7 +127,11 @@ impl WebDavClient {
                 "The WebDAV server returned an unreadable directory listing.",
             )
         })?;
-        Ok(parse_propfind_xml(&xml, &req_path))
+        let entries = parse_propfind_xml(&xml, &req_path);
+        if entries.len() > MAX_ENTRIES {
+            return Err(listing_too_long());
+        }
+        Ok(entries)
     }
 
     pub(super) async fn read_small(
@@ -243,13 +248,7 @@ pub(super) fn parse_propfind_xml(xml: &str, request_path: &str) -> Vec<RemoteEnt
             // if the decoded path has at least one segment.
             norm.rsplit('/').next().unwrap_or("")
         };
-        if child_part.is_empty() || child_part.contains('/') {
-            continue;
-        }
-        if matches!(child_part, "." | "..")
-            || child_part.contains('\\')
-            || child_part.contains('\0')
-        {
+        if !is_single_name(child_part) {
             continue;
         }
         let is_dir = is_trailing_dir
