@@ -14,6 +14,7 @@ import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/player/video_hud_widgets.dart';
 import 'package:pyxis/features/player/video_player_panels.dart';
 import 'package:pyxis/features/player/video_seek_bar.dart';
+import 'package:pyxis/media/media_problem.dart';
 import 'package:pyxis/media/media_session.dart';
 import 'package:pyxis/media/video_controller.dart';
 import 'package:pyxis/media/video_playlist.dart';
@@ -239,22 +240,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     try {
       final problem = await widget.app.backend.videoProblem(id);
       if (problem != null && mounted && activeSeq == _openSeq) {
-        setState(() => _problemNote = _describeProblem(problem));
+        setState(() => _problemNote = describeMediaProblem(problem));
       }
     } catch (_) {}
   }
-
-  String _describeProblem(String code) => switch (code) {
-    'damaged' => 'This video failed its integrity check and cannot be played.',
-    'unreachable' =>
-      'The place where this vault is stored can\'t be reached. Check your '
-          'connection and open the video again.',
-    'unsupported' => 'This file type is not a supported video format.',
-    'copy-protected' =>
-      'This DVD video is copy-protected (CSS). Pyxis cannot play it.',
-    'invalid-avi' => 'This .avi file has an invalid or unsupported header and cannot be played safely.',
-    _ => 'Video playback reported an error ($code).',
-  };
 
   void _onPageChanged(int page) {
     if (page == _currentIndex || page < 0 || page >= _videos.length) return;

@@ -978,7 +978,7 @@ mod tests {
     fn token_host_origin_and_path_are_checked() {
         let tmp = tempfile::tempdir().unwrap();
         let s = session(tmp.path());
-        let id = add(&s, "clip.mp4", b"0123456789");
+        let id = add(&s, "clip.mp4", b"\x00123456789");
         let spoof_avi = add(&s, "fake.avi", b"not-a-riff-header");
         let txt_id = add(&s, "note.txt", b"plain text");
         let server = LoopbackServer::start(Arc::downgrade(&s), quick()).unwrap();
@@ -1148,8 +1148,8 @@ mod tests {
     fn a_thumb_url_opens_only_its_video_and_only_while_held() {
         let tmp = tempfile::tempdir().unwrap();
         let s = session(tmp.path());
-        let a = add(&s, "a.mp4", b"first video");
-        let b = add(&s, "b.mp4", b"second video");
+        let a = add(&s, "a.mp4", b"\x00first video");
+        let b = add(&s, "b.mp4", b"\x00second video");
         let server = LoopbackServer::start(Arc::downgrade(&s), quick()).unwrap();
         let port = server.port();
         let id_a = store::from_hex(&a).unwrap();
@@ -1163,7 +1163,7 @@ mod tests {
         let session_token = server.base_url().split('/').nth(4).unwrap().to_owned();
         assert!(!thumb.as_str().contains(&session_token));
         let (status, _, body) = get(&server, &path_a, "");
-        assert_eq!((status, body.as_slice()), (200, &b"first video"[..]));
+        assert_eq!((status, body.as_slice()), (200, &b"\x00first video"[..]));
         // The same token for another video: refused like any unknown path.
         let path_b = path_a.replace(&a, &b);
         assert_eq!(get(&server, &path_b, "").0, 404);
@@ -1186,7 +1186,7 @@ mod tests {
     fn locked_vault_is_refused_and_stop_closes_the_port() {
         let tmp = tempfile::tempdir().unwrap();
         let s = session(tmp.path());
-        let id = add(&s, "clip.mp4", b"0123456789");
+        let id = add(&s, "clip.mp4", b"\x00123456789");
         let server = LoopbackServer::start(Arc::downgrade(&s), quick()).unwrap();
         let path = video_path(&server, &id);
         assert_eq!(get(&server, &path, "").0, 200);
@@ -1248,7 +1248,7 @@ mod tests {
     fn stop_cuts_a_stream_that_is_waiting_for_a_paused_player() {
         let tmp = tempfile::tempdir().unwrap();
         let s = big_session_with(tmp.path(), Algorithm::DEFAULT);
-        let data = vec![9u8; 3 * MAX_RESPONSE_BYTES as usize];
+        let data = vec![1u8; 3 * MAX_RESPONSE_BYTES as usize];
         let id = add(&s, "big.webm", &data);
         // A long write timeout, like the real one: only stop() can end it.
         let limits = Limits {

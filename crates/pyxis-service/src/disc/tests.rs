@@ -408,12 +408,17 @@ fn member_path_refuses_names_that_would_escape_or_alias() {
 
 /// A DVD-Video disc with one 20-second title, plus an `.avi` that is not one.
 fn dvd_disc(scrambled: bool) -> Vec<u8> {
+    dvd_disc_with(scrambled, |_| ())
+}
+
+fn dvd_disc_with(scrambled: bool, change: impl FnOnce(&mut [u8])) -> Vec<u8> {
     let cells = [0, 0].map(|start| DvdCell {
         start,
         units: 20,
         angles: 1,
     });
-    let (ifo, vob) = dvd_title_set(&[cells.to_vec()], scrambled);
+    let (ifo, mut vob) = dvd_title_set(&[cells.to_vec()], scrambled);
+    change(&mut vob);
     let mut b = IsoBuilder::new("Film");
     b.file("VIDEO_TS/VTS_01_0.IFO", &ifo);
     b.file("VIDEO_TS/VTS_01_1.VOB", &vob);
@@ -468,6 +473,21 @@ fn dvd_titles_and_disc_videos_open_without_extracting() {
     refuse(&"0".repeat(32), DiscVideoItem::Title(0));
     svc.close_disc(Some(&info.token));
     refuse(&info.token, DiscVideoItem::Title(0));
+}
+
+#[test]
+fn a_playlist_on_a_disc_is_not_played() {
+    let list = b"#EXTM3U\nhttps://evil.example/seen\n";
+    let (_c, _v, svc) = unlocked_service();
+    let iso = dvd_disc_with(false, |vob| vob[..list.len()].copy_from_slice(list));
+    let id = add_bytes(&svc, "film.iso", &iso);
+    let info = svc.inspect_disc(id.clone()).unwrap();
+    let video_ts = find(&svc, &info.token, 0, "VIDEO_TS").index;
+    let vob = find(&svc, &info.token, video_ts, "VTS_01_1.VOB").index;
+    for item in [DiscVideoItem::Title(0), DiscVideoItem::Member(vob)] {
+        assert!(svc.open_disc_video(&info.token, item).is_err());
+        assert_eq!(video_problem(&svc, &id), Some("not-media"), "{item:?}");
+    }
 }
 
 #[test]

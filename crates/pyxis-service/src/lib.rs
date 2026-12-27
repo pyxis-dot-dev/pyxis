@@ -41,6 +41,7 @@ pub mod panel;
 pub mod pdf;
 pub mod picker;
 pub mod platform;
+pub mod playlist;
 pub mod providers;
 pub mod quick;
 pub mod readonly_unlock;

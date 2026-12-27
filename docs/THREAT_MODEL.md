@@ -432,6 +432,14 @@ it can, but cannot guarantee it:
 * **Damaged or hostile files** are parsed defensively: lengths are checked, images are size- and
   dimension-capped before decoding, SVG and other active formats are not rendered, and decrypted names
   are shown as text only.
+* **No media file can make the player go online**: libmpv and FFmpeg know a file by its first bytes,
+  not by its name, and open what a playlist names, also on the internet. A crafted `holiday.mp4` could
+  so report when and from where it is watched. Two locks prevent it. Rust refuses a video or audio file
+  whose first line is text (`not-media`, `crates/pyxis-service/src/playlist.rs`), before any of its bytes
+  reach the player or the desktop `ffmpeg` thumbnail helper: every playlist format they know is text,
+  and no video is. And `libmpv` runs with `access-references=no`, so it opens nothing but the file
+  itself (`load-unsafe-playlists=no` alone does not stop web links). The Android phone app has no
+  `INTERNET` permission and pyxisOS has no network, so neither depends on these locks.
 * **Hardened `.avi` video playback**: `.avi` entries stream strictly in memory via `mpv_stream_cb_add_ro`
   (`pyxis://`) like other videos, with extra container hardening because legacy RIFF/AVI demuxers and
   FFmpeg probing have a larger attack surface. Before any bytes reach `libmpv` or the desktop `ffmpeg`
@@ -441,7 +449,8 @@ it can, but cannot guarantee it:
   or polyglot files (`invalid-avi`) up front. `libmpv` is configured with a narrowed protocol whitelist
   (`http,tcp` for the loopback fallback while primary playback uses the in-memory `pyxis://` stream
   callback, stripping `media_kit`'s default `allowed_extensions=ALL` and blocking `file`/`https`/
-  `tls`/`concat`/`crypto`), `load-unsafe-playlists=no`, `sub-auto=no`, `audio-file-auto=no`, bounded
+  `tls`/`concat`/`crypto`), `load-unsafe-playlists=no`, `access-references=no`, `sub-auto=no`,
+  `audio-file-auto=no`, bounded
   in-memory demuxer buffers (32 MiB forward / 16 MiB back), and explicit demuxer pinning
   (`demuxer-lavf-format=avi` in `libmpv` and `-f avi` in `ffmpeg`) so `.avi` streams cannot trigger
   playlist or arbitrary format probing. **Honest limit:** codecs inside a valid `.avi` container
