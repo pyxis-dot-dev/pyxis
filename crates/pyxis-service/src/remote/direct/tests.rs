@@ -1119,3 +1119,91 @@ fn direct_fetcher_coalesces_range_reads_hits_page_cache_and_honors_cancel() {
     );
     assert!(fetcher3.failures() >= 1);
 }
+
+#[test]
+fn generate_and_stage_ssh_key_stays_in_rust_and_seals_to_keystore() {
+    let app_dir = TempDir::new().unwrap();
+    let usb_dir = TempDir::new().unwrap();
+    let creds = Arc::new(FakeRemoteCreds::default());
+    let svc = make_service(app_dir.path(), Some(creds.clone()));
+
+    let profile_id = "abcdef0123456789abcdef0123456789";
+
+    // 1. Generate Ed25519 keypair: returns ONLY the OpenSSH public key line.
+    let pub_key = svc.direct_remote_generate_ssh_key(profile_id).unwrap();
+    assert!(pub_key.starts_with("ssh-ed25519 "));
+    assert!(pub_key.contains("pyxis-tv"));
+    assert!(!pub_key.contains("PRIVATE KEY"));
+
+    // Saving the profile with `secret = None` seals the staged private key into Keystore.
+    let draft = DirectProfile {
+        id: profile_id.to_owned(),
+        label: "InterServer VPS".into(),
+        protocol: DirectProtocol::Sftp,
+        host: "vps.example.com".into(),
+        port: Some(22),
+        username: "pyxis-ro".into(),
+        remote_path: "/srv/vault".into(),
+        bucket: None,
+        region: None,
+        path_style: false,
+        pinned_host_key_sha256: Some("SHA256:testpinned".into()),
+        credential_mode: DirectCredentialMode::SavedKeystore,
+    };
+    let saved = svc.direct_remote_save(draft, None).unwrap();
+    assert_eq!(saved.id, profile_id);
+    let profile_dir = app_dir.path().join("remote").join(profile_id);
+    assert!(profile_dir.join("cred.pxrc").is_file());
+    let opened = svc.open_direct_cred(&profile_dir, &saved).unwrap();
+    assert!(opened.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    // And the RAM staged copy was cleared after sealing.
+    assert!(
+        !guard(&svc.remote.direct_session_secrets).contains_key(profile_id),
+        "staged secret must be removed from RAM after sealing"
+    );
+
+    // 2. Stage an SSH key file from a local USB directory.
+    let (pem, _) = sftp::generate_ed25519_keypair().unwrap();
+    let key_path = usb_dir.path().join("id_ed25519");
+    fs::write(&key_path, pem.as_bytes()).unwrap();
+    let profile_id_2 = "0123456789abcdef0123456789abcdef";
+    let summary = svc
+        .direct_remote_stage_ssh_key_file(profile_id_2, &key_path, None)
+        .unwrap();
+    assert!(summary.contains("ssh-ed25519"));
+    assert!(summary.contains("SHA256:"));
+    assert!(!summary.contains("PRIVATE KEY"));
+
+    // Discard removes staged key from RAM.
+    svc.direct_remote_discard_staged_credential(profile_id_2);
+    assert!(!guard(&svc.remote.direct_session_secrets).contains_key(profile_id_2));
+
+    // Reject non-PEM files, oversize files, and symlinks.
+    let bogus = usb_dir.path().join("not_a_key.txt");
+    fs::write(&bogus, b"just a text file").unwrap();
+    assert_eq!(
+        svc.direct_remote_stage_ssh_key_file(profile_id_2, &bogus, None)
+            .unwrap_err()
+            .code,
+        "invalid-input"
+    );
+    let huge = usb_dir.path().join("huge.key");
+    fs::write(&huge, vec![b'A'; MAX_CRED_SECRET_BYTES + 1]).unwrap();
+    assert_eq!(
+        svc.direct_remote_stage_ssh_key_file(profile_id_2, &huge, None)
+            .unwrap_err()
+            .code,
+        "invalid-input"
+    );
+    #[cfg(unix)]
+    {
+        let link = usb_dir.path().join("link_key");
+        std::os::unix::fs::symlink(&key_path, &link).unwrap();
+        assert_eq!(
+            svc.direct_remote_stage_ssh_key_file(profile_id_2, &link, None)
+                .unwrap_err()
+                .code,
+            "invalid-input"
+        );
+    }
+}

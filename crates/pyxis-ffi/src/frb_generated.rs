@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -847589101;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1037689941;
 
 // Section: executor
 
@@ -1429,6 +1429,111 @@ fn wire__crate__api__PyxisHandle_direct_remote_delete_impl(
         },
     )
 }
+fn wire__crate__api__PyxisHandle_direct_remote_discard_staged_credential_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "PyxisHandle_direct_remote_discard_staged_credential",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>,
+            >>::sse_decode(&mut deserializer);
+            let api_profile_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::PyxisHandle::direct_remote_discard_staged_credential(
+                        &*api_that_guard,
+                        api_profile_id,
+                    );
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__PyxisHandle_direct_remote_generate_ssh_key_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "PyxisHandle_direct_remote_generate_ssh_key",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>,
+            >>::sse_decode(&mut deserializer);
+            let api_profile_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::dto::FfiError>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = crate::api::PyxisHandle::direct_remote_generate_ssh_key(
+                        &*api_that_guard,
+                        api_profile_id,
+                    )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__PyxisHandle_direct_remote_list_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1638,6 +1743,63 @@ fn wire__crate__api__PyxisHandle_direct_remote_set_credential_mode_impl(
                         api_profile_id,
                         api_mode,
                         api_credential,
+                    )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__PyxisHandle_direct_remote_stage_ssh_key_file_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "PyxisHandle_direct_remote_stage_ssh_key_file",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>,
+            >>::sse_decode(&mut deserializer);
+            let api_profile_id = <String>::sse_decode(&mut deserializer);
+            let api_path = <String>::sse_decode(&mut deserializer);
+            let api_passphrase = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::dto::FfiError>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = crate::api::PyxisHandle::direct_remote_stage_ssh_key_file(
+                        &*api_that_guard,
+                        api_profile_id,
+                        api_path,
+                        api_passphrase,
                     )?;
                     std::result::Result::Ok(output_ok)
                 })())
@@ -9570,208 +9732,220 @@ fn pde_ffi_dispatcher_primary_impl(
             rust_vec_len,
             data_len,
         ),
-        27 => {
+        28 => wire__crate__api__PyxisHandle_direct_remote_generate_ssh_key_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        29 => {
             wire__crate__api__PyxisHandle_direct_remote_list_impl(port, ptr, rust_vec_len, data_len)
         }
-        28 => {
+        30 => {
             wire__crate__api__PyxisHandle_direct_remote_save_impl(port, ptr, rust_vec_len, data_len)
         }
-        29 => wire__crate__api__PyxisHandle_direct_remote_select_impl(
+        31 => wire__crate__api__PyxisHandle_direct_remote_select_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        30 => wire__crate__api__PyxisHandle_direct_remote_set_credential_mode_impl(
+        32 => wire__crate__api__PyxisHandle_direct_remote_set_credential_mode_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        31 => {
+        33 => wire__crate__api__PyxisHandle_direct_remote_stage_ssh_key_file_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        34 => {
             wire__crate__api__PyxisHandle_direct_remote_test_impl(port, ptr, rust_vec_len, data_len)
         }
-        34 => wire__crate__api__PyxisHandle_export_entry_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__PyxisHandle_extract_archive_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__PyxisHandle_extract_disc_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__PyxisHandle_find_duplicates_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__PyxisHandle_fm_apply_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__PyxisHandle_fm_check_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__PyxisHandle_fm_delete_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__PyxisHandle_fm_export_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__PyxisHandle_fm_mkdir_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__PyxisHandle_fm_undo_impl(port, ptr, rust_vec_len, data_len),
-        44 => {
+        37 => wire__crate__api__PyxisHandle_export_entry_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__PyxisHandle_extract_archive_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__PyxisHandle_extract_disc_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__PyxisHandle_find_duplicates_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__PyxisHandle_fm_apply_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__PyxisHandle_fm_check_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__PyxisHandle_fm_delete_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__PyxisHandle_fm_export_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__PyxisHandle_fm_mkdir_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__PyxisHandle_fm_undo_impl(port, ptr, rust_vec_len, data_len),
+        47 => {
             wire__crate__api__PyxisHandle_forget_last_vault_impl(port, ptr, rust_vec_len, data_len)
         }
-        45 => wire__crate__api__PyxisHandle_forget_remote_vault_impl(
+        48 => wire__crate__api__PyxisHandle_forget_remote_vault_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        47 => {
+        50 => {
             wire__crate__api__PyxisHandle_generate_keyfile_impl(port, ptr, rust_vec_len, data_len)
         }
-        48 => wire__crate__api__PyxisHandle_generate_recovery_key_impl(
+        51 => wire__crate__api__PyxisHandle_generate_recovery_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        49 => wire__crate__api__PyxisHandle_generate_video_thumb_impl(
+        52 => wire__crate__api__PyxisHandle_generate_video_thumb_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        50 => wire__crate__api__PyxisHandle_get_disc_image_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__PyxisHandle_get_image_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__PyxisHandle_get_thumbnail_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__PyxisHandle_grow_container_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__PyxisHandle_import_dropped_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__PyxisHandle_import_shared_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__PyxisHandle_inspect_archive_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__PyxisHandle_inspect_disc_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__PyxisHandle_kdf_benchmark_impl(port, ptr, rust_vec_len, data_len),
-        61 => {
+        53 => wire__crate__api__PyxisHandle_get_disc_image_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__PyxisHandle_get_image_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__PyxisHandle_get_thumbnail_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__PyxisHandle_grow_container_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__PyxisHandle_import_dropped_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__PyxisHandle_import_shared_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__PyxisHandle_inspect_archive_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__PyxisHandle_inspect_disc_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__PyxisHandle_kdf_benchmark_impl(port, ptr, rust_vec_len, data_len),
+        64 => {
             wire__crate__api__PyxisHandle_list_disc_folder_impl(port, ptr, rust_vec_len, data_len)
         }
-        62 => wire__crate__api__PyxisHandle_list_entries_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__PyxisHandle_lock_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__PyxisHandle_merge_copies_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__PyxisHandle_mobile_choose_vault_impl(
+        65 => wire__crate__api__PyxisHandle_list_entries_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__PyxisHandle_lock_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__PyxisHandle_merge_copies_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__PyxisHandle_mobile_choose_vault_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        66 => wire__crate__api__PyxisHandle_mobile_vaults_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__PyxisHandle_move_vault_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__PyxisHandle_on_app_paused_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__PyxisHandle_on_app_resumed_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__PyxisHandle_open_disc_pdf_impl(port, ptr, rust_vec_len, data_len),
-        73 => {
+        69 => wire__crate__api__PyxisHandle_mobile_vaults_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__PyxisHandle_move_vault_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__PyxisHandle_on_app_paused_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__PyxisHandle_on_app_resumed_impl(port, ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__PyxisHandle_open_disc_pdf_impl(port, ptr, rust_vec_len, data_len),
+        76 => {
             wire__crate__api__PyxisHandle_open_known_vault_impl(port, ptr, rust_vec_len, data_len)
         }
-        74 => wire__crate__api__PyxisHandle_open_last_vault_impl(port, ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__PyxisHandle_open_merge_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__PyxisHandle_open_pdf_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__PyxisHandle_pick_folder_impl(port, ptr, rust_vec_len, data_len),
-        78 => wire__crate__api__PyxisHandle_pick_keyfile_impl(port, ptr, rust_vec_len, data_len),
-        79 => {
+        77 => wire__crate__api__PyxisHandle_open_last_vault_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__PyxisHandle_open_merge_impl(port, ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__PyxisHandle_open_pdf_impl(port, ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__PyxisHandle_pick_folder_impl(port, ptr, rust_vec_len, data_len),
+        81 => wire__crate__api__PyxisHandle_pick_keyfile_impl(port, ptr, rust_vec_len, data_len),
+        82 => {
             wire__crate__api__PyxisHandle_pick_merge_folder_impl(port, ptr, rust_vec_len, data_len)
         }
-        80 => {
+        83 => {
             wire__crate__api__PyxisHandle_pick_merge_keyfile_impl(port, ptr, rust_vec_len, data_len)
         }
-        81 => {
+        84 => {
             wire__crate__api__PyxisHandle_pick_recover_dest_impl(port, ptr, rust_vec_len, data_len)
         }
-        82 => {
+        85 => {
             wire__crate__api__PyxisHandle_pick_remote_vault_impl(port, ptr, rust_vec_len, data_len)
         }
-        83 => wire__crate__api__PyxisHandle_pick_vault_impl(port, ptr, rust_vec_len, data_len),
-        85 => wire__crate__api__PyxisHandle_quick_disable_impl(port, ptr, rust_vec_len, data_len),
-        86 => wire__crate__api__PyxisHandle_quick_enable_impl(port, ptr, rust_vec_len, data_len),
-        87 => wire__crate__api__PyxisHandle_quick_lock_require_password_impl(
+        86 => wire__crate__api__PyxisHandle_pick_vault_impl(port, ptr, rust_vec_len, data_len),
+        88 => wire__crate__api__PyxisHandle_quick_disable_impl(port, ptr, rust_vec_len, data_len),
+        89 => wire__crate__api__PyxisHandle_quick_enable_impl(port, ptr, rust_vec_len, data_len),
+        90 => wire__crate__api__PyxisHandle_quick_lock_require_password_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        88 => {
+        91 => {
             wire__crate__api__PyxisHandle_quick_set_policy_impl(port, ptr, rust_vec_len, data_len)
         }
-        89 => wire__crate__api__PyxisHandle_quick_status_impl(port, ptr, rust_vec_len, data_len),
-        90 => wire__crate__api__PyxisHandle_quick_unlock_impl(port, ptr, rust_vec_len, data_len),
-        91 => wire__crate__api__PyxisHandle_read_disc_text_impl(port, ptr, rust_vec_len, data_len),
-        92 => wire__crate__api__PyxisHandle_read_text_file_impl(port, ptr, rust_vec_len, data_len),
-        94 => {
+        92 => wire__crate__api__PyxisHandle_quick_status_impl(port, ptr, rust_vec_len, data_len),
+        93 => wire__crate__api__PyxisHandle_quick_unlock_impl(port, ptr, rust_vec_len, data_len),
+        94 => wire__crate__api__PyxisHandle_read_disc_text_impl(port, ptr, rust_vec_len, data_len),
+        95 => wire__crate__api__PyxisHandle_read_text_file_impl(port, ptr, rust_vec_len, data_len),
+        97 => {
             wire__crate__api__PyxisHandle_recover_container_impl(port, ptr, rust_vec_len, data_len)
         }
-        95 => wire__crate__api__PyxisHandle_recover_container_into_dir_impl(
+        98 => wire__crate__api__PyxisHandle_recover_container_into_dir_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        96 => wire__crate__api__PyxisHandle_recover_dest_from_name_impl(
+        99 => wire__crate__api__PyxisHandle_recover_dest_from_name_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        97 => wire__crate__api__PyxisHandle_refresh_remote_impl(port, ptr, rust_vec_len, data_len),
-        98 => wire__crate__api__PyxisHandle_rekey_vault_impl(port, ptr, rust_vec_len, data_len),
-        99 => wire__crate__api__PyxisHandle_remote_details_impl(port, ptr, rust_vec_len, data_len),
-        100 => wire__crate__api__PyxisHandle_remove_recovery_key_impl(
+        100 => wire__crate__api__PyxisHandle_refresh_remote_impl(port, ptr, rust_vec_len, data_len),
+        101 => wire__crate__api__PyxisHandle_rekey_vault_impl(port, ptr, rust_vec_len, data_len),
+        102 => wire__crate__api__PyxisHandle_remote_details_impl(port, ptr, rust_vec_len, data_len),
+        103 => wire__crate__api__PyxisHandle_remove_recovery_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        101 => {
+        104 => {
             wire__crate__api__PyxisHandle_render_pdf_page_impl(port, ptr, rust_vec_len, data_len)
         }
-        102 => wire__crate__api__PyxisHandle_run_merge_impl(port, ptr, rust_vec_len, data_len),
-        103 => {
+        105 => wire__crate__api__PyxisHandle_run_merge_impl(port, ptr, rust_vec_len, data_len),
+        106 => {
             wire__crate__api__PyxisHandle_save_open_version_impl(port, ptr, rust_vec_len, data_len)
         }
-        104 => wire__crate__api__PyxisHandle_save_settings_impl(port, ptr, rust_vec_len, data_len),
-        105 => wire__crate__api__PyxisHandle_save_text_file_impl(port, ptr, rust_vec_len, data_len),
-        106 => wire__crate__api__PyxisHandle_save_to_device_impl(port, ptr, rust_vec_len, data_len),
-        107 => {
+        107 => wire__crate__api__PyxisHandle_save_settings_impl(port, ptr, rust_vec_len, data_len),
+        108 => wire__crate__api__PyxisHandle_save_text_file_impl(port, ptr, rust_vec_len, data_len),
+        109 => wire__crate__api__PyxisHandle_save_to_device_impl(port, ptr, rust_vec_len, data_len),
+        110 => {
             wire__crate__api__PyxisHandle_save_video_thumb_impl(port, ptr, rust_vec_len, data_len)
         }
-        108 => wire__crate__api__PyxisHandle_search_pdf_impl(port, ptr, rust_vec_len, data_len),
-        109 => {
+        111 => wire__crate__api__PyxisHandle_search_pdf_impl(port, ptr, rust_vec_len, data_len),
+        112 => {
             wire__crate__api__PyxisHandle_search_text_files_impl(port, ptr, rust_vec_len, data_len)
         }
-        110 => {
+        113 => {
             wire__crate__api__PyxisHandle_select_folder_path_impl(port, ptr, rust_vec_len, data_len)
         }
-        111 => wire__crate__api__PyxisHandle_set_keyfile_impl(port, ptr, rust_vec_len, data_len),
-        113 => wire__crate__api__PyxisHandle_shared_waiting_impl(port, ptr, rust_vec_len, data_len),
-        114 => wire__crate__api__PyxisHandle_shutdown_impl(port, ptr, rust_vec_len, data_len),
-        115 => wire__crate__api__PyxisHandle_strip_image_metadata_impl(
+        114 => wire__crate__api__PyxisHandle_set_keyfile_impl(port, ptr, rust_vec_len, data_len),
+        116 => wire__crate__api__PyxisHandle_shared_waiting_impl(port, ptr, rust_vec_len, data_len),
+        117 => wire__crate__api__PyxisHandle_shutdown_impl(port, ptr, rust_vec_len, data_len),
+        118 => wire__crate__api__PyxisHandle_strip_image_metadata_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        116 => {
+        119 => {
             wire__crate__api__PyxisHandle_subscribe_events_impl(port, ptr, rust_vec_len, data_len)
         }
-        117 => wire__crate__api__PyxisHandle_sync_status_impl(port, ptr, rust_vec_len, data_len),
-        118 => wire__crate__api__PyxisHandle_tags_add_impl(port, ptr, rust_vec_len, data_len),
-        119 => wire__crate__api__PyxisHandle_tags_delete_impl(port, ptr, rust_vec_len, data_len),
-        120 => wire__crate__api__PyxisHandle_tags_remove_impl(port, ptr, rust_vec_len, data_len),
-        121 => wire__crate__api__PyxisHandle_tags_rename_impl(port, ptr, rust_vec_len, data_len),
-        122 => wire__crate__api__PyxisHandle_unlock_impl(port, ptr, rust_vec_len, data_len),
-        123 => {
+        120 => wire__crate__api__PyxisHandle_sync_status_impl(port, ptr, rust_vec_len, data_len),
+        121 => wire__crate__api__PyxisHandle_tags_add_impl(port, ptr, rust_vec_len, data_len),
+        122 => wire__crate__api__PyxisHandle_tags_delete_impl(port, ptr, rust_vec_len, data_len),
+        123 => wire__crate__api__PyxisHandle_tags_remove_impl(port, ptr, rust_vec_len, data_len),
+        124 => wire__crate__api__PyxisHandle_tags_rename_impl(port, ptr, rust_vec_len, data_len),
+        125 => wire__crate__api__PyxisHandle_unlock_impl(port, ptr, rust_vec_len, data_len),
+        126 => {
             wire__crate__api__PyxisHandle_unlock_readonly_impl(port, ptr, rust_vec_len, data_len)
         }
-        124 => {
+        127 => {
             wire__crate__api__PyxisHandle_unlock_verified_impl(port, ptr, rust_vec_len, data_len)
         }
-        125 => wire__crate__api__PyxisHandle_unlock_with_recovery_key_impl(
+        128 => wire__crate__api__PyxisHandle_unlock_with_recovery_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        126 => wire__crate__api__PyxisHandle_vault_details_impl(port, ptr, rust_vec_len, data_len),
-        127 => wire__crate__api__PyxisHandle_vault_info_impl(port, ptr, rust_vec_len, data_len),
-        128 => wire__crate__api__PyxisHandle_vault_size_impl(port, ptr, rust_vec_len, data_len),
-        129 => wire__crate__api__PyxisHandle_verify_password_readonly_impl(
+        129 => wire__crate__api__PyxisHandle_vault_details_impl(port, ptr, rust_vec_len, data_len),
+        130 => wire__crate__api__PyxisHandle_vault_info_impl(port, ptr, rust_vec_len, data_len),
+        131 => wire__crate__api__PyxisHandle_vault_size_impl(port, ptr, rust_vec_len, data_len),
+        132 => wire__crate__api__PyxisHandle_verify_password_readonly_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        130 => wire__crate__api__PyxisHandle_video_problem_impl(port, ptr, rust_vec_len, data_len),
-        131 => wire__crate__api__PyxisHandle_video_source_impl(port, ptr, rust_vec_len, data_len),
+        133 => wire__crate__api__PyxisHandle_video_problem_impl(port, ptr, rust_vec_len, data_len),
+        134 => wire__crate__api__PyxisHandle_video_source_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -9791,20 +9965,25 @@ fn pde_ffi_dispatcher_sync_impl(
             data_len,
         ),
         5 => wire__crate__api__PyxisHandle_cancel_operation_impl(ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__PyxisHandle_discard_import_impl(ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__PyxisHandle_discard_shared_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__PyxisHandle_forget_verified_impl(ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__PyxisHandle_get_settings_impl(ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__PyxisHandle_interrupt_remote_impl(ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__PyxisHandle_on_drag_drop_impl(ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__PyxisHandle_on_window_hidden_impl(ptr, rust_vec_len, data_len),
-        84 => wire__crate__api__PyxisHandle_platform_info_impl(ptr, rust_vec_len, data_len),
-        93 => wire__crate__api__PyxisHandle_record_watchdog_probe_impl(ptr, rust_vec_len, data_len),
-        112 => {
+        27 => wire__crate__api__PyxisHandle_direct_remote_discard_staged_credential_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        35 => wire__crate__api__PyxisHandle_discard_import_impl(ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__PyxisHandle_discard_shared_impl(ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__PyxisHandle_forget_verified_impl(ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__PyxisHandle_get_settings_impl(ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__PyxisHandle_interrupt_remote_impl(ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__PyxisHandle_on_drag_drop_impl(ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__PyxisHandle_on_window_hidden_impl(ptr, rust_vec_len, data_len),
+        87 => wire__crate__api__PyxisHandle_platform_info_impl(ptr, rust_vec_len, data_len),
+        96 => wire__crate__api__PyxisHandle_record_watchdog_probe_impl(ptr, rust_vec_len, data_len),
+        115 => {
             wire__crate__api__PyxisHandle_set_remote_cache_limit_impl(ptr, rust_vec_len, data_len)
         }
-        132 => wire__crate__api__create_app_impl(ptr, rust_vec_len, data_len),
-        133 => wire__crate__api__kdf_presets_impl(ptr, rust_vec_len, data_len),
+        135 => wire__crate__api__create_app_impl(ptr, rust_vec_len, data_len),
+        136 => wire__crate__api__kdf_presets_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

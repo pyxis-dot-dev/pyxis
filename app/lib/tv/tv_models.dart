@@ -1,5 +1,18 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:pyxis/bridge/dto.dart';
+
+/// Generates a 32-lowercase-hex direct remote profile ID matching Rust's
+/// `is_valid_profile_id` requirement.
+String generateDirectProfileId() {
+  final rng = math.Random.secure();
+  final buf = StringBuffer();
+  for (var i = 0; i < 16; i++) {
+    buf.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+  }
+  return buf.toString();
+}
 
 /// Supported direct network protocols for read-only Android TV remote vaults.
 enum TvRemoteProtocol {
@@ -265,6 +278,22 @@ class TvUsbVault {
       Object.hash(volumeLabel, vaultName, vaultPath, isPackLayout);
 }
 
+/// Non-secret metadata for a candidate keyfile or SSH private key on USB.
+@immutable
+class TvUsbKeyfile {
+  const TvUsbKeyfile({
+    required this.volumeLabel,
+    required this.fileName,
+    required this.filePath,
+    required this.sizeBytes,
+  });
+
+  final String volumeLabel;
+  final String fileName;
+  final String filePath;
+  final int sizeBytes;
+}
+
 /// SFTP host-key verification prompt or mismatch refusal.
 @immutable
 class TvHostKeyChallenge {
@@ -385,6 +414,10 @@ class TvSourcesController extends ChangeNotifier {
     this.onOpenUsbVault,
     this.onSetCacheLimit,
     this.onUpdateCredentialMode,
+    this.onGenerateSshKey,
+    this.onStageSshKeyFile,
+    this.onDiscardStagedCredential,
+    this.onListUsbKeyfiles,
   }) : _remoteProfiles = List<TvRemoteProfile>.from(initialRemoteProfiles),
        _usbVaults = List<TvUsbVault>.from(initialUsbVaults),
        _cacheLimit = initialCacheLimit,
@@ -414,6 +447,15 @@ class TvSourcesController extends ChangeNotifier {
     String? secret,
   })?
   onUpdateCredentialMode;
+  final Future<String> Function(String profileId)? onGenerateSshKey;
+  final Future<String> Function(
+    String profileId,
+    String filePath, {
+    String? passphrase,
+  })?
+  onStageSshKeyFile;
+  final void Function(String profileId)? onDiscardStagedCredential;
+  final Future<List<TvUsbKeyfile>> Function()? onListUsbKeyfiles;
 
   final List<TvRemoteProfile> _remoteProfiles;
   List<TvUsbVault> _usbVaults;
@@ -474,6 +516,41 @@ class TvSourcesController extends ChangeNotifier {
       return onTestConnection!(profile, secret);
     }
     return const TvConnectionTestResult.success('Connection verified.');
+  }
+
+  /// Generates an Ed25519 SSH keypair inside Rust, staging the private key in
+  /// Rust RAM for [profileId] and returning ONLY the OpenSSH public key line.
+  Future<String> generateSshKey(String profileId) async {
+    if (onGenerateSshKey != null) {
+      return onGenerateSshKey!(profileId);
+    }
+    return 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIInMemoryTestTvPublicKey pyxis-tv';
+  }
+
+  /// Loads an SSH private key file from USB directly inside Rust, staging it
+  /// in RAM for [profileId] and returning a non-secret summary.
+  Future<String> stageSshKeyFile(
+    String profileId,
+    String filePath, {
+    String? passphrase,
+  }) async {
+    if (onStageSshKeyFile != null) {
+      return onStageSshKeyFile!(profileId, filePath, passphrase: passphrase);
+    }
+    return 'ssh-ed25519 SHA256:TestUsbKeyFingerprint';
+  }
+
+  /// Discards any unsaved RAM-staged SSH key or credential for [profileId].
+  void discardStagedCredential(String profileId) {
+    onDiscardStagedCredential?.call(profileId);
+  }
+
+  /// Lists candidate key files on attached USB drives (metadata only).
+  Future<List<TvUsbKeyfile>> listUsbKeyfiles() async {
+    if (onListUsbKeyfiles != null) {
+      return onListUsbKeyfiles!();
+    }
+    return const [];
   }
 
   Future<void> saveProfile(

@@ -486,6 +486,177 @@ void main() {
       expect(savedProfile!.bucket, 'pyxis-tv-bucket');
       expect(savedProfile!.endpointSummary, contains('s3://pyxis-tv-bucket'));
     });
+
+    testWidgets(
+      'Add Remote wizard: D-pad scrolls past inputs without keyboard trap and Back stays anchored',
+      (tester) async {
+        _setTvViewport(tester);
+        final sources = TvSourcesController();
+        addTearDown(sources.dispose);
+
+        await tester.pumpWidget(
+          _wrapTv(
+            TvSourcesScreen(
+              sources: sources,
+              onSelectRemote: (_) {},
+              onSelectUsb: (_) {},
+              onOpenSettings: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('+ Add Remote Vault'));
+        await tester.pumpAndSettle();
+
+        // Starts focused on SFTP protocol button; D-pad Down moves onto Vault Name
+        // in browse mode (no 'Editing' badge, soft keyboard NOT popped up).
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        expect(find.text('OK to edit'), findsOneWidget);
+        expect(find.text('Editing'), findsNothing);
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'Vault Name');
+
+        // Another D-pad Down glides cleanly past Vault Name onto SFTP Host!
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'SFTP Host');
+        expect(find.text('Editing'), findsNothing);
+
+        // Press Select on SFTP Host -> enters edit mode.
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+        expect(find.text('Editing'), findsOneWidget);
+
+        // Press Back/Escape -> exits edit mode and stays anchored on SFTP Host
+        // (never closes the wizard and never jumps back to the top!).
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(find.text('Add Remote Vault'), findsOneWidget);
+        expect(find.text('Editing'), findsNothing);
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'SFTP Host');
+
+        // D-pad Down continues smoothly to Remote Vault Path -> Username.
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        expect(
+          FocusManager.instance.primaryFocus?.debugLabel,
+          'Remote Vault Path',
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'Username');
+      },
+    );
+
+    testWidgets(
+      'Add Remote wizard: SFTP supports TV-generated Ed25519 key and USB SSH key without leaking private key to Dart',
+      (tester) async {
+        _setTvViewport(tester);
+        TvRemoteProfile? savedProfile;
+        String? savedSecret = 'sentinel';
+        String? generatedForId;
+        String? stagedPath;
+
+        final sources = TvSourcesController(
+          onGenerateSshKey: (profileId) async {
+            generatedForId = profileId;
+            return 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestGeneratedTvKey pyxis-tv';
+          },
+          onListUsbKeyfiles: () async => const [
+            TvUsbKeyfile(
+              volumeLabel: 'USB_KEYS',
+              fileName: 'id_ed25519',
+              filePath: '/storage/USB1/id_ed25519',
+              sizeBytes: 419,
+            ),
+          ],
+          onStageSshKeyFile: (profileId, path, {passphrase}) async {
+            stagedPath = path;
+            return 'ssh-ed25519 SHA256:UsbKeyFingerprint123';
+          },
+          onSaveProfile: (profile, secret) async {
+            savedProfile = profile;
+            savedSecret = secret;
+          },
+        );
+        addTearDown(sources.dispose);
+
+        await tester.pumpWidget(
+          _wrapTv(
+            TvSourcesScreen(
+              sources: sources,
+              onSelectRemote: (_) {},
+              onSelectUsb: (_) {},
+              onOpenSettings: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('+ Add Remote Vault'));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_label_field')),
+          'InterServer Storage',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_host_field')),
+          'storage.example.com',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_username_field')),
+          'pyxis-ro',
+        );
+
+        // 1. Switch to Generate TV SSH Key and generate an Ed25519 keypair.
+        await tester.ensureVisible(find.text('Generate TV SSH Key'));
+        await tester.tap(find.text('Generate TV SSH Key'));
+        await tester.pumpAndSettle();
+
+        await tester.ensureVisible(find.text('Generate Ed25519 Key'));
+        await tester.tap(find.text('Generate Ed25519 Key'));
+        await tester.pumpAndSettle();
+
+        expect(generatedForId, isNotNull);
+        expect(
+          RegExp(r'^[0-9a-f]{32}$').hasMatch(generatedForId!),
+          isTrue,
+          reason: 'Profile ID must be 32 lowercase hex matching Rust validation',
+        );
+        expect(find.byKey(const Key('tv_generated_ssh_pubkey')), findsOneWidget);
+        expect(find.textContaining('ssh-ed25519 AAAAC3'), findsOneWidget);
+
+        // 2. Also verify USB SSH key staging flow.
+        await tester.ensureVisible(find.text('SSH Key (USB / Paste)'));
+        await tester.tap(find.text('SSH Key (USB / Paste)'));
+        await tester.pumpAndSettle();
+
+        await tester.ensureVisible(find.text('Pick Key from USB'));
+        await tester.tap(find.text('Pick Key from USB'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Select SSH Key File from USB'), findsOneWidget);
+        await tester.tap(find.text('id_ed25519'));
+        await tester.pumpAndSettle();
+
+        expect(stagedPath, '/storage/USB1/id_ed25519');
+        expect(find.byKey(const Key('tv_staged_usb_ssh_key')), findsOneWidget);
+        expect(
+          find.textContaining('SHA256:UsbKeyFingerprint123'),
+          findsOneWidget,
+        );
+
+        // Saving sends secret == null (private key stays strictly in Rust).
+        await tester.tap(find.text('Save Vault'));
+        await tester.pumpAndSettle();
+
+        expect(savedProfile, isNotNull);
+        expect(savedProfile!.id, generatedForId);
+        expect(savedSecret, isNull);
+      },
+    );
   });
 
   group('TvUnlockScreen', () {

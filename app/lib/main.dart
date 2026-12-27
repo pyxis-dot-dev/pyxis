@@ -170,6 +170,28 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               ),
           ];
         },
+        onGenerateSshKey: (profileId) =>
+            widget.backend.directRemoteGenerateSshKey(profileId),
+        onStageSshKeyFile: (profileId, filePath, {passphrase}) =>
+            widget.backend.directRemoteStageSshKeyFile(
+              profileId: profileId,
+              path: filePath,
+              passphrase: passphrase,
+            ),
+        onDiscardStagedCredential: (profileId) =>
+            widget.backend.directRemoteDiscardStagedCredential(profileId),
+        onListUsbKeyfiles: () async {
+          final found = await PyxisAndroidChannel.listUsbKeyfiles();
+          return [
+            for (final k in found)
+              TvUsbKeyfile(
+                volumeLabel: k.volumeLabel,
+                fileName: k.fileName,
+                filePath: k.filePath,
+                sizeBytes: k.sizeBytes,
+              ),
+          ];
+        },
       );
       unawaited(
         widget.backend.directRemoteList().then((profiles) {

@@ -637,3 +637,50 @@ pub(super) fn validate_sftp_path(path: &str) -> Result<String, AppError> {
         Ok(parts.join("/"))
     }
 }
+
+/// Generates a fresh Ed25519 SSH keypair in RAM.
+///
+/// Returns `(openssh_private_key_pem, openssh_public_key_line)`. The private
+/// key stays wrapped in `Zeroizing<String>` inside Rust and never crosses FFI.
+pub(super) fn generate_ed25519_keypair() -> Result<(Zeroizing<String>, String), AppError> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed).map_err(|_| AppError::kind(Problem::Other))?;
+    let keypair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed);
+    let mut private_key = russh::keys::PrivateKey::from(keypair);
+    private_key.set_comment("pyxis-tv");
+    let pem = private_key
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .map_err(|_| AppError::kind(Problem::Other))?;
+    let mut public_key = private_key.public_key().clone();
+    public_key.set_comment("pyxis-tv");
+    let public_line = public_key
+        .to_openssh()
+        .map_err(|_| AppError::kind(Problem::Other))?;
+    Ok((pem, public_line))
+}
+
+/// Validates an OpenSSH/PEM private key (with optional passphrase) and returns
+/// a non-secret display summary (`"<algorithm> <SHA256:...>"`).
+pub(super) fn validate_ssh_private_key(
+    pem: &str,
+    passphrase: Option<&str>,
+) -> Result<String, AppError> {
+    let trimmed = pem.trim();
+    if !trimmed.starts_with("-----BEGIN ") {
+        return Err(AppError::with(
+            Problem::InvalidInput,
+            "Selected file is not a valid PEM or OpenSSH private key.",
+        ));
+    }
+    let key = decode_secret_key(trimmed, passphrase).map_err(|_| {
+        AppError::with(
+            Problem::RemoteAuthFailed,
+            "Could not unlock SSH private key. Check the key file and passphrase.",
+        )
+    })?;
+    Ok(format!(
+        "{} {}",
+        key.algorithm(),
+        key.fingerprint(HashAlg::Sha256)
+    ))
+}

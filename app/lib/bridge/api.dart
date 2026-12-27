@@ -149,6 +149,13 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   /// Deletes a saved direct remote vault profile, its mirror/cache, and any Keystore alias.
   Future<void> directRemoteDelete({required String profileId});
 
+  /// Discards any unsaved RAM-staged SSH key or credential for `profile_id`.
+  void directRemoteDiscardStagedCredential({required String profileId});
+
+  /// Generates an Ed25519 SSH keypair inside Rust, stages the private key in
+  /// RAM for `profile_id`, and returns ONLY the OpenSSH public key line.
+  Future<String> directRemoteGenerateSshKey({required String profileId});
+
   /// Lists saved direct remote vault profiles (Android TV).
   Future<List<FfiDirectProfile>> directRemoteList();
 
@@ -169,6 +176,14 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required String profileId,
     required String mode,
     String? credential,
+  });
+
+  /// Loads an OpenSSH/PEM private key from a local (e.g. USB) path in Rust,
+  /// stages it in RAM for `profile_id`, and returns a non-secret summary.
+  Future<String> directRemoteStageSshKeyFile({
+    required String profileId,
+    required String path,
+    String? passphrase,
   });
 
   /// Tests connectivity, host key pinning, and vault presence for a direct remote profile.

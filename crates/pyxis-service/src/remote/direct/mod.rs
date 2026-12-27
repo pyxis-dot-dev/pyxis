@@ -201,6 +201,21 @@ impl AppService {
     ) -> Result<FolderInfo, AppError> {
         Err(AppError::kind(Problem::NotOnThisDevice))
     }
+
+    pub fn direct_remote_generate_ssh_key(&self, _profile_id: &str) -> Result<String, AppError> {
+        Err(AppError::kind(Problem::NotOnThisDevice))
+    }
+
+    pub fn direct_remote_stage_ssh_key_file(
+        &self,
+        _profile_id: &str,
+        _path: &std::path::Path,
+        _passphrase: Option<Zeroizing<String>>,
+    ) -> Result<String, AppError> {
+        Err(AppError::kind(Problem::NotOnThisDevice))
+    }
+
+    pub fn direct_remote_discard_staged_credential(&self, _profile_id: &str) {}
 }
 
 // ---- Full implementation when `--features remote-direct` is enabled --------
@@ -529,6 +544,91 @@ impl AppService {
         Ok(all_profiles_in(&root).into_iter().map(|(_, p)| p).collect())
     }
 
+    /// Generates a fresh Ed25519 SSH keypair in Rust, stages the private key
+    /// in RAM (`Zeroizing`) for `profile_id`, and returns ONLY the OpenSSH
+    /// public key line (`ssh-ed25519 ... pyxis-tv`) for display.
+    pub fn direct_remote_generate_ssh_key(&self, profile_id: &str) -> Result<String, AppError> {
+        if self.pyxis_os {
+            return Err(AppError::kind(Problem::NotOnThisDevice));
+        }
+        if !is_valid_profile_id(profile_id) {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "Invalid remote profile id.",
+            ));
+        }
+        let (pem, public_line) = sftp::generate_ed25519_keypair()?;
+        guard(&self.remote.direct_session_secrets).insert(profile_id.to_owned(), pem);
+        Ok(public_line)
+    }
+
+    /// Reads an OpenSSH/PEM private key directly from a local (e.g. USB) file
+    /// in Rust, validates it (with optional passphrase), stages it in RAM
+    /// (`Zeroizing`) for `profile_id`, and returns a non-secret algorithm +
+    /// SHA-256 fingerprint summary. The private key never crosses into Dart.
+    pub fn direct_remote_stage_ssh_key_file(
+        &self,
+        profile_id: &str,
+        path: &Path,
+        passphrase: Option<Zeroizing<String>>,
+    ) -> Result<String, AppError> {
+        if self.pyxis_os {
+            return Err(AppError::kind(Problem::NotOnThisDevice));
+        }
+        if !is_valid_profile_id(profile_id) {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "Invalid remote profile id.",
+            ));
+        }
+        let meta = fs::symlink_metadata(path).map_err(|_| {
+            AppError::with(
+                Problem::NotFound,
+                "Could not open the selected SSH key file.",
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "SSH key must be a regular file (symlinks are not allowed).",
+            ));
+        }
+        if meta.len() == 0 || meta.len() > MAX_CRED_SECRET_BYTES as u64 {
+            return Err(AppError::with(
+                Problem::InvalidInput,
+                "SSH key file is empty or too large (max 64 KiB).",
+            ));
+        }
+        let raw = Zeroizing::new(fs::read(path).map_err(|_| {
+            AppError::with(
+                Problem::NotFound,
+                "Could not read the selected SSH key file.",
+            )
+        })?);
+        let text = Zeroizing::new(String::from_utf8(raw.to_vec()).map_err(|_| {
+            AppError::with(
+                Problem::InvalidInput,
+                "SSH key file must be UTF-8 PEM or OpenSSH text.",
+            )
+        })?);
+        let pass_ref = passphrase
+            .as_deref()
+            .map(String::as_str)
+            .filter(|p| !p.is_empty());
+        let summary = sftp::validate_ssh_private_key(&text, pass_ref)?;
+        let staged = match pass_ref {
+            Some(pass) => Zeroizing::new(format!("{}\0{pass}", text.trim())),
+            None => Zeroizing::new(text.trim().to_owned()),
+        };
+        guard(&self.remote.direct_session_secrets).insert(profile_id.to_owned(), staged);
+        Ok(summary)
+    }
+
+    /// Discards any unsaved RAM-staged SSH key or credential for `profile_id`.
+    pub fn direct_remote_discard_staged_credential(&self, profile_id: &str) {
+        guard(&self.remote.direct_session_secrets).remove(profile_id);
+    }
+
     /// Tests connectivity, SFTP host key pinning, authentication, and pack-vault
     /// structure for `profile` without modifying any saved state.
     pub fn direct_remote_test(
@@ -541,8 +641,13 @@ impl AppService {
         }
         let existing_id = is_valid_profile_id(&profile.id);
         let profile = validate_and_normalize_profile(profile)?;
-        let resolved_secret = if let Some(s) = secret {
+        let resolved_secret = if let Some(s) = secret.filter(|s| !s.is_empty()) {
             s
+        } else if let Some(staged) = guard(&self.remote.direct_session_secrets)
+            .get(&profile.id)
+            .cloned()
+        {
+            staged
         } else if existing_id {
             let dir = self.direct_profile_dir(&profile.id)?;
             match self.resolve_direct_secret(&dir, &profile, None) {
@@ -604,7 +709,12 @@ impl AppService {
 
         match profile.credential_mode {
             DirectCredentialMode::SavedKeystore => {
-                if let Some(s) = secret {
+                let to_seal = secret.filter(|s| !s.is_empty()).or_else(|| {
+                    guard(&self.remote.direct_session_secrets)
+                        .get(&profile.id)
+                        .cloned()
+                });
+                if let Some(s) = to_seal {
                     self.seal_direct_cred(&dir, &profile, &s)?;
                 } else {
                     let has_existing_compatible = existing
@@ -622,6 +732,7 @@ impl AppService {
             }
             DirectCredentialMode::AskEveryTime => {
                 self.delete_direct_cred(&dir, &profile.id);
+                guard(&self.remote.direct_session_secrets).remove(&profile.id);
             }
         }
 

@@ -225,8 +225,10 @@ class _TvUnlockScreenState extends State<TvUnlockScreen> {
                         ),
                         const SizedBox(height: 22),
                         if (widget.source.requiresServerCredential) ...[
-                          TextField(
-                            key: const Key('tv_unlock_server_secret_field'),
+                          TvTextField(
+                            fieldKey: const Key(
+                              'tv_unlock_server_secret_field',
+                            ),
                             controller: _serverSecretCtrl,
                             enabled: !app.busy,
                             obscureText: true,
@@ -234,15 +236,14 @@ class _TvUnlockScreenState extends State<TvUnlockScreen> {
                             autocorrect: false,
                             textInputAction: TextInputAction.next,
                             onSubmitted: (_) => _passphraseFocus.requestFocus(),
-                            decoration: const InputDecoration(
-                              labelText: 'Server Credential',
-                              hintText: 'Held in RAM only; wiped on Lock',
-                            ),
+                            labelText: 'Server Credential',
+                            hintText:
+                                'Password or PEM key — held in RAM only, wiped on Lock',
                           ),
                           const SizedBox(height: 14),
                         ],
-                        TextField(
-                          key: const Key('tv_unlock_passphrase_field'),
+                        TvTextField(
+                          fieldKey: const Key('tv_unlock_passphrase_field'),
                           controller: _passphraseCtrl,
                           focusNode: _passphraseFocus,
                           enabled: !app.busy,
@@ -251,11 +252,9 @@ class _TvUnlockScreenState extends State<TvUnlockScreen> {
                           autocorrect: false,
                           textInputAction: TextInputAction.done,
                           onSubmitted: (_) => unawaited(_submit()),
-                          decoration: const InputDecoration(
-                            labelText: 'Vault Passphrase',
-                            hintText:
-                                'Use Android TV Remote app or keyboard to type',
-                          ),
+                          labelText: 'Vault Passphrase',
+                          hintText:
+                              'Press OK to type with Android TV Remote or keyboard',
                         ),
                         if (_requiresKeyfile) ...[
                           const SizedBox(height: 16),

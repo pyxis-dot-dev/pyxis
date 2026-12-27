@@ -495,14 +495,12 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
     return Row(
       children: [
         Expanded(
-          child: TextField(
-            key: const Key('tv_browser_search_field'),
+          child: TvTextField(
+            fieldKey: const Key('tv_browser_search_field'),
             controller: _searchCtrl,
             onChanged: browser.setSearch,
-            decoration: const InputDecoration(
-              labelText: 'Search files by name',
-              hintText: 'Type part of a filename…',
-            ),
+            labelText: 'Search files by name',
+            hintText: 'Press OK to type part of a filename…',
           ),
         ),
         const SizedBox(width: 12),

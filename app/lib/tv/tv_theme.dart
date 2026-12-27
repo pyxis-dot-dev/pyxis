@@ -96,6 +96,9 @@ class _TvFocusableCardState extends State<TvFocusableCard> {
     if (_focused != focused) {
       setState(() => _focused = focused);
     }
+    if (focused) {
+      _scrollFocusedIntoView(context);
+    }
     widget.onFocusChange?.call(focused);
   }
 
@@ -245,6 +248,9 @@ class _TvActionButtonState extends State<TvActionButton> {
         canRequestFocus: enabled,
         onFocusChange: (focused) {
           if (_focused != focused) setState(() => _focused = focused);
+          if (focused) {
+            _scrollFocusedIntoView(context);
+          }
         },
         onKeyEvent: _handleKeyEvent,
         child: GestureDetector(
@@ -333,6 +339,337 @@ class TvBadge extends StatelessWidget {
           fontSize: 12,
           fontWeight: FontWeight.w700,
           letterSpacing: 0.3,
+        ),
+      ),
+    );
+  }
+}
+
+void _scrollFocusedIntoView(
+  BuildContext context, {
+  double alignment = 0.35,
+}) {
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (!context.mounted) return;
+    if (Scrollable.maybeOf(context) == null) return;
+    Scrollable.ensureVisible(
+      context,
+      alignment: alignment,
+      duration: const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+    );
+  });
+}
+
+/// Leanback-style two-stage TV text input.
+///
+/// Prevents the classic Android TV D-pad trap where scrolling past a `TextField`
+/// immediately pops up the soft keyboard and dismissing the keyboard bounces
+/// focus back to the top of the screen:
+///
+/// 1. **Browse mode (default):** D-pad Up/Down/Left/Right moves focus cleanly
+///    across the outer container and smoothly scrolls it into view without
+///    opening the on-screen keyboard.
+/// 2. **Edit mode:** Pressing Select/Enter (or tapping) activates the inner
+///    `TextField` and opens the IME / accepts Google TV Remote phone input.
+///    Pressing Back, Done, or single-line Up/Down exits edit mode, hides the
+///    IME, and keeps focus anchored on this field.
+class TvTextField extends StatefulWidget {
+  const TvTextField({
+    super.key,
+    this.fieldKey,
+    required this.controller,
+    required this.labelText,
+    this.hintText,
+    this.focusNode,
+    this.enabled = true,
+    this.obscureText = false,
+    this.enableSuggestions = false,
+    this.autocorrect = false,
+    this.keyboardType,
+    this.textInputAction = TextInputAction.done,
+    this.maxLines = 1,
+    this.minLines,
+    this.autofocus = false,
+    this.monospace = false,
+    this.onChanged,
+    this.onSubmitted,
+  });
+
+  final Key? fieldKey;
+  final TextEditingController controller;
+  final String labelText;
+  final String? hintText;
+  final FocusNode? focusNode;
+  final bool enabled;
+  final bool obscureText;
+  final bool enableSuggestions;
+  final bool autocorrect;
+  final TextInputType? keyboardType;
+  final TextInputAction textInputAction;
+  final int maxLines;
+  final int? minLines;
+  final bool autofocus;
+  final bool monospace;
+  final ValueChanged<String>? onChanged;
+  final ValueChanged<String>? onSubmitted;
+
+  @override
+  State<TvTextField> createState() => _TvTextFieldState();
+}
+
+class _TvTextFieldState extends State<TvTextField> with WidgetsBindingObserver {
+  late final FocusNode _outerFocus;
+  late final bool _ownsOuterFocus;
+  late final FocusNode _innerFocus;
+
+  bool _outerFocused = false;
+  bool _editing = false;
+  bool _imeWasVisible = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _ownsOuterFocus = widget.focusNode == null;
+    _outerFocus = widget.focusNode ?? FocusNode(debugLabel: widget.labelText);
+    _innerFocus = FocusNode(
+      debugLabel: '${widget.labelText} (edit)',
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: _handleInnerKeyEvent,
+    );
+    _innerFocus.addListener(_onInnerFocusChanged);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _innerFocus.removeListener(_onInnerFocusChanged);
+    _innerFocus.dispose();
+    if (_ownsOuterFocus) {
+      _outerFocus.dispose();
+    }
+    super.dispose();
+  }
+
+  double _currentBottomInset() {
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return 0;
+    return views.first.viewInsets.bottom;
+  }
+
+  @override
+  void didChangeMetrics() {
+    final inset = _currentBottomInset();
+    if (_editing && inset > 0) {
+      _imeWasVisible = true;
+    } else if (_editing && _imeWasVisible && inset == 0) {
+      // User dismissed Android TV's on-screen keyboard with Back: exit edit
+      // mode and keep focus anchored on this field instead of bouncing to top.
+      _imeWasVisible = false;
+      _exitEditMode(restoreOuterFocus: true);
+    }
+  }
+
+  void _onInnerFocusChanged() {
+    if (!_innerFocus.hasFocus && _editing) {
+      _imeWasVisible = false;
+      _innerFocus.canRequestFocus = false;
+      _innerFocus.skipTraversal = true;
+      _outerFocus.canRequestFocus = widget.enabled;
+      _outerFocus.skipTraversal = !widget.enabled;
+      if (mounted) {
+        setState(() => _editing = false);
+      } else {
+        _editing = false;
+      }
+      // If Android IME teardown dropped focus to nothing, anchor it back here.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _editing) return;
+        if (FocusManager.instance.primaryFocus == null && widget.enabled) {
+          _outerFocus.requestFocus();
+        }
+      });
+    }
+  }
+
+  void _enterEditMode() {
+    if (!widget.enabled) return;
+    _imeWasVisible = _currentBottomInset() > 0;
+    _outerFocus.canRequestFocus = false;
+    _outerFocus.skipTraversal = true;
+    _innerFocus.canRequestFocus = true;
+    _innerFocus.skipTraversal = false;
+    if (!_editing) {
+      setState(() => _editing = true);
+    }
+    _innerFocus.requestFocus();
+    _scrollFocusedIntoView(context, alignment: 0.18);
+  }
+
+  void _exitEditMode({
+    required bool restoreOuterFocus,
+    TraversalDirection? thenMove,
+  }) {
+    _imeWasVisible = false;
+    _innerFocus.canRequestFocus = false;
+    _innerFocus.skipTraversal = true;
+    _outerFocus.canRequestFocus = widget.enabled;
+    _outerFocus.skipTraversal = !widget.enabled;
+    if (_editing && mounted) {
+      setState(() => _editing = false);
+    } else {
+      _editing = false;
+    }
+    if (restoreOuterFocus && mounted && widget.enabled) {
+      _outerFocus.requestFocus();
+      if (thenMove != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          _outerFocus.focusInDirection(thenMove);
+        });
+      }
+    }
+    SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+  }
+
+  KeyEventResult _handleOuterKeyEvent(FocusNode node, KeyEvent event) {
+    if (!widget.enabled || _editing) return KeyEventResult.ignored;
+    if (event is KeyDownEvent && isTvActivateKey(event.logicalKey)) {
+      _enterEditMode();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  KeyEventResult _handleInnerKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_editing || event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (isTvBackKey(key)) {
+      _exitEditMode(restoreOuterFocus: true);
+      return KeyEventResult.handled;
+    }
+    if (widget.maxLines == 1 && key == LogicalKeyboardKey.arrowDown) {
+      _exitEditMode(
+        restoreOuterFocus: true,
+        thenMove: TraversalDirection.down,
+      );
+      return KeyEventResult.handled;
+    }
+    if (widget.maxLines == 1 && key == LogicalKeyboardKey.arrowUp) {
+      _exitEditMode(
+        restoreOuterFocus: true,
+        thenMove: TraversalDirection.up,
+      );
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    final highlighted = _editing || _outerFocused;
+    final borderColor = _editing
+        ? p.text
+        : (_outerFocused ? p.accent : p.line);
+    final borderWidth = highlighted ? 2.5 : 1.0;
+
+    return Focus(
+      focusNode: _outerFocus,
+      autofocus: widget.autofocus,
+      canRequestFocus: widget.enabled && !_editing,
+      skipTraversal: !widget.enabled || _editing,
+      onFocusChange: (focused) {
+        if (_outerFocused != focused) {
+          setState(() => _outerFocused = focused);
+        }
+        if (focused && !_editing) {
+          _scrollFocusedIntoView(context);
+        }
+      },
+      onKeyEvent: _handleOuterKeyEvent,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 120),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        decoration: BoxDecoration(
+          color: widget.enabled ? p.bg : p.panel.withValues(alpha: 0.5),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: borderColor, width: borderWidth),
+          boxShadow: highlighted
+              ? [
+                  BoxShadow(
+                    color: p.accent.withValues(alpha: _editing ? 0.35 : 0.25),
+                    blurRadius: 10,
+                  ),
+                ]
+              : const [],
+        ),
+        child: Row(
+          crossAxisAlignment: widget.maxLines > 1
+              ? CrossAxisAlignment.start
+              : CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: TextField(
+                key: widget.fieldKey,
+                controller: widget.controller,
+                focusNode: _innerFocus,
+                enabled: widget.enabled,
+                obscureText: widget.obscureText,
+                enableSuggestions: widget.enableSuggestions,
+                autocorrect: widget.autocorrect,
+                keyboardType: widget.keyboardType,
+                textInputAction: widget.textInputAction,
+                maxLines: widget.maxLines,
+                minLines: widget.minLines,
+                style: TextStyle(
+                  color: p.text,
+                  fontSize: 16,
+                  fontFamily: widget.monospace ? 'monospace' : null,
+                ),
+                onTap: _enterEditMode,
+                onChanged: widget.onChanged,
+                onSubmitted: (value) {
+                  widget.onSubmitted?.call(value);
+                  if (widget.textInputAction == TextInputAction.next) {
+                    _exitEditMode(
+                      restoreOuterFocus: true,
+                      thenMove: TraversalDirection.down,
+                    );
+                  } else {
+                    _exitEditMode(restoreOuterFocus: true);
+                  }
+                },
+                decoration: InputDecoration(
+                  labelText: widget.labelText,
+                  hintText: widget.hintText,
+                  border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
+                  disabledBorder: InputBorder.none,
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                ),
+              ),
+            ),
+            if (_outerFocused && !_editing && widget.enabled) ...[
+              const SizedBox(width: 10),
+              TvBadge(
+                label: 'OK to edit',
+                color: p.accent.withValues(alpha: 0.18),
+                textColor: p.accent,
+              ),
+            ] else if (_editing) ...[
+              const SizedBox(width: 10),
+              TvBadge(
+                label: 'Editing',
+                color: p.panel2,
+                textColor: p.text,
+              ),
+            ],
+          ],
         ),
       ),
     );

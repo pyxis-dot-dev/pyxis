@@ -181,6 +181,13 @@ abstract class PyxisBackend {
     required String profileId,
     String? serverCredential,
   });
+  Future<String> directRemoteGenerateSshKey(String profileId);
+  Future<String> directRemoteStageSshKeyFile({
+    required String profileId,
+    required String path,
+    String? passphrase,
+  });
+  void directRemoteDiscardStagedCredential(String profileId);
 
   /// Ends every wait for the other app. Comes before [lock] and
   /// [onAppPaused], which could else not start: every worker may be waiting.
@@ -534,6 +541,22 @@ class FfiPyxisBackend implements PyxisBackend {
     profileId: profileId,
     serverCredential: serverCredential,
   );
+  @override
+  Future<String> directRemoteGenerateSshKey(String profileId) =>
+      _handle.directRemoteGenerateSshKey(profileId: profileId);
+  @override
+  Future<String> directRemoteStageSshKeyFile({
+    required String profileId,
+    required String path,
+    String? passphrase,
+  }) => _handle.directRemoteStageSshKeyFile(
+    profileId: profileId,
+    path: path,
+    passphrase: passphrase,
+  );
+  @override
+  void directRemoteDiscardStagedCredential(String profileId) =>
+      _handle.directRemoteDiscardStagedCredential(profileId: profileId);
   @override
   void interruptRemote() => _handle.interruptRemote();
   @override

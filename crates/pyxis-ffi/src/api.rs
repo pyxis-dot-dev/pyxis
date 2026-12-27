@@ -351,6 +351,35 @@ impl PyxisHandle {
             .map_err(Into::into)
     }
 
+    /// Generates an Ed25519 SSH keypair inside Rust, stages the private key in
+    /// RAM for `profile_id`, and returns ONLY the OpenSSH public key line.
+    pub fn direct_remote_generate_ssh_key(&self, profile_id: String) -> Result<String, FfiError> {
+        self.service
+            .direct_remote_generate_ssh_key(&profile_id)
+            .map_err(Into::into)
+    }
+
+    /// Loads an OpenSSH/PEM private key from a local (e.g. USB) path in Rust,
+    /// stages it in RAM for `profile_id`, and returns a non-secret summary.
+    pub fn direct_remote_stage_ssh_key_file(
+        &self,
+        profile_id: String,
+        path: String,
+        passphrase: Option<String>,
+    ) -> Result<String, FfiError> {
+        let passphrase = passphrase.map(Zeroizing::new);
+        self.service
+            .direct_remote_stage_ssh_key_file(&profile_id, std::path::Path::new(&path), passphrase)
+            .map_err(Into::into)
+    }
+
+    /// Discards any unsaved RAM-staged SSH key or credential for `profile_id`.
+    #[frb(sync)]
+    pub fn direct_remote_discard_staged_credential(&self, profile_id: String) {
+        self.service
+            .direct_remote_discard_staged_credential(&profile_id);
+    }
+
     /// Everything that waits for the other app fails now. Called before
     /// `lock` and `on_app_paused`, which else would have to wait for a free
     /// worker thread.
