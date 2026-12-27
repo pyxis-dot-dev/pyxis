@@ -344,6 +344,16 @@ class PyxisVideoController extends ChangeNotifier {
             waitForInitialization: false,
           );
         }
+        // Otherwise mpv holds each picture back until it is due, and on Linux
+        // it does so on the thread that draws the app: 15 to 30 frames a
+        // second instead of 60. media_kit_video set this itself before 2.0.
+        if (Platform.isLinux) {
+          await platform.setProperty(
+            'video-timing-offset',
+            '0',
+            waitForInitialization: false,
+          );
+        }
 
         // Pin `demuxer-lavf-format` strictly per-file via `file-local-options/`
         // inside libmpv's `on_load` hook so global auto-probing is never

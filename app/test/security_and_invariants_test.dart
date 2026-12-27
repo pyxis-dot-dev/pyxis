@@ -410,6 +410,18 @@ void main() {
       expect(videoCtrl.contains('SubtitleTrack.data('), isFalse);
     });
 
+    test('The app stays smooth while a video plays on Linux', () {
+      // Without it mpv waits on the thread that draws the app. No test here
+      // can play a video, so this only guards against losing the option.
+      final videoCtrl = File(
+        'lib/media/video_controller.dart',
+      ).readAsStringSync();
+      expect(
+        videoCtrl,
+        contains(RegExp(r"Platform\.isLinux\)[^}]*'video-timing-offset',\s*'0'")),
+      );
+    });
+
     test('Lock wipes the video player\'s in-RAM resume points', () {
       final session = _stripCodeComments(
         File('lib/media/media_session.dart').readAsStringSync(),
