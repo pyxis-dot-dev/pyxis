@@ -311,6 +311,15 @@ flutter build apk --release --flavor phone --target-platform android-arm64
 
 Always pass `--flavor`: it picks the app to build, and it is part of the APK's file name.
 
+For an x86_64 emulator (needs `rustup target add x86_64-linux-android`), and only as a debug build of the
+phone app:
+
+```bash
+PYXIS_ANDROID_EMULATOR=1 flutter build apk --debug --flavor phone --target-platform android-x64
+# From the repository folder, on a fresh emulator. It refuses real devices.
+scripts/check-android-emulator.py app/build/app/outputs/flutter-apk/app-phone-debug.apk
+```
+
 ### 4. What CI checks and builds
 
 - `.github/workflows/ci.yml`, job **`Android Rust FFI check`**: runs `cargo check -p pyxis-core` and
@@ -325,6 +334,12 @@ Always pass `--flavor`: it picks the app to build, and it is part of the APK's f
   secrets or a throwaway debug key), and uploads it for 7 days. This workflow and `release.yml` run
   `scripts/check-android-app.py` on the finished APK, which also checks that the phone app's library
   contains no network code. No workflow builds a TV APK yet.
+- `.github/workflows/android-emulator.yml` (every week, by hand, and on pull requests that change
+  `app/android/`, the workflow or its script): runs `scripts/check-android-emulator.py` on an Android 15
+  emulator. It creates a vault inside Pyxis, locks it, tries a wrong password, unlocks it, stops the app,
+  and unlocks it again. A screenshot of the open vault must be blank, and the log must have no crash, no
+  ANR, no Dart error and no password. It is an x86_64 debug build: release builds (R8), real ARM phones,
+  biometrics, pickers, other storage and video are not covered.
 
 ---
 
@@ -339,7 +354,7 @@ Always pass `--flavor`: it picks the app to build, and it is part of the APK's f
 - Share-sheet cold and warm starts; plain delete across Files, Gallery (`MediaStore`), and cloud
   providers.
 - `AppLifecycleState.paused` delivery across home, app switcher, screen off, and incoming calls,
-  plus `FLAG_SECURE` blanking recents thumbnails and screenshots.
+  plus `FLAG_SECURE` blanking recents thumbnails (screenshots: checked on the emulator).
 - Quick unlock checklist ([BIOMETRIC.md](BIOMETRIC.md) §5), including StrongBox hardware.
 - Free-memory check (`/proc/meminfo` `MemAvailable`) accuracy on memory-constrained devices.
 - Vaults anywhere (sideload): creating, opening, moving across storage/SD card (exFAT locking and

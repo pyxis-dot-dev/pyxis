@@ -72,14 +72,19 @@ The workflows live in `.github/workflows/`:
 - **`android-apk.yml`** builds an aligned and signed Android ARM64 APK on demand
   (`workflow_dispatch`), with an optional `play_store` boolean input (using `ANDROID_KEYSTORE_*`
   secrets if configured, or a throwaway debug key otherwise).
+- **`android-emulator.yml`** installs a debug build of the phone app on an Android 15 emulator and uses
+  it: create a vault, lock, wrong password, unlock, stop, start and unlock again. It runs every week,
+  on demand, and on pull requests that change `app/android/`, the workflow or
+  `scripts/check-android-emulator.py` ([docs/ANDROID.md](docs/ANDROID.md) §4). Start it by hand for
+  other changes that could stop the app from starting on Android.
 - **`release.yml`** runs when a `vX.Y.Z` tag is pushed: it builds the Linux AppImage, Windows zip,
   and signed Android APK and puts them, with `SHA256SUMS.txt`, on a **draft** GitHub Release
   ([Publishing a release](#publishing-a-release), below).
 
 Actions are pinned to commit hashes (Dependabot proposes updates), and workflows receive a read-only
-token (`ci.yml` and `release-build.yml` use no secrets; `android-apk.yml` optionally uses
-`ANDROID_KEYSTORE_*` signing secrets; `release.yml` requires them, and only its final job gets
-`contents: write` to create the draft release). Check workflow changes with
+token (`ci.yml`, `release-build.yml` and `android-emulator.yml` use no secrets; `android-apk.yml`
+optionally uses `ANDROID_KEYSTORE_*` signing secrets; `release.yml` requires them, and only its final
+job gets `contents: write` to create the draft release). Check workflow changes with
 [actionlint](https://github.com/rhysd/actionlint) before pushing.
 
 ## Release builds (manual)
