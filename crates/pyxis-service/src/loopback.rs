@@ -380,7 +380,7 @@ impl Drop for Slot {
     }
 }
 
-/// Closes a turned-away connection so the client still gets our "503".
+/// Closes a turned-away connection so the client still gets our "503" or "431".
 /// Closing with the client's request still unread makes Windows send a
 /// reset, which throws away the reply we already wrote. So: say we're done
 /// writing, then briefly read and discard what the client sent.
@@ -490,6 +490,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
         Ok(head) => head,
         Err(HeadError::TooLarge) => {
             let _ = write_reply(&mut stream, Reply::error(431, "request too large"), false);
+            refuse_gently(stream);
             return;
         }
         // Timeout or the client went away: nothing worth answering.
@@ -1059,6 +1060,28 @@ mod tests {
             .collect();
         let req = format!("GET /x HTTP/1.1\r\n{many}\r\n");
         assert_eq!(raw(port, req.as_bytes()).0, 400);
+    }
+
+    /// Closing with input still unread resets the connection, and a reset
+    /// makes Windows throw away the reply. Linux keeps the reply but reports
+    /// the reset, so this fails there too if the rest isn't read first.
+    #[test]
+    fn an_oversized_request_gets_its_reply_without_a_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = session(tmp.path());
+        let server = LoopbackServer::start(Arc::downgrade(&s), quick()).unwrap();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port())).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let huge = format!(
+            "GET /x HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(MAX_HEAD_BYTES + 4096)
+        );
+        client.write_all(huge.as_bytes()).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 431 "));
     }
 
     #[test]
