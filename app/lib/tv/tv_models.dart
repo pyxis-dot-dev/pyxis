@@ -405,6 +405,7 @@ class TvSourcesController extends ChangeNotifier {
     TvCacheLimit initialCacheLimit = TvCacheLimit.mb512,
     int initialCachedCiphertextBytes = 0,
     this.onTestConnection,
+    this.onCancelTest,
     this.onSaveProfile,
     this.onDeleteProfile,
     this.onClearCache,
@@ -428,6 +429,7 @@ class TvSourcesController extends ChangeNotifier {
     String? secret,
   )?
   onTestConnection;
+  final void Function()? onCancelTest;
   final Future<void> Function(TvRemoteProfile profile, String? secret)?
   onSaveProfile;
   final Future<void> Function(String profileId)? onDeleteProfile;
@@ -517,6 +519,9 @@ class TvSourcesController extends ChangeNotifier {
     }
     return const TvConnectionTestResult.success('Connection verified.');
   }
+
+  /// Ends the running [testConnection], which fails with "cancelled".
+  void cancelTest() => onCancelTest?.call();
 
   /// Generates an Ed25519 SSH keypair inside Rust, staging the private key in
   /// Rust RAM for [profileId] and returning ONLY the OpenSSH public key line.

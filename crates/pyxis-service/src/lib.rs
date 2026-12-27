@@ -37,6 +37,7 @@ pub mod importer;
 pub mod loopback;
 pub mod media;
 pub mod merge;
+mod operation;
 pub mod panel;
 pub mod pdf;
 pub mod picker;
@@ -358,8 +359,8 @@ pub struct AppService {
     pub(crate) pending: Mutex<Option<PathBuf>>,
     /// Set while a vault is unlocked.
     pub(crate) session: Mutex<Option<Arc<Session>>>,
-    /// The cancel token for the operation that is running now.
-    pub(crate) cancel: Mutex<Arc<AtomicBool>>,
+    /// The long operation that is running now, and its Cancel.
+    pub(crate) operations: operation::Operations,
     /// Limits parallel image decoding.
     pub decode_slots: media::Semaphore,
     /// Limits parallel full-size picture requests.
@@ -440,7 +441,7 @@ impl AppService {
             providers,
             pending: Mutex::new(None),
             session: Mutex::new(None),
-            cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            operations: operation::Operations::default(),
             decode_slots: media::Semaphore::new(DECODE_SLOTS),
             full_slots: media::Semaphore::new(FULL_SLOTS),
             video_server: Mutex::new(None),
@@ -712,12 +713,6 @@ pub fn grow_progress_reporter(events: Arc<dyn EventSink>) -> pyxis_core::contain
     Arc::new(move |p| {
         events.progress(grow_progress_event(p));
     })
-}
-
-fn replace_cancel_token(slot: &Mutex<Arc<AtomicBool>>) -> Arc<AtomicBool> {
-    let token = Arc::new(AtomicBool::new(false));
-    *guard(slot) = token.clone();
-    token
 }
 
 fn operation_should_stop(cancel: &AtomicBool, closed: Option<&AtomicBool>) -> bool {
@@ -1141,8 +1136,20 @@ impl AppService {
         })
     }
 
-    pub fn reset_cancel(&self) -> Arc<AtomicBool> {
-        replace_cancel_token(&self.cancel)
+    /// Refused while another long operation runs. See [`operation`].
+    pub(crate) fn begin_operation(&self) -> Result<operation::Operation<'_>, AppError> {
+        self.operations.begin()
+    }
+
+    /// Opening a vault that is in another app or on a server can take long, so
+    /// it is an operation: one Cancel for looking what is new and opening it.
+    pub(crate) fn begin_opening(
+        &self,
+        dir: &Path,
+    ) -> Result<Option<operation::Operation<'_>>, AppError> {
+        (self.is_remote(dir))
+            .then(|| self.begin_operation())
+            .transpose()
     }
 
     pub fn same_open_session(&self, expected: &Arc<Session>) -> Result<Arc<Session>, AppError> {
@@ -1204,7 +1211,6 @@ impl AppService {
         self.configure_container(&session);
         *guard(&session.events) = Some(self.providers.events.clone());
         self.end_current_session(drain);
-        let _ = self.reset_cancel();
         *guard(&self.session) = Some(Arc::new(session));
     }
 
@@ -1263,7 +1269,7 @@ impl AppService {
 
     /// Immediately fail-closed half of Lock / vault switch.
     pub fn begin_end_session(&self) -> SessionEnd {
-        guard(&self.cancel).store(true, Ordering::SeqCst);
+        self.operations.cancel();
         let session = guard(&self.session).take();
         if let Some(ref session) = session {
             guard(&self.shared).clear();
@@ -1716,6 +1722,10 @@ impl AppService {
 
         let dir = guard(&self.pending).clone().ok_or("Pick a folder first.")?;
         self.check_vault_location(&dir)?;
+        // Before the look at the folder, which one that was just cancelled
+        // may still be emptying.
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         if classify(&dir)? != "empty" {
             return Err(AppError::with(
                 Problem::InvalidInput,
@@ -1724,7 +1734,6 @@ impl AppService {
         }
 
         let pending_kf = guard(&self.pending_keyfile).clone().map(|(_, d)| d);
-        let cancel = self.reset_cancel();
         let new = NewVault {
             dir: &dir,
             password: password.as_bytes(),
@@ -1797,6 +1806,7 @@ impl AppService {
     }
 
     fn open_with_password(&self, dir: PathBuf, password: &str) -> Result<(), AppError> {
+        let _operation = self.begin_opening(&dir)?;
         self.update_if_remote(&dir)?;
         let (lock, header) = store::open_exclusive(&dir).map_err(AppError::of)?;
         self.check_layout(&header)?;
@@ -1958,8 +1968,14 @@ impl AppService {
         }
     }
 
+    /// The user pressed Cancel.
     pub fn cancel_operation(&self) {
-        guard(&self.cancel).store(true, Ordering::SeqCst);
+        self.operations.cancel();
+    }
+
+    /// Whether the progress bar belongs to something that goes on.
+    pub fn is_operation_running(&self) -> bool {
+        self.operations.is_running()
     }
 
     pub fn vault_info(&self) -> Result<VaultInfo, AppError> {
@@ -2033,6 +2049,7 @@ impl AppService {
         import::check_prefix(&prefix)?;
         self.ensure_not_rekeying()?;
         let expected = self.current_session().ok_or_else(AppError::locked)?;
+        self.operations.check_free()?;
         let ticket = self.picker.begin();
         let picked = self.providers.picker.pick_files()?;
         drop(ticket);
@@ -2041,6 +2058,7 @@ impl AppService {
         };
         self.same_open_session(&expected)?;
 
+        let _operation = self.begin_operation()?;
         let plan = self.plan_picked_entries(picked, &prefix);
         self.start_import(plan, wipe.unwrap_or(false), delete.unwrap_or(false))
     }
@@ -2071,6 +2089,9 @@ impl AppService {
         import::check_prefix(&prefix)?;
         self.ensure_not_rekeying()?;
         let expected = self.current_session().ok_or_else(AppError::locked)?;
+        self.operations.check_free()?;
+        #[cfg(target_os = "android")]
+        let operation;
         #[cfg(target_os = "android")]
         let plan = {
             let ticket = self.picker.begin();
@@ -2079,6 +2100,8 @@ impl AppService {
             let Some(picked) = picked? else {
                 return Ok(AddResult::default());
             };
+            operation = self.begin_operation()?;
+            let cancel = operation.cancel_flag();
             let mut lister = ProviderTreeLister {
                 picker: self.providers.picker.as_ref(),
                 tree: picked.uri,
@@ -2090,6 +2113,9 @@ impl AppService {
                 &mut lister,
                 tree::Limits::default(),
                 &mut |n| {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(AppError::kind(Problem::Cancelled));
+                    }
                     if n % 50 == 1 {
                         self.emit_progress_items(
                             format!("Looking through the folder… ({n})"),
@@ -2097,6 +2123,7 @@ impl AppService {
                             0,
                         );
                     }
+                    Ok(())
                 },
             )?
         };
@@ -2135,6 +2162,8 @@ impl AppService {
         if self.current_session().is_none() {
             return Err(AppError::locked());
         }
+        // Before the files are taken: if this is refused, they go on waiting.
+        let _operation = self.begin_operation()?;
         let _ = self.pull_shared();
         let uris = guard(&self.shared).take(std::time::Instant::now());
         if uris.is_empty() {
@@ -2304,6 +2333,8 @@ impl AppService {
 
     pub fn confirm_container_grow(&self, token: String) -> Result<AddResult, AppError> {
         self.ensure_not_rekeying()?;
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let waiting = {
             let mut slot = guard(&self.pending_import);
             match slot.take() {
@@ -2347,7 +2378,6 @@ impl AppService {
             });
         }
         let plan = waiting.plan;
-        let cancel = self.reset_cancel();
         self.with_checked_session(|session| {
             Ok(self.run_import(session, plan, importer::After::Keep, &cancel))
         })
@@ -2359,6 +2389,8 @@ impl AppService {
         wipe: bool,
         delete: bool,
     ) -> Result<AddResult, AppError> {
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let wipe = Platform::CURRENT.effective_wipe(wipe);
         if delete {
             Platform::CURRENT.check(Feature::DeleteOriginals)?;
@@ -2388,7 +2420,6 @@ impl AppService {
                 ..AddResult::default()
             });
         }
-        let cancel = self.reset_cancel();
         self.with_checked_session(|session| {
             Ok(self.run_import(session, plan, importer::After::Keep, &cancel))
         })
@@ -2402,6 +2433,8 @@ impl AppService {
     ) -> Result<AddResult, AppError> {
         let wipe = Platform::CURRENT.effective_wipe(wipe);
         self.ensure_not_rekeying()?;
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let waiting = {
             let mut slot = guard(&self.pending_import);
             match slot.take() {
@@ -2429,7 +2462,6 @@ impl AppService {
         } else {
             importer::After::Keep
         };
-        let cancel = self.reset_cancel();
         self.with_checked_session(|session| Ok(self.run_import(session, plan, after, &cancel)))
     }
 
@@ -2517,13 +2549,15 @@ impl AppService {
             expected.container_meta(&id)?.0
         };
 
+        self.operations.check_free()?;
         let Some(dest) = self.providers.picker.save_file(&safe_file_name(&name))? else {
             return Ok(None);
         };
         self.same_open_session(&expected)?;
 
         let shown = dest.display().to_string();
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let session = self.same_open_session(&expected)?;
 
         // New file (the common case): write directly under the user-chosen
@@ -3054,20 +3088,6 @@ mod tests {
     }
 
     #[test]
-    fn minting_a_cancel_token_leaves_the_previous_one_cancelled() {
-        let slot = Mutex::new(Arc::new(AtomicBool::new(false)));
-        let first = guard(&slot).clone();
-        first.store(true, Ordering::SeqCst);
-        let second = replace_cancel_token(&slot);
-        assert!(first.load(Ordering::SeqCst), "old token stays cancelled");
-        assert!(!second.load(Ordering::SeqCst), "new token starts clear");
-        assert!(
-            !Arc::ptr_eq(&first, &second),
-            "a new operation must not share the old token"
-        );
-    }
-
-    #[test]
     fn an_operation_stops_if_cancelled_or_if_the_vault_is_locked() {
         let cancel = AtomicBool::new(false);
         let closed = AtomicBool::new(false);
@@ -3301,8 +3321,9 @@ mod tests {
 
         // Cancelling an unrelated foreground operation must not poison
         // background video thumbnail generation.
+        let operation = svc.begin_operation().unwrap();
         svc.cancel_operation();
-        assert!(guard(&svc.cancel).load(Ordering::SeqCst));
+        assert!(operation.cancel_flag().load(Ordering::SeqCst));
 
         assert!(svc.generate_video_thumb(&id_str).unwrap());
         let stored = session.container_thumbnail(&vid_id).unwrap();

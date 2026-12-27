@@ -208,6 +208,7 @@ impl AppService {
         self.check_vault_location(&dir)?;
         self.ensure_not_rekeying()?;
         self.release_if_already_open(&dir);
+        let _operation = self.begin_opening(&dir)?;
         self.update_if_remote(&dir)?;
         let (lock, _header) = store::open_exclusive(&dir).map_err(AppError::of)?;
         let ks = self.require_keystore()?;

@@ -116,8 +116,9 @@ impl AppService {
         session: &Arc<Session>,
         new: &NewSynced<'_>,
     ) -> Result<(), AppError> {
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let _files = guard(&self.remote.files);
-        let cancel = self.reset_cancel();
         self.emit_progress(LABEL.into(), 0, 0);
         let should_stop = {
             let session = session.clone();

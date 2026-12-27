@@ -664,8 +664,10 @@ impl AppService {
             Zeroizing::new(String::new())
         };
 
+        let operation = self.begin_operation()?;
+        let _waiting = Waiting::new(&self.remote.is_waiting);
         let client = DirectClient::build(&profile, resolved_secret)?;
-        let result = util::runtime().block_on(async {
+        let result = run_cancellable(&operation.cancel_flag(), async {
             if let Some(challenge) = client.check_host_key_if_sftp().await? {
                 let message = if challenge.is_mismatch {
                     Problem::HostKeyChanged.message().to_owned()
@@ -691,7 +693,9 @@ impl AppService {
                 host_key_challenge: None,
             })
         });
-        util::runtime().block_on(client.close());
+        // Only a goodbye. A server that does not answer is not waited for.
+        let _ = util::runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), client.close()).await });
         result
     }
 
@@ -832,6 +836,7 @@ impl AppService {
         if self.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
+        let _operation = self.begin_operation()?;
         let _files = guard(&self.remote.files);
         let dir = self.direct_profile_dir(profile_id)?;
         let profile = profile_of(&dir)
@@ -860,6 +865,8 @@ impl AppService {
         profile: &DirectProfile,
         existing_client: Option<Arc<DirectClient>>,
     ) -> Result<(), AppError> {
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         *guard(&self.remote.found_direct) = None;
         let client = match existing_client {
             Some(c) => c,
@@ -868,7 +875,6 @@ impl AppService {
                 Arc::new(DirectClient::build(profile, secret)?)
             }
         };
-        let cancel = self.reset_cancel();
         let _waiting = Waiting::new(&self.remote.is_waiting);
         self.emit_progress_items(LOOK_LABEL.into(), 0, 0);
         let result = sync_direct_mirror(dir, &client, &cancel, &mut |done, total| {
@@ -890,6 +896,7 @@ impl AppService {
         let Some(profile) = self.direct_profile_of(dir) else {
             return Ok(false);
         };
+        let _operation = self.begin_operation()?;
         let _files = guard(&self.remote.files);
         let is_fresh = guard(&self.remote.found_direct)
             .as_ref()

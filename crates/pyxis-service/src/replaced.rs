@@ -107,7 +107,8 @@ impl AppService {
         self.check_vault_location(&dest)?;
         let header = Header::from_bytes(&session.header_bytes()).map_err(AppError::of)?;
 
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let mut progress = |done: u64, total: u64| {
             if !session.closed.load(Ordering::SeqCst) {
                 self.emit_progress(COPY_LABEL.into(), done, total);

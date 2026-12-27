@@ -211,6 +211,8 @@ impl AppService {
                 "This vault has a single file already. For a new master key, use Rekey.",
             ));
         }
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let dest = PathBuf::from(dest);
         let in_another_app = self.remote.take_chosen(&dest);
         if in_another_app.is_none() {
@@ -233,7 +235,6 @@ impl AppService {
             };
             return self.copy_to_app(&chosen, &session, &new);
         }
-        let cancel = self.reset_cancel();
         let mut progress = |done: u32, total: u32| {
             if !session.closed.load(Ordering::SeqCst) {
                 let (done, total) = (u64::from(done), u64::from(total.max(1)));
@@ -291,7 +292,8 @@ impl AppService {
     /// could not be read for a month are only deleted with `drop_unread`.
     pub fn clean_up(&self, drop_unread: bool) -> Result<(), AppError> {
         self.ensure_not_rekeying()?;
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let result = self.with_checked_session(|session| {
             let mut progress = |done: u64, total: u64| {
                 if !session.closed.load(Ordering::SeqCst) {

@@ -808,7 +808,8 @@ impl AppService {
         let (name, size) = session.container_meta(&id)?;
         let format = detect_entry_format(&session, &id, &name)?;
 
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let progress = ByteProgress::new(
             Arc::clone(&self.providers.events),
             "Extracting…".into(),
@@ -954,7 +955,8 @@ impl AppService {
                 desired
             };
 
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let spill_dir = self.archive_scratch_dir()?;
         let mut scratch = ArchiveScratch::with_threshold(
             spill_dir,

@@ -228,6 +228,9 @@ abstract class PyxisBackend {
   Future<void> lock();
   void cancelOperation();
 
+  /// Whether a long operation goes on, which the progress bar is for.
+  bool isOperationRunning();
+
   Future<FfiVaultInfo> vaultInfo();
   Future<FfiEntryList> listEntries();
   Future<MediaBytes> getThumbnail(String id);
@@ -604,6 +607,8 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<void> lock() => _handle.lock();
   @override
   void cancelOperation() => _handle.cancelOperation();
+  @override
+  bool isOperationRunning() => _handle.isOperationRunning();
   @override
   Future<FfiVaultInfo> vaultInfo() => _handle.vaultInfo();
   @override

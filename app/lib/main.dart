@@ -123,6 +123,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
               ? TvConnectionTestResult.success(res.message)
               : TvConnectionTestResult.failure(res.message);
         },
+        onCancelTest: _app.cancelOperation,
         onSaveProfile: (profile, secret) async {
           await widget.backend.directRemoteSave(
             profile: profile.toFfi(),
