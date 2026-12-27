@@ -66,6 +66,7 @@
 
 use crate::avi;
 use crate::media::{Reply, extension, read_failed};
+use crate::playlist;
 use crate::{AppError, Session};
 use pyxis_core::problem::Problem;
 use pyxis_core::vault::EntryId;
@@ -131,16 +132,21 @@ pub fn playable_mime(name: &str) -> Option<&'static str> {
     video_mime(name).or_else(|| audio_mime(name))
 }
 
+/// The problem code of a file that is text and not a video or a sound.
+pub const NOT_MEDIA: &str = "not-media";
+
 /// How much of a `.vob` is checked for copy protection in each place.
 const VOB_PEEK_BYTES: u64 = 128 * 1024;
 
-/// Performs pre-stream container header validation for formats that require
-/// structural verification in Rust before bytes reach `libmpv` or `ffmpeg`.
+/// Checks the start of a file before any of it reaches `libmpv` or `ffmpeg`.
 ///
-/// For `.avi` entries, reads the authenticated initial header window (up to
-/// `AVI_HEADER_PEEK_BYTES`) and verifies RIFF/`AVI `/`LIST hdrl`/`avih` bounds.
-/// A `.vob` that is CSS-scrambled is refused with `"copy-protected"`: it
-/// would only play as noise, and Pyxis does not descramble discs.
+/// * A file that starts with text is refused with [`NOT_MEDIA`]: it may be a
+///   playlist, and the player would open what that names (`playlist.rs`).
+/// * For `.avi` entries, reads the authenticated initial header window (up to
+///   `AVI_HEADER_PEEK_BYTES`) and verifies RIFF/`AVI `/`LIST hdrl`/`avih`
+///   bounds.
+/// * A `.vob` that is CSS-scrambled is refused with `"copy-protected"`: it
+///   would only play as noise, and Pyxis does not descramble discs.
 pub fn validate_video_container(
     session: &Session,
     id: &EntryId,
@@ -172,6 +178,7 @@ pub fn validate_container(
                 .map_err(|_| "invalid-avi")
         }
         Some("vob") => {
+            refuse_text(total, &mut peek)?;
             // The first scene is often clear, so look in the middle as well.
             let sector = pyxis_disc::SECTOR_SIZE as u64;
             let middle = total / 2 / sector * sector;
@@ -183,8 +190,21 @@ pub fn validate_container(
             }
             Ok(())
         }
-        _ => Ok(()),
+        _ => refuse_text(total, peek),
     }
+}
+
+/// Refuses a file that starts with text, whatever it is called. An empty one
+/// is left to the player.
+pub fn refuse_text(
+    total: u64,
+    mut peek: impl FnMut(u64, u64) -> Result<Zeroizing<Vec<u8>>, &'static str>,
+) -> Result<(), &'static str> {
+    let len = total.min(playlist::PEEK_BYTES);
+    if len > 0 && playlist::starts_with_text(&peek(0, len)?) {
+        return Err(NOT_MEDIA);
+    }
+    Ok(())
 }
 
 // ---- Parsing the Range header ---------------------------------------------------
@@ -384,6 +404,7 @@ pub fn plan(
             "damaged" => Reply::error(422, "the file failed its integrity check"),
             "unreachable" => Reply::error(504, "the vault can't be reached"),
             "copy-protected" => Reply::error(415, "the video is copy-protected"),
+            NOT_MEDIA => Reply::error(415, "the file is text, not media"),
             _ => Reply::error(415, "not a valid AVI video"),
         });
     }
@@ -662,6 +683,26 @@ mod tests {
     }
 
     #[test]
+    fn a_playlist_is_not_played_whatever_it_is_called() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = session(tmp.path());
+        let list = b"#EXTM3U\nhttps://evil.example/seen\n";
+        for (name, problem) in [
+            ("a.mp4", "not-media"),
+            ("a.webm", "not-media"),
+            ("a.vob", "not-media"),
+            ("a.m2ts", "not-media"),
+            ("a.mp3", "not-media"),
+            ("a.avi", "invalid-avi"),
+        ] {
+            let id = add(&s, name, list, CS);
+            assert_eq!(plan_and_read(Some(&s), &id, None).status, 415, "{name}");
+            let noted = crate::guard(&s.video_problems).get(&id).copied();
+            assert_eq!(noted, Some(problem), "{name}");
+        }
+    }
+
+    #[test]
     fn locked_vault_refuses_and_lock_stops_requests() {
         let tmp = tempfile::tempdir().unwrap();
         let s = session(tmp.path());
@@ -693,7 +734,7 @@ mod tests {
             ("memo.m4a", "audio/mp4"),
             ("clip.wav", "audio/wav"),
         ] {
-            let id = add(&s, name, b"0123456789", CS);
+            let id = add(&s, name, b"\x00123456789", CS);
             assert_eq!(
                 plan_and_read(Some(&s), &id, None).content_type,
                 mime,

@@ -324,6 +324,10 @@ class PyxisVideoController extends ChangeNotifier {
           'ytdl': 'no',
           'load-scripts': 'no',
           'load-unsafe-playlists': 'no',
+          // mpv calls web links in a playlist safe, and finds playlists by
+          // their content. This is the option that keeps it from following
+          // them, and FFmpeg from opening anything besides the file itself.
+          'access-references': 'no',
           'sub-auto': 'no',
           'audio-file-auto': 'no',
           // Strip media_kit's default `allowed_extensions=ALL` and wide lavf

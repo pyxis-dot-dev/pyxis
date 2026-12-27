@@ -11,7 +11,7 @@ use crate::errors::AppError;
 use crate::{AppService, Session, video};
 use pyxis_core::problem::Problem;
 use pyxis_core::vault::EntryId;
-use pyxis_disc::{DvdVideo, MemberReader};
+use pyxis_disc::{DiscError, DvdVideo, MemberReader};
 use serde::Serialize;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -120,7 +120,11 @@ fn open(
             if dvd.scrambled {
                 return Err(refused("copy-protected"));
             }
-            pyxis_disc::open_title(page_source(session, disc), title).map_err(failed)
+            let mut reader =
+                pyxis_disc::open_title(page_source(session, disc), title).map_err(failed)?;
+            video::refuse_text(reader.len(), |start, len| peek(&mut reader, start, len))
+                .map_err(refused)?;
+            rewind(reader).map_err(failed)
         }
         DiscVideoItem::Member(index) => {
             let entry = file_entry(disc, index).map_err(|e| ("unsupported", e))?;
@@ -131,13 +135,10 @@ fn open(
                 MemberReader::new(page_source(session, disc), entry).map_err(failed)?;
             let total = reader.len();
             video::validate_container(&entry.name, total, |start, len| {
-                read_part(&mut reader, start, len).map_err(|e| video::read_problem(&io_error(&e)))
+                peek(&mut reader, start, len)
             })
             .map_err(refused)?;
-            reader
-                .seek(SeekFrom::Start(0))
-                .map_err(|e| failed(e.into()))?;
-            Ok(reader)
+            rewind(reader).map_err(failed)
         }
     }
 }
@@ -152,6 +153,19 @@ fn refused(code: &'static str) -> Refused {
         _ => "The player cannot play this file.",
     };
     (code, AppError::with(Problem::InvalidInput, message))
+}
+
+fn peek(
+    reader: &mut DiscMemberReader,
+    start: u64,
+    len: u64,
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    read_part(reader, start, len).map_err(|e| video::read_problem(&io_error(&e)))
+}
+
+fn rewind(mut reader: DiscMemberReader) -> Result<DiscMemberReader, DiscError> {
+    reader.seek(SeekFrom::Start(0))?;
+    Ok(reader)
 }
 
 fn read_part(
