@@ -115,6 +115,8 @@ class _TvAudioPlayerScreenState extends State<TvAudioPlayerScreen> {
         final queue = _audio.queue;
 
         return Focus(
+          canRequestFocus: false,
+          skipTraversal: true,
           onKeyEvent: _handleKeyEvent,
           child: TvOverscanScaffold(
             body: Column(

@@ -47,34 +47,38 @@ class TvSourcesScreen extends StatelessWidget {
                 children: [
                   const PyxisLogo(size: 40),
                   const SizedBox(width: 14),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Text(
-                            'Pyxis TV',
-                            style: TextStyle(
-                              color: p.text,
-                              fontSize: 28,
-                              fontWeight: FontWeight.w700,
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              'Pyxis TV',
+                              style: TextStyle(
+                                color: p.text,
+                                fontSize: 28,
+                                fontWeight: FontWeight.w700,
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 12),
-                          TvBadge(
-                            label: 'READ-ONLY',
-                            color: p.accent.withValues(alpha: 0.16),
-                            textColor: p.accent,
-                          ),
-                        ],
-                      ),
-                      Text(
-                        'Stream encrypted vaults from remote servers or USB drives',
-                        style: TextStyle(color: p.muted, fontSize: 14),
-                      ),
-                    ],
+                            const SizedBox(width: 12),
+                            TvBadge(
+                              label: 'READ-ONLY',
+                              color: p.accent.withValues(alpha: 0.16),
+                              textColor: p.accent,
+                            ),
+                          ],
+                        ),
+                        Text(
+                          'Stream encrypted vaults from remote servers or USB drives',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: p.muted, fontSize: 14),
+                        ),
+                      ],
+                    ),
                   ),
-                  const Spacer(),
+                  const SizedBox(width: 12),
                   TvActionButton(
                     label: sources.scanningUsb ? 'Scanning…' : 'Scan USB',
                     icon: 'refresh-cw',
@@ -430,6 +434,9 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
   final TextEditingController _secretCtrl = TextEditingController();
   final TextEditingController _pemKeyCtrl = TextEditingController();
   final TextEditingController _keyPassphraseCtrl = TextEditingController();
+  final ScrollController _scrollCtrl = ScrollController();
+  final FocusNode _testBtnFocus = FocusNode(debugLabel: 'Test connection');
+  final FocusNode _saveBtnFocus = FocusNode(debugLabel: 'Save Vault');
 
   TvRemoteProtocol _protocol = TvRemoteProtocol.sftp;
   _SftpAuthMethod _sftpAuth = _SftpAuthMethod.password;
@@ -476,7 +483,30 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
     _secretCtrl.dispose();
     _pemKeyCtrl.dispose();
     _keyPassphraseCtrl.dispose();
+    _scrollCtrl.dispose();
+    _testBtnFocus.dispose();
+    _saveBtnFocus.dispose();
     super.dispose();
+  }
+
+  void _focusAfterFrame(FocusNode target) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (target.canRequestFocus) {
+        target.requestFocus();
+      }
+    });
+  }
+
+  void _scrollToBottomBanner() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollCtrl.hasClients) return;
+      _scrollCtrl.animateTo(
+        _scrollCtrl.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
+      );
+    });
   }
 
   String? _validateDraft() {
@@ -647,6 +677,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
       _status = null;
     });
 
+    FocusNode nextFocus = _testBtnFocus;
     try {
       final result = await widget.sources.testConnection(draft, secret: secret);
       if (!mounted) return;
@@ -678,10 +709,12 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
             _status = null;
           });
         }
+        _scrollToBottomBanner();
         return;
       }
 
       if (result.ok) {
+        nextFocus = _saveBtnFocus;
         setState(() {
           _status = result.message ?? 'Connection verified.';
           _error = null;
@@ -692,14 +725,19 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
           _status = null;
         });
       }
+      _scrollToBottomBanner();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _error = 'Connection test failed: $e';
         _status = null;
       });
+      _scrollToBottomBanner();
     } finally {
-      if (mounted) setState(() => _testing = false);
+      if (mounted) {
+        setState(() => _testing = false);
+        _focusAfterFrame(nextFocus);
+      }
     }
   }
 
@@ -773,6 +811,8 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
         _sftpAuth == _SftpAuthMethod.tvGeneratedKey;
 
     return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
       onKeyEvent: (_, event) {
         if (!busy && event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
           _cancel();
@@ -817,6 +857,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
             const SizedBox(height: 16),
             Expanded(
               child: SingleChildScrollView(
+                controller: _scrollCtrl,
                 padding: const EdgeInsets.only(bottom: 24),
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 960),
@@ -1138,34 +1179,43 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
                 ),
               ),
             ),
-            const SizedBox(height: 14),
-            Wrap(
-              spacing: 12,
-              runSpacing: 10,
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                TvActionButton(
-                  label: _testing ? 'Testing…' : 'Test connection',
-                  icon: 'shield-check',
-                  onPressed: busy ? null : () => unawaited(_testConnection()),
-                ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    TvActionButton(
-                      label: 'Cancel',
-                      onPressed: busy ? null : _cancel,
-                    ),
-                    const SizedBox(width: 12),
-                    TvActionButton(
-                      label: _saving ? 'Saving…' : 'Save Vault',
-                      variant: TvActionVariant.primary,
-                      onPressed: busy ? null : () => unawaited(_save()),
-                    ),
-                  ],
-                ),
-              ],
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.only(top: 12),
+              decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: p.line)),
+              ),
+              child: Wrap(
+                spacing: 12,
+                runSpacing: 10,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TvActionButton(
+                    focusNode: _testBtnFocus,
+                    label: _testing ? 'Testing…' : 'Test connection',
+                    icon: 'shield-check',
+                    onPressed: busy ? null : () => unawaited(_testConnection()),
+                  ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TvActionButton(
+                        label: 'Cancel',
+                        onPressed: busy ? null : _cancel,
+                      ),
+                      const SizedBox(width: 12),
+                      TvActionButton(
+                        focusNode: _saveBtnFocus,
+                        label: _saving ? 'Saving…' : 'Save Vault',
+                        variant: TvActionVariant.primary,
+                        onPressed: busy ? null : () => unawaited(_save()),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ],
         ),

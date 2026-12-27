@@ -164,6 +164,8 @@ class _TvUnlockScreenState extends State<TvUnlockScreen> {
         final progress = app.progress;
 
         return Focus(
+          canRequestFocus: false,
+          skipTraversal: true,
           onKeyEvent: (_, event) {
             if (event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
               _handleCancelOrBack();

@@ -57,6 +57,8 @@ class TvSettingsScreen extends StatelessWidget {
       listenable: Listenable.merge([app, sources]),
       builder: (context, _) {
         return Focus(
+          canRequestFocus: false,
+          skipTraversal: true,
           onKeyEvent: (_, event) {
             if (event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
               onBack();

@@ -180,6 +180,8 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
         final sync = _effectiveSyncStatus;
 
         return Focus(
+          canRequestFocus: false,
+          skipTraversal: true,
           onKeyEvent: (_, event) {
             if (event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
               _handleBack();

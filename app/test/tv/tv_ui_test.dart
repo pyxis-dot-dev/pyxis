@@ -657,6 +657,110 @@ void main() {
         expect(savedSecret, isNull);
       },
     );
+
+    testWidgets(
+      'Add Remote wizard: Test connection keeps D-pad focus usable and focuses Save Vault after success (960x540 TV logical size)',
+      (tester) async {
+        // Real 1080p Android TV (xhdpi = 2.0x DPR -> 960x540 logical px).
+        tester.view.physicalSize = const Size(1920, 1080);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.reset);
+
+        var testCalls = 0;
+        TvRemoteProfile? savedProfile;
+
+        final sources = TvSourcesController(
+          onTestConnection: (profile, secret) async {
+            testCalls++;
+            // Simulate async network delay so `busy == true` renders a frame.
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+            if (testCalls == 1) {
+              return const TvConnectionTestResult.challenge(
+                TvHostKeyChallenge(
+                  host: 'vps.example.com',
+                  port: 22,
+                  keyType: 'ssh-ed25519',
+                  fingerprintSha256: 'SHA256:RealServerFingerprint',
+                  isMismatch: false,
+                ),
+              );
+            }
+            return const TvConnectionTestResult.success(
+              'Connected to pack vault.',
+            );
+          },
+          onSaveProfile: (profile, _) async => savedProfile = profile,
+        );
+        addTearDown(sources.dispose);
+
+        await tester.pumpWidget(
+          _wrapTv(
+            TvSourcesScreen(
+              sources: sources,
+              onSelectRemote: (_) {},
+              onSelectUsb: (_) {},
+              onOpenSettings: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('+ Add Remote Vault'));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_label_field')),
+          'Storage VPS',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_host_field')),
+          'vps.example.com',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_username_field')),
+          'pyxis-ro',
+        );
+        await tester.enterText(
+          find.byKey(const Key('tv_remote_secret_field')),
+          'server-pass-1234',
+        );
+
+        // 1. Trigger first Test connection -> host-key dialog -> Trust & Pin.
+        await tester.tap(find.text('Test connection'));
+        await tester.pumpAndSettle();
+        expect(find.text('Verify SFTP Server Host Key'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+
+        // After pinning host key, focus returns directly to Test connection!
+        expect(
+          FocusManager.instance.primaryFocus?.debugLabel,
+          'Test connection',
+        );
+        expect(
+          find.textContaining('Pinned SFTP host key: SHA256:RealServerFingerprint'),
+          findsOneWidget,
+        );
+
+        // 2. Press Select on D-pad to run Test connection again!
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+        expect(testCalls, 2);
+        expect(find.text('Connected to pack vault.'), findsOneWidget);
+
+        // Focus moves automatically to Save Vault so one D-pad Select saves!
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'Save Vault');
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+
+        expect(savedProfile, isNotNull);
+        expect(savedProfile!.label, 'Storage VPS');
+        expect(
+          savedProfile!.pinnedHostKeySha256,
+          'SHA256:RealServerFingerprint',
+        );
+      },
+    );
   });
 
   group('TvUnlockScreen', () {
