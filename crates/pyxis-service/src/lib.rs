@@ -1906,6 +1906,9 @@ impl AppService {
             let id = parse_id(id)?;
             self.ensure_not_rekeying()?;
             let session = self.current_session().ok_or_else(AppError::locked)?;
+            if session.is_read_only() {
+                return Ok(false);
+            }
             let (entry_name, _) = self.with_checked_session(|s| {
                 confirm_video_entry(s, &id)?;
                 s.container_meta(&id)
@@ -1919,18 +1922,19 @@ impl AppService {
                 s.thumb_url(&id, THUMB_URL_VALID_FOR)
                     .map_err(|e| AppError::from(format!("couldn't start the video server: {e}")))
             })?;
-            let cancel = guard(&self.cancel).clone();
             let closed = session.closed.clone();
             let hex = store::to_hex(&id);
-            if closed.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
+            if closed.load(Ordering::SeqCst) || self.rekeying.load(Ordering::SeqCst) {
                 return Ok(false);
             }
+            // Background thumbnail generation must stop on lock or rekey, not
+            // be poisoned by a previously cancelled foreground operation.
             let grabbed = vidthumb::grab_from_url_with_format(
                 &ffmpeg,
                 url.as_str(),
                 forced_format,
                 vidthumb::DEFAULT_TIMEOUT,
-                &cancel,
+                &self.rekeying,
                 &closed,
             );
             drop(url);
@@ -3242,6 +3246,68 @@ mod tests {
         );
         let err = lingering.with_key(|_| Ok(())).unwrap_err();
         assert_eq!(err.code, "vault-locked");
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn generate_video_thumb_ignores_prior_foreground_cancel() {
+        let Some(ffmpeg) = vidthumb::find_ffmpeg() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mp4_path = tmp.path().join("sample.mp4");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=160x320:rate=10",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "veryfast",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&mp4_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        if !status.success() {
+            return;
+        }
+        let mp4 = std::fs::read(&mp4_path).unwrap();
+
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir(&vault_dir).unwrap();
+        let (_header, key, lock, container) =
+            Container::create_for_tests(&vault_dir, b"testpass1", Algorithm::DEFAULT, 4096, 4096)
+                .unwrap();
+        let session = Arc::new(Session::new(vault_dir, key, lock, container));
+        let vid_id = session
+            .container_add_from_reader("clip.mp4", mp4.len() as u64, &mut std::io::Cursor::new(mp4))
+            .unwrap();
+        let id_str = id_text(vid_id);
+
+        let svc = AppService::new_with_pyxis_os(HostProviders::default(), false, None);
+        *guard(&svc.session) = Some(Arc::clone(&session));
+
+        // Cancelling an unrelated foreground operation must not poison
+        // background video thumbnail generation.
+        svc.cancel_operation();
+        assert!(guard(&svc.cancel).load(Ordering::SeqCst));
+
+        assert!(svc.generate_video_thumb(&id_str).unwrap());
+        let stored = session.container_thumbnail(&vid_id).unwrap();
+        assert!(stored.is_some());
+
+        svc.stop_video_server();
     }
 
     #[test]

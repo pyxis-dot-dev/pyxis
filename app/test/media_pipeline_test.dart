@@ -194,6 +194,88 @@ void main() {
       await pumpEventQueue();
       expect(ready, ['v1']);
     });
+
+    test('defaults to single concurrency to match Rust vidthumb slot', () async {
+      var active = 0;
+      var peak = 0;
+      final gates = <Completer<bool>>[];
+
+      final queue = VideoThumbQueue(
+        generator: (id) async {
+          active++;
+          if (active > peak) peak = active;
+          final c = Completer<bool>();
+          gates.add(c);
+          final ok = await c.future;
+          active--;
+          return ok;
+        },
+      );
+
+      queue.enqueue('v1');
+      queue.enqueue('v2');
+      expect(peak, 1);
+      expect(queue.activeCount, 1);
+      expect(queue.pendingCount, 1);
+
+      gates[0].complete(true);
+      await pumpEventQueue();
+      expect(queue.activeCount, 1);
+      expect(queue.pendingCount, 0);
+
+      gates[1].complete(true);
+      await pumpEventQueue();
+      expect(queue.activeCount, 0);
+    });
+
+    test('resetFailed retries failed/throwing items without re-running succeeded ones', () async {
+      final attempts = <String, int>{};
+      final ready = <String>[];
+      var failV2 = true;
+      var throwV3 = true;
+
+      final queue = VideoThumbQueue(
+        generator: (id) async {
+          attempts[id] = (attempts[id] ?? 0) + 1;
+          if (id == 'v2' && failV2) return false;
+          if (id == 'v3' && throwV3) throw StateError('busy');
+          return true;
+        },
+        onReady: ready.add,
+      );
+
+      queue.enqueue('v1');
+      queue.enqueue('v2');
+      queue.enqueue('v3');
+      await pumpEventQueue();
+
+      expect(ready, ['v1']);
+      expect(queue.failedCount, 2);
+
+      // Duplicates stay suppressed while browsing so failed items don't loop.
+      queue.enqueue('v2');
+      queue.enqueue('v3');
+      await pumpEventQueue();
+      expect(attempts['v2'], 1);
+      expect(attempts['v3'], 1);
+
+      // After resetFailed, failed entries can be retried; succeeded ones stay seen.
+      failV2 = false;
+      throwV3 = false;
+      final cleared = queue.resetFailed();
+      expect(cleared, unorderedEquals(['v2', 'v3']));
+      expect(queue.failedCount, 0);
+
+      queue.enqueue('v1'); // already succeeded -> ignored
+      queue.enqueue('v2');
+      queue.enqueue('v3');
+      await pumpEventQueue();
+
+      expect(attempts['v1'], 1);
+      expect(attempts['v2'], 2);
+      expect(attempts['v3'], 2);
+      expect(ready, ['v1', 'v2', 'v3']);
+    });
   });
 
   final ffiLibPath = resolveTestFfiLibrary();
