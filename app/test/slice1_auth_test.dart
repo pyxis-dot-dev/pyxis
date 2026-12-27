@@ -10,6 +10,7 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/auth_screens.dart';
 import 'package:pyxis/features/auth/idle_controller.dart';
+import 'package:pyxis/main.dart';
 
 import 'fake_backend.dart';
 
@@ -410,6 +411,29 @@ void main() {
       await tester.tap(createBtn);
       await tester.pumpAndSettle();
       expect(find.text('MOBILE_UNLOCKED'), findsOneWidget);
+    });
+
+    testWidgets('Android new-vault dialog outlives the start screen it was opened from', (
+      tester,
+    ) async {
+      final backend = FakePyxisBackend(platform: 'android');
+      await tester.pumpWidget(PyxisApp(backend: backend));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('New vault'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'PhoneVault');
+      await tester.tap(find.text('Documents/Pyxis (default)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Inside Pyxis (app storage)').last);
+      await tester.pumpAndSettle();
+      // The create screen replaces the start screen while the dialog still
+      // fades out. Its text field must not use a disposed controller then.
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Create new vault'), findsOneWidget);
+      expect(find.text('/data/vaults/PhoneVault'), findsOneWidget);
     });
   });
 }
