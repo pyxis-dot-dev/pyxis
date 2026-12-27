@@ -28,7 +28,7 @@ The image is built on an x86-64 Linux host. Arch Linux is the tested host, becau
 | `openssl` | Checking that the key and certificate match, writing the DER certificate | `openssl` |
 | Rust (stable) with `cargo` | `pyxis-sysd`, the host `pyxis` CLI used by the gate | `rustup` |
 | Flutter (Linux desktop) | The UI bundle | from flutter.dev |
-| `qemu-system-x86_64`, OVMF (`edk2-ovmf`) | The QEMU gate | `qemu-full` or `qemu-base`, `edk2-ovmf` |
+| `qemu-system-x86_64` with `virtio-gpu-pci`, OVMF (`edk2-ovmf`) | The QEMU gate | `qemu-full`, or `qemu-base` and `qemu-hw-display-virtio-gpu-pci`; `edk2-ovmf` |
 | `swtpm` | The phrase tests (a virtual TPM 2.0) | `swtpm` |
 | `virt-fw-vars` | Gate test 8 (Secure Boot): writes keys into OVMF variables | `virt-firmware` |
 | `dosfstools`, `exfatprogs`, `e2fsprogs`, `mtools`, `util-linux` | Test sticks for the gate, `make-stick.sh` | same names |
@@ -39,6 +39,8 @@ Without the `virt-firmware` package:
 ```sh
 python3 -m venv build/cache/virt-firmware && build/cache/virt-firmware/bin/pip install virt-firmware
 ```
+
+The install step of `.github/workflows/pyxisos-gate.yml` lists everything a bare Arch system needs, including the base tools this table leaves out.
 
 KVM (`/dev/kvm`) makes the gate several times faster. Without it the gate falls back to TCG emulation (`--accel tcg`).
 
@@ -217,6 +219,7 @@ From [AGENTS.md](../AGENTS.md):
 - **Only for changes that can alter the booted OS:** `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, kiosk-only app code (`isPyxisOs` / `PYXIS_OS`, `is_pyxis_os()`) and the sysd IPC. Other vault and app changes rely on `./test.sh` and CI.
 - **While iterating:** run only the group your change touches (`quick`, `probe`, `boot`, or a single test).
 - **Once per push or merge, not per commit:** `--tests commit` on an image built from the commit you push. Add `secureboot` (`--tests commit,secureboot`, the same as `--tests all`) when the push touches the boot chain: the UKI, its signing or PCR signing, shim or MOK, the kernel command line, the ESP layout, `scripts/build-image.sh`, or the Secure Boot test.
+- **On a pull request, CI runs this gate** when the change touches the pyxisOS files. [Section 8](#8-ci) says when you still need to run it yourself.
 - **Batch before you gate:** stack several fixes into one tree, build once, gate once.
 - **No rebuild needed** when only `scripts/verify-qemu.py` or documentation changed since the last build.
 - **A flaky check is a bug.** Fix its timing or setup. Never loosen what it asserts, and do not re-run until it happens to pass.
@@ -227,7 +230,19 @@ A finding in [REMEDIATION.md](REMEDIATION.md) is ticked only when its **Done whe
 
 `.github/workflows/ci.yml` runs the semgrep job: `scripts/semgrep-pyxis-os.sh` (explicit file list, fails if it finds no files), the rule fixtures, and `scripts/check-gates-selftest.sh`, next to the app's own build and test jobs.
 
-Not in CI yet (H7): building the image and running the QEMU gate. That needs the two signing key pairs as CI secrets and a self-hosted runner with KVM (or approval to run under TCG, which is much slower). Until then, the gate runs on a developer machine before every push that can alter the booted OS (section 7).
+`.github/workflows/pyxisos-gate.yml` builds the image with `scripts/build-image.sh` in an Arch container and runs `scripts/verify-qemu.py --tests commit,secureboot` on it with KVM. It runs:
+
+- on pull requests that touch `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, `scripts/make-stick.sh`, `app/lib/**/pyxis_os*.dart` or the workflow itself;
+- every week on `main`, which also catches changes in the Arch packages that go into the image;
+- by hand: **Actions → pyxisOS gate → Run workflow**, on any branch.
+
+Both signing key pairs are throwaway keys, made for that run and deleted right after the build. The workflow uses no secrets, and never uploads or caches the image or the keys. When it fails, the gate's logs are in the run's artifacts for 5 days.
+
+Run the gate on your own machine:
+
+- while iterating, with only the tests your change touches (section 7);
+- when the workflow did not run on the commit you merge: kiosk-only code in files shared with the desktop app (`isPyxisOs`, `is_pyxis_os()`) does not trigger it. Starting it by hand on the branch works too;
+- before every release, on the image signed with your own keys. CI images are test images: never ship one.
 
 ## 9. Common problems
 
