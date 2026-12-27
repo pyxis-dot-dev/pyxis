@@ -104,6 +104,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1129,9 +1130,29 @@ class VM:
             cmd, stdout=self.log_fh, stderr=subprocess.STDOUT,
             env={**os.environ, "LANG": "C"},
         )
-        self.console = SerialConsole(self.serial_sock)
-        self.qmp = Qmp(self.qmp_sock) if self.qmp_sock else None
         self.tag = tag
+        self.qmp = None
+        try:
+            self.console = SerialConsole(self.serial_sock)
+            self.qmp = Qmp(self.qmp_sock) if self.qmp_sock else None
+        except (TimeoutError, OSError) as e:
+            raise OSError(f"{e}; {self.end_early()}") from e
+
+    def end_early(self) -> str:
+        """Stops a QEMU that did not come up. Says how it ended by itself, if
+        it did: a crash leaves nothing in its log."""
+        try:
+            status = self.proc.wait(5)
+            how = (f"QEMU was killed by {signal.Signals(-status).name}"
+                   if status < 0 else f"QEMU exited with status {status}")
+        except subprocess.TimeoutExpired:
+            how = "QEMU is running but does not answer"
+            self.proc.kill()
+            self.proc.wait(10)
+        if self.swtpm is not None:
+            self.swtpm.kill()
+        self.log_fh.close()
+        return how
 
     def alive(self) -> bool:
         return self.proc.poll() is None
