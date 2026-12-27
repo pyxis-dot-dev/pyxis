@@ -164,13 +164,16 @@ pub(crate) fn build_providers(
 
     #[cfg(target_os = "android")]
     {
-        use crate::android_jni::{AndroidFilePicker, AndroidKeystore, AndroidShareProvider};
+        use crate::android_jni::{
+            AndroidFilePicker, AndroidKeystore, AndroidRemoteCreds, AndroidShareProvider,
+        };
         HostProviders {
             events,
             paths,
             picker: Arc::new(AndroidFilePicker),
             share: Arc::new(AndroidShareProvider),
             keystore: Some(Arc::new(AndroidKeystore)),
+            remote_creds: Some(Arc::new(AndroidRemoteCreds)),
         }
     }
 
@@ -182,6 +185,7 @@ pub(crate) fn build_providers(
             picker: Arc::new(DesktopFilePicker),
             share: Arc::new(NoopShareProvider),
             keystore: None,
+            remote_creds: None,
         }
     }
 
@@ -193,6 +197,7 @@ pub(crate) fn build_providers(
             picker: Arc::new(NoopFilePicker),
             share: Arc::new(NoopShareProvider),
             keystore: None,
+            remote_creds: None,
         }
     }
 }

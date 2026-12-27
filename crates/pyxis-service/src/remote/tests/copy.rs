@@ -105,16 +105,17 @@ impl Writes {
 
     pub(super) fn read(&self, path: &Path) -> Result<File, AppError> {
         if takes_one(&self.gaps) {
-            let mut bytes = fs::read(path).unwrap();
+            let mut bytes = fs::read(path).map_err(AppError::of)?;
             let middle = bytes.len() / 2;
             bytes[middle..][..32].fill(0);
-            fs::write(path, bytes).unwrap();
+            fs::write(path, bytes).map_err(AppError::of)?;
         }
         if takes_one(&self.late) {
-            let bytes = fs::read(path).unwrap();
-            let mut part = tempfile::tempfile().unwrap();
-            part.write_all(&bytes[..bytes.len() / 2]).unwrap();
-            part.rewind().unwrap();
+            let bytes = fs::read(path).map_err(AppError::of)?;
+            let mut part = tempfile::tempfile().map_err(AppError::of)?;
+            part.write_all(&bytes[..bytes.len() / 2])
+                .map_err(AppError::of)?;
+            part.rewind().map_err(AppError::of)?;
             return Ok(part);
         }
         File::open(path).map_err(AppError::of)

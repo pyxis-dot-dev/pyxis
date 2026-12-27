@@ -175,9 +175,9 @@ impl Session {
         self.container_health() == Some(SuperblockHealth::Degraded)
     }
 
-    /// A vault in another app is too.
+    /// A vault in another app or opened strictly read-only is too.
     pub fn is_read_only(&self) -> bool {
-        self.remote.is_some() || self.is_degraded()
+        self.force_read_only || self.remote.is_some() || self.is_degraded()
     }
 
     pub fn features(&self) -> VaultFeatures {
@@ -211,6 +211,9 @@ impl Session {
     }
 
     pub fn require_mutable(&self) -> Result<(), AppError> {
+        if self.force_read_only {
+            return Err(crate::remote::view_only());
+        }
         self.require_local()?;
         if self.is_degraded() {
             Err(AppError::of(ContainerError::UncertainState))

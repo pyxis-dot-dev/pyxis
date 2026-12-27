@@ -1,0 +1,1609 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/tv/tv_models.dart';
+import 'package:pyxis/tv/tv_theme.dart';
+
+/// Android TV 10-foot home screen showing Remote Vaults (SFTP / WebDAV / S3)
+/// and read-only USB Drives.
+class TvSourcesScreen extends StatelessWidget {
+  const TvSourcesScreen({
+    super.key,
+    required this.sources,
+    required this.onSelectRemote,
+    required this.onSelectUsb,
+    required this.onOpenSettings,
+    this.statusBanner,
+  });
+
+  final TvSourcesController sources;
+  final ValueChanged<TvRemoteProfile> onSelectRemote;
+  final ValueChanged<TvUsbVault> onSelectUsb;
+  final VoidCallback onOpenSettings;
+  final String? statusBanner;
+
+  Future<void> _openAddRemoteWizard(BuildContext context) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => TvAddRemoteVaultDialog(sources: sources),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    return ListenableBuilder(
+      listenable: sources,
+      builder: (context, _) {
+        final notice = statusBanner ?? sources.notice;
+        return TvOverscanScaffold(
+          body: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const PyxisLogo(size: 40),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              'Pyxis TV',
+                              style: TextStyle(
+                                color: p.text,
+                                fontSize: 28,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            TvBadge(
+                              label: 'READ-ONLY',
+                              color: p.accent.withValues(alpha: 0.16),
+                              textColor: p.accent,
+                            ),
+                          ],
+                        ),
+                        Text(
+                          'Stream encrypted vaults from remote servers or USB drives',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: p.muted, fontSize: 14),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  TvActionButton(
+                    label: sources.scanningUsb ? 'Scanning…' : 'Scan USB',
+                    icon: 'refresh-cw',
+                    onPressed: sources.scanningUsb
+                        ? null
+                        : () => unawaited(sources.refreshUsb()),
+                  ),
+                  const SizedBox(width: 12),
+                  TvActionButton(
+                    label: 'Settings',
+                    icon: 'settings',
+                    onPressed: onOpenSettings,
+                  ),
+                ],
+              ),
+              if (notice != null && notice.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.panel2,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: p.accent.withValues(alpha: 0.4)),
+                  ),
+                  child: Text(
+                    notice,
+                    style: TextStyle(color: p.text, fontSize: 14),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 24),
+              Expanded(
+                child: ListView(
+                  children: [
+                    Text(
+                      'Remote Vaults',
+                      style: TextStyle(
+                        color: p.text,
+                        fontSize: 22,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Pack vaults over SFTP, WebDAV (HTTPS), or S3-compatible storage',
+                      style: TextStyle(color: p.muted, fontSize: 14),
+                    ),
+                    const SizedBox(height: 14),
+                    Wrap(
+                      spacing: 18,
+                      runSpacing: 18,
+                      children: [
+                        for (var i = 0; i < sources.remoteProfiles.length; i++)
+                          _RemoteVaultCard(
+                            profile: sources.remoteProfiles[i],
+                            autofocus: i == 0,
+                            onActivate: () =>
+                                onSelectRemote(sources.remoteProfiles[i]),
+                          ),
+                        _AddRemoteVaultCard(
+                          autofocus: sources.remoteProfiles.isEmpty,
+                          onActivate: () =>
+                              unawaited(_openAddRemoteWizard(context)),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 30),
+                    Text(
+                      'USB Drives',
+                      style: TextStyle(
+                        color: p.text,
+                        fontSize: 22,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Local vaults on attached drives — opened strictly read-only',
+                      style: TextStyle(color: p.muted, fontSize: 14),
+                    ),
+                    const SizedBox(height: 14),
+                    if (sources.usbVaults.isEmpty)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(20),
+                        decoration: BoxDecoration(
+                          color: p.panel,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: p.line),
+                        ),
+                        child: Row(
+                          children: [
+                            PyxisIcon('disc', size: 28, color: p.muted),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Text(
+                                'No USB vaults detected. Attach a USB drive containing a '
+                                'vault.pxc or pack vault, then select Scan USB.',
+                                style: TextStyle(color: p.muted, fontSize: 15),
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      Wrap(
+                        spacing: 18,
+                        runSpacing: 18,
+                        children: [
+                          for (final vault in sources.usbVaults)
+                            _UsbVaultCard(
+                              vault: vault,
+                              onActivate: () => onSelectUsb(vault),
+                            ),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _RemoteVaultCard extends StatelessWidget {
+  const _RemoteVaultCard({
+    required this.profile,
+    required this.onActivate,
+    this.autofocus = false,
+  });
+
+  final TvRemoteProfile profile;
+  final VoidCallback onActivate;
+  final bool autofocus;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    final isAsk = profile.credentialMode == TvCredentialMode.askEveryTime;
+    return SizedBox(
+      width: 340,
+      child: TvFocusableCard(
+        autofocus: autofocus,
+        semanticLabel: '${profile.label} ${profile.protocol.badgeLabel} vault',
+        onActivate: onActivate,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                TvBadge(
+                  label: profile.protocol.badgeLabel,
+                  color: p.accent.withValues(alpha: 0.16),
+                  textColor: p.accent,
+                ),
+                TvBadge(
+                  label: profile.credentialMode.shortLabel,
+                  color: isAsk
+                      ? p.warning.withValues(alpha: 0.16)
+                      : p.success.withValues(alpha: 0.16),
+                  textColor: isAsk ? p.warning : p.success,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(
+              profile.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: p.text,
+                fontSize: 19,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              profile.endpointSummary,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: p.muted, fontSize: 13),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AddRemoteVaultCard extends StatelessWidget {
+  const _AddRemoteVaultCard({
+    required this.onActivate,
+    this.autofocus = false,
+  });
+
+  final VoidCallback onActivate;
+  final bool autofocus;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    return SizedBox(
+      width: 340,
+      child: TvFocusableCard(
+        autofocus: autofocus,
+        semanticLabel: 'Add Remote Vault',
+        onActivate: onActivate,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Row(
+              children: [
+                PyxisIcon('plus', size: 22, color: p.accent),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '+ Add Remote Vault',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: p.accent,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              'Connect to SFTP, WebDAV (HTTPS), or S3 storage',
+              style: TextStyle(color: p.muted, fontSize: 13),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _UsbVaultCard extends StatelessWidget {
+  const _UsbVaultCard({required this.vault, required this.onActivate});
+
+  final TvUsbVault vault;
+  final VoidCallback onActivate;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    return SizedBox(
+      width: 340,
+      child: TvFocusableCard(
+        semanticLabel: '${vault.vaultName} USB vault on ${vault.volumeLabel}',
+        onActivate: onActivate,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                TvBadge(
+                  label: vault.layoutLabel,
+                  color: p.panel2,
+                  textColor: p.text,
+                ),
+                TvBadge(
+                  label: 'Read-Only',
+                  color: p.success.withValues(alpha: 0.16),
+                  textColor: p.success,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(
+              vault.vaultName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: p.text,
+                fontSize: 19,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              vault.volumeLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: p.muted, fontSize: 13),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Wizard dialog for adding a direct SFTP, WebDAV (HTTPS), or S3 remote vault.
+///
+/// Supports both credential modes (`savedKeystore` and `askEveryTime`),
+/// enforces HTTPS for WebDAV/S3, and displays SFTP host-key confirmation or
+/// hard mismatch refusal. Always clears secret text controllers on submit,
+enum _SftpAuthMethod {
+  password('Password'),
+  tvGeneratedKey('Generate TV SSH Key'),
+  importKey('SSH Key (USB / Paste)');
+
+  const _SftpAuthMethod(this.label);
+  final String label;
+}
+
+/// Full-screen 10-foot wizard for adding a direct SFTP, WebDAV (HTTPS), or S3
+/// remote vault.
+///
+/// Uses Leanback two-stage [TvTextField] inputs so D-pad Up/Down glides cleanly
+/// through every field without popping up the soft keyboard or bouncing back to
+/// the top. Supports password and SSH key auth (TV-generated Ed25519 key kept
+/// in Rust/Keystore, USB keyfile staged directly in Rust, or pasted PEM key
+/// with optional passphrase), enforces HTTPS for WebDAV/S3, and displays SFTP
+/// host-key confirmation or hard mismatch refusal.
+class TvAddRemoteVaultDialog extends StatefulWidget {
+  const TvAddRemoteVaultDialog({super.key, required this.sources});
+
+  final TvSourcesController sources;
+
+  @override
+  State<TvAddRemoteVaultDialog> createState() => _TvAddRemoteVaultDialogState();
+}
+
+class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
+  late final String _draftProfileId = generateDirectProfileId();
+
+  final TextEditingController _labelCtrl = TextEditingController();
+  final TextEditingController _hostCtrl = TextEditingController();
+  final TextEditingController _portCtrl = TextEditingController(text: '22');
+  final TextEditingController _pathCtrl = TextEditingController(text: '/vault');
+  final TextEditingController _bucketCtrl = TextEditingController();
+  final TextEditingController _regionCtrl = TextEditingController(
+    text: 'us-east-1',
+  );
+  final TextEditingController _usernameCtrl = TextEditingController();
+  final TextEditingController _secretCtrl = TextEditingController();
+  final TextEditingController _pemKeyCtrl = TextEditingController();
+  final TextEditingController _keyPassphraseCtrl = TextEditingController();
+  final ScrollController _scrollCtrl = ScrollController();
+  final FocusNode _testBtnFocus = FocusNode(debugLabel: 'Test connection');
+  final FocusNode _saveBtnFocus = FocusNode(debugLabel: 'Save Vault');
+
+  TvRemoteProtocol _protocol = TvRemoteProtocol.sftp;
+  _SftpAuthMethod _sftpAuth = _SftpAuthMethod.password;
+  TvCredentialMode _credentialMode = TvCredentialMode.savedKeystore;
+  String? _pinnedHostKeySha256;
+  String? _generatedPublicKey;
+  String? _stagedUsbKeySummary;
+  String? _stagedUsbKeyFileName;
+  bool _generatingKey = false;
+  bool _loadingUsbKey = false;
+  bool _testing = false;
+  bool _saving = false;
+  bool _saved = false;
+  String? _error;
+  String? _status;
+
+  bool get _hasStagedRustKey =>
+      (_sftpAuth == _SftpAuthMethod.tvGeneratedKey &&
+          _generatedPublicKey != null) ||
+      (_sftpAuth == _SftpAuthMethod.importKey && _stagedUsbKeySummary != null);
+
+  void _clearSecrets({bool discardStaged = false}) {
+    _secretCtrl.clear();
+    _pemKeyCtrl.clear();
+    _keyPassphraseCtrl.clear();
+    if (discardStaged) {
+      widget.sources.discardStagedCredential(_draftProfileId);
+      _generatedPublicKey = null;
+      _stagedUsbKeySummary = null;
+      _stagedUsbKeyFileName = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _clearSecrets(discardStaged: !_saved);
+    _labelCtrl.dispose();
+    _hostCtrl.dispose();
+    _portCtrl.dispose();
+    _pathCtrl.dispose();
+    _bucketCtrl.dispose();
+    _regionCtrl.dispose();
+    _usernameCtrl.dispose();
+    _secretCtrl.dispose();
+    _pemKeyCtrl.dispose();
+    _keyPassphraseCtrl.dispose();
+    _scrollCtrl.dispose();
+    _testBtnFocus.dispose();
+    _saveBtnFocus.dispose();
+    super.dispose();
+  }
+
+  void _focusAfterFrame(FocusNode target) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (target.canRequestFocus) {
+        target.requestFocus();
+      }
+    });
+  }
+
+  void _scrollToBottomBanner() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollCtrl.hasClients) return;
+      _scrollCtrl.animateTo(
+        _scrollCtrl.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
+      );
+    });
+  }
+
+  String? _validateDraft() {
+    if (_labelCtrl.text.trim().isEmpty) {
+      return 'Enter a display name for this remote vault.';
+    }
+    final endpointErr = validateRemoteEndpoint(_protocol, _hostCtrl.text);
+    if (endpointErr != null) return endpointErr;
+    if (_protocol == TvRemoteProtocol.sftp) {
+      final port = int.tryParse(_portCtrl.text.trim());
+      if (port == null || port < 1 || port > 65535) {
+        return 'Enter a valid SFTP port between 1 and 65535.';
+      }
+    }
+    if (_protocol == TvRemoteProtocol.s3 && _bucketCtrl.text.trim().isEmpty) {
+      return 'Enter an S3 bucket name.';
+    }
+    if (_usernameCtrl.text.trim().isEmpty) {
+      return _protocol == TvRemoteProtocol.s3
+          ? 'Enter an S3 Access Key ID.'
+          : 'Enter a server username.';
+    }
+    return null;
+  }
+
+  TvRemoteProfile _buildProfile() {
+    final parsedPort = _protocol == TvRemoteProtocol.sftp
+        ? int.tryParse(_portCtrl.text.trim()) ?? 22
+        : null;
+    return TvRemoteProfile(
+      id: _draftProfileId,
+      label: _labelCtrl.text.trim(),
+      protocol: _protocol,
+      host: _hostCtrl.text.trim(),
+      port: parsedPort,
+      username: _usernameCtrl.text.trim(),
+      remotePath: _pathCtrl.text.trim(),
+      bucket: _protocol == TvRemoteProtocol.s3 ? _bucketCtrl.text.trim() : null,
+      region: _protocol == TvRemoteProtocol.s3 ? _regionCtrl.text.trim() : null,
+      pinnedHostKeySha256: _protocol == TvRemoteProtocol.sftp
+          ? _pinnedHostKeySha256
+          : null,
+      credentialMode: _credentialMode,
+    );
+  }
+
+  /// Resolves the inline secret string to pass to Rust, or `null` when using
+  /// `askEveryTime` or a private key already staged inside Rust RAM.
+  String? _resolveInlineSecret() {
+    if (_credentialMode == TvCredentialMode.askEveryTime) {
+      return null;
+    }
+    if (_protocol == TvRemoteProtocol.sftp) {
+      switch (_sftpAuth) {
+        case _SftpAuthMethod.password:
+          return _secretCtrl.text.isEmpty ? null : _secretCtrl.text;
+        case _SftpAuthMethod.tvGeneratedKey:
+          // Private key lives strictly in Rust RAM until sealed to Keystore.
+          return null;
+        case _SftpAuthMethod.importKey:
+          if (_stagedUsbKeySummary != null) {
+            // USB key file is already staged inside Rust RAM.
+            return null;
+          }
+          final pem = _pemKeyCtrl.text.trim();
+          if (pem.isEmpty) return null;
+          final pass = _keyPassphraseCtrl.text;
+          return pass.isEmpty ? pem : '$pem\u0000$pass';
+      }
+    }
+    return _secretCtrl.text.isEmpty ? null : _secretCtrl.text;
+  }
+
+  String _formatError(Object error) {
+    if (error is FfiError) {
+      final hint = error.hint.trim();
+      return hint.isNotEmpty ? '${error.message} $hint' : error.message;
+    }
+    return '$error';
+  }
+
+  Future<void> _generateTvSshKey() async {
+    setState(() {
+      _generatingKey = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final pubKey = await widget.sources.generateSshKey(_draftProfileId);
+      if (!mounted) return;
+      setState(() {
+        _generatedPublicKey = pubKey;
+        _stagedUsbKeySummary = null;
+        _stagedUsbKeyFileName = null;
+        _credentialMode = TvCredentialMode.savedKeystore;
+        _status =
+            'Generated Ed25519 key on this TV. Add the public key below to '
+            '~/.ssh/authorized_keys on your server, then Test connection.';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = 'Could not generate SSH key: ${_formatError(e)}');
+      _scrollToBottomBanner();
+    } finally {
+      if (mounted) setState(() => _generatingKey = false);
+    }
+  }
+
+  Future<void> _pickUsbSshKey() async {
+    setState(() {
+      _loadingUsbKey = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final files = await widget.sources.listUsbKeyfiles();
+      if (!mounted) return;
+      setState(() => _loadingUsbKey = false);
+
+      if (files.isEmpty) {
+        setState(() {
+          _error =
+              'No key files found on attached USB drives. Plug in a USB drive '
+              'containing your OpenSSH/PEM private key, or paste it below.';
+        });
+        return;
+      }
+
+      final chosen = await showDialog<TvUsbKeyfile>(
+        context: context,
+        builder: (_) => _TvUsbKeyPickerDialog(files: files),
+      );
+      if (!mounted || chosen == null) return;
+
+      setState(() => _loadingUsbKey = true);
+      final pass = _keyPassphraseCtrl.text;
+      final summary = await widget.sources.stageSshKeyFile(
+        _draftProfileId,
+        chosen.filePath,
+        passphrase: pass.isEmpty ? null : pass,
+      );
+      if (!mounted) return;
+      _pemKeyCtrl.clear();
+      _keyPassphraseCtrl.clear();
+      setState(() {
+        _stagedUsbKeySummary = summary;
+        _stagedUsbKeyFileName = chosen.fileName;
+        _generatedPublicKey = null;
+        _credentialMode = TvCredentialMode.savedKeystore;
+        _status = 'Loaded SSH key "${chosen.fileName}" directly in Rust.';
+        _error = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(
+        () => _error = 'Could not load SSH key from USB: ${_formatError(e)}',
+      );
+      _scrollToBottomBanner();
+    } finally {
+      if (mounted) setState(() => _loadingUsbKey = false);
+    }
+  }
+
+  Future<void> _testConnection() async {
+    final err = _validateDraft();
+    if (err != null) {
+      setState(() {
+        _error = err;
+        _status = null;
+      });
+      return;
+    }
+
+    final draft = _buildProfile();
+    final secret = _resolveInlineSecret();
+
+    setState(() {
+      _testing = true;
+      _error = null;
+      _status = null;
+    });
+
+    FocusNode nextFocus = _testBtnFocus;
+    try {
+      final result = await widget.sources.testConnection(draft, secret: secret);
+      if (!mounted) return;
+      final challenge = result.hostKeyChallenge;
+      if (challenge != null) {
+        final accepted = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => TvHostKeyDialog(challenge: challenge),
+        );
+        if (!mounted) return;
+        if (accepted == true && !challenge.isMismatch) {
+          setState(() {
+            _pinnedHostKeySha256 = challenge.fingerprintSha256;
+            _status =
+                'SFTP host key verified and pinned. Select Test connection '
+                'again to verify login and vault layout.';
+            _error = null;
+          });
+        } else if (challenge.isMismatch) {
+          setState(() {
+            _error =
+                'Connection refused: SFTP host key changed (host-key-changed).';
+            _status = null;
+          });
+        } else {
+          setState(() {
+            _error = 'SFTP host key was not trusted.';
+            _status = null;
+          });
+        }
+        _scrollToBottomBanner();
+        return;
+      }
+
+      if (result.ok) {
+        nextFocus = _saveBtnFocus;
+        setState(() {
+          _status = result.message ?? 'Connection verified.';
+          _error = null;
+        });
+      } else {
+        setState(() {
+          _error = result.message ?? 'Connection test failed.';
+          _status = null;
+        });
+      }
+      _scrollToBottomBanner();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'Connection test failed: ${_formatError(e)}';
+        _status = null;
+      });
+      _scrollToBottomBanner();
+    } finally {
+      if (mounted) {
+        setState(() => _testing = false);
+        _focusAfterFrame(nextFocus);
+      }
+    }
+  }
+
+  Future<void> _save() async {
+    final err = _validateDraft();
+    if (err != null) {
+      setState(() {
+        _error = err;
+        _status = null;
+      });
+      _scrollToBottomBanner();
+      return;
+    }
+
+    final secret = _resolveInlineSecret();
+    if (_credentialMode == TvCredentialMode.savedKeystore &&
+        secret == null &&
+        !_hasStagedRustKey) {
+      final msg = switch ((_protocol, _sftpAuth)) {
+        (TvRemoteProtocol.sftp, _SftpAuthMethod.tvGeneratedKey) =>
+          'Generate a TV SSH key first, or choose Password / Ask every time.',
+        (TvRemoteProtocol.sftp, _SftpAuthMethod.importKey) =>
+          'Pick an SSH key file from USB or paste a PEM private key first.',
+        _ => 'Enter the server secret to save, or choose "Ask every time".',
+      };
+      setState(() {
+        _error = msg;
+        _status = null;
+      });
+      _scrollToBottomBanner();
+      return;
+    }
+
+    final profile = _buildProfile();
+
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+
+    try {
+      await widget.sources.saveProfile(profile, secret: secret);
+      _clearSecrets(discardStaged: false);
+      _saved = true;
+      if (mounted) Navigator.of(context).pop();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = 'Could not save profile: ${_formatError(e)}';
+        });
+        _scrollToBottomBanner();
+        _focusAfterFrame(_saveBtnFocus);
+      }
+    }
+  }
+
+  void _cancel() {
+    _clearSecrets(discardStaged: true);
+    Navigator.of(context).pop();
+  }
+
+  String get _secretFieldLabel => switch (_protocol) {
+    TvRemoteProtocol.sftp => 'SSH Password',
+    TvRemoteProtocol.webdav => 'WebDAV Password',
+    TvRemoteProtocol.s3 => 'S3 Secret Access Key',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    final busy = _testing || _saving || _generatingKey || _loadingUsbKey;
+    final tvKeyOnlySaved =
+        _protocol == TvRemoteProtocol.sftp &&
+        _sftpAuth == _SftpAuthMethod.tvGeneratedKey;
+
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: (_, event) {
+        if (!busy && event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
+          _cancel();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: TvOverscanScaffold(
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                TvActionButton(
+                  label: 'Back',
+                  icon: 'arrow-left',
+                  compact: true,
+                  onPressed: busy ? null : _cancel,
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Add Remote Vault',
+                        style: TextStyle(
+                          color: p.text,
+                          fontSize: 26,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        'Use D-pad Up/Down to scroll. Press OK on any box to type.',
+                        style: TextStyle(color: p.muted, fontSize: 14),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Expanded(
+              child: SingleChildScrollView(
+                controller: _scrollCtrl,
+                padding: const EdgeInsets.only(bottom: 24),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 960),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Protocol',
+                        style: TextStyle(
+                          color: p.text,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 15,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: [
+                          for (final proto in TvRemoteProtocol.values)
+                            TvActionButton(
+                              label: proto.label,
+                              compact: true,
+                              autofocus: proto == TvRemoteProtocol.sftp,
+                              selected: _protocol == proto,
+                              onPressed: busy
+                                  ? null
+                                  : () {
+                                      setState(() {
+                                        if (_protocol != proto) {
+                                          _clearSecrets(discardStaged: true);
+                                        }
+                                        _protocol = proto;
+                                        _error = null;
+                                        _status = null;
+                                        if (proto != TvRemoteProtocol.sftp) {
+                                          _pinnedHostKeySha256 = null;
+                                        }
+                                      });
+                                    },
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      TvTextField(
+                        fieldKey: const Key('tv_remote_label_field'),
+                        controller: _labelCtrl,
+                        enabled: !busy,
+                        textInputAction: TextInputAction.next,
+                        labelText: 'Vault Name',
+                        hintText: 'e.g. Storage VPS or Home NAS',
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            flex: 3,
+                            child: TvTextField(
+                              fieldKey: const Key('tv_remote_host_field'),
+                              controller: _hostCtrl,
+                              enabled: !busy,
+                              textInputAction: TextInputAction.next,
+                              labelText: _protocol == TvRemoteProtocol.sftp
+                                  ? 'SFTP Host'
+                                  : 'HTTPS Endpoint URL',
+                              hintText: _protocol == TvRemoteProtocol.sftp
+                                  ? 'vps.example.com or 192.168.1.10'
+                                  : 'https://nas.example.com/dav',
+                            ),
+                          ),
+                          if (_protocol == TvRemoteProtocol.sftp) ...[
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: TvTextField(
+                                fieldKey: const Key('tv_remote_port_field'),
+                                controller: _portCtrl,
+                                enabled: !busy,
+                                keyboardType: TextInputType.number,
+                                textInputAction: TextInputAction.next,
+                                labelText: 'Port',
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      if (_protocol == TvRemoteProtocol.s3) ...[
+                        Row(
+                          children: [
+                            Expanded(
+                              flex: 2,
+                              child: TvTextField(
+                                fieldKey: const Key('tv_remote_bucket_field'),
+                                controller: _bucketCtrl,
+                                enabled: !busy,
+                                textInputAction: TextInputAction.next,
+                                labelText: 'Bucket',
+                                hintText: 'my-pyxis-vault',
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: TvTextField(
+                                fieldKey: const Key('tv_remote_region_field'),
+                                controller: _regionCtrl,
+                                enabled: !busy,
+                                textInputAction: TextInputAction.next,
+                                labelText: 'Region',
+                                hintText: 'us-east-1',
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                      ],
+                      TvTextField(
+                        fieldKey: const Key('tv_remote_path_field'),
+                        controller: _pathCtrl,
+                        enabled: !busy,
+                        textInputAction: TextInputAction.next,
+                        labelText: _protocol == TvRemoteProtocol.s3
+                            ? 'Prefix (optional)'
+                            : 'Remote Vault Path',
+                        hintText: _protocol == TvRemoteProtocol.s3
+                            ? 'vaults/family'
+                            : '/srv/vault',
+                      ),
+                      const SizedBox(height: 12),
+                      TvTextField(
+                        fieldKey: const Key('tv_remote_username_field'),
+                        controller: _usernameCtrl,
+                        enabled: !busy,
+                        textInputAction: TextInputAction.next,
+                        labelText: _protocol == TvRemoteProtocol.s3
+                            ? 'Access Key ID'
+                            : 'Username',
+                        hintText: _protocol == TvRemoteProtocol.sftp
+                            ? 'e.g. pyxis-ro'
+                            : null,
+                      ),
+                      if (_protocol == TvRemoteProtocol.sftp) ...[
+                        const SizedBox(height: 16),
+                        Text(
+                          'SFTP Authentication',
+                          style: TextStyle(
+                            color: p.text,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 15,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 10,
+                          children: [
+                            for (final method in _SftpAuthMethod.values)
+                              TvActionButton(
+                                label: method.label,
+                                compact: true,
+                                selected: _sftpAuth == method,
+                                onPressed: busy
+                                    ? null
+                                    : () {
+                                        if (_sftpAuth == method) return;
+                                        setState(() {
+                                          _clearSecrets(discardStaged: true);
+                                          _sftpAuth = method;
+                                          if (method ==
+                                              _SftpAuthMethod.tvGeneratedKey) {
+                                            _credentialMode =
+                                                TvCredentialMode.savedKeystore;
+                                          }
+                                          _error = null;
+                                          _status = null;
+                                        });
+                                      },
+                              ),
+                          ],
+                        ),
+                      ],
+                      const SizedBox(height: 16),
+                      Text(
+                        'Server Credential Storage',
+                        style: TextStyle(
+                          color: p.text,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 15,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: [
+                          for (final mode in TvCredentialMode.values)
+                            TvActionButton(
+                              label: mode.label,
+                              compact: true,
+                              selected: _credentialMode == mode,
+                              onPressed:
+                                  busy ||
+                                      (tvKeyOnlySaved &&
+                                          mode == TvCredentialMode.askEveryTime)
+                                  ? null
+                                  : () {
+                                      setState(() {
+                                        _credentialMode = mode;
+                                        if (mode ==
+                                            TvCredentialMode.askEveryTime) {
+                                          _clearSecrets(discardStaged: true);
+                                        }
+                                      });
+                                    },
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        tvKeyOnlySaved
+                            ? 'A TV-generated SSH private key stays sealed inside '
+                                  'Android Keystore on this TV. Your vault passphrase '
+                                  'is still asked every time.'
+                            : _credentialMode.description,
+                        style: TextStyle(color: p.muted, fontSize: 13),
+                      ),
+                      const SizedBox(height: 12),
+                      if (_credentialMode == TvCredentialMode.askEveryTime)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: p.panel2,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: p.line),
+                          ),
+                          child: Text(
+                            'No server secret will be saved on this TV. You will be '
+                            'asked for it each time you unlock this vault.',
+                            style: TextStyle(color: p.muted, fontSize: 13),
+                          ),
+                        )
+                      else if (_protocol == TvRemoteProtocol.sftp &&
+                          _sftpAuth == _SftpAuthMethod.tvGeneratedKey)
+                        _buildTvGeneratedKeySection(p, busy)
+                      else if (_protocol == TvRemoteProtocol.sftp &&
+                          _sftpAuth == _SftpAuthMethod.importKey)
+                        _buildImportSshKeySection(p, busy)
+                      else
+                        TvTextField(
+                          fieldKey: const Key('tv_remote_secret_field'),
+                          controller: _secretCtrl,
+                          enabled: !busy,
+                          obscureText: true,
+                          enableSuggestions: false,
+                          autocorrect: false,
+                          labelText: _secretFieldLabel,
+                          hintText: 'Encrypted with Android Keystore',
+                        ),
+                      if (_pinnedHostKeySha256 != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: p.success.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: p.success.withValues(alpha: 0.5),
+                            ),
+                          ),
+                          child: Text(
+                            'Pinned SFTP host key: $_pinnedHostKeySha256',
+                            style: TextStyle(
+                              color: p.success,
+                              fontSize: 13,
+                              fontFamily: 'monospace',
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (_status != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: p.success.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: p.success.withValues(alpha: 0.5),
+                            ),
+                          ),
+                          child: Text(
+                            _status!,
+                            style: TextStyle(color: p.success, fontSize: 14),
+                          ),
+                        ),
+                      ],
+                      if (_error != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: p.danger.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: p.danger.withValues(alpha: 0.5),
+                            ),
+                          ),
+                          child: Text(
+                            _error!,
+                            style: TextStyle(color: p.danger, fontSize: 14),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.only(top: 12),
+              decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: p.line)),
+              ),
+              child: Wrap(
+                spacing: 12,
+                runSpacing: 10,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TvActionButton(
+                    focusNode: _testBtnFocus,
+                    label: _testing ? 'Testing…' : 'Test connection',
+                    icon: 'shield-check',
+                    onPressed: busy ? null : () => unawaited(_testConnection()),
+                  ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TvActionButton(
+                        label: 'Cancel',
+                        onPressed: busy ? null : _cancel,
+                      ),
+                      const SizedBox(width: 12),
+                      TvActionButton(
+                        focusNode: _saveBtnFocus,
+                        label: _saving ? 'Saving…' : 'Save Vault',
+                        variant: TvActionVariant.primary,
+                        onPressed: busy ? null : () => unawaited(_save()),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTvGeneratedKeySection(PyxisPalette p, bool busy) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: p.panel,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.line),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _generatedPublicKey == null
+                      ? 'Generate an Ed25519 SSH key directly on this TV. The '
+                            'private key never leaves Rust / Android Keystore.'
+                      : 'Add this public key to ~/.ssh/authorized_keys on your '
+                            'server (for a read-only SFTP account):',
+                  style: TextStyle(color: p.text, fontSize: 14),
+                ),
+              ),
+              const SizedBox(width: 14),
+              TvActionButton(
+                label: _generatingKey
+                    ? 'Generating…'
+                    : (_generatedPublicKey == null
+                          ? 'Generate Ed25519 Key'
+                          : 'Regenerate Key'),
+                icon: 'key',
+                compact: true,
+                variant: _generatedPublicKey == null
+                    ? TvActionVariant.primary
+                    : TvActionVariant.secondary,
+                onPressed: busy ? null : () => unawaited(_generateTvSshKey()),
+              ),
+            ],
+          ),
+          if (_generatedPublicKey != null) ...[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('tv_generated_ssh_pubkey'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: p.bg,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: p.accent.withValues(alpha: 0.6)),
+              ),
+              child: Text(
+                _generatedPublicKey!,
+                style: TextStyle(
+                  color: p.text,
+                  fontFamily: 'monospace',
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildImportSshKeySection(PyxisPalette p, bool busy) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: p.panel,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.line),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Load an OpenSSH / PEM private key from a USB drive (stays '
+                  'in Rust) or paste it below using the Google TV phone app.',
+                  style: TextStyle(color: p.muted, fontSize: 13),
+                ),
+              ),
+              const SizedBox(width: 12),
+              TvActionButton(
+                label: _loadingUsbKey ? 'Scanning…' : 'Pick Key from USB',
+                icon: 'disc',
+                compact: true,
+                onPressed: busy ? null : () => unawaited(_pickUsbSshKey()),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          TvTextField(
+            fieldKey: const Key('tv_remote_key_passphrase_field'),
+            controller: _keyPassphraseCtrl,
+            enabled: !busy,
+            obscureText: true,
+            enableSuggestions: false,
+            autocorrect: false,
+            labelText: 'Key Passphrase (optional)',
+            hintText: 'Enter before picking a passphrase-protected USB key',
+          ),
+          if (_stagedUsbKeySummary != null) ...[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('tv_staged_usb_ssh_key'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: p.success.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: p.success.withValues(alpha: 0.5)),
+              ),
+              child: Text(
+                'USB key ready (${_stagedUsbKeyFileName ?? 'file'}): '
+                '$_stagedUsbKeySummary',
+                style: TextStyle(
+                  color: p.success,
+                  fontFamily: 'monospace',
+                  fontSize: 13,
+                ),
+              ),
+            ),
+          ] else ...[
+            const SizedBox(height: 12),
+            TvTextField(
+              fieldKey: const Key('tv_remote_pem_key_field'),
+              controller: _pemKeyCtrl,
+              enabled: !busy,
+              maxLines: 3,
+              minLines: 2,
+              monospace: true,
+              enableSuggestions: false,
+              autocorrect: false,
+              labelText: 'Or Paste OpenSSH / PEM Private Key',
+              hintText: '-----BEGIN OPENSSH PRIVATE KEY-----',
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _TvUsbKeyPickerDialog extends StatelessWidget {
+  const _TvUsbKeyPickerDialog({required this.files});
+
+  final List<TvUsbKeyfile> files;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    return Dialog(
+      backgroundColor: p.panel,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: p.line, width: 1.5),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 640, maxHeight: 540),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Select SSH Key File from USB',
+                style: TextStyle(
+                  color: p.text,
+                  fontSize: 22,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'The key is read directly in Rust and sealed into Android Keystore.',
+                style: TextStyle(color: p.muted, fontSize: 13),
+              ),
+              const SizedBox(height: 16),
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: files.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 10),
+                  itemBuilder: (_, index) {
+                    final f = files[index];
+                    return TvFocusableCard(
+                      autofocus: index == 0,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 12,
+                      ),
+                      onActivate: () => Navigator.of(context).pop(f),
+                      child: Row(
+                        children: [
+                          PyxisIcon('key', size: 20, color: p.accent),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  f.fileName,
+                                  style: TextStyle(
+                                    color: p.text,
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                Text(
+                                  '${f.volumeLabel} · ${f.sizeBytes} bytes',
+                                  style: TextStyle(
+                                    color: p.muted,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 16),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TvActionButton(
+                  label: 'Cancel',
+                  onPressed: () => Navigator.of(context).pop(),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// SFTP host-key confirmation dialog (`isMismatch == false`) or hard fail-closed
+/// refusal dialog (`isMismatch == true`, with no bypass button).
+class TvHostKeyDialog extends StatelessWidget {
+  const TvHostKeyDialog({super.key, required this.challenge});
+
+  final TvHostKeyChallenge challenge;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    final isMismatch = challenge.isMismatch;
+    final accent = isMismatch ? p.danger : p.warning;
+
+    return Dialog(
+      backgroundColor: p.panel,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: accent, width: 2),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 620),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: accent.withValues(alpha: 0.6)),
+                ),
+                child: Text(
+                  isMismatch
+                      ? 'SFTP Host Key Changed — Connection Refused'
+                      : 'Verify SFTP Server Host Key',
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                isMismatch
+                    ? 'The host key presented by ${challenge.host}:${challenge.port} '
+                          'does not match the key pinned for this profile. No credentials '
+                          'were sent. Remove and re-add this profile only if you intentionally '
+                          'reinstalled the server.'
+                    : 'This is the first connection to ${challenge.host}:${challenge.port}. '
+                          'Verify this SHA-256 fingerprint on your server before trusting it:',
+                style: TextStyle(color: p.text, fontSize: 15),
+              ),
+              const SizedBox(height: 14),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: p.bg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: p.line),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Key type: ${challenge.keyType}',
+                      style: TextStyle(color: p.muted, fontSize: 13),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      challenge.fingerprintSha256,
+                      style: TextStyle(
+                        color: p.text,
+                        fontFamily: 'monospace',
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 22),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: isMismatch
+                    ? [
+                        TvActionButton(
+                          label: 'Close',
+                          variant: TvActionVariant.danger,
+                          autofocus: true,
+                          onPressed: () => Navigator.of(context).pop(false),
+                        ),
+                      ]
+                    : [
+                        TvActionButton(
+                          label: 'Cancel',
+                          onPressed: () => Navigator.of(context).pop(false),
+                        ),
+                        const SizedBox(width: 12),
+                        TvActionButton(
+                          label: 'Trust & Pin Key',
+                          variant: TvActionVariant.primary,
+                          autofocus: true,
+                          onPressed: () => Navigator.of(context).pop(true),
+                        ),
+                      ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

@@ -353,16 +353,22 @@ impl SyncState {
 
 impl Container {
     /// Opens the newest state of a pack vault that can be read. Its packs are
-    /// in `source`, or in the folder.
+    /// in `source`, or in the folder. When `read_only` is true, no writes or
+    /// deletions are permitted.
     pub(in crate::container) fn open_packs(
         dir: &Path,
         params: ContainerParams,
         key: VaultKey,
         source: Option<Arc<dyn PackSource>>,
+        read_only: bool,
     ) -> Result<Container, ContainerError> {
         let mut disk = Disk::Packs(Packs::new(dir));
+        let is_view_only = read_only || source.is_some();
         if let Some(source) = source {
             disk.packs_mut()?.read_from(source);
+        }
+        if read_only {
+            disk.packs_mut()?.set_read_only();
         }
         let mut states = read_states(&disk, &key, &params)?;
         if states.current.is_empty() {
@@ -376,6 +382,7 @@ impl Container {
         packs.unread = states.unread;
         packs.add_others(&mut index, states.current);
         Ok(Container {
+            read_only: is_view_only,
             generation: root.generation,
             index,
             index_pages: root.index_pages,

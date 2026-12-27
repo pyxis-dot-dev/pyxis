@@ -86,6 +86,8 @@ pub(crate) struct Packs {
     /// Where the packs are, if they are not in that folder. The vault can't be
     /// changed then.
     source: Option<Arc<dyn PackSource>>,
+    /// Opened strictly read-only (e.g. a USB drive on Android TV; no lock, zero writes).
+    read_only: bool,
     /// Where new packs go, if not to that folder.
     target: Option<Arc<dyn PackTarget>>,
     /// The packs that were read last, the latest at the end.
@@ -149,6 +151,7 @@ impl Packs {
         Box::new(Packs {
             dir: dir.to_path_buf(),
             source: None,
+            read_only: false,
             target: None,
             handles: Mutex::new(Vec::new()),
             draft: Draft::default(),
@@ -180,6 +183,7 @@ impl Packs {
     pub(super) fn reader(&self) -> Box<Packs> {
         let mut packs = Packs::new(&self.dir);
         packs.source.clone_from(&self.source);
+        packs.read_only = self.read_only;
         packs
     }
 

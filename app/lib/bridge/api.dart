@@ -146,6 +146,52 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   /// Returns and resets accumulated main-thread lag & lifecycle events.
   Future<FfiMainThreadLag> diagPing();
 
+  /// Deletes a saved direct remote vault profile, its mirror/cache, and any Keystore alias.
+  Future<void> directRemoteDelete({required String profileId});
+
+  /// Discards any unsaved RAM-staged SSH key or credential for `profile_id`.
+  void directRemoteDiscardStagedCredential({required String profileId});
+
+  /// Generates an Ed25519 SSH keypair inside Rust, stages the private key in
+  /// RAM for `profile_id`, and returns ONLY the OpenSSH public key line.
+  Future<String> directRemoteGenerateSshKey({required String profileId});
+
+  /// Lists saved direct remote vault profiles (Android TV).
+  Future<List<FfiDirectProfile>> directRemoteList();
+
+  /// Saves a direct remote vault profile (and optionally wraps its transport credential).
+  Future<FfiDirectProfile> directRemoteSave({
+    required FfiDirectProfile profile,
+    String? credential,
+  });
+
+  /// Syncs a direct remote vault mirror and selects it as the pending vault for `unlock`.
+  Future<FfiFolderInfo> directRemoteSelect({
+    required String profileId,
+    String? serverCredential,
+  });
+
+  /// Switches a saved profile between `saved_keystore` and `ask_every_time`.
+  Future<FfiDirectProfile> directRemoteSetCredentialMode({
+    required String profileId,
+    required String mode,
+    String? credential,
+  });
+
+  /// Loads an OpenSSH/PEM private key from a local (e.g. USB) path in Rust,
+  /// stages it in RAM for `profile_id`, and returns a non-secret summary.
+  Future<String> directRemoteStageSshKeyFile({
+    required String profileId,
+    required String path,
+    String? passphrase,
+  });
+
+  /// Tests connectivity, host key pinning, and vault presence for a direct remote profile.
+  Future<FfiDirectTestResult> directRemoteTest({
+    required FfiDirectProfile profile,
+    String? credential,
+  });
+
   void discardImport({required String token});
 
   void discardShared();
@@ -408,6 +454,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required bool attachPending,
   });
 
+  /// Sets the encrypted ciphertext cache limit in bytes (`Some(0)` = RAM only).
+  void setRemoteCacheLimit({BigInt? limitBytes});
+
   Future<BigInt> sharedWaiting();
 
   /// Cleanly locks the vault, stops the loopback video server, and drops the event sink.
@@ -438,6 +487,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   Future<FfiTagChange> tagsRename({required String from, required String to});
 
   Future<void> unlock({required String password});
+
+  /// Opens the pending local vault (e.g. USB drive on Android TV) strictly
+  /// read-only without creating `.pyxis.lock` or writing to the volume.
+  Future<void> unlockReadonly({required String password});
 
   /// pyxisOS (F9): open the writable exposure of the vault just verified.
   Future<void> unlockVerified({required String writablePath});

@@ -42,6 +42,24 @@ android {
         }
     }
 
+    flavorDimensions += "formFactor"
+    productFlavors {
+        create("phone") {
+            dimension = "formFactor"
+            applicationId = "dev.pyxis.app"
+            isDefault = true
+        }
+        create("tv") {
+            dimension = "formFactor"
+            applicationId = "dev.pyxis.tv"
+            // Many Android TV boxes (including Google TV Streamer & Chromecast w/ Google TV)
+            // run 32-bit armeabi-v7a userspace even on 64-bit SoCs.
+            ndk {
+                abiFilters += listOf("armeabi-v7a")
+            }
+        }
+    }
+
     sourceSets {
         getByName("main") {
             if (!isPlayStoreBuild) {
@@ -105,32 +123,80 @@ flutter {
 }
 
 // Compile Rust pyxis-ffi for Android (arm64-v8a) via cargo-ndk before packaging JNI libs.
+// Phone and TV write into flavor-isolated jniLibs directories so phone APKs
+// (`dev.pyxis.app`) NEVER package TV's `remote-direct` networking symbols.
 val pyxisWorkspaceDir = rootProject.projectDir.parentFile.parentFile
-val jniLibsDir = file("src/main/jniLibs")
+val phoneJniLibsDir = file("src/phone/jniLibs")
+val tvJniLibsDir = file("src/tv/jniLibs")
 
-fun registerRustBuildTask(taskName: String, release: Boolean) = tasks.register<Exec>(taskName) {
+fun registerRustBuildTask(
+    taskName: String,
+    release: Boolean,
+    tv: Boolean,
+) = tasks.register<Exec>(taskName) {
     workingDir = pyxisWorkspaceDir
+    val outDir = if (tv) tvJniLibsDir else phoneJniLibsDir
     val args = mutableListOf(
         "cargo", "ndk",
         "-t", "arm64-v8a",
-        "-o", jniLibsDir.absolutePath,
-        "build",
-        "-p", "pyxis-ffi",
+    )
+    if (tv) {
+        args.add("-t")
+        args.add("armeabi-v7a")
+    }
+    args.addAll(
+        listOf(
+            "-o", outDir.absolutePath,
+            "build",
+            "-p", "pyxis-ffi",
+        ),
     )
     if (release) args.add("--release")
+    val features = mutableListOf<String>()
+    if (tv) {
+        features.add("remote-direct")
+        features.add("android-tv")
+    }
     if (isPlayStoreBuild) {
+        features.add("play-store")
+    }
+    if (features.isNotEmpty()) {
         args.add("--features")
-        args.add("play-store")
+        args.add(features.joinToString(","))
     }
     commandLine(args)
 }
 
-val buildRustDebug = registerRustBuildTask("buildPyxisRustDebug", release = false)
-val buildRustRelease = registerRustBuildTask("buildPyxisRustRelease", release = true)
+val buildRustPhoneDebug = registerRustBuildTask("buildPyxisRustPhoneDebug", release = false, tv = false)
+val buildRustPhoneRelease = registerRustBuildTask("buildPyxisRustPhoneRelease", release = true, tv = false)
+val buildRustTvDebug = registerRustBuildTask("buildPyxisRustTvDebug", release = false, tv = true)
+val buildRustTvRelease = registerRustBuildTask("buildPyxisRustTvRelease", release = true, tv = true)
 
-tasks.matching { it.name.startsWith("mergeDebugJniLibFolders") }.configureEach {
-    dependsOn(buildRustDebug)
+tasks.matching {
+    it.name.startsWith("mergePhone") &&
+        it.name.endsWith("JniLibFolders") &&
+        it.name.contains("Debug")
+}.configureEach {
+    dependsOn(buildRustPhoneDebug)
 }
-tasks.matching { it.name.startsWith("mergeProfileJniLibFolders") || it.name.startsWith("mergeReleaseJniLibFolders") }.configureEach {
-    dependsOn(buildRustRelease)
+tasks.matching {
+    it.name.startsWith("mergePhone") &&
+        it.name.endsWith("JniLibFolders") &&
+        (it.name.contains("Profile") || it.name.contains("Release"))
+}.configureEach {
+    dependsOn(buildRustPhoneRelease)
+}
+tasks.matching {
+    it.name.startsWith("mergeTv") &&
+        it.name.endsWith("JniLibFolders") &&
+        it.name.contains("Debug")
+}.configureEach {
+    dependsOn(buildRustTvDebug)
+}
+tasks.matching {
+    it.name.startsWith("mergeTv") &&
+        it.name.endsWith("JniLibFolders") &&
+        (it.name.contains("Profile") || it.name.contains("Release"))
+}.configureEach {
+    dependsOn(buildRustTvRelease)
 }

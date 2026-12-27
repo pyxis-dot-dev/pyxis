@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android TV Leanback launcher banner (320x180dp, Midnight Slate + Pyxis vault emblem). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Midnight Slate dark backdrop -->
+    <path
+        android:fillColor="#0E121B"
+        android:pathData="M0,0 L320,0 L320,180 L0,180 Z" />
+
+    <!-- Upper ambient indigo wash echoing pyxis_launcher_background -->
+    <path
+        android:fillColor="#1D1A36"
+        android:fillAlpha="0.65"
+        android:pathData="M0,0 L320,0 L320,104 L0,76 Z" />
+
+    <!-- Subtle inner framing bands -->
+    <path
+        android:fillColor="#171E2D"
+        android:fillAlpha="0.55"
+        android:pathData="M24,20 L296,20 L296,160 L24,160 Z" />
+    <path
+        android:strokeColor="#283248"
+        android:strokeWidth="1.5"
+        android:pathData="M24.75,20.75 L295.25,20.75 L295.25,159.25 L24.75,159.25 Z" />
+
+    <!-- Subtle geometric side accents -->
+    <path
+        android:strokeColor="#60A5FA"
+        android:strokeAlpha="0.35"
+        android:strokeWidth="1.5"
+        android:pathData="M48,90 L94,90 M226,90 L272,90" />
+
+    <!-- Soft violet halo behind emblem -->
+    <path
+        android:fillColor="#8B5CF6"
+        android:fillAlpha="0.16"
+        android:pathData="M160,26 A64,64 0 1,1 159.99,26 Z" />
+
+    <!-- Six-facet Pyxis hexagonal prism (centered at 160,90, r=54) -->
+    <path
+        android:fillColor="#5EEAD4"
+        android:pathData="M160,90 L160,36 L206.77,63 Z" />
+    <path
+        android:fillColor="#A78BFA"
+        android:pathData="M160,90 L206.77,63 L206.77,117 Z" />
+    <path
+        android:fillColor="#8B5CF6"
+        android:pathData="M160,90 L206.77,117 L160,144 Z" />
+    <path
+        android:fillColor="#6D28D9"
+        android:pathData="M160,90 L160,144 L113.23,117 Z" />
+    <path
+        android:fillColor="#0D9488"
+        android:pathData="M160,90 L113.23,117 L113.23,63 Z" />
+    <path
+        android:fillColor="#2DD4BF"
+        android:pathData="M160,90 L113.23,63 L160,36 Z" />
+
+    <!-- Facet seam lines -->
+    <path
+        android:strokeColor="#0E121B"
+        android:strokeAlpha="0.35"
+        android:strokeWidth="1.2"
+        android:pathData="M160,90 L160,36 M160,90 L206.77,63 M160,90 L206.77,117 M160,90 L160,144 M160,90 L113.23,117 M160,90 L113.23,63" />
+
+    <!-- Keyhole core -->
+    <path
+        android:fillColor="#0B0E16"
+        android:pathData="M154.3,93.4 A14.35,14.35 0 1,1 165.7,93.4 L170.9,114.1 L149.1,114.1 Z" />
+
+    <!-- Four-point Pyxis star -->
+    <path
+        android:fillColor="#E6E9F2"
+        android:pathData="M160,72.7 Q161.2,79.0 167.5,80.2 Q161.2,81.4 160,87.7 Q158.8,81.4 152.5,80.2 Q158.8,79.0 160,72.7 Z" />
+</vector>

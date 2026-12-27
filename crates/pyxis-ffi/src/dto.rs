@@ -35,7 +35,10 @@ use pyxis_service::pdf::{PdfOpenResult, PdfPageSize, PdfSearchHit};
 use pyxis_service::platform::{Platform, PlatformInfo};
 use pyxis_service::quick::flow::{PolicyChange, Status};
 use pyxis_service::quick::policy::Policy;
-use pyxis_service::remote::{CopyDest, RemoteDetails};
+use pyxis_service::remote::{
+    CopyDest, DirectCredentialMode, DirectHostKeyChallenge, DirectProfile, DirectProtocol,
+    DirectTestResult, RemoteDetails,
+};
 use pyxis_service::strength::{Estimate, PresetView, StrengthChoices};
 use pyxis_service::synced::{CleanupDetails, SyncStatus, SyncedDetails};
 use pyxis_service::tagcmds::TagChange;
@@ -2127,6 +2130,145 @@ impl From<DiscExtractResult> for FfiDiscExtractResult {
             failed: v.failed.into_iter().map(Into::into).collect(),
             cancelled: v.cancelled,
             disc_skipped: v.disc_skipped.into(),
+        }
+    }
+}
+
+/// Non-secret metadata for a direct remote pack-vault profile (Android TV).
+#[derive(Clone)]
+pub struct FfiDirectProfile {
+    pub id: String,
+    pub label: String,
+    /// `"sftp"`, `"webdav"`, or `"s3"`.
+    pub protocol: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub username: String,
+    pub remote_path: String,
+    pub bucket: Option<String>,
+    pub region: Option<String>,
+    pub path_style: bool,
+    pub pinned_host_key_sha256: Option<String>,
+    /// `"saved_keystore"` or `"ask_every_time"`.
+    pub credential_mode: String,
+}
+
+impl fmt::Debug for FfiDirectProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiDirectProfile")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("protocol", &self.protocol)
+            .field("credential_mode", &self.credential_mode)
+            .field("has_pinned_key", &self.pinned_host_key_sha256.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<DirectProfile> for FfiDirectProfile {
+    fn from(p: DirectProfile) -> Self {
+        Self {
+            id: p.id,
+            label: p.label,
+            protocol: p.protocol.as_str().to_owned(),
+            host: p.host,
+            port: p.port,
+            username: p.username,
+            remote_path: p.remote_path,
+            bucket: p.bucket,
+            region: p.region,
+            path_style: p.path_style,
+            pinned_host_key_sha256: p.pinned_host_key_sha256,
+            credential_mode: match p.credential_mode {
+                DirectCredentialMode::SavedKeystore => "saved_keystore".into(),
+                DirectCredentialMode::AskEveryTime => "ask_every_time".into(),
+            },
+        }
+    }
+}
+
+pub(crate) fn parse_direct_protocol(s: &str) -> Result<DirectProtocol, FfiError> {
+    match s {
+        "sftp" => Ok(DirectProtocol::Sftp),
+        "webdav" => Ok(DirectProtocol::WebDav),
+        "s3" => Ok(DirectProtocol::S3),
+        _ => Err(FfiError {
+            code: "invalid-input".into(),
+            message: "Unsupported remote protocol.".into(),
+            hint: String::new(),
+            detail: String::new(),
+        }),
+    }
+}
+
+pub(crate) fn parse_direct_credential_mode(s: &str) -> Result<DirectCredentialMode, FfiError> {
+    match s {
+        "saved_keystore" => Ok(DirectCredentialMode::SavedKeystore),
+        "ask_every_time" => Ok(DirectCredentialMode::AskEveryTime),
+        _ => Err(FfiError {
+            code: "invalid-input".into(),
+            message: "Unsupported credential mode.".into(),
+            hint: String::new(),
+            detail: String::new(),
+        }),
+    }
+}
+
+impl TryFrom<FfiDirectProfile> for DirectProfile {
+    type Error = FfiError;
+
+    fn try_from(p: FfiDirectProfile) -> Result<Self, Self::Error> {
+        Ok(DirectProfile {
+            id: p.id,
+            label: p.label,
+            protocol: parse_direct_protocol(&p.protocol)?,
+            host: p.host,
+            port: p.port,
+            username: p.username,
+            remote_path: p.remote_path,
+            bucket: p.bucket,
+            region: p.region,
+            path_style: p.path_style,
+            pinned_host_key_sha256: p.pinned_host_key_sha256,
+            credential_mode: parse_direct_credential_mode(&p.credential_mode)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiDirectHostKeyChallenge {
+    pub host: String,
+    pub port: u16,
+    pub key_type: String,
+    pub fingerprint_sha256: String,
+    pub is_mismatch: bool,
+}
+
+impl From<DirectHostKeyChallenge> for FfiDirectHostKeyChallenge {
+    fn from(c: DirectHostKeyChallenge) -> Self {
+        Self {
+            host: c.host,
+            port: c.port,
+            key_type: c.key_type,
+            fingerprint_sha256: c.fingerprint_sha256,
+            is_mismatch: c.is_mismatch,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiDirectTestResult {
+    pub ok: bool,
+    pub message: String,
+    pub host_key_challenge: Option<FfiDirectHostKeyChallenge>,
+}
+
+impl From<DirectTestResult> for FfiDirectTestResult {
+    fn from(r: DirectTestResult) -> Self {
+        Self {
+            ok: r.ok,
+            message: r.message,
+            host_key_challenge: r.host_key_challenge.map(Into::into),
         }
     }
 }
