@@ -78,7 +78,7 @@ jobs:
           PYXIS_PLAY_STORE: ${{ inputs.play_store && '1' || '0' }}
         run: |
           flutter pub get
-          flutter build apk --release --target-platform android-arm64
+          flutter build apk --release --flavor phone --target-platform android-arm64
 
       - name: Align and sign
         env:
@@ -88,7 +88,7 @@ jobs:
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          in=app/build/app/outputs/flutter-apk/app-release.apk
+          in=app/build/app/outputs/flutter-apk/app-phone-release.apk
           ks="$RUNNER_TEMP/release.jks"
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > "$ks"
@@ -106,6 +106,9 @@ jobs:
           "$BUILD_TOOLS/apksigner" verify --print-certs out/pyxis-android-arm64.apk
           rm -f "$ks"
           sha256sum out/pyxis-android-arm64.apk
+
+      - name: Check the permissions (the phone app stays offline)
+        run: scripts/check-android-app.py phone out/pyxis-android-arm64.apk
 
       - name: Upload the APK (kept 7 days)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

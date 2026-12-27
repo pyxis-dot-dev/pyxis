@@ -54,6 +54,11 @@ The workflows live in `.github/workflows/`:
     --debug`.
   - **Android Rust FFI check:** verifies `pyxis-core` and `pyxis-ffi` compile and pass Clippy
     (`-D warnings`) for `aarch64-linux-android` (blocking; see [docs/ANDROID.md](docs/ANDROID.md)).
+  - **Android TV Rust:** runs Clippy and the network client tests with the TV app's Cargo features
+    (`remote-direct,android-tv`), which no other job turns on.
+  - **Android apps:** compiles the Kotlin of the phone and TV apps and fails if either asks for a
+    permission that is not listed in `scripts/check-android-app.py`. The phone app must never have
+    `INTERNET`.
   - **Semgrep crypto tripwires (Linux):** runs the custom rules in `.semgrep/crypto.yml`
     (pinned `semgrep==1.189.0`) with `--severity ERROR --error`, blocking on banned-primitive
     use, literal/reused nonces, non-`OsRng` randomness, secret bytes returned unzeroized, raw

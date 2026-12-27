@@ -261,7 +261,7 @@ jobs:
           PYXIS_PLAY_STORE: "0"
         run: |
           flutter pub get
-          flutter build apk --release --target-platform android-arm64
+          flutter build apk --release --flavor phone --target-platform android-arm64
 
       - name: Align and sign with the release key
         env:
@@ -275,7 +275,7 @@ jobs:
             echo "::error::Set the ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets in the 'release' environment (CONTRIBUTING.md). A release is never signed with a throwaway key."
             exit 1
           fi
-          in=app/build/app/outputs/flutter-apk/app-release.apk
+          in=app/build/app/outputs/flutter-apk/app-phone-release.apk
           out="dist/pyxis-$TAG-android.apk"
           ks="$RUNNER_TEMP/release.jks"
           trap 'rm -f "$ks"' EXIT
@@ -291,6 +291,9 @@ jobs:
             echo "::error::APK is not signed with the release certificate ($RELEASE_CERT_SHA256); it would not install as an update."
             exit 1
           fi
+
+      - name: Check the permissions (the phone app stays offline)
+        run: scripts/check-android-app.py phone "dist/pyxis-$TAG-android.apk"
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

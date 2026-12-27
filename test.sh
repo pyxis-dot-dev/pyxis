@@ -67,6 +67,12 @@ else
 fi
 
 if [ $quick -eq 0 ] && [ $windows -eq 0 ]; then
+  # The network code of the Android TV app is behind Cargo features, so the
+  # workspace checks above do not compile it.
+  tv="remote-direct,android-tv"
+  step "android tv clippy (host)" cargo clippy -p pyxis-service -p pyxis-ffi --features "$tv" --all-targets -- -D warnings
+  step "android tv tests (host)" cargo test -p pyxis-service --features "$tv" --lib -- remote::direct platform::tests unlock_readonly
+
   ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${NDK_HOME:-}}}"
   if rustup target list --installed 2>/dev/null | grep -q aarch64-linux-android \
      && [ -n "$ndk" ] && [ -d "$ndk" ]; then
@@ -77,6 +83,16 @@ if [ $quick -eq 0 ] && [ $windows -eq 0 ]; then
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
     step "android core" cargo check --target aarch64-linux-android -p pyxis-core
     step "android clippy" cargo clippy --target aarch64-linux-android -p pyxis-ffi --lib -- -D warnings
+    step "android tv clippy (arm64-v8a)" cargo clippy --target aarch64-linux-android -p pyxis-ffi --lib --features "$tv" -- -D warnings
+    if rustup target list --installed | grep -q armv7-linux-androideabi; then
+      export CC_armv7_linux_androideabi="$bin/armv7a-linux-androideabi24-clang"
+      export CXX_armv7_linux_androideabi="$bin/armv7a-linux-androideabi24-clang++"
+      export AR_armv7_linux_androideabi="$bin/llvm-ar"
+      export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$bin/armv7a-linux-androideabi24-clang"
+      step "android tv clippy (armeabi-v7a)" cargo clippy --target armv7-linux-androideabi -p pyxis-ffi --lib --features "$tv" -- -D warnings
+    else
+      echo -e "\n==> android tv (armeabi-v7a): skipped (needs the armv7-linux-androideabi target)"
+    fi
   else
     echo -e "\n==> android: skipped (needs the aarch64-linux-android target and ANDROID_NDK_HOME)"
   fi
