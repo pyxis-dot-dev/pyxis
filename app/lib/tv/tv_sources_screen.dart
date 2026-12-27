@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/tv/tv_models.dart';
 import 'package:pyxis/tv/tv_theme.dart';
@@ -580,6 +581,14 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
     return _secretCtrl.text.isEmpty ? null : _secretCtrl.text;
   }
 
+  String _formatError(Object error) {
+    if (error is FfiError) {
+      final hint = error.hint.trim();
+      return hint.isNotEmpty ? '${error.message} $hint' : error.message;
+    }
+    return '$error';
+  }
+
   Future<void> _generateTvSshKey() async {
     setState(() {
       _generatingKey = true;
@@ -600,7 +609,8 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _error = 'Could not generate SSH key: $e');
+      setState(() => _error = 'Could not generate SSH key: ${_formatError(e)}');
+      _scrollToBottomBanner();
     } finally {
       if (mounted) setState(() => _generatingKey = false);
     }
@@ -652,7 +662,10 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _error = 'Could not load SSH key from USB: $e');
+      setState(
+        () => _error = 'Could not load SSH key from USB: ${_formatError(e)}',
+      );
+      _scrollToBottomBanner();
     } finally {
       if (mounted) setState(() => _loadingUsbKey = false);
     }
@@ -729,7 +742,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _error = 'Connection test failed: $e';
+        _error = 'Connection test failed: ${_formatError(e)}';
         _status = null;
       });
       _scrollToBottomBanner();
@@ -748,6 +761,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
         _error = err;
         _status = null;
       });
+      _scrollToBottomBanner();
       return;
     }
 
@@ -766,11 +780,11 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
         _error = msg;
         _status = null;
       });
+      _scrollToBottomBanner();
       return;
     }
 
     final profile = _buildProfile();
-    _clearSecrets(discardStaged: false);
 
     setState(() {
       _saving = true;
@@ -779,14 +793,17 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
 
     try {
       await widget.sources.saveProfile(profile, secret: secret);
+      _clearSecrets(discardStaged: false);
       _saved = true;
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
       if (mounted) {
         setState(() {
           _saving = false;
-          _error = 'Could not save profile: $e';
+          _error = 'Could not save profile: ${_formatError(e)}';
         });
+        _scrollToBottomBanner();
+        _focusAfterFrame(_saveBtnFocus);
       }
     }
   }

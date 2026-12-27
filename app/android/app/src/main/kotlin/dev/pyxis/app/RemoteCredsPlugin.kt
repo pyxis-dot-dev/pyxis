@@ -13,6 +13,8 @@ package dev.pyxis.app
 // - Errors are short codes (never exception text).
 // - Secret ByteArrays are wiped with `Arrays.fill(..., 0)` in `finally`.
 
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
@@ -92,7 +94,14 @@ class RemoteCredsPlugin(private val activity: FragmentActivity) {
       .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
       .setRandomizedEncryptionRequired(true)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      b.setUnlockedDeviceRequired(true)
+      // Android TV devices typically have no lock-screen Keyguard, so Keystore2
+      // lacks a user ECDH super-encryption key and rejects unlocked-device-only
+      // keys with SYSTEM_ERROR ("User ECDH key missing"). Gate the flag on an
+      // active secure lock screen while still requiring hardware TEE/StrongBox.
+      val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+      if (km?.isDeviceSecure == true) {
+        b.setUnlockedDeviceRequired(true)
+      }
       if (strongBox) b.setIsStrongBoxBacked(true)
     }
     return b.build()
