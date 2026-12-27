@@ -55,7 +55,7 @@ Never spawn shells (`sh`, `bash`, `dash`, `zsh`) or pass user/IPC strings to `st
 
 ## 5. Checks & verification
 
-**Run what the change can break, once.** CI runs the whole suite (everything except the QEMU gate below) on every PR push. Do not repeat it locally for its own sake.
+**Run what the change can break, once.** CI runs the whole suite on every PR push, and the QEMU gate on PRs that touch pyxisOS files (see "How much of the QEMU gate to run"). Do not repeat it locally for its own sake.
 
 - **No local test runs** for changes that cannot alter behaviour: version bumps (`scripts/release.sh bump` already checks that the files agree), docs, comments, formatting, commit messages, and PR text. Push and let CI run.
 - **Code changes:** run the rows of the table below that match what changed, once, on the tree you are about to push. While iterating, run only the tests you are working on (`-p <crate>`, one test file).
@@ -101,6 +101,14 @@ A passing unit test is not proof: an OS fix counts only when the gate passes on 
 - **Batch before you gate:** stack several findings (and any delegate results ready to merge) into one tree, then build once and gate once. Do not rebuild and re-gate per finding. If a batched gate fails, the failing check's finding ID tells you which change broke it; fix that in the batch and gate again.
 - **No rebuild needed** when only `scripts/verify-qemu.py`, `.github/`, `test.sh`, docs, or `*.md` changed since the last image build: re-run the gate on that image (or skip the QEMU gate if only CI/docs changed).
 - **A flaky check is a bug.** Fix the check's timing or setup; never loosen what it asserts, and do not re-run until it happens to pass.
+
+**What CI covers (`.github/workflows/pyxisos-gate.yml`):** it builds the real image, signs it with throwaway keys, and runs `--tests commit,secureboot` with KVM. It runs on PRs that touch `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, `scripts/make-stick.sh` or `app/lib/**/pyxis_os*.dart`, every week on `main`, and by hand on any branch (Actions → pyxisOS gate → Run workflow). A green run on the PR's last commit is the "once per push or merge" gate above; do not merge before it is green.
+
+**A local gate run is still needed:**
+
+- when that workflow did not run on the commit you merge. It does not see kiosk-only code in shared files (`isPyxisOs` / `PYXIS_OS` in other `app/` files, `is_pyxis_os()` in `crates/`): start it by hand on the branch, or gate locally;
+- before pushing such a change straight to `main`;
+- for every release, on an image signed with the owner's keys. Release images are never built or signed in CI, and a CI image is never shipped.
 
 A finding is ticked in `pyxisOS/REMEDIATION.md` only when its **Done when** check passes on the real image, in whichever gate run covers it (Secure Boot findings need the `secureboot` test). The gate prints per-phase timings at the end.
 
