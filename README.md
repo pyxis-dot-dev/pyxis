@@ -38,7 +38,7 @@ Most "encrypted folders" protect your files only until you open one. Then the ap
 - 🔒 **Everything is encrypted:** file contents, file and folder names, tags, and thumbnails. Someone who copies your vault can't tell how many files you have, what they're called, or how big each one is.
 - 🖼️ **Use your files without exporting them:** browse photos, stream video and music, read PDFs, write Markdown notes, and open `.zip`/`.7z`/`.rar` archives, all from inside the vault.
 - 📁 **One portable folder:** a vault is just a folder (`vault.pxh` + `vault.pxc`). Keep it on a USB stick or an external drive, or back it up wherever you like.
-- ✈️ **Fully offline:** no account, no cloud, no telemetry. The Android app doesn't even ask for internet permission. (An unreleased app for Android TV can open a vault on your own server. It's a separate app, and the only one with [network code](docs/THREAT_MODEL.md#android-tv-a-vault-on-a-server-experimental-not-released).)
+- ✈️ **Fully offline:** no account, no cloud, no telemetry. The Android app doesn't even ask for internet permission. (The app for [Android TV](docs/USER_GUIDE.md#pyxis-on-an-android-tv) can open a vault on your own server. It's a separate app, and the only one with [network code](docs/THREAT_MODEL.md#android-tv-a-vault-on-a-server).)
 - 🧰 **Grown-up tools included:** change your password instantly, rotate the master key, add a keyfile as a second factor, print a recovery key, check a vault and salvage a damaged one, and find duplicate files.
 
 ---
@@ -91,7 +91,8 @@ Grab the latest build from the **[Releases page](https://github.com/pyxis-dot-de
 | :--- | :--- | :--- |
 | 🐧 **Linux** (x86-64) | `pyxis-<version>-linux-x86_64.AppImage` | `chmod +x pyxis-*.AppImage`, then double-click it or run `./pyxis-*.AppImage` |
 | 🪟 **Windows** (x86-64) | `pyxis-<version>-windows-x86_64.zip` | Extract the **whole** folder, then run `pyxis.exe`. The build isn't code-signed yet, so SmartScreen may ask you to confirm on first launch. |
-| 🤖 **Android** (arm64) | `pyxis-<version>-android.apk` | Install the APK, or add `https://github.com/pyxis-dot-dev/pyxis` to [Obtainium](https://github.com/ImranR98/Obtainium) to get updates automatically. |
+| 🤖 **Android** (arm64) | `pyxis-<version>-android.apk` | Install the APK, or add `https://github.com/pyxis-dot-dev/pyxis` to [Obtainium](https://github.com/ImranR98/Obtainium) to get updates automatically. Set its filter for APKs to `android\.apk$`, so that it doesn't pick the TV app. |
+| 📺 **Android TV** | `pyxis-<version>-androidtv.apk` | Install the APK on the TV. It only views vaults, from a USB drive or your own server ([how to use it](docs/USER_GUIDE.md#pyxis-on-an-android-tv)). |
 | ⌨️ **Command line** | build from source | `cargo install --path crates/pyxis-cli` (see [For developers](#for-developers)) |
 
 <details>
@@ -110,7 +111,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 | **Linux desktop** | ✅ Tested |
 | **Windows desktop** | 🧪 Built in CI. It hasn't been tested on real hardware yet, so bug reports are very welcome. |
 | **Android** | 🧪 Experimental |
-| **Android TV** | 🛠️ In development, not in the releases yet ([design](docs/ANDROID-TV.md)) |
+| **Android TV** | 🧪 New in 0.3.0 and experimental. Tested on an emulator, hardly on real TVs yet, so bug reports are very welcome. |
 | **CLI** | ✅ Tested on Linux and Windows |
 
 ---

@@ -39,7 +39,7 @@ jobs:
       APP: ${{ inputs.app }}
       # Many TVs have a 64-bit processor, but run 32-bit apps only.
       PLATFORMS: ${{ inputs.app == 'tv' && 'android-arm64,android-arm' || 'android-arm64' }}
-      NAME: pyxis-${{ inputs.app == 'tv' && 'android-tv' || 'android-arm64' }}
+      NAME: pyxis-${{ inputs.app == 'tv' && 'androidtv' || 'android-arm64' }}
     defaults:
       run:
         shell: bash

@@ -7,7 +7,7 @@
 #   pyxis-vX.Y.Z-linux-x86_64.AppImage
 #   pyxis-vX.Y.Z-windows-x86_64.zip
 #   pyxis-vX.Y.Z-android.apk
-#   pyxis-vX.Y.Z-android-tv.apk
+#   pyxis-vX.Y.Z-androidtv.apk
 #   SHA256SUMS.txt
 #
 # Guards: the tag must match every version file (scripts/check-release-version.sh)
@@ -213,7 +213,8 @@ jobs:
             platforms: android-arm64
           # Many TVs have a 64-bit processor, but run 32-bit apps only.
           - app: tv
-            asset: android-tv
+            # Sorts after the phone's: Obtainium offers the first APK it finds.
+            asset: androidtv
             targets: aarch64-linux-android,armv7-linux-androideabi
             platforms: android-arm64,android-arm
     runs-on: ubuntu-latest

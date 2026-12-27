@@ -311,13 +311,21 @@ flutter build apk --release --flavor phone --target-platform android-arm64
 
 Always pass `--flavor`: it picks the app to build, and it is part of the APK's file name.
 
-For an x86_64 emulator (needs `rustup target add x86_64-linux-android`), and only as a debug build of the
-phone app:
+For the [TV app](ANDROID-TV.md), also for TVs that run 32-bit apps only (needs
+`rustup target add armv7-linux-androideabi`):
+
+```bash
+flutter build apk --release --flavor tv --target-platform android-arm64,android-arm
+```
+
+For an x86_64 emulator (needs `rustup target add x86_64-linux-android`), and only as a debug build. For the
+TV app, use `--flavor tv`:
 
 ```bash
 PYXIS_ANDROID_EMULATOR=1 flutter build apk --debug --flavor phone --target-platform android-x64
-# From the repository folder, on a fresh emulator. It refuses real devices.
-scripts/check-android-emulator.py app/build/app/outputs/flutter-apk/app-phone-debug.apk
+# From the repository folder, on a fresh emulator. It refuses real devices. The TV part makes a system
+# user for its SFTP server, so it runs only on GitHub Actions.
+scripts/check-android-emulator.py phone app/build/app/outputs/flutter-apk/app-phone-debug.apk
 ```
 
 ### 4. What CI checks and builds
@@ -329,18 +337,24 @@ scripts/check-android-emulator.py app/build/app/outputs/flutter-apk/app-phone-de
 - `ci.yml`, job **`Android apps (Kotlin, permissions)`**: compiles the Kotlin of both release apps and
   checks their merged manifests with `scripts/check-android-app.py`. A permission that is not on that
   script's list, such as `INTERNET` in the phone app, fails the job.
-- `.github/workflows/android-apk.yml` (manual `workflow_dispatch`): builds a release ARM64 APK
-  (optional `play_store` boolean), signs `pyxis-android-arm64.apk` (with `ANDROID_KEYSTORE_*`
-  secrets or a throwaway debug key), and uploads it for 7 days. This workflow and `release.yml` run
+- `.github/workflows/android-apk.yml` (manual `workflow_dispatch`): builds a release APK of the phone or
+  the TV app (optional `play_store` boolean), signs it (with `ANDROID_KEYSTORE_*` secrets or a throwaway
+  debug key), and uploads it for 7 days. This workflow and `release.yml` run
   `scripts/check-android-app.py` on the finished APK, which also checks that it has libraries for our
-  processors only, and that the phone app's library
-  contains no network code. No workflow builds a TV APK yet.
+  processors only, and that the phone app's library contains no network code.
 - `.github/workflows/android-emulator.yml` (every week, by hand, and on pull requests that change
-  `app/android/`, the workflow or its script): runs `scripts/check-android-emulator.py` on an Android 15
-  emulator. It creates a vault inside Pyxis, locks it, tries a wrong password, unlocks it, stops the app,
-  and unlocks it again. A screenshot of the open vault must be blank, and the log must have no crash, no
-  ANR, no Dart error and no password. It is an x86_64 debug build: release builds (R8), real ARM phones,
-  biometrics, pickers, other storage and video are not covered.
+  `app/android/`, the TV app's code, the workflow or its script): runs
+  `scripts/check-android-emulator.py` for both apps.
+  - **Phone app, Android 15:** it creates a vault inside Pyxis, locks it, tries a wrong password, unlocks
+    it, stops the app, and unlocks it again.
+  - **TV app, Android TV 16**, with the keys of a remote control only: it adds a vault on a read-only
+    OpenSSH server, checks the server's key, saves the login, looks at a picture, plays a video, locks,
+    and unlocks again after a restart. A server with another key must get no password, and nothing from
+    the vault may be left readable in the app's files. It also opens a single-file vault from a virtual
+    USB drive, which must not change it, and must lock when the drive is taken out.
+  - For both, a screenshot of the open vault must be blank, and the log must have no crash, no ANR, no
+    Dart error and no password. They are x86_64 debug builds: release builds (R8), real ARM devices,
+    biometrics, pickers, keyfiles, real USB drives, WebDAV and S3 are not covered.
 
 ---
 
