@@ -284,7 +284,7 @@ impl AppService {
     /// vault folder like any other. The file that says so is only believed in
     /// the app's own folder.
     fn remote_place(&self, dir: &Path) -> Option<Place> {
-        if self.pyxis_os || dir.parent() != self.remote_root().ok().as_deref() {
+        if self.device.pyxis_os || dir.parent() != self.remote_root().ok().as_deref() {
             return None;
         }
         Place::of(dir)
@@ -330,7 +330,7 @@ impl AppService {
 
     /// Lets the user choose a vault in another app. `None` if they did not.
     pub fn pick_remote_vault(&self) -> Result<Option<FolderInfo>, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
         self.operations.check_free()?;
@@ -563,7 +563,7 @@ impl AppService {
         let Ok(root) = self.remote_root() else {
             return Vec::new();
         };
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Vec::new();
         }
         let settings = guard(&self.settings).clone();

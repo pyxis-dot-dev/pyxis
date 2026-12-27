@@ -385,7 +385,7 @@ impl AppService {
             wipe_after_import: s.wipe_after_import,
             container_grow: s.container_grow,
             delete_after_import: s.delete_after_import
-                && crate::Platform::CURRENT.allows(crate::Feature::DeleteOriginals),
+                && self.device.allows(crate::Feature::DeleteOriginals),
             last_vault: s.last_vault_path().map(|p| LastVault {
                 name: self
                     .remote_name(&p)
@@ -420,11 +420,11 @@ impl AppService {
             return Err("That auto-lock time isn't one of the choices.".into());
         }
         if settings.delete_after_import == Some(true) {
-            crate::Platform::CURRENT.check(crate::Feature::DeleteOriginals)?;
+            self.check_feature(crate::Feature::DeleteOriginals)?;
         }
         let wipe = settings
             .wipe_after_import
-            .map(|wipe| crate::Platform::CURRENT.effective_wipe(wipe));
+            .map(|wipe| self.device.effective_wipe(wipe));
         let container_grow = match settings.container_grow.as_deref() {
             Some(text) => Some(
                 config::ContainerGrow::parse(text)
@@ -854,7 +854,7 @@ impl AppService {
         wipe: Option<bool>,
         delete: Option<bool>,
     ) -> Result<AddResult, AppError> {
-        crate::Platform::CURRENT.check(crate::Feature::DropImport)?;
+        self.check_feature(crate::Feature::DropImport)?;
         import::check_prefix(&prefix)?;
         self.ensure_not_rekeying()?;
         if self.current_session().is_none() {

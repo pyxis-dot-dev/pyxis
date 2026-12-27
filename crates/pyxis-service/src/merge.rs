@@ -9,7 +9,7 @@
 //! The other copy is never changed or deleted.
 
 use crate::errors::AppError;
-use crate::platform::{Feature, Platform};
+use crate::platform::Feature;
 use crate::{AppService, Session, classify, guard, parse_id};
 use pyxis_core::container::{
     self, MergeChoices, MergePlan, MergeReport, MergeVersion, OtherCopy, OtherState,
@@ -304,7 +304,7 @@ impl AppService {
     /// Lets the user choose another vault folder to merge (computers only).
     /// `None` when the picker was cancelled.
     pub fn pick_merge_folder(&self) -> Result<Option<MergeCopy>, AppError> {
-        Platform::CURRENT.check(Feature::FolderPicker)?;
+        self.check_feature(Feature::FolderPicker)?;
         let session = self.current_session().ok_or_else(AppError::locked)?;
         let ticket = self.picker.begin();
         let title = Some("Choose the vault folder to merge");

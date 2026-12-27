@@ -65,7 +65,7 @@ pub mod watchdog;
 mod laws;
 
 pub use errors::AppError;
-pub use platform::{Feature, Platform};
+pub use platform::{Device, Feature, Platform};
 pub use providers::{
     BiometricProvider, EventSink, FilePickerProvider, HostProviders, KeystoreProvider, PickedEntry,
     PickedTreeInfo, PlatformPathsProvider, RemoteCredsProvider, SealedRemoteCred, ShareProvider,
@@ -403,10 +403,10 @@ pub struct AppService {
     /// No longer set if the app went to the background after a vault began to
     /// open. See [`Self::unless_app_left`].
     may_open: AtomicBool,
-    /// True when running on pyxisOS (runtime-detected): disables plaintext
-    /// export (LAW-03.5), disables the loopback HTTP media server (LAW-05.4),
-    /// and pins scratch to `/run/pyxis/scratch` with no fallback (LAW-02.3).
-    pub(crate) pyxis_os: bool,
+    /// What this device allows. pyxisOS also disables the loopback HTTP media
+    /// server (LAW-05.4), and pins scratch to `/run/pyxis/scratch` with no
+    /// fallback (LAW-02.3).
+    pub(crate) device: Device,
     /// Test-only override for the pyxisOS scratch directory so unit tests can
     /// verify present, missing, and unusable scratch paths without root.
     #[cfg(test)]
@@ -424,6 +424,15 @@ impl AppService {
         Arc::new(Self::new_raw(providers))
     }
 
+    /// For tests: as if this device was pyxisOS or a TV. It can't be used the
+    /// other way round, to allow more than this device does.
+    pub fn new_restricted(providers: HostProviders, pyxis_os: bool, tv: bool) -> Arc<Self> {
+        let mut svc = Self::new_raw(providers);
+        svc.device.pyxis_os |= pyxis_os;
+        svc.device.tv |= tv;
+        Arc::new(svc)
+    }
+
     #[cfg(test)]
     pub(crate) fn new_with_pyxis_os(
         providers: HostProviders,
@@ -431,7 +440,7 @@ impl AppService {
         pyxis_os_scratch_override: Option<PathBuf>,
     ) -> Arc<Self> {
         let mut svc = Self::new_raw(providers);
-        svc.pyxis_os = pyxis_os;
+        svc.device.pyxis_os = pyxis_os;
         svc.pyxis_os_scratch_override = pyxis_os_scratch_override;
         Arc::new(svc)
     }
@@ -462,18 +471,18 @@ impl AppService {
             verified: Mutex::new(None),
             remote: remote::RemoteState::default(),
             may_open: AtomicBool::new(true),
-            pyxis_os: platform::detect_pyxis_os(),
+            device: Device::detect(),
             #[cfg(test)]
             pyxis_os_scratch_override: None,
         }
     }
 
     pub fn is_pyxis_os(&self) -> bool {
-        self.pyxis_os
+        self.device.pyxis_os
     }
 
     pub(crate) fn check_feature(&self, feature: Feature) -> Result<(), AppError> {
-        Platform::CURRENT.check_with_pyxis_os(feature, self.pyxis_os)
+        self.device.check(feature)
     }
 
     /// Single source of truth for ephemeral encrypted scratch files
@@ -488,7 +497,7 @@ impl AppService {
         let pyxis_scratch = Path::new(platform::PYXIS_OS_SCRATCH_DIR);
 
         let dir = platform::resolve_scratch_dir(
-            self.pyxis_os,
+            self.device.pyxis_os,
             pyxis_scratch,
             self.providers.paths.as_ref(),
         )?;
@@ -1383,7 +1392,7 @@ impl AppService {
 
     /// "New vault…": native folder picker.
     pub fn pick_folder(&self) -> Result<Option<FolderInfo>, AppError> {
-        Platform::CURRENT.check(Feature::FolderPicker)?;
+        self.check_feature(Feature::FolderPicker)?;
         let Some(path) = self.providers.picker.pick_folder(None)? else {
             return Ok(None);
         };
@@ -1419,7 +1428,7 @@ impl AppService {
                 "vault",
             )));
         }
-        Platform::CURRENT.check(Feature::FolderPicker)?;
+        self.check_feature(Feature::FolderPicker)?;
         let Some(file) =
             self.providers
                 .picker
@@ -1438,7 +1447,7 @@ impl AppService {
     }
 
     pub fn platform_info(&self) -> platform::PlatformInfo {
-        platform::PlatformInfo::of_with_pyxis_os(Platform::CURRENT, self.pyxis_os)
+        platform::PlatformInfo::of(self.device)
     }
 
     pub fn mobile_vaults(&self) -> Result<Vec<VaultEntry>, AppError> {
@@ -1758,7 +1767,7 @@ impl AppService {
         let dir = guard(&self.pending).clone().ok_or("Pick a folder first.")?;
         self.check_vault_location(&dir)?;
         self.release_if_already_open(&dir);
-        if platform::ANDROID_TV && !self.is_remote(&dir) {
+        if self.device.tv && !self.is_remote(&dir) {
             return self.unless_app_left(|| self.open_readonly_with_password(dir, &password));
         }
         self.unless_app_left(|| self.open_with_password(dir, &password))
@@ -1836,7 +1845,7 @@ impl AppService {
     /// Refused on pyxisOS (`LAW-05.4`): media plays strictly through the
     /// in-memory `libmpv` `pyxis://` stream with no IP sockets.
     pub fn loopback_video_base_url(&self) -> Result<String, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::with(
                 Problem::NotOnThisDevice,
                 "Loopback media streaming is disabled on pyxisOS; media plays only via the in-memory pyxis:// stream.",
@@ -1857,7 +1866,7 @@ impl AppService {
         session: &Arc<Session>,
         f: impl FnOnce(&loopback::LoopbackServer) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             return Err(AppError::with(
                 Problem::NotOnThisDevice,
                 "Loopback media streaming is disabled on pyxisOS; media plays only via the in-memory pyxis:// stream.",
@@ -1903,7 +1912,7 @@ impl AppService {
     }
 
     pub fn generate_video_thumb(&self, id: &str) -> Result<bool, AppError> {
-        if self.pyxis_os {
+        if self.device.pyxis_os {
             let _ = id;
             return Ok(false);
         }
@@ -1991,7 +2000,7 @@ impl AppService {
                 None
             };
             let mut features = session.features();
-            if self.pyxis_os || platform::ANDROID_TV {
+            if self.device.pyxis_os || self.device.tv {
                 features.export = false;
             }
             Ok(VaultInfo {
@@ -2085,7 +2094,7 @@ impl AppService {
         wipe: Option<bool>,
         delete: Option<bool>,
     ) -> Result<AddResult, AppError> {
-        Platform::CURRENT.check(Feature::AddFolder)?;
+        self.check_feature(Feature::AddFolder)?;
         import::check_prefix(&prefix)?;
         self.ensure_not_rekeying()?;
         let expected = self.current_session().ok_or_else(AppError::locked)?;
@@ -2286,7 +2295,7 @@ impl AppService {
 
     fn delete_wanted(&self, requested: bool) -> bool {
         let setting = guard(&self.settings).delete_after_import;
-        Platform::CURRENT.effective_delete(requested, setting)
+        self.device.effective_delete(requested, setting)
     }
 
     fn park_if_growth_needed(
@@ -2391,9 +2400,9 @@ impl AppService {
     ) -> Result<AddResult, AppError> {
         let operation = self.begin_operation()?;
         let cancel = operation.cancel_flag();
-        let wipe = Platform::CURRENT.effective_wipe(wipe);
+        let wipe = self.device.effective_wipe(wipe);
         if delete {
-            Platform::CURRENT.check(Feature::DeleteOriginals)?;
+            self.check_feature(Feature::DeleteOriginals)?;
         }
         let delete = !wipe && self.delete_wanted(delete);
         if let Some(result) = self.park_if_growth_needed(plan.clone(), wipe, delete)? {
@@ -2431,7 +2440,7 @@ impl AppService {
         wipe: bool,
         delete: Option<bool>,
     ) -> Result<AddResult, AppError> {
-        let wipe = Platform::CURRENT.effective_wipe(wipe);
+        let wipe = self.device.effective_wipe(wipe);
         self.ensure_not_rekeying()?;
         let operation = self.begin_operation()?;
         let cancel = operation.cancel_flag();
@@ -2736,7 +2745,6 @@ impl importer::Hooks for ServiceHooks<'_> {
 }
 
 struct ServiceOriginals<'a> {
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     service: &'a AppService,
 }
 
@@ -2749,16 +2757,14 @@ impl importer::Originals for ServiceOriginals<'_> {
             ));
         }
         let _ = item;
-        Err(Platform::CURRENT
-            .check(Feature::DeleteOriginals)
+        Err((self.service.device.check(Feature::DeleteOriginals))
             .err()
             .unwrap_or_else(|| AppError::kind(Problem::NotFound)))
     }
 
     fn delete_all(&mut self, items: &[&import::ImportItem]) -> Vec<Result<(), AppError>> {
         let refused = || {
-            Platform::CURRENT
-                .check(Feature::DeleteOriginals)
+            (self.service.device.check(Feature::DeleteOriginals))
                 .err()
                 .unwrap_or_else(|| AppError::kind(Problem::NotFound))
         };
@@ -3226,15 +3232,11 @@ mod tests {
         assert!(!svc.generate_video_thumb(&id_str).unwrap());
         assert!(guard(&svc.video_server).is_none());
 
-        // Desktop mode (pyxis_os = false) keeps export and loopback working as before
-        // (except Android TV builds, which disable plaintext export unconditionally).
+        // Desktop mode (pyxis_os = false) keeps export and loopback working as before.
         let desktop_svc = AppService::new_with_pyxis_os(HostProviders::default(), false, None);
         *guard(&desktop_svc.session) = Some(session);
-        assert_eq!(desktop_svc.platform_info().export, !platform::ANDROID_TV);
-        assert_eq!(
-            desktop_svc.vault_info().unwrap().features.export,
-            !platform::ANDROID_TV
-        );
+        assert!(desktop_svc.platform_info().export);
+        assert!(desktop_svc.vault_info().unwrap().features.export);
         let url = desktop_svc.loopback_video_base_url().unwrap();
         assert!(url.starts_with("http://127.0.0.1:"));
         desktop_svc.stop_video_server();
@@ -3418,18 +3420,17 @@ mod tests {
             svc.lock();
             assert!(!lock_path.exists());
 
-            // When ANDROID_TV is enabled, plain unlock() also opens local folders strictly read-only.
-            if platform::ANDROID_TV {
-                svc.set_pending_folder(tmp.path().to_path_buf()).unwrap();
-                svc.unlock(pass.clone()).unwrap();
-                assert!(
-                    !lock_path.exists(),
-                    "{layout_name}: TV unlock must not create .pyxis.lock"
-                );
-                assert!(svc.vault_info().unwrap().read_only);
-                assert!(!svc.vault_info().unwrap().features.export);
-                svc.lock();
-            }
+            // On a TV, plain unlock() also opens local folders strictly read-only.
+            let tv = AppService::new_restricted(HostProviders::default(), false, true);
+            tv.set_pending_folder(tmp.path().to_path_buf()).unwrap();
+            tv.unlock(pass.clone()).unwrap();
+            assert!(
+                !lock_path.exists(),
+                "{layout_name}: TV unlock must not create .pyxis.lock"
+            );
+            assert!(tv.vault_info().unwrap().read_only);
+            assert!(!tv.vault_info().unwrap().features.export);
+            tv.lock();
         }
     }
 

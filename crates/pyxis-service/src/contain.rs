@@ -978,7 +978,7 @@ impl AppService {
     /// Native "choose an empty folder" for a recovered container. Does not
     /// change the folder picked on the start screen.
     pub fn pick_recover_dest(&self) -> Result<Option<String>, AppError> {
-        crate::platform::Platform::CURRENT.check(crate::platform::Feature::FolderPicker)?;
+        self.check_feature(crate::Feature::FolderPicker)?;
         self.ensure_not_rekeying()?;
         let Some(path) = self.providers.picker.pick_folder(None)? else {
             return Ok(None);

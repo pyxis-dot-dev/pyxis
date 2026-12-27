@@ -311,7 +311,7 @@ impl AppService {
     /// pyxisOS doesn't have the layout for synced folders yet: `pyxis-sysd`
     /// only makes a folder with `vault.pxc` writable (`LAW-03.4`).
     fn check_synced_allowed(&self) -> Result<(), AppError> {
-        if !self.pyxis_os {
+        if !self.device.pyxis_os {
             return Ok(());
         }
         let mut e = AppError::with(

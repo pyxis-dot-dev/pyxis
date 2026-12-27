@@ -7,7 +7,7 @@
 //! to keep it as a copy next to the vault.
 
 use crate::errors::AppError;
-use crate::platform::{Feature, MAX_VAULT_NAME_CHARS, Platform};
+use crate::platform::{Feature, MAX_VAULT_NAME_CHARS};
 use crate::{AppService, Session, guard};
 use pyxis_core::container::ContainerError;
 use pyxis_core::problem::Problem;
@@ -80,7 +80,7 @@ impl AppService {
         self.ensure_not_rekeying()?;
         let session = self.current_session().ok_or_else(AppError::locked)?;
         let picked = if choose_place {
-            Platform::CURRENT.check(Feature::FolderPicker)?;
+            self.check_feature(Feature::FolderPicker)?;
             let ticket = self.picker.begin();
             let picked = self
                 .providers
