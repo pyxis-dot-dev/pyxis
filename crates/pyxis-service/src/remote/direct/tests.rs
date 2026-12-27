@@ -1016,17 +1016,17 @@ fn direct_fetcher_coalesces_range_reads_hits_page_cache_and_honors_cancel() {
         credential_mode: DirectCredentialMode::AskEveryTime,
     };
 
-    // Inspect pack on disk.
-    let pack_entry = fs::read_dir(vault_dir.path().join("packs"))
+    // Every pack that is there, as a listing would give them. A new vault has
+    // more than one, and which one a directory lists first is up to the disk.
+    let packs: HashMap<[u8; 16], u64> = fs::read_dir(vault_dir.path().join("packs"))
         .unwrap()
         .flatten()
-        .next()
-        .unwrap();
-    let pack_name_str = pack_entry.file_name().into_string().unwrap();
-    let pack_bytes = pack_entry.metadata().unwrap().len();
-    let pack_id_bytes = pack_id(&pack_name_str).unwrap();
-    let mut packs = HashMap::new();
-    packs.insert(pack_id_bytes, pack_bytes);
+        .map(|e| {
+            let name = e.file_name().into_string().unwrap();
+            (pack_id(&name).unwrap(), e.metadata().unwrap().len())
+        })
+        .collect();
+    let any_pack = *packs.keys().next().unwrap();
 
     let pages_dir = cache_dir.path().join("pages");
     let client = Arc::new(DirectClient::build(&profile, Zeroizing::new(String::new())).unwrap());
@@ -1104,7 +1104,7 @@ fn direct_fetcher_coalesces_range_reads_hits_page_cache_and_honors_cancel() {
     let err = crate::remote::with_cancel(&cancel, || {
         fetcher3.read(
             PackPage {
-                pack: pack_id_bytes,
+                pack: any_pack,
                 index: 0,
             },
             Ahead::NOTHING,
