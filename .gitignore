@@ -18,6 +18,9 @@ AppDir/
 # QEMU/OVMF verification harness workdir (scripts/verify-qemu.py)
 /.verify-work/
 
+# Logs of the Android emulator check (scripts/check-android-emulator.py)
+/emulator-logs/
+
 # Encrypted vault files: real vaults never belong in git.
 #   *.pxh headers, *.pxc container files
 *.pxh
