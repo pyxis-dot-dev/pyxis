@@ -44,9 +44,8 @@ pyxisOS deliberately has no network, no Wi-Fi, no terminal, no web browser and n
 
 ## Status
 
-All findings in [REMEDIATION.md](REMEDIATION.md) are fixed and checked on the real image, except two that are partly done:
+All findings in [REMEDIATION.md](REMEDIATION.md) are fixed and checked on the real image, except one that is partly done:
 
-- **H7:** CI does not yet build the image or run the QEMU gate. That needs the signing keys as CI secrets and a KVM runner. The semgrep gates already run in CI.
 - **H1:** sticks are read by the kernel's own FAT32, exFAT and ext4 drivers. The planned fix moves that work into sandboxed user-space drivers (FUSE), so a hostile stick only reaches a locked-down process. The design is decided and the work is scheduled for later.
 
 Other known limits:

@@ -3,7 +3,7 @@
 Pyxis is an encrypted vault. These are the rules it must never break. Each
 rule is checked by property tests (`proptest`) in
 `crates/pyxis-core/src/laws.rs` (Laws 1–13 & 15–18) and
-`crates/pyxis-service/src/laws.rs` (Laws 11 & 14; Law 19 in
+`crates/pyxis-service/src/laws.rs` (Laws 11, 14 & 19; the rest of Law 19 in
 `remote/direct/laws.rs`): each test states the rule
 once, then `proptest` tries it against many generated inputs (file sizes, keys,
 passwords, names, paths, malformed containers, kinds of damage). If a case
@@ -34,8 +34,8 @@ cargo test -p pyxis-core --lib laws::
 cargo test -p pyxis-service --lib laws::
 ```
 
-Law 19 is about the network code of the Android TV app, which is not compiled
-without its Cargo features:
+Part of Law 19 is about the network code of the Android TV app, which is not
+compiled without its Cargo features:
 
 ```sh
 scripts/check-network-code.py
@@ -92,7 +92,7 @@ cryptographic law.
 | 16 | Merging loses nothing and revives nothing | `pyxis-core` | `law16_merging_loses_nothing_and_revives_nothing` |
 | 17 | A partly synced vault is a saved one or none | `pyxis-core` | `law17_a_partly_synced_vault_opens_at_a_saved_state_or_not_at_all` |
 | 18 | Cleaning up deletes nothing that is needed | `pyxis-core` | `law18_cleaning_up_deletes_nothing_that_is_needed` |
-| 19 | Only the TV app uses the network, and trusts nothing from it | `pyxis-service` (with `remote-direct`) | `law19_remote_listings_never_panic_or_escape`, `law19_remote_listings_keep_every_name`, `law19_hostile_listings_are_parsed_quickly`, `scripts/check-network-code.py`, `scripts/check-android-app.py` |
+| 19 | Only the TV app uses the network, and trusts nothing from it | `pyxis-service` (`law19_remote…` and `law19_hostile…` with `remote-direct`) | `law19_playlists_never_reach_the_player`, `law19_the_playlist_check_never_panics`, `law19_remote_listings_never_panic_or_escape`, `law19_remote_listings_keep_every_name`, `law19_hostile_listings_are_parsed_quickly`, `scripts/check-network-code.py`, `scripts/check-android-app.py` |
 
 ## 1. Round trip
 
@@ -476,6 +476,10 @@ stays away for long have tests of their own in
   which only `127.0.0.1` can reach.
 * The phone app does not ask for the `INTERNET` permission, so Android itself
   keeps it offline, whatever is in it.
+* A file in the vault cannot make Pyxis go online. The media player opens what a
+  playlist names, and knows a playlist by its content, so a video or audio file
+  that starts with text never reaches it. The player also runs with
+  `access-references=no`.
 * Whatever a server sends as a listing, reading it never panics, takes time that
   grows with its size only, and gives names that are one plain part of a path. A
   folder can have 100,000 entries at most. Longer listings are refused.
@@ -488,15 +492,15 @@ before any key can check it.
 **Checked by:** `scripts/check-network-code.py` for the dependency trees and
 the Rust sources, `app/test/security_and_invariants_test.dart` for the Dart
 code, and `scripts/check-android-app.py` for the permissions of both Android apps
-and the library inside a finished APK. All of them run in CI. The last point has
-property tests.
+and the library inside a finished APK. All of them run in CI. The last two points
+have property tests.
 
 **Limits:**
 
 * The checks know network crates by name (the lists are in the script). A new one
   that is not on them is only found if it is noticed in review.
-* A C library could open a socket itself. `libmpv` may only use the protocols that
-  Pyxis allows ([THREAT_MODEL.md](docs/THREAT_MODEL.md)).
+* A C library could open a socket itself. `libmpv` can, and is kept from it by its
+  options and by the check above ([THREAT_MODEL.md](docs/THREAT_MODEL.md)).
 * On a phone, a vault can be opened through another app that has access to the
   network. That app only ever gets encrypted data.
 

@@ -14,9 +14,9 @@ the Android TV app turns on. This fails if
 It also fails if the TV build has none of those crates: then the list below is
 out of date, and the first check would pass without looking for anything.
 
-What it can't see: a C library that opens a socket itself. libmpv is limited by
-the protocols it may use (docs/THREAT_MODEL.md), and the phone app by its
-missing INTERNET permission (scripts/check-android-app.py).
+What it can't see: a C library that opens a socket itself. libmpv is kept from
+it by its options and by a check of each file (docs/THREAT_MODEL.md), and the
+phone app by its missing INTERNET permission (scripts/check-android-app.py).
 """
 
 import re

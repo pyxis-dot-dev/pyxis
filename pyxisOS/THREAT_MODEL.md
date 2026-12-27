@@ -96,7 +96,7 @@ These limits are known. Some are inherent, some are planned work.
 - **Built-in kernel file systems.** ext4, btrfs, fuse, virtiofs and autofs are compiled into the Arch kernel and cannot be removed as modules. pyxis-sysd never mounts btrfs, and the udev rule that probes btrfs is deleted.
 - **`session_unlock` is asserted by the UI.** pyxis-sysd accepts it only from the UI's own cgroup (H2), but it does not check that a vault was really opened. A compromised UI already holds the open vault, so this adds no new exposure.
 - **The `BLKROSET` race.** A stick swapped in during the instant before udev removes the old device link could have its read-only flag changed. Closing that needs an ioctl that pyxis-sysd's no-`unsafe` rule rules out.
-- **CI does not boot the image yet (H7).** The QEMU gate runs on developer machines before every push, not in CI.
+- **CI boots an image of its own.** It builds the image from the same source and runs the QEMU gate on it, but signs it with throwaway keys (H7). The released image is built and tested by the owner. Nothing checks that the two are the same.
 - **Graphics and sound stack.** The UI needs the GPU (Mesa, DRM) and sound (PipeWire, ALSA). Bugs in those drivers are reachable from the UI process, which is sandboxed but not isolated from the kernel.
 
 ## 4. Out of scope

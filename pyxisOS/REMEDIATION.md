@@ -371,7 +371,7 @@ and the QEMU gate stops masking them.
 
 ## Phase 3: High
 
-- [~] **H7. Make the gates real** (do this early, so later fixes are checked).
+- [x] **H7. Make the gates real** (do this early, so later fixes are checked).
   - Semgrep scans untracked files: pass explicit file lists, or run it in CI on
     the committed tree (AGENTS/pre-commit currently scan only tracked files).
   - CI runs `semgrep/pyxis-os.yaml` (today `ci.yml:191` runs only
@@ -379,8 +379,6 @@ and the QEMU gate stops masking them.
   - CI builds the image and runs `scripts/verify-qemu.py` (needs KVM or TCG).
   - The pre-commit hook scans the staged tree, not the working tree (L7).
   *Done when:* a deliberately bad unit or `Command::new("sh")` fails CI.
-  *Note (CI image build + QEMU gate):* blocked on the owner providing the
-  signing keys as CI secrets and a self-hosted KVM runner (or approving TCG).
   **Partly done 2026-12-13** (delegate, Antigravity Gemini 4 Neon, reviewed
   here): `scripts/semgrep-pyxis-os.sh` scans an explicit file list (sysd
   sources, units, drop-ins, `.socket` units, mkosi config and
@@ -388,9 +386,13 @@ and the QEMU gate stops masking them.
   the rule fixtures (`semgrep/tests/run.sh`) and
   `scripts/check-gates-selftest.sh`, which proves in a scratch repo that a
   staged or untracked `ExecStart=/bin/sh -c` unit and a
-  `Command::new("sh")` file fail (19 checks, all pass locally). Open: the
-  first CI run on GitHub (nothing is pushed yet) and the image build + QEMU
-  gate in CI.
+  `Command::new("sh")` file fail (19 checks).
+  **Done 2026-12-27:** `.github/workflows/pyxisos-gate.yml` builds the image,
+  signed with throwaway keys made for that run, and runs `--tests
+  commit,secureboot` on it with KVM. It runs on pull requests that change
+  pyxisOS files, and every week. Its first full run (PR #38) passed all 278
+  checks in 22 minutes. The owner's keys are not in CI, so release images are
+  still built and gated by the owner.
 - [~] **H1. Hostile filesystems reach the kernel.** The fstype comes from blkid
   (`devices.rs:79-80, 276`) and mounts are allowed while locked
   (`server.rs:109-114`).
