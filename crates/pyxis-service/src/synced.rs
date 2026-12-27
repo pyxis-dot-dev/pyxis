@@ -9,7 +9,7 @@
 
 use crate::errors::AppError;
 use crate::remote::NewSynced;
-use crate::{AppService, Session};
+use crate::{AppService, Feature, Session};
 use pyxis_core::container::{self, Container, MAX_PACK_PAGE_SIZE, PACK_PAGE_SIZE, SyncState};
 use pyxis_core::problem::Problem;
 use pyxis_core::store::{self, VaultLock};
@@ -200,6 +200,7 @@ impl AppService {
         layout: Layout,
         large: bool,
     ) -> Result<(), AppError> {
+        self.check_feature(Feature::SaveVaults)?;
         self.ensure_not_rekeying()?;
         let session = self.current_session().ok_or_else(AppError::locked)?;
         session.require_local()?;

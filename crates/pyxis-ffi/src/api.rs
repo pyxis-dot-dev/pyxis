@@ -1357,6 +1357,9 @@ fn media_reply_to_bytes(mut reply: pyxis_service::media::Reply) -> Result<MediaB
 }
 
 #[cfg(test)]
+mod calls;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;

@@ -22,7 +22,7 @@ Flutter checks, skipping Android cross-compilation):
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace            # includes the laws in LAWS.md, except Law 19 (Android TV)
+cargo test --workspace            # includes the laws in LAWS.md, except a part of Law 19 (Android TV)
 cargo build -p pyxis-ffi
 semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off  # crypto tripwires
 cd app && flutter analyze
@@ -33,8 +33,9 @@ cd app && flutter test            # auto-detects ../target/debug/libpyxis_ffi.so
 `pipx install semgrep`); CI always runs it, pinned to `semgrep==1.189.0`.
 
 `cargo test --workspace` runs the **property-test laws** across `crates/pyxis-core/src/laws.rs`
-(Laws 1–13 & 15–18) and `crates/pyxis-service/src/laws.rs` (Laws 11 & 14). Law 19 needs the
-Android TV features (see [LAWS.md](LAWS.md)). For a longer soak before a
+(Laws 1–13 & 15–18) and `crates/pyxis-service/src/laws.rs` (Laws 11, 14 and a part of 19). The rest
+of Law 19 needs the Android TV features. Law 20 is in `crates/pyxis-ffi/src/api/calls.rs`, which has a
+label for every call from the app to Rust, so a new call needs one there. For a longer soak before a
 release, raise the case count (see [LAWS.md](LAWS.md)):
 
 ```bash
@@ -55,8 +56,8 @@ The workflows live in `.github/workflows/`:
     --debug`.
   - **Android Rust FFI check:** verifies `pyxis-core` and `pyxis-ffi` compile and pass Clippy
     (`-D warnings`) for `aarch64-linux-android` (blocking; see [docs/ANDROID.md](docs/ANDROID.md)).
-  - **Android TV Rust:** runs Clippy and the network client tests with the TV app's Cargo features
-    (`remote-direct,android-tv`), which no other job turns on.
+  - **Android TV Rust:** runs Clippy, the tests of `pyxis-service` and the table of calls (Vault Law 20)
+    with the TV app's Cargo features (`remote-direct,android-tv`), which no other job turns on.
   - **Android apps:** compiles the Kotlin of the phone and TV apps and fails if either asks for a
     permission that is not listed in `scripts/check-android-app.py`. The phone app must never have
     `INTERNET`.

@@ -857,9 +857,7 @@ impl AppService {
         self.check_feature(crate::Feature::DropImport)?;
         import::check_prefix(&prefix)?;
         self.ensure_not_rekeying()?;
-        if self.current_session().is_none() {
-            return Err(AppError::locked());
-        }
+        self.session_to_change()?;
         // Before the files are taken, so that they can be dropped again.
         let _operation = self.begin_operation()?;
         let dropped = guard(&self.dropped).take();

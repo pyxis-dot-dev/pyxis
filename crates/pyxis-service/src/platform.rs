@@ -74,6 +74,8 @@ pub enum Feature {
     /// Android's pickers (src/devicesave.rs). Android only; computers
     /// have Export.
     SaveToDevice,
+    /// Making a vault, or opening one to change it. Not on a TV.
+    SaveVaults,
 }
 
 /// Fixed RAM-only tmpfs scratch directory on pyxisOS (LAW-02.2, LAW-02.3).
@@ -223,7 +225,10 @@ impl Platform {
                 !matches!(feature, Feature::DeleteOriginals | Feature::SaveToDevice)
             }
             Platform::Android => match feature {
-                Feature::AddFolder | Feature::DeleteOriginals | Feature::SaveToDevice => true,
+                Feature::AddFolder
+                | Feature::DeleteOriginals
+                | Feature::SaveToDevice
+                | Feature::SaveVaults => true,
                 Feature::FolderPicker
                 | Feature::DropImport
                 | Feature::Export
@@ -270,6 +275,7 @@ impl Platform {
                 "\"Delete originals after import\" isn't available on Android: overwriting \
                  files on phone storage doesn't reliably erase them."
             }
+            Feature::SaveVaults => "A vault can only be viewed on this device.",
         };
         AppError::with(Problem::NotOnThisDevice, message)
     }
@@ -694,7 +700,8 @@ mod tests {
     use super::*;
 
     /// What a computer has always been able to do.
-    const DESKTOP_FEATURES: [Feature; 5] = [
+    const DESKTOP_FEATURES: [Feature; 6] = [
+        Feature::SaveVaults,
         Feature::FolderPicker,
         Feature::AddFolder,
         Feature::DropImport,
@@ -1131,6 +1138,7 @@ mod tests {
                     Feature::WipeOriginals,
                     Feature::DeleteOriginals,
                     Feature::FolderPicker,
+                    Feature::SaveVaults,
                 ] {
                     assert_eq!(
                         d.check(f).unwrap_err().code,

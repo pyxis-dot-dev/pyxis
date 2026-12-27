@@ -8,7 +8,7 @@
 use crate::{AppError, guard};
 use pyxis_core::problem::Problem;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -22,6 +22,8 @@ const STOPS_WITHIN: Duration = Duration::from_secs(10);
 pub(crate) struct Operations {
     running: Mutex<Option<Running>>,
     ended: Condvar,
+    /// How many there have been, for tests.
+    begun: AtomicUsize,
 }
 
 struct Running {
@@ -61,6 +63,7 @@ impl Operations {
                     thread: thread::current().id(),
                     parts: 1,
                 });
+                self.begun.fetch_add(1, Ordering::Relaxed);
                 break cancelled;
             };
             if other.thread == thread::current().id() {
@@ -90,6 +93,10 @@ impl Operations {
 
     pub(crate) fn is_running(&self) -> bool {
         guard(&self.running).is_some()
+    }
+
+    pub(crate) fn begun(&self) -> usize {
+        self.begun.load(Ordering::Relaxed)
     }
 
     /// Asks the running operation to stop. It does so by itself, soon.

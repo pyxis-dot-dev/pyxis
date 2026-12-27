@@ -1161,6 +1161,14 @@ impl AppService {
             .transpose()
     }
 
+    /// The open vault, if something can be saved in it. For what asks for files
+    /// first, or takes them.
+    pub(crate) fn session_to_change(&self) -> Result<Arc<Session>, AppError> {
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        session.require_mutable()?;
+        Ok(session)
+    }
+
     pub fn same_open_session(&self, expected: &Arc<Session>) -> Result<Arc<Session>, AppError> {
         match self.current_session() {
             Some(s) if Arc::ptr_eq(&s, expected) && !s.closed.load(Ordering::SeqCst) => Ok(s),
@@ -1216,7 +1224,9 @@ impl AppService {
         })
     }
 
-    fn install_session(&self, session: Session, drain: DrainOps) {
+    fn install_session(&self, mut session: Session, drain: DrainOps) {
+        // However it was opened.
+        session.force_read_only |= self.device.tv;
         self.configure_container(&session);
         *guard(&session.events) = Some(self.providers.events.clone());
         self.end_current_session(drain);
@@ -1526,6 +1536,7 @@ impl AppService {
     }
 
     pub fn move_vault(&self, vault: String) -> Result<Option<MoveResult>, AppError> {
+        self.check_feature(Feature::SaveVaults)?;
         if !Platform::CURRENT.vaults_anywhere() {
             return Err(AppError::with(
                 Problem::NotOnThisDevice,
@@ -1717,6 +1728,7 @@ impl AppService {
         strength: Option<String>,
         create: impl FnOnce(NewVault<'_>, &dyn Fn() -> bool) -> Result<CreatedVault, ContainerError>,
     ) -> Result<(), AppError> {
+        self.check_feature(Feature::SaveVaults)?;
         let algorithm = parse_algorithm(algorithm.as_deref())?;
         let strength = strength::parse_strength(strength.as_deref())?;
         Platform::CURRENT.check_new_vault_strength(strength)?;
@@ -1987,6 +1999,12 @@ impl AppService {
         self.operations.is_running()
     }
 
+    /// How many operations there have been. For the tests in `pyxis-ffi`.
+    #[doc(hidden)]
+    pub fn operations_begun(&self) -> usize {
+        self.operations.begun()
+    }
+
     pub fn vault_info(&self) -> Result<VaultInfo, AppError> {
         self.with_session(|session| {
             let algorithm = session.with_key(|k| Ok(k.algorithm()))?;
@@ -2057,7 +2075,7 @@ impl AppService {
     ) -> Result<AddResult, AppError> {
         import::check_prefix(&prefix)?;
         self.ensure_not_rekeying()?;
-        let expected = self.current_session().ok_or_else(AppError::locked)?;
+        let expected = self.session_to_change()?;
         self.operations.check_free()?;
         let ticket = self.picker.begin();
         let picked = self.providers.picker.pick_files()?;
@@ -2097,7 +2115,7 @@ impl AppService {
         self.check_feature(Feature::AddFolder)?;
         import::check_prefix(&prefix)?;
         self.ensure_not_rekeying()?;
-        let expected = self.current_session().ok_or_else(AppError::locked)?;
+        let expected = self.session_to_change()?;
         self.operations.check_free()?;
         #[cfg(target_os = "android")]
         let operation;
@@ -2168,9 +2186,7 @@ impl AppService {
     ) -> Result<AddResult, AppError> {
         import::check_prefix(&prefix)?;
         self.ensure_not_rekeying()?;
-        if self.current_session().is_none() {
-            return Err(AppError::locked());
-        }
+        self.session_to_change()?;
         // Before the files are taken: if this is refused, they go on waiting.
         let _operation = self.begin_operation()?;
         let _ = self.pull_shared();
@@ -2398,6 +2414,7 @@ impl AppService {
         wipe: bool,
         delete: bool,
     ) -> Result<AddResult, AppError> {
+        self.session_to_change()?;
         let operation = self.begin_operation()?;
         let cancel = operation.cancel_flag();
         let wipe = self.device.effective_wipe(wipe);

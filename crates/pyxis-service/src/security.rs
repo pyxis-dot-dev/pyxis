@@ -7,7 +7,7 @@
 
 use crate::errors::AppError;
 use crate::providers::PickedEntry;
-use crate::{AppService, DrainOps, Platform, guard};
+use crate::{AppService, DrainOps, Feature, Platform, guard};
 use pyxis_core::problem::Problem;
 use pyxis_core::recovery::{self, RecoveryKey, RecoveryKeyError};
 use pyxis_core::store;
@@ -114,6 +114,8 @@ impl AppService {
     /// location via the OS save dialog, stages its SHA-256 digest in
     /// `pending_keyfile`, and returns the display filename.
     pub fn generate_keyfile(&self) -> Result<Option<String>, AppError> {
+        // It is for a new vault, or a new password.
+        self.check_feature(Feature::SaveVaults)?;
         let _ticket = self.picker.begin();
         let raw = recovery::generate_keyfile_bytes();
         let digest = recovery::keyfile_digest(&mut &raw[..]).map_err(AppError::of)?;
@@ -219,6 +221,8 @@ impl AppService {
         keep_recovery: bool,
         use_pending_keyfile: bool,
     ) -> Result<(), AppError> {
+        // It sets a new password.
+        self.check_feature(Feature::SaveVaults)?;
         self.ensure_not_rekeying()?;
         let rec = RecoveryKey::parse(&recovery_key).map_err(map_recovery_parse_err)?;
         if !pyxis_core::new_password_ok(new_password.as_bytes()) {

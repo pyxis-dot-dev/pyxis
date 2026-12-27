@@ -72,7 +72,8 @@ if [ $quick -eq 0 ] && [ $windows -eq 0 ]; then
   # workspace checks above do not compile it.
   tv="remote-direct,android-tv"
   step "android tv clippy (host)" cargo clippy -p pyxis-service -p pyxis-ffi --features "$tv" --all-targets -- -D warnings
-  step "android tv tests (host)" cargo test -p pyxis-service --features "$tv" --lib -- remote::direct platform::tests unlock_readonly
+  step "android tv tests (host)" cargo test -p pyxis-service --features "$tv" --lib
+  step "android tv calls (host)" cargo test -p pyxis-ffi --features "$tv" --lib calls::
 
   ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${NDK_HOME:-}}}"
   if rustup target list --installed 2>/dev/null | grep -q aarch64-linux-android \

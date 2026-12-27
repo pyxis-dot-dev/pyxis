@@ -1044,6 +1044,7 @@ impl AppService {
         password: Zeroizing<String>,
         include_partial: bool,
     ) -> Result<SalvageView, AppError> {
+        self.check_feature(crate::Feature::SaveVaults)?;
         self.ensure_not_rekeying()?;
         if !pyxis_core::new_password_ok(password.as_bytes()) {
             return Err(AppError::of(
@@ -1135,6 +1136,7 @@ impl AppService {
         dest_password: Zeroizing<String>,
         include_partial: bool,
     ) -> Result<SalvageView, AppError> {
+        self.check_feature(crate::Feature::SaveVaults)?;
         self.ensure_not_rekeying()?;
         if !pyxis_core::new_password_ok(dest_password.as_bytes()) {
             return Err(AppError::of(

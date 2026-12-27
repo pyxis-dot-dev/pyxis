@@ -77,6 +77,7 @@ impl AppService {
     /// only). Same password, keyfile and recovery key. Returns the new
     /// folder; `None` when the folder picker was cancelled.
     pub fn save_open_version(&self, choose_place: bool) -> Result<Option<String>, AppError> {
+        self.check_feature(Feature::SaveVaults)?;
         self.ensure_not_rekeying()?;
         let session = self.current_session().ok_or_else(AppError::locked)?;
         let picked = if choose_place {

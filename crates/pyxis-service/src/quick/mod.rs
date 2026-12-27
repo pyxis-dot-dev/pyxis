@@ -163,7 +163,12 @@ impl AppService {
             .collect()
     }
 
+    /// Comes first. On a TV there is no quick unlock, and checking a password
+    /// for it would lock the vault, which leaves a file next to it.
     fn require_keystore(&self) -> Result<&dyn Keystore, AppError> {
+        if self.device.tv {
+            return Err(AppError::kind(Problem::NotOnThisDevice));
+        }
         self.providers
             .keystore
             .as_deref()
@@ -207,11 +212,11 @@ impl AppService {
         let dir = guard(&self.pending).clone().ok_or("Pick a vault first.")?;
         self.check_vault_location(&dir)?;
         self.ensure_not_rekeying()?;
+        let ks = self.require_keystore()?;
         self.release_if_already_open(&dir);
         let _operation = self.begin_opening(&dir)?;
         self.update_if_remote(&dir)?;
         let (lock, _header) = store::open_exclusive(&dir).map_err(AppError::of)?;
-        let ks = self.require_keystore()?;
         let place = self.quick_place(&dir)?;
         let key = {
             let _files = guard(&self.quick.files);
@@ -244,6 +249,7 @@ impl AppService {
         auto_prompt: bool,
     ) -> Result<(), AppError> {
         self.ensure_not_rekeying()?;
+        let ks = self.require_keystore()?;
         let policy = resolve_policy(preset.as_deref(), policy)?;
         let session = self.current_session().ok_or_else(AppError::locked)?;
         session.check_on_disk()?;
@@ -251,7 +257,6 @@ impl AppService {
         drop(password);
         let keep = self.quick_aliases_in_use();
         let place = self.quick_place(&session.dir)?;
-        let ks = self.require_keystore()?;
         let now = read_now(ks);
         let _ticket = self.picker.begin();
         {
@@ -272,6 +277,7 @@ impl AppService {
         password: Option<Zeroizing<String>>,
     ) -> Result<PolicyChange, AppError> {
         self.ensure_not_rekeying()?;
+        let ks = self.require_keystore()?;
         let policy = resolve_policy(preset.as_deref(), policy)?;
         let session = self.current_session().ok_or_else(AppError::locked)?;
         session.check_on_disk()?;
@@ -284,7 +290,6 @@ impl AppService {
             _ => false,
         };
         let place = self.quick_place(&session.dir)?;
-        let ks = self.require_keystore()?;
         let _files = guard(&self.quick.files);
         flow::change_policy(&place, ks, policy, auto_prompt, checked, &read_now(ks))
     }

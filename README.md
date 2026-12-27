@@ -204,7 +204,7 @@ sudo pacman -S --needed clang cmake ninja pkgconf gtk3 xz mpv
 # The `pyxis` command-line tool
 cargo install --path crates/pyxis-cli
 
-# Local checks: fmt, clippy, Rust tests + the 19 laws, Flutter analyze & test
+# Local checks: fmt, clippy, Rust tests + the 20 laws, Flutter analyze & test
 ./test.sh --quick                 # Rust + Flutter (skips the Android cross-check)
 ./test.sh                         # full suite, including the Android Rust FFI check
 

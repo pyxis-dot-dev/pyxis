@@ -78,6 +78,7 @@ impl AppService {
     /// refuses unless the header is unchanged, so the key is only ever used
     /// with the exact header it was derived from.
     pub fn unlock_verified(&self, writable: PathBuf) -> Result<(), AppError> {
+        self.check_feature(crate::Feature::SaveVaults)?;
         self.ensure_not_rekeying()?;
         let verified = guard(&self.verified)
             .take()
