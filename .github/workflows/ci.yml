@@ -205,6 +205,12 @@ jobs:
           targets: aarch64-linux-android,armv7-linux-androideabi
           components: clippy
 
+      - name: Install Linux desktop libraries (for Clippy on Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-3-dev
+
       - name: Cache the Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
