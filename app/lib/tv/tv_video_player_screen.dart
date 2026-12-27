@@ -13,6 +13,61 @@ import 'package:pyxis/tv/tv_theme.dart';
 
 const List<double> _kTvVideoSpeeds = [0.75, 1.0, 1.25, 1.5, 2.0];
 
+/// Instantaneous scrub speed and tier label while holding D-pad Left/Right.
+@immutable
+class TvScrubRate {
+  const TvScrubRate({
+    required this.secondsPerSecond,
+    required this.tierLabel,
+  });
+
+  final double secondsPerSecond;
+  final String tierLabel;
+}
+
+/// Computes the accelerating scrub velocity for a sustained Left/Right hold of
+/// [holdElapsed] on a video of length [totalDuration].
+///
+/// Escalates smoothly across 5 speed tiers (up to 8 min/s on long movies) while
+/// capping proportionally on short videos so scrubbing remains controllable.
+TvScrubRate tvScrubRateForHold(Duration holdElapsed, Duration totalDuration) {
+  final secs = holdElapsed.inMilliseconds / 1000.0;
+  final (double rawSpeed, String label) = switch (secs) {
+    < 1.0 => (15.0, '1x'),
+    < 2.2 => (45.0, '2x'),
+    < 3.8 => (120.0, '3x'),
+    < 5.6 => (240.0, '4x'),
+    _ => (480.0, '5x'),
+  };
+  if (totalDuration > Duration.zero) {
+    final maxSpeed = (totalDuration.inSeconds / 10.0).clamp(10.0, 480.0);
+    if (rawSpeed > maxSpeed) {
+      return TvScrubRate(secondsPerSecond: maxSpeed, tierLabel: label);
+    }
+  }
+  return TvScrubRate(secondsPerSecond: rawSpeed, tierLabel: label);
+}
+
+/// Formats a signed seek offset such as `+10s`, `-1m 30s`, or `+1h 02m 15s`.
+String formatTvSeekDelta(Duration delta) {
+  final sign = delta.isNegative ? '-' : '+';
+  final totalSecs = delta.inSeconds.abs();
+  final hours = totalSecs ~/ 3600;
+  final mins = (totalSecs % 3600) ~/ 60;
+  final secs = totalSecs % 60;
+  if (hours > 0) {
+    final mm = mins.toString().padLeft(2, '0');
+    final ss = secs.toString().padLeft(2, '0');
+    return '$sign${hours}h ${mm}m ${ss}s';
+  }
+  if (mins > 0) {
+    if (secs == 0) return '$sign${mins}m';
+    final ss = secs.toString().padLeft(2, '0');
+    return '$sign${mins}m ${ss}s';
+  }
+  return '$sign${secs}s';
+}
+
 /// Full-screen 10-foot Android TV video player backed by [PyxisVideoController]
 /// (`pyxis://` in-memory streaming).
 ///
@@ -35,21 +90,42 @@ class TvVideoPlayerScreen extends StatefulWidget {
 
 class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
   static const Duration _kHudAutoHide = Duration(seconds: 4);
+  static const int _kScrubTickMs = 100;
+  static const int _kHoldActivationMs = 300;
+  static const Duration _kRapidTapWindow = Duration(milliseconds: 800);
 
   final FocusNode _rootFocus = FocusNode();
   Timer? _hudTimer;
   Timer? _seekBadgeTimer;
+  Timer? _scrubTimer;
+  Timer? _rapidTapTimer;
+  Timer? _backDedupeTimer;
 
   late int _currentIndex;
   bool _hudVisible = true;
   bool _drawerOpen = false;
   bool _popped = false;
+  bool _backDedupeActive = false;
   String? _seekBadge;
+  String? _seekSubBadge;
+
+  // Hold-to-scrub & rapid-tap state. Scrubbing previews along the progress bar
+  // smoothly and issues a single `video.seek` on key release to avoid SFTP
+  // range-request storms.
+  LogicalKeyboardKey? _scrubKey;
+  int _scrubDir = 0; // -1 rewind, +1 forward, 0 inactive
+  int _scrubHoldMs = 0;
+  bool _scrubAccelerating = false;
+  Duration _scrubAnchor = Duration.zero;
+  Duration? _scrubTarget;
+  String? _scrubTierLabel;
+  Duration? _recentCommittedTarget;
+  Duration _recentCommittedAnchor = Duration.zero;
 
   // Fallback state used when `app.mediaSession == null` (headless tests).
   bool _mockPlaying = true;
   Duration _mockPosition = Duration.zero;
-  final Duration _mockDuration = const Duration(minutes: 10);
+  final Duration _mockDuration = const Duration(minutes: 60);
   double _mockRate = 1.0;
 
   PyxisVideoController? get _video => widget.app.mediaSession?.video;
@@ -60,6 +136,7 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
   Duration get _position => _video?.position ?? _mockPosition;
   Duration get _duration => _video?.duration ?? _mockDuration;
   double get _rate => _video?.rate ?? _mockRate;
+  bool get _isScrubbing => _scrubTarget != null;
 
   String _baseName(String path) {
     final idx = path.lastIndexOf('/');
@@ -82,6 +159,9 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
   void dispose() {
     _hudTimer?.cancel();
     _seekBadgeTimer?.cancel();
+    _scrubTimer?.cancel();
+    _rapidTapTimer?.cancel();
+    _backDedupeTimer?.cancel();
     widget.app.removeListener(_onAppStateChanged);
     _video?.removeListener(_onVideoChanged);
     widget.app.autoLock.setPlayingSource('video', false);
@@ -142,21 +222,166 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
   void _resetHudTimer() {
     _hudTimer?.cancel();
     _hudTimer = Timer(_kHudAutoHide, () {
-      if (mounted && !_drawerOpen && _hudVisible) {
+      if (mounted && !_drawerOpen && !_isScrubbing && _hudVisible) {
         setState(() => _hudVisible = false);
       }
     });
   }
 
-  void _flashSeekBadge(String label) {
+  void _flashSeekBadge(String label, {String? subtitle}) {
     _seekBadgeTimer?.cancel();
-    setState(() => _seekBadge = label);
+    setState(() {
+      _seekBadge = label;
+      _seekSubBadge = subtitle;
+    });
     _seekBadgeTimer = Timer(const Duration(milliseconds: 900), () {
-      if (mounted) setState(() => _seekBadge = null);
+      if (mounted && !_isScrubbing) {
+        setState(() {
+          _seekBadge = null;
+          _seekSubBadge = null;
+        });
+      }
     });
   }
 
+  Duration _clampPosition(Duration raw) {
+    if (raw < Duration.zero) return Duration.zero;
+    final maxDur = _duration;
+    if (maxDur > Duration.zero && raw > maxDur) return maxDur;
+    return raw;
+  }
+
+  void _beginScrub(
+    LogicalKeyboardKey key, {
+    required int dir,
+    required Duration initialStep,
+  }) {
+    widget.app.autoLock.recordActivity();
+    _showHud(keepOpen: true);
+    _seekBadgeTimer?.cancel();
+    _scrubTimer?.cancel();
+
+    // If the user taps repeatedly within the rapid-tap window, stack onto the
+    // recent seek target instead of fighting mpv's lagging position stream.
+    final basePos = _recentCommittedTarget ?? _position;
+    final anchor = _recentCommittedTarget != null
+        ? _recentCommittedAnchor
+        : _position;
+    final firstTarget = _clampPosition(
+      basePos + Duration(milliseconds: initialStep.inMilliseconds * dir),
+    );
+    final totalDelta = firstTarget - anchor;
+
+    setState(() {
+      _scrubKey = key;
+      _scrubDir = dir;
+      _scrubHoldMs = 0;
+      _scrubAccelerating = false;
+      _scrubAnchor = anchor;
+      _scrubTarget = firstTarget;
+      _scrubTierLabel = null;
+      _seekBadge = formatTvSeekDelta(totalDelta);
+      _seekSubBadge = null;
+    });
+
+    _scrubTimer = Timer.periodic(
+      const Duration(milliseconds: _kScrubTickMs),
+      (_) => _onScrubTick(),
+    );
+  }
+
+  void _onScrubTick() {
+    if (!mounted || _scrubDir == 0 || _scrubTarget == null) {
+      _scrubTimer?.cancel();
+      return;
+    }
+    _scrubHoldMs += _kScrubTickMs;
+    if (_scrubHoldMs < _kHoldActivationMs) return;
+
+    widget.app.autoLock.recordActivity();
+    final accelElapsed = Duration(
+      milliseconds: _scrubHoldMs - _kHoldActivationMs,
+    );
+    final rate = tvScrubRateForHold(accelElapsed, _duration);
+    final stepMs = (rate.secondsPerSecond * _kScrubTickMs).round();
+    final next = _clampPosition(
+      _scrubTarget! + Duration(milliseconds: stepMs * _scrubDir),
+    );
+    final totalDelta = next - _scrubAnchor;
+    final arrow = _scrubDir > 0 ? '⏩' : '⏪';
+
+    setState(() {
+      _scrubAccelerating = true;
+      _scrubTarget = next;
+      _scrubTierLabel = '$arrow ${rate.tierLabel}';
+      _seekBadge = formatTvSeekDelta(totalDelta);
+      _seekSubBadge = '${formatDuration(next)}  ·  $arrow ${rate.tierLabel}';
+    });
+  }
+
+  Future<void> _commitScrub() async {
+    _scrubTimer?.cancel();
+    _scrubTimer = null;
+    final target = _scrubTarget;
+    final anchor = _scrubAnchor;
+    final badge = _seekBadge;
+    final wasAccelerating = _scrubAccelerating;
+
+    _scrubKey = null;
+    _scrubDir = 0;
+    _scrubHoldMs = 0;
+    _scrubAccelerating = false;
+    _scrubTarget = null;
+    _scrubTierLabel = null;
+
+    if (target == null) return;
+
+    _recentCommittedTarget = target;
+    _recentCommittedAnchor = anchor;
+    _rapidTapTimer?.cancel();
+    _rapidTapTimer = Timer(_kRapidTapWindow, () {
+      _recentCommittedTarget = null;
+    });
+
+    if (mounted) {
+      _flashSeekBadge(
+        badge ?? formatTvSeekDelta(target - anchor),
+        subtitle: wasAccelerating ? formatDuration(target) : null,
+      );
+      _resetHudTimer();
+    }
+
+    final video = _video;
+    if (video != null) {
+      await video.seek(target);
+    } else if (mounted) {
+      setState(() => _mockPosition = target);
+    }
+  }
+
+  void _cancelScrub() {
+    _scrubTimer?.cancel();
+    _scrubTimer = null;
+    _scrubKey = null;
+    _scrubDir = 0;
+    _scrubHoldMs = 0;
+    _scrubAccelerating = false;
+    _scrubTarget = null;
+    _scrubTierLabel = null;
+    if (mounted) {
+      setState(() {
+        _seekBadge = null;
+        _seekSubBadge = null;
+      });
+      _resetHudTimer();
+    }
+  }
+
   Future<void> _togglePlayPause() async {
+    if (_isScrubbing) {
+      await _commitScrub();
+      return;
+    }
     widget.app.autoLock.recordActivity();
     _showHud();
     final video = _video;
@@ -165,24 +390,6 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
     } else {
       setState(() => _mockPlaying = !_mockPlaying);
       widget.app.autoLock.setPlayingSource('video', _mockPlaying);
-    }
-  }
-
-  Future<void> _seekBy(Duration delta) async {
-    widget.app.autoLock.recordActivity();
-    _showHud();
-    final raw = _position + delta;
-    final maxDur = _duration;
-    final clamped = raw < Duration.zero
-        ? Duration.zero
-        : (maxDur > Duration.zero && raw > maxDur ? maxDur : raw);
-    final sign = delta.isNegative ? '-' : '+';
-    _flashSeekBadge('$sign${delta.inSeconds.abs()}s');
-    final video = _video;
-    if (video != null) {
-      await video.seek(clamped);
-    } else {
-      setState(() => _mockPosition = clamped);
     }
   }
 
@@ -198,6 +405,8 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
 
   void _selectPlaylistIndex(int index) {
     if (index < 0 || index >= widget.playlist.length) return;
+    _cancelScrub();
+    _recentCommittedTarget = null;
     setState(() {
       _currentIndex = index;
       _drawerOpen = false;
@@ -225,25 +434,55 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
     Navigator.of(context).pop();
   }
 
+  /// Handles both hardware `goBack`/`escape` keys and Android 14 `PopScope`
+  /// system back callbacks, deduplicating double-delivery on a single press.
+  void _handleBackAction() {
+    if (_backDedupeActive || _popped) return;
+    _backDedupeActive = true;
+    _backDedupeTimer?.cancel();
+    _backDedupeTimer = Timer(const Duration(milliseconds: 80), () {
+      _backDedupeActive = false;
+    });
+
+    if (_isScrubbing) {
+      _cancelScrub();
+      return;
+    }
+    if (_drawerOpen) {
+      _toggleDrawer(false);
+      return;
+    }
+    if (_hudVisible) {
+      _hudTimer?.cancel();
+      setState(() => _hudVisible = false);
+      return;
+    }
+    _exitPlayer();
+  }
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
 
+    // Handle active hold-to-scrub release / repeat first.
+    if (_scrubKey != null && key == _scrubKey) {
+      if (event is KeyRepeatEvent) {
+        return KeyEventResult.handled;
+      }
+      if (event is KeyUpEvent) {
+        unawaited(_commitScrub());
+        return KeyEventResult.handled;
+      }
+    }
+
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+
     if (isTvBackKey(key)) {
-      if (_drawerOpen) {
-        _toggleDrawer(false);
-        return KeyEventResult.handled;
-      }
-      if (_hudVisible) {
-        _hudTimer?.cancel();
-        setState(() => _hudVisible = false);
-        return KeyEventResult.handled;
-      }
-      _exitPlayer();
+      _handleBackAction();
       return KeyEventResult.handled;
     }
 
     if (key == LogicalKeyboardKey.mediaStop) {
+      _cancelScrub();
       _exitPlayer();
       return KeyEventResult.handled;
     }
@@ -255,11 +494,11 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
     }
 
     if (key == LogicalKeyboardKey.mediaRewind) {
-      unawaited(_seekBy(const Duration(seconds: -30)));
+      _beginScrub(key, dir: -1, initialStep: const Duration(seconds: 30));
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.mediaFastForward) {
-      unawaited(_seekBy(const Duration(seconds: 30)));
+      _beginScrub(key, dir: 1, initialStep: const Duration(seconds: 30));
       return KeyEventResult.handled;
     }
 
@@ -275,15 +514,16 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
 
     if (!_drawerOpen) {
       if (key == LogicalKeyboardKey.arrowLeft) {
-        unawaited(_seekBy(const Duration(seconds: -10)));
+        _beginScrub(key, dir: -1, initialStep: const Duration(seconds: 10));
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.arrowRight) {
-        unawaited(_seekBy(const Duration(seconds: 10)));
+        _beginScrub(key, dir: 1, initialStep: const Duration(seconds: 10));
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.arrowUp ||
           key == LogicalKeyboardKey.arrowDown) {
+        if (_isScrubbing) _cancelScrub();
         _toggleDrawer(true);
         return KeyEventResult.handled;
       }
@@ -302,11 +542,16 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
           final vc = _video?.videoController;
           final error = _video?.errorMessage;
 
-          return Focus(
-            focusNode: _rootFocus,
-            autofocus: true,
-            onKeyEvent: _handleKeyEvent,
-            child: Scaffold(
+          return PopScope(
+            canPop: false,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop) _handleBackAction();
+            },
+            child: Focus(
+              focusNode: _rootFocus,
+              autofocus: true,
+              onKeyEvent: _handleKeyEvent,
+              child: Scaffold(
               backgroundColor: p.bg,
               body: GestureDetector(
                 behavior: HitTestBehavior.opaque,
@@ -349,8 +594,9 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
                     if (_seekBadge != null)
                       Center(
                         child: Container(
+                          key: const Key('tv_video_seek_badge'),
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 24,
+                            horizontal: 26,
                             vertical: 14,
                           ),
                           decoration: BoxDecoration(
@@ -358,13 +604,29 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
                             borderRadius: BorderRadius.circular(14),
                             border: Border.all(color: p.accent, width: 2),
                           ),
-                          child: Text(
-                            _seekBadge!,
-                            style: TextStyle(
-                              color: p.text,
-                              fontSize: 28,
-                              fontWeight: FontWeight.w700,
-                            ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                _seekBadge!,
+                                style: TextStyle(
+                                  color: p.text,
+                                  fontSize: 30,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              if (_seekSubBadge != null) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  _seekSubBadge!,
+                                  style: TextStyle(
+                                    color: p.accent,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                       ),
@@ -392,6 +654,7 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
                 ),
               ),
             ),
+          ),
           );
         },
       ),
@@ -455,7 +718,9 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (posListenable != null)
+                  if (_scrubTarget != null)
+                    _buildProgressRow(p, _scrubTarget!, scrubbing: true)
+                  else if (posListenable != null)
                     ValueListenableBuilder<Duration>(
                       valueListenable: posListenable,
                       builder: (_, pos, _) => _buildProgressRow(p, pos),
@@ -466,7 +731,9 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
                   Row(
                     children: [
                       Text(
-                        _isPlaying ? 'Playing' : 'Paused',
+                        _scrubTierLabel != null
+                            ? 'Scrubbing $_scrubTierLabel'
+                            : (_isPlaying ? 'Playing' : 'Paused'),
                         style: TextStyle(
                           color: p.accent,
                           fontWeight: FontWeight.w700,
@@ -474,9 +741,13 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
                         ),
                       ),
                       const SizedBox(width: 16),
-                      Text(
-                        'OK: Play/Pause · ◀/▶: ±10s · ▲/▼: Tracks & Speed · Back: Hide HUD',
-                        style: TextStyle(color: p.muted, fontSize: 13),
+                      Expanded(
+                        child: Text(
+                          'OK: Play/Pause · ◀/▶: Tap ±10s, Hold to accelerate · ▲/▼: Tracks & Speed · Back: Hide HUD',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: p.muted, fontSize: 13),
+                        ),
                       ),
                     ],
                   ),
@@ -489,21 +760,74 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
     );
   }
 
-  Widget _buildProgressRow(PyxisPalette p, Duration pos) {
+  Widget _buildProgressRow(
+    PyxisPalette p,
+    Duration pos, {
+    bool scrubbing = false,
+  }) {
     final totalMs = _duration.inMilliseconds;
     final frac = totalMs > 0
         ? (pos.inMilliseconds / totalMs).clamp(0.0, 1.0)
         : 0.0;
+    final bufMs = _video?.bufferNotifier.value.inMilliseconds ?? 0;
+    final bufFrac = totalMs > 0 ? (bufMs / totalMs).clamp(0.0, 1.0) : 0.0;
     return Column(
       children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: LinearProgressIndicator(
-            value: frac,
-            minHeight: 8,
-            color: p.accent,
-            backgroundColor: p.panel2,
-          ),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            final thumbX = (width * frac).clamp(0.0, width);
+            return SizedBox(
+              height: 18,
+              child: Stack(
+                alignment: Alignment.centerLeft,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      height: scrubbing ? 10 : 8,
+                      width: width,
+                      color: p.panel2,
+                      child: Stack(
+                        children: [
+                          if (bufFrac > frac)
+                            FractionallySizedBox(
+                              widthFactor: bufFrac,
+                              child: Container(
+                                color: p.accent.withValues(alpha: 0.28),
+                              ),
+                            ),
+                          FractionallySizedBox(
+                            widthFactor: frac,
+                            child: Container(color: p.accent),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (scrubbing)
+                    Positioned(
+                      left: (thumbX - 9).clamp(0.0, (width - 18).clamp(0.0, width)),
+                      child: Container(
+                        width: 18,
+                        height: 18,
+                        decoration: BoxDecoration(
+                          color: p.text,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: p.accent, width: 3),
+                          boxShadow: [
+                            BoxShadow(
+                              color: p.accent.withValues(alpha: 0.5),
+                              blurRadius: 8,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
         ),
         const SizedBox(height: 8),
         Row(
@@ -511,7 +835,11 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
           children: [
             Text(
               formatDuration(pos),
-              style: TextStyle(color: p.text, fontSize: 14),
+              style: TextStyle(
+                color: scrubbing ? p.accent : p.text,
+                fontWeight: scrubbing ? FontWeight.w700 : FontWeight.w500,
+                fontSize: 14,
+              ),
             ),
             Text(
               formatDuration(_duration),

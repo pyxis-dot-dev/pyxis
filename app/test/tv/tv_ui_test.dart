@@ -1119,6 +1119,164 @@ void main() {
       expect(find.text('OPEN_VIDEO'), findsOneWidget);
     });
 
+    test('tvScrubRateForHold escalates across tiers and caps for short clips', () {
+      const twoHours = Duration(hours: 2);
+      final t1 = tvScrubRateForHold(const Duration(milliseconds: 200), twoHours);
+      final t2 = tvScrubRateForHold(const Duration(milliseconds: 1500), twoHours);
+      final t3 = tvScrubRateForHold(const Duration(milliseconds: 3000), twoHours);
+      final t4 = tvScrubRateForHold(const Duration(milliseconds: 4500), twoHours);
+      final t5 = tvScrubRateForHold(const Duration(seconds: 7), twoHours);
+      expect(t1.tierLabel, '1x');
+      expect(t2.tierLabel, '2x');
+      expect(t3.tierLabel, '3x');
+      expect(t4.tierLabel, '4x');
+      expect(t5.tierLabel, '5x');
+      expect(t1.secondsPerSecond, lessThan(t2.secondsPerSecond));
+      expect(t2.secondsPerSecond, lessThan(t3.secondsPerSecond));
+      expect(t3.secondsPerSecond, lessThan(t4.secondsPerSecond));
+      expect(t4.secondsPerSecond, lessThan(t5.secondsPerSecond));
+
+      // On a short 2-minute clip, top tier is capped proportionally (~12 s/s).
+      final shortCap = tvScrubRateForHold(
+        const Duration(seconds: 8),
+        const Duration(minutes: 2),
+      );
+      expect(shortCap.secondsPerSecond, lessThanOrEqualTo(15.0));
+
+      expect(formatTvSeekDelta(const Duration(seconds: 10)), '+10s');
+      expect(formatTvSeekDelta(const Duration(seconds: -90)), '-1m 30s');
+      expect(formatTvSeekDelta(const Duration(hours: 1, minutes: 2, seconds: 5)), '+1h 02m 05s');
+    });
+
+    testWidgets(
+      'Video player accelerates when holding D-pad Right, commits on release, stacks rapid taps, and cancels on Back',
+      (tester) async {
+        _setTvViewport(tester);
+        final backend = FakePyxisBackend(
+          platform: 'android',
+          initialEntries: _sampleEntries(),
+        );
+        final app = PyxisAppController(backend);
+        addTearDown(() async {
+          app.dispose();
+          await backend.shutdown();
+        });
+        await app.openKnownVault('/tmp/v');
+        await app.unlockWithPassword('correct-horse-battery');
+
+        final videoEntry = _sampleEntries()[2];
+        await tester.pumpWidget(
+          _wrapTv(
+            TvVideoPlayerScreen(
+              app: app,
+              playlist: [videoEntry],
+              initialIndex: 0,
+            ),
+            app: app,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Rapid taps stack cleanly: +10s -> +20s -> +30s.
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('+10s'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('+20s'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('+30s'), findsOneWidget);
+
+        // Let rapid-tap window expire.
+        await tester.pump(const Duration(seconds: 1));
+
+        // 2. Hold Right for 3.5s -> accelerates smoothly into 3x scrub tier!
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump(const Duration(milliseconds: 3500));
+        expect(find.textContaining('Scrubbing ⏩ 3x'), findsOneWidget);
+        expect(find.byKey(const Key('tv_video_seek_badge')), findsOneWidget);
+
+        // Release -> commits target cleanly and shows formatted position (> 2 min).
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.textContaining('Scrubbing'), findsNothing);
+        // Position jumped well past 30s (at 3.5s hold we passed 1x + 2x + into 3x).
+        expect(find.text('0:30'), findsNothing);
+
+        // 3. Hold Left then press Back -> cancels scrub without closing player.
+        await tester.pump(const Duration(seconds: 1));
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pump(const Duration(milliseconds: 1600));
+        expect(find.textContaining('Scrubbing ⏪'), findsOneWidget);
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pump();
+        expect(find.textContaining('Scrubbing'), findsNothing);
+        expect(find.byKey(const Key('tv_video_hud')), findsOneWidget);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'Exiting video with Back stays on vault browser and root Back requires deliberate second press to lock',
+      (tester) async {
+        _setTvViewport(tester);
+        final backend = FakePyxisBackend(
+          platform: 'android',
+          initialEntries: _sampleEntries(),
+        )..readOnly = true;
+        final app = PyxisAppController(backend);
+        final browser = BrowserController(app);
+        addTearDown(() async {
+          browser.dispose();
+          app.dispose();
+          await backend.shutdown();
+        });
+        await app.openKnownVault('/tmp/v');
+        await app.unlockWithPassword('correct-horse-battery');
+
+        await tester.pumpWidget(
+          _wrapTv(TvPyxisShell(app: app, browser: browser), app: app),
+        );
+        await tester.pumpAndSettle();
+
+        // Open video from browser.
+        await tester.tap(find.text('movie.mp4'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('tv_video_hud')), findsOneWidget);
+
+        // Press Back once (hide HUD) and again (exit video).
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pump(const Duration(milliseconds: 150));
+        expect(find.byKey(const Key('tv_video_hud')), findsNothing);
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        // Must still be unlocked on the vault browser, never kicked to home!
+        expect(app.screen, AppScreen.vault);
+        expect(find.text('movie.mp4'), findsOneWidget);
+
+        // One accidental extra Back press at root must NOT lock the vault.
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(app.screen, AppScreen.vault);
+        expect(find.textContaining('Press Back again to lock'), findsOneWidget);
+
+        // Bounce within 350ms still must NOT lock.
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(app.screen, AppScreen.vault);
+
+        // Deliberate second press after debounce locks cleanly.
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(app.screen, AppScreen.start);
+      },
+    );
+
     testWidgets('Photo viewer supports D-pad prev/next, slideshow toggle, overlay, and exit', (
       tester,
     ) async {

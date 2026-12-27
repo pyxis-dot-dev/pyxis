@@ -132,11 +132,16 @@ class _TvPhotoViewerScreenState extends State<TvPhotoViewerScreen> {
           final entry = hasImages ? widget.images[_slideshow.currentIndex] : null;
           final media = widget.app.mediaSession;
 
-          return Focus(
-            focusNode: _focusNode,
-            autofocus: true,
-            onKeyEvent: _handleKeyEvent,
-            child: Scaffold(
+          return PopScope(
+            canPop: false,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop) _exit();
+            },
+            child: Focus(
+              focusNode: _focusNode,
+              autofocus: true,
+              onKeyEvent: _handleKeyEvent,
+              child: Scaffold(
               backgroundColor: p.bg,
               body: Stack(
                 fit: StackFit.expand,
@@ -293,6 +298,7 @@ class _TvPhotoViewerScreenState extends State<TvPhotoViewerScreen> {
                 ],
               ),
             ),
+          ),
           );
         },
       ),

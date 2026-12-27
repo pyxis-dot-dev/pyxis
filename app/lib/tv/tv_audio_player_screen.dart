@@ -114,11 +114,16 @@ class _TvAudioPlayerScreenState extends State<TvAudioPlayerScreen> {
         final track = _audio.currentTrack;
         final queue = _audio.queue;
 
-        return Focus(
-          canRequestFocus: false,
-          skipTraversal: true,
-          onKeyEvent: _handleKeyEvent,
-          child: TvOverscanScaffold(
+        return PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) _exit();
+          },
+          child: Focus(
+            canRequestFocus: false,
+            skipTraversal: true,
+            onKeyEvent: _handleKeyEvent,
+            child: TvOverscanScaffold(
             body: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -431,6 +436,7 @@ class _TvAudioPlayerScreenState extends State<TvAudioPlayerScreen> {
               ],
             ),
           ),
+        ),
         );
       },
     );

@@ -55,6 +55,12 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
   bool _refreshing = false;
   FfiSyncStatus? _loadedSyncStatus;
   String? _infoNotice;
+  bool _lockOnBackArmed = false;
+  bool _lockArmDebounce = false;
+  Timer? _lockArmResetTimer;
+  Timer? _lockArmDebounceTimer;
+  Timer? _backDedupeTimer;
+  bool _backDedupeActive = false;
 
   FfiSyncStatus? get _effectiveSyncStatus =>
       widget.syncStatus ?? _loadedSyncStatus;
@@ -69,8 +75,18 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
 
   @override
   void dispose() {
+    _lockArmResetTimer?.cancel();
+    _lockArmDebounceTimer?.cancel();
+    _backDedupeTimer?.cancel();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _disarmBackLock() {
+    _lockArmResetTimer?.cancel();
+    _lockArmDebounceTimer?.cancel();
+    _lockOnBackArmed = false;
+    _lockArmDebounce = false;
   }
 
   Future<void> _loadSyncStatus() async {
@@ -119,6 +135,7 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
   };
 
   void _openItem(BrowserItem item) {
+    _disarmBackLock();
     widget.app.autoLock.recordActivity();
     if (item.isFolder) {
       widget.browser.navigateTo(item.path);
@@ -141,19 +158,56 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
   }
 
   void _handleBack() {
+    if (_backDedupeActive) return;
+    _backDedupeActive = true;
+    _backDedupeTimer?.cancel();
+    _backDedupeTimer = Timer(const Duration(milliseconds: 80), () {
+      _backDedupeActive = false;
+    });
+
     if (_section != _TvNavSection.files ||
         widget.browser.searchQuery.isNotEmpty ||
         widget.browser.activeTags.isNotEmpty) {
+      _disarmBackLock();
       _searchCtrl.clear();
       widget.browser.clearFilters();
       setState(() => _section = _TvNavSection.files);
       return;
     }
     if (widget.browser.currentFolder.isNotEmpty) {
+      _disarmBackLock();
       widget.browser.goUp();
       return;
     }
-    widget.onLock();
+    // Require a deliberate second Back press at the vault root so exiting a
+    // video or accidentally double-tapping Back never locks you out.
+    if (_lockOnBackArmed) {
+      if (_lockArmDebounce) return;
+      _disarmBackLock();
+      widget.onLock();
+      return;
+    }
+    _lockOnBackArmed = true;
+    _lockArmDebounce = true;
+    _lockArmDebounceTimer?.cancel();
+    _lockArmDebounceTimer = Timer(const Duration(milliseconds: 350), () {
+      _lockArmDebounce = false;
+    });
+    _lockArmResetTimer?.cancel();
+    _lockArmResetTimer = Timer(const Duration(milliseconds: 2500), () {
+      if (!mounted) return;
+      setState(() {
+        _lockOnBackArmed = false;
+        if (_infoNotice ==
+            'Press Back again to lock vault (or select Lock in the sidebar).') {
+          _infoNotice = null;
+        }
+      });
+    });
+    setState(() {
+      _infoNotice =
+          'Press Back again to lock vault (or select Lock in the sidebar).';
+    });
   }
 
   bool _hasSyncIssues(FfiSyncStatus? s) {
@@ -179,17 +233,22 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
         final crumbs = breadcrumbsOf(browser.currentFolder);
         final sync = _effectiveSyncStatus;
 
-        return Focus(
-          canRequestFocus: false,
-          skipTraversal: true,
-          onKeyEvent: (_, event) {
-            if (event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
-              _handleBack();
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
+        return PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) _handleBack();
           },
-          child: TvOverscanScaffold(
+          child: Focus(
+            canRequestFocus: false,
+            skipTraversal: true,
+            onKeyEvent: (_, event) {
+              if (event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
+                _handleBack();
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
+            },
+            child: TvOverscanScaffold(
             body: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -267,6 +326,7 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
               ],
             ),
           ),
+        ),
         );
       },
     );
