@@ -16,7 +16,13 @@ die() { echo "release: $*" >&2; exit 1; }
 say() { echo "release: $*"; }
 
 current_version() {
-  sed -n 's/^version = "\(.*\)"$/\1/p' crates/pyxis-core/Cargo.toml | head -1
+  awk '
+    /^\[workspace\.package\]/ { in_pkg = 1; next }
+    /^\[/ { in_pkg = 0 }
+    in_pkg && /^version = "/ {
+      sub(/^version = "/, ""); sub(/".*/, ""); print; exit
+    }
+  ' Cargo.toml
 }
 
 # Release tags that exist on GitHub, newest version first.
@@ -61,8 +67,14 @@ cmd_bump() {
   [ -z "$(git status --porcelain --untracked-files=no)" ] ||
     die "commit or stash your changes first"
 
+  awk -v old="$old" -v new="$new" '
+    /^\[workspace\.package\]/ { in_pkg = 1 }
+    /^\[/ && !/^\[workspace\.package\]/ { in_pkg = 0 }
+    in_pkg && $0 == "version = \"" old "\"" { $0 = "version = \"" new "\"" }
+    { print }
+  ' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
   for toml in crates/pyxis-*/Cargo.toml pyxis-sysd/Cargo.toml; do
-    sed -i "s/^version = \"$old\"/version = \"$new\"/; s/pyxis-core = { version = \"$old\"/pyxis-core = { version = \"$new\"/" "$toml"
+    sed -i "s/^version = \"$old\"/version = \"$new\"/; s/\(pyxis-[a-z]* = { version = \)\"$old\"/\1\"$new\"/" "$toml"
   done
   local build
   build="$(sed -n 's/^version: *[^+]*+\([0-9]*\).*/\1/p' app/pubspec.yaml)"
