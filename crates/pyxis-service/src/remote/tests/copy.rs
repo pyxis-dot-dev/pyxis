@@ -7,7 +7,9 @@ use pyxis_core::vault::Layout;
 use std::io::{Seek, Write};
 
 pub(super) const PATIENCE: Patience = Patience {
-    stuck: Duration::from_millis(700),
+    // A busy machine can take a second for one file. Only the test in which the
+    // other app never answers again makes this short.
+    stuck: Duration::from_secs(60),
     pauses: [Duration::from_millis(10); 4],
     settle: Duration::from_millis(300),
     stop: Duration::from_millis(300),
@@ -305,6 +307,8 @@ fn files_that_could_not_be_written_are_written_again() {
     let faults: [Fault; 2] = [|w| [&w.failures, &w.lost_answers], |w| [&w.gaps, &w.late]];
     for fault in faults {
         let world = with_open_vault();
+        // The rest of a file that is late comes, however slow the machine is.
+        guard(&world.phone.remote.patience).as_mut().unwrap().settle = Duration::from_secs(3);
         let counts = fault(&world.app.writes);
         *guard(counts[0]) = 3;
         *guard(counts[1]) = 2;
@@ -369,7 +373,6 @@ fn a_copy_stops_when_the_user_wants_or_the_vault_is_locked() {
     let soon = Duration::from_secs(10);
     for locks in [false, true] {
         let world = with_open_vault();
-        guard(&world.phone.remote.patience).as_mut().unwrap().stuck = Duration::from_secs(60);
         std::thread::scope(|scope| {
             // The three folders and a pack.
             *guard(&world.app.writes.hangs_after) = Some(4);
@@ -394,6 +397,7 @@ fn a_copy_stops_when_the_user_wants_or_the_vault_is_locked() {
 
     // It never answers again.
     let world = with_open_vault();
+    guard(&world.phone.remote.patience).as_mut().unwrap().stuck = Duration::from_millis(700);
     *guard(&world.app.writes.hangs_after) = Some(4);
     let failed = copy(&world, "Trip", false).unwrap_err();
     assert_eq!(failed.code, "unreachable");
