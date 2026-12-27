@@ -6,7 +6,7 @@
 - `app/`: Flutter desktop, Android, and pyxisOS kiosk UI (kiosk builds use `--dart-define=PYXIS_OS=true`).
 - `pyxis-sysd/`: Privileged Rust system daemon for pyxisOS (`/run/pyxis/sysd.sock`).
 - `systemd/`, `mkosi/`: pyxisOS service/mount units, initrd hooks, and immutable image definitions.
-- `scripts/`, `semgrep/`, `.semgrep/`, `.githooks/`: Build scripts, QEMU verification gate, Semgrep rules, and pre-commit hook (`git config core.hooksPath .githooks`).
+- `scripts/`, `semgrep/`, `.githooks/`: Build scripts, QEMU verification gate, Semgrep rules, and pre-commit hook (`git config core.hooksPath .githooks`).
 
 See `CONTRIBUTING.md` (Vault/app workflow & CI) and `pyxisOS/BUILDING.md` (image build, QEMU gate table, troubleshooting) for details.
 
@@ -69,7 +69,7 @@ Checks by changed area:
 | Changed area | Required checks |
 | :--- | :--- |
 | Any Rust (`crates/`, `pyxis-sysd/`) | `cargo fmt --all -- --check`, `scripts/check-network-code.py` (if a dependency or socket code changed), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
-| Vault / crypto / FFI (`crates/`) | `cargo test -p pyxis-core --lib laws::`, `cargo test -p pyxis-service --lib laws::`, `semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off` (plus `cargo test -p pyxis-core --test format_doc` if format changed; Android cross-check in `./test.sh` if `pyxis-core`/`pyxis-ffi` changed) |
+| Vault / crypto / FFI (`crates/`) | `cargo test -p pyxis-core --lib laws::`, `cargo test -p pyxis-service --lib laws::`, `semgrep scan --config semgrep/crypto.yml --severity ERROR --error --metrics off` (plus `cargo test -p pyxis-core --test format_doc` if format changed; Android cross-check in `./test.sh` if `pyxis-core`/`pyxis-ffi` changed) |
 | Flutter UI (`app/`) | `cargo build -p pyxis-ffi && (cd app && flutter analyze && flutter test)` (or `./test.sh --quick` for Rust + crypto Semgrep + Flutter together). If `crates/pyxis-ffi` API changed, regenerate bindings per `app/flutter_rust_bridge.yaml`, and give a new call its label in `crates/pyxis-ffi/src/api/calls.rs` (Vault Law 20). |
 | pyxisOS (`pyxis-sysd/`, `systemd/`, `mkosi/`) | `scripts/semgrep-pyxis-os.sh` (explicit file list; Semgrep skips untracked files when given directories), image build, and QEMU gate below |
 | Semgrep rules or hooks (`semgrep/`, `.githooks/`) | `scripts/semgrep-pyxis-os.sh`, `semgrep/tests/run.sh`, `scripts/check-gates-selftest.sh` |
@@ -95,14 +95,14 @@ A passing unit test is not proof: an OS fix counts only when the gate passes on 
 
 ### How much of the QEMU gate to run, and when
 
-- **Only when the change can alter the booted OS:** `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, or the kiosk-only code in the table above. Other `crates/` and `app/` changes (vault, archives, ordinary UI) need the checks in the table above and CI, not an image rebuild or gate: the gate tests boot and sandbox behaviour, not app features.
+- **Only when the change can alter the booted OS:** `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py` (`scripts/verify_qemu/`), or the kiosk-only code in the table above. Other `crates/` and `app/` changes (vault, archives, ordinary UI) need the checks in the table above and CI, not an image rebuild or gate: the gate tests boot and sandbox behaviour, not app features.
 - **While iterating:** run only the group or test your change touches: `--tests quick` (one boot, no USB/network), `--tests probe` (main probe boot: swap, scratch, nft, coredump, stack, panic, toram, phrase, fs, vault, hotkey, verity), `--tests boot` (dm-verity tamper, Secure Boot, low memory), or a single test such as `--tests phrase`. See `pyxisOS/BUILDING.md` for the full test list.
 - **Once per push or merge, not per commit:** run `--tests commit` (everything except the Secure Boot boots, ~6 min) once, on an image built from the commit you push. Commits in between need no gate of their own. Add `secureboot` (`--tests commit,secureboot`, the same as `--tests all`) when the push touches the boot chain: the UKI, its signing or PCR signing, shim/MOK, the kernel command line, the ESP layout, `scripts/build-image.sh`, or the Secure Boot test itself. The `commit` group must keep the swap, core-dump, nftables, and dm-verity tamper tests (`LAW-07.3`). If it fails, fix it in a new commit and gate again.
 - **Batch before you gate:** stack several findings (and any delegate results ready to merge) into one tree, then build once and gate once. Do not rebuild and re-gate per finding. If a batched gate fails, the failing check's finding ID tells you which change broke it; fix that in the batch and gate again.
-- **No rebuild needed** when only `scripts/verify-qemu.py`, `.github/`, `test.sh`, docs, or `*.md` changed since the last image build: re-run the gate on that image (or skip the QEMU gate if only CI/docs changed).
+- **No rebuild needed** when only `scripts/verify-qemu.py` (`scripts/verify_qemu/`), `.github/`, `test.sh`, docs, or `*.md` changed since the last image build: re-run the gate on that image (or skip the QEMU gate if only CI/docs changed).
 - **A flaky check is a bug.** Fix the check's timing or setup; never loosen what it asserts, and do not re-run until it happens to pass.
 
-**What CI covers (`.github/workflows/pyxisos-gate.yml`):** it builds the real image, signs it with throwaway keys, and runs `--tests commit,secureboot` with KVM. It runs on PRs that touch `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, `scripts/make-stick.sh` or `app/lib/**/pyxis_os*.dart`, every week on `main`, and by hand on any branch (Actions → pyxisOS gate → Run workflow). A green run on the PR's last commit is the "once per push or merge" gate above; do not merge before it is green.
+**What CI covers (`.github/workflows/pyxisos-gate.yml`):** it builds the real image, signs it with throwaway keys, and runs `--tests commit,secureboot` with KVM. It runs on PRs that touch `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, `scripts/verify_qemu/`, `scripts/make-stick.sh` or `app/lib/**/pyxis_os*.dart`, every week on `main`, and by hand on any branch (Actions → pyxisOS gate → Run workflow). A green run on the PR's last commit is the "once per push or merge" gate above; do not merge before it is green.
 
 **A local gate run is still needed:**
 
@@ -167,4 +167,4 @@ This rule overrides any default your tool or harness tells you to add.
   - **Patch (`0.1.x`):** bug fixes, security fixes, or small performance/UX improvements.
   - **Minor (`0.x.0`):** new user-facing features, new CLI/UI capabilities, or notable pyxisOS milestones.
   - **Major (`1.0.0`+):** explicit stable-release milestone or breaking changes (always require explicit user approval).
-- When a bump is approved, keep all version files in sync: `crates/pyxis-{mlock,core,cli,service,ffi,disc}/Cargo.toml` (including intra-workspace `pyxis-core` version pins), `pyxis-sysd/Cargo.toml`, `Cargo.lock`, and `app/pubspec.yaml` (also increment the `+N` build number so signed Android APK upgrades install cleanly).
+- When a bump is approved, keep all version files in sync: root `Cargo.toml` (`[workspace.package] version`, inherited by all crates), `Cargo.lock`, and `app/pubspec.yaml` (also increment the `+N` build number so signed Android APK upgrades install cleanly).

@@ -15,9 +15,9 @@ paths = [
 ]
 
 [[allowlists]]
-description = "Fake QEMU UI gate test password in scripts/verify-qemu.py"
+description = "Fake QEMU UI gate test password in scripts/verify_qemu/ui_flows.py"
 paths = [
-    '''^scripts/verify-qemu\.py$''',
+    '''^scripts/verify_qemu/ui_flows\.py$''',
 ]
 regexes = [
     '''pxvuigate2026''',

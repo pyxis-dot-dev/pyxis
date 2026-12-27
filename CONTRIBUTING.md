@@ -24,7 +24,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace            # includes the laws in LAWS.md, except a part of Law 19 (Android TV)
 cargo build -p pyxis-ffi
-semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off  # crypto tripwires
+semgrep scan --config semgrep/crypto.yml --severity ERROR --error --metrics off  # crypto tripwires
 cd app && flutter analyze
 cd app && flutter test            # auto-detects ../target/debug/libpyxis_ffi.so (or set PYXIS_FFI_LIB)
 ```
@@ -47,7 +47,8 @@ PYXIS_LAWS_CASES=1000 cargo test -p pyxis-service --lib laws::
 
 The workflows live in `.github/workflows/`:
 
-- **`ci.yml`** runs on every push to `main` and every pull request (except docs-only changes):
+- **`ci.yml`** runs on every push to `main` (full suite) and every pull request (except docs-only
+  changes; PRs path-filter to the jobs affected by the changed files):
   - **Rust workspace** on **Ubuntu and Windows**: `cargo fmt` (Linux), `cargo clippy
     --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. On Ubuntu also
     `scripts/check-network-code.py`: only the Android TV app may contain network code (Vault Law 19).
@@ -63,7 +64,7 @@ The workflows live in `.github/workflows/`:
   - **Android apps:** compiles the Kotlin of the phone and TV apps and fails if either asks for a
     permission that is not listed in `scripts/check-android-app.py`. The phone app must never have
     `INTERNET`.
-  - **Semgrep crypto tripwires (Linux):** runs the custom rules in `.semgrep/crypto.yml`
+  - **Semgrep crypto tripwires (Linux):** runs the custom rules in `semgrep/crypto.yml`
     (pinned `semgrep==1.189.0`) with `--severity ERROR --error`, blocking on banned-primitive
     use, literal/reused nonces, non-`OsRng` randomness, secret bytes returned unzeroized, raw
     `String` passwords outside the FFI boundary, derived-`Debug` secret fields, non-constant-time
@@ -124,8 +125,9 @@ pushed.
 `scripts/release.sh` does the version bump and the tagging for you (`status`, `bump X.Y.Z`, `tag`);
 [docs/RELEASING.md](docs/RELEASING.md) is the one-page cheat sheet. The steps it automates:
 
-1. **Bump the version** (AGENTS.md section 8) in a PR and merge it: every crate `Cargo.toml` and
-   `pyxis-core` pin, `Cargo.lock`, and `app/pubspec.yaml` (raise the `+N` build number too).
+1. **Bump the version** (AGENTS.md section 9) in a PR and merge it: root `Cargo.toml`
+   (`[workspace.package] version`, inherited by every crate), `Cargo.lock`, and `app/pubspec.yaml`
+   (raise the `+N` build number too).
 2. **Gate pyxisOS locally** on the commit you will tag: build the image and run the full
    `scripts/verify-qemu.py` (see `pyxisOS/BUILDING.md`). This stays on the maintainer's machine,
    because it needs the Secure Boot and PCR signing keys. A green `pyxisos-gate.yml` run does not
