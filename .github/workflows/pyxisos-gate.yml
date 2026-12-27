@@ -98,7 +98,8 @@ jobs:
           packages=(
             # pyxisOS/BUILDING.md, section 1
             mkosi systemd-ukify erofs-utils openssl rustup
-            qemu-base qemu-hw-display-virtio-gpu-pci edk2-ovmf swtpm virt-firmware
+            qemu-base qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci
+            edk2-ovmf swtpm virt-firmware
             dosfstools exfatprogs e2fsprogs mtools util-linux
             # Flutter's Linux desktop build, as in ci.yml
             clang cmake ninja gtk3 mpv

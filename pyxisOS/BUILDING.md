@@ -28,7 +28,7 @@ The image is built on an x86-64 Linux host. Arch Linux is the tested host, becau
 | `openssl` | Checking that the key and certificate match, writing the DER certificate | `openssl` |
 | Rust (stable) with `cargo` | `pyxis-sysd`, the host `pyxis` CLI used by the gate | `rustup` |
 | Flutter (Linux desktop) | The UI bundle | from flutter.dev |
-| `qemu-system-x86_64` with `virtio-gpu-pci`, OVMF (`edk2-ovmf`) | The QEMU gate | `qemu-full`, or `qemu-base` and `qemu-hw-display-virtio-gpu-pci`; `edk2-ovmf` |
+| `qemu-system-x86_64` with `virtio-gpu-pci`, OVMF (`edk2-ovmf`) | The QEMU gate | `qemu-full`, or `qemu-base` with `qemu-hw-display-virtio-gpu` and `qemu-hw-display-virtio-gpu-pci` (without the first, QEMU crashes); `edk2-ovmf` |
 | `swtpm` | The phrase tests (a virtual TPM 2.0) | `swtpm` |
 | `virt-fw-vars` | Gate test 8 (Secure Boot): writes keys into OVMF variables | `virt-firmware` |
 | `dosfstools`, `exfatprogs`, `e2fsprogs`, `mtools`, `util-linux` | Test sticks for the gate, `make-stick.sh` | same names |
