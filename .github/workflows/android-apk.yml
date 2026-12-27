@@ -1,5 +1,5 @@
-# Builds a signed Flutter Android ARM64 APK on demand (Actions tab -> "Android APK" ->
-# "Run workflow"). Never runs on its own.
+# Builds a signed APK of the phone or the TV app on demand (Actions tab ->
+# "Android APK" -> "Run workflow"). Never runs on its own.
 #
 # Signing: if the four ANDROID_KEYSTORE_* secrets are set, the APK is signed
 # with that key so updates install over each other. Without them it is signed
@@ -10,6 +10,11 @@ name: Android APK
 on:
   workflow_dispatch:
     inputs:
+      app:
+        description: "Which app"
+        type: choice
+        options: [phone, tv]
+        default: phone
       play_store:
         description: "Build Play Store variant (omit all-files storage permissions)"
         type: boolean
@@ -19,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-apk-${{ github.ref }}
+  group: android-apk-${{ inputs.app }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,6 +35,11 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      APP: ${{ inputs.app }}
+      # Many TVs have a 64-bit processor, but run 32-bit apps only.
+      PLATFORMS: ${{ inputs.app == 'tv' && 'android-arm64,android-arm' || 'android-arm64' }}
+      NAME: pyxis-${{ inputs.app == 'tv' && 'android-tv' || 'android-arm64' }}
     defaults:
       run:
         shell: bash
@@ -39,16 +49,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust (stable) with the Android target
+      - name: Install Rust (stable) with the Android targets
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
         with:
           toolchain: stable
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
 
       - name: Cache Rust build and cargo-ndk
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          shared-key: android-apk
+          shared-key: android-apk-${{ inputs.app }}
           cache-bin: "true"
 
       - name: Install cargo-ndk
@@ -72,13 +82,13 @@ jobs:
           echo "BUILD_TOOLS=$bt" >> "$GITHUB_ENV"
           echo "Using NDK $(basename "$ndk"), build-tools $(basename "$bt")"
 
-      - name: Build Flutter Android ARM64 release APK
+      - name: Build the release APK
         working-directory: app
         env:
           PYXIS_PLAY_STORE: ${{ inputs.play_store && '1' || '0' }}
         run: |
           flutter pub get
-          flutter build apk --release --flavor phone --target-platform android-arm64
+          flutter build apk --release --flavor "$APP" --target-platform "$PLATFORMS"
 
       - name: Align and sign
         env:
@@ -88,7 +98,7 @@ jobs:
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          in=app/build/app/outputs/flutter-apk/app-phone-release.apk
+          in="app/build/app/outputs/flutter-apk/app-$APP-release.apk"
           ks="$RUNNER_TEMP/release.jks"
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > "$ks"
@@ -102,18 +112,18 @@ jobs:
           "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$in" "$RUNNER_TEMP/aligned.apk"
           "$BUILD_TOOLS/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" \
             --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
-            --out out/pyxis-android-arm64.apk "$RUNNER_TEMP/aligned.apk"
-          "$BUILD_TOOLS/apksigner" verify --print-certs out/pyxis-android-arm64.apk
+            --out "out/$NAME.apk" "$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "out/$NAME.apk"
           rm -f "$ks"
-          sha256sum out/pyxis-android-arm64.apk
+          sha256sum "out/$NAME.apk"
 
       - name: Check the permissions (the phone app stays offline)
-        run: scripts/check-android-app.py phone out/pyxis-android-arm64.apk
+        run: scripts/check-android-app.py "$APP" "out/$NAME.apk"
 
       - name: Upload the APK (kept 7 days)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: pyxis-android-arm64
-          path: out/pyxis-android-arm64.apk
+          name: ${{ env.NAME }}
+          path: out/${{ env.NAME }}.apk
           retention-days: 7
           if-no-files-found: error
