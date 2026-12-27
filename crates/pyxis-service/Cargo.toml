@@ -26,7 +26,7 @@ sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto"] }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "aes256"] }
 rars = { version = "0.13", default-features = false, features = ["write", "encryption"] }
-hayro = "0.9"
+hayro = "0.10"
 # Direct remote vault backends (SFTP, WebDAV HTTPS, S3-compatible), compiled
 # ONLY when `--features remote-direct` is enabled (Android TV flavor). Never
 # compiled into default desktop, CLI, offline phone (`dev.pyxis.app`), or pyxisOS.
