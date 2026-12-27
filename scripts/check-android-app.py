@@ -7,8 +7,9 @@
 The phone app must stay offline; only the TV app may use the network. The
 manifests in the source tree can't prove that: a plugin adds its permissions
 when Gradle merges them. So this reads the result, and refuses any permission
-that is not listed here. For an APK it also looks for network code in the Rust
-library, and needs aapt2 (from $BUILD_TOOLS, $ANDROID_HOME or PATH).
+that is not listed here. For an APK it also checks for which processors it has
+libraries, and looks for network code in ours. That needs aapt2 (from
+$BUILD_TOOLS, $ANDROID_HOME or PATH).
 """
 
 import os
@@ -84,15 +85,14 @@ def read_apk(path: Path) -> tuple[str, set[str]]:
 def check_libraries(path: Path, app: dict) -> list[str]:
     problems = []
     with zipfile.ZipFile(path) as apk:
-        libs = {
-            name.split("/")[1]: apk.read(name)
-            for name in apk.namelist()
-            if re.fullmatch(r"lib/[^/]+/libpyxis_ffi\.so", name)
-        }
-    if set(libs) != app["abis"]:
-        problems.append(
-            f"libpyxis_ffi.so is there for {sorted(libs)}, expected {sorted(app['abis'])}"
-        )
+        names = [name for name in apk.namelist() if re.fullmatch(r"lib/[^/]+/.+", name)]
+        ours = [name for name in names if name.endswith("/libpyxis_ffi.so")]
+        libs = {name.split("/")[1]: apk.read(name) for name in ours}
+    # Android installs the app where it finds any library for the device.
+    everything = {name.split("/")[1] for name in names}
+    for what, abis in (("libpyxis_ffi.so", set(libs)), ("a library", everything)):
+        if abis != app["abis"]:
+            problems.append(f"{what} is there for {sorted(abis)}, expected {sorted(app['abis'])}")
     for abi, data in sorted(libs.items()):
         found = [c.decode() for c in NETWORK_CRATES if c in data]
         if found and not app["network"]:

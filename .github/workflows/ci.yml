@@ -1,7 +1,7 @@
 # Continuous integration: formatting, lints, Rust workspace tests (including
-# LAWS.md proptests), Flutter analyze & tests (with live FFI + libmpv), and
-# the Android phone and TV apps (Rust cross-compilation, the TV network code,
-# Kotlin and permissions).
+# LAWS.md proptests), Flutter analyze & tests on Linux (with live FFI + libmpv)
+# and Windows (with live FFI), and the Android phone and TV apps (Rust
+# cross-compilation, the TV network code, Kotlin and permissions).
 
 name: CI
 
@@ -136,6 +136,59 @@ jobs:
       - name: flutter build linux (debug smoke check)
         working-directory: app
         run: flutter build linux --debug
+
+  # `flutter analyze` gives the same result on every system, so only the Linux
+  # job runs it.
+  flutter-windows:
+    name: Flutter + Live FFI (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
+        with:
+          toolchain: stable
+
+      - name: Cache the Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+
+      - name: Build pyxis-ffi shared library
+        run: cargo build -p pyxis-ffi
+
+      - name: Ensure unzip is available
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install -y --no-progress unzip
+            echo 'C:\ProgramData\chocolatey\bin' >> "$GITHUB_PATH"
+          fi
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2.23.0
+        with:
+          channel: stable
+          cache: true
+
+      - name: flutter pub get
+        working-directory: app
+        run: flutter pub get
+
+      - name: flutter test (including live FFI tests)
+        working-directory: app
+        env:
+          PYXIS_FFI_LIB: ${{ github.workspace }}\target\debug\pyxis_ffi.dll
+        run: flutter test
+
+      - name: flutter build windows (debug smoke check)
+        working-directory: app
+        run: flutter build windows --debug
 
   android:
     name: Android Rust FFI check
