@@ -355,6 +355,7 @@ void main() {
       expect(videoCtrl, contains("'ytdl': 'no'"));
       expect(videoCtrl, contains("'load-scripts': 'no'"));
       expect(videoCtrl, contains("'load-unsafe-playlists': 'no'"));
+      expect(videoCtrl, contains("'access-references': 'no'"));
       expect(videoCtrl, contains("'sub-auto': 'no'"));
       expect(videoCtrl, contains("'audio-file-auto': 'no'"));
       expect(videoCtrl, contains("'demuxer-lavf-o': 'protocol_whitelist=[http,tcp]'"));
@@ -387,6 +388,9 @@ void main() {
       expect(audioCtrl, contains('await player.pause()'));
       expect(audioCtrl, contains('await player.add(Media(uri))'));
       expect(audioCtrl, contains('await player.jump(0)'));
+      expect(audioCtrl, contains("'load-unsafe-playlists': 'no'"));
+      expect(audioCtrl, contains("'access-references': 'no'"));
+      expect(audioCtrl, contains("'demuxer-lavf-o': 'protocol_whitelist=[http,tcp]'"));
       expect(audioCtrl.contains('.open(Media('), isFalse);
     });
 

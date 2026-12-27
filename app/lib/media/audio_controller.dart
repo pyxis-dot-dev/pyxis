@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:pyxis/bridge/api.dart';
 import 'package:pyxis/media/libmpv_library.dart';
+import 'package:pyxis/media/media_problem.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
@@ -186,6 +187,7 @@ class PyxisAudioController extends ChangeNotifier {
         if (_disposed || err.isEmpty) return;
         _errorMessage = err;
         notifyListeners();
+        unawaited(_explainError());
       }),
     );
     _subs.add(
@@ -218,6 +220,7 @@ class PyxisAudioController extends ChangeNotifier {
           'ytdl': 'no',
           'load-scripts': 'no',
           'load-unsafe-playlists': 'no',
+          'access-references': 'no',
           'sub-auto': 'no',
           'audio-file-auto': 'no',
           'demuxer-lavf-o': 'protocol_whitelist=[http,tcp]',
@@ -296,6 +299,21 @@ class PyxisAudioController extends ChangeNotifier {
       return null;
     }
     return '$baseUrl/$entryId';
+  }
+
+  /// Replaces what libmpv said by the reason Rust noted, if there is one.
+  Future<void> _explainError() async {
+    final (h, id, gen) = (handle, currentTrack?.id, _opGen);
+    if (h == null || id == null) return;
+    final String? problem;
+    try {
+      problem = await h.videoProblem(id: id);
+    } on FfiError {
+      return; // Locked in the meantime.
+    }
+    if (problem == null || _disposed || gen != _opGen) return;
+    _errorMessage = describeMediaProblem(problem, kind: 'audio file');
+    notifyListeners();
   }
 
   /// Plays the track at [index] in the current queue.
