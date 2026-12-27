@@ -19,6 +19,8 @@ enum App {
     /// A file that is shorter than the app said.
     CutsOff,
     Refuses,
+    /// After 150 ms.
+    RefusesLate,
     /// Never answers.
     Hangs,
 }
@@ -81,6 +83,10 @@ impl Server {
                 Ok(File::open(short).unwrap())
             }
             App::Refuses => Err("no".into()),
+            App::RefusesLate => {
+                std::thread::sleep(Duration::from_millis(150));
+                Err("no".into())
+            }
             App::Hangs => loop {
                 std::thread::park();
             },
@@ -96,13 +102,16 @@ impl Server {
     }
 
     fn fetcher_with(self: &Arc<Self>, patience: Duration) -> Fetcher {
-        let server = self.clone();
-        let cache = PageCache::open(self.dir.path().join("cache"), PAGE, 1 << 30).unwrap();
-        let limits = Limits {
+        self.fetcher_limited(Limits {
             patience,
             pause: Duration::from_millis(300),
             ..Limits::default()
-        };
+        })
+    }
+
+    fn fetcher_limited(self: &Arc<Self>, limits: Limits) -> Fetcher {
+        let server = self.clone();
+        let cache = PageCache::open(self.dir.path().join("cache"), PAGE, 1 << 30).unwrap();
         let fetcher = Fetcher::new(Arc::new(move |uri| server.open(uri)), PAGE, cache, limits);
         fetcher.set_packs(
             (1..=6u8)
@@ -177,6 +186,30 @@ fn what_was_fetched_is_there_the_next_time() {
     fetcher.forget_all();
     assert_eq!(fetcher.cached_bytes(), 0);
     check(&fetcher, page(2, 7));
+}
+
+/// The read that gives up on a dead connection takes it down with it. Else the
+/// next read would wait for the same one, and fail as well.
+#[test]
+fn a_read_works_again_as_soon_as_the_server_does() {
+    let server = Server::new();
+    let fetcher = server.fetcher_limited(Limits {
+        patience: Duration::from_millis(400),
+        threads: 1,
+        ..Limits::default()
+    });
+    // The only thread is busy with this for 300 ms.
+    *guard(&server.first) = (App::RefusesLate, 2);
+    *guard(&server.app) = App::Hangs;
+    std::thread::scope(|scope| {
+        scope.spawn(|| check_unreachable(&fetcher, page(1, 0)));
+        while server.opened() == 0 {
+            std::thread::yield_now();
+        }
+        check_unreachable(&fetcher, page(2, 0));
+        *guard(&server.app) = App::Works;
+        check(&fetcher, page(2, 0));
+    });
 }
 
 #[cfg(unix)]

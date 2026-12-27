@@ -29,97 +29,19 @@ class StartScreen extends StatefulWidget {
 }
 
 class _StartScreenState extends State<StartScreen> {
-  final TextEditingController _newNameCtrl = TextEditingController();
-  String _mobilePlace = 'default';
-
-  @override
-  void dispose() {
-    _newNameCtrl.dispose();
-    super.dispose();
-  }
-
   Future<void> _showCreateMobileVaultDialog() async {
-    _newNameCtrl.clear();
-    final platform = widget.controller.platformInfo;
-    _mobilePlace = platform.vaultsAnywhere ? 'default' : 'app';
-    final confirmed = await showDialog<bool>(
+    final chosen = await showDialog<({String name, String place})>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('New vault'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: _newNameCtrl,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: 'Vault name',
-                  hintText: 'Photos',
-                ),
-                onSubmitted: (_) => Navigator.of(ctx).pop(true),
-              ),
-              if (platform.vaultsAnywhere) ...[
-                const SizedBox(height: 14),
-                DropdownButtonFormField<String>(
-                  initialValue: _mobilePlace,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Where to keep it',
-                  ),
-                  items: const [
-                    DropdownMenuItem(
-                      value: 'default',
-                      child: Text(
-                        'Documents/Pyxis (default)',
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    DropdownMenuItem(
-                      value: 'pick',
-                      child: Text(
-                        'Choose folder…',
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    DropdownMenuItem(
-                      value: 'app',
-                      child: Text(
-                        'Inside Pyxis (app storage)',
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) setDialogState(() => _mobilePlace = v);
-                  },
-                ),
-              ],
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('Continue'),
-            ),
-          ],
-        ),
+      builder: (_) => _NewMobileVaultDialog(
+        vaultsAnywhere: widget.controller.platformInfo.vaultsAnywhere,
       ),
     );
-    if (confirmed == true) {
-      final name = _newNameCtrl.text.trim();
-      if (name.isNotEmpty) {
-        await widget.controller.mobileChooseVault(
-          name: name,
-          create: true,
-          place: _mobilePlace,
-        );
-      }
+    if (chosen != null && chosen.name.isNotEmpty) {
+      await widget.controller.mobileChooseVault(
+        name: chosen.name,
+        create: true,
+        place: chosen.place,
+      );
     }
   }
 
@@ -401,6 +323,101 @@ class _StartScreenState extends State<StartScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Asks for the name and place of a new vault on Android.
+///
+/// It owns its text controller: the create screen replaces the start screen
+/// while this dialog still fades out, so the start screen can't.
+class _NewMobileVaultDialog extends StatefulWidget {
+  const _NewMobileVaultDialog({required this.vaultsAnywhere});
+
+  final bool vaultsAnywhere;
+
+  @override
+  State<_NewMobileVaultDialog> createState() => _NewMobileVaultDialogState();
+}
+
+class _NewMobileVaultDialogState extends State<_NewMobileVaultDialog> {
+  final TextEditingController _nameCtrl = TextEditingController();
+  late String _place = widget.vaultsAnywhere ? 'default' : 'app';
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() =>
+      Navigator.of(context).pop((name: _nameCtrl.text.trim(), place: _place));
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('New vault'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _nameCtrl,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: 'Vault name',
+              hintText: 'Photos',
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+          if (widget.vaultsAnywhere) ...[
+            const SizedBox(height: 14),
+            DropdownButtonFormField<String>(
+              initialValue: _place,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                labelText: 'Where to keep it',
+              ),
+              items: const [
+                DropdownMenuItem(
+                  value: 'default',
+                  child: Text(
+                    'Documents/Pyxis (default)',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                DropdownMenuItem(
+                  value: 'pick',
+                  child: Text(
+                    'Choose folder…',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                DropdownMenuItem(
+                  value: 'app',
+                  child: Text(
+                    'Inside Pyxis (app storage)',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+              onChanged: (v) {
+                if (v != null) setState(() => _place = v);
+              },
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: const Text('Continue'),
+        ),
+      ],
     );
   }
 }

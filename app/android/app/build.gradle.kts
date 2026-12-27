@@ -20,6 +20,10 @@ val isPlayStoreBuild: Boolean =
     (project.findProperty("pyxisPlayStore")?.toString() == "true") ||
         (System.getenv("PYXIS_PLAY_STORE") == "1")
 
+// Adds x86_64 to the debug build of the phone app, for the Android emulator
+// (.github/workflows/android-emulator.yml). Every other build refuses it.
+val isEmulatorBuild: Boolean = System.getenv("PYXIS_ANDROID_EMULATOR") == "1"
+
 android {
     namespace = "dev.pyxis.app"
     compileSdk = 36
@@ -38,6 +42,9 @@ android {
         versionName = flutter.versionName
         manifestPlaceholders["pyxisLegacyExternalStorage"] = (!isPlayStoreBuild).toString()
         ndk {
+            // Flutter's plugin has put all its ABIs in here by now. With them
+            // the app would install on devices that it has no Rust library for.
+            abiFilters.clear()
             abiFilters += listOf("arm64-v8a")
         }
     }
@@ -84,6 +91,11 @@ android {
             if (!isPlayStoreBuild) {
                 // Include sideload all-files permissions in non-Play-Store builds.
             }
+            if (isEmulatorBuild) {
+                ndk {
+                    abiFilters += listOf("x86_64")
+                }
+            }
         }
         release {
             // Use persistent local release keystore (app/android/key.properties) when present,
@@ -122,23 +134,37 @@ flutter {
     source = "../.."
 }
 
-// Compile Rust pyxis-ffi for Android (arm64-v8a) via cargo-ndk before packaging JNI libs.
+// Compile Rust pyxis-ffi for Android via cargo-ndk before packaging JNI libs.
 // Phone and TV write into flavor-isolated jniLibs directories so phone APKs
 // (`dev.pyxis.app`) NEVER package TV's `remote-direct` networking symbols.
 val pyxisWorkspaceDir = rootProject.projectDir.parentFile.parentFile
 val phoneJniLibsDir = file("src/phone/jniLibs")
 val tvJniLibsDir = file("src/tv/jniLibs")
+// Not in src/: an x86_64 library left there would get into the next APK.
+val emulatorJniLibsDir = layout.buildDirectory.dir("pyxis-emulator/jniLibs").get().asFile
+if (isEmulatorBuild) {
+    android.sourceSets.getByName("debug").jniLibs.srcDir(emulatorJniLibsDir)
+}
 
 fun registerRustBuildTask(
     taskName: String,
     release: Boolean,
     tv: Boolean,
 ) = tasks.register<Exec>(taskName) {
+    if (isEmulatorBuild && (release || tv)) {
+        doFirst {
+            throw GradleException("PYXIS_ANDROID_EMULATOR=1 is only for debug builds of the phone app.")
+        }
+    }
     workingDir = pyxisWorkspaceDir
-    val outDir = if (tv) tvJniLibsDir else phoneJniLibsDir
+    val outDir = when {
+        isEmulatorBuild -> emulatorJniLibsDir
+        tv -> tvJniLibsDir
+        else -> phoneJniLibsDir
+    }
     val args = mutableListOf(
         "cargo", "ndk",
-        "-t", "arm64-v8a",
+        "-t", if (isEmulatorBuild) "x86_64" else "arm64-v8a",
     )
     if (tv) {
         args.add("-t")
