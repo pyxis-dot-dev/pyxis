@@ -272,12 +272,19 @@ impl State {
         }
     }
 
+    /// Since when a thread is busy with this page.
+    fn fetching_since(&self, page: PackPage) -> Option<Instant> {
+        let job = (self.threads.values().flatten()).find(|job| job.page == page);
+        job.map(|job| job.since)
+    }
+
     /// Gives up the threads for which nothing has arrived for so long. A
     /// connection can be dead without anybody saying so. Then the ones that
     /// are open and not in use probably are too, and are to be closed.
-    fn give_up_stuck(&mut self, patience: Duration) -> Vec<Handle> {
-        let is_stuck =
-            |job: &Option<Job>| (job.as_ref()).is_some_and(|job| job.since.elapsed() >= patience);
+    fn give_up_stuck(&mut self, now: Instant, patience: Duration) -> Vec<Handle> {
+        let is_stuck = |job: &Option<Job>| {
+            (job.as_ref()).is_some_and(|job| now.duration_since(job.since) >= patience)
+        };
         let stuck: Vec<Job> = (self.threads.extract_if(|_, job| is_stuck(job)))
             .filter_map(|(_, job)| job)
             .collect();
@@ -440,7 +447,8 @@ impl Shared {
                 drop(state);
                 return Ok(bytes.to_vec());
             }
-            let dead = state.give_up_stuck(self.limits.patience);
+            let now = Instant::now();
+            let dead = state.give_up_stuck(now, self.limits.patience);
             if !dead.is_empty() || state.threads.len() < self.limits.threads {
                 close_files(dead);
                 self.start_threads(&mut state);
@@ -449,11 +457,17 @@ impl Shared {
             if ticket.0.get().is_some() {
                 continue;
             }
-            // As long as others get their pages, the server is just slow.
-            let quiet_since = state.last_arrival.map_or(started, |at| at.max(started));
+            // As long as others get their pages, the server is just slow. And
+            // the thread that fetches this page gets its time: whoever leaves
+            // before it is given up leaves it to the next one who wants the
+            // page, for whom it then fails at once.
+            let quiet_since = [state.last_arrival, state.fetching_since(page)]
+                .into_iter()
+                .flatten()
+                .fold(started, Instant::max);
             if state.is_stopped()
                 || is_cancelled()
-                || quiet_since.elapsed() >= self.limits.patience
+                || now.duration_since(quiet_since) >= self.limits.patience
                 || started.elapsed() >= 4 * self.limits.patience
             {
                 return Err(SourceError::Unreachable);
