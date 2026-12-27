@@ -9,6 +9,8 @@
 
 #[cfg(feature = "remote-direct")]
 mod fetcher;
+#[cfg(all(test, feature = "remote-direct"))]
+mod laws;
 #[cfg(feature = "remote-direct")]
 mod s3;
 #[cfg(feature = "remote-direct")]
