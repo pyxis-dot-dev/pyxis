@@ -68,7 +68,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1186061725;
+  int get rustContentHash => 1411385186;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -708,6 +708,11 @@ abstract class RustLibApi extends BaseApi {
     required String newPassword,
     required bool keepRecovery,
     required bool usePendingKeyfile,
+  });
+
+  Future<String> crateApiPyxisHandleUseKeyfile({
+    required PyxisHandle that,
+    required String path,
   });
 
   Future<FfiVaultDetails> crateApiPyxisHandleVaultDetails({
@@ -5642,6 +5647,44 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<String> crateApiPyxisHandleUseKeyfile({
+    required PyxisHandle that,
+    required String path,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
+            that,
+            serializer,
+          );
+          sse_encode_String(path, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 130,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_ffi_error,
+        ),
+        constMeta: kCrateApiPyxisHandleUseKeyfileConstMeta,
+        argValues: [that, path],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiPyxisHandleUseKeyfileConstMeta =>
+      const TaskConstMeta(
+        debugName: "PyxisHandle_use_keyfile",
+        argNames: ["that", "path"],
+      );
+
+  @override
   Future<FfiVaultDetails> crateApiPyxisHandleVaultDetails({
     required PyxisHandle that,
   }) {
@@ -5656,7 +5699,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 130,
+            funcId: 131,
             port: port_,
           );
         },
@@ -5692,7 +5735,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 131,
+            funcId: 132,
             port: port_,
           );
         },
@@ -5728,7 +5771,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 132,
+            funcId: 133,
             port: port_,
           );
         },
@@ -5766,7 +5809,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 133,
+            funcId: 134,
             port: port_,
           );
         },
@@ -5804,7 +5847,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 134,
+            funcId: 135,
             port: port_,
           );
         },
@@ -5838,7 +5881,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 135,
+            funcId: 136,
             port: port_,
           );
         },
@@ -5870,7 +5913,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 136,
+            funcId: 137,
           )!;
         },
         codec: SseCodec(
@@ -5899,7 +5942,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 137,
+            funcId: 138,
           )!;
         },
         codec: SseCodec(
@@ -13959,6 +14002,11 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
     keepRecovery: keepRecovery,
     usePendingKeyfile: usePendingKeyfile,
   );
+
+  /// Takes a file of a USB drive as the keyfile, and returns the name to
+  /// show. A TV has no file picker, so the app lists the files itself.
+  Future<String> useKeyfile({required String path}) => RustLib.instance.api
+      .crateApiPyxisHandleUseKeyfile(that: this, path: path);
 
   Future<FfiVaultDetails> vaultDetails() =>
       RustLib.instance.api.crateApiPyxisHandleVaultDetails(that: this);

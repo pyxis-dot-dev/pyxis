@@ -1102,6 +1102,133 @@ void main() {
         expect(FocusManager.instance.primaryFocus, card);
       }
     });
+
+    testWidgets('Scan USB asks for access first, then finds the drive', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      var allowed = false;
+      var asked = 0;
+      final sources = TvSourcesController(
+        onAskForUsbAccess: () async {
+          asked++;
+          return allowed;
+        },
+        onRefreshUsb: () async => [
+          if (allowed)
+            const TvUsbVault(
+              volumeLabel: 'STICK',
+              vaultName: 'Holidays',
+              vaultPath: '/storage/1234-ABCD/Holidays',
+              isPackLayout: false,
+            ),
+        ],
+      );
+      addTearDown(sources.dispose);
+      await tester.pumpWidget(
+        _wrapTv(
+          TvSourcesScreen(
+            sources: sources,
+            onSelectRemote: (_) {},
+            onSelectUsb: (_) {},
+            onOpenSettings: () {},
+          ),
+        ),
+      );
+      // The look at the start of the app does not ask.
+      await sources.refreshUsb();
+      expect(asked, 0);
+
+      await tester.tap(find.text('Scan USB'));
+      await tester.pumpAndSettle();
+      expect(asked, 1);
+      expect(find.textContaining('allow Pyxis TV'), findsOneWidget);
+
+      // Back from Android's settings.
+      allowed = true;
+      sources.onResumed();
+      await tester.pumpAndSettle();
+      expect(asked, 1);
+      expect(find.textContaining('allow Pyxis TV'), findsNothing);
+      await _scrollTo(tester, 'Holidays');
+      expect(find.text('Holidays'), findsOneWidget);
+    });
+
+    testWidgets('a keyfile comes from a USB drive, for each kind of login', (
+      tester,
+    ) async {
+      for (final mode in TvCredentialMode.values) {
+        _setTvViewport(tester);
+        final backend = FakePyxisBackend(platform: 'android')
+          ..requiresKeyfile = true
+          ..activeKeyfile = 'my.key';
+        backend.directProfiles.add(_savedProfile);
+        final app = PyxisAppController(backend);
+        final sources = TvSourcesController(
+          initialRemoteProfiles: [
+            TvRemoteProfile.fromFfi(
+              _savedProfile,
+            ).copyWith(credentialMode: mode),
+          ],
+          onOpenRemoteVault: (profile, {serverSecret}) async =>
+              await app.selectDirectRemoteVault(profile.id)
+              ? app.pendingFolder
+              : null,
+          onListUsbKeyfiles: () async => const [
+            TvUsbKeyfile(
+              volumeLabel: 'STICK',
+              fileName: 'my.key',
+              filePath: '/storage/1234-ABCD/my.key',
+              sizeBytes: 64,
+            ),
+          ],
+        );
+        await tester.pumpWidget(
+          _wrapTv(
+            TvPyxisShell(key: ValueKey(mode), app: app, sources: sources),
+            app: app,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Home NAS'));
+        await tester.pumpAndSettle();
+
+        Future<void> unlock() async {
+          if (mode == TvCredentialMode.askEveryTime) {
+            await tester.enterText(
+              find.byKey(const Key('tv_unlock_server_secret_field')),
+              'server-password',
+            );
+          }
+          await tester.enterText(
+            find.byKey(const Key('tv_unlock_passphrase_field')),
+            backend.password!,
+          );
+          await tester.testTextInput.receiveAction(TextInputAction.done);
+          await tester.pumpAndSettle();
+        }
+
+        // Without a saved login, only the server can say that it needs one.
+        if (mode == TvCredentialMode.askEveryTime) {
+          expect(find.text('Select USB Keyfile'), findsNothing);
+          await unlock();
+          expect(app.screen, AppScreen.unlock);
+        }
+        await tester.ensureVisible(find.text('Select USB Keyfile'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Select USB Keyfile'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('my.key'));
+        await tester.pumpAndSettle();
+        await unlock();
+        expect(app.screen, AppScreen.vault, reason: '$mode: ${app.error}');
+
+        await tester.pumpWidget(const SizedBox());
+        sources.dispose();
+        app.dispose();
+        await backend.shutdown();
+      }
+    });
   });
 
   group('TvBrowserScreen (strictly read-only)', () {

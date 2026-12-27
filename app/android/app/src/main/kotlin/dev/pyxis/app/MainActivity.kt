@@ -88,6 +88,7 @@ class MainActivity : FlutterFragmentActivity() {
           window.decorView.keepScreenOn = call.arguments == true
           result.success(null)
         }
+        "askForUsbAccess" -> result.success(pyxisPlugin.askForFiles())
         "listUsbVaults" -> usbExecutor.execute {
           val vaults = try {
             usbStoragePlugin.listUsbVaults()

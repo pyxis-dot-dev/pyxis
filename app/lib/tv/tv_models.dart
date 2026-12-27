@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -431,6 +432,7 @@ class TvSourcesController extends ChangeNotifier {
     this.onSaveProfile,
     this.onDeleteProfile,
     this.onClearCache,
+    this.onAskForUsbAccess,
     this.onRefreshUsb,
     this.onRefreshRemoteVault,
     this.onOpenRemoteVault,
@@ -456,6 +458,9 @@ class TvSourcesController extends ChangeNotifier {
   onSaveProfile;
   final Future<void> Function(String profileId)? onDeleteProfile;
   final Future<void> Function()? onClearCache;
+
+  /// Whether USB drives can be read. If not, Android now asks for access.
+  final Future<bool> Function()? onAskForUsbAccess;
   final Future<List<TvUsbVault>> Function()? onRefreshUsb;
   final Future<void> Function(TvRemoteProfile profile)? onRefreshRemoteVault;
   final Future<FfiFolderInfo?> Function(
@@ -486,6 +491,7 @@ class TvSourcesController extends ChangeNotifier {
   TvCacheLimit _cacheLimit;
   int _cachedCiphertextBytes;
   bool _scanningUsb = false;
+  bool _askedForUsbAccess = false;
   bool _refreshingRemote = false;
   String? _notice;
   TvVaultSource? _activeSource;
@@ -574,6 +580,14 @@ class TvSourcesController extends ChangeNotifier {
 
   /// Lists candidate key files on attached USB drives (metadata only).
   Future<List<TvUsbKeyfile>> listUsbKeyfiles() async {
+    if (!await _mayReadUsb()) {
+      throw const FfiError(
+        code: 'permission-denied',
+        message: 'Pyxis TV may not read USB drives yet.',
+        hint: 'Allow it to manage all files, then try again.',
+        detail: '',
+      );
+    }
     if (onListUsbKeyfiles != null) {
       return onListUsbKeyfiles!();
     }
@@ -655,6 +669,27 @@ class TvSourcesController extends ChangeNotifier {
     _cachedCiphertextBytes = 0;
     _notice = 'Deleted cached ciphertext.';
     notifyListeners();
+  }
+
+  Future<bool> _mayReadUsb() async => await onAskForUsbAccess?.call() ?? true;
+
+  /// Looks for USB drives because the viewer wants to, so Android may ask for
+  /// access first. That takes the viewer to another screen.
+  Future<void> scanUsb() async {
+    if (_scanningUsb) return;
+    if (await _mayReadUsb()) return refreshUsb();
+    _askedForUsbAccess = true;
+    _notice =
+        'To find vaults on USB drives, allow Pyxis TV to manage all files, '
+        'then choose Scan USB again.';
+    notifyListeners();
+  }
+
+  /// The viewer is back in the app, maybe from being asked for access.
+  void onResumed() {
+    if (!_askedForUsbAccess) return;
+    _askedForUsbAccess = false;
+    unawaited(refreshUsb());
   }
 
   Future<void> refreshUsb() async {

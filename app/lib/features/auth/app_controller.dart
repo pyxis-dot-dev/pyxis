@@ -820,11 +820,13 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
+  Future<void> _keyfileCleared = Future.value();
+
   Future<void> _openFolderInfo(FfiFolderInfo info) async {
     pendingFolder = info;
     pendingKeyfileName = null;
     quickStatus = null;
-    unawaited(backend.clearPendingKeyfile().catchError((_) {}));
+    _keyfileCleared = backend.clearPendingKeyfile().catchError((_) {});
     if (info.kind == 'vault') {
       screen = AppScreen.unlock;
       notifyListeners();
@@ -1510,10 +1512,19 @@ class PyxisAppController extends ChangeNotifier {
 
   // ---- Keyfile 2FA & Recovery Key (Phase 3) ------------------------------
 
-  Future<String?> pickKeyfile() async {
+  Future<String?> pickKeyfile() => _chooseKeyfile(backend.pickKeyfile);
+
+  /// Takes a file of a USB drive as the keyfile (Android TV).
+  Future<String?> useKeyfile(String path) => _chooseKeyfile(() async {
+    // The one of the vault before must not be cleared after this.
+    await _keyfileCleared;
+    return backend.useKeyfile(path);
+  });
+
+  Future<String?> _chooseKeyfile(Future<String?> Function() choose) async {
     clearError();
     try {
-      final name = await backend.pickKeyfile();
+      final name = await choose();
       if (name != null) {
         pendingKeyfileName = name;
         notifyListeners();

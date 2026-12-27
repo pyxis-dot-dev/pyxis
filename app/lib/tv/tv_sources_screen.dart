@@ -98,7 +98,7 @@ class TvSourcesScreen extends StatelessWidget {
                     icon: 'refresh-cw',
                     onPressed: sources.scanningUsb
                         ? null
-                        : () => unawaited(sources.refreshUsb()),
+                        : () => unawaited(sources.scanUsb()),
                   ),
                   const SizedBox(width: 12),
                   TvActionButton(
@@ -737,7 +737,12 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
 
       final chosen = await showDialog<TvUsbKeyfile>(
         context: context,
-        builder: (_) => _TvUsbKeyPickerDialog(files: files),
+        builder: (_) => TvUsbFilePickerDialog(
+          title: 'Select SSH Key File from USB',
+          subtitle:
+              'The key is read directly in Rust and sealed into Android Keystore.',
+          files: files,
+        ),
       );
       if (!mounted || chosen == null) return;
 
@@ -1507,9 +1512,16 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
   }
 }
 
-class _TvUsbKeyPickerDialog extends StatelessWidget {
-  const _TvUsbKeyPickerDialog({required this.files});
+class TvUsbFilePickerDialog extends StatelessWidget {
+  const TvUsbFilePickerDialog({
+    super.key,
+    required this.title,
+    required this.subtitle,
+    required this.files,
+  });
 
+  final String title;
+  final String subtitle;
   final List<TvUsbKeyfile> files;
 
   @override
@@ -1530,7 +1542,7 @@ class _TvUsbKeyPickerDialog extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Select SSH Key File from USB',
+                title,
                 style: TextStyle(
                   color: p.text,
                   fontSize: 22,
@@ -1539,7 +1551,7 @@ class _TvUsbKeyPickerDialog extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               Text(
-                'The key is read directly in Rust and sealed into Android Keystore.',
+                subtitle,
                 style: TextStyle(color: p.muted, fontSize: 13),
               ),
               const SizedBox(height: 16),
