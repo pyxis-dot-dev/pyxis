@@ -120,7 +120,7 @@ manifest overlay, and Rust Cargo feature:
 | Property | Phone sideload (`dev.pyxis.app`) | Phone Play Store (`dev.pyxis.app`) | Android TV sideload (`dev.pyxis.tv`) | Android TV Play Store (`dev.pyxis.tv`)* |
 | :--- | :--- | :--- | :--- | :--- |
 | `applicationId` | `dev.pyxis.app` | `dev.pyxis.app` | `dev.pyxis.tv` | `dev.pyxis.tv` |
-| ABI (`cargo ndk` / Gradle) | `arm64-v8a` | `arm64-v8a` | `arm64-v8a` | `arm64-v8a` |
+| ABI (`cargo ndk` / Gradle) | `arm64-v8a` | `arm64-v8a` | `arm64-v8a` + `armeabi-v7a` | `arm64-v8a` + `armeabi-v7a` |
 | `INTERNET` | **Absent** | **Absent** | **Present** | **Present** |
 | `MANAGE_EXTERNAL_STORAGE` | Present | Removed | **Present** *(read-only USB vaults on Android 11+)* | **Removed** *(remote-only)* |
 | `USE_BIOMETRIC` | Present | Present | **Removed** | **Removed** |

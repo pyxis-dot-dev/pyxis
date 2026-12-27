@@ -117,7 +117,7 @@ vaults strictly inside `<app data>/vaults/<name>` and hides external-folder pick
 
 ```sh
 cd app
-PYXIS_PLAY_STORE=1 flutter build apk --release --target-platform android-arm64
+PYXIS_PLAY_STORE=1 flutter build apk --release --flavor phone --target-platform android-arm64
 ```
 
 When `PYXIS_PLAY_STORE=1` is set, `app/android/app/build.gradle.kts` sets
@@ -294,27 +294,37 @@ See [MOBILE-UI.md](MOBILE-UI.md) for the full Flutter layout and gesture referen
 - `AndroidManifest.xml` sets `android:allowBackup="false"`, `res/xml/backup_rules.xml`,
   `res/xml/data_extraction_rules.xml`, share-sheet intent filters, `USE_BIOMETRIC`, and **no**
   `INTERNET` permission;
-- `app/android/app/build.gradle.kts` invokes `cargo ndk -t arm64-v8a` automatically to build
-  `libpyxis_ffi.so` into `jniLibs/arm64-v8a/` before packaging.
+- `app/android/app/build.gradle.kts` defines two apps, `phone` (`dev.pyxis.app`, this document) and
+  `tv` (`dev.pyxis.tv`, [ANDROID-TV.md](ANDROID-TV.md)), and runs `cargo ndk` automatically to build
+  `libpyxis_ffi.so` for the chosen one before packaging.
 
 ### 3. Build and install an APK
 
 ```bash
 cd app
-flutter build apk --debug --target-platform android-arm64
-adb install -r build/app/outputs/flutter-apk/app-debug.apk
+flutter build apk --debug --flavor phone --target-platform android-arm64
+adb install -r build/app/outputs/flutter-apk/app-phone-debug.apk
 
 # Release APK (add PYXIS_PLAY_STORE=1 for Play Store build without All files access):
-flutter build apk --release --target-platform android-arm64
+flutter build apk --release --flavor phone --target-platform android-arm64
 ```
+
+Always pass `--flavor`: it picks the app to build, and it is part of the APK's file name.
 
 ### 4. What CI checks and builds
 
 - `.github/workflows/ci.yml`, job **`Android Rust FFI check`**: runs `cargo check -p pyxis-core` and
   `cargo clippy -p pyxis-ffi --lib -- -D warnings` for `aarch64-linux-android` (blocking).
+- `ci.yml`, job **`Android TV Rust (network code)`**: runs Clippy with the TV app's Cargo features on
+  Linux and for both TV ABIs, and the tests of its network clients.
+- `ci.yml`, job **`Android apps (Kotlin, permissions)`**: compiles the Kotlin of both release apps and
+  checks their merged manifests with `scripts/check-android-app.py`. A permission that is not on that
+  script's list, such as `INTERNET` in the phone app, fails the job.
 - `.github/workflows/android-apk.yml` (manual `workflow_dispatch`): builds a release ARM64 APK
   (optional `play_store` boolean), signs `pyxis-android-arm64.apk` (with `ANDROID_KEYSTORE_*`
-  secrets or a throwaway debug key), and uploads it for 7 days.
+  secrets or a throwaway debug key), and uploads it for 7 days. This workflow and `release.yml` run
+  `scripts/check-android-app.py` on the finished APK, which also checks that the phone app's library
+  contains no network code. No workflow builds a TV APK yet.
 
 ---
 
