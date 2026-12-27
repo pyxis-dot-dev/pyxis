@@ -52,6 +52,8 @@ The workflows live in `.github/workflows/`:
   - **Flutter + Live FFI (Linux):** builds `pyxis-ffi`, runs `flutter pub get`, `flutter analyze`,
     `flutter test` with `PYXIS_FFI_LIB` pointing to the live shared library, and `flutter build linux
     --debug`.
+  - **Flutter + Live FFI (Windows):** the same on Windows with `flutter build windows --debug`, without
+    `flutter analyze` (it does not depend on the system) and without libmpv in the tests.
   - **Android Rust FFI check:** verifies `pyxis-core` and `pyxis-ffi` compile and pass Clippy
     (`-D warnings`) for `aarch64-linux-android` (blocking; see [docs/ANDROID.md](docs/ANDROID.md)).
   - **Android TV Rust:** runs Clippy and the network client tests with the TV app's Cargo features
