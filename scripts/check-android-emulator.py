@@ -12,9 +12,10 @@ stops, and unlocks it again.
 
 The TV app opens a vault on an SFTP server, with the keys of a remote control
 only: it checks the server's key, saves the login, shows a picture and plays a
-video, locks, starts again, and must refuse a server with another key. The
-server is OpenSSH on this machine. That makes a system user, so this part runs
-only on GitHub Actions.
+video, locks, starts again, and must refuse a server with another key. It also
+opens a vault on a USB drive, which must not change, and must lock it when the
+drive is pulled out. The server is OpenSSH on this machine. That makes a system
+user, so this part runs only on GitHub Actions.
 
 Both check that a screenshot of the open vault is blank (FLAG_SECURE), and that
 the log has no crash, no ANR and no password. For the TV app, that its files
@@ -64,6 +65,7 @@ REMOTE_SHOT = "/data/local/tmp/pyxis-shot.raw"
 PICTURE = "tv-picture-6185.png"
 VIDEO = "tv-video-6185.mp4"
 IN_THE_FILES = "plaintext-of-the-tv-vault-6185"
+USB_VAULT = "UsbVault"
 
 # A crash in Java or Kotlin, in native code, an ANR, or an error in Dart.
 CRASH = re.compile(
@@ -363,7 +365,8 @@ class Remote(Emulator):
 
     def enter(self, label: str, text: str, *arrows: str) -> None:
         """Types into the text field with this label, then leaves it as the
-        viewer does, with Back. It must not close the page."""
+        viewer does: Back closes the keyboard on the screen, and if that was
+        not all, Back once more. It must not close the page."""
         self.choose(label, *arrows)
 
         def field(nodes: list[Node]) -> Node | None:
@@ -385,8 +388,30 @@ class Remote(Emulator):
         else:
             raise Failure(f"could not type into {label!r}")
         self.press("BACK")
+        if field(self.wait_until("Back closes the keyboard", lambda nodes: True)):
+            self.press("BACK")
         self.wait_until(f"Back leaves {label!r}", lambda nodes: not field(nodes))
         self.move_to(label)
+
+    def wait_for_shell(self, what: str, pattern: str, *cmd: str) -> re.Match[str]:
+        end = time.monotonic() + 60
+        while not (found := re.search(pattern, out := self.shell(*cmd, check=False), re.M)):
+            if time.monotonic() > end:
+                raise Failure(f"{what}: not in 60 s. {' '.join(cmd)} says:\n{out}")
+            time.sleep(1)
+        return found
+
+    def plug_in_drive(self, vault: Path) -> tuple[str, str]:
+        """Android's own drive for tests, formatted like a USB drive, with the
+        vault on it. Returns the volume and the vault's folder."""
+        self.shell("sm", "set-virtual-disk", "true")
+        disk = self.wait_for_shell("the drive is there", r"^disk:\S+", "sm", "list-disks")[0]
+        self.shell("sm", "partition", disk, "public", timeout=SLOW)
+        volume = self.wait_for_shell("the drive is mounted", r"^(public:\S+) mounted (\S+)",
+                                     "sm", "list-volumes", "public")
+        folder = f"/storage/{volume[2]}/{USB_VAULT}"
+        self.adb("push", str(vault), folder, timeout=SLOW)
+        return volume[1], folder
 
     def files_with(self, text: str) -> str:
         """The files of the app that have `text` in them."""
@@ -417,28 +442,31 @@ class Server:
     HOST, PORT, USER = "10.0.2.2", 2222, "pyxis-tv-test"
     ROOT = "/srv/pyxis-tv-test"
 
-    def __init__(self, cli: Path):
+    def __init__(self, cli: Path, folder: Path):
+        """Makes the vaults in this folder: one for the server, and one with a
+        single large file, `on_usb`."""
         if os.environ.get("GITHUB_ACTIONS") != "true":
             raise Failure("this makes a system user and an SSH server: only on GitHub Actions")
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            (folder / PICTURE).write_bytes(picture())
-            self.run("ffmpeg", "-loglevel", "error",
-                     "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24",
-                     "-f", "lavfi", "-i", "sine=frequency=440",
-                     "-t", "60", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
-                     "-metadata", f"comment={IN_THE_FILES}", "-movflags", "+faststart",
-                     str(folder / VIDEO))
-            for file in (PICTURE, VIDEO):
-                if IN_THE_FILES.encode() not in (folder / file).read_bytes():
-                    raise Failure(f"{file} has no text to look for, so it proves nothing")
-            vault = folder / "vault"
-            pyxis = (str(cli), "--password-stdin")
-            self.run(*pyxis, "create", "--synced", str(vault), stdin=PASSWORD)
-            for file in (PICTURE, VIDEO):
-                self.run(*pyxis, "add", str(vault), str(folder / file), stdin=PASSWORD)
-            self.root("mkdir", "-p", f"{self.ROOT}/files", "/run/sshd")
-            self.root("cp", "-r", "--no-preserve=all", str(vault), f"{self.ROOT}/files/vault")
+        (folder / PICTURE).write_bytes(picture())
+        self.run("ffmpeg", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24",
+                 "-f", "lavfi", "-i", "sine=frequency=440",
+                 "-t", "60", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                 "-metadata", f"comment={IN_THE_FILES}", "-movflags", "+faststart",
+                 str(folder / VIDEO))
+        for file in (PICTURE, VIDEO):
+            if IN_THE_FILES.encode() not in (folder / file).read_bytes():
+                raise Failure(f"{file} has no text to look for, so it proves nothing")
+        vault = folder / "vault"
+        pyxis = (str(cli), "--password-stdin")
+        self.run(*pyxis, "create", "--synced", str(vault), stdin=PASSWORD)
+        for file in (PICTURE, VIDEO):
+            self.run(*pyxis, "add", str(vault), str(folder / file), stdin=PASSWORD)
+        self.on_usb = folder / USB_VAULT
+        self.run(*pyxis, "create", "--pages", "8", str(self.on_usb), stdin=PASSWORD)
+        self.run(*pyxis, "add", str(self.on_usb), str(folder / PICTURE), stdin=PASSWORD)
+        self.root("mkdir", "-p", f"{self.ROOT}/files", "/run/sshd")
+        self.root("cp", "-r", "--no-preserve=all", str(vault), f"{self.ROOT}/files/vault")
         self.root("chmod", "-R", "a+rX", self.ROOT)
         self.root("useradd", "--no-create-home", "--shell", "/usr/sbin/nologin", self.USER)
         self.root("chpasswd", stdin=f"{self.USER}:{SERVER_PASSWORD}")
@@ -633,6 +661,29 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
     emu.wait_for(rf"{card}\n.*", tappable=True)
     emu.check_same_process(pid)
 
+    step("Open a vault on a USB drive, once Android allows it")
+    volume, folder = emu.plug_in_drive(server.on_usb)
+    state = ("find", folder, "-type", "f", "-exec", "sha256sum", "{}", "+")
+    before = sorted(emu.shell(*state).splitlines())
+    emu.choose("Scan USB$", "UP", "LEFT")
+    emu.wait_for_shell("Android asks for access", r"settings", "dumpsys", "activity",
+                       "activities", "|", "grep", "topResumedActivity")
+    emu.shell("appops", "set", "--uid", emu.app, "MANAGE_EXTERNAL_STORAGE", "allow")
+    emu.press("BACK")
+    emu.wait_for(rf"{USB_VAULT} USB vault on .*", tappable=True)
+    emu.choose(f"{USB_VAULT} USB vault", "DOWN", "LEFT")
+    emu.wait_for(r"Unlock(\n.*)?", SLOW, tappable=True)
+    unlock_on_tv(PASSWORD, "DOWN")
+    emu.wait_for(in_the_vault, SLOW, tappable=True)
+    after = sorted(emu.shell(*state).splitlines())
+    if len(before) < 2 or after != before:
+        raise Failure(f"the vault on the drive changed: {before}, then {after}")
+
+    step("Pull the drive out")
+    emu.shell("sm", "unmount", volume, timeout=SLOW)
+    emu.wait_for(".*USB drive removed.*", without=in_the_vault)
+    emu.check_same_process(pid)
+
     step("Check that nothing readable is left on the TV")
     if not emu.files_with(server.HOST):
         raise Failure("the saved server is not in the app's files, so a search proves nothing")
@@ -685,11 +736,15 @@ def run(app: str, apk: Path, cli: Path | None, serial: str, logs: Path) -> None:
     if not apk.is_file():
         raise Failure(f"{apk} is not there")
     if app == "tv":
-        emu, server = Remote(serial, logs, TV), Server(cli)
-        use_app = lambda: use_tv_app(emu, apk, server)
-    else:
-        emu = Emulator(serial, logs, PHONE)
-        use_app = lambda: use_phone_app(emu, apk)
+        emu = Remote(serial, logs, TV)
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Server(cli, Path(tmp))
+            return use_and_check(emu, logs, lambda: use_tv_app(emu, apk, server))
+    emu = Emulator(serial, logs, PHONE)
+    use_and_check(emu, logs, lambda: use_phone_app(emu, apk))
+
+
+def use_and_check(emu: Emulator, logs: Path, use_app: Callable[[], None]) -> None:
     logs.mkdir(parents=True, exist_ok=True)
     emu.adb("wait-for-device", timeout=600)
     emu.wait_for_boot()
@@ -697,7 +752,7 @@ def run(app: str, apk: Path, cli: Path | None, serial: str, logs: Path) -> None:
     path = logs / "logcat.txt"
     with path.open("wb") as out:
         logcat = subprocess.Popen(
-            ["adb", "-s", serial, "logcat", "-b", "main,system,crash,events",
+            ["adb", "-s", emu.serial, "logcat", "-b", "main,system,crash,events",
              "-v", "threadtime"],
             stdout=out, stderr=subprocess.STDOUT,
         )
