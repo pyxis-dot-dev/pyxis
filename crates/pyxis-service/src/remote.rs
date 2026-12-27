@@ -333,6 +333,7 @@ impl AppService {
         if self.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
+        self.operations.check_free()?;
         let ticket = self.picker.begin();
         let picked = self.providers.picker.pick_remote_tree();
         drop(ticket);
@@ -340,6 +341,7 @@ impl AppService {
             return Ok(None);
         };
         let place = Place::new(picked.uri, picked.root_id, picked.name);
+        let _operation = self.begin_operation()?;
         let _files = guard(&self.remote.files);
         let root = self.remote_root()?;
         let known = mirror::all_in(&root)
@@ -385,8 +387,9 @@ impl AppService {
 
     /// Brings the copy in `dir` up to date. The caller holds `remote.files`.
     fn look_at_remote(&self, dir: &Path, place: &Place) -> Result<(), AppError> {
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         *guard(&self.remote.found) = None;
-        let cancel = self.reset_cancel();
         let _waiting = Waiting::new(&self.remote.is_waiting);
         self.emit_progress_items(LOOK_LABEL.into(), 0, 0);
         let result = mirror::update(
@@ -409,7 +412,8 @@ impl AppService {
 
     /// Runs `f`, which reads packs, until the user cancels it.
     fn cancellable<T>(&self, f: impl FnOnce() -> Result<T, AppError>) -> Result<T, AppError> {
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let _waiting = Waiting::new(&self.remote.is_waiting);
         with_cancel(&cancel, f).map_err(|e| {
             if cancel.load(Ordering::SeqCst) {
@@ -424,7 +428,7 @@ impl AppService {
     /// open there.
     pub(crate) fn stop_waiting_for_remote(&self) {
         if self.remote.is_waiting.load(Ordering::SeqCst) {
-            guard(&self.cancel).store(true, Ordering::SeqCst);
+            self.operations.cancel();
         }
     }
 
@@ -438,6 +442,8 @@ impl AppService {
         let Some(place) = self.remote_place(dir) else {
             return Ok(());
         };
+        // Before the lock, which whoever runs now may hold for long.
+        let _operation = self.begin_operation()?;
         let _files = guard(&self.remote.files);
         let is_fresh = (guard(&self.remote.found).as_ref())
             .is_some_and(|found| found.dir == dir && found.at.elapsed() < FRESH_FOR);
@@ -492,6 +498,7 @@ impl AppService {
         let remote = session.remote.as_ref().ok_or_else(|| {
             AppError::with(Problem::InvalidInput, "This vault is on this device.")
         })?;
+        let _operation = self.begin_operation()?;
         let _files = guard(&self.remote.files);
         match &remote.0 {
             RemoteKind::Saf { place, packs } => {

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -761,6 +763,80 @@ void main() {
         );
       },
     );
+
+    testWidgets('Add Remote wizard: a connection test can be cancelled', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      late Completer<TvConnectionTestResult> server;
+      var cancelled = 0;
+      final sources = TvSourcesController(
+        onTestConnection: (_, _) {
+          server = Completer();
+          return server.future;
+        },
+        onCancelTest: () {
+          cancelled++;
+          server.completeError(
+            const FfiError(
+              code: 'cancelled',
+              message: 'Cancelled.',
+              hint: '',
+              detail: '',
+            ),
+          );
+        },
+      );
+      addTearDown(sources.dispose);
+      await tester.pumpWidget(
+        _wrapTv(
+          TvSourcesScreen(
+            sources: sources,
+            onSelectRemote: (_) {},
+            onSelectUsb: (_) {},
+            onOpenSettings: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('+ Add Remote Vault'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('tv_remote_label_field')),
+        'Storage VPS',
+      );
+      await tester.enterText(
+        find.byKey(const Key('tv_remote_host_field')),
+        'vps.example.com',
+      );
+      await tester.enterText(
+        find.byKey(const Key('tv_remote_username_field')),
+        'pyxis-ro',
+      );
+      await tester.enterText(
+        find.byKey(const Key('tv_remote_secret_field')),
+        'server-pass-1234',
+      );
+
+      // With the button itself, and with Back, which stays on the page.
+      for (final key in [
+        LogicalKeyboardKey.select,
+        LogicalKeyboardKey.escape,
+      ]) {
+        await tester.tap(find.text('Test connection'));
+        await tester.pumpAndSettle();
+        expect(find.text('Testing… (cancel)'), findsOneWidget);
+        expect(
+          FocusManager.instance.primaryFocus?.debugLabel,
+          'Test connection',
+        );
+        await tester.sendKeyEvent(key);
+        await tester.pumpAndSettle();
+        expect(find.text('Connection test cancelled.'), findsOneWidget);
+        expect(find.text('Test connection'), findsOneWidget);
+      }
+      expect(cancelled, 2);
+    });
   });
 
   group('TvUnlockScreen', () {

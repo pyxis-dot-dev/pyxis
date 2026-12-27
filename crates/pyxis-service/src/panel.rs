@@ -708,11 +708,10 @@ impl AppService {
                 "A vault for a synced folder can't get a new master key yet.",
             ));
         }
-        if self.rekeying.swap(true, Ordering::SeqCst) {
-            return Err("A rekey is already running.".into());
-        }
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
+        self.rekeying.store(true, Ordering::SeqCst);
         let _running = RekeyRunning(self);
-        let cancel = self.reset_cancel();
         let _writers_done = rw_write(&self.session_ops);
         // Letting go of the container below would lose the version open here
         // if a sync app has replaced the file.
@@ -861,6 +860,8 @@ impl AppService {
         if self.current_session().is_none() {
             return Err(AppError::locked());
         }
+        // Before the files are taken, so that they can be dropped again.
+        let _operation = self.begin_operation()?;
         let dropped = guard(&self.dropped).take();
         let paths: Vec<PathBuf> = match dropped {
             Some((when, paths)) if when.elapsed() < DROP_VALID_FOR => paths,

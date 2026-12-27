@@ -489,10 +489,17 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
+  /// For what may have shown a progress bar, when it has finished. Does
+  /// nothing if it was refused because of another operation: the bar, and its
+  /// Cancel button, belong to that one.
+  void clearProgress() {
+    if (!backend.isOperationRunning()) _hideProgress();
+  }
+
   /// Hides the progress bar of an operation that has finished and records a
   /// short suppression window so trailing buffered stream events from the
   /// just-finished operation cannot resurrect a stuck progress bar.
-  void clearProgress() {
+  void _hideProgress() {
     final hadProgress = progress != null;
     if (progress != null) {
       _lastClearedProgress = progress;
@@ -541,7 +548,7 @@ class PyxisAppController extends ChangeNotifier {
         // The backend ends an operation with an empty 0/0 update: hide the
         // bar instead of leaving an empty one on screen.
         if (label.isEmpty && t == 0) {
-          clearProgress();
+          _hideProgress();
           return;
         }
         if (_isStaleProgressEvent(label, d, t)) {
@@ -1767,7 +1774,7 @@ class PyxisAppController extends ChangeNotifier {
     vaultInfo = null;
     entryList = null;
     error = null;
-    clearProgress();
+    _hideProgress();
     sharedWaitingCount = 0;
     vaultReplaced = false;
     keptVersionPath = null;

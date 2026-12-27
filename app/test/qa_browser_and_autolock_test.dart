@@ -321,6 +321,37 @@ void main() {
   });
 
   group('#11 — Stuck progress bar suppression', () {
+    test('what was refused leaves the running operation its progress bar', () async {
+      final backend = _QaBackend();
+      final app = PyxisAppController(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+      void send(String label, int total) => backend.events.add(
+        PyxisEvent.progress(
+          label: label,
+          done: BigInt.zero,
+          total: BigInt.from(total),
+          cancellable: true,
+          bytes: true,
+        ),
+      );
+
+      // A check is refused during an import.
+      backend.operationRunning = true;
+      send('Importing…', 100);
+      await pumpEventQueue();
+      app.clearProgress();
+      expect(app.progress?.label, 'Importing…');
+      expect(app.progress?.cancellable, isTrue);
+
+      // The import itself ends it.
+      send('', 0);
+      await pumpEventQueue();
+      expect(app.progress, isNull);
+    });
+
     test('clearProgress suppresses trailing done==total event within 150ms, allows new op', () async {
       var now = 50000;
       final backend = _QaBackend();

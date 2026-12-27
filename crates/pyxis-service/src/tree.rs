@@ -93,15 +93,15 @@ fn problem(file: &str, kind: Problem, message: impl Into<String>) -> FileProblem
 }
 
 /// Walks the picked tree (root folder `root_id`, called `root_name`) and
-/// plans an import into `prefix`. `seen` is called with the number of
-/// entries looked at so far (for the progress bar).
+/// plans an import into `prefix`. `go_on` is called with the number of
+/// entries looked at so far (for the progress bar), and can end the walk.
 pub fn plan_tree_import(
     root_id: &str,
     root_name: &str,
     prefix: &str,
     lister: &mut dyn Lister,
     limits: Limits,
-    seen: &mut dyn FnMut(usize),
+    go_on: &mut dyn FnMut(usize) -> Result<(), AppError>,
 ) -> Result<ImportPlan, AppError> {
     import::check_prefix(prefix)?;
     let base = (!root_name.contains('/'))
@@ -116,6 +116,7 @@ pub fn plan_tree_import(
     let mut entries = 0usize;
     let mut stack = vec![(root_id.to_owned(), base, 0usize)];
     'walk: while let Some((folder_id, vault_dir, depth)) = stack.pop() {
+        go_on(entries)?;
         let children = match lister.children(&folder_id) {
             Ok(c) => c,
             Err(e) => {
@@ -139,7 +140,7 @@ pub fn plan_tree_import(
                 ));
                 break 'walk;
             }
-            seen(entries);
+            go_on(entries)?;
             let shown = format!("{vault_dir}/{}", child.name);
             let name = (!child.name.contains('/'))
                 .then(|| clean_entry_path(&shown))
@@ -245,7 +246,7 @@ mod tests {
     }
 
     fn plan(fake: &mut Fake, prefix: &str, limits: Limits) -> ImportPlan {
-        plan_tree_import("root", "Camera", prefix, fake, limits, &mut |_| {}).unwrap()
+        plan_tree_import("root", "Camera", prefix, fake, limits, &mut |_| Ok(())).unwrap()
     }
 
     fn names(plan: &ImportPlan) -> Vec<&str> {
@@ -310,7 +311,7 @@ mod tests {
             "",
             &mut Fake::default(),
             Limits::default(),
-            &mut |_| {},
+            &mut |_| Ok(()),
         )
         .unwrap_err();
         assert_eq!(e.code, "invalid-input");
@@ -321,7 +322,7 @@ mod tests {
                 "../x",
                 &mut Fake::default(),
                 Limits::default(),
-                &mut |_| {}
+                &mut |_| Ok(())
             )
             .is_err()
         );
@@ -391,12 +392,42 @@ mod tests {
                 max_depth: 5,
                 max_entries: 20,
             },
-            &mut |n| counted = n,
+            &mut |n| {
+                counted = n;
+                Ok(())
+            },
         )
         .unwrap();
         assert_eq!(p.items.len(), 20);
         assert_eq!(counted, 20);
         assert!(p.problems[0].error.message.contains("more than 20"));
+    }
+
+    #[test]
+    fn the_walk_ends_when_it_is_cancelled() {
+        let mut fake = Fake::default()
+            .dir("root", vec![folder("a", "A"), folder("b", "B")])
+            .dir("a", vec![])
+            .dir("b", vec![]);
+        let mut calls = 0;
+        let e = plan_tree_import(
+            "root",
+            "Camera",
+            "",
+            &mut fake,
+            Limits::default(),
+            &mut |_| {
+                calls += 1;
+                // Twice for the entries, and once for each folder.
+                match calls {
+                    ..=4 => Ok(()),
+                    _ => Err(AppError::kind(Problem::Cancelled)),
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "cancelled");
+        assert_eq!(fake.listed, ["root", "b"]);
     }
 
     #[test]

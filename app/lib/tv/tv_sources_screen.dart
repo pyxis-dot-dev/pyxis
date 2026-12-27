@@ -473,6 +473,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
 
   @override
   void dispose() {
+    if (_testing) widget.sources.cancelTest();
     _clearSecrets(discardStaged: !_saved);
     _labelCtrl.dispose();
     _hostCtrl.dispose();
@@ -690,6 +691,9 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
       _status = null;
     });
 
+    // It cancels the test now.
+    _focusAfterFrame(_testBtnFocus);
+
     FocusNode nextFocus = _testBtnFocus;
     try {
       final result = await widget.sources.testConnection(draft, secret: secret);
@@ -742,8 +746,13 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _error = 'Connection test failed: ${_formatError(e)}';
-        _status = null;
+        if (e is FfiError && e.code == 'cancelled') {
+          _status = 'Connection test cancelled.';
+          _error = null;
+        } else {
+          _error = 'Connection test failed: ${_formatError(e)}';
+          _status = null;
+        }
       });
       _scrollToBottomBanner();
     } finally {
@@ -831,9 +840,15 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
       canRequestFocus: false,
       skipTraversal: true,
       onKeyEvent: (_, event) {
-        if (!busy && event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
-          _cancel();
-          return KeyEventResult.handled;
+        if (event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
+          if (_testing) {
+            widget.sources.cancelTest();
+            return KeyEventResult.handled;
+          }
+          if (!busy) {
+            _cancel();
+            return KeyEventResult.handled;
+          }
         }
         return KeyEventResult.ignored;
       },
@@ -1211,9 +1226,13 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
                 children: [
                   TvActionButton(
                     focusNode: _testBtnFocus,
-                    label: _testing ? 'Testing…' : 'Test connection',
+                    label: _testing ? 'Testing… (cancel)' : 'Test connection',
                     icon: 'shield-check',
-                    onPressed: busy ? null : () => unawaited(_testConnection()),
+                    onPressed: _testing
+                        ? widget.sources.cancelTest
+                        : busy
+                        ? null
+                        : () => unawaited(_testConnection()),
                   ),
                   Row(
                     mainAxisSize: MainAxisSize.min,

@@ -487,6 +487,7 @@ impl crate::AppService {
         let srcs = sources(&items)?;
         let expected = self.current_session().ok_or_else(AppError::locked)?;
         let jobs = plan_jobs(crate::files::export_jobs(&expected, &srcs)?);
+        self.operations.check_free()?;
 
         let ticket = self.picker.begin();
         let picked = match (single, jobs.first().and_then(|j| j.file.as_deref())) {
@@ -505,15 +506,17 @@ impl crate::AppService {
         let Some(mut target) = picked? else {
             return Ok(None);
         };
-        let session = match self.same_open_session(&expected) {
-            Ok(session) => session,
+        let ready = (self.same_open_session(&expected))
+            .and_then(|session| Ok((session, self.begin_operation()?)));
+        let (session, operation) = match ready {
+            Ok(ready) => ready,
             Err(e) => {
                 target.discard_unused();
                 return Err(e);
             }
         };
 
-        let cancel = self.reset_cancel();
+        let cancel = operation.cancel_flag();
         let total: u64 = jobs
             .iter()
             .filter(|j| j.file.is_some())

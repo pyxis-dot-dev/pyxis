@@ -100,7 +100,8 @@ impl AppService {
             .collect();
         let total_bytes: u64 = plan.iter().map(|&(i, _)| img.entries[i].size).sum();
 
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let progress = ByteProgress::new(
             Arc::clone(&self.providers.events),
             "Extracting…".into(),

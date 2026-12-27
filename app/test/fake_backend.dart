@@ -44,6 +44,7 @@ class FakePyxisBackend implements PyxisBackend {
   int lockCalls = 0;
   int quickLockCalls = 0;
   int cancelCalls = 0;
+  bool operationRunning = false;
   int growCalls = 0;
   int saveSettingsCalls = 0;
   bool throwOnLock = false;
@@ -688,6 +689,9 @@ class FakePyxisBackend implements PyxisBackend {
   void cancelOperation() {
     cancelCalls++;
   }
+
+  @override
+  bool isOperationRunning() => operationRunning;
 
   @override
   Future<FfiVaultInfo> vaultInfo() async => FfiVaultInfo(

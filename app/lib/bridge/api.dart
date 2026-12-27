@@ -271,6 +271,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   /// worker thread.
   void interruptRemote();
 
+  /// Whether a long operation goes on, which the progress bar is for.
+  bool isOperationRunning();
+
   Future<List<FfiEstimate>> kdfBenchmark();
 
   Future<FfiDiscFolder> listDiscFolder({

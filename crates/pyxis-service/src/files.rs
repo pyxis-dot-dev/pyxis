@@ -580,6 +580,7 @@ fn export_container_entries(
     srcs: Vec<Source>,
 ) -> Result<Option<ExportResult>, AppError> {
     let raw_jobs = export_jobs(&expected, &srcs)?;
+    service.operations.check_free()?;
 
     let Some(dest) = service
         .providers
@@ -589,7 +590,8 @@ fn export_container_entries(
         return Ok(None);
     };
     service.same_open_session(&expected)?;
-    let cancel = service.reset_cancel();
+    let operation = service.begin_operation()?;
+    let cancel = operation.cancel_flag();
     let shown = dest.display().to_string();
     let session = service.same_open_session(&expected)?;
 

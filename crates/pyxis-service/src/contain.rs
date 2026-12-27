@@ -951,7 +951,8 @@ impl AppService {
     /// index and every referenced page. Changes nothing.
     pub fn check_container(&self) -> Result<CheckView, AppError> {
         self.ensure_not_rekeying()?;
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let result = self.with_session(|session| {
             let mut progress = |done: u32, total: u32| {
                 if !session.closed.load(Ordering::SeqCst) {
@@ -1050,7 +1051,8 @@ impl AppService {
             ));
         }
         let dest = PathBuf::from(dest);
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let result = self.with_session(|session| {
             if dest == session.dir {
                 return Err(AppError::from(
@@ -1199,7 +1201,8 @@ impl AppService {
                 self.current_session()
                     .and_then(|s| s.current_keyfile_digest())
             });
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let key = pyxis_core::vault::unlock_with_keyfile(
             &header,
             source_password.as_bytes(),

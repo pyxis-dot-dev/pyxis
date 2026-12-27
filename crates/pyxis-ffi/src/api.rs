@@ -492,6 +492,12 @@ impl PyxisHandle {
         self.service.cancel_operation();
     }
 
+    /// Whether a long operation goes on, which the progress bar is for.
+    #[frb(sync)]
+    pub fn is_operation_running(&self) -> bool {
+        self.service.is_operation_running()
+    }
+
     pub fn vault_info(&self) -> Result<FfiVaultInfo, FfiError> {
         self.service
             .vault_info()

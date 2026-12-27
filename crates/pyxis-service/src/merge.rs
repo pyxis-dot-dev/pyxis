@@ -351,6 +351,8 @@ impl AppService {
         let session = self.current_session().ok_or_else(AppError::locked)?;
         self.ensure_not_rekeying()?;
         session.require_mutable()?;
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         let path = PathBuf::from(path);
         let (turn, picked) = {
             let mut state = guard(&session.merge);
@@ -364,7 +366,6 @@ impl AppService {
                 "That copy is not there any more.",
             ));
         }
-        let cancel = self.reset_cancel();
         self.emit_progress(COMPARE_LABEL.into(), 0, 0);
         // Unlocking the other vault can take long. Locking this one must not
         // wait for it.
@@ -432,7 +433,8 @@ impl AppService {
     /// say.
     pub fn run_merge(&self, decision: &MergeDecision, grow: bool) -> Result<(), AppError> {
         let choices = decision.to_choices()?;
-        let cancel = self.reset_cancel();
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
         // A merge goes on if the page is closed meanwhile.
         let result = self.with_checked_session(|session| {
             let Some(open) = guard(&session.merge).open.clone() else {
