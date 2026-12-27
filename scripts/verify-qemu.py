@@ -688,6 +688,28 @@ class SerialConsole:
             pass
 
 
+class SerialFile:
+    """The console of a boot that is only watched: QEMU writes it to a file.
+
+    A socket is full after some 280 single bytes, and the firmware gives up
+    on the rest of a line as soon as the port is busy. It draws shim's error
+    box faster than SerialConsole reads, so the message could get lost. A
+    file never makes it wait."""
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def raw(self) -> bytes:
+        with open(self.path, "rb") as f:
+            return f.read()
+
+    def clean(self) -> bytes:
+        return ANSI_RE.sub(b"", self.raw())
+
+    def close(self) -> None:
+        pass
+
+
 # --------------------------------------------------------------------------
 # QEMU / OVMF plumbing
 # --------------------------------------------------------------------------
@@ -718,6 +740,8 @@ class VMSpec:
     snapshot: bool = False
     # QMP socket for screendumps (test 8, probe reference picture).
     qmp: bool = False
+    # Nothing is typed into this boot, and no byte of its console may get lost.
+    serial_file: bool = False
     smbios: tuple = ()
     # "qcow2" for the tamper test's overlay on top of the shipped image.
     image_format: str = "raw"
@@ -753,10 +777,12 @@ def start_swtpm(spec: VMSpec, log_path: str) -> "subprocess.Popen | None":
     return proc
 
 
-def qemu_cmd(spec: VMSpec, serial_sock: str, qmp_sock: str = "") -> list[str]:
+def qemu_cmd(spec: VMSpec, serial: str, qmp_sock: str = "") -> list[str]:
     """QEMU arguments (without the binary name) for one verification boot.
 
-    With an empty spec.kernel the firmware boots the disk itself."""
+    `serial` is the path of the console's socket, or of its file with
+    spec.serial_file. With an empty spec.kernel the firmware boots the disk
+    itself."""
     cmd = [
         "-machine", "q35,smm=on" if spec.secure_boot else "q35",
         "-accel", spec.accel,
@@ -800,7 +826,8 @@ def qemu_cmd(spec: VMSpec, serial_sock: str, qmp_sock: str = "") -> list[str]:
     cmd += [
         # DRM device for cage (test 6); -display none keeps it headless.
         "-device", "virtio-gpu-pci",
-        "-chardev", f"socket,id=ser0,path={serial_sock},server=on,wait=off",
+        "-chardev", (f"file,id=ser0,path={serial}" if spec.serial_file else
+                     f"socket,id=ser0,path={serial},server=on,wait=off"),
         "-serial", "chardev:ser0",
     ]
     if spec.tpm_state:
@@ -1112,7 +1139,8 @@ class VM:
                  qemu_bin: str, qemu_log_prefix: str):
         require_host_memory(spec.memory_mb, tag)
         self.spec = spec
-        self.serial_sock = os.path.join(spec.workdir, f"serial-{tag}.sock")
+        self.serial = os.path.join(
+            spec.workdir, f"serial-{tag}.{'out' if spec.serial_file else 'sock'}")
         self.qmp_sock = (os.path.join(spec.workdir, f"qmp-{tag}.sock")
                          if spec.qmp else "")
         self.qemu_log = os.path.join(logdir, f"qemu-{qemu_log_prefix}.log")
@@ -1122,7 +1150,7 @@ class VM:
         shutil.copyfile(spec.ovmf_vars, vars_copy)
         run_spec = VMSpec(**{**spec.__dict__, "ovmf_vars": vars_copy})
         self.swtpm = start_swtpm(spec, os.path.join(logdir, f"swtpm-{tag}.log"))
-        cmd = [qemu_bin] + qemu_cmd(run_spec, self.serial_sock, self.qmp_sock)
+        cmd = [qemu_bin] + qemu_cmd(run_spec, self.serial, self.qmp_sock)
         log(f"  starting QEMU ({tag}): {os.path.basename(qemu_bin)} "
             f"machine=q35 accel={spec.accel} disk={os.path.basename(spec.image)}")
         self.log_fh = open(self.qemu_log, "wb")
@@ -1133,7 +1161,12 @@ class VM:
         self.tag = tag
         self.qmp = None
         try:
-            self.console = SerialConsole(self.serial_sock)
+            if spec.serial_file:
+                # QEMU makes it at its start; a boot that ends earlier has none.
+                open(self.serial, "ab").close()
+                self.console = SerialFile(self.serial)
+            else:
+                self.console = SerialConsole(self.serial)
             self.qmp = Qmp(self.qmp_sock) if self.qmp_sock else None
         except (TimeoutError, OSError) as e:
             raise OSError(f"{e}; {self.end_early()}") from e
@@ -6515,6 +6548,7 @@ def run_secureboot_tests(report: Report, base_spec: VMSpec, qemu_bin: str,
     sb_spec = VMSpec(**{**base_spec.__dict__, "kernel": "", "initrd": "",
                         "append": "", "ovmf_code": ovmf_secboot,
                         "secure_boot": True, "snapshot": True, "qmp": True,
+                        "serial_file": True,
                         "netdev_user": False, "usb_stick": "", "smbios": ()})
 
     def no_refusal(serial: bytes) -> tuple[bool, str]:
