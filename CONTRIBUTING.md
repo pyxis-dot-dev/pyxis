@@ -64,6 +64,10 @@ The workflows live in `.github/workflows/`:
     use, literal/reused nonces, non-`OsRng` randomness, secret bytes returned unzeroized, raw
     `String` passwords outside the FFI boundary, derived-`Debug` secret fields, non-constant-time
     secret comparisons, and unwrapped AEAD results.
+- **`pyxisos-gate.yml`** builds the pyxisOS image, signed with throwaway keys, and runs the QEMU gate on
+  it (`scripts/verify-qemu.py --tests commit,secureboot`): on pull requests that touch pyxisOS files,
+  every week, and on demand (`workflow_dispatch`). The image is never uploaded. When you still need
+  a local gate run is in [pyxisOS/BUILDING.md](pyxisOS/BUILDING.md#8-ci).
 - **`audit.yml`** runs `cargo audit --deny warnings` every week and whenever dependencies change.
   Accepted advisories live in `.cargo/audit.toml` (currently `ignore = []`). Never ignore an advisory
   for a crate Pyxis relies on directly without a documented, time-bounded justification.
@@ -72,14 +76,19 @@ The workflows live in `.github/workflows/`:
 - **`android-apk.yml`** builds an aligned and signed Android ARM64 APK on demand
   (`workflow_dispatch`), with an optional `play_store` boolean input (using `ANDROID_KEYSTORE_*`
   secrets if configured, or a throwaway debug key otherwise).
+- **`android-emulator.yml`** installs a debug build of the phone app on an Android 15 emulator and uses
+  it: create a vault, lock, wrong password, unlock, stop, start and unlock again. It runs every week,
+  on demand, and on pull requests that change `app/android/`, the workflow or
+  `scripts/check-android-emulator.py` ([docs/ANDROID.md](docs/ANDROID.md) §4). Start it by hand for
+  other changes that could stop the app from starting on Android.
 - **`release.yml`** runs when a `vX.Y.Z` tag is pushed: it builds the Linux AppImage, Windows zip,
   and signed Android APK and puts them, with `SHA256SUMS.txt`, on a **draft** GitHub Release
   ([Publishing a release](#publishing-a-release), below).
 
 Actions are pinned to commit hashes (Dependabot proposes updates), and workflows receive a read-only
-token (`ci.yml` and `release-build.yml` use no secrets; `android-apk.yml` optionally uses
-`ANDROID_KEYSTORE_*` signing secrets; `release.yml` requires them, and only its final job gets
-`contents: write` to create the draft release). Check workflow changes with
+token (`ci.yml`, `release-build.yml`, `pyxisos-gate.yml` and `android-emulator.yml` use no secrets;
+`android-apk.yml` optionally uses `ANDROID_KEYSTORE_*` signing secrets; `release.yml` requires them, and
+only its final job gets `contents: write` to create the draft release). Check workflow changes with
 [actionlint](https://github.com/rhysd/actionlint) before pushing.
 
 ## Release builds (manual)
@@ -116,7 +125,8 @@ pushed.
    `pyxis-core` pin, `Cargo.lock`, and `app/pubspec.yaml` (raise the `+N` build number too).
 2. **Gate pyxisOS locally** on the commit you will tag: build the image and run the full
    `scripts/verify-qemu.py` (see `pyxisOS/BUILDING.md`). This stays on the maintainer's machine,
-   because it needs the Secure Boot and PCR signing keys.
+   because it needs the Secure Boot and PCR signing keys. A green `pyxisos-gate.yml` run does not
+   replace it: that image is signed with throwaway keys.
 3. **Check and tag** that commit on `main`:
 
    ```bash

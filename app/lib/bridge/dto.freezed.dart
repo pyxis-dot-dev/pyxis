@@ -1,6 +1,6 @@
 // GENERATED CODE - DO NOT MODIFY BY HAND
 // coverage:ignore-file
-// ignore_for_file: type=lint
+// ignore_for_file: type=lint, type=warning, deprecated_member_use, deprecated_member_use_from_same_package
 // ignore_for_file: unused_element, deprecated_member_use, deprecated_member_use_from_same_package, use_function_type_syntax_for_parameters, unnecessary_const, avoid_init_to_null, invalid_override_different_default_values_named, prefer_expression_function_bodies, annotate_overrides, invalid_annotation_target, unnecessary_question_mark
 
 part of 'dto.dart';
@@ -9,6 +9,7 @@ part of 'dto.dart';
 // FreezedGenerator
 // **************************************************************************
 
+// GENERATED CODE - DO NOT MODIFY BY HAND
 // dart format off
 T _$identity<T>(T value) => value;
 /// @nodoc
@@ -20,7 +21,7 @@ mixin _$FfiItemRef {
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is FfiItemRef);
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is FfiItemRef);
 }
 
 
@@ -29,7 +30,7 @@ int get hashCode => runtimeType.hashCode;
 
 @override
 String toString() {
-  return 'FfiItemRef()';
+    return 'FfiItemRef()';
 }
 
 
@@ -190,16 +191,18 @@ $FfiItemRef_EntryCopyWith<FfiItemRef_Entry> get copyWith => _$FfiItemRef_EntryCo
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is FfiItemRef_Entry&&(identical(other.id, id) || other.id == id));
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is FfiItemRef_Entry&&(identical(other.id, id) || other.id == id));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,id);
+int get hashCode {
+    return Object.hash(runtimeType,id);
+}
 
 @override
 String toString() {
-  return 'FfiItemRef.entry(id: $id)';
+    return 'FfiItemRef.entry(id: $id)';
 }
 
 
@@ -256,16 +259,18 @@ $FfiItemRef_FolderCopyWith<FfiItemRef_Folder> get copyWith => _$FfiItemRef_Folde
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is FfiItemRef_Folder&&(identical(other.path, path) || other.path == path));
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is FfiItemRef_Folder&&(identical(other.path, path) || other.path == path));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,path);
+int get hashCode {
+    return Object.hash(runtimeType,path);
+}
 
 @override
 String toString() {
-  return 'FfiItemRef.folder(path: $path)';
+    return 'FfiItemRef.folder(path: $path)';
 }
 
 
@@ -312,7 +317,7 @@ mixin _$PyxisEvent {
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent);
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent);
 }
 
 
@@ -321,7 +326,7 @@ int get hashCode => runtimeType.hashCode;
 
 @override
 String toString() {
-  return 'PyxisEvent()';
+    return 'PyxisEvent()';
 }
 
 
@@ -512,16 +517,18 @@ $PyxisEvent_ProgressCopyWith<PyxisEvent_Progress> get copyWith => _$PyxisEvent_P
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_Progress&&(identical(other.label, label) || other.label == label)&&(identical(other.done, done) || other.done == done)&&(identical(other.total, total) || other.total == total)&&(identical(other.cancellable, cancellable) || other.cancellable == cancellable)&&(identical(other.bytes, bytes) || other.bytes == bytes));
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_Progress&&(identical(other.label, label) || other.label == label)&&(identical(other.done, done) || other.done == done)&&(identical(other.total, total) || other.total == total)&&(identical(other.cancellable, cancellable) || other.cancellable == cancellable)&&(identical(other.bytes, bytes) || other.bytes == bytes));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,label,done,total,cancellable,bytes);
+int get hashCode {
+    return Object.hash(runtimeType,label,done,total,cancellable,bytes);
+}
 
 @override
 String toString() {
-  return 'PyxisEvent.progress(label: $label, done: $done, total: $total, cancellable: $cancellable, bytes: $bytes)';
+    return 'PyxisEvent.progress(label: $label, done: $done, total: $total, cancellable: $cancellable, bytes: $bytes)';
 }
 
 
@@ -577,7 +584,7 @@ class PyxisEvent_WindowHidden extends PyxisEvent {
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_WindowHidden);
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_WindowHidden);
 }
 
 
@@ -586,7 +593,7 @@ int get hashCode => runtimeType.hashCode;
 
 @override
 String toString() {
-  return 'PyxisEvent.windowHidden()';
+    return 'PyxisEvent.windowHidden()';
 }
 
 
@@ -609,7 +616,7 @@ class PyxisEvent_LockedInBackground extends PyxisEvent {
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_LockedInBackground);
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_LockedInBackground);
 }
 
 
@@ -618,7 +625,7 @@ int get hashCode => runtimeType.hashCode;
 
 @override
 String toString() {
-  return 'PyxisEvent.lockedInBackground()';
+    return 'PyxisEvent.lockedInBackground()';
 }
 
 
@@ -648,16 +655,18 @@ $PyxisEvent_FileDropCopyWith<PyxisEvent_FileDrop> get copyWith => _$PyxisEvent_F
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_FileDrop&&(identical(other.phase, phase) || other.phase == phase)&&(identical(other.count, count) || other.count == count)&&(identical(other.accepted, accepted) || other.accepted == accepted));
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_FileDrop&&(identical(other.phase, phase) || other.phase == phase)&&(identical(other.count, count) || other.count == count)&&(identical(other.accepted, accepted) || other.accepted == accepted));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,phase,count,accepted);
+int get hashCode {
+    return Object.hash(runtimeType,phase,count,accepted);
+}
 
 @override
 String toString() {
-  return 'PyxisEvent.fileDrop(phase: $phase, count: $count, accepted: $accepted)';
+    return 'PyxisEvent.fileDrop(phase: $phase, count: $count, accepted: $accepted)';
 }
 
 
@@ -716,16 +725,18 @@ $PyxisEvent_SharedWaitingCopyWith<PyxisEvent_SharedWaiting> get copyWith => _$Py
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_SharedWaiting&&(identical(other.count, count) || other.count == count));
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_SharedWaiting&&(identical(other.count, count) || other.count == count));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,count);
+int get hashCode {
+    return Object.hash(runtimeType,count);
+}
 
 @override
 String toString() {
-  return 'PyxisEvent.sharedWaiting(count: $count)';
+    return 'PyxisEvent.sharedWaiting(count: $count)';
 }
 
 
@@ -777,7 +788,7 @@ class PyxisEvent_VaultFileReplaced extends PyxisEvent {
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_VaultFileReplaced);
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_VaultFileReplaced);
 }
 
 
@@ -786,7 +797,7 @@ int get hashCode => runtimeType.hashCode;
 
 @override
 String toString() {
-  return 'PyxisEvent.vaultFileReplaced()';
+    return 'PyxisEvent.vaultFileReplaced()';
 }
 
 
