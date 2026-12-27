@@ -291,14 +291,14 @@ impl AppService {
     }
 
     pub(crate) fn is_remote(&self, dir: &Path) -> bool {
-        if self.remote_place(dir).is_some() {
-            return true;
-        }
         #[cfg(feature = "remote-direct")]
-        if self.direct_profile_of(dir).is_some() {
-            return true;
+        {
+            self.remote_place(dir).is_some() || self.direct_profile_of(dir).is_some()
         }
-        false
+        #[cfg(not(feature = "remote-direct"))]
+        {
+            self.remote_place(dir).is_some()
+        }
     }
 
     /// What the other app or direct profile calls the folder with this vault.
