@@ -42,6 +42,9 @@ android {
         versionName = flutter.versionName
         manifestPlaceholders["pyxisLegacyExternalStorage"] = (!isPlayStoreBuild).toString()
         ndk {
+            // Flutter's plugin has put all its ABIs in here by now. With them
+            // the app would install on devices that it has no Rust library for.
+            abiFilters.clear()
             abiFilters += listOf("arm64-v8a")
         }
     }

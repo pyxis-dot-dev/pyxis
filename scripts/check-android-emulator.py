@@ -32,6 +32,9 @@ VAULT = "EmulatorTest"
 # Fake, and not found anywhere else in the log by chance.
 PASSWORD = "fake-emulator-password-7391"
 WRONG_PASSWORD = "wrong-emulator-password-2846"
+# Its row in the list. A folder follows in a second line, unless the vault is
+# in the app's own storage.
+VAULT_ROW = rf"{VAULT}(\n.*)?"
 
 # Argon2 and a debug build are slow on a shared runner.
 SLOW = 180
@@ -303,7 +306,7 @@ def use_app(emu: Emulator, apk: Path) -> None:
     emu.wait_for("New vault", tappable=True, without="Lock vault")
 
     step("Try a wrong password")
-    emu.tap_button(rf"{VAULT}\n.*")
+    emu.tap_button(VAULT_ROW)
     emu.wait_for("Unlock vault")
     unlock(emu, WRONG_PASSWORD)
     emu.wait_for("Wrong password.*", SLOW, without="Lock vault")
@@ -318,7 +321,7 @@ def use_app(emu: Emulator, apk: Path) -> None:
     if emu.shell("pidof", APP, check=False):
         raise Failure("the app still runs after a force-stop")
     pid = emu.start_app()
-    emu.tap_button(rf"{VAULT}\n.*")
+    emu.tap_button(VAULT_ROW)
     emu.wait_for("Unlock vault")
     unlock(emu, PASSWORD)
     emu.wait_for("Lock vault", SLOW, tappable=True)
@@ -386,7 +389,8 @@ def self_test() -> None:
     ]) + "</hierarchy>")
     assert find(nodes, "Unlock", tappable=True).point() == (100, 200)
     assert find(nodes, "Unlock vault") and not find(nodes, "Unlock vault", tappable=True)
-    assert find(nodes, rf"{VAULT}\n.*", tappable=True)
+    assert find(nodes, VAULT_ROW, tappable=True)
+    assert re.fullmatch(VAULT_ROW, VAULT) and not re.fullmatch(VAULT_ROW, VAULT + "2")
     assert find(nodes, "Wrong password.*")
     assert not find(nodes, "Lock vault"), "that one is in another app"
     assert [(f.text, f.password) for f in text_fields(nodes)] == [("••••", True)]

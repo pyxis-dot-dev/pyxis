@@ -332,7 +332,8 @@ scripts/check-android-emulator.py app/build/app/outputs/flutter-apk/app-phone-de
 - `.github/workflows/android-apk.yml` (manual `workflow_dispatch`): builds a release ARM64 APK
   (optional `play_store` boolean), signs `pyxis-android-arm64.apk` (with `ANDROID_KEYSTORE_*`
   secrets or a throwaway debug key), and uploads it for 7 days. This workflow and `release.yml` run
-  `scripts/check-android-app.py` on the finished APK, which also checks that the phone app's library
+  `scripts/check-android-app.py` on the finished APK, which also checks that it has libraries for our
+  processors only, and that the phone app's library
   contains no network code. No workflow builds a TV APK yet.
 - `.github/workflows/android-emulator.yml` (every week, by hand, and on pull requests that change
   `app/android/`, the workflow or its script): runs `scripts/check-android-emulator.py` on an Android 15
