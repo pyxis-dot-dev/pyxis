@@ -23,7 +23,6 @@
 
 #![cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 
-use pyxis_core::thumbs::THUMB_MAX_IMAGE;
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -34,6 +33,9 @@ use std::time::{Duration, Instant};
 
 /// Longest edge of the JPEG we ask `ffmpeg` for (same as the page's cap).
 pub const MAX_SIDE: u32 = 320;
+/// Cap on the raw JPEG frame read from `ffmpeg` stdout before fitting into
+/// `pyxis_core::thumbs::THUMB_MAX_IMAGE` (64 KiB - 1).
+pub const MAX_RAW_FRAME_BYTES: usize = 512 * 1024;
 /// `ffmpeg -q:v` (2–5 is typical for a 320 px JPEG; lower is better).
 pub const JPEG_Q: &str = "3";
 /// Give up and kill `ffmpeg` after this long.
@@ -89,9 +91,12 @@ pub fn grab_args_with_format(
     } else {
         "0".to_string()
     };
-    // Even height (`-2`) keeps the mjpeg encoder happy; the width is
-    // capped at MAX_SIDE and shrunk to preserve aspect ratio.
-    let vf = format!("scale={MAX_SIDE}:-2:force_original_aspect_ratio=decrease");
+    // Cap both width and height at MAX_SIDE while preserving aspect ratio and
+    // keeping both dimensions even for the mjpeg encoder (so tall portrait
+    // videos do not exceed MAX_SIDE in height or blow past the thumbnail cap).
+    let vf = format!(
+        "scale={MAX_SIDE}:{MAX_SIDE}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    );
     let mut args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -314,7 +319,6 @@ impl Drop for Permit {
 }
 
 fn acquire_slot(cancel: &AtomicBool, closed: &AtomicBool) -> Result<Permit, GrabError> {
-    let start = Instant::now();
     let (lock, cv) = slots();
     let mut used = lock.lock().unwrap_or_else(|p| p.into_inner());
     loop {
@@ -325,16 +329,11 @@ fn acquire_slot(cancel: &AtomicBool, closed: &AtomicBool) -> Result<Permit, Grab
             *used += 1;
             return Ok(Permit);
         }
-        let Some(remaining) = DEFAULT_TIMEOUT.checked_sub(start.elapsed()) else {
-            return Err(GrabError::Timeout);
-        };
-        if remaining.is_zero() {
-            return Err(GrabError::Timeout);
-        }
         // Wait up to 100 ms per slice so external Cancel/Lock wakes promptly
-        // without polling when slots free immediately via Condvar.
+        // without polling when slots free immediately via Condvar. Each active
+        // holder is bounded by its own subprocess timeout + stop flags.
         let (next, _) = cv
-            .wait_timeout(used, remaining.min(Duration::from_millis(100)))
+            .wait_timeout(used, Duration::from_millis(100))
             .unwrap_or_else(|p| p.into_inner());
         used = next;
     }
@@ -371,8 +370,14 @@ pub fn grab_from_url_with_format(
         return Err(GrabError::Cancelled);
     }
     let duration = probe_duration(ffmpeg, url, forced_format, timeout, cancel, closed);
+    let mut seeks = seek_times(duration);
+    let mut tried_zero = seeks.contains(&0.0);
     let mut saw_black = false;
-    for seek in seek_times(duration) {
+    let mut saw_too_large = false;
+    let mut i = 0;
+    while i < seeks.len() {
+        let seek = seeks[i];
+        i += 1;
         if stopped(cancel, closed) {
             return Err(GrabError::Cancelled);
         }
@@ -380,26 +385,35 @@ pub fn grab_from_url_with_format(
             program: ffmpeg,
             args: &grab_args_with_format(url, seek, forced_format),
             timeout,
-            max_stdout: THUMB_MAX_IMAGE,
+            max_stdout: MAX_RAW_FRAME_BYTES,
             cancel,
             closed,
         }) {
             Ok(bytes) => match jpeg_is_nearly_black(&bytes) {
-                Ok(true) => {
-                    saw_black = true;
-                    continue;
-                }
-                Ok(false) => return Ok(bytes),
-                Err(e) => return Err(e),
+                Ok(true) => saw_black = true,
+                Ok(false) => match crate::media::fit_video_thumbnail(bytes) {
+                    Ok(fitted) => return Ok(fitted),
+                    Err(_) => saw_too_large = true,
+                },
+                Err(_) => {}
             },
             Err(GrabError::Cancelled) => return Err(GrabError::Cancelled),
             Err(GrabError::Missing) => return Err(GrabError::Missing),
-            Err(GrabError::TooLarge) => return Err(GrabError::TooLarge),
-            Err(_) => continue,
+            Err(GrabError::TooLarge) => saw_too_large = true,
+            Err(_) => {}
+        }
+        // If every non-zero seek failed to produce even a black frame (e.g. a
+        // stream with a broken seek index where `-ss` before `-i` overshoots),
+        // fall back once to frame 0 before giving up.
+        if i == seeks.len() && !tried_zero && !saw_black && !saw_too_large {
+            tried_zero = true;
+            seeks.push(0.0);
         }
     }
     Err(if saw_black {
         GrabError::Black
+    } else if saw_too_large {
+        GrabError::TooLarge
     } else {
         GrabError::Failed
     })
@@ -567,6 +581,7 @@ mod tests {
     use crate::Session;
     use crate::loopback::{Limits, LoopbackServer};
     use pyxis_core::store;
+    use pyxis_core::thumbs::THUMB_MAX_IMAGE;
     use pyxis_core::vault::Algorithm;
     use std::fs;
     use std::io::Cursor;
@@ -590,6 +605,13 @@ mod tests {
         assert!(args.contains(&"-nostdin".to_string()));
         assert!(args.contains(&"-an".to_string()));
         assert!(args.contains(&"-frames:v".to_string()));
+        let vf = args.iter().position(|a| a == "-vf").expect("-vf");
+        assert_eq!(
+            args[vf + 1],
+            format!(
+                "scale={MAX_SIDE}:{MAX_SIDE}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+            )
+        );
         // No filesystem output path (the only "-" is stdout).
         let paths = args
             .iter()
@@ -739,6 +761,37 @@ mod tests {
         assert_eq!(err, Err(GrabError::TooLarge));
     }
 
+    #[test]
+    fn acquire_slot_waits_for_busy_slot_and_honors_cancel() {
+        let (cancel, closed) = none_flags();
+        let permit = acquire_slot(&cancel, &closed).expect("initial slot");
+
+        // A cancelled waiter wakes promptly instead of hanging.
+        let waiter_cancel = AtomicBool::new(false);
+        let waiter_closed = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                waiter_cancel.store(true, Ordering::SeqCst);
+            });
+            assert_eq!(
+                acquire_slot(&waiter_cancel, &waiter_closed).err(),
+                Some(GrabError::Cancelled)
+            );
+        });
+
+        // A normal waiter acquires the slot once the holder finishes.
+        std::thread::scope(|s| {
+            let holder = s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                drop(permit);
+            });
+            let next = acquire_slot(&cancel, &closed).expect("slot after release");
+            drop(next);
+            holder.join().unwrap();
+        });
+    }
+
     fn session(dir: &Path) -> Arc<Session> {
         let (_header, key, lock, container) = pyxis_core::container::Container::create_for_tests(
             dir,
@@ -766,14 +819,14 @@ mod tests {
         }
     }
 
-    fn make_test_video(ffmpeg: &Path, out: &Path, extra: &[&str]) {
+    fn make_test_video_sized(ffmpeg: &Path, out: &Path, size: &str, extra: &[&str]) {
         let mut cmd = Command::new(ffmpeg);
         cmd.arg("-y")
             .args([
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc=duration=5:size=320x240:rate=15",
+                &format!("testsrc=duration=5:size={size}:rate=15"),
                 "-an",
             ])
             .args(extra)
@@ -789,6 +842,10 @@ mod tests {
             "ffmpeg failed to make {}: {status}",
             out.display()
         );
+    }
+
+    fn make_test_video(ffmpeg: &Path, out: &Path, extra: &[&str]) {
+        make_test_video_sized(ffmpeg, out, "320x240", extra);
     }
 
     /// Walk ISO-BMFF boxes and report whether `moov` starts after `mdat`.
@@ -854,6 +911,22 @@ mod tests {
             &webm,
             &["-c:v", "libvpx", "-b:v", "200k", "-deadline", "realtime"],
         );
+        let portrait = tmp.path().join("portrait.mp4");
+        make_test_video_sized(
+            &ffmpeg,
+            &portrait,
+            "360x840",
+            &[
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "veryfast",
+                "-movflags",
+                "+faststart",
+            ],
+        );
 
         let moov_end_bytes = fs::read(&not_faststart).unwrap();
         assert!(
@@ -866,12 +939,16 @@ mod tests {
             "fixture faststart.mp4 should have moov before mdat"
         );
 
-        let s = session(tmp.path());
+        let vault_dir = tmp.path().join("vault");
+        fs::create_dir(&vault_dir).unwrap();
+        let s = session(&vault_dir);
         let webm_bytes = fs::read(&webm).unwrap();
+        let portrait_bytes = fs::read(&portrait).unwrap();
         let cases = [
             ("moov-end.mp4", moov_end_bytes.as_slice()),
             ("faststart.mp4", fast_bytes.as_slice()),
             ("clip.webm", webm_bytes.as_slice()),
+            ("portrait.mp4", portrait_bytes.as_slice()),
         ];
 
         let server = LoopbackServer::start(Arc::downgrade(&s), quick()).unwrap();
@@ -900,6 +977,12 @@ mod tests {
             assert!(
                 img.width() >= 2 && img.height() >= 2,
                 "{name}: tiny frame {}x{}",
+                img.width(),
+                img.height()
+            );
+            assert!(
+                img.width() <= MAX_SIDE && img.height() <= MAX_SIDE,
+                "{name}: frame {}x{} exceeds {MAX_SIDE}x{MAX_SIDE}",
                 img.width(),
                 img.height()
             );

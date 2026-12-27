@@ -99,6 +99,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
       final cap = await widget.app.backend.growContainer();
       // The grow's last update must not stay up on the vault screen.
       widget.app.progress = null;
+      widget.app.retryFailedVideoThumbs();
       await widget.app.refreshVault();
       await _loadDetails();
       if (mounted) {
