@@ -321,7 +321,7 @@ calls! { w =>
     [Changes] generate_recovery_key(PASSWORD.into());
     [Changes] remove_recovery_key(PASSWORD.into());
     [Changes Selected] unlock_with_recovery_key(
-        template(w.kind).recovery_key.clone(), "another-test-pass".into(), true, false
+        template(w.kind).recovery_key.to_string(), "another-test-pass".into(), true, false
     ) after w.selects_again();
     [Changes] set_keyfile(PASSWORD.into(), true) after {
         w.picks("new.txt");
@@ -437,7 +437,7 @@ struct Template {
     /// The same vault, as another device has changed it.
     other: TempDir,
     ids: HashMap<&'static str, String>,
-    recovery_key: String,
+    recovery_key: Zeroizing<String>,
 }
 
 fn template(kind: Kind) -> &'static Template {
@@ -488,7 +488,7 @@ impl Template {
             vault,
             other,
             ids,
-            recovery_key: recovery_key.to_formatted().to_string(),
+            recovery_key: recovery_key.to_formatted(),
         }
     }
 }
