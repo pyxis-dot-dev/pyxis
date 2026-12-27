@@ -20,8 +20,8 @@ val isPlayStoreBuild: Boolean =
     (project.findProperty("pyxisPlayStore")?.toString() == "true") ||
         (System.getenv("PYXIS_PLAY_STORE") == "1")
 
-// Adds x86_64 to the debug build of the phone app, for the Android emulator
-// (.github/workflows/android-emulator.yml). Every other build refuses it.
+// Adds x86_64 to a debug build, for the Android emulator
+// (.github/workflows/android-emulator.yml). A release build refuses it.
 val isEmulatorBuild: Boolean = System.getenv("PYXIS_ANDROID_EMULATOR") == "1"
 
 android {
@@ -141,9 +141,12 @@ val pyxisWorkspaceDir = rootProject.projectDir.parentFile.parentFile
 val phoneJniLibsDir = file("src/phone/jniLibs")
 val tvJniLibsDir = file("src/tv/jniLibs")
 // Not in src/: an x86_64 library left there would get into the next APK.
-val emulatorJniLibsDir = layout.buildDirectory.dir("pyxis-emulator/jniLibs").get().asFile
+fun emulatorJniLibsDir(flavor: String) =
+    layout.buildDirectory.dir("pyxis-emulator/$flavor/jniLibs").get().asFile
 if (isEmulatorBuild) {
-    android.sourceSets.getByName("debug").jniLibs.srcDir(emulatorJniLibsDir)
+    for (flavor in listOf("phone", "tv")) {
+        android.sourceSets.maybeCreate("${flavor}Debug").jniLibs.srcDir(emulatorJniLibsDir(flavor))
+    }
 }
 
 fun registerRustBuildTask(
@@ -151,14 +154,14 @@ fun registerRustBuildTask(
     release: Boolean,
     tv: Boolean,
 ) = tasks.register<Exec>(taskName) {
-    if (isEmulatorBuild && (release || tv)) {
+    if (isEmulatorBuild && release) {
         doFirst {
-            throw GradleException("PYXIS_ANDROID_EMULATOR=1 is only for debug builds of the phone app.")
+            throw GradleException("PYXIS_ANDROID_EMULATOR=1 is only for debug builds.")
         }
     }
     workingDir = pyxisWorkspaceDir
     val outDir = when {
-        isEmulatorBuild -> emulatorJniLibsDir
+        isEmulatorBuild -> emulatorJniLibsDir(if (tv) "tv" else "phone")
         tv -> tvJniLibsDir
         else -> phoneJniLibsDir
     }
@@ -166,7 +169,7 @@ fun registerRustBuildTask(
         "cargo", "ndk",
         "-t", if (isEmulatorBuild) "x86_64" else "arm64-v8a",
     )
-    if (tv) {
+    if (tv && !isEmulatorBuild) {
         args.add("-t")
         args.add("armeabi-v7a")
     }
