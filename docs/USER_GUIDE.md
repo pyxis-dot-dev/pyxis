@@ -401,7 +401,7 @@ runtime libraries are installed:
 - Even without `ffmpeg` (and on Android), you can open any video and tap the **capture thumbnail**
   button in the player to save the current frame as its encrypted preview.
 
-### Windows SmartScreen or macOS Gatekeeper warns on CI bundles
+### Windows SmartScreen warns on CI bundles
 - CI test bundles are unsigned because code-signing certificates are paid. Verify build provenance
   and run only bundles you trust or compiled yourself.
 

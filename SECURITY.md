@@ -42,6 +42,9 @@ The current on-disk format is header version 3 and index version 3 in the contai
     whose vault copy wasn't verified, or following a symlink or hard link out of the chosen files;
   - the `pyxis://` in-memory `libmpv` stream bridge, the pure-Rust `.avi` RIFF pre-validator, and the
     desktop loopback thumbnail server;
+  - the network code of the Android TV app (`crates/pyxis-service/src/remote/direct/`): a server that
+    gets more than the limits in the threat model, a login sent to the wrong server, or network code in
+    any other Pyxis program (Vault Law 19);
   - tags (in the container index): reading or forging tags without the key, tags appearing in file names or in
     plain text on disk, or crafted container pages crashing Pyxis or making it destroy data;
   - error messages that reveal a key, a password or decrypted content;
@@ -77,7 +80,7 @@ These are known and described in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md):
 - Other local programs reaching the desktop loopback port without the secret token (missing/wrong
   token gets `404`; any `Origin` header gets `403` with zero CORS headers; non-`GET`/`HEAD` methods
   get `405`).
-- Platform and codec issues, such as `libmpv` decoder quirks or untested Windows and macOS desktop
+- Platform and codec issues, such as `libmpv` decoder quirks or untested Windows desktop
   video paths.
 
 A report showing that one of these is worse than documented (for example, plaintext appearing on

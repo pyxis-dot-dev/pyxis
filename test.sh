@@ -18,6 +18,7 @@ windows=0
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
 
 [ $windows -eq 0 ] && step "fmt" cargo fmt --all -- --check
+[ $windows -eq 0 ] && step "network code only in the TV app" scripts/check-network-code.py
 if [ $windows -eq 1 ]; then
   step "clippy" cargo clippy --workspace --exclude pyxis-sysd --all-targets -- -D warnings
   step "tests" cargo test --workspace --exclude pyxis-sysd

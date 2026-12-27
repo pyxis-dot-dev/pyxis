@@ -62,6 +62,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
+      - name: Only the TV app may contain network code (Vault Law 19)
+        if: runner.os == 'Linux'
+        run: scripts/check-network-code.py
+
       - name: cargo clippy (warnings are errors)
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then

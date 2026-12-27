@@ -1,6 +1,8 @@
 # Pyxis for Android TV (Read-Only Remote & USB Vaults) — Design
 
-**Status:** proposed design (builds on top of `feat/android-remote-vaults`, not yet implemented).
+**Status:** implemented (`app/lib/tv/`, `crates/pyxis-service/src/remote/direct/`) and checked in CI, but
+not released and not yet verified on real devices: see the checklist in §10. This was written as the
+design. For what an attacker can and can't do, [THREAT_MODEL.md](THREAT_MODEL.md) is the reference.
 
 **Summary.** A dedicated, read-only Android TV flavor of Pyxis (`dev.pyxis.tv`, `arm64-v8a`) that
 browses and streams encrypted Pyxis vaults from:

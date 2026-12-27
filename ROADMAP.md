@@ -21,11 +21,15 @@ For an overview, start with the [README](README.md).
 - Each vault chooses its algorithm: XChaCha20-Poly1305 or AES-256-GCM.
 - A versioned format, so new features (like recovery keys and post-quantum key sharing) can be added
   without breaking existing vaults.
-- Runs on Linux, Windows, macOS, and Android using free tools and services only.
+- Runs on Linux, Windows, and Android using free tools and services only.
 
 ### Non-goals (for now)
 
-- No built-in cloud sync or accounts. Pyxis stays 100% offline; the vault is just a folder you can sync yourself.
+- No built-in cloud sync or accounts. The vault is just a folder you can sync yourself. The desktop app,
+  the phone app, the CLI and pyxisOS stay 100% offline. Only the separate, read-only Android TV app
+  connects to a server, and only to one you enter ([Vault Law 19](LAWS.md)).
+- No macOS. The Flutter runner in `app/macos/` is left from the start of the project. Nobody builds or
+  tests it.
 - No hand-rolled crypto. Pyxis only combines well-reviewed crates.
 - Not claiming protection against malware running as your user or someone watching your screen.
 
@@ -41,7 +45,7 @@ For an overview, start with the [README](README.md).
 | Key design | Random 32-byte master key wrapped by a password-derived KEK | Changing the password re-wraps 32 bytes instead of re-encrypting everything |
 | Storage format | Authenticated fixed-size container pages (`vault.pxc`) + header v3 (`vault.pxh`) | Hides file count & individual sizes; streaming random access; tamper detection |
 | UI & bridge | **Flutter** (`app/`, Dart `^3.14.2`) + `flutter_rust_bridge` v2 (`pyxis-ffi`) + `media_kit` (`libmpv`) | Native desktop & Android UI, zero WebView quirks, direct in-memory video callbacks |
-| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`; narrow `unsafe` only in `pyxis-mlock` (OS `mlock`/`VirtualLock`) and `pyxis-ffi` (C-ABI/JNI); Clippy `-D warnings`; `rustfmt`; 18 property-test laws | Minimizes memory-safety attack surface while keeping OS key locking and zero-copy C/JNI interop |
+| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`; narrow `unsafe` only in `pyxis-mlock` (OS `mlock`/`VirtualLock`) and `pyxis-ffi` (C-ABI/JNI); Clippy `-D warnings`; `rustfmt`; 19 property-test laws | Minimizes memory-safety attack surface while keeping OS key locking and zero-copy C/JNI interop |
 
 ---
 
@@ -300,7 +304,7 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 #### Testing and CI
 
 - ✅ **Rust test suite** across `pyxis-mlock`, `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`, and `pyxis-ffi`, including
-  all **18 property-test laws** in [LAWS.md](LAWS.md) (`proptest`, configurable via
+  all **19 property-test laws** in [LAWS.md](LAWS.md) (`proptest`, configurable via
   `PYXIS_LAWS_CASES`), `format_doc` spec-contract tests, crash-recovery simulations, hostile
   ZIP/7z/RAR/AVI/PDF/ISO tests, EXIF scrubber, full-text note search, encrypted duplicate finder,
   Recovery Key + Keyfile 2FA E2E tests, and C-ABI null/tamper/use-after-drop tests for `mpv_stream.rs`.
@@ -311,8 +315,7 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 - ✅ **GitHub Actions:** `ci.yml` runs Rust fmt/clippy/tests on Ubuntu and Windows, Flutter +
   Live FFI on Linux, and a blocking **Android Rust FFI check** (`aarch64-linux-android`). Weekly
   `cargo audit`, Dependabot, commit-pinned actions, read-only tokens, plus manual `release-build.yml`
-  (Linux & Windows) and `android-apk.yml` workflows. *(macOS CI jobs are not currently enabled;
-  macOS can still be built locally.)*
+  (Linux & Windows) and `android-apk.yml` workflows.
 
 ### Performance
 
@@ -456,10 +459,10 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 #### Verification & Platform QA 🚧
 
 - ⬜ **Independent external security review** before claiming production security confidence.
-- ⬜ **Windows & macOS hardware verification:** test Flutter desktop bundles on real Windows and
-  macOS hardware (video/audio playback via `libmpv`, drag-and-drop, best-effort wipe without
+- ⬜ **Windows hardware verification:** test the Flutter desktop bundle on real Windows
+  hardware (video/audio playback via `libmpv`, drag-and-drop, best-effort wipe without
   hard-link counts/folder fsync on Windows, file locking during renames/deletes). Signed installers
-  are not free, so CI bundles remain unsigned; SmartScreen / Gatekeeper warnings are documented.
+  are not free, so CI bundles remain unsigned; the SmartScreen warning is documented.
 - ⬜ **Android multi-device QA:** test quick unlock across more devices (including StrongBox
   hardware; see [docs/BIOMETRIC.md](docs/BIOMETRIC.md) §5) and verify the adaptive Flutter phone UI,
   Kotlin bridge, share-sheet cold/warm starts, and per-provider deletion across more Android versions
@@ -585,6 +588,6 @@ Post-Quantum Hybrid Sharing are tracked in **Phases 3–6** under §5 above.)*
 - [x] README states the status plainly: pre-release, no independent audit, keep backups.
 - [ ] Turn on GitHub private vulnerability reporting right when the repository goes public.
 - [x] CI with tests, clippy, fmt, Flutter + live FFI, Android check, and `cargo audit` (Linux and
-      Windows; macOS CI can be re-enabled when needed).
+      Windows).
 - [ ] Ask experienced reviewers to read `vault.rs`, `container.rs`, `chunked.rs`, and `mpv_stream.rs` first.
 - [ ] Verify no test data with real passwords or personal files in git history.

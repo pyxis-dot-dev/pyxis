@@ -3,7 +3,8 @@
 Pyxis is an encrypted vault. These are the rules it must never break. Each
 rule is checked by property tests (`proptest`) in
 `crates/pyxis-core/src/laws.rs` (Laws 1–13 & 15–18) and
-`crates/pyxis-service/src/laws.rs` (Laws 11 & 14): each test states the rule
+`crates/pyxis-service/src/laws.rs` (Laws 11 & 14; Law 19 in
+`remote/direct/laws.rs`): each test states the rule
 once, then `proptest` tries it against many generated inputs (file sizes, keys,
 passwords, names, paths, malformed containers, kinds of damage). If a case
 breaks the rule, `proptest` shrinks it to a small example and prints it.
@@ -33,6 +34,14 @@ cargo test -p pyxis-core --lib laws::
 cargo test -p pyxis-service --lib laws::
 ```
 
+Law 19 is about the network code of the Android TV app, which is not compiled
+without its Cargo features:
+
+```sh
+scripts/check-network-code.py
+cargo test -p pyxis-service --features remote-direct,android-tv --lib laws::law19
+```
+
 For a longer soak run before a release, raise the number of cases per law:
 
 ```sh
@@ -57,6 +66,8 @@ Where the laws look:
   Joliet / Rock Ridge / El Torito disc image and DVD title table parsers,
   archive/disc/export path confinement, and XChaCha20-Poly1305 encrypted
   scratch spillover (`ArchiveScratch`).
+* **The network** (`pyxis-service`, Android TV only): which programs have
+  network code at all, and what a WebDAV or S3 server sends as a listing.
 
 Both ciphers, XChaCha20-Poly1305 and AES-256-GCM, are tested in every
 cryptographic law.
@@ -81,6 +92,7 @@ cryptographic law.
 | 16 | Merging loses nothing and revives nothing | `pyxis-core` | `law16_merging_loses_nothing_and_revives_nothing` |
 | 17 | A partly synced vault is a saved one or none | `pyxis-core` | `law17_a_partly_synced_vault_opens_at_a_saved_state_or_not_at_all` |
 | 18 | Cleaning up deletes nothing that is needed | `pyxis-core` | `law18_cleaning_up_deletes_nothing_that_is_needed` |
+| 19 | Only the TV app uses the network, and trusts nothing from it | `pyxis-service` (with `remote-direct`) | `law19_remote_listings_never_panic_or_escape`, `law19_remote_listings_keep_every_name`, `law19_hostile_listings_are_parsed_quickly`, `scripts/check-network-code.py`, `scripts/check-android-app.py` |
 
 ## 1. Round trip
 
@@ -452,6 +464,41 @@ them destroys files on all devices, as soon as the sync app passes it on.
 The last part of the rule, crashes during a compaction, and saves of which a part
 stays away for long have tests of their own in
 `crates/pyxis-core/src/container/packs/tests/clean.rs`.
+
+## 19. Only the TV app uses the network, and trusts nothing from it
+
+**Rule:**
+
+* The Android TV app (`dev.pyxis.tv`) is the only program with code that can
+  reach another computer. The desktop app, the phone app, the CLI and pyxisOS are
+  built without it: no network crate is in their dependency tree, and no source
+  file opens an IP socket. The one exception is the desktop's loopback server,
+  which only `127.0.0.1` can reach.
+* The phone app does not ask for the `INTERNET` permission, so Android itself
+  keeps it offline, whatever is in it.
+* Whatever a server sends as a listing, reading it never panics, takes time that
+  grows with its size only, and gives names that are one plain part of a path. A
+  folder can have 100,000 entries at most. Longer listings are refused.
+
+**Why:** "offline" is the promise that people choose Pyxis for. One dependency
+or one build flag in the wrong place would break it, and nobody would see that
+in the app. In the TV app, the server is the attacker: what it sends is read
+before any key can check it.
+
+**Checked by:** `scripts/check-network-code.py` for the dependency trees and
+the Rust sources, `app/test/security_and_invariants_test.dart` for the Dart
+code, and `scripts/check-android-app.py` for the permissions of both Android apps
+and the library inside a finished APK. All of them run in CI. The last point has
+property tests.
+
+**Limits:**
+
+* The checks know network crates by name (the lists are in the script). A new one
+  that is not on them is only found if it is noticed in review.
+* A C library could open a socket itself. `libmpv` may only use the protocols that
+  Pyxis allows ([THREAT_MODEL.md](docs/THREAT_MODEL.md)).
+* On a phone, a vault can be opened through another app that has access to the
+  network. That app only ever gets encrypted data.
 
 ## Review rule: plaintext never touches disk
 

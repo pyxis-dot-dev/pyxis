@@ -209,6 +209,43 @@ void main() {
       }
     });
 
+    test('Dart code never opens a network connection (Vault Law 19)', () {
+      // The TV app's clients are in Rust, behind the `remote-direct` feature.
+      // The one socket is pyxisOS' own daemon, over a Unix socket.
+      const network = [
+        'HttpClient',
+        'HttpServer',
+        'WebSocket',
+        'RawSocket',
+        'RawDatagramSocket',
+        'SecureSocket',
+        'ServerSocket',
+        'Socket.connect',
+        'NetworkImage',
+        'Image.network',
+        'SvgPicture.network',
+        'package:http/',
+        'package:dio/',
+      ];
+      for (final entity in Directory('lib').listSync(recursive: true)) {
+        if (entity is! File || !entity.path.endsWith('.dart')) continue;
+        final path = entity.path.replaceAll('\\', '/');
+        final src = _stripCodeComments(entity.readAsStringSync());
+        for (final name in network) {
+          if (path == 'lib/platform/pyxis_os.dart' &&
+              name == 'Socket.connect') {
+            expect(
+              src,
+              contains('InternetAddressType.unix'),
+              reason: '$path may only use a Unix socket',
+            );
+            continue;
+          }
+          expect(src.contains(name), isFalse, reason: '$path uses $name');
+        }
+      }
+    });
+
     test('UI widgets resolve colors via PyxisPalette.of(context) instead of hardcoded PyxisColors', () {
       final libDir = Directory('lib');
       for (final entity in libDir.listSync(recursive: true)) {
