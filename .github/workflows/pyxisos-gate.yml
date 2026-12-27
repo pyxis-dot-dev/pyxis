@@ -1,0 +1,200 @@
+# Builds the real pyxisOS image (signed, with the UI) and runs the QEMU gate on
+# it: scripts/verify-qemu.py boots the image and checks the laws (LAW-07.3).
+#
+# The image is signed with throwaway keys made for this one run (LAW-04.1):
+# the workflow uses no secrets and never sees the owner's keys. The image and
+# the keys are deleted with the runner and are never uploaded or cached.
+# Release images are built and signed by the owner, outside CI.
+#
+# Pull requests run it when they touch a file below. Kiosk code that shares a
+# file with the desktop app, and dependency updates, cannot be named by path:
+# start the workflow by hand on the branch, or let the weekly run catch them.
+# The weekly run also catches changes in Arch, whose current packages go into
+# the image.
+
+name: pyxisOS gate
+
+on:
+  pull_request:
+    paths:
+      - "pyxis-sysd/**"
+      - "systemd/**"
+      - "mkosi/**"
+      - "scripts/build-image.sh"
+      - "scripts/verify-qemu.py"
+      # The gate writes its test stick with this script.
+      - "scripts/make-stick.sh"
+      - "app/lib/**/pyxis_os*.dart"
+      - ".github/workflows/pyxisos-gate.yml"
+  schedule:
+    # Wednesdays 03:41 UTC (an odd minute: on the hour GitHub is busiest).
+    - cron: "41 3 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pyxisos-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  gate:
+    name: Build the image and run the QEMU gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    # Arch is the tested build host, and the gate runs the host's `pyxis` CLI
+    # inside the guest, so both need the same (current Arch) glibc. The digest
+    # pins what we start from; the packages are brought up to date below.
+    container:
+      image: archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+      # mkosi needs user namespaces and mounts, which Docker's default profile
+      # blocks, and QEMU needs /dev/kvm. The runner is a VM used only once.
+      options: --privileged
+      volumes:
+        # Mounted only to delete it: see "Free disk space".
+        - /usr/local/lib/android:/host-android
+    defaults:
+      run:
+        # Steps run as `builder`, except those that say `shell: bash` (root).
+        # mkosi run by root leaves other file owners in the image than the
+        # unprivileged build that developers and releases use, so the gate
+        # would test a different image.
+        shell: setpriv --reuid builder --regid builder --init-groups bash --noprofile --norc -eo pipefail {0}
+    steps:
+      # Without KVM the gate would need hours, so stop before building anything.
+      - name: Check the runner (KVM, memory)
+        shell: bash
+        run: |
+          uname -r
+          lscpu | grep -E "^(CPU\(s\)|Model name|Hypervisor vendor)"
+          free -m
+          if ! { [ -c /dev/kvm ] && (: <>/dev/kvm); }; then
+            echo "::error::No usable /dev/kvm on this runner"
+            exit 1
+          fi
+
+      # Some runners start with only about 16 GB free, and the tools, Flutter,
+      # the Cargo build, mkosi's workspace and the test images share it. The
+      # Android SDK and CodeQL are not used here.
+      - name: Free disk space
+        shell: bash
+        run: |
+          df -h /
+          rm -rf /host-android/* "$RUNNER_TOOL_CACHE/CodeQL"
+          df -h /
+
+      - name: Install the build and gate tools
+        shell: bash
+        run: |
+          # The container has no local pacman key yet, and its keyring may be
+          # older than the packages.
+          pacman-key --init
+          pacman -Sy --noconfirm --needed --noprogressbar archlinux-keyring
+          packages=(
+            # pyxisOS/BUILDING.md, section 1
+            mkosi systemd-ukify erofs-utils openssl rustup
+            qemu-base qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci
+            edk2-ovmf swtpm virt-firmware
+            dosfstools exfatprogs e2fsprogs mtools util-linux
+            # Flutter's Linux desktop build, as in ci.yml
+            clang cmake ninja gtk3 mpv
+            # Base tools: a C toolchain, mkosi's initrd (cpio), make-stick.sh
+            # (cmp), and what Flutter and its action call (git, jq, unzip)
+            base-devel cpio diffutils git jq unzip
+          )
+          pacman -Su --noconfirm --needed --noprogressbar "${packages[@]}"
+          rm -f /var/cache/pacman/pkg/*
+
+      - name: Add the unprivileged build user
+        shell: bash
+        run: |
+          # The same user ID as the runner's, which owns $HOME and $RUNNER_TEMP.
+          useradd --uid "$(stat -c %u "$RUNNER_TEMP")" --user-group \
+            --home-dir "$HOME" --no-create-home builder
+          # Ubuntu's kernel denies capabilities in unprivileged user namespaces,
+          # and mkosi needs them. This changes the runner, not pyxisOS.
+          sysctl --ignore --write kernel.apparmor_restrict_unprivileged_unconfined=0
+          sysctl --ignore --write kernel.apparmor_restrict_unprivileged_userns=0
+          chmod 0666 /dev/kvm
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No caches in this workflow: the gate tests a clean build, and nothing
+      # signed with the throwaway keys can end up in one.
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc  # v2.24.0
+        with:
+          channel: stable
+
+      - name: Hand the checkout and Flutter to the build user
+        shell: bash
+        run: chown -R builder:builder "$GITHUB_WORKSPACE" "$FLUTTER_ROOT" "$HOME"
+
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Build the pyxis CLI (the gate makes its test vaults with it)
+        run: cargo build --release --locked -p pyxis-cli
+
+      # Two different keys: build-image.sh refuses one key for both jobs.
+      - name: Make throwaway signing keys
+        run: |
+          keys="$RUNNER_TEMP/throwaway-keys"
+          umask 077
+          mkdir "$keys"
+          for name in secureboot pcr-signing; do
+            openssl req -new -x509 -newkey rsa:2048 -nodes -days 2 -sha256 \
+              -subj "/CN=pyxisOS CI throwaway $name/" \
+              -keyout "$keys/$name.key" -out "$keys/$name.crt"
+          done
+
+      - name: Build the image
+        timeout-minutes: 60
+        run: |
+          keys="$RUNNER_TEMP/throwaway-keys"
+          export PYXIS_SB_KEY="$keys/secureboot.key" PYXIS_SB_CERT="$keys/secureboot.crt"
+          export PYXIS_PCR_KEY="$keys/pcr-signing.key" PYXIS_PCR_CERT="$keys/pcr-signing.crt"
+          export PYXIS_MKOSI_WORKSPACE="$RUNNER_TEMP/mkosi-workspace"
+          scripts/build-image.sh
+
+      # Right after the build, also when it failed or was cancelled: the gate
+      # and the upload below never run while the keys exist.
+      - name: Delete the throwaway keys
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/throwaway-keys"
+
+      # --accel kvm: fail instead of silently falling back to slow emulation.
+      # The step's own limit makes a hang a failure, so the logs are uploaded.
+      - name: Run the QEMU gate
+        timeout-minutes: 60
+        run: scripts/verify-qemu.py --accel kvm --tests commit,secureboot
+
+      - name: Show the disk space left
+        if: always()
+        shell: bash
+        run: df -h /
+
+      # Serial consoles, journals and screenshots of the test boots. Only
+      # logs/: the rest of .verify-work holds parts of the signed image.
+      - name: Upload the gate's logs (kept 5 days)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pyxisos-gate-logs
+          path: .verify-work/logs/
+          # .verify-work is a hidden directory.
+          include-hidden-files: true
+          retention-days: 5
+          if-no-files-found: ignore
