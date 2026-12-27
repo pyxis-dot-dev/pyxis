@@ -164,11 +164,16 @@ class Emulator:
         self.tree = xml
         return nodes
 
-    def wait_for(self, pattern: str, seconds: int = 60, tappable: bool = False) -> Node:
+    def wait_for(self, pattern: str, seconds: int = 60, tappable: bool = False,
+                 without: str | None = None) -> Node:
+        """`without` must not be on the same screen. A look of its own would
+        prove nothing: that one can come back empty."""
         end = time.monotonic() + seconds
         while True:
             nodes = self.nodes()
             if node := find(nodes, pattern, tappable):
+                if without and find(nodes, without):
+                    raise Failure(f"{without!r} is there together with {pattern!r}")
                 return node
             if time.monotonic() > end:
                 shown = [n.text for n in nodes if n.text]
@@ -208,6 +213,8 @@ class Emulator:
                 continue
             field = fields[index]
             self.tap(field)
+            # Until it has the focus, keys go to the field that had it before.
+            time.sleep(1)
             if field.text:
                 self.shell("input", "keyevent", "KEYCODE_MOVE_END",
                            *["KEYCODE_DEL"] * len(field.text))
@@ -225,7 +232,7 @@ class Emulator:
 
     def start_app(self) -> str:
         self.shell("am", "start", "-W", "-n", f"{APP}/.MainActivity", timeout=SLOW)
-        self.wait_for("New vault", SLOW, tappable=True)
+        self.wait_for("New vault", SLOW, tappable=True, without="Lock vault")
         return self.shell("pidof", APP)
 
     def check_same_process(self, pid: str) -> None:
@@ -237,12 +244,6 @@ class Emulator:
 def unlock(emu: Emulator, password: str) -> None:
     emu.type_into(0, password)
     emu.tap_button("Unlock")
-
-
-def expect_locked(emu: Emulator) -> None:
-    emu.wait_for("New vault", tappable=True)
-    if find(emu.nodes(), "Lock vault"):
-        raise Failure("the vault is still open")
 
 
 def use_app(emu: Emulator, apk: Path) -> None:
@@ -299,15 +300,13 @@ def use_app(emu: Emulator, apk: Path) -> None:
 
     step("Lock it")
     emu.tap_button("Lock vault")
-    expect_locked(emu)
+    emu.wait_for("New vault", tappable=True, without="Lock vault")
 
     step("Try a wrong password")
     emu.tap_button(rf"{VAULT}\n.*")
     emu.wait_for("Unlock vault")
     unlock(emu, WRONG_PASSWORD)
-    emu.wait_for("Wrong password.*", SLOW)
-    if find(emu.nodes(), "Lock vault"):
-        raise Failure("the wrong password opened the vault")
+    emu.wait_for("Wrong password.*", SLOW, without="Lock vault")
 
     step("Unlock it with the right one")
     unlock(emu, PASSWORD)
@@ -319,7 +318,6 @@ def use_app(emu: Emulator, apk: Path) -> None:
     if emu.shell("pidof", APP, check=False):
         raise Failure("the app still runs after a force-stop")
     pid = emu.start_app()
-    expect_locked(emu)
     emu.tap_button(rf"{VAULT}\n.*")
     emu.wait_for("Unlock vault")
     unlock(emu, PASSWORD)
