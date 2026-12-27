@@ -52,6 +52,11 @@ android {
         create("tv") {
             dimension = "formFactor"
             applicationId = "dev.pyxis.tv"
+            // Many Android TV boxes (including Google TV Streamer & Chromecast w/ Google TV)
+            // run 32-bit armeabi-v7a userspace even on 64-bit SoCs.
+            ndk {
+                abiFilters += listOf("armeabi-v7a")
+            }
         }
     }
 
@@ -134,9 +139,17 @@ fun registerRustBuildTask(
     val args = mutableListOf(
         "cargo", "ndk",
         "-t", "arm64-v8a",
-        "-o", outDir.absolutePath,
-        "build",
-        "-p", "pyxis-ffi",
+    )
+    if (tv) {
+        args.add("-t")
+        args.add("armeabi-v7a")
+    }
+    args.addAll(
+        listOf(
+            "-o", outDir.absolutePath,
+            "build",
+            "-p", "pyxis-ffi",
+        ),
     )
     if (release) args.add("--release")
     val features = mutableListOf<String>()

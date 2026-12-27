@@ -70,8 +70,8 @@ stack for Android phones (using Android's Storage Access Framework `DocumentsPro
 
 ### Confirmed decisions & scope
 
-- **ABI:** **`arm64-v8a` only** for v1 (Nvidia Shield TV Pro, Google TV Streamer, modern 64-bit
-  Android TV boxes). `armeabi-v7a` for older 32-bit sticks may be evaluated later.
+- **ABI:** **`arm64-v8a` + `armeabi-v7a`** for the `tv` flavor (verified on real Google TV Streamer
+  `kirkwood`, which runs 32-bit `armeabi-v7a` Android TV userspace; `phone` stays `arm64-v8a`-only).
 - **Read-only everywhere on TV:** Browse folders and tags, search by filename, view photos and run
   slideshows, play audio, and stream videos (including `.iso` / DVD-Video titles). Zero writes to
   remote servers or attached USB drives.
