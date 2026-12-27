@@ -102,11 +102,17 @@ impl super::Packs {
         self.source = Some(source);
     }
 
-    /// [`ContainerError::ViewOnly`] unless all files are in the vault folder.
+    /// Marks local packs read-only so zero writes or deletes are allowed.
+    pub(in crate::container) fn set_read_only(&mut self) {
+        self.read_only = true;
+    }
+
+    /// [`ContainerError::ViewOnly`] unless all files are local and writable.
     pub(in crate::container) fn check_local(&self) -> Result<(), ContainerError> {
-        match self.source {
-            None => Ok(()),
-            Some(_) => Err(ContainerError::ViewOnly),
+        if self.read_only || self.source.is_some() {
+            Err(ContainerError::ViewOnly)
+        } else {
+            Ok(())
         }
     }
 }

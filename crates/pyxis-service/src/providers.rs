@@ -14,6 +14,7 @@ use pyxis_core::problem::Problem;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// One item returned by a native file picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +231,30 @@ impl PlatformPathsProvider for StaticPathsProvider {
     }
 }
 
+/// Sealed remote transport credential returned by Android Keystore
+/// (`RemoteCredsPlugin.kt`). Never stores vault passphrases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedRemoteCred {
+    pub iv: Vec<u8>,
+    pub sealed: Vec<u8>,
+    pub level: String,
+}
+
+/// Hardware-backed Keystore wrapper for saved direct-remote transport
+/// credentials (SFTP password/key, WebDAV password/token, S3 secret key).
+pub trait RemoteCredsProvider: Send + Sync + 'static {
+    fn seal(&self, alias: &str, secret: &[u8], aad: &[u8]) -> Result<SealedRemoteCred, AppError>;
+    fn open(
+        &self,
+        alias: &str,
+        iv: &[u8],
+        sealed: &[u8],
+        aad: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, AppError>;
+    fn delete(&self, alias: &str) -> Result<(), AppError>;
+    fn purge(&self, keep_aliases: &[String]) -> Result<(), AppError>;
+}
+
 /// Bundle of host platform providers injected into [`crate::AppService`].
 #[derive(Clone)]
 pub struct HostProviders {
@@ -238,6 +263,7 @@ pub struct HostProviders {
     pub picker: Arc<dyn FilePickerProvider>,
     pub share: Arc<dyn ShareProvider>,
     pub keystore: Option<Arc<dyn KeystoreProvider>>,
+    pub remote_creds: Option<Arc<dyn RemoteCredsProvider>>,
 }
 
 impl Default for HostProviders {
@@ -248,6 +274,7 @@ impl Default for HostProviders {
             picker: Arc::new(NoopFilePicker),
             share: Arc::new(NoopShareProvider),
             keystore: None,
+            remote_creds: None,
         }
     }
 }

@@ -266,7 +266,7 @@ fn find(place: &Place, reach: &Reach, should_stop: &dyn Fn() -> bool) -> Result<
     Ok(found)
 }
 
-fn single_file() -> AppError {
+pub(super) fn single_file() -> AppError {
     let mut e = AppError::with(
         Problem::NotOnThisDevice,
         "This vault is one large file. Only a vault that was made for a synced folder can be \

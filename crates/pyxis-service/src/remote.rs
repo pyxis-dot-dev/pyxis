@@ -14,12 +14,16 @@
 
 mod cache;
 mod copy;
+pub mod direct;
 mod fetch;
 mod mirror;
 mod upload;
 
 pub use copy::CopyDest;
 pub(crate) use copy::NewSynced;
+pub use direct::{
+    DirectCredentialMode, DirectHostKeyChallenge, DirectProfile, DirectProtocol, DirectTestResult,
+};
 pub use fetch::with_cancel;
 
 use crate::errors::AppError;
@@ -60,8 +64,17 @@ const LOOK_LABEL: &str = "Checking what is new in the vault…";
 pub(crate) struct RemoteState {
     /// Held while a mirror is made, changed or deleted.
     files: Mutex<()>,
-    /// The last vault that was looked at.
+    /// The last vault that was looked at (SAF).
     found: Mutex<Option<Found>>,
+    /// The last direct remote vault that was looked at.
+    #[cfg(feature = "remote-direct")]
+    found_direct: Mutex<Option<direct::FoundDirect>>,
+    /// Optional disk `PageCache` cap override in bytes (`Some(0)` = RAM-only).
+    cache_limit_override: Mutex<Option<u64>>,
+    /// Session-only transport secrets for `AskEveryTime` direct profiles.
+    /// Held strictly in `Zeroizing` RAM and wiped on Lock, deletion, or drop.
+    #[cfg(feature = "remote-direct")]
+    direct_session_secrets: Mutex<HashMap<String, zeroize::Zeroizing<String>>>,
     /// Something waits for the other app that `cancel` ends.
     is_waiting: AtomicBool,
     /// Where the next copy goes.
@@ -71,6 +84,17 @@ pub(crate) struct RemoteState {
     limits: Mutex<Option<Limits>>,
     #[cfg(test)]
     patience: Mutex<Option<upload::Patience>>,
+}
+
+impl RemoteState {
+    /// Wipes any RAM-only transport secrets staged for `AskEveryTime` direct profiles.
+    pub(crate) fn clear_direct_secrets(&self) {
+        #[cfg(feature = "remote-direct")]
+        {
+            guard(&self.direct_session_secrets).clear();
+            *guard(&self.found_direct) = None;
+        }
+    }
 }
 
 struct Found {
@@ -94,25 +118,95 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// The open vault's connection to the other app.
-pub(crate) struct Remote {
-    place: Place,
-    packs: Arc<Fetcher>,
+/// The open vault's connection to another app (SAF) or direct remote server.
+pub(crate) struct Remote(RemoteKind);
+
+enum RemoteKind {
+    Saf {
+        place: Place,
+        packs: Arc<Fetcher>,
+    },
+    #[cfg(feature = "remote-direct")]
+    Direct {
+        profile: DirectProfile,
+        packs: Arc<direct::DirectFetcher>,
+    },
 }
 
 impl Remote {
-    pub(crate) fn close(&self) {
-        self.packs.close();
+    fn saf(place: Place, packs: Arc<Fetcher>) -> Self {
+        Self(RemoteKind::Saf { place, packs })
     }
 
-    /// What the other app calls the vault's folder.
+    #[cfg(feature = "remote-direct")]
+    fn direct(profile: DirectProfile, packs: Arc<direct::DirectFetcher>) -> Self {
+        Self(RemoteKind::Direct { profile, packs })
+    }
+
+    pub(crate) fn close(&self) {
+        match &self.0 {
+            RemoteKind::Saf { packs, .. } => packs.close(),
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { packs, .. } => packs.close(),
+        }
+    }
+
+    /// What the other app or direct profile calls the vault.
     pub(crate) fn name(&self) -> &str {
-        &self.place.name
+        match &self.0 {
+            RemoteKind::Saf { place, .. } => &place.name,
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { profile, .. } => &profile.label,
+        }
     }
 
     /// The size of all packs.
     pub(crate) fn total_bytes(&self) -> u64 {
-        self.packs.packs().iter().map(|(_, bytes)| bytes).sum()
+        match &self.0 {
+            RemoteKind::Saf { packs, .. } => packs.packs().iter().map(|(_, bytes)| bytes).sum(),
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { packs, .. } => packs.packs().iter().map(|(_, bytes)| bytes).sum(),
+        }
+    }
+
+    pub(crate) fn failures(&self) -> u64 {
+        match &self.0 {
+            RemoteKind::Saf { packs, .. } => packs.failures(),
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { packs, .. } => packs.failures(),
+        }
+    }
+
+    pub(crate) fn cached_bytes(&self) -> u64 {
+        match &self.0 {
+            RemoteKind::Saf { packs, .. } => packs.cached_bytes(),
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { packs, .. } => packs.cached_bytes(),
+        }
+    }
+
+    pub(crate) fn forget_all(&self) {
+        match &self.0 {
+            RemoteKind::Saf { packs, .. } => packs.forget_all(),
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { packs, .. } => packs.forget_all(),
+        }
+    }
+
+    pub(crate) fn interrupt(&self) {
+        match &self.0 {
+            RemoteKind::Saf { packs, .. } => packs.interrupt(),
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { packs, .. } => packs.interrupt(),
+        }
+    }
+
+    pub(crate) fn pack_source(&self) -> Arc<dyn PackSource> {
+        match &self.0 {
+            RemoteKind::Saf { packs, .. } => packs.clone(),
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { packs, .. } => packs.clone(),
+        }
     }
 }
 
@@ -145,7 +239,7 @@ impl Session {
         &self,
         f: impl FnOnce() -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        let failures = || self.remote.as_ref().map(|remote| remote.packs.failures());
+        let failures = || self.remote.as_ref().map(|remote| remote.failures());
         let before = failures();
         f().map_err(|e| {
             if self.closed.load(Ordering::SeqCst) || failures() == before {
@@ -167,6 +261,21 @@ impl Session {
 }
 
 impl AppService {
+    /// Sets the encrypted ciphertext `PageCache` disk limit for remote vaults.
+    /// `None` restores the default (`min(1 GiB, free / 4)`); `Some(0)` runs
+    /// strictly RAM-only without writing to `PageCache`.
+    pub fn set_remote_cache_limit(&self, limit_bytes: Option<u64>) {
+        *guard(&self.remote.cache_limit_override) = limit_bytes;
+    }
+
+    pub(super) fn cache_limit_for(&self, dir: &Path) -> u64 {
+        match *guard(&self.remote.cache_limit_override) {
+            Some(0) => 0,
+            Some(limit) => limit.min(cache_limit(dir)),
+            None => cache_limit(dir),
+        }
+    }
+
     fn remote_root(&self) -> Result<PathBuf, AppError> {
         Ok(self.providers.paths.app_data_dir()?.join(REMOTE_DIR))
     }
@@ -182,12 +291,26 @@ impl AppService {
     }
 
     pub(crate) fn is_remote(&self, dir: &Path) -> bool {
-        self.remote_place(dir).is_some()
+        #[cfg(feature = "remote-direct")]
+        {
+            self.remote_place(dir).is_some() || self.direct_profile_of(dir).is_some()
+        }
+        #[cfg(not(feature = "remote-direct"))]
+        {
+            self.remote_place(dir).is_some()
+        }
     }
 
-    /// What the other app calls the folder with this vault.
+    /// What the other app or direct profile calls the folder with this vault.
     pub(crate) fn remote_name(&self, dir: &Path) -> Option<String> {
-        self.remote_place(dir).map(|place| place.name)
+        if let Some(place) = self.remote_place(dir) {
+            return Some(place.name);
+        }
+        #[cfg(feature = "remote-direct")]
+        if let Some(profile) = self.direct_profile_of(dir) {
+            return Some(profile.label);
+        }
+        None
     }
 
     fn remote_limits(&self) -> Limits {
@@ -251,13 +374,13 @@ impl AppService {
 
     /// What the page is told about a vault that was chosen.
     pub(crate) fn folder_info(&self, dir: &Path) -> FolderInfo {
-        match self.remote_place(dir) {
-            Some(place) => FolderInfo {
+        if let Some(name) = self.remote_name(dir) {
+            return FolderInfo {
                 remote: true,
-                ..FolderInfo::for_dir(dir, place.name, "vault")
-            },
-            None => FolderInfo::for_dir(dir, dir.display().to_string(), "vault"),
+                ..FolderInfo::for_dir(dir, name, "vault")
+            };
         }
+        FolderInfo::for_dir(dir, dir.display().to_string(), "vault")
     }
 
     /// Brings the copy in `dir` up to date. The caller holds `remote.files`.
@@ -305,9 +428,13 @@ impl AppService {
         }
     }
 
-    /// Looks what is new, if the vault in `dir` is in another app and that was
+    /// Looks what is new, if the vault in `dir` is remote and that was
     /// not done just now. Comes before anything in `dir` is read.
     pub(crate) fn update_if_remote(&self, dir: &Path) -> Result<(), AppError> {
+        #[cfg(feature = "remote-direct")]
+        if self.update_if_direct_remote(dir)? {
+            return Ok(());
+        }
         let Some(place) = self.remote_place(dir) else {
             return Ok(());
         };
@@ -320,14 +447,18 @@ impl AppService {
         self.look_at_remote(dir, &place)
     }
 
-    /// Opens the vault in `dir` through the other app. `None` if it is not in
-    /// one.
+    /// Opens the vault in `dir` through the other app or direct remote server.
+    /// `None` if it is a local vault.
     pub(crate) fn open_remote(
         &self,
         dir: &Path,
         key: &VaultKey,
         lock: &VaultLock,
     ) -> Result<Option<(Container, Remote)>, AppError> {
+        #[cfg(feature = "remote-direct")]
+        if let Some(opened) = self.open_direct_remote(dir, key, lock)? {
+            return Ok(Some(opened));
+        }
         let Some(place) = self.remote_place(dir) else {
             return Ok(None);
         };
@@ -342,7 +473,8 @@ impl AppService {
         let header = store::read_header(dir).map_err(AppError::of)?;
         let page_size = header.container().page_size;
         let pages = dir.join(PAGES_DIR);
-        let cache = PageCache::open(pages, page_size, cache_limit(dir)).map_err(AppError::of)?;
+        let cache =
+            PageCache::open(pages, page_size, self.cache_limit_for(dir)).map_err(AppError::of)?;
         let open = self.reach().opener();
         let fetcher = Arc::new(Fetcher::new(open, page_size, cache, self.remote_limits()));
         fetcher.set_packs(packs);
@@ -350,7 +482,7 @@ impl AppService {
             Container::open_from(dir, key.duplicate(), lock, fetcher.clone()).map_err(AppError::of)
         })?;
         let packs = fetcher;
-        Ok(Some((container, Remote { place, packs })))
+        Ok(Some((container, Remote::saf(place, packs))))
     }
 
     /// Looks what other devices have saved in the open vault since it was
@@ -361,23 +493,38 @@ impl AppService {
             AppError::with(Problem::InvalidInput, "This vault is on this device.")
         })?;
         let _files = guard(&self.remote.files);
-        self.look_at_remote(&session.dir, &remote.place)?;
-        self.same_open_session(&session)?;
-        // The password may be another one now.
-        session.check_on_disk()?;
-        let Some(found) = guard(&self.remote.found).take() else {
-            return Err(mirror::unreachable());
-        };
-        remote.packs.set_packs(found.packs);
-        self.cancellable(|| session.reopen_remote(remote))
+        match &remote.0 {
+            RemoteKind::Saf { place, packs } => {
+                self.look_at_remote(&session.dir, place)?;
+                self.same_open_session(&session)?;
+                // The password may be another one now.
+                session.check_on_disk()?;
+                let Some(found) = guard(&self.remote.found).take() else {
+                    return Err(mirror::unreachable());
+                };
+                packs.set_packs(found.packs);
+                self.cancellable(|| session.reopen_remote(remote))
+            }
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { profile, packs } => {
+                self.look_at_direct_remote(&session.dir, profile, Some(packs.client()))?;
+                self.same_open_session(&session)?;
+                session.check_on_disk()?;
+                let Some(found) = guard(&self.remote.found_direct).take() else {
+                    return Err(mirror::unreachable());
+                };
+                packs.set_packs(found.packs);
+                self.cancellable(|| session.reopen_remote(remote))
+            }
+        }
     }
 
-    /// `None` if the open vault is not in another app.
+    /// `None` if the open vault is not remote.
     pub fn remote_details(&self) -> Result<Option<RemoteDetails>, AppError> {
         self.with_session(|session| {
             Ok(session.remote.as_ref().map(|remote| RemoteDetails {
                 name: remote.name().to_owned(),
-                cached_bytes: remote.packs.cached_bytes(),
+                cached_bytes: remote.cached_bytes(),
             }))
         })
     }
@@ -386,20 +533,20 @@ impl AppService {
     pub fn clear_remote_cache(&self) -> Result<(), AppError> {
         self.with_session(|session| {
             if let Some(remote) = &session.remote {
-                remote.packs.forget_all();
+                remote.forget_all();
             }
             Ok(())
         })
     }
 
-    /// Nobody waits for the other app any more. Comes before what must not be
+    /// Nobody waits for the remote server any more. Comes before what must not be
     /// held up, such as locking the vault, and never takes long itself.
     pub fn interrupt_remote(&self) {
         let remote = self
             .current_session()
             .and_then(|session| session.remote.clone());
         if let Some(remote) = remote {
-            remote.packs.interrupt();
+            remote.interrupt();
         }
     }
 
@@ -481,7 +628,7 @@ impl Session {
     fn reopen_remote(&self, remote: &Remote) -> Result<(), AppError> {
         let container = self.with_held_lock(|lock| {
             let key = self.with_key(|key| Ok(key.duplicate()))?;
-            Container::open_from(&self.dir, key, lock, remote.packs.clone()).map_err(AppError::of)
+            Container::open_from(&self.dir, key, lock, remote.pack_source()).map_err(AppError::of)
         })?;
         {
             let mut open = crate::rw_write(&self.container);

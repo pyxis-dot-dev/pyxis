@@ -13,6 +13,10 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 default = []
 # Play Store build (Android): omit all-files storage permission and keep vaults inside app storage.
 play-store = ["pyxis-service/play-store"]
+# Android TV direct remote vault clients (SFTP / WebDAV / S3).
+remote-direct = ["pyxis-service/remote-direct"]
+# Android TV read-only enforcement.
+android-tv = ["pyxis-service/android-tv"]
 
 [dependencies]
 pyxis-core = { path = "../pyxis-core" }

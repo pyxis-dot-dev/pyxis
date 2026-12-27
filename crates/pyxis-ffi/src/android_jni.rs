@@ -15,7 +15,10 @@ use pyxis_core::problem::Problem;
 use pyxis_core::quick::KeyLevel;
 use pyxis_service::errors::AppError;
 use pyxis_service::platform;
-use pyxis_service::providers::{FilePickerProvider, PickedEntry, PickedTreeInfo, ShareProvider};
+use pyxis_service::providers::{
+    FilePickerProvider, PickedEntry, PickedTreeInfo, RemoteCredsProvider, SealedRemoteCred,
+    ShareProvider,
+};
 use pyxis_service::quick::keystore::{Device, Keystore, KsError, Prompted, Sealed};
 use pyxis_service::quick::{from_hex, to_hex};
 use pyxis_service::tree::DocChild;
@@ -655,5 +658,141 @@ impl Keystore for AndroidKeystore {
         a.data = to_hex(data);
         let r = self.ks_call("quickMac", &a)?;
         fixed(&r.mac).ok_or(KsError::Damaged)
+    }
+}
+
+// ---- Android TV saved remote transport credentials -------------------------
+
+#[derive(Serialize)]
+struct RemoteCredArgs<'a> {
+    alias: &'a str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    secret: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    aad: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    iv: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    sealed: String,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    keep: &'a [String],
+}
+
+#[derive(Deserialize, Default)]
+struct RemoteCredReply {
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    iv: String,
+    #[serde(default)]
+    sealed: String,
+    #[serde(default)]
+    level: String,
+    #[serde(default)]
+    secret: String,
+}
+
+fn remote_cred_error(code: &str) -> AppError {
+    match code {
+        "damaged" => AppError::kind(Problem::Damaged),
+        "invalidated" => AppError::with(
+            Problem::RemoteAuthFailed,
+            "The saved server credential is no longer valid on this device. Enter it again.",
+        ),
+        "insecure" => AppError::with(
+            Problem::NotOnThisDevice,
+            "Hardware-backed Android Keystore is required to save server credentials.",
+        ),
+        _ => AppError::with(
+            Problem::Other,
+            "Could not access saved server credentials on this device.",
+        ),
+    }
+}
+
+/// Hardware-backed Android Keystore credential wrapper bridged to
+/// `RemoteCredsPlugin.kt` via `PyxisAndroidHost.callRemoteCreds`.
+pub(crate) struct AndroidRemoteCreds;
+
+impl AndroidRemoteCreds {
+    fn call(&self, command: &str, args: &RemoteCredArgs<'_>) -> Result<RemoteCredReply, AppError> {
+        let payload = Zeroizing::new(serde_json::to_string(args).map_err(AppError::of)?);
+        let raw = Zeroizing::new(call_host_string("callRemoteCreds", command, &payload)?);
+        serde_json::from_str::<RemoteCredReply>(&raw).map_err(AppError::of)
+    }
+}
+
+impl RemoteCredsProvider for AndroidRemoteCreds {
+    fn seal(&self, alias: &str, secret: &[u8], aad: &[u8]) -> Result<SealedRemoteCred, AppError> {
+        let args = RemoteCredArgs {
+            alias,
+            secret: to_hex(secret),
+            aad: to_hex(aad),
+            iv: String::new(),
+            sealed: String::new(),
+            keep: &[],
+        };
+        let reply = self.call("remoteCredSeal", &args)?;
+        if !reply.error.is_empty() {
+            return Err(remote_cred_error(&reply.error));
+        }
+        let iv = from_hex(&reply.iv).ok_or_else(|| AppError::kind(Problem::Damaged))?;
+        let sealed = from_hex(&reply.sealed).ok_or_else(|| AppError::kind(Problem::Damaged))?;
+        Ok(SealedRemoteCred {
+            iv,
+            sealed,
+            level: reply.level,
+        })
+    }
+
+    fn open(
+        &self,
+        alias: &str,
+        iv: &[u8],
+        sealed: &[u8],
+        aad: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, AppError> {
+        let args = RemoteCredArgs {
+            alias,
+            secret: String::new(),
+            aad: to_hex(aad),
+            iv: to_hex(iv),
+            sealed: to_hex(sealed),
+            keep: &[],
+        };
+        let mut reply = self.call("remoteCredOpen", &args)?;
+        let secret_hex = Zeroizing::new(std::mem::take(&mut reply.secret));
+        if !reply.error.is_empty() {
+            return Err(remote_cred_error(&reply.error));
+        }
+        from_hex(&secret_hex)
+            .map(Zeroizing::new)
+            .ok_or_else(|| AppError::kind(Problem::Damaged))
+    }
+
+    fn delete(&self, alias: &str) -> Result<(), AppError> {
+        let args = RemoteCredArgs {
+            alias,
+            secret: String::new(),
+            aad: String::new(),
+            iv: String::new(),
+            sealed: String::new(),
+            keep: &[],
+        };
+        let _ = self.call("remoteCredDelete", &args);
+        Ok(())
+    }
+
+    fn purge(&self, keep_aliases: &[String]) -> Result<(), AppError> {
+        let args = RemoteCredArgs {
+            alias: "",
+            secret: String::new(),
+            aad: String::new(),
+            iv: String::new(),
+            sealed: String::new(),
+            keep: keep_aliases,
+        };
+        let _ = self.call("remoteCredPurge", &args);
+        Ok(())
     }
 }

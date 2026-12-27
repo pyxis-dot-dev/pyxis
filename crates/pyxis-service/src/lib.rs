@@ -66,7 +66,7 @@ pub use errors::AppError;
 pub use platform::{Feature, Platform};
 pub use providers::{
     BiometricProvider, EventSink, FilePickerProvider, HostProviders, KeystoreProvider, PickedEntry,
-    PickedTreeInfo, PlatformPathsProvider, ShareProvider,
+    PickedTreeInfo, PlatformPathsProvider, RemoteCredsProvider, SealedRemoteCred, ShareProvider,
 };
 use pyxis_core::MIN_PASSWORD_CHARS;
 
@@ -134,6 +134,9 @@ pub struct Session {
     pub(crate) both_kept: Vec<(vault::EntryId, vault::EntryId)>,
     /// Set if the vault is in another app (remote.rs).
     pub(crate) remote: Option<Arc<remote::Remote>>,
+    /// True when opened strictly read-only (e.g. USB drive on Android TV via
+    /// [`AppService::unlock_readonly`]). Takes no `.pyxis.lock` and refuses all mutations.
+    pub(crate) force_read_only: bool,
 }
 
 impl Session {
@@ -174,6 +177,7 @@ impl Session {
             merge: Mutex::default(),
             both_kept: Vec::new(),
             remote: None,
+            force_read_only: false,
             dir,
             key: Mutex::new(Some(key)),
         }
@@ -1286,6 +1290,7 @@ impl AppService {
     /// Synchronous lock (fail-closed immediately, then drain writers and drop OS lock).
     pub fn lock(&self) {
         let ending = self.begin_end_session();
+        self.remote.clear_direct_secrets();
         self.forget_picked_folder();
         ending.finish(self, DrainOps::Yes);
     }
@@ -1328,6 +1333,7 @@ impl AppService {
             self.lock_after_rekey.store(false, Ordering::SeqCst);
         }
         let ending = self.begin_end_session();
+        self.remote.clear_direct_secrets();
         self.forget_picked_folder();
         self.providers.events.locked_in_background();
         // Spawn drain off the calling (UI) thread; fail-closed work already ran.
@@ -1742,7 +1748,51 @@ impl AppService {
         let dir = guard(&self.pending).clone().ok_or("Pick a folder first.")?;
         self.check_vault_location(&dir)?;
         self.release_if_already_open(&dir);
+        if platform::ANDROID_TV && !self.is_remote(&dir) {
+            return self.unless_app_left(|| self.open_readonly_with_password(dir, &password));
+        }
         self.unless_app_left(|| self.open_with_password(dir, &password))
+    }
+
+    /// Unlocks the pending local vault folder strictly read-only using
+    /// [`Container::open_readonly`], taking no `.pyxis.lock` and writing zero
+    /// bytes to the vault directory (e.g. removable USB drives on Android TV).
+    /// Supports both single-file `vault.pxc` and pack layouts, KDF memory
+    /// checks, and keyfile 2FA (`0x8001`).
+    pub fn unlock_readonly(&self, password: Zeroizing<String>) -> Result<(), AppError> {
+        self.ensure_not_rekeying()?;
+        let dir = guard(&self.pending).clone().ok_or("Pick a folder first.")?;
+        self.check_vault_location(&dir)?;
+        self.release_if_already_open(&dir);
+        if self.is_remote(&dir) {
+            return self.unless_app_left(|| self.open_with_password(dir, &password));
+        }
+        self.unless_app_left(|| self.open_readonly_with_password(dir, &password))
+    }
+
+    fn open_readonly_with_password(&self, dir: PathBuf, password: &str) -> Result<(), AppError> {
+        let header = store::read_header(&dir).map_err(AppError::of)?;
+        self.check_layout(&header)?;
+        if Platform::CURRENT.checks_unlock_memory() {
+            platform::check_unlock_memory(
+                header.kdf().map_err(AppError::of)?.mem_kib,
+                pyxis_core::kdf::available_memory_kib(),
+            )?;
+        }
+        let pending_kf = guard(&self.pending_keyfile).clone().map(|(_, d)| d);
+        let key = vault::unlock_with_keyfile(&header, password.as_bytes(), pending_kf.as_deref())
+            .map_err(AppError::of)?;
+        let session_kf = if header.requires_keyfile() {
+            pending_kf
+        } else {
+            None
+        };
+        let container = Container::open_readonly(&dir, key.duplicate()).map_err(AppError::of)?;
+        self.clear_pending_keyfile();
+        let mut session = Session::with_optional_lock(dir, key, session_kf, None, Some(container));
+        session.force_read_only = true;
+        self.install_session(session, DrainOps::Yes);
+        Ok(())
     }
 
     fn open_with_password(&self, dir: PathBuf, password: &str) -> Result<(), AppError> {
@@ -1924,7 +1974,7 @@ impl AppService {
                 None
             };
             let mut features = session.features();
-            if self.pyxis_os {
+            if self.pyxis_os || platform::ANDROID_TV {
                 features.export = false;
             }
             Ok(VaultInfo {
@@ -3155,11 +3205,15 @@ mod tests {
         assert!(!svc.generate_video_thumb(&id_str).unwrap());
         assert!(guard(&svc.video_server).is_none());
 
-        // Desktop mode (pyxis_os = false) keeps export and loopback working as before.
+        // Desktop mode (pyxis_os = false) keeps export and loopback working as before
+        // (except Android TV builds, which disable plaintext export unconditionally).
         let desktop_svc = AppService::new_with_pyxis_os(HostProviders::default(), false, None);
         *guard(&desktop_svc.session) = Some(session);
-        assert!(desktop_svc.platform_info().export);
-        assert!(desktop_svc.vault_info().unwrap().features.export);
+        assert_eq!(desktop_svc.platform_info().export, !platform::ANDROID_TV);
+        assert_eq!(
+            desktop_svc.vault_info().unwrap().features.export,
+            !platform::ANDROID_TV
+        );
         let url = desktop_svc.loopback_video_base_url().unwrap();
         assert!(url.starts_with("http://127.0.0.1:"));
         desktop_svc.stop_video_server();
@@ -3254,5 +3308,163 @@ mod tests {
         assert!(stored.is_some());
 
         svc.stop_video_server();
+    }
+
+    #[test]
+    fn unlock_readonly_opens_single_file_and_pack_vaults_with_zero_lock_and_refuses_mutations() {
+        let pass = Zeroizing::new("readonly-test-pass".to_owned());
+        let sample = b"hello from a read-only USB vault";
+
+        for is_packs in [false, true] {
+            let layout_name = if is_packs { "packs" } else { "single" };
+            let tmp = tempfile::tempdir().unwrap();
+            let (_hdr, _key, lock, mut container) = if is_packs {
+                Container::create_packs_for_tests(
+                    tmp.path(),
+                    pass.as_bytes(),
+                    Algorithm::XChaCha20Poly1305,
+                    4096,
+                    false,
+                )
+                .unwrap()
+            } else {
+                Container::create_for_tests(
+                    tmp.path(),
+                    pass.as_bytes(),
+                    Algorithm::XChaCha20Poly1305,
+                    4096,
+                    16,
+                )
+                .unwrap()
+            };
+            let mut reader = io::Cursor::new(sample);
+            container
+                .add_from_reader(&lock, "docs/hello.txt", sample.len() as u64, &mut reader)
+                .unwrap();
+            drop(container);
+            drop(lock);
+
+            // Remove .pyxis.lock left over from vault creation so we prove unlock_readonly creates ZERO lock file.
+            let lock_path = tmp.path().join(store::LOCK_FILE);
+            if lock_path.exists() {
+                fs::remove_file(&lock_path).unwrap();
+            }
+            assert!(!lock_path.exists());
+
+            let svc = AppService::new_with_pyxis_os(HostProviders::default(), false, None);
+            svc.set_pending_folder(tmp.path().to_path_buf()).unwrap();
+            svc.unlock_readonly(pass.clone()).unwrap();
+
+            assert!(
+                !lock_path.exists(),
+                "{layout_name}: unlock_readonly must NOT create .pyxis.lock"
+            );
+
+            let info = svc.vault_info().unwrap();
+            assert!(info.read_only, "{layout_name}: must report read_only=true");
+            assert!(!info.remote, "{layout_name}: local USB vault is not remote");
+            assert!(!info.features.import);
+            assert!(!info.features.delete);
+            assert!(!info.features.rename);
+
+            let list = svc.list_entries().unwrap();
+            assert_eq!(list.entries.len(), 1);
+            assert!(list.tags_read_only);
+            let id = parse_id(&list.entries[0].id).unwrap();
+
+            let sess = svc.current_session().unwrap();
+            assert!(sess.is_read_only());
+            assert_eq!(sess.container_read(&id).unwrap().as_slice(), sample);
+            assert_eq!(
+                sess.container_read_range(&id, 6, 4).unwrap().as_slice(),
+                b"from"
+            );
+
+            // All mutations fail closed with Problem::ViewOnly.
+            assert_eq!(
+                sess.container_mkdir("newdir").unwrap_err().code,
+                "view-only"
+            );
+            assert_eq!(sess.container_delete(&id).unwrap_err().code, "view-only");
+            assert_eq!(
+                sess.container_replace_content(&id, b"edited")
+                    .unwrap_err()
+                    .code,
+                "view-only"
+            );
+
+            svc.lock();
+            assert!(!lock_path.exists());
+
+            // When ANDROID_TV is enabled, plain unlock() also opens local folders strictly read-only.
+            if platform::ANDROID_TV {
+                svc.set_pending_folder(tmp.path().to_path_buf()).unwrap();
+                svc.unlock(pass.clone()).unwrap();
+                assert!(
+                    !lock_path.exists(),
+                    "{layout_name}: TV unlock must not create .pyxis.lock"
+                );
+                assert!(svc.vault_info().unwrap().read_only);
+                assert!(!svc.vault_info().unwrap().features.export);
+                svc.lock();
+            }
+        }
+    }
+
+    #[test]
+    fn unlock_readonly_supports_keyfile_2fa() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pass = Zeroizing::new("readonly-kf-pass".to_owned());
+        let kf_digest = Zeroizing::new([0x42u8; 32]);
+        let kdf = pyxis_core::KdfParams {
+            mem_kib: 19 * 1024,
+            iterations: 2,
+            parallelism: 1,
+        };
+        let (_hdr, _key, lock, mut container) = Container::create_with_keyfile(
+            tmp.path(),
+            pass.as_bytes(),
+            Some(&kf_digest),
+            Algorithm::XChaCha20Poly1305,
+            kdf,
+            4096,
+            16,
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+        let mut reader = io::Cursor::new(b"secret-2fa");
+        container
+            .add_from_reader(&lock, "secret.txt", 10, &mut reader)
+            .unwrap();
+        drop(container);
+        drop(lock);
+
+        let lock_path = tmp.path().join(store::LOCK_FILE);
+        let _ = fs::remove_file(&lock_path);
+
+        let svc = AppService::new_with_pyxis_os(HostProviders::default(), false, None);
+        svc.set_pending_folder(tmp.path().to_path_buf()).unwrap();
+
+        // Missing keyfile fails with keyfile-required and creates no lock file.
+        let err = svc.unlock_readonly(pass.clone()).unwrap_err();
+        assert_eq!(err.code, "keyfile-required");
+        assert!(!lock_path.exists());
+
+        // Staged keyfile unlocks cleanly read-only with zero lock file.
+        *guard(&svc.pending_keyfile) = Some(("usb.key".into(), kf_digest));
+        svc.unlock_readonly(pass).unwrap();
+        assert!(!lock_path.exists());
+        let list = svc.list_entries().unwrap();
+        let id = parse_id(&list.entries[0].id).unwrap();
+        assert_eq!(
+            svc.current_session()
+                .unwrap()
+                .container_read(&id)
+                .unwrap()
+                .as_slice(),
+            b"secret-2fa"
+        );
+        svc.lock();
     }
 }

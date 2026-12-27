@@ -1,0 +1,27 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Direct read-only remote vault transport (SFTP / WebDAV HTTPS / S3) is
+         strictly isolated to the Android TV flavor (`dev.pyxis.tv`). The phone
+         flavor (`dev.pyxis.app`) stays 100% offline with zero INTERNET permission. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Android TV boxes lack biometric hardware; remove USE_BIOMETRIC from TV builds. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" tools:node="remove" />
+
+    <!-- Allow installation on non-touch Android TV / Google TV devices. -->
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+
+    <application
+        android:banner="@drawable/tv_banner"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false">
+        <activity android:name=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

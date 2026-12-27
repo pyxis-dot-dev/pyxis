@@ -514,6 +514,119 @@ void main() {
     });
   });
 
+  group('Android TV flavor & native hardening invariants', () {
+    test('Phone main manifest remains offline while TV overlay enforces Leanback & hardening', () {
+      final mainManifest = _stripXmlComments(
+        File('android/app/src/main/AndroidManifest.xml').readAsStringSync(),
+      );
+      expect(mainManifest.contains('android.permission.INTERNET'), isFalse);
+
+      final tvManifest = _stripXmlComments(
+        File('android/app/src/tv/AndroidManifest.xml').readAsStringSync(),
+      );
+      expect(tvManifest, contains('android.permission.INTERNET'));
+      expect(tvManifest, contains('android.intent.category.LEANBACK_LAUNCHER'));
+      expect(tvManifest, contains('android:banner="@drawable/tv_banner"'));
+      expect(
+        RegExp(
+          r'<uses-feature[^>]*android:name="android\.hardware\.touchscreen"[^>]*android:required="false"[^>]*/?>',
+        ).hasMatch(tvManifest),
+        isTrue,
+        reason: 'TV manifest must mark touchscreen as required="false" on the same tag',
+      );
+      expect(
+        RegExp(
+          r'<uses-permission[^>]*android:name="android\.permission\.USE_BIOMETRIC"[^>]*tools:node="remove"[^>]*/?>',
+        ).hasMatch(tvManifest),
+        isTrue,
+        reason: 'TV manifest must remove USE_BIOMETRIC on the same tag',
+      );
+      expect(tvManifest, contains('android:allowBackup="false"'));
+      expect(tvManifest, contains('android:usesCleartextTraffic="false"'));
+
+      final banner = _stripXmlComments(
+        File('android/app/src/tv/res/drawable/tv_banner.xml').readAsStringSync(),
+      );
+      expect(banner, contains('android:width="320dp"'));
+      expect(banner, contains('android:height="180dp"'));
+    });
+
+    test('Gradle defines isolated phone and tv flavors targeting arm64-v8a', () {
+      final gradle = _stripCodeComments(
+        File('android/app/build.gradle.kts').readAsStringSync(),
+      );
+      expect(gradle, contains('flavorDimensions += "formFactor"'));
+      expect(gradle, contains('create("phone")'));
+      expect(gradle, contains('applicationId = "dev.pyxis.app"'));
+      expect(gradle, contains('create("tv")'));
+      expect(gradle, contains('applicationId = "dev.pyxis.tv"'));
+      expect(gradle, contains('abiFilters += listOf("arm64-v8a")'));
+      expect(gradle, contains('src/playstore/AndroidManifest.xml'));
+      expect(gradle, contains('src/phone/jniLibs'));
+      expect(gradle, contains('src/tv/jniLibs'));
+      expect(gradle, contains('features.add("remote-direct")'));
+      expect(gradle, contains('features.add("android-tv")'));
+    });
+
+    test('RemoteCredsPlugin enforces hardware-backed AES-GCM, strict alias, and secret wiping', () {
+      final plugin = _stripCodeComments(
+        File('android/app/src/main/kotlin/dev/pyxis/app/RemoteCredsPlugin.kt').readAsStringSync(),
+      );
+      expect(plugin, contains('AES/GCM/NoPadding'));
+      expect(plugin, contains('setRandomizedEncryptionRequired(true)'));
+      expect(plugin, contains('setUnlockedDeviceRequired(true)'));
+      expect(plugin, contains('^pyxis-remote-cred-[0-9a-f]{32}\$'));
+      expect(plugin, contains('if (level != "strongbox" && level != "tee")'));
+      expect(plugin, contains('GCMParameterSpec(128, iv)'));
+      expect(plugin, contains('AEADBadTagException'));
+      expect(plugin, contains('Arrays.fill(secret, 0)'));
+
+      final bridge = _stripCodeComments(
+        File('android/app/src/main/kotlin/dev/pyxis/app/PyxisBridge.kt').readAsStringSync(),
+      );
+      expect(bridge, contains('fun callRemoteCreds'));
+    });
+
+    test('UsbStoragePlugin handles media eject broadcasts and filters symlinks', () {
+      final usb = _stripCodeComments(
+        File('android/app/src/main/kotlin/dev/pyxis/app/UsbStoragePlugin.kt').readAsStringSync(),
+      );
+      expect(usb, contains('Intent.ACTION_MEDIA_EJECT'));
+      expect(usb, contains('Intent.ACTION_MEDIA_UNMOUNTED'));
+      expect(usb, contains('Intent.ACTION_MEDIA_BAD_REMOVAL'));
+      expect(usb, contains('Files.isSymbolicLink'));
+      expect(usb, contains('canonicalFile'));
+      expect(usb, contains('isRemovable'));
+    });
+
+    test('android_channel.dart never passes credentials or secrets across the platform channel', () {
+      final channel = _stripCodeComments(
+        File('lib/platform/android_channel.dart').readAsStringSync(),
+      );
+      const forbidden = [
+        'callRemoteCreds',
+        'remoteCred',
+        'password',
+        'passphrase',
+        'secret',
+        'privateKey',
+        'credential',
+        'VaultKey',
+      ];
+      for (final sym in forbidden) {
+        expect(
+          channel.toLowerCase().contains(sym.toLowerCase()),
+          isFalse,
+          reason: 'android_channel.dart must never pass "$sym" over the MethodChannel',
+        );
+      }
+      expect(channel, contains('isAndroidTv'));
+      expect(channel, contains('listUsbVaults'));
+      expect(channel, contains('listUsbKeyfiles'));
+      expect(channel, contains('setOnUsbEjected'));
+    });
+  });
+
   group('Keytext, wipe, plain delete, and Android QuickUnlock UI', () {
     test('rekeySizeHint, describeRekey, wipeQuestion, and describeAdd match Pyxis specs', () {
       final shortHint = rekeySizeHint(

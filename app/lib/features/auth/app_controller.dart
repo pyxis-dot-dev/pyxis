@@ -669,6 +669,37 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
+  /// Applies a folder info already resolved by a TV remote/USB picker and
+  /// transitions to the unlock screen.
+  Future<void> openResolvedFolder(FfiFolderInfo info) async {
+    clearError();
+    await _openFolderInfo(info);
+  }
+
+  /// Opens a direct remote vault profile (Android TV) by syncing its mirror
+  /// and moving to the unlock screen.
+  Future<bool> selectDirectRemoteVault(
+    String profileId, {
+    String? serverCredential,
+  }) async {
+    clearError();
+    _setBusy(true);
+    try {
+      final info = await backend.directRemoteSelect(
+        profileId: profileId,
+        serverCredential: serverCredential,
+      );
+      await _openFolderInfo(info);
+      return true;
+    } catch (e) {
+      _setErrorUnlessCancelled(e);
+      return false;
+    } finally {
+      clearProgress();
+      _setBusy(false);
+    }
+  }
+
   Future<void> mobileChooseVault({
     required String name,
     required bool create,
@@ -1614,6 +1645,24 @@ class PyxisAppController extends ChangeNotifier {
       } else {
         await backend.unlock(password);
       }
+      await _enterUnlockedVault();
+      return true;
+    } catch (e) {
+      _setErrorUnlessCancelled(e);
+      return false;
+    } finally {
+      clearProgress();
+      _setBusy(false);
+    }
+  }
+
+  /// Opens the pending local vault (e.g. USB drive on Android TV) strictly
+  /// read-only without creating `.pyxis.lock`.
+  Future<bool> unlockReadonlyWithPassword(String password) async {
+    clearError();
+    _setBusy(true);
+    try {
+      await backend.unlockReadonly(password);
       await _enterUnlockedVault();
       return true;
     } catch (e) {

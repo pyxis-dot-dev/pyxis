@@ -88,11 +88,16 @@ pub fn with_cancel<T>(cancelled: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn is_cancelled() -> bool {
+pub(super) fn is_cancelled() -> bool {
     CANCELLED.with_borrow(|flag| {
         flag.as_ref()
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
     })
+}
+
+#[cfg(feature = "remote-direct")]
+pub(super) fn cancel_flag() -> Option<Arc<AtomicBool>> {
+    CANCELLED.with_borrow(Clone::clone)
 }
 
 /// The packs of a vault in another app.

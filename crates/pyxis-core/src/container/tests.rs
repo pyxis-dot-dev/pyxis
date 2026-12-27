@@ -3160,3 +3160,51 @@ fn a_compaction_keeps_no_page_behind_the_new_end() {
     c.grow(&lock).unwrap();
     assert!(ids.iter().all(|id| c.read(id).unwrap().len() == 10));
 }
+
+#[test]
+fn open_readonly_reads_single_file_and_pack_vaults_without_locking_or_writing() {
+    let s = Scratch::new();
+    let single_dir = s.0.join("single");
+    fs::create_dir(&single_dir).unwrap();
+    let (h, key, lock, mut c) = create_at(&single_dir, Algorithm::DEFAULT, 16);
+    let payload = b"hello from a read-only usb single-file vault";
+    let id = c.add(&lock, "clips/hello.txt", payload).unwrap();
+    drop(c);
+    drop(lock);
+    let _ = fs::remove_file(single_dir.join(crate::store::LOCK_FILE));
+    assert!(!single_dir.join(crate::store::LOCK_FILE).exists());
+
+    let mut ro = Container::open_readonly(&single_dir, key.duplicate()).unwrap();
+    assert!(ro.is_view_only());
+    assert!(
+        !single_dir.join(crate::store::LOCK_FILE).exists(),
+        "open_readonly must not create .pyxis.lock"
+    );
+    assert_eq!(&*ro.read(&id).unwrap(), payload);
+    assert_eq!(&*ro.read_range(&id, 6, 4).unwrap(), b"from");
+    let real_lock = crate::store::VaultLock::try_exclusive(&single_dir)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ro.add(&real_lock, "nope.txt", b"x"),
+        Err(ContainerError::ViewOnly)
+    ));
+    drop(ro);
+    let _ = h;
+
+    // Pack layout too.
+    let pack_dir = s.0.join("pack");
+    fs::create_dir(&pack_dir).unwrap();
+    let (_hp, pkey, plock, mut pc) =
+        Container::create_packs_for_tests(&pack_dir, PW, Algorithm::DEFAULT, 4096, false).unwrap();
+    let pid = pc.add(&plock, "videos/demo.txt", b"pack payload").unwrap();
+    drop(pc);
+    drop(plock);
+    let _ = fs::remove_file(pack_dir.join(crate::store::LOCK_FILE));
+    assert!(!pack_dir.join(crate::store::LOCK_FILE).exists());
+
+    let pro = Container::open_readonly(&pack_dir, pkey).unwrap();
+    assert!(pro.is_view_only());
+    assert!(!pack_dir.join(crate::store::LOCK_FILE).exists());
+    assert_eq!(&*pro.read(&pid).unwrap(), b"pack payload");
+}
