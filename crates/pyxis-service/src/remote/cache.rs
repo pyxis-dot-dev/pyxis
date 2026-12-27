@@ -78,7 +78,9 @@ impl PageCache {
         let mut found = Vec::new();
         for item in fs::read_dir(&dir)?.flatten() {
             let id = item.file_name().to_str().and_then(store::from_hex);
-            let (Some(id), Ok(meta)) = (id, item.metadata()) else {
+            // Not `item.metadata()`: on Windows that is what the folder says,
+            // and it says 0 bytes until everybody has closed the file.
+            let (Some(id), Ok(meta)) = (id, fs::symlink_metadata(item.path())) else {
                 continue;
             };
             let time = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
