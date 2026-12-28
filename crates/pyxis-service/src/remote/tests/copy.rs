@@ -8,11 +8,11 @@ use std::io::{Seek, Write};
 
 pub(super) const PATIENCE: Patience = Patience {
     // A busy machine can take a second for one file. Only the test in which the
-    // other app never answers again makes this short.
+    // other app never answers again makes this and `stop` short.
     stuck: Duration::from_secs(60),
     pauses: [Duration::from_millis(10); 4],
     settle: Duration::from_millis(300),
-    stop: Duration::from_millis(300),
+    stop: Duration::from_secs(60),
 };
 
 /// How the other app makes and writes files.
@@ -152,9 +152,16 @@ fn content(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i / 256 + i) as u8).collect()
 }
 
+/// For how long the phone waits until the other app has listed or deleted
+/// something.
+fn waits_for_answers(world: &World, patience: Duration) {
+    guard(&world.phone.remote.limits).as_mut().unwrap().patience = patience;
+}
+
 /// A phone with an ordinary vault that is open, and a server without one.
 fn with_open_vault() -> World {
     let world = World::empty();
+    waits_for_answers(&world, Duration::from_secs(60));
     let dir = world.tmp.path().join("ordinary");
     fs::create_dir(&dir).unwrap();
     let (algorithm, password) = (Algorithm::DEFAULT, PASSWORD.as_bytes());
@@ -397,7 +404,13 @@ fn a_copy_stops_when_the_user_wants_or_the_vault_is_locked() {
 
     // It never answers again.
     let world = with_open_vault();
-    guard(&world.phone.remote.patience).as_mut().unwrap().stuck = Duration::from_millis(700);
+    let short = Duration::from_millis(700);
+    waits_for_answers(&world, short);
+    *guard(&world.phone.remote.patience) = Some(Patience {
+        stuck: short,
+        stop: short,
+        ..PATIENCE
+    });
     *guard(&world.app.writes.hangs_after) = Some(4);
     let failed = copy(&world, "Trip", false).unwrap_err();
     assert_eq!(failed.code, "unreachable");
