@@ -195,10 +195,20 @@ class Emulator:
         return out.decode(errors="replace").strip()
 
     def wait_for_boot(self) -> None:
+        """Until Android has started and adb stays connected. Its end in the
+        emulator restarts once at about that time, which cuts off the command
+        that runs, so the same process has to answer for a while."""
         end = time.monotonic() + 600
-        while self.shell("getprop", "sys.boot_completed", check=False) != "1":
+        first, since = "", 0.0
+        while True:
+            # The parent of this shell is Android's end of adb.
+            now = self.shell("getprop", "sys.boot_completed", ";", "echo", "$PPID", check=False)
+            if now != first:
+                first, since = now, time.monotonic()
+            if re.fullmatch(r"1\s+\d+", now) and time.monotonic() - since >= 15:
+                return
             if time.monotonic() > end:
-                raise Failure("the emulator did not start in 10 minutes")
+                raise Failure(f"the emulator did not start in 10 minutes, and says {now!r}")
             time.sleep(3)
 
     def nodes(self) -> list[Node]:
@@ -851,6 +861,27 @@ def self_test() -> None:
         f"D any     : /{PICTURE}",
     ):
         assert len(log_problems(good + bad)) == 1, bad
+
+    class Booting(Emulator):
+        """Android's end of adb is process 7, is gone once, and then is 9."""
+        def __init__(self) -> None:
+            super().__init__("emulator-5554", Path(), PHONE)
+            self.clock = 0.0
+
+        def shell(self, *_args: str, **_options: object) -> str:
+            self.clock += 1
+            return ("\n7" if self.clock < 5 else "1\n7" if self.clock < 12
+                    else "" if self.clock < 14 else "1\n9")
+
+    booting = Booting()
+    real_time = time.monotonic, time.sleep
+    try:
+        time.monotonic = lambda: booting.clock
+        time.sleep = lambda _seconds: None
+        booting.wait_for_boot()
+    finally:
+        time.monotonic, time.sleep = real_time
+    assert booting.clock == 14 + 15, booting.clock
 
     for serial in ("R5CT1234567", "192.168.1.5:5555", "emulator-5554 "):
         try:
