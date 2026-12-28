@@ -682,7 +682,10 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
 
   String _formatError(Object error) {
     if (error is FfiError) {
-      final hint = error.hint.trim();
+      final hint = error.code == 'not-on-this-device'
+          // This TV has no hardware that keeps the key for the login.
+          ? 'Choose "Ask every time" instead, with a password or a key file.'
+          : error.hint.trim();
       return hint.isNotEmpty ? '${error.message} $hint' : error.message;
     }
     return '$error';

@@ -1134,6 +1134,37 @@ void main() {
       expect(backend.lockCalls, 0);
     });
 
+    testWidgets('a TV that can not keep a login safe says what to do', (
+      tester,
+    ) async {
+      final backend = await start(tester);
+      await tester.tap(find.text('+ Add Remote Vault'));
+      await tester.pumpAndSettle();
+      for (final (label, text) in [
+        ('Vault Name', 'Attic'),
+        ('SFTP Host', 'attic.local'),
+        ('Username', 'ro'),
+        ('SSH Password', 'only-for-the-server'),
+      ]) {
+        await _scrollTo(tester, label);
+        await tester.enterText(find.widgetWithText(TvTextField, label), text);
+      }
+      backend.nextError = const FfiError(
+        code: 'not-on-this-device',
+        message: 'Hardware-backed Android Keystore is required.',
+        hint: 'Use Pyxis on a computer for this.',
+        detail: '',
+      );
+      await tester.tap(find.text('Save Vault'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('is required. Choose "Ask every time" instead'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('on a computer'), findsNothing);
+      expect(backend.directProfiles, hasLength(1));
+    });
+
     testWidgets('a slow server shows that it is asked, and can be cancelled', (
       tester,
     ) async {

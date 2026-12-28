@@ -557,8 +557,8 @@ that are one large file. The first time, Android may ask you to let Pyxis see al
 3. **Choose Test connection.** For SFTP, the TV shows the fingerprint of the server's key. Compare it with
    what `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the server, then trust it. If the key
    ever changes, Pyxis refuses to connect.
-4. **Choose Save Vault.** The login is kept encrypted on the TV, or pick **Ask every time**. The vault's
-   password is never saved.
+4. **Choose Save Vault.** The login is kept encrypted on the TV, or pick **Ask every time**. Pyxis refuses to
+   keep it on a TV that has no hardware to protect it. The vault's password is never saved.
 
 - **Back** goes up one folder. At the top, press it twice to lock the vault. It also locks when you leave the
   app or the TV goes to sleep, and after a while without a key press, but not while something plays.
