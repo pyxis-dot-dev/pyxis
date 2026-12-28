@@ -385,3 +385,62 @@ fn a_pxsf_prefix_with_a_future_version_is_refused() {
     }
     assert!(!out.exists());
 }
+
+// ---- A file that is written again (SealedFile) ----
+
+fn sealed(password: &[u8]) -> SealedFile {
+    SealedFile::new(password, Algorithm::DEFAULT, CHEAP, false).unwrap()
+}
+
+#[test]
+fn a_sealed_file_is_a_normal_single_file() {
+    let bytes = sealed(b"list password").seal(b"what is in it").unwrap();
+    let mut plain = Vec::new();
+    decrypt(b"list password", &mut &bytes[..], &mut plain).unwrap();
+    assert_eq!(plain, b"what is in it");
+    assert_eq!(SealedFile::kdf_of(&bytes), Some(CHEAP));
+    assert_eq!(SealedFile::kdf_of(b"PXSF"), None);
+}
+
+#[test]
+fn it_can_be_written_again_without_the_password() {
+    let first = sealed(b"list password").seal(b"one").unwrap();
+    let (file, plain) = SealedFile::open(b"list password", &first).unwrap();
+    assert_eq!(*plain, b"one");
+    let again = file.seal(b"one").unwrap();
+    let other = file.seal(b"two").unwrap();
+    // The same key, but nothing after the prefix is the same: a new nonce.
+    assert_eq!(again[..PREFIX_LEN], first[..PREFIX_LEN]);
+    assert_ne!(again[PREFIX_LEN..], first[PREFIX_LEN..]);
+    let (_, plain) = SealedFile::open(b"list password", &other).unwrap();
+    assert_eq!(*plain, b"two");
+}
+
+#[test]
+fn a_sealed_file_does_not_open_with_another_password_or_damaged() {
+    let bytes = sealed(b"list password").seal(b"one").unwrap();
+    let wrong = |password: &[u8], bytes: &[u8]| {
+        matches!(
+            SealedFile::open(password, bytes),
+            Err(SingleFileError::WrongPasswordOrCorrupted)
+        )
+    };
+    assert!(wrong(b"Another password", &bytes));
+    assert!(wrong(b"list password", &bytes[..bytes.len() - 1]));
+    assert!(wrong(b"list password", b""));
+    // The salt, and something in the stream.
+    for at in [20, PREFIX_LEN + 3, bytes.len() - 1] {
+        let mut changed = bytes.clone();
+        changed[at] ^= 1;
+        assert!(wrong(b"list password", &changed), "byte {at}");
+    }
+}
+
+#[test]
+fn a_sealed_file_has_the_limits_of_every_new_file() {
+    let new = |password: &[u8], kdf| SealedFile::create(password, Algorithm::DEFAULT, kdf);
+    let short = new(b"short", CHEAP);
+    assert!(matches!(short, Err(SingleFileError::PasswordTooShort)));
+    let weak = new(b"list password", CHEAP);
+    assert!(matches!(weak, Err(SingleFileError::BadSettings)));
+}

@@ -278,7 +278,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Unlock vault.
-      await tester.tap(find.text('Unlock Vault'));
+      await tester.tap(find.text('Vault'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'correct-horse-battery');
       await tester.tap(find.widgetWithText(FilledButton, 'Unlock'));
@@ -924,7 +924,7 @@ void main() {
       await tester.pumpWidget(PyxisApp(backend: backend));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Unlock Vault'));
+      await tester.tap(find.text('Vault'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'correct-horse-battery');
       await tester.tap(find.widgetWithText(FilledButton, 'Unlock'));

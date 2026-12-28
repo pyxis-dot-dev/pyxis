@@ -3588,9 +3588,10 @@ def run_import_flow(vm: "VM", kv: dict[str, str], artifacts: str,
                     step, press, type_text, shot, wait_drawn) -> None:
     """F7: after the F9 flow's panic lock. An empty FAT stick is plugged in;
     root allows and mounts it and the phrase stick read-only and restarts the
-    UI. Keys: the vault tile has the focus, Tab reaches "Import to another
-    stick", Enter opens it (folder name prefilled, focused), Enter, the
-    source password, Enter. Adds ui_imp_* keys."""
+    UI. Keys: the vault tile has the focus, Tab reaches its "More actions",
+    Enter opens that menu with "Import to another stick" focused, Enter opens
+    it (folder name prefilled, focused), Enter, the source password, Enter.
+    Adds ui_imp_* keys."""
     py = "python3 /run/pxv-phrase.py"
     stick = os.path.join(artifacts, "import-stick.img")
     make_import_stick(stick)
@@ -3608,6 +3609,9 @@ def run_import_flow(vm: "VM", kv: dict[str, str], artifacts: str,
     shot("I1")
     press("tab")
     time.sleep(1)
+    press("ret")
+    time.sleep(2)
+    shot("I1b")
     press("ret")
     step(f"{py} uiwait ui_imp_screen phrase 60 {IMPORT_UUID}", "I2", 90)
     time.sleep(3)

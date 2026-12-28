@@ -26,6 +26,10 @@ FfiStrengthChoices kdfPresets() => RustLib.instance.api.crateApiKdfPresets();
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>>
 abstract class PyxisHandle implements RustOpaqueInterface {
+  /// Lets the user choose a vault, and puts it on the list. Returns its id,
+  /// or `None` if none was chosen.
+  Future<String?> addExistingVault();
+
   Future<FfiAddResult> addFiles({
     required String prefix,
     bool? wipe,
@@ -37,6 +41,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     bool? wipe,
     bool? delete,
   });
+
+  /// The same with what was dropped on the window. Only on a computer.
+  Future<String> addVaultPath({required String path});
 
   FfiAppInfo appInfo();
 
@@ -143,6 +150,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     int? pageCount,
   });
 
+  /// Deletes a vault for good. `folder_name` is what the user typed to
+  /// confirm it. Returns whether its folder is gone too.
+  Future<bool> deleteVault({required String id, required String folderName});
+
   /// Returns and resets accumulated main-thread lag & lifecycle events.
   Future<FfiMainThreadLag> diagPing();
 
@@ -176,6 +187,12 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required String profileId,
     required String mode,
     String? credential,
+  });
+
+  /// Whether a saved profile comes first in the list.
+  Future<FfiDirectProfile> directRemoteSetPinned({
+    required String profileId,
+    required bool pinned,
   });
 
   /// Loads an OpenSSH/PEM private key from a local (e.g. USB) path in Rust,
@@ -222,11 +239,11 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiOpResult> fmUndo({required List<FfiUndoItem> items});
 
-  Future<FfiSettingsView> forgetLastVault();
+  Future<void> forgetAllVaults();
 
-  /// Takes such a vault off the list, and deletes what is on this device of
-  /// it. `path` is what `mobile_vaults` says.
-  Future<void> forgetRemoteVault({required String path});
+  /// Takes a vault off the list. For one in another app, this also deletes
+  /// what is on this device of it.
+  Future<void> forgetVault({required String id});
 
   /// pyxisOS (F9): drop a verified key that will not be used.
   void forgetVerified();
@@ -283,6 +300,44 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiEntryList> listEntries();
 
+  Future<void> listLockChangePassword({
+    required String old,
+    required String new_,
+  });
+
+  Future<void> listLockDisable();
+
+  /// Gives the list of vaults a password. It stays open for now.
+  Future<void> listLockEnable({required String password});
+
+  /// Locks the list, if it has a password.
+  Future<void> listLockNow();
+
+  /// For a forgotten password: an empty list without one.
+  Future<void> listLockReset();
+
+  /// Whether locking a vault also locks the list.
+  Future<void> listLockSetWithVault({required bool enabled});
+
+  Future<void> listLockUnlock({required String password});
+
+  Future<void> listQuickDisable();
+
+  /// Android: a fingerprint opens the locked list from now on.
+  Future<void> listQuickEnable({required String password});
+
+  /// Quick unlock for the list of vaults.
+  Future<FfiQuickStatus> listQuickStatus();
+
+  Future<void> listQuickUnlock();
+
+  /// The start screen's list of vaults. It never says why a vault can't be
+  /// reached, only that it is missing now.
+  Future<FfiVaultList> listVaults();
+
+  /// Lets the user say where a missing vault is now. Returns its new id.
+  Future<String?> locateVault({required String id});
+
   Future<void> lock();
 
   /// The copies of the open vault next to it: conflict copies a sync app
@@ -295,9 +350,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     String? place,
   });
 
-  Future<List<FfiVaultEntry>> mobileVaults();
-
-  Future<FfiMoveResult?> moveVault({required String vault});
+  /// Lets the user choose a folder, and moves a vault on the list there.
+  Future<FfiMoveResult?> moveVault({required String id});
 
   /// Called by Flutter when the app enters background / paused state.
   Future<void> onAppPaused();
@@ -318,9 +372,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     String? password,
   });
 
-  Future<FfiFolderInfo> openKnownVault({required String path});
-
-  Future<FfiFolderInfo> openLastVault();
+  /// Picks a vault on the list, to be unlocked next. Like everywhere here,
+  /// `id` is what `list_vaults` says.
+  Future<FfiFolderInfo> openKnownVault({required String id});
 
   /// Opens a copy read-only and says what merging it would do.
   Future<FfiMergePreview> openMerge({required String path, String? password});
@@ -346,6 +400,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   Future<FfiFolderInfo?> pickRemoteVault();
 
   Future<FfiFolderInfo?> pickVault();
+
+  Future<void> pinVault({required String id, required bool pinned});
 
   FfiPlatformInfo platformInfo();
 
@@ -459,6 +515,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   /// Sets the encrypted ciphertext cache limit in bytes (`Some(0)` = RAM only).
   void setRemoteCacheLimit({BigInt? limitBytes});
+
+  /// What the list calls a vault. Empty: the name of its folder again.
+  Future<void> setVaultLabel({required String id, required String label});
 
   Future<BigInt> sharedWaiting();
 

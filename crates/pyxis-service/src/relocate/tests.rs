@@ -239,3 +239,59 @@ fn places_are_short() {
         "/home/u/Vaults"
     );
 }
+
+#[test]
+fn deleting_a_vault_deletes_its_own_files_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = vault_in(tmp.path(), "Trip");
+    for name in [PACKS_DIR, ROOTS_DIR] {
+        fs::create_dir(dir.join(name)).unwrap();
+    }
+    let ours = [
+        "vault.pxh.pxtmp",
+        "vault.pxh.0123456789abcdef.pxtmp",
+        PENDING_HEADER,
+        PENDING_CONTAINER,
+        OLD_HEADER,
+        OLD_CONTAINER,
+        COMMIT_MARKER,
+        LOCK_FILE,
+        "packs/00ff.pxp",
+        "packs/00ff.pxp.0123456789abcdef.pxtmp",
+        "roots/00ff.pxr",
+    ];
+    for name in ours {
+        fs::write(dir.join(name), b"x").unwrap();
+    }
+    let others = ["packs/holiday.jpg", "vault (copy).pxh", "vault.pxc.bak"];
+    for name in others {
+        fs::write(dir.join(name), b"x").unwrap();
+    }
+    assert!(!delete_vault(&dir).unwrap(), "the folder has other files");
+    assert_eq!(
+        names_in(&dir),
+        [PACKS_DIR, "vault (copy).pxh", "vault.pxc.bak"]
+    );
+    assert_eq!(names_in(&dir.join(PACKS_DIR)), ["holiday.jpg"]);
+
+    let dir = vault_in(tmp.path(), "Other");
+    assert!(delete_vault(&dir).unwrap());
+    assert!(!dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn deleting_a_vault_follows_no_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("00ff.pxp"), b"x").unwrap();
+    let dir = vault_in(tmp.path(), "Trip");
+    std::os::unix::fs::symlink(&elsewhere, dir.join(PACKS_DIR)).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    assert!(delete_vault(&link).is_err());
+    assert!(dir.join(HEADER_FILE).is_file());
+    assert!(!delete_vault(&dir).unwrap());
+    assert!(elsewhere.join("00ff.pxp").is_file());
+}

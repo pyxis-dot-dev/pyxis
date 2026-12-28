@@ -8,8 +8,11 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/auth_screens.dart';
 import 'package:pyxis/features/auth/pyxis_os_screens.dart';
+import 'package:pyxis/features/auth/vault_dialogs.dart';
 import 'package:pyxis/features/settings/appearance_screen.dart';
 import 'package:pyxis/features/settings/recovery_dialogs.dart';
+import 'package:pyxis/features/settings/vault_list_settings.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 String _appearanceSummary(PyxisAppController app) {
   final surface = switch (app.themeMode) {
@@ -280,6 +283,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _message = 'Settings saved.';
       });
     }
+  }
+
+  Future<void> _setRememberVaults(bool on) async {
+    if (!on &&
+        widget.app.vaultList.vaults.isNotEmpty &&
+        !await confirmForgetAllVaults(context)) {
+      return;
+    }
+    _rememberLastVault = on;
+    await _persistSettings();
   }
 
   Future<void> _submitChangePassword() async {
@@ -647,15 +660,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       unawaited(_persistSettings());
                     },
                   ),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Remember last opened vault folder'),
-                    value: _rememberLastVault,
-                    onChanged: (v) {
-                      setState(() => _rememberLastVault = v);
-                      unawaited(_persistSettings());
-                    },
-                  ),
+                  if (!isPyxisOs) ...[
+                    ListenableBuilder(
+                      listenable: app,
+                      builder: (_, _) => SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Remember the vaults you open'),
+                        subtitle: const Text(
+                          'Shows them on the start screen. Turning this off '
+                          'clears that list.',
+                        ),
+                        value: app.settings.rememberLastVault,
+                        onChanged: app.busy || app.listIsLocked
+                            ? null
+                            : (v) => unawaited(_setRememberVaults(v)),
+                      ),
+                    ),
+                    VaultListSettings(app: app),
+                  ],
                   const SizedBox(height: 6),
                   ListenableBuilder(
                     listenable: app.secureClipboard,

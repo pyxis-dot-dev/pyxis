@@ -377,7 +377,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Start -> Unlock
-      await tester.tap(find.text('Unlock Vault'));
+      await tester.tap(find.text('Vault'));
       await tester.pumpAndSettle();
 
       // Unlock -> Vault
@@ -395,7 +395,7 @@ void main() {
       backend.events.add(const PyxisEvent.lockedInBackground());
       await tester.pumpAndSettle();
       expect(find.text('Settings & Security'), findsNothing);
-      expect(find.text('Unlock Vault'), findsOneWidget);
+      expect(find.text('Vault'), findsOneWidget);
     });
   });
 }

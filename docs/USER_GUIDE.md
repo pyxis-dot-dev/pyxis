@@ -37,9 +37,33 @@ A vault made for a synced folder has the folders `packs/` and `roots/` in place 
 [Vaults for a synced folder](#vaults-for-a-synced-folder).
 
 To **open** an existing vault on desktop, click **Open vault…** and pick the vault's `vault.pxh`
-file (the rest of the vault must sit in the same folder). The app can remember the last vault path in
-**Settings & Security**. On Android (sideload build), choose **Open vault from folder…** (see
-[ANDROID.md](ANDROID.md)).
+file (the rest of the vault must sit in the same folder). On Android (sideload build), choose the
+vault's folder (see [ANDROID.md](ANDROID.md)). From then on it is on the start screen's list.
+
+### The list of vaults
+
+The start screen lists the vaults you opened or added; tap one to open it. **Add vault…** makes a new
+one, or puts an existing one on the list without opening it. On a computer, you can also drop vault
+folders on the window.
+
+The menu of a vault (⋮, the right mouse button, or a long press) has:
+
+- **Pin to the top**, and **Rename…**, which only changes the name on the list, not the folder's.
+- **Find it…**, if a vault is no longer where it was. If it is on a drive, connect that first.
+- **Move…** to another folder, and **Copy path**.
+- **Remove from the list…**: the vault itself stays where it is.
+- **Delete vault…**: deletes the vault for good, from this device and, if a sync app keeps its folder,
+  from your others. You have to type the name of its folder. Pyxis has no copy.
+
+**A password for the list.** In **Settings & Security → Auto-lock & Privacy** you can set one. Then the
+start screen shows neither which vaults you have nor where they are until you type it, and what you open
+without it is not remembered. It is locked at every start and after inactivity, on Android also whenever
+you leave the app, and if you like together with a vault. The lock at the top of the start screen locks
+it at once. On Android, a fingerprint can open it. If you forget the password, reset the list with
+**Forgot it?** and add your vaults again: they and their passwords stay as they are. It does not hide
+the vaults' folders themselves; see [THREAT_MODEL.md](THREAT_MODEL.md).
+
+To keep no list at all, turn **Remember the vaults you open** off there.
 
 When creating a vault (**New vault…** or `pyxis create <dir>`):
 

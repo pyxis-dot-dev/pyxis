@@ -119,6 +119,8 @@ pyxisOS blocks every USB storage device until you say otherwise, including the s
 2. The start screen lists each stick by its name. Choose **Use \<stick name\>** for yours.
 3. pyxisOS reads the stick, **read-only**, and lists the vault folders it finds.
 
+"Phrase folder found, not checked yet" under a vault only means that a folder for phrases is there. It proves nothing about the stick: the phrase box on the unlock screen does ([section 6](#6-your-phrase-knowing-the-stick-is-yours)).
+
 If your stick is not listed, choose **Look for sticks again**. pyxisOS reads FAT32, exFAT and ext4 sticks. Other formats (NTFS, for example) are not shown. A stick whose only content is pyxisOS itself (the pyxisOS stick without a vault partition) is not offered either.
 
 A keyboard, mouse or USB hub works straight away. Other USB devices (network adapters, webcams, phones, devices that pretend to be a keyboard but also have other functions) are blocked.
@@ -181,6 +183,12 @@ Press `Ctrl+Alt+Escape` at any time, on any screen, including inside dialogs. py
 
 You will have to allow your stick again. Nothing is lost: a vault that was in the middle of saving is protected by the vault format's crash safety.
 
+### Ejecting a stick
+
+On the start screen, choose **Eject** above the stick's vaults. pyxisOS closes the volume and blocks the stick again, and says when you can unplug it. To use it again, choose **Use \<stick name\>**.
+
+A stick with several volumes has an **Eject** for each. pyxisOS blocks the stick only when the last one is ejected. **Look for sticks again** opens all volumes of a stick that is still allowed.
+
 ### Pulling out a stick
 
 - **The pyxisOS stick:** pull it out whenever you like once the start screen has shown. pyxisOS runs from memory.
@@ -200,7 +208,7 @@ Lock the vault, then press the PC's power button briefly, or hold it to force th
 This copies a vault from one stick to another, for example from an old stick to a new one, without ever decrypting files to the stick.
 
 1. Allow both sticks. The target must be FAT32 or exFAT.
-2. On the start screen, under the vault you want to copy, choose **Import to another stick**. The button only appears when a second writable stick is allowed.
+2. On the start screen, open **More actions** (⋮) next to the vault you want to copy and choose **Import to another stick**. It only appears when a second writable stick is allowed.
 3. Choose the target stick and a folder name, and type the vault's password. pyxisOS checks the password first, without changing anything.
 4. pyxisOS copies the encrypted vault files and opens the copy.
 
@@ -208,7 +216,7 @@ The copy keeps the same password. Only the two encrypted vault files are copied,
 
 ### Recover a vault that stopped in the middle of saving
 
-If a stick was pulled out or the power failed while a vault was saving, the vault may open **read-only** with the banner *"This vault stopped in the middle of saving and is read-only. Your files are safe to read."* The banner has a **Recover this vault…** button.
+If a stick was pulled out or the power failed while a vault was saving, the vault may open **read-only** with the banner *"This vault stopped in the middle of saving and is read-only. Your files are safe to read."* The banner has a **Recover this vault…** button. If the vault does not open at all, use **More actions** (⋮) next to it on the start screen, then **Recover damaged vault**. Check the phrase box there before you type your password. A vault that needs a keyfile can only be recovered from the banner.
 
 Recovery copies every file that can still be read into a **new** vault. The damaged vault is never changed, so you can try again. You can recover:
 

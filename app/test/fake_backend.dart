@@ -38,7 +38,22 @@ class FakePyxisBackend implements PyxisBackend {
   })? onRecoverContainerIntoDir;
   List<FfiEntryInfo> entries;
   List<String> folders;
-  List<FfiVaultEntry> mobileVaultList = const [];
+
+  /// The list of vaults. [lastVault] is on it too.
+  List<FfiVaultItem> vaults = [];
+
+  /// Of the list. It has none if this is null.
+  String? listPassword;
+  bool listLocked = false;
+  bool lockListWithVault = false;
+  int listLookups = 0;
+
+  /// What the next [addExistingVault] and [locateVault] pick.
+  String? nextPickedVault = '/mnt/stick/Picked';
+  FfiError? deleteVaultError;
+  bool deletedFolderGone = true;
+  final List<String> deleted = [];
+  FfiQuickStatus? fakeListQuickStatus;
   FfiQuickStatus? fakeQuickStatus;
   FfiError? nextError;
   int lockCalls = 0;
@@ -200,12 +215,6 @@ class FakePyxisBackend implements PyxisBackend {
   }
 
   @override
-  Future<FfiSettingsView> forgetLastVault() async {
-    lastVault = null;
-    return getSettings();
-  }
-
-  @override
   Future<FfiFolderInfo?> pickFolder() async {
     if (platform == 'android') {
       throw const FfiError(
@@ -250,27 +259,6 @@ class FakePyxisBackend implements PyxisBackend {
   }
 
   @override
-  Future<FfiFolderInfo> openLastVault() async {
-    final last = lastVault;
-    if (last == null) {
-      throw const FfiError(
-        code: 'not-found',
-        message: 'No remembered vault.',
-        hint: '',
-        detail: '',
-      );
-    }
-    selectedPath = last.path;
-    return FfiFolderInfo(
-      path: last.path,
-      kind: 'vault',
-      requiresKeyfile: requiresKeyfile,
-      hasRecoveryKey: hasRecoveryKey,
-      remote: false,
-    );
-  }
-
-  @override
   Future<FfiFolderInfo> openKnownVault(String path) async {
     selectedPath = path;
     if (path == remotePath) return remoteFolder;
@@ -283,8 +271,225 @@ class FakePyxisBackend implements PyxisBackend {
     );
   }
 
+  static FfiVaultItem vaultItem(
+    String id, {
+    String? name,
+    String? place,
+    String kind = 'folder',
+    bool missing = false,
+    bool pinned = false,
+    bool last = false,
+    bool synced = false,
+    bool requiresKeyfile = false,
+  }) {
+    final folder = id.split('/').last;
+    return FfiVaultItem(
+      id: id,
+      name: name ?? folder,
+      folderName: folder,
+      place: place ?? id,
+      kind: kind,
+      missing: missing,
+      pinned: pinned,
+      last: last,
+      synced: synced,
+      requiresKeyfile: requiresKeyfile,
+      quickUnlock: false,
+    );
+  }
+
+  static FfiVaultItem _changed(
+    FfiVaultItem v, {
+    String? id,
+    String? name,
+    bool? missing,
+    bool? pinned,
+  }) => FfiVaultItem(
+    id: id ?? v.id,
+    name: name ?? v.name,
+    folderName: (id ?? v.id).split('/').last,
+    place: id ?? v.place,
+    kind: v.kind,
+    missing: missing ?? v.missing,
+    pinned: pinned ?? v.pinned,
+    last: v.last,
+    synced: v.synced,
+    requiresKeyfile: v.requiresKeyfile,
+    quickUnlock: v.quickUnlock,
+  );
+
+  static FfiError _error(String code, String message) =>
+      FfiError(code: code, message: message, hint: '', detail: '');
+
+  void _checkListOpen() {
+    if (listLocked) throw _error('other', 'Unlock the list of vaults first.');
+  }
+
+  void _change(String id, FfiVaultItem Function(FfiVaultItem) to) {
+    _checkListOpen();
+    vaults = [for (final v in vaults) v.id == id ? to(v) : v];
+  }
+
   @override
-  Future<List<FfiVaultEntry>> mobileVaults() async => mobileVaultList;
+  Future<FfiVaultList> listVaults() async {
+    listLookups++;
+    final last = lastVault;
+    return FfiVaultList(
+      state: listPassword == null
+          ? 'off'
+          : listLocked
+          ? 'locked'
+          : 'unlocked',
+      lockWithVault: lockListWithVault,
+      vaults: listLocked
+          ? const []
+          : [
+              if (last != null && !vaults.any((v) => v.id == last.path))
+                vaultItem(last.path, name: last.name, last: true),
+              ...vaults,
+            ],
+    );
+  }
+
+  @override
+  Future<String?> addExistingVault() async {
+    final picked = nextPickedVault;
+    return picked == null ? null : addVaultPath(picked);
+  }
+
+  @override
+  Future<String> addVaultPath(String path) async {
+    _checkListOpen();
+    if (path.endsWith('.txt')) {
+      throw _error('not-a-vault', "That folder isn't a vault.");
+    }
+    if (!vaults.any((v) => v.id == path)) vaults = [vaultItem(path), ...vaults];
+    return path;
+  }
+
+  @override
+  Future<void> forgetVault(String id) async {
+    _checkListOpen();
+    forgotten.add(id);
+    if (lastVault?.path == id) lastVault = null;
+    vaults = vaults.where((v) => v.id != id).toList();
+  }
+
+  @override
+  Future<void> forgetAllVaults() async {
+    _checkListOpen();
+    lastVault = null;
+    vaults = [];
+  }
+
+  @override
+  Future<String?> locateVault(String id) async {
+    final picked = nextPickedVault;
+    if (picked != null) {
+      _change(id, (v) => _changed(v, id: picked, missing: false));
+    }
+    return picked;
+  }
+
+  @override
+  Future<void> pinVault(String id, {required bool pinned}) async {
+    _change(id, (v) => _changed(v, pinned: pinned));
+  }
+
+  @override
+  Future<void> setVaultLabel(String id, String label) async {
+    _change(
+      id,
+      (v) => _changed(v, name: label.isEmpty ? v.folderName : label),
+    );
+  }
+
+  @override
+  Future<bool> deleteVault(String id, {required String folderName}) async {
+    _checkListOpen();
+    if (deleteVaultError != null) throw deleteVaultError!;
+    if (id.split('/').last != folderName) {
+      throw _error('invalid-input', 'Nothing was deleted.');
+    }
+    deleted.add(id);
+    vaults = vaults.where((v) => v.id != id).toList();
+    return deletedFolderGone;
+  }
+
+  @override
+  Future<void> listLockEnable(String password) async {
+    listPassword = password;
+  }
+
+  @override
+  Future<void> listLockUnlock(String password) async {
+    if (password != listPassword) {
+      throw _error('wrong-password', 'Wrong password for the list of vaults.');
+    }
+    listLocked = false;
+  }
+
+  @override
+  Future<void> listLockNow() async => listLocked = listPassword != null;
+
+  @override
+  Future<void> listLockChangePassword({
+    required String old,
+    required String new_,
+  }) async {
+    if (old != listPassword) {
+      throw _error('wrong-password', 'Wrong password for the list of vaults.');
+    }
+    listPassword = new_;
+  }
+
+  @override
+  Future<void> listLockDisable() async {
+    _checkListOpen();
+    listPassword = null;
+  }
+
+  @override
+  Future<void> listLockReset() async {
+    listPassword = null;
+    listLocked = false;
+    lastVault = null;
+    vaults = [];
+  }
+
+  @override
+  Future<void> listLockSetWithVault({required bool enabled}) async {
+    lockListWithVault = enabled;
+  }
+
+  @override
+  Future<FfiQuickStatus> listQuickStatus() async =>
+      fakeListQuickStatus ??
+      const FfiQuickStatus(
+        enabled: false,
+        allowed: false,
+        autoPrompt: false,
+        message: '',
+      );
+
+  @override
+  Future<void> listQuickEnable(String password) async {
+    if (password != listPassword) {
+      throw _error('wrong-password', 'Wrong password for the list of vaults.');
+    }
+    fakeListQuickStatus = const FfiQuickStatus(
+      enabled: true,
+      allowed: true,
+      autoPrompt: true,
+      message: 'Quick unlock is on.',
+    );
+  }
+
+  @override
+  Future<void> listQuickUnlock() async => listLocked = false;
+
+  @override
+  Future<void> listQuickDisable() async => fakeListQuickStatus = null;
 
   @override
   Future<FfiFolderInfo> mobileChooseVault({
@@ -415,6 +620,33 @@ class FakePyxisBackend implements PyxisBackend {
       pathStyle: old.pathStyle,
       pinnedHostKeySha256: old.pinnedHostKeySha256,
       credentialMode: mode,
+      pinned: old.pinned,
+    );
+    directProfiles[idx] = updated;
+    return updated;
+  }
+
+  @override
+  Future<FfiDirectProfile> directRemoteSetPinned({
+    required String profileId,
+    required bool pinned,
+  }) async {
+    final idx = directProfiles.indexWhere((p) => p.id == profileId);
+    final old = directProfiles[idx];
+    final updated = FfiDirectProfile(
+      id: old.id,
+      label: old.label,
+      protocol: old.protocol,
+      host: old.host,
+      port: old.port,
+      username: old.username,
+      remotePath: old.remotePath,
+      bucket: old.bucket,
+      region: old.region,
+      pathStyle: old.pathStyle,
+      pinnedHostKeySha256: old.pinnedHostKeySha256,
+      credentialMode: old.credentialMode,
+      pinned: pinned,
     );
     directProfiles[idx] = updated;
     return updated;
@@ -467,15 +699,6 @@ class FakePyxisBackend implements PyxisBackend {
   }
 
   @override
-  Future<void> forgetRemoteVault(String path) async {
-    forgotten.add(path);
-    mobileVaultList = [
-      for (final v in mobileVaultList)
-        if (v.path != path) v,
-    ];
-  }
-
-  @override
   Future<void> refreshRemote() async {
     refreshCalls++;
     await _askRemote();
@@ -493,7 +716,7 @@ class FakePyxisBackend implements PyxisBackend {
   void interruptRemote() => interruptCalls++;
 
   @override
-  Future<FfiMoveResult?> moveVault(String vault) async =>
+  Future<FfiMoveResult?> moveVault(String id) async =>
       const FfiMoveResult(path: '/sdcard/Pyxis/Photos', place: 'Device storage', oldLeft: false);
 
   @override

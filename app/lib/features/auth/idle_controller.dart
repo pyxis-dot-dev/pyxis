@@ -72,6 +72,7 @@ class AutoLockController extends ChangeNotifier {
   IdleSnapshot _snapshot = const IdleSnapshot(IdlePhase.off, -1);
 
   IdleSnapshot get snapshot => _snapshot;
+  bool get isUnlocked => _unlocked;
   bool get isWarning => _snapshot.phase == IdlePhase.warn;
   bool get isPlaying => _playing;
 

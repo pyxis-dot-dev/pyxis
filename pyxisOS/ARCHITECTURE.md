@@ -356,7 +356,8 @@ The phrase (C4, `LAW-00.5`, `LAW-04.6`) lets the user notice a swapped or modifi
 - shows the Secure Boot notice and the phrase above the password field;
 - calls `vault_expose` before writing and `session_unlock` / `session_lock` around a session;
 - binds `Ctrl+Alt+Escape` to panic lock;
-- offers "Import to another stick" (F7, `pyxis_os_import_screen.dart`) and "Recover this vault…" (F8, `pyxis_os_recover_screen.dart`) instead of the desktop's folder pickers and recovery dialog;
+- calls `device_eject` from the "Eject" button of each volume on the start screen;
+- offers "Import to another stick" (F7, `pyxis_os_import_screen.dart`) and "Recover damaged vault" / "Recover this vault…" (F8, `pyxis_os_recover_screen.dart`) instead of the desktop's folder pickers and recovery dialog;
 - has no plaintext export, no "Save to device" and no loopback media server (`LAW-03.5`, `LAW-05.4`).
 
 The app talks to sysd through `sysdCall()` in `app/lib/platform/pyxis_os.dart`, one request per connection.

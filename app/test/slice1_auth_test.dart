@@ -278,10 +278,10 @@ void main() {
         ),
       );
 
-      expect(find.text('Open vault…'), findsOneWidget);
-      expect(find.text('New vault…'), findsOneWidget);
-      expect(find.text('Unlock Vault'), findsOneWidget);
-      await tester.tap(find.text('Unlock Vault'));
+      await tester.pumpAndSettle();
+      expect(find.text('Add vault…'), findsOneWidget);
+      expect(find.text('Vault'), findsOneWidget);
+      await tester.tap(find.text('Vault'));
       await tester.pumpAndSettle();
 
       expect(find.text('Unlock vault'), findsOneWidget);
@@ -379,8 +379,8 @@ void main() {
       await tester.pumpAndSettle();
 
       // Open existing vault from any device folder (calls pickVault, NOT pickFolder).
-      expect(find.text('Open vault from folder…'), findsOneWidget);
-      await tester.tap(find.text('Open vault from folder…'));
+      expect(find.text('Open vault…'), findsOneWidget);
+      await tester.tap(find.text('Open vault…'));
       await tester.pumpAndSettle();
       expect(find.text('Unlock vault'), findsOneWidget);
 
@@ -388,7 +388,7 @@ void main() {
       await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('New vault'));
+      await tester.tap(find.text('New vault…'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'PhoneVault');
       await tester.tap(find.text('Continue'));
@@ -420,7 +420,7 @@ void main() {
       await tester.pumpWidget(PyxisApp(backend: backend));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('New vault'));
+      await tester.tap(find.text('New vault…'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'PhoneVault');
       await tester.tap(find.text('Documents/Pyxis (default)'));

@@ -213,10 +213,11 @@ fn an_ordinary_vault_is_copied_to_the_other_app_and_opens_there() {
         // The old vault stays open and as it was.
         assert_has_all(&world);
         world.restart();
-        let vaults = world.phone.mobile_vaults().unwrap();
+        let vaults = world.phone.list_vaults().unwrap().vaults;
         assert_eq!(vaults.len(), 1);
-        assert_eq!((vaults[0].name.as_str(), vaults[0].remote), ("Trip", true));
-        let path = vaults[0].path.clone().unwrap();
+        assert_eq!(vaults[0].name, "Trip");
+        assert_eq!(vaults[0].kind, VaultPlace::Remote);
+        let path = vaults[0].id.clone();
         world.phone.open_known_vault(path.clone()).unwrap();
         world.phone.unlock(password()).unwrap();
         assert_has_all(&world);
@@ -234,7 +235,7 @@ fn an_ordinary_vault_is_copied_to_the_other_app_and_opens_there() {
         assert_has_all(&world);
         world.phone.lock();
 
-        world.phone.forget_remote_vault(&path).unwrap();
+        world.phone.forget_vault(&path).unwrap();
         assert_eq!(world.app.granted.load(Ordering::SeqCst), 0);
         // A computer opens it, too.
         let computer = AppService::new(HostProviders::default());
@@ -254,12 +255,9 @@ fn two_copies_in_one_folder_share_the_permission() {
     world.phone.lock();
     let granted = || world.app.granted.load(Ordering::SeqCst);
     let kept = granted();
-    for vault in world.phone.mobile_vaults().unwrap() {
+    for vault in world.phone.list_vaults().unwrap().vaults {
         assert_eq!(granted(), kept);
-        world
-            .phone
-            .forget_remote_vault(&vault.path.unwrap())
-            .unwrap();
+        world.phone.forget_vault(&vault.id).unwrap();
     }
     assert!(granted() < kept);
     assert_eq!(world.mirrors(), 0);
@@ -317,8 +315,8 @@ fn files_that_could_not_be_written_are_written_again() {
         let names = guard(&world.app.writes.made).clone();
         assert!(names.iter().all(|name| !name.contains("(1)")), "{names:?}");
         world.phone.lock();
-        let path = world.phone.mobile_vaults().unwrap()[0].path.clone();
-        world.phone.open_known_vault(path.unwrap()).unwrap();
+        let path = world.phone.list_vaults().unwrap().vaults[0].id.clone();
+        world.phone.open_known_vault(path).unwrap();
         world.phone.unlock(password()).unwrap();
         assert_has_all(&world);
     }

@@ -16,16 +16,23 @@ String generateDirectProfileId() {
 
 /// Supported direct network protocols for read-only Android TV remote vaults.
 enum TvRemoteProtocol {
-  sftp('sftp', 'SFTP', 'SFTP', 22),
-  webdav('webdav', 'WebDAV (HTTPS)', 'WebDAV', 443),
-  s3('s3', 'S3-Compatible', 'S3', 443);
+  sftp('sftp', 'SFTP', 'SFTP', 22, 'SSH Password'),
+  webdav('webdav', 'WebDAV (HTTPS)', 'WebDAV', 443, 'WebDAV Password'),
+  s3('s3', 'S3-Compatible', 'S3', 443, 'S3 Secret Access Key');
 
-  const TvRemoteProtocol(this.id, this.label, this.badgeLabel, this.defaultPort);
+  const TvRemoteProtocol(
+    this.id,
+    this.label,
+    this.badgeLabel,
+    this.defaultPort,
+    this.secretLabel,
+  );
 
   final String id;
   final String label;
   final String badgeLabel;
   final int defaultPort;
+  final String secretLabel;
 }
 
 /// How transport credentials for a remote vault profile are handled on TV.
@@ -89,6 +96,7 @@ class TvRemoteProfile {
     this.region,
     this.pinnedHostKeySha256,
     this.credentialMode = TvCredentialMode.savedKeystore,
+    this.pinned = false,
   });
 
   final String id;
@@ -110,6 +118,9 @@ class TvRemoteProfile {
   /// Pinned SHA-256 host key fingerprint for SFTP connections.
   final String? pinnedHostKeySha256;
   final TvCredentialMode credentialMode;
+
+  /// Comes first on the Sources screen.
+  final bool pinned;
 
   int get effectivePort => port ?? protocol.defaultPort;
 
@@ -151,6 +162,7 @@ class TvRemoteProfile {
     String? pinnedHostKeySha256,
     bool clearPinnedHostKey = false,
     TvCredentialMode? credentialMode,
+    bool? pinned,
   }) {
     return TvRemoteProfile(
       id: id ?? this.id,
@@ -166,6 +178,7 @@ class TvRemoteProfile {
           ? null
           : (pinnedHostKeySha256 ?? this.pinnedHostKeySha256),
       credentialMode: credentialMode ?? this.credentialMode,
+      pinned: pinned ?? this.pinned,
     );
   }
 
@@ -182,6 +195,7 @@ class TvRemoteProfile {
     pathStyle: true,
     pinnedHostKeySha256: pinnedHostKeySha256,
     credentialMode: credentialMode.id,
+    pinned: pinned,
   );
 
   static TvRemoteProfile fromFfi(FfiDirectProfile ffi) {
@@ -205,6 +219,7 @@ class TvRemoteProfile {
       region: ffi.region,
       pinnedHostKeySha256: ffi.pinnedHostKeySha256,
       credentialMode: mode,
+      pinned: ffi.pinned,
     );
   }
 
@@ -227,7 +242,8 @@ class TvRemoteProfile {
         other.bucket == bucket &&
         other.region == region &&
         other.pinnedHostKeySha256 == pinnedHostKeySha256 &&
-        other.credentialMode == credentialMode;
+        other.credentialMode == credentialMode &&
+        other.pinned == pinned;
   }
 
   @override
@@ -243,6 +259,7 @@ class TvRemoteProfile {
     region,
     pinnedHostKeySha256,
     credentialMode,
+    pinned,
   );
 }
 
@@ -415,6 +432,7 @@ class TvSourcesController extends ChangeNotifier {
     this.onOpenUsbVault,
     this.onSetCacheLimit,
     this.onUpdateCredentialMode,
+    this.onSetPinned,
     this.onGenerateSshKey,
     this.onStageSshKeyFile,
     this.onDiscardStagedCredential,
@@ -449,6 +467,7 @@ class TvSourcesController extends ChangeNotifier {
     String? secret,
   })?
   onUpdateCredentialMode;
+  final Future<void> Function(String profileId, bool pinned)? onSetPinned;
   final Future<String> Function(String profileId)? onGenerateSshKey;
   final Future<String> Function(
     String profileId,
@@ -478,6 +497,13 @@ class TvSourcesController extends ChangeNotifier {
   String? get notice => _notice;
   TvVaultSource? get activeSource => _activeSource;
 
+  TvRemoteProfile? profileById(String id) {
+    for (final profile in _remoteProfiles) {
+      if (profile.id == id) return profile;
+    }
+    return null;
+  }
+
   void setActiveSource(TvVaultSource? source) {
     _activeSource = source;
     notifyListeners();
@@ -488,6 +514,14 @@ class TvSourcesController extends ChangeNotifier {
       ..clear()
       ..addAll(profiles);
     notifyListeners();
+  }
+
+  /// The order of the list from Rust.
+  void _sortProfiles() {
+    _remoteProfiles.sort((a, b) {
+      if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+      return a.label.toLowerCase().compareTo(b.label.toLowerCase());
+    });
   }
 
   void setCachedCiphertextBytes(int bytes) {
@@ -575,6 +609,7 @@ class TvSourcesController extends ChangeNotifier {
     } else {
       _remoteProfiles.add(profile);
     }
+    _sortProfiles();
     _notice = 'Saved "${profile.label}".';
     notifyListeners();
   }
@@ -590,6 +625,21 @@ class TvSourcesController extends ChangeNotifier {
     _notice = 'Removed remote vault profile.';
     notifyListeners();
   }
+
+  Future<void> setProfilePinned(String profileId, bool pinned) async {
+    if (onSetPinned != null) {
+      await onSetPinned!(profileId, pinned);
+    }
+    final idx = _remoteProfiles.indexWhere((p) => p.id == profileId);
+    if (idx < 0) return;
+    _remoteProfiles[idx] = _remoteProfiles[idx].copyWith(pinned: pinned);
+    _sortProfiles();
+    notifyListeners();
+  }
+
+  /// What the header of a USB vault says. Nothing is decrypted or written.
+  Future<FfiFolderInfo?> usbVaultInfo(TvUsbVault vault) async =>
+      onOpenUsbVault?.call(vault);
 
   Future<void> updateProfileCredentialMode(
     String profileId,

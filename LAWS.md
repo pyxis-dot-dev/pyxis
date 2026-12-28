@@ -528,6 +528,12 @@ changed, a call must change something exactly if its label says so.
 **Limits:**
 
 * What another program does to the vault's files is not in this law.
+* "A locked vault" is one that nothing was typed for, not one that is safe from
+  its owner. The start screen can move or delete a vault that this device could
+  change, without its password, as a file manager can. It asks for the name of the
+  vault's folder first, deletes only Pyxis's own files in it, and is refused for
+  every vault that can only be viewed, on a TV and on pyxisOS. In the table, such
+  calls are marked `Selected`.
 * Calls that need a phone or a server fail before they get far in these tests.
   They are marked `Untried` in the table.
 

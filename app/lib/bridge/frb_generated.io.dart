@@ -418,13 +418,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiVaultDetails dco_decode_ffi_vault_details(dynamic raw);
 
   @protected
-  FfiVaultEntry dco_decode_ffi_vault_entry(dynamic raw);
-
-  @protected
   FfiVaultFeatures dco_decode_ffi_vault_features(dynamic raw);
 
   @protected
   FfiVaultInfo dco_decode_ffi_vault_info(dynamic raw);
+
+  @protected
+  FfiVaultItem dco_decode_ffi_vault_item(dynamic raw);
+
+  @protected
+  FfiVaultList dco_decode_ffi_vault_list(dynamic raw);
 
   @protected
   FfiVaultSize dco_decode_ffi_vault_size(dynamic raw);
@@ -526,7 +529,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<FfiUndoItem> dco_decode_list_ffi_undo_item(dynamic raw);
 
   @protected
-  List<FfiVaultEntry> dco_decode_list_ffi_vault_entry(dynamic raw);
+  List<FfiVaultItem> dco_decode_list_ffi_vault_item(dynamic raw);
 
   @protected
   Uint32List dco_decode_list_prim_u_32_strict(dynamic raw);
@@ -1125,13 +1128,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiVaultDetails sse_decode_ffi_vault_details(SseDeserializer deserializer);
 
   @protected
-  FfiVaultEntry sse_decode_ffi_vault_entry(SseDeserializer deserializer);
-
-  @protected
   FfiVaultFeatures sse_decode_ffi_vault_features(SseDeserializer deserializer);
 
   @protected
   FfiVaultInfo sse_decode_ffi_vault_info(SseDeserializer deserializer);
+
+  @protected
+  FfiVaultItem sse_decode_ffi_vault_item(SseDeserializer deserializer);
+
+  @protected
+  FfiVaultList sse_decode_ffi_vault_list(SseDeserializer deserializer);
 
   @protected
   FfiVaultSize sse_decode_ffi_vault_size(SseDeserializer deserializer);
@@ -1273,7 +1279,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<FfiUndoItem> sse_decode_list_ffi_undo_item(SseDeserializer deserializer);
 
   @protected
-  List<FfiVaultEntry> sse_decode_list_ffi_vault_entry(
+  List<FfiVaultItem> sse_decode_list_ffi_vault_item(
     SseDeserializer deserializer,
   );
 
@@ -2081,9 +2087,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_ffi_vault_entry(FfiVaultEntry self, SseSerializer serializer);
-
-  @protected
   void sse_encode_ffi_vault_features(
     FfiVaultFeatures self,
     SseSerializer serializer,
@@ -2091,6 +2094,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ffi_vault_info(FfiVaultInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_vault_item(FfiVaultItem self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_vault_list(FfiVaultList self, SseSerializer serializer);
 
   @protected
   void sse_encode_ffi_vault_size(FfiVaultSize self, SseSerializer serializer);
@@ -2276,8 +2285,8 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_ffi_vault_entry(
-    List<FfiVaultEntry> self,
+  void sse_encode_list_ffi_vault_item(
+    List<FfiVaultItem> self,
     SseSerializer serializer,
   );
 

@@ -4,12 +4,17 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/theme.dart';
+import 'package:pyxis/tv/tv_dialogs.dart';
 import 'package:pyxis/tv/tv_models.dart';
 import 'package:pyxis/tv/tv_theme.dart';
+import 'package:pyxis/tv/tv_vault_actions.dart';
 
 /// Android TV 10-foot home screen showing Remote Vaults (SFTP / WebDAV / S3)
 /// and read-only USB Drives.
-class TvSourcesScreen extends StatelessWidget {
+///
+/// OK opens a vault. Holding OK, the Menu key, or OK while "Manage" is on shows
+/// what else can be done with it.
+class TvSourcesScreen extends StatefulWidget {
   const TvSourcesScreen({
     super.key,
     required this.sources,
@@ -25,12 +30,78 @@ class TvSourcesScreen extends StatelessWidget {
   final VoidCallback onOpenSettings;
   final String? statusBanner;
 
-  Future<void> _openAddRemoteWizard(BuildContext context) async {
+  @override
+  State<TvSourcesScreen> createState() => _TvSourcesScreenState();
+}
+
+class _TvSourcesScreenState extends State<TvSourcesScreen> {
+  static const String _addCard = 'add';
+
+  final Map<String, FocusNode> _cardFocus = {};
+  bool _managing = false;
+
+  TvSourcesController get sources => widget.sources;
+
+  /// The cards as they are on the screen.
+  List<String> get _cards => [
+    for (final profile in sources.remoteProfiles) _remoteCard(profile),
+    _addCard,
+    for (final vault in sources.usbVaults) _usbCard(vault),
+  ];
+
+  static String _remoteCard(TvRemoteProfile profile) => 'remote/${profile.id}';
+  static String _usbCard(TvUsbVault vault) => 'usb/${vault.vaultPath}';
+
+  FocusNode _focusOf(String card) =>
+      _cardFocus.putIfAbsent(card, () => FocusNode(debugLabel: card));
+
+  @override
+  void dispose() {
+    for (final node in _cardFocus.values) {
+      node.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _openRemoteForm([TvRemoteProfile? existing]) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
-        builder: (_) => TvAddRemoteVaultDialog(sources: sources),
+        builder: (_) =>
+            TvAddRemoteVaultDialog(sources: sources, existing: existing),
       ),
     );
+  }
+
+  Future<void> _showActions(TvVaultSource source) async {
+    final remote = source.remote;
+    final card = remote != null ? _remoteCard(remote) : _usbCard(source.usb!);
+    final place = _cards.indexOf(card);
+    final action = await showDialog<TvVaultAction>(
+      context: context,
+      builder: (_) => TvVaultActionsDialog(sources: sources, source: source),
+    );
+    if (!mounted) return;
+    final now = remote == null ? null : sources.profileById(remote.id);
+    if (action == TvVaultAction.open) {
+      if (now != null) return widget.onSelectRemote(now);
+      if (source.usb != null) return widget.onSelectUsb(source.usb!);
+    }
+    if (action == TvVaultAction.edit && now != null) {
+      await _openRemoteForm(now);
+    }
+    _focusCard(card, place);
+  }
+
+  /// Focuses [card], or the one that is in its place if it was removed.
+  void _focusCard(String card, int place) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final cards = _cards;
+      final target = cards.contains(card)
+          ? card
+          : cards[place.clamp(0, cards.length - 1)];
+      _focusOf(target).requestFocus();
+    });
   }
 
   @override
@@ -39,8 +110,11 @@ class TvSourcesScreen extends StatelessWidget {
     return ListenableBuilder(
       listenable: sources,
       builder: (context, _) {
-        final notice = statusBanner ?? sources.notice;
-        return TvOverscanScaffold(
+        final notice = widget.statusBanner ?? sources.notice;
+        final hasVaults =
+            sources.remoteProfiles.isNotEmpty || sources.usbVaults.isNotEmpty;
+        final managing = _managing && hasVaults;
+        final screen = TvOverscanScaffold(
           body: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -54,12 +128,16 @@ class TvSourcesScreen extends StatelessWidget {
                       children: [
                         Row(
                           children: [
-                            Text(
-                              'Pyxis TV',
-                              style: TextStyle(
-                                color: p.text,
-                                fontSize: 28,
-                                fontWeight: FontWeight.w700,
+                            Flexible(
+                              child: Text(
+                                'Pyxis TV',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: p.text,
+                                  fontSize: 28,
+                                  fontWeight: FontWeight.w700,
+                                ),
                               ),
                             ),
                             const SizedBox(width: 12),
@@ -71,13 +149,24 @@ class TvSourcesScreen extends StatelessWidget {
                           ],
                         ),
                         Text(
-                          'Stream encrypted vaults from remote servers or USB drives',
+                          managing
+                              ? 'Choose the vault that you want to manage'
+                              : 'Stream encrypted vaults from remote servers or USB drives',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(color: p.muted, fontSize: 14),
                         ),
                       ],
                     ),
+                  ),
+                  const SizedBox(width: 12),
+                  TvActionButton(
+                    label: managing ? 'Done' : 'Manage',
+                    icon: 'sliders-horizontal',
+                    selected: managing,
+                    onPressed: hasVaults
+                        ? () => setState(() => _managing = !managing)
+                        : null,
                   ),
                   const SizedBox(width: 12),
                   TvActionButton(
@@ -91,7 +180,7 @@ class TvSourcesScreen extends StatelessWidget {
                   TvActionButton(
                     label: 'Settings',
                     icon: 'settings',
-                    onPressed: onOpenSettings,
+                    onPressed: widget.onOpenSettings,
                   ),
                 ],
               ),
@@ -136,17 +225,24 @@ class TvSourcesScreen extends StatelessWidget {
                       spacing: 18,
                       runSpacing: 18,
                       children: [
-                        for (var i = 0; i < sources.remoteProfiles.length; i++)
+                        for (final (i, profile)
+                            in sources.remoteProfiles.indexed)
                           _RemoteVaultCard(
-                            profile: sources.remoteProfiles[i],
+                            key: ValueKey(_remoteCard(profile)),
+                            profile: profile,
+                            focusNode: _focusOf(_remoteCard(profile)),
                             autofocus: i == 0,
-                            onActivate: () =>
-                                onSelectRemote(sources.remoteProfiles[i]),
+                            managing: managing,
+                            onOpen: () => widget.onSelectRemote(profile),
+                            onMenu: () => unawaited(
+                              _showActions(TvVaultSource.remote(profile)),
+                            ),
                           ),
                         _AddRemoteVaultCard(
+                          key: const ValueKey(_addCard),
+                          focusNode: _focusOf(_addCard),
                           autofocus: sources.remoteProfiles.isEmpty,
-                          onActivate: () =>
-                              unawaited(_openAddRemoteWizard(context)),
+                          onActivate: () => unawaited(_openRemoteForm()),
                         ),
                       ],
                     ),
@@ -195,8 +291,14 @@ class TvSourcesScreen extends StatelessWidget {
                         children: [
                           for (final vault in sources.usbVaults)
                             _UsbVaultCard(
+                              key: ValueKey(_usbCard(vault)),
                               vault: vault,
-                              onActivate: () => onSelectUsb(vault),
+                              focusNode: _focusOf(_usbCard(vault)),
+                              managing: managing,
+                              onOpen: () => widget.onSelectUsb(vault),
+                              onMenu: () => unawaited(
+                                _showActions(TvVaultSource.usb(vault)),
+                              ),
                             ),
                         ],
                       ),
@@ -206,20 +308,64 @@ class TvSourcesScreen extends StatelessWidget {
             ],
           ),
         );
+        return _BackKey(
+          onBack: managing ? () => setState(() => _managing = false) : null,
+          child: screen,
+        );
       },
+    );
+  }
+}
+
+/// Runs [onBack], if there is one, instead of leaving the app: for the Back key
+/// and for the Back of Android.
+class _BackKey extends StatelessWidget {
+  const _BackKey({required this.onBack, required this.child});
+
+  final VoidCallback? onBack;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: onBack == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) onBack?.call();
+      },
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: (_, event) {
+          if (onBack != null &&
+              event is KeyDownEvent &&
+              isTvBackKey(event.logicalKey)) {
+            onBack!();
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: child,
+      ),
     );
   }
 }
 
 class _RemoteVaultCard extends StatelessWidget {
   const _RemoteVaultCard({
+    super.key,
     required this.profile,
-    required this.onActivate,
+    required this.focusNode,
+    required this.managing,
+    required this.onOpen,
+    required this.onMenu,
     this.autofocus = false,
   });
 
   final TvRemoteProfile profile;
-  final VoidCallback onActivate;
+  final FocusNode focusNode;
+  final bool managing;
+  final VoidCallback onOpen;
+  final VoidCallback onMenu;
   final bool autofocus;
 
   @override
@@ -229,9 +375,11 @@ class _RemoteVaultCard extends StatelessWidget {
     return SizedBox(
       width: 340,
       child: TvFocusableCard(
+        focusNode: focusNode,
         autofocus: autofocus,
         semanticLabel: '${profile.label} ${profile.protocol.badgeLabel} vault',
-        onActivate: onActivate,
+        onActivate: managing ? onMenu : onOpen,
+        onMenu: onMenu,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -251,6 +399,12 @@ class _RemoteVaultCard extends StatelessWidget {
                       : p.success.withValues(alpha: 0.16),
                   textColor: isAsk ? p.warning : p.success,
                 ),
+                if (profile.pinned)
+                  TvBadge(
+                    label: 'Pinned',
+                    color: p.panel2,
+                    textColor: p.text,
+                  ),
               ],
             ),
             const SizedBox(height: 12),
@@ -280,11 +434,14 @@ class _RemoteVaultCard extends StatelessWidget {
 
 class _AddRemoteVaultCard extends StatelessWidget {
   const _AddRemoteVaultCard({
+    super.key,
     required this.onActivate,
+    required this.focusNode,
     this.autofocus = false,
   });
 
   final VoidCallback onActivate;
+  final FocusNode focusNode;
   final bool autofocus;
 
   @override
@@ -293,6 +450,7 @@ class _AddRemoteVaultCard extends StatelessWidget {
     return SizedBox(
       width: 340,
       child: TvFocusableCard(
+        focusNode: focusNode,
         autofocus: autofocus,
         semanticLabel: 'Add Remote Vault',
         onActivate: onActivate,
@@ -331,10 +489,20 @@ class _AddRemoteVaultCard extends StatelessWidget {
 }
 
 class _UsbVaultCard extends StatelessWidget {
-  const _UsbVaultCard({required this.vault, required this.onActivate});
+  const _UsbVaultCard({
+    super.key,
+    required this.vault,
+    required this.focusNode,
+    required this.managing,
+    required this.onOpen,
+    required this.onMenu,
+  });
 
   final TvUsbVault vault;
-  final VoidCallback onActivate;
+  final FocusNode focusNode;
+  final bool managing;
+  final VoidCallback onOpen;
+  final VoidCallback onMenu;
 
   @override
   Widget build(BuildContext context) {
@@ -342,8 +510,10 @@ class _UsbVaultCard extends StatelessWidget {
     return SizedBox(
       width: 340,
       child: TvFocusableCard(
+        focusNode: focusNode,
         semanticLabel: '${vault.vaultName} USB vault on ${vault.volumeLabel}',
-        onActivate: onActivate,
+        onActivate: managing ? onMenu : onOpen,
+        onMenu: onMenu,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -388,11 +558,6 @@ class _UsbVaultCard extends StatelessWidget {
   }
 }
 
-/// Wizard dialog for adding a direct SFTP, WebDAV (HTTPS), or S3 remote vault.
-///
-/// Supports both credential modes (`savedKeystore` and `askEveryTime`),
-/// enforces HTTPS for WebDAV/S3, and displays SFTP host-key confirmation or
-/// hard mismatch refusal. Always clears secret text controllers on submit,
 enum _SftpAuthMethod {
   password('Password'),
   tvGeneratedKey('Generate TV SSH Key'),
@@ -403,7 +568,8 @@ enum _SftpAuthMethod {
 }
 
 /// Full-screen 10-foot wizard for adding a direct SFTP, WebDAV (HTTPS), or S3
-/// remote vault.
+/// remote vault, or for changing the [existing] one. Its saved login can be
+/// kept, but is never shown.
 ///
 /// Uses Leanback two-stage [TvTextField] inputs so D-pad Up/Down glides cleanly
 /// through every field without popping up the soft keyboard or bouncing back to
@@ -412,26 +578,45 @@ enum _SftpAuthMethod {
 /// with optional passphrase), enforces HTTPS for WebDAV/S3, and displays SFTP
 /// host-key confirmation or hard mismatch refusal.
 class TvAddRemoteVaultDialog extends StatefulWidget {
-  const TvAddRemoteVaultDialog({super.key, required this.sources});
+  const TvAddRemoteVaultDialog({
+    super.key,
+    required this.sources,
+    this.existing,
+  });
 
   final TvSourcesController sources;
+  final TvRemoteProfile? existing;
 
   @override
   State<TvAddRemoteVaultDialog> createState() => _TvAddRemoteVaultDialogState();
 }
 
 class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
-  late final String _draftProfileId = generateDirectProfileId();
+  late final TvRemoteProfile? _existing = widget.existing;
+  late final String _draftProfileId =
+      _existing?.id ?? generateDirectProfileId();
 
-  final TextEditingController _labelCtrl = TextEditingController();
-  final TextEditingController _hostCtrl = TextEditingController();
-  final TextEditingController _portCtrl = TextEditingController(text: '22');
-  final TextEditingController _pathCtrl = TextEditingController(text: '/vault');
-  final TextEditingController _bucketCtrl = TextEditingController();
-  final TextEditingController _regionCtrl = TextEditingController(
-    text: 'us-east-1',
+  late final TextEditingController _labelCtrl = TextEditingController(
+    text: _existing?.label,
   );
-  final TextEditingController _usernameCtrl = TextEditingController();
+  late final TextEditingController _hostCtrl = TextEditingController(
+    text: _existing?.host,
+  );
+  late final TextEditingController _portCtrl = TextEditingController(
+    text: '${_existing?.port ?? 22}',
+  );
+  late final TextEditingController _pathCtrl = TextEditingController(
+    text: _existing?.remotePath ?? '/vault',
+  );
+  late final TextEditingController _bucketCtrl = TextEditingController(
+    text: _existing?.bucket,
+  );
+  late final TextEditingController _regionCtrl = TextEditingController(
+    text: _existing?.region ?? 'us-east-1',
+  );
+  late final TextEditingController _usernameCtrl = TextEditingController(
+    text: _existing?.username,
+  );
   final TextEditingController _secretCtrl = TextEditingController();
   final TextEditingController _pemKeyCtrl = TextEditingController();
   final TextEditingController _keyPassphraseCtrl = TextEditingController();
@@ -439,10 +624,15 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
   final FocusNode _testBtnFocus = FocusNode(debugLabel: 'Test connection');
   final FocusNode _saveBtnFocus = FocusNode(debugLabel: 'Save Vault');
 
-  TvRemoteProtocol _protocol = TvRemoteProtocol.sftp;
+  late TvRemoteProtocol _protocol =
+      _existing?.protocol ?? TvRemoteProtocol.sftp;
   _SftpAuthMethod _sftpAuth = _SftpAuthMethod.password;
-  TvCredentialMode _credentialMode = TvCredentialMode.savedKeystore;
-  String? _pinnedHostKeySha256;
+  late TvCredentialMode _credentialMode =
+      _existing?.credentialMode ?? TvCredentialMode.savedKeystore;
+
+  /// The host key that was pinned, and for which address.
+  late String? _pinnedHostKeySha256 = _existing?.pinnedHostKeySha256;
+  late String _pinnedAddress;
   String? _generatedPublicKey;
   String? _stagedUsbKeySummary;
   String? _stagedUsbKeyFileName;
@@ -454,10 +644,29 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
   String? _error;
   String? _status;
 
+  String get _address =>
+      '${_hostCtrl.text.trim().toLowerCase()}:${_portCtrl.text.trim()}';
+
+  String? get _hostKey =>
+      _pinnedAddress == _address ? _pinnedHostKeySha256 : null;
+
+  /// Whether an empty login field stands for the login that is saved already.
+  /// Rust refuses that if the login would go to another server or user.
+  bool get _canKeepLogin =>
+      _existing?.credentialMode == TvCredentialMode.savedKeystore &&
+      (_protocol != TvRemoteProtocol.sftp ||
+          _sftpAuth == _SftpAuthMethod.password);
+
   bool get _hasStagedRustKey =>
       (_sftpAuth == _SftpAuthMethod.tvGeneratedKey &&
           _generatedPublicKey != null) ||
       (_sftpAuth == _SftpAuthMethod.importKey && _stagedUsbKeySummary != null);
+
+  @override
+  void initState() {
+    super.initState();
+    _pinnedAddress = _address;
+  }
 
   void _clearSecrets({bool discardStaged = false}) {
     _secretCtrl.clear();
@@ -537,7 +746,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
   TvRemoteProfile _buildProfile() {
     final parsedPort = _protocol == TvRemoteProtocol.sftp
         ? int.tryParse(_portCtrl.text.trim()) ?? 22
-        : null;
+        : (_protocol == _existing?.protocol ? _existing?.port : null);
     return TvRemoteProfile(
       id: _draftProfileId,
       label: _labelCtrl.text.trim(),
@@ -548,10 +757,9 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
       remotePath: _pathCtrl.text.trim(),
       bucket: _protocol == TvRemoteProtocol.s3 ? _bucketCtrl.text.trim() : null,
       region: _protocol == TvRemoteProtocol.s3 ? _regionCtrl.text.trim() : null,
-      pinnedHostKeySha256: _protocol == TvRemoteProtocol.sftp
-          ? _pinnedHostKeySha256
-          : null,
+      pinnedHostKeySha256: _protocol == TvRemoteProtocol.sftp ? _hostKey : null,
       credentialMode: _credentialMode,
+      pinned: _existing?.pinned ?? false,
     );
   }
 
@@ -582,14 +790,6 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
     return _secretCtrl.text.isEmpty ? null : _secretCtrl.text;
   }
 
-  String _formatError(Object error) {
-    if (error is FfiError) {
-      final hint = error.hint.trim();
-      return hint.isNotEmpty ? '${error.message} $hint' : error.message;
-    }
-    return '$error';
-  }
-
   Future<void> _generateTvSshKey() async {
     setState(() {
       _generatingKey = true;
@@ -610,7 +810,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _error = 'Could not generate SSH key: ${_formatError(e)}');
+      setState(() => _error = 'Could not generate SSH key: ${tvErrorText(e)}');
       _scrollToBottomBanner();
     } finally {
       if (mounted) setState(() => _generatingKey = false);
@@ -664,7 +864,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
     } catch (e) {
       if (!mounted) return;
       setState(
-        () => _error = 'Could not load SSH key from USB: ${_formatError(e)}',
+        () => _error = 'Could not load SSH key from USB: ${tvErrorText(e)}',
       );
       _scrollToBottomBanner();
     } finally {
@@ -683,7 +883,18 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
     }
 
     final draft = _buildProfile();
-    final secret = _resolveInlineSecret();
+    var secret = _resolveInlineSecret();
+    if (_credentialMode == TvCredentialMode.askEveryTime &&
+        (_protocol != TvRemoteProtocol.sftp || _hostKey != null)) {
+      secret = await askTvServerSecret(
+        context,
+        draft,
+        note: 'It is only used for this test, and not saved.',
+        confirmLabel: 'Test connection',
+      );
+      if (!mounted) return;
+      if (secret == null) return _focusAfterFrame(_testBtnFocus);
+    }
 
     setState(() {
       _testing = true;
@@ -709,6 +920,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
         if (accepted == true && !challenge.isMismatch) {
           setState(() {
             _pinnedHostKeySha256 = challenge.fingerprintSha256;
+            _pinnedAddress = _address;
             _status =
                 'SFTP host key verified and pinned. Select Test connection '
                 'again to verify login and vault layout.';
@@ -750,7 +962,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
           _status = 'Connection test cancelled.';
           _error = null;
         } else {
-          _error = 'Connection test failed: ${_formatError(e)}';
+          _error = 'Connection test failed: ${tvErrorText(e)}';
           _status = null;
         }
       });
@@ -777,7 +989,8 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
     final secret = _resolveInlineSecret();
     if (_credentialMode == TvCredentialMode.savedKeystore &&
         secret == null &&
-        !_hasStagedRustKey) {
+        !_hasStagedRustKey &&
+        !_canKeepLogin) {
       final msg = switch ((_protocol, _sftpAuth)) {
         (TvRemoteProtocol.sftp, _SftpAuthMethod.tvGeneratedKey) =>
           'Generate a TV SSH key first, or choose Password / Ask every time.',
@@ -809,7 +1022,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
       if (mounted) {
         setState(() {
           _saving = false;
-          _error = 'Could not save profile: ${_formatError(e)}';
+          _error = 'Could not save profile: ${tvErrorText(e)}';
         });
         _scrollToBottomBanner();
         _focusAfterFrame(_saveBtnFocus);
@@ -821,12 +1034,6 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
     _clearSecrets(discardStaged: true);
     Navigator.of(context).pop();
   }
-
-  String get _secretFieldLabel => switch (_protocol) {
-    TvRemoteProtocol.sftp => 'SSH Password',
-    TvRemoteProtocol.webdav => 'WebDAV Password',
-    TvRemoteProtocol.s3 => 'S3 Secret Access Key',
-  };
 
   @override
   Widget build(BuildContext context) {
@@ -870,7 +1077,9 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Add Remote Vault',
+                        _existing == null
+                            ? 'Add Remote Vault'
+                            : 'Edit Remote Vault',
                         style: TextStyle(
                           color: p.text,
                           fontSize: 26,
@@ -913,7 +1122,9 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
                             TvActionButton(
                               label: proto.label,
                               compact: true,
-                              autofocus: proto == TvRemoteProtocol.sftp,
+                              autofocus:
+                                  proto ==
+                                  (_existing?.protocol ?? TvRemoteProtocol.sftp),
                               selected: _protocol == proto,
                               onPressed: busy
                                   ? null
@@ -950,6 +1161,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
                             child: TvTextField(
                               fieldKey: const Key('tv_remote_host_field'),
                               controller: _hostCtrl,
+                              onChanged: (_) => setState(() {}),
                               enabled: !busy,
                               textInputAction: TextInputAction.next,
                               labelText: _protocol == TvRemoteProtocol.sftp
@@ -966,6 +1178,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
                               child: TvTextField(
                                 fieldKey: const Key('tv_remote_port_field'),
                                 controller: _portCtrl,
+                                onChanged: (_) => setState(() {}),
                                 enabled: !busy,
                                 keyboardType: TextInputType.number,
                                 textInputAction: TextInputAction.next,
@@ -1145,10 +1358,12 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
                           obscureText: true,
                           enableSuggestions: false,
                           autocorrect: false,
-                          labelText: _secretFieldLabel,
-                          hintText: 'Encrypted with Android Keystore',
+                          labelText: _protocol.secretLabel,
+                          hintText: _canKeepLogin
+                              ? 'Leave empty to keep the saved login'
+                              : 'Encrypted with Android Keystore',
                         ),
-                      if (_pinnedHostKeySha256 != null) ...[
+                      if (_hostKey != null) ...[
                         const SizedBox(height: 12),
                         Container(
                           width: double.infinity,
@@ -1161,7 +1376,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
                             ),
                           ),
                           child: Text(
-                            'Pinned SFTP host key: $_pinnedHostKeySha256',
+                            'Pinned SFTP host key: $_hostKey',
                             style: TextStyle(
                               color: p.success,
                               fontSize: 13,
@@ -1290,7 +1505,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
                     : (_generatedPublicKey == null
                           ? 'Generate Ed25519 Key'
                           : 'Regenerate Key'),
-                icon: 'key',
+                icon: 'lock',
                 compact: true,
                 variant: _generatedPublicKey == null
                     ? TvActionVariant.primary
@@ -1461,7 +1676,7 @@ class _TvUsbKeyPickerDialog extends StatelessWidget {
                       onActivate: () => Navigator.of(context).pop(f),
                       child: Row(
                         children: [
-                          PyxisIcon('key', size: 20, color: p.accent),
+                          PyxisIcon('lock', size: 20, color: p.accent),
                           const SizedBox(width: 12),
                           Expanded(
                             child: Column(
@@ -1498,126 +1713,6 @@ class _TvUsbKeyPickerDialog extends StatelessWidget {
                   label: 'Cancel',
                   onPressed: () => Navigator.of(context).pop(),
                 ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// SFTP host-key confirmation dialog (`isMismatch == false`) or hard fail-closed
-/// refusal dialog (`isMismatch == true`, with no bypass button).
-class TvHostKeyDialog extends StatelessWidget {
-  const TvHostKeyDialog({super.key, required this.challenge});
-
-  final TvHostKeyChallenge challenge;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = PyxisPalette.of(context);
-    final isMismatch = challenge.isMismatch;
-    final accent = isMismatch ? p.danger : p.warning;
-
-    return Dialog(
-      backgroundColor: p.panel,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: accent, width: 2),
-      ),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 620),
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: accent.withValues(alpha: 0.6)),
-                ),
-                child: Text(
-                  isMismatch
-                      ? 'SFTP Host Key Changed — Connection Refused'
-                      : 'Verify SFTP Server Host Key',
-                  style: TextStyle(
-                    color: accent,
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                isMismatch
-                    ? 'The host key presented by ${challenge.host}:${challenge.port} '
-                          'does not match the key pinned for this profile. No credentials '
-                          'were sent. Remove and re-add this profile only if you intentionally '
-                          'reinstalled the server.'
-                    : 'This is the first connection to ${challenge.host}:${challenge.port}. '
-                          'Verify this SHA-256 fingerprint on your server before trusting it:',
-                style: TextStyle(color: p.text, fontSize: 15),
-              ),
-              const SizedBox(height: 14),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: p.bg,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: p.line),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Key type: ${challenge.keyType}',
-                      style: TextStyle(color: p.muted, fontSize: 13),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      challenge.fingerprintSha256,
-                      style: TextStyle(
-                        color: p.text,
-                        fontFamily: 'monospace',
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 22),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: isMismatch
-                    ? [
-                        TvActionButton(
-                          label: 'Close',
-                          variant: TvActionVariant.danger,
-                          autofocus: true,
-                          onPressed: () => Navigator.of(context).pop(false),
-                        ),
-                      ]
-                    : [
-                        TvActionButton(
-                          label: 'Cancel',
-                          onPressed: () => Navigator.of(context).pop(false),
-                        ),
-                        const SizedBox(width: 12),
-                        TvActionButton(
-                          label: 'Trust & Pin Key',
-                          variant: TvActionVariant.primary,
-                          autofocus: true,
-                          onPressed: () => Navigator.of(context).pop(true),
-                        ),
-                      ],
               ),
             ],
           ),

@@ -132,23 +132,34 @@ void main() {
     tester,
   ) async {
     final (backend, app) = await start(tester);
-    backend.mobileVaultList = const [
-      FfiVaultEntry(name: 'Here', place: 'Device storage', remote: false),
-      FfiVaultEntry(
+    backend.vaults = [
+      FakePyxisBackend.vaultItem('Here', kind: 'app', place: 'Inside Pyxis'),
+      FakePyxisBackend.vaultItem(
+        FakePyxisBackend.remotePath,
         name: 'Photos',
-        place: '',
-        path: FakePyxisBackend.remotePath,
-        remote: true,
+        kind: 'remote',
       ),
     ];
-    await app.refreshMobileVaults();
+    await app.refreshVaults();
     await show(tester, app, () => StartScreen(controller: app));
     expect(find.text('On a server, view only'), findsOneWidget);
-    expect(find.byTooltip('Move vault…'), findsOneWidget);
-    final remove = find.byTooltip('Remove from the list…');
+    Finder menu(String id) => find.byKey(Key('vault-actions-$id'));
+    final remove = find.text('Remove from the list…');
+    // One in the app's own folder is always there.
+    await tap(tester, menu('Here'));
+    expect(find.text('Move…'), findsOneWidget);
+    expect(find.text('Delete vault…'), findsOneWidget);
+    expect(remove, findsNothing);
+    await tap(tester, menu('Here'));
+    // The other one is not on this device.
+    await tap(tester, menu(FakePyxisBackend.remotePath));
+    expect(find.text('Move…'), findsNothing);
+    expect(find.text('Delete vault…'), findsNothing);
+    expect(find.text('Copy path'), findsNothing);
     await tap(tester, remove);
     await tap(tester, find.text('Cancel'));
     expect(backend.forgotten, isEmpty);
+    await tap(tester, menu(FakePyxisBackend.remotePath));
     await tap(tester, remove);
     await tap(tester, find.widgetWithText(FilledButton, 'Remove'));
     expect(backend.forgotten, [FakePyxisBackend.remotePath]);

@@ -28,49 +28,6 @@ Future<void> openPyxisOsImportScreen(
   );
 }
 
-/// Start-screen action (F7) rendered under a vault on stick A only when at
-/// least one other writable (FAT32/exFAT) removable volume B is mounted.
-class PyxisOsImportButton extends StatelessWidget {
-  const PyxisOsImportButton({
-    super.key,
-    required this.controller,
-    required this.source,
-    required this.volumes,
-    required this.busy,
-  });
-
-  final PyxisAppController controller;
-  final PyxisOsVault source;
-  final List<PyxisOsVolume> volumes;
-  final bool busy;
-
-  @override
-  Widget build(BuildContext context) {
-    final targets = writableImportTargets(source, volumes);
-    if (targets.isEmpty) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: OutlinedButton.icon(
-          onPressed: busy
-              ? null
-              : () => unawaited(
-                  openPyxisOsImportScreen(
-                    context,
-                    controller: controller,
-                    source: source,
-                    targets: targets,
-                  ),
-                ),
-          icon: const PyxisIcon('folder-input', size: 16),
-          label: const Text('Import to another stick'),
-        ),
-      ),
-    );
-  }
-}
-
 /// F7 screen: pick target writable USB volume B, choose a new folder name,
 /// verify the SOURCE vault password on A's read-only mount, then copy only
 /// ciphertext (`vault.pxh`, `vault.pxc`) into B and open the imported vault.
@@ -164,13 +121,6 @@ class _PyxisOsImportScreenState extends State<PyxisOsImportScreen> {
     (v) => v.uuid == _selectedTargetUuid,
     orElse: () => widget.targets.first,
   );
-
-  String _targetLabel(PyxisOsVolume volume) {
-    final fs = volume.filesystem.isEmpty
-        ? 'USB'
-        : volume.filesystem.toUpperCase();
-    return 'USB stick ($fs · ${volume.uuid})';
-  }
 
   bool _validateNameOnly() {
     final name = _nameCtrl.text.trim();
@@ -310,7 +260,7 @@ class _PyxisOsImportScreenState extends State<PyxisOsImportScreen> {
                             DropdownMenuItem<String>(
                               value: target.uuid,
                               child: Text(
-                                _targetLabel(target),
+                                target.label,
                                 overflow: TextOverflow.ellipsis,
                               ),
                             ),

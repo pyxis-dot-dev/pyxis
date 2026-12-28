@@ -93,10 +93,10 @@ computer) can open it with the password.
 - **Permission:** "All files access" (`MANAGE_EXTERNAL_STORAGE`, Android 11+), or the storage
   permission on Android 10 and older. With it, vault files are plain files so locking, fsync, and
   atomic write-then-rename work just as on desktop (SAF cannot rename over a file or lock one).
-- **Start screen:** Lists vaults inside Pyxis and external vaults you opened (`knownVaults` in
-  `settings.json`, paths only, while "Remember last vault" is on). **Open vault from folder…** picks
-  a vault's folder; **New vault** lets you choose `Where to keep it` (`Documents/Pyxis (default)`,
-  `Choose folder…`, or `Inside Pyxis (app storage)`).
+- **Start screen:** Lists vaults inside Pyxis and, while "Remember the vaults you open" is on, external
+  vaults you opened or added (see [USER_GUIDE.md](USER_GUIDE.md), "The list of vaults"). **Add vault…**
+  offers a new vault, with a choice of `Where to keep it` (`Documents/Pyxis (default)`,
+  `Choose folder…`, or `Inside Pyxis (app storage)`), an existing one, or one on a server.
 - **Folder picker:** Only folders on internal storage or an SD card / USB drive have a real path;
   Downloads, cloud drives, and other apps' folders are refused. Vaults for a synced folder are the exception:
   they can be opened in another app's folder and copied there (see below).

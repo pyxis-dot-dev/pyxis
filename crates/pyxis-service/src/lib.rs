@@ -34,6 +34,7 @@ pub mod exif;
 pub mod files;
 pub mod import;
 pub mod importer;
+pub mod list_lock;
 pub mod loopback;
 pub mod media;
 pub mod merge;
@@ -56,6 +57,8 @@ pub mod synced;
 pub mod tagcmds;
 pub mod text;
 pub mod tree;
+pub mod vault_list;
+pub mod vaults;
 pub mod video;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod vidthumb;
@@ -369,6 +372,8 @@ pub struct AppService {
     pub(crate) video_server: Mutex<Option<loopback::LoopbackServer>>,
     /// The app's preferences (config.rs).
     pub(crate) settings: Mutex<config::Settings>,
+    /// The password of the list of vaults in them (list_lock.rs).
+    pub(crate) list_lock: Mutex<list_lock::ListLock>,
     /// How loading the settings went.
     pub(crate) settings_note: Mutex<config::LoadNote>,
     /// Where settings.json lives.
@@ -455,6 +460,7 @@ impl AppService {
             full_slots: media::Semaphore::new(FULL_SLOTS),
             video_server: Mutex::new(None),
             settings: Mutex::new(config::Settings::default()),
+            list_lock: Mutex::new(list_lock::ListLock::default()),
             settings_note: Mutex::new(config::LoadNote::Missing),
             config_dir: Mutex::new(None),
             rekeying: AtomicBool::new(false),
@@ -675,16 +681,6 @@ pub struct Progress {
 pub enum ProgressUnit {
     Bytes,
     Items,
-}
-
-/// One vault on the Android start screen.
-#[derive(Serialize, Clone, Debug)]
-pub struct VaultEntry {
-    pub name: String,
-    pub place: String,
-    pub path: Option<String>,
-    /// It is in another app.
-    pub remote: bool,
 }
 
 /// What the UI gets after "Move vault…".
@@ -1264,13 +1260,23 @@ impl AppService {
         &self,
         open: impl FnOnce() -> Result<(), AppError>,
     ) -> Result<(), AppError> {
-        self.may_open.store(true, Ordering::SeqCst);
+        self.app_is_here();
         open()?;
-        if self.may_open.load(Ordering::SeqCst) {
+        if !self.app_was_left() {
             return Ok(());
         }
         self.end_current_session(DrainOps::Yes);
         Err(AppError::kind(Problem::Cancelled))
+    }
+
+    /// Before something is opened that must not stay open if the app is left
+    /// meanwhile. See [`Self::app_was_left`].
+    pub(crate) fn app_is_here(&self) {
+        self.may_open.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn app_was_left(&self) -> bool {
+        !self.may_open.load(Ordering::SeqCst)
     }
 
     /// The app went to the background. Comes before looking whether a vault is
@@ -1318,14 +1324,23 @@ impl AppService {
         let ending = self.begin_end_session();
         self.remote.clear_direct_secrets();
         self.forget_picked_folder();
+        if ending.session.is_some() && guard(&self.settings).lock_list_with_vault {
+            self.lock_list();
+        }
         ending.finish(self, DrainOps::Yes);
+    }
+
+    /// Something is open that must not stay so in the background.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn has_something_open(&self) -> bool {
+        self.current_session().is_some() || self.list_state() == list_lock::ListState::Unlocked
     }
 
     /// Android/iOS: the app went to the background.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn lock_in_background(self: &Arc<Self>) {
         self.app_left();
-        if self.current_session().is_none() {
+        if !self.has_something_open() {
             return;
         }
         if let picker::OnSuspend::Skip {
@@ -1347,6 +1362,7 @@ impl AppService {
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn lock_now_in_background(&self) {
+        self.lock_list();
         if self.current_session().is_none() {
             return;
         }
@@ -1375,7 +1391,7 @@ impl AppService {
 
     /// Android: `<app data>/vaults`. `None` on desktop.
     pub fn vaults_root(&self) -> Result<Option<PathBuf>, AppError> {
-        if Platform::CURRENT != Platform::Android {
+        if self.device.platform != Platform::Android {
             return Ok(None);
         }
         let data = self.providers.paths.app_data_dir()?;
@@ -1403,7 +1419,10 @@ impl AppService {
     /// "New vault…": native folder picker.
     pub fn pick_folder(&self) -> Result<Option<FolderInfo>, AppError> {
         self.check_feature(Feature::FolderPicker)?;
-        let Some(path) = self.providers.picker.pick_folder(None)? else {
+        let ticket = self.picker.begin();
+        let picked = self.providers.picker.pick_folder(None);
+        drop(ticket);
+        let Some(path) = picked? else {
             return Ok(None);
         };
         let kind = classify(&path)?;
@@ -1418,35 +1437,9 @@ impl AppService {
 
     /// "Open vault…": native header picker (or folder picker on Android sideload).
     pub fn pick_vault(&self) -> Result<Option<FolderInfo>, AppError> {
-        #[cfg(target_os = "android")]
-        if Platform::CURRENT.vaults_anywhere() {
-            let Some(dir) = self.providers.picker.pick_real_folder()? else {
-                return Ok(None);
-            };
-            self.check_vault_location(&dir)?;
-            if classify(&dir)? != "vault" {
-                return Err(AppError::with(
-                    Problem::InvalidInput,
-                    "That folder isn't a vault.",
-                ));
-            }
-            *guard(&self.pending) = Some(dir.clone());
-            self.clear_pending_keyfile();
-            return Ok(Some(FolderInfo::for_dir(
-                &dir,
-                dir.display().to_string(),
-                "vault",
-            )));
-        }
-        self.check_feature(Feature::FolderPicker)?;
-        let Some(file) =
-            self.providers
-                .picker
-                .pick_file(Some("Open vault"), "Pyxis vault", &[HEADER_EXT])?
-        else {
+        let Some(dir) = self.pick_vault_dir()? else {
             return Ok(None);
         };
-        let dir = vault_dir_of_header(&file)?;
         *guard(&self.pending) = Some(dir.clone());
         self.clear_pending_keyfile();
         Ok(Some(FolderInfo::for_dir(
@@ -1458,137 +1451,6 @@ impl AppService {
 
     pub fn platform_info(&self) -> platform::PlatformInfo {
         platform::PlatformInfo::of(self.device)
-    }
-
-    pub fn mobile_vaults(&self) -> Result<Vec<VaultEntry>, AppError> {
-        let Some(root) = self.vaults_root()? else {
-            return Ok(self.remote_vaults());
-        };
-        let known = if Platform::CURRENT.vaults_anywhere() {
-            guard(&self.settings).known_vaults.clone()
-        } else {
-            Vec::new()
-        };
-        let mut names = Vec::new();
-        let listing = match fs::read_dir(&root) {
-            Ok(listing) => Some(listing),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(AppError::of(e)),
-        };
-        for item in listing.into_iter().flatten().flatten() {
-            let path = item.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if platform::check_android_location(false, Some(&root), &path).is_ok()
-                && path.join(HEADER_FILE).is_file()
-            {
-                names.push(name.to_owned());
-            }
-        }
-        names.sort();
-        let mut out: Vec<VaultEntry> = names
-            .into_iter()
-            .map(|name| VaultEntry {
-                name,
-                place: String::new(),
-                path: None,
-                remote: false,
-            })
-            .collect();
-        for text in known {
-            let dir = PathBuf::from(&text);
-            if dir.parent() == Some(root.as_path())
-                || !dir.join(HEADER_FILE).is_file()
-                || self.is_remote(&dir)
-            {
-                continue;
-            }
-            out.push(VaultEntry {
-                name: dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                place: relocate::short_place(&dir),
-                path: Some(text),
-                remote: false,
-            });
-        }
-        out.extend(self.remote_vaults());
-        Ok(out)
-    }
-
-    pub fn open_known_vault(&self, path: String) -> Result<FolderInfo, AppError> {
-        let dir = PathBuf::from(&path);
-        if !guard(&self.settings).is_known(&dir) {
-            return Err("That vault isn't on the list any more.".into());
-        }
-        self.check_vault_location(&dir)?;
-        if classify(&dir).ok() != Some("vault") {
-            return Err(AppError::with(
-                Problem::NotFound,
-                "That vault isn't there any more.",
-            ));
-        }
-        *guard(&self.pending) = Some(dir.clone());
-        self.clear_pending_keyfile();
-        Ok(self.folder_info(&dir))
-    }
-
-    pub fn move_vault(&self, vault: String) -> Result<Option<MoveResult>, AppError> {
-        self.check_feature(Feature::SaveVaults)?;
-        if !Platform::CURRENT.vaults_anywhere() {
-            return Err(AppError::with(
-                Problem::NotOnThisDevice,
-                "Moving vaults isn't available in this version.",
-            ));
-        }
-        if self.current_session().is_some() {
-            return Err("Lock the vault first.".into());
-        }
-        let src = if Path::new(&vault).is_absolute() {
-            let dir = PathBuf::from(&vault);
-            if !guard(&self.settings).is_known(&dir) {
-                return Err("That vault isn't on the list any more.".into());
-            }
-            dir
-        } else {
-            let root = self
-                .vaults_root()?
-                .ok_or("That vault isn't on the list any more.")?;
-            platform::vault_dir(&root, &vault)?
-        };
-        self.check_vault_location(&src)?;
-        if self.is_remote(&src) {
-            return Err(remote::view_only());
-        }
-        #[cfg(target_os = "android")]
-        let parent = self.providers.picker.pick_real_folder()?;
-        #[cfg(not(target_os = "android"))]
-        let parent = self.providers.picker.pick_folder(Some("Move vault to"))?;
-        let Some(parent) = parent else {
-            return Ok(None);
-        };
-        if self.current_session().is_some() {
-            return Err("Lock the vault first.".into());
-        }
-        let label = "Moving the vault…".to_owned();
-        let moved = relocate::move_vault(&src, &parent, &panel::free_space, &mut |done, total| {
-            self.emit_progress(label.clone(), done, total);
-        })?;
-        {
-            let mut s = guard(&self.settings);
-            s.vault_moved(&src, &moved.dest);
-            if Platform::CURRENT == Platform::Android {
-                s.remember_known(&moved.dest);
-            }
-        }
-        self.save_settings_now();
-        Ok(Some(MoveResult {
-            path: moved.dest.display().to_string(),
-            place: relocate::short_place(&moved.dest),
-            old_left: moved.old_left,
-        }))
     }
 
     /// Android: the folder a new vault goes in for the "Where to keep it"
@@ -1608,11 +1470,12 @@ impl AppService {
         #[cfg(target_os = "android")]
         let root = match place.as_deref() {
             None => app_root,
-            Some("default") => self
-                .providers
-                .picker
-                .ensure_all_files()?
-                .join(relocate::DEFAULT_PLACE),
+            Some("default") => {
+                // Android's page to allow it is another app's screen too.
+                let _ticket = self.picker.begin();
+                let storage = self.providers.picker.ensure_all_files()?;
+                storage.join(relocate::DEFAULT_PLACE)
+            }
             Some("pick") => {
                 // A vault can be open here (a copy of it, or its recovery): the
                 // picker must not lock it.

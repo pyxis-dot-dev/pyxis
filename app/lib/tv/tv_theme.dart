@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/core/theme.dart';
@@ -23,6 +25,13 @@ bool isTvBackKey(LogicalKeyboardKey key) {
       key == LogicalKeyboardKey.browserBack ||
       key == LogicalKeyboardKey.gameButtonB;
 }
+
+/// Returns `true` when [key] is the Menu key of a TV remote or keyboard.
+bool isTvMenuKey(LogicalKeyboardKey key) =>
+    key == LogicalKeyboardKey.contextMenu;
+
+/// How long OK is held for a card's menu.
+const Duration kTvHoldDelay = Duration(milliseconds: 500);
 
 /// Root scaffold that enforces TV overscan safe margins and spatial traversal.
 class TvOverscanScaffold extends StatelessWidget {
@@ -62,6 +71,7 @@ class TvFocusableCard extends StatefulWidget {
     super.key,
     required this.child,
     this.onActivate,
+    this.onMenu,
     this.focusNode,
     this.autofocus = false,
     this.selected = false,
@@ -75,6 +85,10 @@ class TvFocusableCard extends StatefulWidget {
 
   final Widget child;
   final VoidCallback? onActivate;
+
+  /// OK was held, or the Menu key was pressed. With this, OK activates the card
+  /// when it is released.
+  final VoidCallback? onMenu;
   final FocusNode? focusNode;
   final bool autofocus;
   final bool selected;
@@ -92,7 +106,17 @@ class TvFocusableCard extends StatefulWidget {
 class _TvFocusableCardState extends State<TvFocusableCard> {
   bool _focused = false;
 
+  /// Runs while OK is held on this card.
+  Timer? _hold;
+
+  @override
+  void dispose() {
+    _hold?.cancel();
+    super.dispose();
+  }
+
   void _handleFocusChange(bool focused) {
+    if (!focused) _hold?.cancel();
     if (_focused != focused) {
       setState(() => _focused = focused);
     }
@@ -106,11 +130,28 @@ class _TvFocusableCardState extends State<TvFocusableCard> {
     if (!widget.enabled || widget.onActivate == null) {
       return KeyEventResult.ignored;
     }
+    if (widget.onMenu != null) return _handleKeyWithMenu(event);
     if (event is KeyDownEvent && isTvActivateKey(event.logicalKey)) {
       widget.onActivate!();
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
+  }
+
+  KeyEventResult _handleKeyWithMenu(KeyEvent event) {
+    if (event is KeyDownEvent && isTvMenuKey(event.logicalKey)) {
+      widget.onMenu!();
+      return KeyEventResult.handled;
+    }
+    if (!isTvActivateKey(event.logicalKey)) return KeyEventResult.ignored;
+    if (event is KeyDownEvent) {
+      _hold?.cancel();
+      _hold = Timer(kTvHoldDelay, () => widget.onMenu?.call());
+    } else if (event is KeyUpEvent && (_hold?.isActive ?? false)) {
+      _hold!.cancel();
+      widget.onActivate!();
+    }
+    return KeyEventResult.handled;
   }
 
   @override
@@ -138,6 +179,7 @@ class _TvFocusableCardState extends State<TvFocusableCard> {
         onKeyEvent: _handleKeyEvent,
         child: GestureDetector(
           onTap: active ? widget.onActivate : null,
+          onLongPress: active ? widget.onMenu : null,
           behavior: HitTestBehavior.opaque,
           child: AnimatedScale(
             scale: _focused ? 1.03 : 1.0,

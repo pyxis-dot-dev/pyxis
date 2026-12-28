@@ -76,6 +76,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 pub const MAGIC: &[u8; 4] = b"PXSF";
 pub const FORMAT_VERSION: u8 = 1;
@@ -254,23 +255,7 @@ fn encrypt_inner<R: Read, W: Write>(
     output: &mut W,
     check_kdf: bool,
 ) -> Result<(), SingleFileError> {
-    if !new_password_ok(password) {
-        return Err(SingleFileError::PasswordTooShort);
-    }
-    if check_kdf && !crate::kdf::acceptable_for_new(&kdf) {
-        return Err(SingleFileError::BadSettings);
-    }
-    let prefix = Prefix {
-        algorithm,
-        kdf,
-        salt: generate_salt(), // fresh for every file -> a fresh key
-    };
-    let key = prefix.key(password)?;
-    output.write_all(&prefix.to_bytes())?;
-    chunked::encrypt_stream(&key, &prefix.aad_id(), input, output, DEFAULT_CHUNK_SIZE)
-        .map_err(chunk_error)?;
-    output.flush()?;
-    Ok(())
+    SealedFile::new(password, algorithm, kdf, check_kdf)?.write(input, output)
 }
 
 /// Decrypts a versioned file from `input` into `output`. Each chunk is
@@ -282,15 +267,141 @@ pub fn decrypt<R: Read, W: Write>(
     input: &mut R,
     output: &mut W,
 ) -> Result<(), SingleFileError> {
-    let mut raw = [0u8; PREFIX_LEN];
-    input
-        .read_exact(&mut raw)
-        .map_err(|_| SingleFileError::WrongPasswordOrCorrupted)?;
-    let prefix = Prefix::parse(&raw).ok_or(SingleFileError::WrongPasswordOrCorrupted)?;
-    let key = prefix.key(password)?;
-    chunked::decrypt_stream(&key, &prefix.aad_id(), input, output).map_err(chunk_error)?;
-    output.flush()?;
-    Ok(())
+    SealedFile::unlock(password, input)?.read(input, output)
+}
+
+/// A small versioned file whose password was typed once and that is written
+/// again and again since (the app's locked list of vaults).
+///
+/// Writing it again keeps the salt, and so the key. That is safe: every
+/// chunked stream has 16 fresh random bytes of its own, from which its nonces
+/// come, just like two entries of a vault under the one master key.
+///
+/// It has no `Debug`: it holds a key.
+pub struct SealedFile {
+    prefix: Prefix,
+    key: VaultKey,
+}
+
+impl SealedFile {
+    /// A new file, with the same limits as [`encrypt`].
+    pub fn create(
+        password: &[u8],
+        algorithm: Algorithm,
+        kdf: KdfParams,
+    ) -> Result<Self, SingleFileError> {
+        Self::new(password, algorithm, kdf, true)
+    }
+
+    fn new(
+        password: &[u8],
+        algorithm: Algorithm,
+        kdf: KdfParams,
+        check_kdf: bool,
+    ) -> Result<Self, SingleFileError> {
+        if !new_password_ok(password) {
+            return Err(SingleFileError::PasswordTooShort);
+        }
+        if check_kdf && !crate::kdf::acceptable_for_new(&kdf) {
+            return Err(SingleFileError::BadSettings);
+        }
+        let prefix = Prefix {
+            algorithm,
+            kdf,
+            salt: generate_salt(), // fresh for every file -> a fresh key
+        };
+        let key = prefix.key(password)?;
+        Ok(Self { prefix, key })
+    }
+
+    /// Reads the prefix from `input` and derives the key. Whether the password
+    /// is right only shows when the rest is read.
+    fn unlock<R: Read>(password: &[u8], input: &mut R) -> Result<Self, SingleFileError> {
+        let mut raw = [0u8; PREFIX_LEN];
+        input
+            .read_exact(&mut raw)
+            .map_err(|_| SingleFileError::WrongPasswordOrCorrupted)?;
+        let prefix = Prefix::parse(&raw).ok_or(SingleFileError::WrongPasswordOrCorrupted)?;
+        let key = prefix.key(password)?;
+        Ok(Self { prefix, key })
+    }
+
+    /// Opens what [`Self::seal`] made. Only the versioned format: these files
+    /// never had another one.
+    pub fn open(
+        password: &[u8],
+        sealed: &[u8],
+    ) -> Result<(Self, Zeroizing<Vec<u8>>), SingleFileError> {
+        let mut input = sealed;
+        let file = Self::unlock(password, &mut input)?;
+        // Never longer than what it was made from, so the buffer isn't moved,
+        // which would leave a copy behind that nothing wipes.
+        let mut plain = Zeroizing::new(Vec::with_capacity(sealed.len()));
+        file.read(&mut input, &mut *plain)?;
+        Ok((file, plain))
+    }
+
+    /// The same with the key from [`Self::key`] (quick unlock) and no password.
+    pub fn open_with(
+        key: VaultKey,
+        sealed: &[u8],
+    ) -> Result<(Self, Zeroizing<Vec<u8>>), SingleFileError> {
+        let prefix = sealed.first_chunk().and_then(Prefix::parse);
+        let prefix = prefix.filter(|p| p.algorithm == key.algorithm());
+        let prefix = prefix.ok_or(SingleFileError::WrongPasswordOrCorrupted)?;
+        let file = Self { prefix, key };
+        let mut plain = Zeroizing::new(Vec::with_capacity(sealed.len()));
+        file.read(&mut &sealed[PREFIX_LEN..], &mut *plain)?;
+        Ok((file, plain))
+    }
+
+    /// The key of this file, for the quick unlock to wrap.
+    pub fn key(&self) -> &VaultKey {
+        &self.key
+    }
+
+    /// The whole file with `plain` in it.
+    pub fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, SingleFileError> {
+        let mut out = Vec::new();
+        self.write(&mut &plain[..], &mut out)?;
+        Ok(out)
+    }
+
+    /// The Argon2 settings in the file `sealed`, to look at the memory they
+    /// need before [`Self::open`]. `None` if it isn't a versioned file.
+    pub fn kdf_of(sealed: &[u8]) -> Option<KdfParams> {
+        Some(Prefix::parse(sealed.first_chunk()?)?.kdf)
+    }
+
+    fn write<R: Read, W: Write>(
+        &self,
+        input: &mut R,
+        output: &mut W,
+    ) -> Result<(), SingleFileError> {
+        output.write_all(&self.prefix.to_bytes())?;
+        chunked::encrypt_stream(
+            &self.key,
+            &self.prefix.aad_id(),
+            input,
+            output,
+            DEFAULT_CHUNK_SIZE,
+        )
+        .map_err(chunk_error)?;
+        output.flush()?;
+        Ok(())
+    }
+
+    /// The rest of the file, after the prefix.
+    fn read<R: Read, W: Write>(
+        &self,
+        input: &mut R,
+        output: &mut W,
+    ) -> Result<(), SingleFileError> {
+        chunked::decrypt_stream(&self.key, &self.prefix.aad_id(), input, output)
+            .map_err(chunk_error)?;
+        output.flush()?;
+        Ok(())
+    }
 }
 
 fn chunk_error(e: ChunkError) -> SingleFileError {

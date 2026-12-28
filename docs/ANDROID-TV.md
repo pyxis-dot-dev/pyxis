@@ -252,7 +252,7 @@ before Phase 2 starts:
 
 ### 5.3 Credential storage — both modes supported
 
-Every remote vault profile lets the user choose (and later switch in Settings):
+Every remote vault profile lets the user choose (and later switch in Settings or in the vault's actions):
 
 1. **Save encrypted on this TV (`SavedKeystore`):**
    - On profile save, Rust passes the serialized transport secret (SFTP password or SSH private key
@@ -273,6 +273,12 @@ Every remote vault profile lets the user choose (and later switch in Settings):
      `Zeroizing`), and clears the Dart text controller immediately.
    - Rust holds the session credential only in `Zeroizing` RAM while the vault is open and wipes it
      on Lock, disconnect, error, or app backgrounding.
+
+**Editing a profile.** A server login belongs to one protocol, host, port, user name and bucket.
+Rust does not use it, or save it, for a profile in which one of them has changed: neither the saved
+login nor one that was typed to open the vault. The user is asked for it again. A pinned SFTP host
+key belongs to one host and port in the same way. If the profile now names another folder, its
+mirror and `PageCache` are deleted before the change is saved.
 
 In **both** modes, the **vault password** (and optional USB keyfile) is never saved on disk.
 
@@ -430,6 +436,10 @@ themes work great on TVs).
    *Add remote vault* wizard with protocol selector, credential mode toggle, *Test connection*, and
    SFTP host-key fingerprint confirmation dialog) and **USB Drives** (auto-detected read-only vaults
    on attached removable storage).
+   OK opens a vault. Holding OK, the Menu key, or OK while **Manage** is on shows its actions
+   (`TvVaultActionsDialog`): open, edit or test the connection, save or forget the server login, pin
+   to the front, remove from this TV. A USB vault can only be opened or looked at: nothing on a TV
+   deletes, moves or changes a vault (Vault Law 20).
 2. **Unlock:** Vault title + source badge (Remote / USB), server credential prompt if `AskEveryTime`
    is selected, masked vault passphrase field (Android TV Remote app / keyboard friendly), optional
    USB keyfile picker if `0x8001` is present, Argon2id progress + `RemoteWait` cancel panel, and

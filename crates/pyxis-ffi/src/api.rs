@@ -21,7 +21,7 @@ use crate::dto::{
     FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit, FfiPlatformInfo,
     FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiRemoteDetails,
     FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView, FfiStrengthChoices,
-    FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultEntry, FfiVaultInfo,
+    FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultInfo, FfiVaultList,
     FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
@@ -227,17 +227,129 @@ impl PyxisHandle {
             .map_err(Into::into)
     }
 
-    pub fn mobile_vaults(&self) -> Result<Vec<FfiVaultEntry>, FfiError> {
+    /// The start screen's list of vaults. It never says why a vault can't be
+    /// reached, only that it is missing now.
+    pub fn list_vaults(&self) -> Result<FfiVaultList, FfiError> {
         self.service
-            .mobile_vaults()
-            .map(|v| v.into_iter().map(Into::into).collect())
+            .list_vaults()
+            .map(Into::into)
             .map_err(Into::into)
     }
 
-    pub fn open_known_vault(&self, path: String) -> Result<FfiFolderInfo, FfiError> {
+    /// Picks a vault on the list, to be unlocked next. Like everywhere here,
+    /// `id` is what `list_vaults` says.
+    pub fn open_known_vault(&self, id: String) -> Result<FfiFolderInfo, FfiError> {
         self.service
-            .open_known_vault(path)
+            .open_known_vault(id)
             .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Lets the user choose a vault, and puts it on the list. Returns its id,
+    /// or `None` if none was chosen.
+    pub fn add_existing_vault(&self) -> Result<Option<String>, FfiError> {
+        self.service.add_existing_vault().map_err(Into::into)
+    }
+
+    /// The same with what was dropped on the window. Only on a computer.
+    pub fn add_vault_path(&self, path: String) -> Result<String, FfiError> {
+        self.service.add_vault_path(path).map_err(Into::into)
+    }
+
+    /// Takes a vault off the list. For one in another app, this also deletes
+    /// what is on this device of it.
+    pub fn forget_vault(&self, id: String) -> Result<(), FfiError> {
+        self.service.forget_vault(&id).map_err(Into::into)
+    }
+
+    pub fn forget_all_vaults(&self) -> Result<(), FfiError> {
+        self.service.forget_all_vaults().map_err(Into::into)
+    }
+
+    /// Lets the user say where a missing vault is now. Returns its new id.
+    pub fn locate_vault(&self, id: String) -> Result<Option<String>, FfiError> {
+        self.service.locate_vault(&id).map_err(Into::into)
+    }
+
+    pub fn pin_vault(&self, id: String, pinned: bool) -> Result<(), FfiError> {
+        self.service.pin_vault(&id, pinned).map_err(Into::into)
+    }
+
+    /// What the list calls a vault. Empty: the name of its folder again.
+    pub fn set_vault_label(&self, id: String, label: String) -> Result<(), FfiError> {
+        self.service
+            .set_vault_label(&id, &label)
+            .map_err(Into::into)
+    }
+
+    /// Deletes a vault for good. `folder_name` is what the user typed to
+    /// confirm it. Returns whether its folder is gone too.
+    pub fn delete_vault(&self, id: String, folder_name: String) -> Result<bool, FfiError> {
+        self.service
+            .delete_vault(&id, &folder_name)
+            .map_err(Into::into)
+    }
+
+    /// Gives the list of vaults a password. It stays open for now.
+    pub fn list_lock_enable(&self, password: String) -> Result<(), FfiError> {
+        self.service
+            .enable_list_lock(Zeroizing::new(password))
+            .map_err(Into::into)
+    }
+
+    pub fn list_lock_unlock(&self, password: String) -> Result<(), FfiError> {
+        self.service
+            .unlock_list(Zeroizing::new(password))
+            .map_err(Into::into)
+    }
+
+    /// Locks the list, if it has a password.
+    pub fn list_lock_now(&self) {
+        self.service.lock_list();
+    }
+
+    pub fn list_lock_change_password(&self, old: String, new: String) -> Result<(), FfiError> {
+        self.service
+            .change_list_password(Zeroizing::new(old), Zeroizing::new(new))
+            .map_err(Into::into)
+    }
+
+    pub fn list_lock_disable(&self) -> Result<(), FfiError> {
+        self.service.disable_list_lock().map_err(Into::into)
+    }
+
+    /// For a forgotten password: an empty list without one.
+    pub fn list_lock_reset(&self) -> Result<(), FfiError> {
+        self.service.reset_list().map_err(Into::into)
+    }
+
+    /// Quick unlock for the list of vaults.
+    pub fn list_quick_status(&self) -> Result<FfiQuickStatus, FfiError> {
+        self.service
+            .list_quick_status()
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    /// Android: a fingerprint opens the locked list from now on.
+    pub fn list_quick_enable(&self, password: String) -> Result<(), FfiError> {
+        self.service
+            .list_quick_enable(Zeroizing::new(password))
+            .map_err(Into::into)
+    }
+
+    pub fn list_quick_unlock(&self) -> Result<(), FfiError> {
+        self.service.list_quick_unlock().map_err(Into::into)
+    }
+
+    pub fn list_quick_disable(&self) -> Result<(), FfiError> {
+        self.service.list_quick_disable().map_err(Into::into)
+    }
+
+    /// Whether locking a vault also locks the list.
+    pub fn list_lock_set_with_vault(&self, enabled: bool) -> Result<(), FfiError> {
+        self.service
+            .set_lock_list_with_vault(enabled)
             .map_err(Into::into)
     }
 
@@ -248,12 +360,6 @@ impl PyxisHandle {
             .pick_remote_vault()
             .map(|o| o.map(Into::into))
             .map_err(Into::into)
-    }
-
-    /// Takes such a vault off the list, and deletes what is on this device of
-    /// it. `path` is what `mobile_vaults` says.
-    pub fn forget_remote_vault(&self, path: String) -> Result<(), FfiError> {
-        self.service.forget_remote_vault(&path).map_err(Into::into)
     }
 
     /// Looks what other devices have saved in the open vault since then.
@@ -338,6 +444,18 @@ impl PyxisHandle {
             .map_err(Into::into)
     }
 
+    /// Whether a saved profile comes first in the list.
+    pub fn direct_remote_set_pinned(
+        &self,
+        profile_id: String,
+        pinned: bool,
+    ) -> Result<FfiDirectProfile, FfiError> {
+        self.service
+            .direct_remote_set_pinned(&profile_id, pinned)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
     /// Syncs a direct remote vault mirror and selects it as the pending vault for `unlock`.
     pub fn direct_remote_select(
         &self,
@@ -388,16 +506,10 @@ impl PyxisHandle {
         self.service.interrupt_remote();
     }
 
-    pub fn open_last_vault(&self) -> Result<FfiFolderInfo, FfiError> {
+    /// Lets the user choose a folder, and moves a vault on the list there.
+    pub fn move_vault(&self, id: String) -> Result<Option<FfiMoveResult>, FfiError> {
         self.service
-            .open_last_vault()
-            .map(Into::into)
-            .map_err(Into::into)
-    }
-
-    pub fn move_vault(&self, vault: String) -> Result<Option<FfiMoveResult>, FfiError> {
-        self.service
-            .move_vault(vault)
+            .move_vault(id)
             .map(|o| o.map(Into::into))
             .map_err(Into::into)
     }
@@ -771,10 +883,6 @@ impl PyxisHandle {
             .save_settings(settings.into())
             .map(Into::into)
             .map_err(Into::into)
-    }
-
-    pub fn forget_last_vault(&self) -> FfiSettingsView {
-        self.service.forget_last_vault().into()
     }
 
     #[frb(sync)]

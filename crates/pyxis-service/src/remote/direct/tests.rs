@@ -529,6 +529,7 @@ fn direct_profile_debug_redacts_host_username_and_path() {
         path_style: true,
         pinned_host_key_sha256: Some("SHA256:abcdef".into()),
         credential_mode: DirectCredentialMode::SavedKeystore,
+        pinned: false,
     };
     let dbg = format!("{profile:?}");
     assert!(!dbg.contains("secret-nas.internal.example"));
@@ -558,6 +559,7 @@ fn profile_save_list_switch_credential_mode_and_delete() {
         path_style: false,
         pinned_host_key_sha256: None,
         credential_mode: DirectCredentialMode::SavedKeystore,
+        pinned: false,
     };
 
     let secret = Zeroizing::new("super-secret-dav-password".to_owned());
@@ -627,6 +629,7 @@ fn saved_keystore_fails_closed_without_provider() {
         path_style: false,
         pinned_host_key_sha256: None,
         credential_mode: DirectCredentialMode::SavedKeystore,
+        pinned: false,
     };
 
     let err = svc
@@ -820,6 +823,7 @@ fn loopback_webdav_end_to_end_and_ask_every_time_wipe() {
         path_style: false,
         pinned_host_key_sha256: None,
         credential_mode: DirectCredentialMode::AskEveryTime,
+        pinned: false,
     };
 
     // Wrong password fails with RemoteAuthFailed.
@@ -947,6 +951,7 @@ fn loopback_s3_end_to_end_and_ram_only_cache_limit() {
         path_style: true,
         pinned_host_key_sha256: None,
         credential_mode: DirectCredentialMode::SavedKeystore,
+        pinned: false,
     };
 
     let saved = svc
@@ -1014,6 +1019,7 @@ fn direct_fetcher_coalesces_range_reads_hits_page_cache_and_honors_cancel() {
         path_style: false,
         pinned_host_key_sha256: None,
         credential_mode: DirectCredentialMode::AskEveryTime,
+        pinned: false,
     };
 
     // Every pack that is there, as a listing would give them. A new vault has
@@ -1149,6 +1155,7 @@ fn generate_and_stage_ssh_key_stays_in_rust_and_seals_to_keystore() {
         path_style: false,
         pinned_host_key_sha256: Some("SHA256:testpinned".into()),
         credential_mode: DirectCredentialMode::SavedKeystore,
+        pinned: false,
     };
     let saved = svc.direct_remote_save(draft, None).unwrap();
     assert_eq!(saved.id, profile_id);
@@ -1206,4 +1213,299 @@ fn generate_and_stage_ssh_key_stays_in_rust_and_seals_to_keystore() {
             "invalid-input"
         );
     }
+}
+
+// ---- Changing a saved profile -----------------------------------------------
+
+const SECRET: &str = "saved-server-secret";
+
+fn secret(text: &str) -> Option<Zeroizing<String>> {
+    Some(Zeroizing::new(text.to_owned()))
+}
+
+fn profile(protocol: DirectProtocol, host: &str) -> DirectProfile {
+    DirectProfile {
+        id: "ab".repeat(16),
+        label: "Vault".into(),
+        protocol,
+        host: host.into(),
+        port: None,
+        username: "tv".into(),
+        remote_path: "/vault".into(),
+        bucket: (protocol == DirectProtocol::S3).then(|| "bucket".into()),
+        region: None,
+        path_style: true,
+        pinned_host_key_sha256: None,
+        credential_mode: DirectCredentialMode::SavedKeystore,
+        pinned: false,
+    }
+}
+
+/// The files of a profile, by name.
+fn files_of(svc: &AppService, profile: &DirectProfile) -> HashMap<String, Vec<u8>> {
+    fs::read_dir(svc.direct_profile_dir(&profile.id).unwrap())
+        .unwrap()
+        .flatten()
+        .map(|item| {
+            let name = item.file_name().into_string().unwrap();
+            (name, fs::read(item.path()).unwrap_or_default())
+        })
+        .collect()
+}
+
+fn asks_again(e: &AppError) -> bool {
+    e.message.starts_with("Enter the server credentials again")
+}
+
+#[test]
+fn a_saved_login_stays_if_the_server_and_the_user_do() {
+    let app_dir = TempDir::new().unwrap();
+    let svc = make_service(app_dir.path(), Some(Arc::new(FakeRemoteCreds::default())));
+    let draft = profile(DirectProtocol::WebDav, "https://dav.example.com");
+    let saved = svc.direct_remote_save(draft, secret(SECRET)).unwrap();
+    let cred = files_of(&svc, &saved)[CRED_FILE].clone();
+
+    let edits: [fn(&mut DirectProfile); 5] = [
+        |p| p.label = "Another name".into(),
+        |p| p.remote_path = "/other".into(),
+        |p| p.host = "https://DAV.example.com:443/base".into(),
+        |p| p.port = Some(443),
+        |p| p.pinned = true,
+    ];
+    for edit in edits {
+        let mut edited = saved.clone();
+        edit(&mut edited);
+        svc.direct_remote_save(edited, None).unwrap();
+        assert_eq!(files_of(&svc, &saved)[CRED_FILE], cred);
+    }
+}
+
+#[test]
+fn a_saved_login_never_goes_to_another_server_or_user() {
+    // Whoever connects here would get the login.
+    let evil = TcpListener::bind("127.0.0.1:0").unwrap();
+    evil.set_nonblocking(true).unwrap();
+    let evil_port = evil.local_addr().unwrap().port();
+    let evil_url = format!("http://127.0.0.1:{evil_port}");
+
+    type Edit = fn(&mut DirectProfile, &str, u16);
+    let edits: [(DirectProtocol, Edit); 8] = [
+        (DirectProtocol::WebDav, |p, url, _| p.host = url.into()),
+        (DirectProtocol::WebDav, |p, _, port| p.port = Some(port)),
+        (DirectProtocol::WebDav, |p, _, _| p.username = "root".into()),
+        (DirectProtocol::WebDav, |p, url, _| {
+            p.protocol = DirectProtocol::S3;
+            p.bucket = Some("bucket".into());
+            p.host = url.into();
+        }),
+        (DirectProtocol::S3, |p, _, _| {
+            p.bucket = Some("other".into());
+        }),
+        (DirectProtocol::Sftp, |p, _, port| {
+            p.host = "127.0.0.1".into();
+            p.port = Some(port);
+        }),
+        (DirectProtocol::Sftp, |p, _, port| p.port = Some(port)),
+        (DirectProtocol::Sftp, |p, _, _| p.username = "root".into()),
+    ];
+    for (i, (protocol, edit)) in edits.into_iter().enumerate() {
+        let app_dir = TempDir::new().unwrap();
+        let svc = make_service(app_dir.path(), Some(Arc::new(FakeRemoteCreds::default())));
+        let host = match protocol {
+            DirectProtocol::Sftp => "127.0.0.1",
+            _ => "http://127.0.0.1",
+        };
+        let draft = profile(protocol, host);
+        let saved = svc.direct_remote_save(draft, secret(SECRET)).unwrap();
+        let before = files_of(&svc, &saved);
+        let mut edited = saved.clone();
+        edit(&mut edited, &evil_url, evil_port);
+
+        let e = svc.direct_remote_save(edited.clone(), None).unwrap_err();
+        assert!(asks_again(&e), "edit {i}: {}", e.message);
+        let e = svc
+            .direct_remote_save(edited.clone(), secret(""))
+            .unwrap_err();
+        assert!(asks_again(&e), "edit {i}: {}", e.message);
+        assert_eq!(files_of(&svc, &saved), before, "edit {i}");
+
+        let dir = svc.direct_profile_dir(&saved.id).unwrap();
+        let e = svc
+            .known_direct_secret(&dir, Some(&saved), &edited)
+            .unwrap_err();
+        assert!(asks_again(&e), "edit {i}: {}", e.message);
+        if edited.protocol != DirectProtocol::Sftp {
+            let e = svc.direct_remote_test(edited.clone(), None).unwrap_err();
+            assert!(asks_again(&e), "edit {i}: {}", e.message);
+            assert!(evil.accept().is_err(), "edit {i} connected");
+        }
+
+        // With a new login it is saved, and the old one is gone.
+        let edited = svc.direct_remote_save(edited, secret("new")).unwrap();
+        let login = svc.open_direct_cred(&dir, &edited).unwrap();
+        assert_eq!(login.as_str(), "new", "edit {i}");
+    }
+}
+
+#[test]
+fn a_login_typed_for_one_server_is_not_saved_or_tried_for_another() {
+    let app_dir = TempDir::new().unwrap();
+    let svc = make_service(app_dir.path(), Some(Arc::new(FakeRemoteCreds::default())));
+    let mut draft = profile(DirectProtocol::WebDav, "https://dav.example.com");
+    draft.credential_mode = DirectCredentialMode::AskEveryTime;
+    let saved = svc.direct_remote_save(draft, None).unwrap();
+    // As `direct_remote_select` keeps it.
+    guard(&svc.remote.direct_session_secrets)
+        .insert(saved.id.clone(), Zeroizing::new(SECRET.into()));
+
+    let mut edited = saved.clone();
+    edited.host = "https://evil.example.com".into();
+    let e = svc.direct_remote_test(edited.clone(), None).unwrap_err();
+    assert!(asks_again(&e), "{}", e.message);
+    edited.credential_mode = DirectCredentialMode::SavedKeystore;
+    let e = svc.direct_remote_save(edited.clone(), None).unwrap_err();
+    assert_eq!(e.code, "invalid-input");
+
+    // A key that was made for the form is for whatever the form says.
+    svc.direct_remote_generate_ssh_key(&saved.id).unwrap();
+    svc.direct_remote_save(edited.clone(), None).unwrap();
+    let dir = svc.direct_profile_dir(&saved.id).unwrap();
+    let login = svc.open_direct_cred(&dir, &edited).unwrap();
+    assert!(login.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    assert!(guard(&svc.remote.direct_session_secrets).is_empty());
+}
+
+#[test]
+fn a_host_key_is_pinned_for_one_address() {
+    let app_dir = TempDir::new().unwrap();
+    let svc = make_service(app_dir.path(), Some(Arc::new(FakeRemoteCreds::default())));
+    let mut draft = profile(DirectProtocol::Sftp, "nas.local");
+    draft.pinned_host_key_sha256 = Some("SHA256:old".into());
+    let saved = svc.direct_remote_save(draft, secret(SECRET)).unwrap();
+
+    let save = |edit: fn(&mut DirectProfile)| {
+        let mut edited = saved.clone();
+        edit(&mut edited);
+        let edited = svc.direct_remote_save(edited, secret(SECRET)).unwrap();
+        svc.direct_remote_save(saved.clone(), secret(SECRET))
+            .unwrap();
+        edited.pinned_host_key_sha256
+    };
+    let old = Some("SHA256:old".to_owned());
+    assert_eq!(save(|p| p.label = "New name".into()), old);
+    assert_eq!(save(|p| p.port = Some(22)), old);
+    assert_eq!(save(|p| p.host = "vps.example.com".into()), None);
+    assert_eq!(save(|p| p.port = Some(2222)), None);
+    assert_eq!(
+        save(|p| {
+            p.port = Some(2222);
+            p.pinned_host_key_sha256 = Some("SHA256:new".into());
+        }),
+        Some("SHA256:new".into())
+    );
+
+    // The same server under another name, once the user was asked about it.
+    guard(&svc.remote.direct_session_secrets).insert(
+        shown_host_key(&saved.id),
+        host_key_line("vps.example.com", 22, "SHA256:old"),
+    );
+    assert_eq!(save(|p| p.host = "vps.example.com".into()), old);
+}
+
+#[test]
+fn another_vault_shows_nothing_of_the_one_before() {
+    let root = TempDir::new().unwrap();
+    let app_dir = TempDir::new().unwrap();
+    for (name, file) in [("one", "first.bin"), ("two", "second.bin")] {
+        create_test_pack_vault(&root.path().join(name), &[(file, &[7; 20_000])]);
+    }
+    let server = LoopbackServer::start(
+        root.path().to_path_buf(),
+        ServerMode::WebDav,
+        None,
+        "/dav".into(),
+    );
+    let svc = make_service(app_dir.path(), Some(Arc::new(FakeRemoteCreds::default())));
+    let mut draft = profile(DirectProtocol::WebDav, &server.base_url());
+    draft.remote_path = "/dav/one".into();
+    let saved = svc.direct_remote_save(draft, secret(SECRET)).unwrap();
+
+    let names = || {
+        svc.unlock(Zeroizing::new(VAULT_PASS.into())).unwrap();
+        let entries = svc.list_entries().unwrap().entries;
+        let session = svc.current_session().unwrap();
+        for entry in &entries {
+            let id = crate::parse_id(&entry.id).unwrap();
+            session.container_read(&id).unwrap();
+        }
+        entries.into_iter().map(|e| e.name).collect::<Vec<_>>()
+    };
+    svc.direct_remote_select(&saved.id, None).unwrap();
+    assert_eq!(names(), ["first.bin"]);
+
+    let mut edited = saved.clone();
+    edited.remote_path = "/dav/two".into();
+    let e = svc.direct_remote_save(edited.clone(), None).unwrap_err();
+    assert_eq!(e.message, "Lock the vault first.");
+    svc.lock();
+    let dir = svc.direct_profile_dir(&saved.id).unwrap();
+    assert!(dir.join(HEADER_FILE).exists() && dir.join(PAGES_DIR).exists());
+
+    // Chosen and just looked at, so that unlocking it would not look again.
+    svc.direct_remote_select(&saved.id, None).unwrap();
+    svc.direct_remote_save(edited.clone(), None).unwrap();
+    let mut left: Vec<_> = files_of(&svc, &saved).into_keys().collect();
+    left.sort();
+    assert_eq!(left, [CRED_FILE, DIRECT_FILE]);
+    assert!(guard(&svc.pending).is_none());
+    assert!(guard(&svc.remote.found_direct).is_none());
+
+    svc.direct_remote_select(&saved.id, None).unwrap();
+    assert_eq!(names(), ["second.bin"]);
+    svc.lock();
+
+    // There is no vault, and none is shown.
+    edited.remote_path = "/dav/three".into();
+    svc.direct_remote_save(edited, None).unwrap();
+    assert!(svc.direct_remote_select(&saved.id, None).is_err());
+    assert!(!dir.join(HEADER_FILE).exists());
+}
+
+#[test]
+fn pinned_profiles_come_first_and_keep_their_login() {
+    let app_dir = TempDir::new().unwrap();
+    let creds = Arc::new(FakeRemoteCreds::default());
+    let svc = make_service(app_dir.path(), Some(creds.clone()));
+    for (i, label) in ["beta", "Alpha", "gamma"].into_iter().enumerate() {
+        let mut draft = profile(DirectProtocol::WebDav, "https://dav.example.com");
+        draft.id = format!("{i}").repeat(32);
+        draft.label = label.into();
+        svc.direct_remote_save(draft, secret(SECRET)).unwrap();
+    }
+    let labels = || -> Vec<String> {
+        let list = svc.direct_remote_list().unwrap();
+        list.into_iter().map(|p| p.label).collect()
+    };
+    assert_eq!(labels(), ["Alpha", "beta", "gamma"]);
+
+    let gamma = svc.direct_remote_list().unwrap().remove(2);
+    let before = files_of(&svc, &gamma);
+    let text = String::from_utf8(before[DIRECT_FILE].clone()).unwrap();
+    assert!(!text.contains("\"pinned\""), "{text}");
+
+    assert!(
+        svc.direct_remote_set_pinned(&gamma.id, true)
+            .unwrap()
+            .pinned
+    );
+    assert_eq!(labels(), ["gamma", "Alpha", "beta"]);
+    assert_eq!(files_of(&svc, &gamma)[CRED_FILE], before[CRED_FILE]);
+    svc.direct_remote_set_pinned(&gamma.id, false).unwrap();
+    assert_eq!(files_of(&svc, &gamma), before);
+    assert!(creds.deleted_aliases().is_empty());
+
+    let e = svc
+        .direct_remote_set_pinned(&"f".repeat(32), true)
+        .unwrap_err();
+    assert_eq!(e.code, "not-found");
 }

@@ -184,13 +184,12 @@ void main() {
     tester,
   ) async {
     final (backend, app) = await start(tester, platform: 'android');
-    backend.mobileVaultList = const [
-      FfiVaultEntry(name: 'Photos', place: 'Device storage', remote: false),
-    ];
-    await app.refreshMobileVaults();
+    backend.vaults = [FakePyxisBackend.vaultItem('/sdcard/Photos')];
+    await app.refreshVaults();
     await show(tester, StartScreen(controller: app));
     for (final choice in ['Cancel', 'Choose folder…']) {
-      await tap(tester, find.byTooltip('Move vault…'));
+      await tap(tester, find.byTooltip('More actions'));
+      await tap(tester, find.text('Move…'));
       expect(find.textContaining('stays in the old folder'), findsOneWidget);
       await tap(tester, find.text(choice));
       expect(app.statusBanner != null, choice != 'Cancel');

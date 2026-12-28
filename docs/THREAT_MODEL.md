@@ -645,20 +645,68 @@ Unix, written atomically. It holds only:
 * whether "Delete originals after import" is on (`wipeAfterImport` on desktop, `deleteAfterImport`
   on Android; both off by default);
 * the container growth preference (`containerGrow`: ask or auto);
-* whether to remember the last vault, and, if so, **the path of the last vault folder you unlocked or
-  created** (never a password, key, file name or anything from inside the vault).
-* Android only: the same, for every vault folder outside the app and every vault on a server you opened
-  (`knownVaults`, at most 32 paths, for the start screen's list; dropped when remembering is off).
+* whether to remember vaults, and, if so, the start screen's **list of vaults**: the paths of those you
+  opened, created or added (`knownVaults`, at most 32), the last one (`lastVault`), which are pinned
+  (`pinnedVaults`) and the names you gave them (`vaultLabels`). Never a password, a key, a file name or
+  anything else from inside a vault;
+* whether locking a vault also locks that list (`lockListWithVault`).
 
-The path tells anyone who can read your user account's files where your vault is (they could also
-find it by its `vault.pxh` file). Turn "Remember the last vault folder" off, or press "Forget", to
-remove it. A missing, unreadable, oversized or newer-version file is ignored and defaults are used.
+The list tells anyone who can read your user account's files which vaults you have, where they are and
+what you call them (they could also find them by their `vault.pxh` files). Take a vault off it, clear
+it, or turn "Remember the vaults you open" off to remove it, or give it a password (next section). A
+missing, unreadable, oversized or newer-version file is ignored and defaults are used.
 View state (open folder, search text, selection, sort order, active surface/accent theme) lives in
 Flutter memory only and is cleared on Lock (theme choice stays in memory only and is not written to
 `settings.json`). The **Diagnostics log** (Settings & Security → About Pyxis → Open Diagnostics log)
 is an in-memory main-thread lag and lifecycle probe (`crates/pyxis-service/src/watchdog.rs`); it is
 never persisted to disk and never holds vault file names, paths, tags, or passwords
 ([USER_GUIDE.md](USER_GUIDE.md)).
+
+### A password for the list of vaults (off by default)
+
+Settings → Auto-lock & Privacy can give the list a password of its own. The list then is not in
+`settings.json` but in `vaults.pxsf` next to it, a password-protected file as `pyxis encrypt` makes
+them ([FORMAT.md](FORMAT.md) §7, Argon2id "Balanced"), filled up to a multiple of 16 KiB. Until the
+password is typed, Pyxis shows no name, no place and no number of vaults, and what is opened meanwhile
+is not remembered. The list is locked at every start, after the auto-lock time, on Android whenever
+the app leaves the screen, and, if you want that, together with a vault.
+
+**What it is for:** somebody who picks up the unlocked computer or phone, or who gets a copy of the
+app's settings, does not learn from Pyxis which vaults there are.
+
+**What it does not do:**
+
+* It protects no vault. Each has its own password, and can be opened without the list.
+* It hides no vault from somebody who searches the disk: a vault is a folder with a `vault.pxh` in it.
+  On Android, vaults inside Pyxis are in `<app data>/vaults/<name>`, with the name you gave them, and a
+  vault on a server leaves a folder with its name and address in `<app data>/remote/`. Other apps can't
+  read those folders, but root or a forensic copy of the phone can. The same goes for the vault ids in
+  `<app data>/quick/`, if quick unlock is on.
+* That there is a locked list can be seen (the file is there), and about how long it is, in steps of
+  16 KiB, which only very many long paths fill.
+* When the password is set, the old `settings.json` is replaced, not wiped. On flash storage and
+  file systems with snapshots, the old list may survive in blocks that are free now.
+* While it is open, the list is in memory as normal text, also in the user interface's, which can't be
+  wiped surely. A vault that is open or picked shows its own path, whether the list is locked or not.
+* There is no limit on wrong passwords, only the cost of Argon2id for each. Somebody with a copy of the
+  file can guess for as long as they like. Use a good password, and not that of a vault: a weak one that
+  is guessed here would then open the vault too.
+* A forgotten password can't be recovered. "Forgot it?" makes a new, empty list, without the old
+  password: it deletes the list, but no vault. So somebody at the unlocked device can also do that.
+* On Android, a fingerprint can open the list, if you switch that on. It works as for a vault (next
+  section), with the "balanced" rules, and is switched off when the list's password changes.
+
+pyxisOS keeps no list (`LAW-03.6`), and the Android TV app has no such password for its servers yet.
+
+### Deleting a vault from the start screen
+
+"Delete vault…" on computers and phones deletes a vault without its password, after the name of its
+folder was typed. Whoever can use your account can do the same with a file manager, so this opens
+nothing new, but keep a backup. It deletes Pyxis's own files only (the header first, without which
+nobody can read the rest), follows no links, and leaves other files where they are. It is a plain
+delete, not a secure one: on flash storage the encrypted data may survive, and with it the old header,
+which the password still opens. A sync app carries the deletion to your other devices. It is refused
+for vaults that can only be viewed, on Android TV and on pyxisOS (Vault Law 20).
 
 ### Quick unlock with biometrics (Android, off by default)
 
@@ -774,7 +822,7 @@ through Dart.
     everywhere on flash storage, old blocks may survive;
   * the folder's address in the other app and its name. **The address can contain the server's name, your user
     name there and the path.** It is never logged or put into an error message. It is deleted when the vault is
-    removed from the list, or once it is locked if "Remember last vault" is off.
+    removed from the list, or once it is locked if "Remember the vaults you open" is off.
   A vault can also be **copied there**. That app gets only encrypted files, and Pyxis may write in the folder you
   pick until it is closed. Pyxis reads every file back and compares it before the copy counts as done, because an
   app that loses its connection can leave a gap without saying so. What a server damages after that is noticed
@@ -822,6 +870,10 @@ way there.
 * **Listen in on the way.** WebDAV and S3 only work over HTTPS. `http://` and redirects are
   refused, so that a login is never sent somewhere else. SFTP shows the server's
   key fingerprint before the first login, and refuses a server whose key has changed.
+* **Get a login that is for another server.** A login belongs to one protocol, address, port, user
+  name and bucket. If one of them is changed in the app, Pyxis asks for the login again, also for a
+  connection test. A pinned SFTP host key is dropped if the address or port changes, unless the user
+  has just confirmed that same key for the new address.
 * **Crash or freeze the app with a listing.** Vault Law 19, with limits for the size of every
   answer and a time limit for each request.
 
@@ -841,7 +893,8 @@ way there.
 **What stays on the TV,** in the app's private storage and not in backups:
 
 * the vault's header and roots, and up to 1 GiB of the packs that were read, encrypted as they
-  came. This can be turned off and deleted, as on the phone;
+  came. This can be turned off and deleted, as on the phone. If a server's entry is changed to another
+  folder or server, what was downloaded of the vault before is deleted;
 * for each server its address, your user name there, the path and the fingerprint of its key. They
   are **not encrypted**, but are never logged;
 * the server login, if you chose to save it, encrypted with a key in the Android Keystore. A TV has

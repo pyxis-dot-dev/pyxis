@@ -16,6 +16,7 @@ use super::to_hex;
 use crate::AppError;
 use pyxis_core::problem::Problem;
 use pyxis_core::quick::{self, QUICK_FILE, QUICK_STATE_FILE, QuickBinding, QuickBlob, QuickError};
+use pyxis_core::single_file;
 use pyxis_core::store::{self, HEADER_FILE};
 use pyxis_core::vault::VaultKey;
 use serde::Serialize;
@@ -30,15 +31,24 @@ pub fn alias_for(enrollment: &[u8; quick::ENROLLMENT_LEN]) -> String {
     format!("{ALIAS_PREFIX}{}", to_hex(enrollment))
 }
 
+/// What quick unlock opens. Only the first bytes of it are read here, which
+/// change with its password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opens {
+    /// The vault in this folder (`vault.pxh`).
+    Vault(PathBuf),
+    /// The locked list of vaults, this file (`list_lock`).
+    List(PathBuf),
+}
+
 /// Where quick unlock keeps its files for one vault: `quick.gvq` and
 /// `quick.gvs` live in app-private storage (`<app data>/quick/<vault id>/`),
 /// never in the vault folder, which can be shared storage where another
 /// app could put back an older copy of the counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
-    /// The vault folder (only `vault.pxh` is read from it).
-    pub vault: PathBuf,
-    /// The app-private folder for this vault's quick-unlock files.
+    pub opens: Opens,
+    /// The app-private folder for its quick-unlock files.
     pub files: PathBuf,
 }
 
@@ -49,14 +59,22 @@ impl Place {
     pub fn new(root: &Path, vault: &Path) -> Result<Place, AppError> {
         let header = store::read_header(vault).map_err(AppError::of)?;
         Ok(Place {
-            vault: vault.to_path_buf(),
+            opens: Opens::Vault(vault.to_path_buf()),
             files: root.join(to_hex(&header.container().vault_id)),
         })
     }
 
+    /// For the list of vaults in `file`. No vault id is "list".
+    pub fn of_list(root: &Path, file: &Path) -> Place {
+        Place {
+            opens: Opens::List(file.to_path_buf()),
+            files: root.join("list"),
+        }
+    }
+
     /// Quick unlock is (or was, before the move to app storage) set up.
     pub fn is_set_up(&self) -> bool {
-        self.files.join(QUICK_FILE).exists() || legacy::present(&self.vault)
+        self.files.join(QUICK_FILE).exists() || legacy::present(&self.opens)
     }
 }
 
@@ -67,13 +85,19 @@ impl Place {
 mod legacy {
     use super::*;
 
-    pub(super) fn present(vault: &Path) -> bool {
+    pub(super) fn present(opens: &Opens) -> bool {
+        let Opens::Vault(vault) = opens else {
+            return false;
+        };
         vault.join(QUICK_FILE).exists() || vault.join(QUICK_STATE_FILE).exists()
     }
 
     /// Deletes the old files and their Keystore key. True if there were any.
-    pub(super) fn remove_all(vault: &Path, ks: &dyn Keystore) -> bool {
-        if !present(vault) {
+    pub(super) fn remove_all(opens: &Opens, ks: &dyn Keystore) -> bool {
+        let Opens::Vault(vault) = opens else {
+            return false;
+        };
+        if !present(opens) {
             return false;
         }
         if let Ok(Some(bytes)) = read_optional(vault, QUICK_FILE, quick::QUICK_LEN)
@@ -112,7 +136,7 @@ impl TurnedOff {
                  changed). Turn it on again in Settings after unlocking with the password."
             }
             TurnedOff::PasswordChanged => {
-                "Quick unlock was turned off because the vault's password or key changed. Turn \
+                "Quick unlock was turned off because the password or key changed. Turn \
                  it on again in Settings."
             }
             TurnedOff::Updated => {
@@ -190,14 +214,22 @@ fn read_optional(dir: &Path, name: &str, max_len: usize) -> Result<Option<Vec<u8
     Ok(Some(buf))
 }
 
-fn header_bytes(dir: &Path) -> Result<Vec<u8>, AppError> {
-    store::read_header_bytes(&dir.join(HEADER_FILE)).map_err(AppError::of)
+fn header_bytes(opens: &Opens) -> Result<Vec<u8>, AppError> {
+    match opens {
+        Opens::Vault(dir) => store::read_header_bytes(&dir.join(HEADER_FILE)).map_err(AppError::of),
+        Opens::List(file) => {
+            let mut prefix = vec![0; single_file::PREFIX_LEN];
+            let mut file = fs::File::open(file).map_err(AppError::of)?;
+            file.read_exact(&mut prefix).map_err(AppError::of)?;
+            Ok(prefix)
+        }
+    }
 }
 
 /// Both files, verified against each other. `Ok(None)` = not set up.
 /// `Err(TurnedOff)` = present but unusable (the caller switches it off).
 fn load(p: &Place, ks: &dyn Keystore) -> Result<Option<(QuickBlob, QuickState)>, TurnedOff> {
-    if legacy::remove_all(&p.vault, ks) {
+    if legacy::remove_all(&p.opens, ks) {
         return Err(TurnedOff::Updated);
     }
     let blob = match read_optional(&p.files, QUICK_FILE, quick::QUICK_LEN) {
@@ -216,7 +248,7 @@ fn load(p: &Place, ks: &dyn Keystore) -> Result<Option<(QuickBlob, QuickState)>,
     if state.enrollment != blob.binding.enrollment {
         return Err(TurnedOff::Damaged);
     }
-    match header_bytes(&p.vault) {
+    match header_bytes(&p.opens) {
         Ok(h) if blob.matches_header(&h) => Ok(Some((blob, state))),
         _ => Err(TurnedOff::PasswordChanged),
     }
@@ -246,7 +278,7 @@ fn remove(dir: &Path, name: &str) {
 /// Switches quick unlock off for this vault: the Keystore key (from the
 /// blob's enrollment id, if readable) and both files go.
 pub fn disable(p: &Place, ks: &dyn Keystore) {
-    legacy::remove_all(&p.vault, ks);
+    legacy::remove_all(&p.opens, ks);
     if let Ok(Some(bytes)) = read_optional(&p.files, QUICK_FILE, quick::QUICK_LEN)
         && let Ok(blob) = QuickBlob::from_bytes(&bytes)
     {
@@ -367,7 +399,7 @@ pub fn enable(
             ),
             other => unavailable(format!("The phone's key store refused ({other:?}).")),
         })?;
-        let header = header_bytes(&p.vault)?;
+        let header = header_bytes(&p.opens)?;
         let binding = QuickBinding {
             algorithm: key.algorithm(),
             enrollment,
@@ -436,7 +468,7 @@ pub fn unlock(
     password_here: bool,
 ) -> Result<VaultKey, AppError> {
     let (blob, mut st) = match load(p, ks) {
-        Ok(None) => return Err(unavailable("Quick unlock isn't on for this vault.")),
+        Ok(None) => return Err(unavailable("Quick unlock isn't on here.")),
         Ok(Some(pair)) => pair,
         Err(why) => {
             disable(p, ks);
@@ -464,7 +496,7 @@ pub fn unlock(
     st.marks.failures = st.marks.failures.saturating_add(failures);
     match result {
         Ok(quk) => {
-            let header = header_bytes(&p.vault)?;
+            let header = header_bytes(&p.opens)?;
             match blob.open(&quk, &header) {
                 Ok(key) => {
                     st.marks.failures = 0;
@@ -581,7 +613,7 @@ pub fn change_policy(
     }
     let (_, mut st) = match load(p, ks) {
         Ok(Some(pair)) => pair,
-        Ok(None) => return Err(unavailable("Quick unlock isn't on for this vault.")),
+        Ok(None) => return Err(unavailable("Quick unlock isn't on here.")),
         Err(why) => {
             disable(p, ks);
             return Err(turned_off_error(why));

@@ -1,9 +1,10 @@
 use super::*;
 use crate::providers::{FilePickerProvider, HostProviders, PickedTreeInfo, StaticPathsProvider};
 use crate::tree::{DIR_MIME, DocChild};
+use crate::vaults::VaultPlace;
 use crate::{DrainOps, media};
 use pyxis_core::container::{PACKS_DIR, ROOTS_DIR};
-use pyxis_core::store::{CONTAINER_FILE, LOCK_FILE};
+use pyxis_core::store::{CONTAINER_FILE, HEADER_FILE, LOCK_FILE};
 use pyxis_core::vault::Algorithm;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -441,7 +442,7 @@ fn it_can_only_be_viewed() {
     // Not with a recovery key either: that writes the new password.
     phone.lock();
     phone
-        .open_known_vault(phone.mobile_vaults().unwrap()[0].path.clone().unwrap())
+        .open_known_vault(phone.list_vaults().unwrap().vaults[0].id.clone())
         .unwrap();
     let key = pyxis_core::recovery::RecoveryKey::generate().to_formatted();
     let refused = phone.unlock_with_recovery_key(key, new(), true, false);
@@ -458,10 +459,7 @@ fn it_does_not_open_an_old_state_when_the_server_is_away() {
     let mut world = World::unlocked(&[("a.txt", b"a")]);
     read(&world, "a.txt").unwrap();
     world.restart();
-    let path = world.phone.mobile_vaults().unwrap()[0]
-        .path
-        .clone()
-        .unwrap();
+    let path = world.phone.list_vaults().unwrap().vaults[0].id.clone();
     world.go_offline(true);
     assert!(world.phone.open_known_vault(path).unwrap().remote);
     assert_eq!(code(world.phone.unlock(password())), "unreachable");
@@ -527,10 +525,7 @@ fn it_shows_what_was_saved_since_when_asked_to() {
     assert_eq!(code(world.phone.refresh_remote()), "vault-changed");
     assert_eq!(code(world.phone.list_entries()), "vault-changed");
     world.phone.lock();
-    let path = world.phone.mobile_vaults().unwrap()[0]
-        .path
-        .clone()
-        .unwrap();
+    let path = world.phone.list_vaults().unwrap().vaults[0].id.clone();
     world.phone.open_known_vault(path).unwrap();
     assert_eq!(code(world.phone.unlock(password())), "wrong-password");
     world
@@ -600,13 +595,13 @@ fn what_is_no_such_vault_is_refused_and_leaves_nothing_behind() {
 fn the_list_has_the_vaults_that_were_unlocked() {
     let mut world = World::with(&[("a.txt", b"a")]);
     world.phone.pick_remote_vault().unwrap();
-    assert!(world.phone.mobile_vaults().unwrap().is_empty());
+    assert!(world.phone.list_vaults().unwrap().vaults.is_empty());
     world.phone.unlock(password()).unwrap();
     read(&world, "a.txt").unwrap();
     world.restart();
-    let vaults = world.phone.mobile_vaults().unwrap();
+    let vaults = world.phone.list_vaults().unwrap().vaults;
     assert_eq!(vaults.len(), 1);
-    assert!(vaults[0].remote);
+    assert_eq!(vaults[0].kind, VaultPlace::Remote);
     assert_eq!(vaults[0].name, "Photos");
     assert_eq!(
         world.phone.get_settings().last_vault.unwrap().name,
@@ -616,17 +611,14 @@ fn the_list_has_the_vaults_that_were_unlocked() {
     world.phone.pick_remote_vault().unwrap();
     assert_eq!(world.mirrors(), 1);
 
-    let path = vaults[0].path.clone().unwrap();
+    let path = vaults[0].id.clone();
     world.phone.unlock(password()).unwrap();
-    assert!(
-        world.phone.forget_remote_vault(&path).is_err(),
-        "it is open"
-    );
+    assert!(world.phone.forget_vault(&path).is_err(), "it is open");
     assert_eq!(code(world.phone.move_vault(path.clone())), "other");
     world.phone.lock();
     assert_eq!(code(world.phone.move_vault(path.clone())), "view-only");
-    world.phone.forget_remote_vault(&path).unwrap();
-    assert!(world.phone.mobile_vaults().unwrap().is_empty());
+    world.phone.forget_vault(&path).unwrap();
+    assert!(world.phone.list_vaults().unwrap().vaults.is_empty());
     assert_eq!(world.mirrors(), 0);
     assert!(world.app.server.join(HEADER_FILE).exists());
     assert!(world.phone.open_known_vault(path).is_err());
@@ -640,10 +632,10 @@ fn a_vault_that_is_not_to_be_remembered_leaves_nothing_behind() {
     world.phone.unlock(password()).unwrap();
     read(&world, "a.txt").unwrap();
     // Not while it is open.
-    assert!(world.phone.mobile_vaults().unwrap().is_empty());
+    assert!(world.phone.list_vaults().unwrap().vaults.is_empty());
     assert_eq!(*read(&world, "a.txt").unwrap(), b"a");
     world.phone.lock();
-    assert!(world.phone.mobile_vaults().unwrap().is_empty());
+    assert!(world.phone.list_vaults().unwrap().vaults.is_empty());
     assert_eq!(world.mirrors(), 0);
     assert_eq!(world.app.granted.load(Ordering::SeqCst), 0);
 }
@@ -665,7 +657,7 @@ fn only_the_apps_own_folder_can_say_that_a_vault_is_remote() {
     assert!(
         world
             .phone
-            .forget_remote_vault(&world.app.server.display().to_string())
+            .forget_vault(&world.app.server.display().to_string())
             .is_err()
     );
     assert!(world.app.server.join(HEADER_FILE).exists());
@@ -675,17 +667,17 @@ fn only_the_apps_own_folder_can_say_that_a_vault_is_remote() {
 fn pyxis_os_has_none_of_it() {
     let mut world = World::unlocked(&[("a.txt", b"a")]);
     world.restart();
-    let path = world.phone.mobile_vaults().unwrap()[0]
-        .path
-        .clone()
-        .unwrap();
+    let path = world.phone.list_vaults().unwrap().vaults[0].id.clone();
     let kiosk = phone(world.tmp.path(), &world.app, true);
     let opened = world.app.opened.load(Ordering::SeqCst);
     assert_eq!(code(kiosk.pick_remote_vault()), "not-on-this-device");
-    assert!(kiosk.mobile_vaults().unwrap().is_empty());
-    assert!(!kiosk.open_known_vault(path.clone()).unwrap().remote);
+    assert!(kiosk.list_vaults().unwrap().vaults.is_empty());
+    // Not even what an app that isn't pyxisOS has remembered there.
+    assert!(kiosk.open_known_vault(path.clone()).is_err());
+    let info = kiosk.set_pending_folder(PathBuf::from(&path)).unwrap();
+    assert!(!info.remote);
     assert_ne!(code(kiosk.unlock(password())), "ok");
-    assert!(kiosk.forget_remote_vault(&path).is_err());
+    assert!(kiosk.forget_vault(&path).is_err());
     assert_eq!(world.app.opened.load(Ordering::SeqCst), opened);
     assert_eq!(world.mirrors(), 1);
 }
@@ -695,10 +687,7 @@ fn locking_does_not_wait_for_the_server() {
     let world = World::unlocked(&[("a.bin", &noise(100_000))]);
     guard(&world.phone.remote.limits).as_mut().unwrap().patience = Duration::from_secs(60);
     world.phone.lock();
-    let path = world.phone.mobile_vaults().unwrap()[0]
-        .path
-        .clone()
-        .unwrap();
+    let path = world.phone.list_vaults().unwrap().vaults[0].id.clone();
     world.phone.open_known_vault(path).unwrap();
     world.phone.unlock(password()).unwrap();
     world.phone.clear_remote_cache().unwrap();
@@ -737,7 +726,7 @@ fn a_vault_does_not_open_in_the_background() {
     let mut world = World::unlocked(&[("a.txt", b"one")]);
     world.restart();
     let phone = &world.phone;
-    let path = phone.mobile_vaults().unwrap()[0].path.clone().unwrap();
+    let path = phone.list_vaults().unwrap().vaults[0].id.clone();
     phone.open_known_vault(path).unwrap();
     world.app.hangs.store(true, Ordering::SeqCst);
     std::thread::scope(|scope| {
