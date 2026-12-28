@@ -25,8 +25,9 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # On pull requests, run only the jobs that the changed paths can affect.
-  # Pushes to main always run the full suite.
+  # On pull requests, run only the jobs that the changed paths can affect. A
+  # path that is not listed runs all of them: add it to the list only when it is
+  # clear which jobs read it. Pushes to main always run the full suite.
   changes:
     name: Detect changed areas
     runs-on: ubuntu-latest
@@ -71,16 +72,14 @@ jobs:
           android_apps=false
           semgrep=false
 
-          files="$(git diff --name-only "$BASE_SHA" HEAD)"
+          # Without --no-renames, a moved file is listed only where it is now.
+          files="$(git diff --name-only --no-renames "$BASE_SHA" HEAD)"
           echo "Changed files:"
           echo "$files"
 
           while IFS= read -r f; do
             [ -n "$f" ] || continue
             case "$f" in
-              .github/workflows/ci.yml)
-                rust=true; flutter=true; android=true; android_tv=true; android_apps=true; semgrep=true
-                ;;
               Cargo.toml|Cargo.lock)
                 rust=true; flutter=true; android=true; android_tv=true
                 ;;
@@ -101,6 +100,22 @@ jobs:
                 ;;
               systemd/*|mkosi/*|semgrep/*|.githooks/*|scripts/semgrep-pyxis-os.sh|scripts/check-gates-selftest.sh)
                 semgrep=true
+                ;;
+              # No job reads these.
+              docs/*|*.md|LICENSE-*|.github/ISSUE_TEMPLATE/*|test.sh)
+                ;;
+              # Checked by a workflow of their own, or used only for a release.
+              .github/workflows/android-apk.yml|.github/workflows/android-emulator.yml|\
+              .github/workflows/audit.yml|.github/workflows/pyxisos-gate.yml|\
+              .github/workflows/release-build.yml|.github/workflows/release.yml|\
+              .cargo/audit.toml|scripts/check-android-emulator.py|\
+              scripts/verify-qemu.py|scripts/verify_qemu/*|scripts/build-image.sh|scripts/make-stick.sh|\
+              scripts/build-appimage.sh|scripts/release.sh|scripts/check-release-version.sh)
+                ;;
+              # This workflow, and everything that is not listed.
+              *)
+                echo "Not listed, so all jobs run: $f"
+                rust=true; flutter=true; android=true; android_tv=true; android_apps=true; semgrep=true
                 ;;
             esac
           done <<< "$files"
