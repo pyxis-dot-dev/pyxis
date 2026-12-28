@@ -422,6 +422,7 @@ abstract class PyxisBackend {
   Future<DuplicateScanResult> findDuplicates();
 
   Future<String?> pickKeyfile();
+  Future<String> useKeyfile(String path);
   Future<String?> generateKeyfile();
   Future<void> clearPendingKeyfile();
   Future<String> generateRecoveryKey({required String currentPassword});
@@ -940,6 +941,9 @@ class FfiPyxisBackend implements PyxisBackend {
 
   @override
   Future<String?> pickKeyfile() => _handle.pickKeyfile();
+
+  @override
+  Future<String> useKeyfile(String path) => _handle.useKeyfile(path: path);
   @override
   Future<String?> generateKeyfile() => _handle.generateKeyfile();
   @override

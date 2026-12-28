@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/tv/tv_models.dart';
 import 'package:pyxis/tv/tv_theme.dart';
@@ -17,6 +18,9 @@ class TvSourcesScreen extends StatelessWidget {
     required this.onSelectUsb,
     required this.onOpenSettings,
     this.statusBanner,
+    this.opening,
+    this.onCancelOpening,
+    this.error,
   });
 
   final TvSourcesController sources;
@@ -24,6 +28,13 @@ class TvSourcesScreen extends StatelessWidget {
   final ValueChanged<TvUsbVault> onSelectUsb;
   final VoidCallback onOpenSettings;
   final String? statusBanner;
+
+  /// The vault that is being opened. A server can take a while to answer.
+  final String? opening;
+  final VoidCallback? onCancelOpening;
+
+  /// Why the last vault could not be opened.
+  final PyxisUiError? error;
 
   Future<void> _openAddRemoteWizard(BuildContext context) async {
     await Navigator.of(context).push<void>(
@@ -40,6 +51,8 @@ class TvSourcesScreen extends StatelessWidget {
       listenable: sources,
       builder: (context, _) {
         final notice = statusBanner ?? sources.notice;
+        final opening = this.opening;
+        final error = this.error;
         return TvOverscanScaffold(
           body: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -85,7 +98,7 @@ class TvSourcesScreen extends StatelessWidget {
                     icon: 'refresh-cw',
                     onPressed: sources.scanningUsb
                         ? null
-                        : () => unawaited(sources.refreshUsb()),
+                        : () => unawaited(sources.scanUsb()),
                   ),
                   const SizedBox(width: 12),
                   TvActionButton(
@@ -95,7 +108,13 @@ class TvSourcesScreen extends StatelessWidget {
                   ),
                 ],
               ),
-              if (notice != null && notice.isNotEmpty) ...[
+              if (opening != null) ...[
+                const SizedBox(height: 16),
+                _OpeningPanel(name: opening, onCancel: onCancelOpening),
+              ] else if (error != null) ...[
+                const SizedBox(height: 16),
+                PyxisErrorBanner(error: error),
+              ] else if (notice != null && notice.isNotEmpty) ...[
                 const SizedBox(height: 16),
                 Container(
                   width: double.infinity,
@@ -207,6 +226,85 @@ class TvSourcesScreen extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// Shown while a vault opens. Has the focus, so that OK and Back cancel, and
+/// gives it back to the vault's card.
+class _OpeningPanel extends StatefulWidget {
+  const _OpeningPanel({required this.name, required this.onCancel});
+
+  final String name;
+  final VoidCallback? onCancel;
+
+  @override
+  State<_OpeningPanel> createState() => _OpeningPanelState();
+}
+
+class _OpeningPanelState extends State<_OpeningPanel> {
+  final FocusNode _cancelFocus = FocusNode(debugLabel: 'Cancel opening');
+  final FocusNode? _before = FocusManager.instance.primaryFocus;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _cancelFocus.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    final before = _before;
+    if (_cancelFocus.hasFocus && before?.context != null) {
+      before!.requestFocus();
+    }
+    _cancelFocus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = PyxisPalette.of(context);
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: (_, event) {
+        if (event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
+          widget.onCancel?.call();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        decoration: BoxDecoration(
+          color: p.panel2,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: p.accent.withValues(alpha: 0.4)),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Opening "${widget.name}"…',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: p.text, fontSize: 14),
+              ),
+            ),
+            const SizedBox(width: 12),
+            TvActionButton(
+              focusNode: _cancelFocus,
+              label: 'Cancel',
+              compact: true,
+              onPressed: widget.onCancel,
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -584,7 +682,10 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
 
   String _formatError(Object error) {
     if (error is FfiError) {
-      final hint = error.hint.trim();
+      final hint = error.code == 'not-on-this-device'
+          // This TV has no hardware that keeps the key for the login.
+          ? 'Choose "Ask every time" instead, with a password or a key file.'
+          : error.hint.trim();
       return hint.isNotEmpty ? '${error.message} $hint' : error.message;
     }
     return '$error';
@@ -639,7 +740,12 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
 
       final chosen = await showDialog<TvUsbKeyfile>(
         context: context,
-        builder: (_) => _TvUsbKeyPickerDialog(files: files),
+        builder: (_) => TvUsbFilePickerDialog(
+          title: 'Select SSH Key File from USB',
+          subtitle:
+              'The key is read directly in Rust and sealed into Android Keystore.',
+          files: files,
+        ),
       );
       if (!mounted || chosen == null) return;
 
@@ -1409,9 +1515,16 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
   }
 }
 
-class _TvUsbKeyPickerDialog extends StatelessWidget {
-  const _TvUsbKeyPickerDialog({required this.files});
+class TvUsbFilePickerDialog extends StatelessWidget {
+  const TvUsbFilePickerDialog({
+    super.key,
+    required this.title,
+    required this.subtitle,
+    required this.files,
+  });
 
+  final String title;
+  final String subtitle;
   final List<TvUsbKeyfile> files;
 
   @override
@@ -1432,7 +1545,7 @@ class _TvUsbKeyPickerDialog extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Select SSH Key File from USB',
+                title,
                 style: TextStyle(
                   color: p.text,
                   fontSize: 22,
@@ -1441,7 +1554,7 @@ class _TvUsbKeyPickerDialog extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               Text(
-                'The key is read directly in Rust and sealed into Android Keystore.',
+                subtitle,
                 style: TextStyle(color: p.muted, fontSize: 13),
               ),
               const SizedBox(height: 16),

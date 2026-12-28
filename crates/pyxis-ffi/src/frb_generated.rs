@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1186061725;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1411385186;
 
 // Section: executor
 
@@ -6771,6 +6771,57 @@ fn wire__crate__api__PyxisHandle_unlock_with_recovery_key_impl(
         },
     )
 }
+fn wire__crate__api__PyxisHandle_use_keyfile_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "PyxisHandle_use_keyfile",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>,
+            >>::sse_decode(&mut deserializer);
+            let api_path = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::dto::FfiError>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok =
+                        crate::api::PyxisHandle::use_keyfile(&*api_that_guard, api_path)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__PyxisHandle_vault_details_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -9983,17 +10034,18 @@ fn pde_ffi_dispatcher_primary_impl(
             rust_vec_len,
             data_len,
         ),
-        130 => wire__crate__api__PyxisHandle_vault_details_impl(port, ptr, rust_vec_len, data_len),
-        131 => wire__crate__api__PyxisHandle_vault_info_impl(port, ptr, rust_vec_len, data_len),
-        132 => wire__crate__api__PyxisHandle_vault_size_impl(port, ptr, rust_vec_len, data_len),
-        133 => wire__crate__api__PyxisHandle_verify_password_readonly_impl(
+        130 => wire__crate__api__PyxisHandle_use_keyfile_impl(port, ptr, rust_vec_len, data_len),
+        131 => wire__crate__api__PyxisHandle_vault_details_impl(port, ptr, rust_vec_len, data_len),
+        132 => wire__crate__api__PyxisHandle_vault_info_impl(port, ptr, rust_vec_len, data_len),
+        133 => wire__crate__api__PyxisHandle_vault_size_impl(port, ptr, rust_vec_len, data_len),
+        134 => wire__crate__api__PyxisHandle_verify_password_readonly_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        134 => wire__crate__api__PyxisHandle_video_problem_impl(port, ptr, rust_vec_len, data_len),
-        135 => wire__crate__api__PyxisHandle_video_source_impl(port, ptr, rust_vec_len, data_len),
+        135 => wire__crate__api__PyxisHandle_video_problem_impl(port, ptr, rust_vec_len, data_len),
+        136 => wire__crate__api__PyxisHandle_video_source_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -10031,8 +10083,8 @@ fn pde_ffi_dispatcher_sync_impl(
         116 => {
             wire__crate__api__PyxisHandle_set_remote_cache_limit_impl(ptr, rust_vec_len, data_len)
         }
-        136 => wire__crate__api__create_app_impl(ptr, rust_vec_len, data_len),
-        137 => wire__crate__api__kdf_presets_impl(ptr, rust_vec_len, data_len),
+        137 => wire__crate__api__create_app_impl(ptr, rust_vec_len, data_len),
+        138 => wire__crate__api__kdf_presets_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

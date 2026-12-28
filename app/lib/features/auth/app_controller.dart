@@ -684,19 +684,26 @@ class PyxisAppController extends ChangeNotifier {
   }
 
   /// Opens a direct remote vault profile (Android TV) by syncing its mirror
-  /// and moving to the unlock screen.
+  /// and moving to the unlock screen. False if that failed: see [error].
   Future<bool> selectDirectRemoteVault(
     String profileId, {
     String? serverCredential,
-  }) async {
+  }) => _selectOnTv(
+    () => backend.directRemoteSelect(
+      profileId: profileId,
+      serverCredential: serverCredential,
+    ),
+  );
+
+  /// The same for a vault on a USB drive.
+  Future<bool> selectUsbVault(String path) =>
+      _selectOnTv(() => backend.selectFolderPath(path));
+
+  Future<bool> _selectOnTv(Future<FfiFolderInfo> Function() select) async {
     clearError();
     _setBusy(true);
     try {
-      final info = await backend.directRemoteSelect(
-        profileId: profileId,
-        serverCredential: serverCredential,
-      );
-      await _openFolderInfo(info);
+      await _openFolderInfo(await select());
       return true;
     } catch (e) {
       _setErrorUnlessCancelled(e);
@@ -813,11 +820,13 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
+  Future<void> _keyfileCleared = Future.value();
+
   Future<void> _openFolderInfo(FfiFolderInfo info) async {
     pendingFolder = info;
     pendingKeyfileName = null;
     quickStatus = null;
-    unawaited(backend.clearPendingKeyfile().catchError((_) {}));
+    _keyfileCleared = backend.clearPendingKeyfile().catchError((_) {});
     if (info.kind == 'vault') {
       screen = AppScreen.unlock;
       notifyListeners();
@@ -1503,10 +1512,19 @@ class PyxisAppController extends ChangeNotifier {
 
   // ---- Keyfile 2FA & Recovery Key (Phase 3) ------------------------------
 
-  Future<String?> pickKeyfile() async {
+  Future<String?> pickKeyfile() => _chooseKeyfile(backend.pickKeyfile);
+
+  /// Takes a file of a USB drive as the keyfile (Android TV).
+  Future<String?> useKeyfile(String path) => _chooseKeyfile(() async {
+    // The one of the vault before must not be cleared after this.
+    await _keyfileCleared;
+    return backend.useKeyfile(path);
+  });
+
+  Future<String?> _chooseKeyfile(Future<String?> Function() choose) async {
     clearError();
     try {
-      final name = await backend.pickKeyfile();
+      final name = await choose();
       if (name != null) {
         pendingKeyfileName = name;
         notifyListeners();

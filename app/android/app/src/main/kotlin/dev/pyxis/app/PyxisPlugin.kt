@@ -348,6 +348,14 @@ class PyxisPlugin(private val activity: FragmentActivity) {
     return out
   }
 
+  /** True if USB drives can be read. Otherwise Android now asks the viewer for that. */
+  fun askForFiles(): Boolean {
+    // A build without this permission can't get it: see what there is without.
+    if (hasAllFiles() || !declares(allFilesPermission())) return true
+    requestAllFiles()
+    return false
+  }
+
   private fun requestAllFiles(): JSONObject {
     activity.runOnUiThread {
       try {

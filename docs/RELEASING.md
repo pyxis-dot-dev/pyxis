@@ -41,7 +41,7 @@ scripts/release.sh tag
 
 Then, on GitHub:
 
-1. **Actions → Release** builds the AppImage, Windows zip and APK (about 20–30 minutes).
+1. **Actions → Release** builds the AppImage, the Windows zip and the APKs for phones and TVs (about 20–30 minutes).
 2. **Releases** shows a **draft**. Rewrite the notes for users, download and try the files.
 3. Press **Publish**. Published releases are immutable: their files and tag can't change later.
 

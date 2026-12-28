@@ -7,12 +7,13 @@
 #   pyxis-vX.Y.Z-linux-x86_64.AppImage
 #   pyxis-vX.Y.Z-windows-x86_64.zip
 #   pyxis-vX.Y.Z-android.apk
+#   pyxis-vX.Y.Z-androidtv.apk
 #   SHA256SUMS.txt
 #
 # Guards: the tag must match every version file (scripts/check-release-version.sh)
-# and point at a commit on main; the APK must be signed with the release key
+# and point at a commit on main; both APKs must be signed with the release key
 # (ANDROID_KEYSTORE_* secrets in the `release` environment, certificate pinned
-# below) so it installs as an update. Nothing is published automatically.
+# below) so they install as updates. Nothing is published automatically.
 #
 # Not built here: the pyxisOS image. It needs the Secure Boot and PCR signing
 # keys, which never leave the maintainer's machine (LAW-04.1), and the QEMU gate.
@@ -201,8 +202,21 @@ jobs:
           if-no-files-found: error
 
   android:
-    name: Android APK
+    name: Android APK (${{ matrix.app }})
     needs: verify
+    strategy:
+      matrix:
+        include:
+          - app: phone
+            asset: android
+            targets: aarch64-linux-android
+            platforms: android-arm64
+          # Many TVs have a 64-bit processor, but run 32-bit apps only.
+          - app: tv
+            # Sorts after the phone's: Obtainium offers the first APK it finds.
+            asset: androidtv
+            targets: aarch64-linux-android,armv7-linux-androideabi
+            platforms: android-arm64,android-arm
     runs-on: ubuntu-latest
     # The ANDROID_KEYSTORE_* secrets live in this environment, which only
     # v* tags may use, so no other workflow or branch can read the key.
@@ -216,22 +230,23 @@ jobs:
       # v0.1.0 and v0.1.1 APKs. Another key would make the APK refuse to
       # install over an existing one, so it is refused here.
       RELEASE_CERT_SHA256: f4cbecd3b1e986585bd147fb19707609483cd4109cbb40e6dc40ffcf2e9f3b03
+      APK: dist/pyxis-${{ github.ref_name }}-${{ matrix.asset }}.apk
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust (stable) with the Android target
+      - name: Install Rust (stable) with the Android targets
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
         with:
           toolchain: stable
-          targets: aarch64-linux-android
+          targets: ${{ matrix.targets }}
 
       - name: Cache Rust build and cargo-ndk
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          shared-key: release-android
+          shared-key: release-android-${{ matrix.app }}
           cache-bin: "true"
 
       - name: Install cargo-ndk
@@ -255,13 +270,14 @@ jobs:
           echo "BUILD_TOOLS=$bt" >> "$GITHUB_ENV"
           echo "Using NDK $(basename "$ndk"), build-tools $(basename "$bt")"
 
-      - name: Build Flutter Android ARM64 release APK (sideload)
+      - name: Build the release APK (sideload)
         working-directory: app
         env:
           PYXIS_PLAY_STORE: "0"
         run: |
           flutter pub get
-          flutter build apk --release --flavor phone --target-platform android-arm64
+          flutter build apk --release --flavor ${{ matrix.app }} \
+            --target-platform ${{ matrix.platforms }}
 
       - name: Align and sign with the release key
         env:
@@ -275,8 +291,7 @@ jobs:
             echo "::error::Set the ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets in the 'release' environment (CONTRIBUTING.md). A release is never signed with a throwaway key."
             exit 1
           fi
-          in=app/build/app/outputs/flutter-apk/app-phone-release.apk
-          out="dist/pyxis-$TAG-android.apk"
+          in=app/build/app/outputs/flutter-apk/app-${{ matrix.app }}-release.apk
           ks="$RUNNER_TEMP/release.jks"
           trap 'rm -f "$ks"' EXIT
           echo "$KS_B64" | base64 -d > "$ks"
@@ -284,8 +299,8 @@ jobs:
           "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$in" "$RUNNER_TEMP/aligned.apk"
           "$BUILD_TOOLS/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" \
             --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
-            --out "$out" "$RUNNER_TEMP/aligned.apk"
-          certs="$("$BUILD_TOOLS/apksigner" verify --print-certs "$out")"
+            --out "$APK" "$RUNNER_TEMP/aligned.apk"
+          certs="$("$BUILD_TOOLS/apksigner" verify --print-certs "$APK")"
           echo "$certs"
           if ! grep -qi "certificate SHA-256 digest: $RELEASE_CERT_SHA256" <<<"$certs"; then
             echo "::error::APK is not signed with the release certificate ($RELEASE_CERT_SHA256); it would not install as an update."
@@ -293,13 +308,13 @@ jobs:
           fi
 
       - name: Check the permissions (the phone app stays offline)
-        run: scripts/check-android-app.py phone "dist/pyxis-$TAG-android.apk"
+        run: scripts/check-android-app.py ${{ matrix.app }} "$APK"
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: release-android
-          path: dist/pyxis-${{ github.ref_name }}-android.apk
+          name: release-android-${{ matrix.app }}
+          path: ${{ env.APK }}
           retention-days: 7
           if-no-files-found: error
 
@@ -326,7 +341,7 @@ jobs:
         run: |
           set -euo pipefail
           ls -l
-          test "$(ls | wc -l)" -eq 3
+          test "$(ls | wc -l)" -eq 4
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
