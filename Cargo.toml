@@ -2,11 +2,26 @@
 members = ["crates/pyxis-mlock", "crates/pyxis-core", "crates/pyxis-cli", "crates/pyxis-service", "crates/pyxis-ffi", "crates/pyxis-disc", "pyxis-sysd"]
 resolver = "2"
 
-# Shared package metadata. Each crate opts in with `license.workspace = true`.
+# Shared package metadata. Each crate opts in with `{version,edition,license}.workspace = true`.
 # Dual license, the usual choice for Rust projects: users may pick either.
 # See LICENSE-MIT and LICENSE-APACHE.
 [workspace.package]
+version = "0.3.0"
+edition = "2024"
 license = "MIT OR Apache-2.0"
+
+# Dependencies shared by multiple workspace crates (single version pin per crate).
+[workspace.dependencies]
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3.27.0"
+zeroize = "1.9.1"
 
 # Compile dependencies (like Argon2) optimized even in debug builds, so tests
 # stay fast, while our own code stays easy to debug.

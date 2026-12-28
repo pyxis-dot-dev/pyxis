@@ -14,9 +14,9 @@
 #
 # How to run:
 #   Full review scan:
-#     semgrep scan --config .semgrep/crypto.yml --metrics off
+#     semgrep scan --config semgrep/crypto.yml --metrics off
 #   CI tripwire gate (fails the build on any ERROR finding):
-#     semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off
+#     semgrep scan --config semgrep/crypto.yml --severity ERROR --error --metrics off
 #
 # Rules come in two flavors:
 #

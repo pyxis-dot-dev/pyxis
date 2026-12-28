@@ -28,7 +28,7 @@ else
 fi
 
 if command -v semgrep >/dev/null 2>&1; then
-  step "semgrep crypto" semgrep scan --config .semgrep/crypto.yml --severity ERROR --error --metrics off
+  step "semgrep crypto" semgrep scan --config semgrep/crypto.yml --severity ERROR --error --metrics off
   if [ $windows -eq 0 ]; then
     step "semgrep pyxisOS" scripts/semgrep-pyxis-os.sh
     if [ $quick -eq 0 ]; then
