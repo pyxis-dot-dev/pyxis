@@ -551,6 +551,47 @@ About a vault on a server:
 
 On Linux, `rclone mount` does the same for the desktop app and the command line.
 
+### Pyxis on an Android TV
+The TV app is a separate download, `pyxis-<version>-androidtv.apk`. It shows the photos, videos and music of a
+vault on the TV, with the remote control, and never changes the vault. **It is new and experimental**: tell us
+what does not work on your TV. Unlike all other Pyxis programs it uses the network, but it only connects to
+the server that you enter ([what that server can see](THREAT_MODEL.md#android-tv-a-vault-on-a-server)).
+
+**From a USB drive:** plug in a drive with a vault on it and choose **Scan USB**. All vaults work, also those
+that are one large file. The first time, Android may ask you to let Pyxis see all files. If the vault needs a
+[keyfile](#optional-keyfile-second-factor-2fa--printable-recovery-key), have it on a USB drive too and pick it on the unlock screen.
+
+**From your own server,** over SFTP, WebDAV (HTTPS) or S3. This needs a
+[vault for a synced folder](#vaults-for-a-synced-folder).
+
+1. **Make a login that can only read the vault's folder**, just for the TV. With OpenSSH, for a user
+   `pyxis-tv` and a vault in `/srv/pyxis-tv/vault`, that is this in `/etc/ssh/sshd_config` (the folder
+   `/srv/pyxis-tv` must belong to `root`):
+
+   ```text
+   Match User pyxis-tv
+       ChrootDirectory /srv/pyxis-tv
+       ForceCommand internal-sftp -R
+       AllowTcpForwarding no
+   ```
+
+2. **On the TV, choose Add Remote Vault** and enter the server, the login and the folder with `vault.pxh` in
+   it (`/vault` in the example). The Android TV app on a phone makes typing easier. With SFTP, the TV can also
+   make an SSH key, so that you need no password.
+3. **Choose Test connection.** For SFTP, the TV shows the fingerprint of the server's key. Compare it with
+   what `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the server, then trust it. If the key
+   ever changes, Pyxis refuses to connect.
+4. **Choose Save Vault.** The login is kept encrypted on the TV, or pick **Ask every time**. Pyxis refuses to
+   keep it on a TV that has no hardware to protect it. The vault's password is never saved.
+
+- To edit a saved server, test it, pin it or remove it from the TV, hold **OK** on its card, or choose **Manage**
+  first. Nothing on the server or a USB drive is changed or deleted.
+- **Back** goes up one folder. At the top, press it twice to lock the vault. It also locks when you leave the
+  app or the TV goes to sleep, and after a while without a key press, but not while something plays.
+- What was downloaded stays on the TV, encrypted. **Settings** shows how much it is, limits it and deletes it.
+- If a vault needs more memory to unlock than the TV has, change its password on a computer with the
+  **Balanced** strength.
+
 ### Merging a conflict copy or another vault
 If your sync app left a conflict copy in the vault folder, Pyxis says so when you unlock the vault.
 Choose **Merge…** there, or **Merge another copy…** in **Vault Info & Maintenance** (top-bar **`i`**

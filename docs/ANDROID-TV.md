@@ -1,8 +1,10 @@
 # Pyxis for Android TV (Read-Only Remote & USB Vaults) — Design
 
-**Status:** implemented (`app/lib/tv/`, `crates/pyxis-service/src/remote/direct/`) and checked in CI, but
-not released and not yet verified on real devices: see the checklist in §10. This was written as the
-design. For what an attacker can and can't do, [THREAT_MODEL.md](THREAT_MODEL.md) is the reference.
+**Status:** in the releases since 0.3.0, as an experimental app (`app/lib/tv/`,
+`crates/pyxis-service/src/remote/direct/`). CI uses it on an Android TV emulator with an SFTP server
+([ANDROID.md](ANDROID.md) §4). On real TVs, the checklist in §10 is still open. This was written as the
+design. For what an attacker can and can't do, [THREAT_MODEL.md](THREAT_MODEL.md) is the reference, and for
+how to use the app, the [user guide](USER_GUIDE.md#pyxis-on-an-android-tv).
 
 **Summary.** A dedicated, read-only Android TV flavor of Pyxis (`dev.pyxis.tv`, `arm64-v8a`) that
 browses and streams encrypted Pyxis vaults from:
@@ -133,7 +135,10 @@ manifest overlay, and Rust Cargo feature:
 | `allowBackup` + exclude rules | `false` | `false` | `false` | `false` |
 | `FLAG_SECURE` | Enabled | Enabled | Enabled *(verify on TV hwdec)* | Enabled |
 | Cargo features (`pyxis-ffi`) | *(default)* | `play-store` | `remote-direct,android-tv` | `remote-direct,android-tv,play-store` |
-| Dart define | *(none)* | *(none)* | `--dart-define=PYXIS_TV=true` | `--dart-define=PYXIS_TV=true` |
+
+`--flavor tv` is all it takes, for the Rust features and the TV's screens alike
+([build commands](ANDROID.md#3-build-and-install-an-apk)). `--dart-define=PYXIS_TV=true` shows the TV's
+screens in another build, such as on a desktop while working on them.
 
 *\*Note on USB storage permissions (Android 11+):* Scoped media permissions (`READ_MEDIA_*`) do
 not allow reading `.pxh`, `.pxc`, `.pxp`, or `.pxr` files on `/storage/<UUID>/`, and stock Android
@@ -413,8 +418,8 @@ USB drives with existing Pyxis vaults (`vault.pxc` or pack layout).
 
 ## 9. Android TV 10-foot UI & navigation (`app/`)
 
-Add a dedicated, lightweight 10-foot UI under `app/lib/tv/` selected when
-`const bool.fromEnvironment('PYXIS_TV')` is `true`, reusing `AppController`, `BrowserController`,
+Add a dedicated, lightweight 10-foot UI under `app/lib/tv/` selected by `isPyxisTvActive`
+(`app/lib/platform/pyxis_tv.dart`), reusing `AppController`, `BrowserController`,
 `PyxisVideoController`, `MediaCache`, and `PyxisPalette.of(context)` (Midnight Slate / AMOLED dark
 themes work great on TVs).
 
@@ -503,6 +508,12 @@ themes work great on TVs).
 - [ ] Build the `app/lib/tv/` 10-foot UI with D-pad focus traversal and widget tests.
 
 ### Real-device verification checklist
+
+`scripts/check-android-emulator.py tv` covers a part of this on an emulator: SFTP with **Ask every time**, a
+picture, a short video, a changed host key before any password is sent, a server that is off, what is left
+in the app's files, and a single-file vault on a virtual USB drive that is taken out. It can't stand in for a
+real TV's remote control, USB port, decoders and sleep, nor for its hardware-backed key store: a login that
+is **saved** was never tested by it.
 
 - [ ] Stream a 10+ GiB 1080p/4K video from a remote pack vault over **SFTP**, **WebDAV**, and
   **S3**; verify smooth playback and fast arbitrary seeking.

@@ -564,6 +564,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required bool usePendingKeyfile,
   });
 
+  /// Takes a file of a USB drive as the keyfile, and returns the name to
+  /// show. A TV has no file picker, so the app lists the files itself.
+  Future<String> useKeyfile({required String path});
+
   Future<FfiVaultDetails> vaultDetails();
 
   Future<FfiVaultInfo> vaultInfo();

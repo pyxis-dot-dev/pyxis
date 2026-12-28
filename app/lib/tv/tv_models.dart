@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
 
 /// Generates a 32-lowercase-hex direct remote profile ID matching Rust's
 /// `is_valid_profile_id` requirement.
@@ -385,6 +387,27 @@ class TvVaultSource {
       remote?.credentialMode == TvCredentialMode.askEveryTime;
 }
 
+/// The same error, with a hint that fits a TV.
+PyxisUiError? tvError(PyxisUiError? raw) {
+  final hint = switch (raw?.code) {
+    'not-enough-memory' =>
+      'This Android TV device does not have enough free memory for this '
+          'vault\'s Argon2 memory setting. Close other TV apps or change the '
+          'vault password on a desktop using the Balanced (64 MiB) preset.',
+    'unreachable' =>
+      'Check your TV\'s network connection and confirm the server is online, '
+          'then try again.',
+    _ => null,
+  };
+  if (raw == null || hint == null) return raw;
+  return PyxisUiError(
+    code: raw.code,
+    message: raw.message,
+    hint: hint,
+    detail: raw.detail,
+  );
+}
+
 /// Validates the host/endpoint field for [protocol].
 ///
 /// Enforces strict HTTPS for WebDAV and S3 (`http://` is always refused).
@@ -426,6 +449,7 @@ class TvSourcesController extends ChangeNotifier {
     this.onSaveProfile,
     this.onDeleteProfile,
     this.onClearCache,
+    this.onAskForUsbAccess,
     this.onRefreshUsb,
     this.onRefreshRemoteVault,
     this.onOpenRemoteVault,
@@ -452,6 +476,9 @@ class TvSourcesController extends ChangeNotifier {
   onSaveProfile;
   final Future<void> Function(String profileId)? onDeleteProfile;
   final Future<void> Function()? onClearCache;
+
+  /// Whether USB drives can be read. If not, Android now asks for access.
+  final Future<bool> Function()? onAskForUsbAccess;
   final Future<List<TvUsbVault>> Function()? onRefreshUsb;
   final Future<void> Function(TvRemoteProfile profile)? onRefreshRemoteVault;
   final Future<FfiFolderInfo?> Function(
@@ -483,6 +510,7 @@ class TvSourcesController extends ChangeNotifier {
   TvCacheLimit _cacheLimit;
   int _cachedCiphertextBytes;
   bool _scanningUsb = false;
+  bool _askedForUsbAccess = false;
   bool _refreshingRemote = false;
   String? _notice;
   TvVaultSource? _activeSource;
@@ -586,6 +614,14 @@ class TvSourcesController extends ChangeNotifier {
 
   /// Lists candidate key files on attached USB drives (metadata only).
   Future<List<TvUsbKeyfile>> listUsbKeyfiles() async {
+    if (!await _mayReadUsb()) {
+      throw const FfiError(
+        code: 'permission-denied',
+        message: 'Pyxis TV may not read USB drives yet.',
+        hint: 'Allow it to manage all files, then try again.',
+        detail: '',
+      );
+    }
     if (onListUsbKeyfiles != null) {
       return onListUsbKeyfiles!();
     }
@@ -683,6 +719,27 @@ class TvSourcesController extends ChangeNotifier {
     _cachedCiphertextBytes = 0;
     _notice = 'Deleted cached ciphertext.';
     notifyListeners();
+  }
+
+  Future<bool> _mayReadUsb() async => await onAskForUsbAccess?.call() ?? true;
+
+  /// Looks for USB drives because the viewer wants to, so Android may ask for
+  /// access first. That takes the viewer to another screen.
+  Future<void> scanUsb() async {
+    if (_scanningUsb) return;
+    if (await _mayReadUsb()) return refreshUsb();
+    _askedForUsbAccess = true;
+    _notice =
+        'To find vaults on USB drives, allow Pyxis TV to manage all files, '
+        'then choose Scan USB again.';
+    notifyListeners();
+  }
+
+  /// The viewer is back in the app, maybe from being asked for access.
+  void onResumed() {
+    if (!_askedForUsbAccess) return;
+    _askedForUsbAccess = false;
+    unawaited(refreshUsb());
   }
 
   Future<void> refreshUsb() async {

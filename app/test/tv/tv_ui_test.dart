@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,6 +8,7 @@ import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/main.dart';
 import 'package:pyxis/media/audio_controller.dart';
 import 'package:pyxis/platform/pyxis_tv.dart';
 import 'package:pyxis/tv/tv_browser_screen.dart';
@@ -15,14 +17,16 @@ import 'package:pyxis/tv/tv_photo_viewer_screen.dart';
 import 'package:pyxis/tv/tv_settings_screen.dart';
 import 'package:pyxis/tv/tv_shell.dart';
 import 'package:pyxis/tv/tv_sources_screen.dart';
+import 'package:pyxis/tv/tv_theme.dart';
 import 'package:pyxis/tv/tv_unlock_screen.dart';
 import 'package:pyxis/tv/tv_video_player_screen.dart';
 
 import '../fake_backend.dart';
 
+/// The size of a real TV: 1080p with two pixels per dp, so 960x540 dp.
 void _setTvViewport(WidgetTester tester) {
   tester.view.physicalSize = const Size(1920, 1080);
-  tester.view.devicePixelRatio = 1.0;
+  tester.view.devicePixelRatio = 2.0;
   addTearDown(tester.view.reset);
 }
 
@@ -81,7 +85,53 @@ List<FfiEntryInfo> _sampleEntries() => [
   ),
 ];
 
+/// Android's font. The one of the tests is about twice as wide, so at a real
+/// TV's size it can't show whether things fit.
+Future<void> _loadRoboto() async {
+  final fonts =
+      '${Platform.environment['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts';
+  final loader = FontLoader('Roboto');
+  for (final style in ['Regular', 'Medium', 'Bold']) {
+    final bytes = File('$fonts/Roboto-$style.ttf').readAsBytesSync();
+    loader.addFont(Future.value(ByteData.sublistView(bytes)));
+  }
+  await loader.load();
+}
+
+const _savedProfile = FfiDirectProfile(
+  id: '0123456789abcdef0123456789abcdef',
+  label: 'Home NAS',
+  protocol: 'sftp',
+  host: 'nas.local',
+  port: 22,
+  username: 'ro',
+  remotePath: '/vault',
+  pathStyle: true,
+  pinnedHostKeySha256: 'SHA256:abc',
+  credentialMode: 'savedKeystore',
+  pinned: false,
+);
+
+Future<void> _scrollTo(WidgetTester tester, String text) =>
+    tester.scrollUntilVisible(
+      find.text(text),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+
+/// One press of Back on a remote control, as Android sees it: it goes back by
+/// itself when the key comes up, unless the app handled that.
+Future<void> _pressBack(WidgetTester tester) async {
+  await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+  await tester.pump(const Duration(milliseconds: 150));
+  if (!await tester.sendKeyUpEvent(LogicalKeyboardKey.escape)) {
+    await tester.binding.handlePopRoute();
+  }
+  await tester.pumpAndSettle();
+}
+
 void main() {
+  setUpAll(_loadRoboto);
   group('TV platform & models', () {
     test('debugPyxisTvOverride controls isPyxisTvActive in tests', () {
       addTearDown(() => debugPyxisTvOverride = null);
@@ -223,6 +273,7 @@ void main() {
       expect(find.text('Cloud R2'), findsOneWidget);
       expect(find.text('S3'), findsOneWidget);
       expect(find.text('Ask every time'), findsOneWidget);
+      await _scrollTo(tester, 'Travel Vault');
       expect(find.text('Travel Vault'), findsOneWidget);
       expect(find.text('SANDISK_256'), findsOneWidget);
       expect(find.text('vault.pxc'), findsOneWidget);
@@ -237,6 +288,8 @@ void main() {
       await tester.pump();
       expect(pickedRemote?.id, 'r1');
 
+      await tester.ensureVisible(find.text('Archive Pack'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Archive Pack'));
       await tester.pump();
       expect(pickedUsb?.vaultName, 'Archive Pack');
@@ -407,6 +460,8 @@ void main() {
         );
 
         // Switch to Ask every time -> secret field disappears.
+        await tester.ensureVisible(find.text('Ask every time'));
+        await tester.pumpAndSettle();
         await tester.tap(find.text('Ask every time'));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('tv_remote_secret_field')), findsNothing);
@@ -477,6 +532,8 @@ void main() {
         find.byKey(const Key('tv_remote_username_field')),
         '004accesskey',
       );
+      await tester.ensureVisible(find.text('Ask every time'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Ask every time'));
       await tester.pumpAndSettle();
 
@@ -988,6 +1045,292 @@ void main() {
     });
   });
 
+  group('The TV app as a whole', () {
+    // The real wiring of main.dart, down to the backend.
+    Future<FakePyxisBackend> start(WidgetTester tester) async {
+      _setTvViewport(tester);
+      debugPyxisTvOverride = true;
+      addTearDown(() => debugPyxisTvOverride = null);
+      final backend = FakePyxisBackend(platform: 'android');
+      backend.directProfiles.add(_savedProfile);
+      await tester.pumpWidget(PyxisApp(backend: backend));
+      await tester.pumpAndSettle();
+      return backend;
+    }
+
+    testWidgets('a vault that can not be opened says why', (tester) async {
+      final backend = await start(tester);
+      backend.nextError = const FfiError(
+        code: 'host-key-changed',
+        message: 'The host key is another one.',
+        hint: 'Do not connect.',
+        detail: '',
+      );
+      await tester.tap(find.text('Home NAS'));
+      await tester.pumpAndSettle();
+      expect(find.text('The host key is another one.'), findsOneWidget);
+      expect(find.text('Do not connect.'), findsOneWidget);
+      expect(find.text('Vault Passphrase'), findsNothing);
+
+      // The next try starts clean.
+      await tester.tap(find.text('Home NAS'));
+      await tester.pumpAndSettle();
+      expect(find.text('The host key is another one.'), findsNothing);
+      expect(find.text('Vault Passphrase'), findsOneWidget);
+    });
+
+    testWidgets('one press of Back goes back one step', (tester) async {
+      final backend = await start(tester);
+      var left = 0;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'SystemNavigator.pop') left++;
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+
+      final startScreen = find.text('+ Add Remote Vault');
+      await tester.tap(find.text('Settings'));
+      await tester.pumpAndSettle();
+      expect(startScreen, findsNothing);
+      await _pressBack(tester);
+      expect(startScreen, findsOneWidget);
+      expect(left, 0);
+
+      // Out of a text field first, with what is in it, then out of the page.
+      await tester.tap(startScreen);
+      await tester.pumpAndSettle();
+      final name = find.widgetWithText(TvTextField, 'Vault Name');
+      await tester.tap(name);
+      await tester.pumpAndSettle();
+      await tester.enterText(name, 'Attic');
+      await tester.pumpAndSettle();
+      expect(find.text('Editing'), findsOneWidget);
+      await _pressBack(tester);
+      expect(find.text('Editing'), findsNothing);
+      expect(find.text('Attic'), findsOneWidget);
+      await _pressBack(tester);
+      expect(name, findsNothing);
+      expect(startScreen, findsOneWidget);
+      expect(left, 0);
+
+      // Also if nothing has the focus, as while a vault opens.
+      for (final unfocus in [false, true]) {
+        await tester.tap(find.text('Home NAS'));
+        await tester.pumpAndSettle();
+        expect(startScreen, findsNothing);
+        // The passphrase is what is needed first, and has the focus.
+        expect(find.text('OK to edit'), findsOneWidget);
+        if (unfocus) FocusManager.instance.primaryFocus!.unfocus();
+        await _pressBack(tester);
+        expect(startScreen, findsOneWidget);
+        expect(left, 0);
+      }
+
+      // Nothing is left to go back to, so Android closes the app.
+      await _pressBack(tester);
+      expect(left, 1);
+      expect(backend.lockCalls, 0);
+    });
+
+    testWidgets('a TV that can not keep a login safe says what to do', (
+      tester,
+    ) async {
+      final backend = await start(tester);
+      await tester.tap(find.text('+ Add Remote Vault'));
+      await tester.pumpAndSettle();
+      for (final (label, text) in [
+        ('Vault Name', 'Attic'),
+        ('SFTP Host', 'attic.local'),
+        ('Username', 'ro'),
+        ('SSH Password', 'only-for-the-server'),
+      ]) {
+        await _scrollTo(tester, label);
+        await tester.enterText(find.widgetWithText(TvTextField, label), text);
+      }
+      backend.nextError = const FfiError(
+        code: 'not-on-this-device',
+        message: 'Hardware-backed Android Keystore is required.',
+        hint: 'Use Pyxis on a computer for this.',
+        detail: '',
+      );
+      await tester.tap(find.text('Save Vault'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('is required. Choose "Ask every time" instead'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('on a computer'), findsNothing);
+      expect(backend.directProfiles, hasLength(1));
+    });
+
+    testWidgets('a slow server shows that it is asked, and can be cancelled', (
+      tester,
+    ) async {
+      final backend = await start(tester);
+      // Leaves the card for adding one, and finds that of the vault.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pumpAndSettle();
+      final card = FocusManager.instance.primaryFocus;
+
+      for (final cancel in [
+        LogicalKeyboardKey.select,
+        LogicalKeyboardKey.escape,
+      ]) {
+        final server = Completer<void>();
+        backend
+          ..remoteAnswer = server.future
+          ..cancelCalls = 0;
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+        expect(find.text('Opening "Home NAS"…'), findsOneWidget);
+
+        await tester.sendKeyEvent(cancel);
+        expect(backend.cancelCalls, 1);
+        backend.nextError = const FfiError(
+          code: 'cancelled',
+          message: 'Cancelled.',
+          hint: '',
+          detail: '',
+        );
+        server.complete();
+        await tester.pumpAndSettle();
+        expect(find.text('Opening "Home NAS"…'), findsNothing);
+        expect(find.text('Cancelled.'), findsNothing);
+        expect(FocusManager.instance.primaryFocus, card);
+      }
+    });
+
+    testWidgets('Scan USB asks for access first, then finds the drive', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      var allowed = false;
+      var asked = 0;
+      final sources = TvSourcesController(
+        onAskForUsbAccess: () async {
+          asked++;
+          return allowed;
+        },
+        onRefreshUsb: () async => [
+          if (allowed)
+            const TvUsbVault(
+              volumeLabel: 'STICK',
+              vaultName: 'Holidays',
+              vaultPath: '/storage/1234-ABCD/Holidays',
+              isPackLayout: false,
+            ),
+        ],
+      );
+      addTearDown(sources.dispose);
+      await tester.pumpWidget(
+        _wrapTv(
+          TvSourcesScreen(
+            sources: sources,
+            onSelectRemote: (_) {},
+            onSelectUsb: (_) {},
+            onOpenSettings: () {},
+          ),
+        ),
+      );
+      // The look at the start of the app does not ask.
+      await sources.refreshUsb();
+      expect(asked, 0);
+
+      await tester.tap(find.text('Scan USB'));
+      await tester.pumpAndSettle();
+      expect(asked, 1);
+      expect(find.textContaining('allow Pyxis TV'), findsOneWidget);
+
+      // Back from Android's settings.
+      allowed = true;
+      sources.onResumed();
+      await tester.pumpAndSettle();
+      expect(asked, 1);
+      expect(find.textContaining('allow Pyxis TV'), findsNothing);
+      await _scrollTo(tester, 'Holidays');
+      expect(find.text('Holidays'), findsOneWidget);
+    });
+
+    testWidgets('a keyfile comes from a USB drive, for each kind of login', (
+      tester,
+    ) async {
+      for (final mode in TvCredentialMode.values) {
+        _setTvViewport(tester);
+        final backend = FakePyxisBackend(platform: 'android')
+          ..requiresKeyfile = true
+          ..activeKeyfile = 'my.key';
+        backend.directProfiles.add(_savedProfile);
+        final app = PyxisAppController(backend);
+        final sources = TvSourcesController(
+          initialRemoteProfiles: [
+            TvRemoteProfile.fromFfi(
+              _savedProfile,
+            ).copyWith(credentialMode: mode),
+          ],
+          onOpenRemoteVault: (profile, {serverSecret}) async =>
+              await app.selectDirectRemoteVault(profile.id)
+              ? app.pendingFolder
+              : null,
+          onListUsbKeyfiles: () async => const [
+            TvUsbKeyfile(
+              volumeLabel: 'STICK',
+              fileName: 'my.key',
+              filePath: '/storage/1234-ABCD/my.key',
+              sizeBytes: 64,
+            ),
+          ],
+        );
+        await tester.pumpWidget(
+          _wrapTv(
+            TvPyxisShell(key: ValueKey(mode), app: app, sources: sources),
+            app: app,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Home NAS'));
+        await tester.pumpAndSettle();
+
+        Future<void> unlock() async {
+          if (mode == TvCredentialMode.askEveryTime) {
+            await tester.enterText(
+              find.byKey(const Key('tv_unlock_server_secret_field')),
+              'server-password',
+            );
+          }
+          await tester.enterText(
+            find.byKey(const Key('tv_unlock_passphrase_field')),
+            backend.password!,
+          );
+          await tester.testTextInput.receiveAction(TextInputAction.done);
+          await tester.pumpAndSettle();
+        }
+
+        // Without a saved login, only the server can say that it needs one.
+        if (mode == TvCredentialMode.askEveryTime) {
+          expect(find.text('Select USB Keyfile'), findsNothing);
+          await unlock();
+          expect(app.screen, AppScreen.unlock);
+        }
+        await tester.ensureVisible(find.text('Select USB Keyfile'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Select USB Keyfile'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('my.key'));
+        await tester.pumpAndSettle();
+        await unlock();
+        expect(app.screen, AppScreen.vault, reason: '$mode: ${app.error}');
+
+        await tester.pumpWidget(const SizedBox());
+        sources.dispose();
+        app.dispose();
+        await backend.shutdown();
+      }
+    });
+  });
+
   group('TvBrowserScreen (strictly read-only)', () {
     testWidgets(
       'supports folder navigation, tags, search, sync notice, and exposes ZERO mutation actions',
@@ -1324,15 +1667,14 @@ void main() {
         expect(find.byKey(const Key('tv_video_hud')), findsOneWidget);
 
         // Press Back once (hide HUD) and again (exit video).
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-        await tester.pump(const Duration(milliseconds: 150));
+        await _pressBack(tester);
         expect(find.byKey(const Key('tv_video_hud')), findsNothing);
 
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-        await tester.pumpAndSettle();
+        await _pressBack(tester);
         // Must still be unlocked on the vault browser, never kicked to home!
         expect(app.screen, AppScreen.vault);
         expect(find.text('movie.mp4'), findsOneWidget);
+        expect(find.textContaining('Press Back again to lock'), findsNothing);
 
         // One accidental extra Back press at root must NOT lock the vault.
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
@@ -1576,25 +1918,18 @@ void main() {
       expect(find.text('Switch to Save on TV'), findsOneWidget);
 
       // Change auto-lock idle timeout to 5 min.
+      await _scrollTo(tester, '5 min');
       await tester.tap(find.text('5 min'));
       await tester.pumpAndSettle();
       expect(app.settings.autoLockMinutes, 5);
 
       // Change dark surface & accent preset.
-      await tester.scrollUntilVisible(
-        find.text('AMOLED Pure Black'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
+      await _scrollTo(tester, 'AMOLED Pure Black');
       await tester.tap(find.text('AMOLED Pure Black'));
       await tester.pumpAndSettle();
       expect(app.darkSurface, PyxisDarkSurface.amoled);
 
-      await tester.scrollUntilVisible(
-        find.text('Emerald'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
+      await _scrollTo(tester, 'Emerald');
       await tester.tap(find.text('Emerald'));
       await tester.pumpAndSettle();
       expect(app.accentPreset, PyxisAccentPreset.emerald);

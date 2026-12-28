@@ -337,6 +337,7 @@ calls! { w =>
 
     // Keyfile 2FA & recovery key
     [Reads] pick_keyfile() after w.picks("new.txt");
+    [Reads] use_keyfile(w.outside("new.txt"));
     [Reads] generate_keyfile();
     [Reads] clear_pending_keyfile();
     [Changes] generate_recovery_key(PASSWORD.into());

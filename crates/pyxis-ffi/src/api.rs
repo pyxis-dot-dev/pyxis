@@ -1370,6 +1370,14 @@ impl PyxisHandle {
         self.service.pick_keyfile().map_err(Into::into)
     }
 
+    /// Takes a file of a USB drive as the keyfile, and returns the name to
+    /// show. A TV has no file picker, so the app lists the files itself.
+    pub fn use_keyfile(&self, path: String) -> Result<String, FfiError> {
+        self.service
+            .set_pending_keyfile_path(path.into())
+            .map_err(Into::into)
+    }
+
     pub fn generate_keyfile(&self) -> Result<Option<String>, FfiError> {
         self.service.generate_keyfile().map_err(Into::into)
     }

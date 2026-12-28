@@ -2102,6 +2102,10 @@ class FakePyxisBackend implements PyxisBackend {
   }
 
   @override
+  Future<String> useKeyfile(String path) async =>
+      pendingKeyfile = path.split('/').last;
+
+  @override
   Future<String?> generateKeyfile() async {
     pendingKeyfile = nextGeneratedKeyfileName;
     return pendingKeyfile;
