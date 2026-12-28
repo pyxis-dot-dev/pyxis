@@ -99,13 +99,11 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
   Timer? _seekBadgeTimer;
   Timer? _scrubTimer;
   Timer? _rapidTapTimer;
-  Timer? _backDedupeTimer;
 
   late int _currentIndex;
   bool _hudVisible = true;
   bool _drawerOpen = false;
   bool _popped = false;
-  bool _backDedupeActive = false;
   String? _seekBadge;
   String? _seekSubBadge;
 
@@ -161,7 +159,6 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
     _seekBadgeTimer?.cancel();
     _scrubTimer?.cancel();
     _rapidTapTimer?.cancel();
-    _backDedupeTimer?.cancel();
     widget.app.removeListener(_onAppStateChanged);
     _video?.removeListener(_onVideoChanged);
     widget.app.autoLock.setPlayingSource('video', false);
@@ -434,16 +431,9 @@ class _TvVideoPlayerScreenState extends State<TvVideoPlayerScreen> {
     Navigator.of(context).pop();
   }
 
-  /// Handles both hardware `goBack`/`escape` keys and Android 14 `PopScope`
-  /// system back callbacks, deduplicating double-delivery on a single press.
+  /// For the Back key, and for Android's own ways to go back.
   void _handleBackAction() {
-    if (_backDedupeActive || _popped) return;
-    _backDedupeActive = true;
-    _backDedupeTimer?.cancel();
-    _backDedupeTimer = Timer(const Duration(milliseconds: 80), () {
-      _backDedupeActive = false;
-    });
-
+    if (_popped) return;
     if (_isScrubbing) {
       _cancelScrub();
       return;

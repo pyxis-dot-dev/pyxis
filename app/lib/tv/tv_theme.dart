@@ -24,6 +24,43 @@ bool isTvBackKey(LogicalKeyboardKey key) {
       key == LogicalKeyboardKey.gameButtonB;
 }
 
+/// Makes one press of Back go back one step.
+///
+/// The pages of the TV app go back when the key goes down. Flutter returns every
+/// key event that the app did not handle to Android, which goes back when the key
+/// comes up, so the same press would also close the next page or the app.
+class TvBackKeyGuard {
+  bool _handled = false;
+
+  void attach() {
+    FocusManager.instance.addEarlyKeyEventHandler(_beforeThePages);
+    FocusManager.instance.addLateKeyEventHandler(_afterThePages);
+  }
+
+  void detach() {
+    FocusManager.instance.removeEarlyKeyEventHandler(_beforeThePages);
+    FocusManager.instance.removeLateKeyEventHandler(_afterThePages);
+  }
+
+  KeyEventResult _beforeThePages(KeyEvent event) {
+    if (!isTvBackKey(event.logicalKey)) return KeyEventResult.ignored;
+    if (event is KeyDownEvent) _handled = true;
+    if (event is KeyUpEvent && _handled) {
+      _handled = false;
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  /// Runs only if no page handled the key. Going back is left to Android then.
+  KeyEventResult _afterThePages(KeyEvent event) {
+    if (event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
+      _handled = false;
+    }
+    return KeyEventResult.ignored;
+  }
+}
+
 /// Root scaffold that enforces TV overscan safe margins and spatial traversal.
 class TvOverscanScaffold extends StatelessWidget {
   const TvOverscanScaffold({

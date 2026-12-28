@@ -135,6 +135,12 @@ class PyxisAndroidChannel {
     await _channel.invokeMethod<void>('keepScreenOn', on);
   }
 
+  /// Whether USB drives can be read. If not, Android now asks for access.
+  static Future<bool> askForUsbAccess() async {
+    if (!Platform.isAndroid) return true;
+    return await _channel.invokeMethod<bool>('askForUsbAccess') ?? true;
+  }
+
   /// Lists read-only Pyxis vaults found on mounted removable USB drives.
   static Future<List<AndroidUsbVault>> listUsbVaults() async {
     if (!Platform.isAndroid) return const [];

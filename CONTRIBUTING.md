@@ -78,16 +78,16 @@ The workflows live in `.github/workflows/`:
   for a crate Pyxis relies on directly without a documented, time-bounded justification.
 - **`release-build.yml`** builds unsigned Flutter desktop release bundles and `pyxis` CLI binaries
   for Linux and Windows on demand (`workflow_dispatch`, below).
-- **`android-apk.yml`** builds an aligned and signed Android ARM64 APK on demand
+- **`android-apk.yml`** builds an aligned and signed APK of the phone or the TV app on demand
   (`workflow_dispatch`), with an optional `play_store` boolean input (using `ANDROID_KEYSTORE_*`
   secrets if configured, or a throwaway debug key otherwise).
-- **`android-emulator.yml`** installs a debug build of the phone app on an Android 15 emulator and uses
-  it: create a vault, lock, wrong password, unlock, stop, start and unlock again. It runs every week,
-  on demand, and on pull requests that change `app/android/`, the workflow or
+- **`android-emulator.yml`** installs debug builds of the phone and the TV app on Android emulators and
+  uses them: the phone app makes a vault, the TV app opens one on an SFTP server. It runs every week,
+  on demand, and on pull requests that change `app/android/`, the TV app's code, the workflow or
   `scripts/check-android-emulator.py` ([docs/ANDROID.md](docs/ANDROID.md) §4). Start it by hand for
-  other changes that could stop the app from starting on Android.
+  other changes that could stop an app from starting on Android.
 - **`release.yml`** runs when a `vX.Y.Z` tag is pushed: it builds the Linux AppImage, Windows zip,
-  and signed Android APK and puts them, with `SHA256SUMS.txt`, on a **draft** GitHub Release
+  and the signed APKs for phones and TVs and puts them, with `SHA256SUMS.txt`, on a **draft** GitHub Release
   ([Publishing a release](#publishing-a-release), below).
 
 Actions are pinned to commit hashes (Dependabot proposes updates), and workflows receive a read-only
@@ -143,7 +143,7 @@ pushed.
 
 4. **`release.yml` runs.** It refuses a tag that doesn't match the version files or isn't on
    `main`, and an APK that isn't signed with the release certificate (so it always installs as an
-   update). It then creates a **draft** release with the AppImage, Windows zip, APK, and
+   update). It then creates a **draft** release with the AppImage, Windows zip, both APKs, and
    `SHA256SUMS.txt`, and auto-generated notes.
 5. **Review and publish** the draft on GitHub: rewrite the notes for users, try the downloads,
    then press *Publish release*.

@@ -804,9 +804,9 @@ through Dart.
   permission. CI checks both in the finished app (Vault Law 19). The app for
   Android TV is different, see below.
 
-### Android TV: a vault on a server (experimental, not released)
+### Android TV: a vault on a server
 
-The TV app (`dev.pyxis.tv`, [ANDROID-TV.md](ANDROID-TV.md)) is a separate app that
+This app is new in 0.3.0 and experimental. The TV app (`dev.pyxis.tv`, [ANDROID-TV.md](ANDROID-TV.md)) is a separate app that
 only reads. It opens a vault on a USB drive, or connects by itself to a server over
 SFTP, WebDAV or S3. It is the **only** Pyxis program with network code (Vault Law 19).
 

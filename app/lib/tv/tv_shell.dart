@@ -11,6 +11,7 @@ import 'package:pyxis/tv/tv_models.dart';
 import 'package:pyxis/tv/tv_photo_viewer_screen.dart';
 import 'package:pyxis/tv/tv_settings_screen.dart';
 import 'package:pyxis/tv/tv_sources_screen.dart';
+import 'package:pyxis/tv/tv_theme.dart';
 import 'package:pyxis/tv/tv_unlock_screen.dart';
 import 'package:pyxis/tv/tv_video_player_screen.dart';
 
@@ -42,10 +43,15 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
   late final bool _ownsBrowser;
   late final bool _ownsSources;
   AppScreen _lastScreen = AppScreen.start;
+  final TvBackKeyGuard _backKey = TvBackKeyGuard();
+
+  /// The keyfile that was chosen for the vault on the unlock screen.
+  String? _keyfilePath;
 
   @override
   void initState() {
     super.initState();
+    _backKey.attach();
     _ownsBrowser = widget.browser == null;
     _ownsSources = widget.sources == null;
     _browser = widget.browser ?? BrowserController(widget.app);
@@ -56,6 +62,7 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
 
   @override
   void dispose() {
+    _backKey.detach();
     widget.app.removeListener(_onAppChanged);
     if (_ownsBrowser) _browser.dispose();
     if (_ownsSources) _sources.dispose();
@@ -75,6 +82,8 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
   }
 
   Future<void> _selectRemote(TvRemoteProfile profile) async {
+    if (widget.app.busy) return;
+    _keyfilePath = null;
     _sources.setActiveSource(TvVaultSource.remote(profile));
     if (profile.credentialMode == TvCredentialMode.savedKeystore &&
         _sources.onOpenRemoteVault != null) {
@@ -104,13 +113,13 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
   }
 
   Future<void> _selectUsb(TvUsbVault vault) async {
+    if (widget.app.busy) return;
+    _keyfilePath = null;
     _sources.setActiveSource(TvVaultSource.usb(vault));
     if (_sources.onOpenUsbVault != null) {
       final info = await _sources.onOpenUsbVault!(vault);
-      if (info != null) {
-        await widget.app.openResolvedFolder(info);
-        return;
-      }
+      if (info != null) await widget.app.openResolvedFolder(info);
+      return;
     }
     await widget.app.openKnownVault(vault.vaultPath);
   }
@@ -130,6 +139,12 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
       );
       if (info == null) return false;
       await widget.app.openResolvedFolder(info);
+      // Only now did the server say whether the vault needs a keyfile, and
+      // opening it has cleared the one that was chosen after the last try.
+      final keyfile = _keyfilePath;
+      if (keyfile != null && await widget.app.useKeyfile(keyfile) == null) {
+        return false;
+      }
     }
     final ok = active?.isUsb == true
         ? await widget.app.unlockReadonlyWithPassword(passphrase)
@@ -141,6 +156,39 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
       }
     }
     return ok;
+  }
+
+  Future<String?> _pickKeyfile() async {
+    final List<TvUsbKeyfile> files;
+    try {
+      files = await _sources.listUsbKeyfiles();
+    } catch (e) {
+      widget.app.setError(e);
+      return null;
+    }
+    if (!mounted) return null;
+    if (files.isEmpty) {
+      widget.app.setError(
+        const FfiError(
+          code: 'not-found',
+          message: 'No files found on attached USB drives.',
+          hint: 'Plug in the drive with the keyfile, then try again.',
+          detail: '',
+        ),
+      );
+      return null;
+    }
+    final chosen = await showDialog<TvUsbKeyfile>(
+      context: context,
+      builder: (_) => TvUsbFilePickerDialog(
+        title: 'Select Keyfile from USB',
+        subtitle: 'The vault opens only with its password and this file.',
+        files: files,
+      ),
+    );
+    if (!mounted || chosen == null) return null;
+    _keyfilePath = chosen.filePath;
+    return widget.app.useKeyfile(chosen.filePath);
   }
 
   void _backToSources() {
@@ -232,6 +280,11 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
             return TvSourcesScreen(
               sources: _sources,
               statusBanner: widget.app.statusBanner,
+              opening: widget.app.busy
+                  ? _sources.activeSource?.displayName
+                  : null,
+              onCancelOpening: widget.app.cancelOperation,
+              error: tvError(widget.app.error),
               onSelectRemote: (profile) => unawaited(_selectRemote(profile)),
               onSelectUsb: (vault) => unawaited(_selectUsb(vault)),
               onOpenSettings: _openSettings,
@@ -252,6 +305,7 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
               source: source,
               onBack: _backToSources,
               onUnlock: _handleUnlock,
+              onPickKeyfile: _pickKeyfile,
             );
           case AppScreen.vault:
             final active = _sources.activeSource;

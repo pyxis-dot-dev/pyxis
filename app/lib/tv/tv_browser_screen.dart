@@ -59,8 +59,6 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
   bool _lockArmDebounce = false;
   Timer? _lockArmResetTimer;
   Timer? _lockArmDebounceTimer;
-  Timer? _backDedupeTimer;
-  bool _backDedupeActive = false;
 
   FfiSyncStatus? get _effectiveSyncStatus =>
       widget.syncStatus ?? _loadedSyncStatus;
@@ -77,7 +75,6 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
   void dispose() {
     _lockArmResetTimer?.cancel();
     _lockArmDebounceTimer?.cancel();
-    _backDedupeTimer?.cancel();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -158,13 +155,6 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
   }
 
   void _handleBack() {
-    if (_backDedupeActive) return;
-    _backDedupeActive = true;
-    _backDedupeTimer?.cancel();
-    _backDedupeTimer = Timer(const Duration(milliseconds: 80), () {
-      _backDedupeActive = false;
-    });
-
     if (_section != _TvNavSection.files ||
         widget.browser.searchQuery.isNotEmpty ||
         widget.browser.activeTags.isNotEmpty) {
@@ -742,6 +732,7 @@ class _TvMediaGridCard extends StatelessWidget {
     if (item.isFolder) {
       return TvFocusableCard(
         autofocus: autofocus,
+        padding: const EdgeInsets.all(10),
         semanticLabel: 'Folder ${item.name}',
         onActivate: onActivate,
         child: Column(

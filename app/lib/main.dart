@@ -157,8 +157,11 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
           );
           return ok ? _app.pendingFolder : null;
         },
-        onOpenUsbVault: (vault) =>
-            widget.backend.selectFolderPath(vault.vaultPath),
+        onOpenUsbVault: (vault) async =>
+            await _app.selectUsbVault(vault.vaultPath)
+            ? _app.pendingFolder
+            : null,
+        onAskForUsbAccess: PyxisAndroidChannel.askForUsbAccess,
         onRefreshUsb: () async {
           final found = await PyxisAndroidChannel.listUsbVaults();
           return [
@@ -267,6 +270,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
       unawaited(_app.onAppPaused());
     } else if (state == AppLifecycleState.resumed) {
       unawaited(_app.onAppResumed());
+      _tvSources?.onResumed();
     }
   }
 
