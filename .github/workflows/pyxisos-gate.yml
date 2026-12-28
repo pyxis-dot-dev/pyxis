@@ -22,6 +22,7 @@ on:
       - "mkosi/**"
       - "scripts/build-image.sh"
       - "scripts/verify-qemu.py"
+      - "scripts/verify_qemu/**"
       # The gate writes its test stick with this script.
       - "scripts/make-stick.sh"
       - "app/lib/**/pyxis_os*.dart"

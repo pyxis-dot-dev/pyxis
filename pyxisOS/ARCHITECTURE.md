@@ -373,6 +373,6 @@ The app talks to sysd through `sysdCall()` in `app/lib/platform/pyxis_os.dart`, 
 | Broker | `pyxis-sysd/src/` |
 | App (pyxisOS parts) | `app/lib/platform/pyxis_os*.dart`, `app/lib/features/auth/pyxis_os_*.dart` |
 | Build and stick | `scripts/build-image.sh`, `scripts/make-stick.sh` |
-| Gates | `scripts/verify-qemu.py`, `semgrep/pyxis-os.yaml`, `scripts/semgrep-pyxis-os.sh`, `scripts/check-gates-selftest.sh` |
+| Gates | `scripts/verify-qemu.py` (`scripts/verify_qemu/`), `semgrep/pyxis-os.yaml`, `scripts/semgrep-pyxis-os.sh`, `scripts/check-gates-selftest.sh` |
 | Rules | `pyxisOS/laws.md`, `LAWS.md`, `AGENTS.md` |
 | Findings | `pyxisOS/REMEDIATION.md` |

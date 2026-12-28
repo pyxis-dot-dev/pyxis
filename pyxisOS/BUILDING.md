@@ -216,12 +216,12 @@ Useful options:
 
 From [AGENTS.md](../AGENTS.md):
 
-- **Only for changes that can alter the booted OS:** `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, kiosk-only app code (`isPyxisOs` / `PYXIS_OS`, `is_pyxis_os()`) and the sysd IPC. Other vault and app changes rely on `./test.sh` and CI.
+- **Only for changes that can alter the booted OS:** `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py` (`scripts/verify_qemu/`), kiosk-only app code (`isPyxisOs` / `PYXIS_OS`, `is_pyxis_os()`) and the sysd IPC. Other vault and app changes rely on `./test.sh` and CI.
 - **While iterating:** run only the group your change touches (`quick`, `probe`, `boot`, or a single test).
 - **Once per push or merge, not per commit:** `--tests commit` on an image built from the commit you push. Add `secureboot` (`--tests commit,secureboot`, the same as `--tests all`) when the push touches the boot chain: the UKI, its signing or PCR signing, shim or MOK, the kernel command line, the ESP layout, `scripts/build-image.sh`, or the Secure Boot test.
 - **On a pull request, CI runs this gate** when the change touches the pyxisOS files. [Section 8](#8-ci) says when you still need to run it yourself.
 - **Batch before you gate:** stack several fixes into one tree, build once, gate once.
-- **No rebuild needed** when only `scripts/verify-qemu.py` or documentation changed since the last build.
+- **No rebuild needed** when only `scripts/verify-qemu.py` (`scripts/verify_qemu/`) or documentation changed since the last build.
 - **A flaky check is a bug.** Fix its timing or setup. Never loosen what it asserts, and do not re-run until it happens to pass.
 
 A finding in [REMEDIATION.md](REMEDIATION.md) is ticked only when its **Done when** check passes on the real image. Commits cite the finding ID: `fix(C1): ...`.
@@ -232,7 +232,7 @@ A finding in [REMEDIATION.md](REMEDIATION.md) is ticked only when its **Done whe
 
 `.github/workflows/pyxisos-gate.yml` builds the image with `scripts/build-image.sh` in an Arch container and runs `scripts/verify-qemu.py --tests commit,secureboot` on it with KVM. It runs:
 
-- on pull requests that touch `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, `scripts/make-stick.sh`, `app/lib/**/pyxis_os*.dart` or the workflow itself;
+- on pull requests that touch `pyxis-sysd/`, `systemd/`, `mkosi/`, `scripts/build-image.sh`, `scripts/verify-qemu.py`, `scripts/verify_qemu/`, `scripts/make-stick.sh`, `app/lib/**/pyxis_os*.dart` or the workflow itself;
 - every week on `main`, which also catches changes in the Arch packages that go into the image;
 - by hand: **Actions → pyxisOS gate → Run workflow**, on any branch.
 

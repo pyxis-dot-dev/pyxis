@@ -64,6 +64,6 @@ systemd/initrd/      toram: copies the system into RAM before dm-verity
 mkosi/               the image definition (packages, config, partitions, postinst)
 scripts/build-image.sh   builds and signs the image
 scripts/make-stick.sh    writes the image (and an optional vault partition) to a stick
-scripts/verify-qemu.py   the QEMU gate: boots the real image and checks the laws
+scripts/verify-qemu.py   the QEMU gate CLI entrypoint (package in scripts/verify_qemu/)
 semgrep/pyxis-os.yaml    static rules for the daemon, units and image config
 ```
