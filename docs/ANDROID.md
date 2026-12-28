@@ -348,13 +348,15 @@ scripts/check-android-emulator.py phone app/build/app/outputs/flutter-apk/app-ph
   - **Phone app, Android 15:** it creates a vault inside Pyxis, locks it, tries a wrong password, unlocks
     it, stops the app, and unlocks it again.
   - **TV app, Android TV 16**, with the keys of a remote control only: it adds a vault on a read-only
-    OpenSSH server, checks the server's key, saves the login, looks at a picture, plays a video, locks,
+    OpenSSH server, checks the server's key, logs in each time, looks at a picture, plays a video, locks,
     and unlocks again after a restart. A server with another key must get no password, and nothing from
     the vault may be left readable in the app's files. It also opens a single-file vault from a virtual
     USB drive, which must not change it, and must lock when the drive is taken out.
   - For both, a screenshot of the open vault must be blank, and the log must have no crash, no ANR, no
     Dart error and no password. They are x86_64 debug builds: release builds (R8), real ARM devices,
-    biometrics, pickers, keyfiles, real USB drives, WebDAV and S3 are not covered.
+    biometrics, pickers, keyfiles, real USB drives, WebDAV and S3 are not covered. Nor are saved server
+    logins: they need a hardware-backed key store, which no emulator has. The test checks that the TV app
+    refuses to save one without it.
 
 ---
 

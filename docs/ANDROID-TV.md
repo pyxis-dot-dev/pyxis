@@ -499,10 +499,11 @@ themes work great on TVs).
 
 ### Real-device verification checklist
 
-`scripts/check-android-emulator.py tv` covers a part of this on an emulator: SFTP with a saved login, a
+`scripts/check-android-emulator.py tv` covers a part of this on an emulator: SFTP with **Ask every time**, a
 picture, a short video, a changed host key before any password is sent, a server that is off, what is left
 in the app's files, and a single-file vault on a virtual USB drive that is taken out. It can't stand in for a
-real TV's remote control, USB port, decoders and sleep.
+real TV's remote control, USB port, decoders and sleep, nor for its hardware-backed key store: a login that
+is **saved** was never tested by it.
 
 - [ ] Stream a 10+ GiB 1080p/4K video from a remote pack vault over **SFTP**, **WebDAV**, and
   **S3**; verify smooth playback and fast arbitrary seeking.

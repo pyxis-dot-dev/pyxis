@@ -587,8 +587,11 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
     # The cards of the files, once the vault is open.
     in_the_vault = rf"{re.escape(PICTURE)} image\n.*"
 
-    def unlock_on_tv(password: str, *arrows: str) -> None:
-        emu.enter("Vault Passphrase", password, *arrows)
+    def unlock_on_tv(password: str, login: str | None = None) -> None:
+        emu.wait_for(r"Unlock(\n.*)?", SLOW, tappable=True)
+        if login:
+            emu.enter("Server Credential", login, "UP")
+        emu.enter("Vault Passphrase", password, "DOWN" if login else "UP")
         emu.choose("Unlock$", "DOWN", "RIGHT")
 
     emu.prepare_and_install(apk)
@@ -612,17 +615,21 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
     emu.wait_for(".*host key verified and pinned.*")
     emu.choose("Test connection")
     emu.wait_for(r".*Connected to pack vault\..*", SLOW)
+    # An emulator has no hardware that keeps a key, so it must not get to keep
+    # the login either.
     emu.choose("Save Vault")
+    emu.wait_for('.*Could not save profile: Hardware-backed .* Choose "Ask every time".*')
+    emu.choose("Ask every time$", "UP", "UP", "RIGHT")
+    emu.choose("Save Vault", "DOWN", "RIGHT")
     emu.wait_for(rf"{card}\n.*", tappable=True)
 
     step("Try a wrong password")
     emu.choose(card, "LEFT")
-    emu.wait_for(r"Unlock(\n.*)?", SLOW, tappable=True)
-    unlock_on_tv(WRONG_PASSWORD, "DOWN")
+    unlock_on_tv(WRONG_PASSWORD, SERVER_PASSWORD)
     emu.wait_for("Wrong password.*", SLOW)
 
     step("Unlock it with the right one")
-    unlock_on_tv(PASSWORD, "UP")
+    unlock_on_tv(PASSWORD, SERVER_PASSWORD)
     emu.wait_for(in_the_vault, SLOW, tappable=True)
 
     step("Look at the picture")
@@ -672,8 +679,7 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
     emu.press("BACK")
     emu.wait_for(rf"{USB_VAULT} USB vault on .*", tappable=True)
     emu.choose(f"{USB_VAULT} USB vault", "DOWN", "LEFT")
-    emu.wait_for(r"Unlock(\n.*)?", SLOW, tappable=True)
-    unlock_on_tv(PASSWORD, "DOWN")
+    unlock_on_tv(PASSWORD)
     emu.wait_for(in_the_vault, SLOW, tappable=True)
     after = sorted(emu.shell(*state).splitlines())
     if len(before) < 2 or after != before:
@@ -691,12 +697,11 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
         if files := emu.files_with(text):
             raise Failure(f"{text!r} is in the app's files: {files}")
 
-    step("Stop the app, start it again and unlock with the saved login")
+    step("Stop the app, start it again and unlock the saved server's vault")
     emu.stop_app()
     pid = emu.start_app()
     emu.choose(card, "LEFT", "UP")
-    emu.wait_for(r"Unlock(\n.*)?", SLOW, tappable=True)
-    unlock_on_tv(PASSWORD, "DOWN")
+    unlock_on_tv(PASSWORD, SERVER_PASSWORD)
     emu.wait_for(in_the_vault, SLOW, tappable=True)
     emu.choose("Lock$", "LEFT", "DOWN")
     emu.wait_for(rf"{card}\n.*", tappable=True)
@@ -705,14 +710,15 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
     server.stop()
     server.start()
     emu.choose(card, "LEFT", "UP")
-    emu.wait_for(".*host key does not match.*", SLOW, without=r"Unlock(\n.*)?")
+    unlock_on_tv(PASSWORD, SERVER_PASSWORD)
+    emu.wait_for(".*host key does not match.*", SLOW)
     if "password" in (log := server.log()):
         raise Failure(f"the app did not stop at the server's key:\n{log}")
 
     step("Say that a server is off")
     server.stop()
-    emu.choose(card, "LEFT", "UP")
-    emu.wait_for(".*can't be reached.*", SLOW, without=r"Unlock(\n.*)?")
+    unlock_on_tv(PASSWORD, SERVER_PASSWORD)
+    emu.wait_for(".*can't be reached.*", SLOW, without=".*host key does not match.*")
     emu.check_same_process(pid)
 
 
