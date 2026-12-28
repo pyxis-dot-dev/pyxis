@@ -132,9 +132,15 @@ def text_fields(nodes: list[Node]) -> list[Node]:
     return [n for n in nodes if n.kind == "android.widget.EditText"]
 
 
+def lines(nodes: list[Node]) -> list[str]:
+    """All texts on the screen. Flutter makes one node, with a line for each, of
+    texts that nobody can choose on their own."""
+    return [line for n in nodes for line in n.text.split("\n")]
+
+
 def times(nodes: list[Node]) -> list[int]:
     """The times that a player shows, such as 0:07 and 1:00, in seconds."""
-    found = [re.fullmatch(r"(\d+):(\d\d)", n.text) for n in nodes]
+    found = [re.fullmatch(r"(\d+):(\d\d)", line) for line in lines(nodes)]
     return [int(m[1]) * 60 + int(m[2]) for m in found if m]
 
 
@@ -635,8 +641,8 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
     step("Look at the picture")
     emu.choose(re.escape(PICTURE), "RIGHT", "DOWN")
     # Until the picture is there, and if it never comes, its size is.
-    emu.wait_until("the picture appears", lambda nodes: find(nodes, "1 / 1") and not any(
-        re.fullmatch(r"[\d.]+ [KM]?B", n.text) for n in nodes))
+    emu.wait_until("the picture appears", lambda nodes: "1 / 1" in lines(nodes) and not any(
+        re.fullmatch(r"[\d.]+ [KM]?B", line) for line in lines(nodes)))
     emu.check_screenshot_is_blank()
     emu.press("BACK")
     emu.wait_for(in_the_vault, tappable=True)
@@ -801,11 +807,12 @@ def self_test() -> None:
     assert [(f.text, f.password) for f in text_fields(nodes)] == [("••••", True)]
 
     nodes = parse_tree(node(kind="FrameLayout", focused="true", package=TV, inside=(
-        node(desc="0:07", package=TV) + node(desc="1:00", package=TV) + node(desc="7", package=TV)
+        node(desc="a.mp4&#10;0:07&#10;1:00&#10;Paused", package=TV) + node(desc="7", package=TV)
         + node(desc="OK to edit", focused="true", package=TV,
                inside=node(text="22", hint="Port", kind="EditText", package=TV))
     )), TV)
     assert times(nodes) == [7, 60]
+    assert "Paused" in lines(nodes) and "Pause" not in lines(nodes)
     assert [n.inside for n in nodes if n.focused] == ["OK to edit\n22\nPort"]
 
     def shot(paint: dict[int, bytes], extra: bytes = bytes(4)) -> bytes:
