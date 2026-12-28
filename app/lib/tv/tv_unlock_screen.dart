@@ -136,229 +136,238 @@ class _TvUnlockScreenState extends State<TvUnlockScreen> {
         final activeError = tvError(_localError ?? app.error);
         final progress = app.progress;
 
-        return Focus(
-          canRequestFocus: false,
-          skipTraversal: true,
-          onKeyEvent: (_, event) {
-            if (event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
-              _handleCancelOrBack();
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
+        // Android goes back by itself if nothing here has the focus, as while
+        // the vault opens and all fields are off.
+        return PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) _handleCancelOrBack();
           },
-          child: TvOverscanScaffold(
-            body: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 680),
-                child: SingleChildScrollView(
-                  child: Container(
-                    padding: const EdgeInsets.all(28),
-                    decoration: BoxDecoration(
-                      color: p.panel,
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: p.line, width: 1.5),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            TvActionButton(
-                              label: 'Back',
-                              icon: 'arrow-left',
-                              compact: true,
-                              onPressed: _handleCancelOrBack,
-                            ),
-                            const SizedBox(width: 14),
-                            TvBadge(
-                              label: widget.source.badgeLabel,
-                              color: p.accent.withValues(alpha: 0.16),
-                              textColor: p.accent,
-                            ),
-                            const SizedBox(width: 8),
-                            TvBadge(
-                              label: 'Read-Only',
-                              color: p.panel2,
-                              textColor: p.muted,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 20),
-                        Text(
-                          widget.source.displayName,
-                          style: TextStyle(
-                            color: p.text,
-                            fontSize: 28,
-                            fontWeight: FontWeight.w700,
+          child: Focus(
+            canRequestFocus: false,
+            skipTraversal: true,
+            onKeyEvent: (_, event) {
+              if (event is KeyDownEvent && isTvBackKey(event.logicalKey)) {
+                _handleCancelOrBack();
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
+            },
+            child: TvOverscanScaffold(
+              body: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 680),
+                  child: SingleChildScrollView(
+                    child: Container(
+                      padding: const EdgeInsets.all(28),
+                      decoration: BoxDecoration(
+                        color: p.panel,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: p.line, width: 1.5),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              TvActionButton(
+                                label: 'Back',
+                                icon: 'arrow-left',
+                                compact: true,
+                                onPressed: _handleCancelOrBack,
+                              ),
+                              const SizedBox(width: 14),
+                              TvBadge(
+                                label: widget.source.badgeLabel,
+                                color: p.accent.withValues(alpha: 0.16),
+                                textColor: p.accent,
+                              ),
+                              const SizedBox(width: 8),
+                              TvBadge(
+                                label: 'Read-Only',
+                                color: p.panel2,
+                                textColor: p.muted,
+                              ),
+                            ],
                           ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          widget.source.subtitle,
-                          style: TextStyle(color: p.muted, fontSize: 14),
-                        ),
-                        const SizedBox(height: 22),
-                        if (widget.source.requiresServerCredential) ...[
-                          TvTextField(
-                            fieldKey: const Key(
-                              'tv_unlock_server_secret_field',
+                          const SizedBox(height: 20),
+                          Text(
+                            widget.source.displayName,
+                            style: TextStyle(
+                              color: p.text,
+                              fontSize: 28,
+                              fontWeight: FontWeight.w700,
                             ),
-                            controller: _serverSecretCtrl,
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            widget.source.subtitle,
+                            style: TextStyle(color: p.muted, fontSize: 14),
+                          ),
+                          const SizedBox(height: 22),
+                          if (widget.source.requiresServerCredential) ...[
+                            TvTextField(
+                              fieldKey: const Key(
+                                'tv_unlock_server_secret_field',
+                              ),
+                              controller: _serverSecretCtrl,
+                              autofocus: true,
+                              enabled: !app.busy,
+                              obscureText: true,
+                              enableSuggestions: false,
+                              autocorrect: false,
+                              textInputAction: TextInputAction.next,
+                              onSubmitted: (_) =>
+                                  _passphraseFocus.requestFocus(),
+                              labelText: 'Server Credential',
+                              hintText: 'Password or PEM key — held in RAM only, wiped on Lock',
+                            ),
+                            const SizedBox(height: 14),
+                          ],
+                          TvTextField(
+                            fieldKey: const Key('tv_unlock_passphrase_field'),
+                            controller: _passphraseCtrl,
+                            autofocus: !widget.source.requiresServerCredential,
+                            focusNode: _passphraseFocus,
                             enabled: !app.busy,
                             obscureText: true,
                             enableSuggestions: false,
                             autocorrect: false,
-                            textInputAction: TextInputAction.next,
-                            onSubmitted: (_) => _passphraseFocus.requestFocus(),
-                            labelText: 'Server Credential',
-                            hintText:
-                                'Password or PEM key — held in RAM only, wiped on Lock',
+                            textInputAction: TextInputAction.done,
+                            onSubmitted: (_) => unawaited(_submit()),
+                            labelText: 'Vault Passphrase',
+                            hintText: 'Press OK to type with Android TV Remote or keyboard',
                           ),
-                          const SizedBox(height: 14),
-                        ],
-                        TvTextField(
-                          fieldKey: const Key('tv_unlock_passphrase_field'),
-                          controller: _passphraseCtrl,
-                          focusNode: _passphraseFocus,
-                          enabled: !app.busy,
-                          obscureText: true,
-                          enableSuggestions: false,
-                          autocorrect: false,
-                          textInputAction: TextInputAction.done,
-                          onSubmitted: (_) => unawaited(_submit()),
-                          labelText: 'Vault Passphrase',
-                          hintText:
-                              'Press OK to type with Android TV Remote or keyboard',
-                        ),
-                        if (_requiresKeyfile) ...[
-                          const SizedBox(height: 16),
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: p.panel2,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: p.line),
-                            ),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        'USB Keyfile Required',
-                                        style: TextStyle(
-                                          color: p.text,
-                                          fontWeight: FontWeight.w600,
-                                          fontSize: 15,
+                          if (_requiresKeyfile) ...[
+                            const SizedBox(height: 16),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                color: p.panel2,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: p.line),
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'USB Keyfile Required',
+                                          style: TextStyle(
+                                            color: p.text,
+                                            fontWeight: FontWeight.w600,
+                                            fontSize: 15,
+                                          ),
                                         ),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      Text(
-                                        app.pendingKeyfileName ??
-                                            'No USB keyfile selected yet',
-                                        style: TextStyle(
-                                          color: p.muted,
-                                          fontSize: 13,
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          app.pendingKeyfileName ??
+                                              'No USB keyfile selected yet',
+                                          style: TextStyle(
+                                            color: p.muted,
+                                            fontSize: 13,
+                                          ),
                                         ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
+                                  const SizedBox(width: 12),
+                                  TvActionButton(
+                                    label: 'Select USB Keyfile',
+                                    compact: true,
+                                    onPressed: app.busy
+                                        ? null
+                                        : () => unawaited(_pickKeyfile()),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                          if (app.busy || progress != null) ...[
+                            const SizedBox(height: 18),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                color: p.panel2,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: p.line),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    progress?.label.isNotEmpty == true
+                                        ? progress!.label
+                                        : 'Deriving key with Argon2id…',
+                                    style: TextStyle(
+                                      color: p.text,
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                  LinearProgressIndicator(
+                                    value: progress?.fraction,
+                                    color: p.accent,
+                                    backgroundColor: p.bg,
+                                  ),
+                                  if (progress?.detail != null) ...[
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      progress!.detail!,
+                                      style: TextStyle(
+                                        color: p.muted,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ],
+                          if (activeError != null) ...[
+                            const SizedBox(height: 16),
+                            PyxisErrorBanner(
+                              error: activeError,
+                              onDismiss: () {
+                                setState(() => _localError = null);
+                                app.clearError();
+                              },
+                            ),
+                          ],
+                          const SizedBox(height: 22),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              if (app.busy)
+                                TvActionButton(
+                                  label: 'Cancel',
+                                  variant: TvActionVariant.danger,
+                                  onPressed: _handleCancelOrBack,
+                                )
+                              else ...[
+                                TvActionButton(
+                                  label: 'Cancel',
+                                  onPressed: _handleCancelOrBack,
                                 ),
                                 const SizedBox(width: 12),
                                 TvActionButton(
-                                  label: 'Select USB Keyfile',
-                                  compact: true,
-                                  onPressed: app.busy
-                                      ? null
-                                      : () => unawaited(_pickKeyfile()),
+                                  label: 'Unlock',
+                                  icon: 'lock',
+                                  variant: TvActionVariant.primary,
+                                  onPressed: () => unawaited(_submit()),
                                 ),
                               ],
-                            ),
-                          ),
-                        ],
-                        if (app.busy || progress != null) ...[
-                          const SizedBox(height: 18),
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: p.panel2,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: p.line),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  progress?.label.isNotEmpty == true
-                                      ? progress!.label
-                                      : 'Deriving key with Argon2id…',
-                                  style: TextStyle(
-                                    color: p.text,
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 14,
-                                  ),
-                                ),
-                                const SizedBox(height: 10),
-                                LinearProgressIndicator(
-                                  value: progress?.fraction,
-                                  color: p.accent,
-                                  backgroundColor: p.bg,
-                                ),
-                                if (progress?.detail != null) ...[
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    progress!.detail!,
-                                    style: TextStyle(
-                                      color: p.muted,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        ],
-                        if (activeError != null) ...[
-                          const SizedBox(height: 16),
-                          PyxisErrorBanner(
-                            error: activeError,
-                            onDismiss: () {
-                              setState(() => _localError = null);
-                              app.clearError();
-                            },
-                          ),
-                        ],
-                        const SizedBox(height: 22),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.end,
-                          children: [
-                            if (app.busy)
-                              TvActionButton(
-                                label: 'Cancel',
-                                variant: TvActionVariant.danger,
-                                onPressed: _handleCancelOrBack,
-                              )
-                            else ...[
-                              TvActionButton(
-                                label: 'Cancel',
-                                onPressed: _handleCancelOrBack,
-                              ),
-                              const SizedBox(width: 12),
-                              TvActionButton(
-                                label: 'Unlock',
-                                icon: 'lock',
-                                variant: TvActionVariant.primary,
-                                onPressed: () => unawaited(_submit()),
-                              ),
                             ],
-                          ],
-                        ),
-                      ],
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),

@@ -17,6 +17,7 @@ import 'package:pyxis/tv/tv_photo_viewer_screen.dart';
 import 'package:pyxis/tv/tv_settings_screen.dart';
 import 'package:pyxis/tv/tv_shell.dart';
 import 'package:pyxis/tv/tv_sources_screen.dart';
+import 'package:pyxis/tv/tv_theme.dart';
 import 'package:pyxis/tv/tv_unlock_screen.dart';
 import 'package:pyxis/tv/tv_video_player_screen.dart';
 
@@ -116,6 +117,17 @@ Future<void> _scrollTo(WidgetTester tester, String text) =>
       200,
       scrollable: find.byType(Scrollable).first,
     );
+
+/// One press of Back on a remote control, as Android sees it: it goes back by
+/// itself when the key comes up, unless the app handled that.
+Future<void> _pressBack(WidgetTester tester) async {
+  await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+  await tester.pump(const Duration(milliseconds: 150));
+  if (!await tester.sendKeyUpEvent(LogicalKeyboardKey.escape)) {
+    await tester.binding.handlePopRoute();
+  }
+  await tester.pumpAndSettle();
+}
 
 void main() {
   setUpAll(_loadRoboto);
@@ -1066,6 +1078,62 @@ void main() {
       expect(find.text('Vault Passphrase'), findsOneWidget);
     });
 
+    testWidgets('one press of Back goes back one step', (tester) async {
+      final backend = await start(tester);
+      var left = 0;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'SystemNavigator.pop') left++;
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+
+      final startScreen = find.text('+ Add Remote Vault');
+      await tester.tap(find.text('Settings'));
+      await tester.pumpAndSettle();
+      expect(startScreen, findsNothing);
+      await _pressBack(tester);
+      expect(startScreen, findsOneWidget);
+      expect(left, 0);
+
+      // Out of a text field first, with what is in it, then out of the page.
+      await tester.tap(startScreen);
+      await tester.pumpAndSettle();
+      final name = find.widgetWithText(TvTextField, 'Vault Name');
+      await tester.tap(name);
+      await tester.pumpAndSettle();
+      await tester.enterText(name, 'Attic');
+      await tester.pumpAndSettle();
+      expect(find.text('Editing'), findsOneWidget);
+      await _pressBack(tester);
+      expect(find.text('Editing'), findsNothing);
+      expect(find.text('Attic'), findsOneWidget);
+      await _pressBack(tester);
+      expect(name, findsNothing);
+      expect(startScreen, findsOneWidget);
+      expect(left, 0);
+
+      // Also if nothing has the focus, as while a vault opens.
+      for (final unfocus in [false, true]) {
+        await tester.tap(find.text('Home NAS'));
+        await tester.pumpAndSettle();
+        expect(startScreen, findsNothing);
+        // The passphrase is what is needed first, and has the focus.
+        expect(find.text('OK to edit'), findsOneWidget);
+        if (unfocus) FocusManager.instance.primaryFocus!.unfocus();
+        await _pressBack(tester);
+        expect(startScreen, findsOneWidget);
+        expect(left, 0);
+      }
+
+      // Nothing is left to go back to, so Android closes the app.
+      await _pressBack(tester);
+      expect(left, 1);
+      expect(backend.lockCalls, 0);
+    });
+
     testWidgets('a slow server shows that it is asked, and can be cancelled', (
       tester,
     ) async {
@@ -1567,15 +1635,14 @@ void main() {
         expect(find.byKey(const Key('tv_video_hud')), findsOneWidget);
 
         // Press Back once (hide HUD) and again (exit video).
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-        await tester.pump(const Duration(milliseconds: 150));
+        await _pressBack(tester);
         expect(find.byKey(const Key('tv_video_hud')), findsNothing);
 
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-        await tester.pumpAndSettle();
+        await _pressBack(tester);
         // Must still be unlocked on the vault browser, never kicked to home!
         expect(app.screen, AppScreen.vault);
         expect(find.text('movie.mp4'), findsOneWidget);
+        expect(find.textContaining('Press Back again to lock'), findsNothing);
 
         // One accidental extra Back press at root must NOT lock the vault.
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);

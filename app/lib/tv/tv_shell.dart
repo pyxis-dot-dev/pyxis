@@ -11,6 +11,7 @@ import 'package:pyxis/tv/tv_models.dart';
 import 'package:pyxis/tv/tv_photo_viewer_screen.dart';
 import 'package:pyxis/tv/tv_settings_screen.dart';
 import 'package:pyxis/tv/tv_sources_screen.dart';
+import 'package:pyxis/tv/tv_theme.dart';
 import 'package:pyxis/tv/tv_unlock_screen.dart';
 import 'package:pyxis/tv/tv_video_player_screen.dart';
 
@@ -42,6 +43,7 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
   late final bool _ownsBrowser;
   late final bool _ownsSources;
   AppScreen _lastScreen = AppScreen.start;
+  final TvBackKeyGuard _backKey = TvBackKeyGuard();
 
   /// The keyfile that was chosen for the vault on the unlock screen.
   String? _keyfilePath;
@@ -49,6 +51,7 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
   @override
   void initState() {
     super.initState();
+    _backKey.attach();
     _ownsBrowser = widget.browser == null;
     _ownsSources = widget.sources == null;
     _browser = widget.browser ?? BrowserController(widget.app);
@@ -59,6 +62,7 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
 
   @override
   void dispose() {
+    _backKey.detach();
     widget.app.removeListener(_onAppChanged);
     if (_ownsBrowser) _browser.dispose();
     if (_ownsSources) _sources.dispose();
