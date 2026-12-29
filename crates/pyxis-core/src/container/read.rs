@@ -1,12 +1,16 @@
 //! Reading what files contain from the pages of a container.
 
 use super::{
-    Ahead, ContainerError, Disk, IndexEntry, KIND_DATA, KIND_INDEX, KIND_THUMB, MAX_INDEX_BYTES,
-    PageRef, data_room, open_page,
+    Ahead, ContainerError, DATA_PAGE_HEAD_LEN, Disk, IndexEntry, KIND_DATA, KIND_INDEX, KIND_THUMB,
+    MAX_INDEX_BYTES, PageRef, batch_pages, data_room, open_page, work_on_pages,
 };
 use crate::vault::{ContainerParams, EntryId, VaultKey};
 use std::io::{self, Read};
 use zeroize::Zeroizing;
+
+/// The entry a data or thumbnail page was written for, where in the file its
+/// bytes belong, and the bytes.
+type DataPage = (EntryId, u64, Zeroizing<Vec<u8>>);
 
 /// The open files of a container and what is needed to decrypt its pages.
 #[derive(Clone, Copy)]
@@ -73,13 +77,7 @@ impl<'a> PageSource<'a> {
         Ok(blob)
     }
 
-    /// A data or thumbnail page: the entry it was written for, where in the
-    /// file its bytes belong, and the bytes.
-    pub(crate) fn page(
-        &self,
-        pref: &PageRef,
-        kind: u8,
-    ) -> Result<(EntryId, u64, Zeroizing<Vec<u8>>), ContainerError> {
+    pub(crate) fn page(&self, pref: &PageRef, kind: u8) -> Result<DataPage, ContainerError> {
         self.page_before(pref, Ahead::NOTHING, kind)
     }
 
@@ -91,8 +89,50 @@ impl<'a> PageSource<'a> {
         i: usize,
         end: usize,
         kind: u8,
-    ) -> Result<(EntryId, u64, Zeroizing<Vec<u8>>), ContainerError> {
+    ) -> Result<DataPage, ContainerError> {
         self.page_before(&pages[i], Ahead::of(pages, i, end), kind)
+    }
+
+    /// All of these pages in order. Those of `vault.pxc` are read some at a
+    /// time and decrypted on several threads.
+    pub(crate) fn each(
+        self,
+        pages: &'a [PageRef],
+        kind: u8,
+    ) -> impl Iterator<Item = Result<DataPage, ContainerError>> + 'a {
+        let batch = match self.disk {
+            Disk::File(_) => batch_pages(self.params.page_size),
+            Disk::Packs(_) => 1,
+        };
+        (0..pages.len())
+            .step_by(batch)
+            .flat_map(move |start| self.batch(pages, start, batch, kind))
+    }
+
+    fn batch(
+        &self,
+        pages: &[PageRef],
+        start: usize,
+        n: usize,
+        kind: u8,
+    ) -> Vec<Result<DataPage, ContainerError>> {
+        if n == 1 {
+            return vec![self.nth_page(pages, start, pages.len(), kind)];
+        }
+        let size = self.params.page_size;
+        let read = (pages[start..].iter().take(n))
+            .map(|page| (page, self.disk.read_page(size, page, Ahead::NOTHING)))
+            .collect();
+        // Only what is needed: the disk of a pack vault is not for sharing.
+        let (key, params) = (self.key, self.params);
+        let opened = work_on_pages(read, |_, (page, envelope): (&PageRef, Result<_, _>)| {
+            let (loc, instance) = (page.index, &page.instance);
+            data_page(
+                open_page(key, params, kind, loc, instance, &envelope?)?,
+                kind,
+            )
+        });
+        opened.unwrap_or_else(|e| vec![Err(e)])
     }
 
     fn page_before(
@@ -100,30 +140,8 @@ impl<'a> PageSource<'a> {
         pref: &PageRef,
         ahead: Ahead<'_>,
         kind: u8,
-    ) -> Result<(EntryId, u64, Zeroizing<Vec<u8>>), ContainerError> {
-        let plain = self.open(pref, ahead, kind)?;
-        if plain.len() < 29 || plain[0] != kind {
-            return Err(ContainerError::Damaged("data page has the wrong kind"));
-        }
-        // The length check above pins these fields; map_err keeps any
-        // (unreachable) conversion failure an error, not a panic.
-        let id: EntryId = plain[1..17]
-            .try_into()
-            .map_err(|_| ContainerError::Damaged("data page is truncated"))?;
-        let offset = u64::from_le_bytes(
-            plain[17..25]
-                .try_into()
-                .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
-        );
-        let n = u32::from_le_bytes(
-            plain[25..29]
-                .try_into()
-                .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
-        ) as usize;
-        if 29 + n > plain.len() {
-            return Err(ContainerError::Damaged("data page length is out of range"));
-        }
-        Ok((id, offset, Zeroizing::new(plain[29..29 + n].to_vec())))
+    ) -> Result<DataPage, ContainerError> {
+        data_page(self.open(pref, ahead, kind)?, kind)
     }
 
     pub(crate) fn thumbnail(
@@ -235,4 +253,30 @@ impl Read for PageReader<'_> {
         self.delivered += n as u64;
         Ok(n)
     }
+}
+
+/// Takes a decrypted data or thumbnail page apart.
+fn data_page(plain: Zeroizing<Vec<u8>>, kind: u8) -> Result<DataPage, ContainerError> {
+    if plain.len() < DATA_PAGE_HEAD_LEN || plain[0] != kind {
+        return Err(ContainerError::Damaged("data page has the wrong kind"));
+    }
+    // The length check above pins these fields; map_err keeps any
+    // (unreachable) conversion failure an error, not a panic.
+    let id: EntryId = plain[1..17]
+        .try_into()
+        .map_err(|_| ContainerError::Damaged("data page is truncated"))?;
+    let offset = u64::from_le_bytes(
+        plain[17..25]
+            .try_into()
+            .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
+    );
+    let n = u32::from_le_bytes(
+        plain[25..29]
+            .try_into()
+            .map_err(|_| ContainerError::Damaged("data page is truncated"))?,
+    ) as usize;
+    if 29 + n > plain.len() {
+        return Err(ContainerError::Damaged("data page length is out of range"));
+    }
+    Ok((id, offset, Zeroizing::new(plain[29..29 + n].to_vec())))
 }

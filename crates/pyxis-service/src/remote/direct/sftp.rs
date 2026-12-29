@@ -4,7 +4,9 @@
 //! `HostKeyUnknown` / `HostKeyChanged` before authentication), supports
 //! password and PEM private-key authentication, reconnects transparently on
 //! idle drops, and pipelines 64 KiB SFTP `READ` requests (up to 12 in flight)
-//! over a single handle so WAN RTT does not stall video streaming.
+//! over a single handle so WAN RTT does not stall video streaming. The pack
+//! that was read last stays open: a video is read in many pieces, and opening
+//! and closing the file for each would cost two more round trips.
 
 use super::util::{
     CONNECT_TIMEOUT, MAX_ENTRIES, READ_TIMEOUT, RemoteEntry, is_single_name, listing_too_long,
@@ -19,7 +21,7 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits as SftpLimits;
 use russh_sftp::client::{Config as SftpConfig, RawSftpSession};
 use russh_sftp::extensions;
-use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -30,6 +32,18 @@ use zeroize::Zeroizing;
 const SFTP_CHUNK_LEN: usize = 64 * 1024;
 /// Maximum concurrent in-flight SFTP `READ` packets per range request.
 const MAX_INFLIGHT_READS: usize = 12;
+
+/// `secret` as a private key and its passphrase, which comes after a NUL. Else
+/// it is a password. The space around a key does not matter, but it does in a
+/// passphrase.
+pub(super) fn as_private_key(secret: &str) -> Option<(&str, Option<&str>)> {
+    let (pem, passphrase) = match secret.split_once('\0') {
+        Some((pem, passphrase)) => (pem, Some(passphrase)),
+        None => (secret, None),
+    };
+    let pem = pem.trim();
+    (pem.starts_with("-----BEGIN ")).then_some((pem, passphrase))
+}
 
 struct SftpHandler {
     host: String,
@@ -104,10 +118,16 @@ pub(super) fn evaluate_host_key(
     }
 }
 
+/// The path and handle of the file that was read last, still open. Whoever
+/// reads takes it out and puts it back, so two reads never share one.
+type SpareFile = Arc<Mutex<Option<(String, SftpHandle)>>>;
+
 struct ActiveSftp {
     _ssh: Handle<SftpHandler>,
     sftp: Arc<RawSftpSession>,
     max_read_len: usize,
+    /// Its handle is worth nothing in another session.
+    spare: SpareFile,
 }
 
 pub(super) struct SftpClient {
@@ -229,12 +249,7 @@ impl SftpClient {
         };
 
         // Authenticate with PEM private key (optional NUL-separated passphrase) or password.
-        let trimmed = secret.trim();
-        let auth_res = if trimmed.starts_with("-----BEGIN ") {
-            let (pem, pass) = match trimmed.split_once('\0') {
-                Some((k, p)) => (k, Some(p)),
-                None => (trimmed, None),
-            };
+        let auth_res = if let Some((pem, pass)) = as_private_key(&secret) {
             let key = decode_secret_key(pem, pass)
                 .map_err(|_| AppError::kind(Problem::RemoteAuthFailed))?;
             let rsa_hash = if key.algorithm().is_rsa() {
@@ -309,6 +324,7 @@ impl SftpClient {
             _ssh: ssh,
             sftp: sftp.clone(),
             max_read_len,
+            spare: SpareFile::default(),
         });
         Ok(Ok((sftp, max_read_len)))
     }
@@ -319,6 +335,15 @@ impl SftpClient {
             Err(ch) if ch.is_mismatch => Err(AppError::kind(Problem::HostKeyChanged)),
             Err(_) => Err(AppError::kind(Problem::HostKeyUnknown)),
         }
+    }
+
+    /// The spare file of the session that `sftp` belongs to.
+    async fn spare_of(&self, sftp: &Arc<RawSftpSession>) -> SpareFile {
+        let slot = self.conn.lock().await;
+        slot.as_ref()
+            .filter(|active| Arc::ptr_eq(&active.sftp, sftp))
+            .map(|active| active.spare.clone())
+            .unwrap_or_default()
     }
 
     async fn drop_if_same(&self, failed: &Arc<RawSftpSession>) {
@@ -379,7 +404,8 @@ impl SftpClient {
         let path = self.join_path(&format!("packs/{pack_name}"));
         for attempt in 0..2 {
             let (sftp, max_read_len) = self.session().await?;
-            match read_range_pipelined(&sftp, &path, offset, len, max_read_len).await {
+            let spare = self.spare_of(&sftp).await;
+            match read_range(&sftp, &spare, &path, offset, len, max_read_len).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(SftpOpError::Transport) if attempt == 0 => {
                     self.drop_if_same(&sftp).await;
@@ -502,22 +528,70 @@ async fn read_small_once(
     result.map(|()| out)
 }
 
-/// Reads `offset..offset+len` from an SFTP file using up to `MAX_INFLIGHT_READS`
-/// concurrent `READ` requests over a single open handle, cleanly handling short
-/// server replies.
-async fn read_range_pipelined(
+/// Reads `offset..offset+len` of the file at `path`, over the handle in `spare`
+/// if it is of this file. The handle is there for the next read afterwards.
+async fn read_range(
     sftp: &Arc<RawSftpSession>,
+    spare: &SpareFile,
     path: &str,
     offset: u64,
     len: usize,
     chunk_size: usize,
 ) -> Result<Vec<u8>, SftpOpError> {
+    let last = guard(spare).take();
+    if let Some((last_path, handle)) = last {
+        if last_path == path {
+            match read_range_pipelined(sftp, &handle, offset, len, chunk_size).await {
+                Ok(bytes) => {
+                    keep_open(sftp, spare, path, handle).await;
+                    return Ok(bytes);
+                }
+                // The server may have closed it in the meantime. The file
+                // itself says below what is wrong.
+                Err(_) => close_file(sftp, handle).await,
+            }
+        } else {
+            close_file(sftp, handle).await;
+        }
+    }
+
     let handle = sftp
         .open(path, OpenFlags::READ, FileAttributes::empty())
         .await
         .map_err(|e| classify_sftp_err(&e))?
         .handle;
+    let read = read_range_pipelined(sftp, &handle, offset, len, chunk_size).await;
+    if read.is_ok() {
+        keep_open(sftp, spare, path, handle).await;
+    } else {
+        close_file(sftp, handle).await;
+    }
+    read
+}
 
+/// Puts `handle` into `spare`. What another read left there is closed.
+async fn keep_open(sftp: &RawSftpSession, spare: &SpareFile, path: &str, handle: SftpHandle) {
+    let displaced = guard(spare).replace((path.to_owned(), handle));
+    if let Some((_, old)) = displaced {
+        close_file(sftp, old).await;
+    }
+}
+
+/// If it fails, the server closes the file when the session ends.
+async fn close_file(sftp: &RawSftpSession, handle: SftpHandle) {
+    let _ = sftp.close(handle).await;
+}
+
+/// Reads `offset..offset+len` from an open SFTP file using up to
+/// `MAX_INFLIGHT_READS` concurrent `READ` requests, cleanly handling short
+/// server replies.
+async fn read_range_pipelined(
+    sftp: &Arc<RawSftpSession>,
+    handle: &SftpHandle,
+    offset: u64,
+    len: usize,
+    chunk_size: usize,
+) -> Result<Vec<u8>, SftpOpError> {
     let mut out = vec![0u8; len];
     let step = chunk_size.clamp(4096, SFTP_CHUNK_LEN);
     let mut pending: std::collections::VecDeque<(usize, usize)> = std::collections::VecDeque::new();
@@ -579,7 +653,6 @@ async fn read_range_pipelined(
     }
 
     inflight.abort_all();
-    let _ = sftp.close(handle).await;
     outcome.map(|()| out)
 }
 
@@ -682,4 +755,153 @@ pub(super) fn validate_ssh_private_key(
         key.algorithm(),
         key.fingerprint(HashAlg::Sha256)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh_sftp::protocol::{Data, Handle, SftpString, Status, Version};
+    use russh_sftp::server::{self, StatusReply};
+    use std::collections::{HashMap, HashSet};
+
+    const FILE_LEN: usize = 300_000;
+
+    fn byte_at(file: &str, offset: usize) -> u8 {
+        (offset % 251) as u8 ^ file.len() as u8
+    }
+
+    /// What the server was asked for.
+    #[derive(Default)]
+    struct Seen {
+        opened: Vec<String>,
+        open: HashSet<String>,
+        /// Forget every open file, as a server does after an idle time.
+        forget: bool,
+    }
+
+    struct TestServer {
+        seen: Arc<Mutex<Seen>>,
+        files: HashMap<String, String>,
+    }
+
+    fn status(id: u32, status_code: StatusCode) -> Status {
+        Status {
+            id,
+            status_code,
+            error_message: String::new(),
+            language_tag: String::new(),
+        }
+    }
+
+    impl server::Handler for TestServer {
+        type Error = StatusReply;
+
+        fn unimplemented(&self) -> Self::Error {
+            StatusCode::OpUnsupported.into()
+        }
+
+        async fn init(
+            &mut self,
+            _version: u32,
+            _extensions: HashMap<String, String>,
+        ) -> Result<Version, Self::Error> {
+            Ok(Version::new())
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: SftpString,
+            _flags: OpenFlags,
+            _attrs: FileAttributes,
+        ) -> Result<Handle, Self::Error> {
+            let name = String::from_utf8_lossy(filename.as_bytes()).into_owned();
+            let mut seen = guard(&self.seen);
+            seen.opened.push(name.clone());
+            let handle = format!("h{}", seen.opened.len());
+            seen.open.insert(handle.clone());
+            self.files.insert(handle.clone(), name);
+            Ok(Handle {
+                id,
+                handle: handle.into(),
+            })
+        }
+
+        async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+            let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+            guard(&self.seen).open.remove(&handle);
+            Ok(status(id, StatusCode::Ok))
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            handle: SftpHandle,
+            offset: u64,
+            len: u32,
+        ) -> Result<Data, Self::Error> {
+            let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+            let mut seen = guard(&self.seen);
+            if std::mem::take(&mut seen.forget) {
+                seen.open.clear();
+            }
+            if !seen.open.contains(&handle) {
+                return Err(StatusCode::Failure.into());
+            }
+            let start = offset as usize;
+            if start >= FILE_LEN {
+                return Err(StatusCode::Eof.into());
+            }
+            let end = FILE_LEN.min(start + len as usize);
+            let file = &self.files[&handle];
+            let data = (start..end).map(|at| byte_at(file, at)).collect();
+            Ok(Data { id, data })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_read_in_pieces_is_opened_once() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        server::run(
+            theirs,
+            TestServer {
+                seen: seen.clone(),
+                files: HashMap::new(),
+            },
+        )
+        .await;
+        let sftp = RawSftpSession::new(ours);
+        sftp.init().await.expect("a session");
+        let sftp = Arc::new(sftp);
+        let spare = SpareFile::default();
+        let read = async |path: &str, offset: usize, len: usize| {
+            let got = read_range(&sftp, &spare, path, offset as u64, len, SFTP_CHUNK_LEN).await;
+            got.map(|bytes| {
+                let wanted: Vec<u8> = (offset..offset + len).map(|at| byte_at(path, at)).collect();
+                assert!(bytes == wanted, "{path} from {offset}");
+            })
+        };
+
+        for piece in 0..3 {
+            assert!(read("a", piece * 100_000, 100_000).await.is_ok());
+        }
+        assert_eq!(guard(&seen).opened, ["a"]);
+
+        // Another file: the first one is closed.
+        assert!(read("bb", 0, 1000).await.is_ok());
+        assert_eq!(guard(&seen).opened, ["a", "bb"]);
+        assert_eq!(guard(&seen).open.len(), 1);
+
+        // The server has closed it on its own.
+        guard(&seen).forget = true;
+        assert!(read("bb", 1000, 1000).await.is_ok());
+        assert_eq!(guard(&seen).opened, ["a", "bb", "bb"]);
+
+        // Past the end is an error, and leaves nothing open.
+        assert!(read("bb", FILE_LEN, 10).await.is_err());
+        assert!(guard(&seen).open.is_empty());
+        assert!(read("a", 0, 10).await.is_ok());
+        assert_eq!(guard(&seen).open.len(), 1);
+    }
 }

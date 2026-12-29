@@ -1038,15 +1038,16 @@ impl AppService {
         let profile = profile_of(&dir)
             .ok_or_else(|| AppError::with(Problem::NotFound, "Remote vault profile not found."))?;
 
-        if profile.credential_mode == DirectCredentialMode::AskEveryTime
-            && let Some(ref s) = server_secret
-        {
-            guard(&self.remote.direct_session_secrets).insert(profile.id.clone(), s.clone());
-        }
-
+        let typed = (profile.credential_mode == DirectCredentialMode::AskEveryTime)
+            .then(|| server_secret.clone())
+            .flatten();
         let resolved = self.resolve_direct_secret(&dir, &profile, server_secret)?;
         let client = Arc::new(DirectClient::build(&profile, resolved)?);
         self.look_at_direct_remote(&dir, &profile, Some(client))?;
+        // Kept until Lock, now that the server has taken it.
+        if let Some(typed) = typed {
+            guard(&self.remote.direct_session_secrets).insert(profile.id.clone(), typed);
+        }
 
         *guard(&self.pending) = Some(dir.clone());
         self.clear_pending_keyfile();

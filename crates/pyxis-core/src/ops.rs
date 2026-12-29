@@ -51,6 +51,48 @@ pub fn with_number(leaf_name: &str, n: u32) -> String {
     format!("{stem} ({n}){ext}")
 }
 
+/// The last part of a name in the vault, as a file name outside of it. Windows
+/// has characters and names that a file cannot have, and drops what is at the
+/// end of some.
+pub fn safe_file_name_for(name: &str, windows: bool) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
+    if last.is_empty() || last == "." || last == ".." {
+        return "file".to_string();
+    }
+    if !windows {
+        return last.to_string();
+    }
+    let cleaned: String = last
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_end_matches(['.', ' ']);
+    if cleaned.is_empty() {
+        return "file".to_string();
+    }
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        format!("_{cleaned}")
+    } else {
+        cleaned.to_string()
+    }
+}
+
 /// "photo (2)" -> "photo"; anything else unchanged.
 fn strip_number(stem: &str) -> &str {
     if let Some(open) = stem.rfind(" (")

@@ -289,11 +289,11 @@ enum Command {
         #[arg(short, long)]
         recursive: bool,
     },
-    /// Authenticate an experimental container vault: the header, both
+    /// Authenticate a container vault: the header, both
     /// superblock copies, the index and every referenced page. Lists any
     /// entries that do not check out, by name. Changes nothing.
     Check { dir: PathBuf },
-    /// Copy every fully authenticated entry from an experimental container
+    /// Copy every fully authenticated entry from a container
     /// vault into a NEW container. The source is not changed. The new
     /// container uses the same password (change it afterwards with
     /// `passwd` if you want).
@@ -305,7 +305,7 @@ enum Command {
         #[arg(long)]
         include_partial: bool,
     },
-    /// Grow an experimental container vault's reserved size in fixed
+    /// Grow a container vault's reserved size in fixed
     /// steps (`--to` a size, `--by` a size, or `--to-pages`).
     Grow {
         dir: PathBuf,
@@ -322,7 +322,7 @@ enum Command {
         #[arg(long, conflicts_with_all = ["to", "by"])]
         to_pages: Option<u32>,
     },
-    /// Compact an experimental container vault, rewriting live pages
+    /// Compact a container vault, rewriting live pages
     /// toward the front and shrinking to the smallest bucket that fits.
     /// In a vault for a synced folder, delete everything it does not need any
     /// more, without waiting a month for devices that have not synced yet.

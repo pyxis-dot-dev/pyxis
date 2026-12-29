@@ -224,7 +224,7 @@ impl Write for VerifiedRarMemberWriter {
             ));
         }
         if self.cancel.load(Ordering::SeqCst) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled."));
+            return Err(io::Error::new(super::reader::CANCELLED, "Cancelled."));
         }
         let n = buf.len() as u64;
         self.member_written = self

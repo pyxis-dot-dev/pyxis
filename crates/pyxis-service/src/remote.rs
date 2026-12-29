@@ -95,6 +95,22 @@ impl RemoteState {
             *guard(&self.found_direct) = None;
         }
     }
+
+    /// Whether [`clear_direct_secrets`](Self::clear_direct_secrets) would wipe
+    /// anything.
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(test, feature = "remote-direct")
+    ))]
+    pub(crate) fn has_direct_secrets(&self) -> bool {
+        #[cfg(feature = "remote-direct")]
+        let has =
+            !guard(&self.direct_session_secrets).is_empty() || guard(&self.found_direct).is_some();
+        #[cfg(not(feature = "remote-direct"))]
+        let has = false;
+        has
+    }
 }
 
 struct Found {
@@ -604,6 +620,7 @@ impl Session {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(AppError::locked());
             }
+            self.notes.vault_changes();
             *open = Some(container);
         }
         // Contents may have changed under ids that stay the same.

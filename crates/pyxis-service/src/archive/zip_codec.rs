@@ -215,7 +215,7 @@ pub fn create(
 fn map_io_err(e: io::Error) -> AppError {
     if e.kind() == io::ErrorKind::PermissionDenied {
         AppError::locked()
-    } else if e.kind() == io::ErrorKind::Interrupted {
+    } else if e.kind() == super::reader::CANCELLED {
         AppError::from("Cancelled.")
     } else {
         AppError::from(e.to_string())

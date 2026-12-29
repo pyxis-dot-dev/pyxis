@@ -40,6 +40,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
+/// How much of a file is read between two looks at whether it is still wanted.
+const READ_PART: usize = 4 * 1024 * 1024;
+
 /// Reads one member of an open disc (`Read + Seek`, straight from the vault).
 pub type DiscMemberReader = MemberReader<VaultSectorSource>;
 
@@ -273,7 +276,7 @@ pub(crate) fn disc_error(e: DiscError) -> AppError {
 pub fn io_error(io: &io::Error) -> AppError {
     match io.kind() {
         io::ErrorKind::PermissionDenied => AppError::locked(),
-        io::ErrorKind::Interrupted => AppError::from("Cancelled."),
+        crate::archive::reader::CANCELLED => AppError::from("Cancelled."),
         io::ErrorKind::HostUnreachable => AppError::kind(Problem::Unreachable),
         _ => AppError::with(
             Problem::Damaged,
@@ -460,10 +463,17 @@ impl AppService {
                 "This file is too large to open in memory.",
             ));
         }
+        // The room for it is there, so its length fits a `usize`, and growing
+        // never moves it. In parts, so that memory is only used for what has
+        // been read when this is stopped.
         let mut out = crate::pdf::whole_file_buffer(size)?;
-        // The room for it is there, so its length fits a `usize`.
-        out.resize(size as usize, 0);
-        reader.read_exact(&mut out).map_err(|e| io_error(&e))?;
+        while out.len() < size as usize {
+            let start = out.len();
+            out.resize((start + READ_PART).min(size as usize), 0);
+            reader
+                .read_exact(&mut out[start..])
+                .map_err(|e| io_error(&e))?;
+        }
         Ok(out)
     }
 

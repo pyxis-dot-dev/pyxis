@@ -333,7 +333,7 @@ calls! { w =>
     [Changes] create_text_file(String::new(), "new.txt".into(), "text".into());
     [Reads] search_text_files("hello".into());
     [Changes] strip_image_metadata(w.id("pic.png"));
-    [Reads] find_duplicates();
+    [Reads Long] find_duplicates();
 
     // Keyfile 2FA & recovery key
     [Reads] pick_keyfile() after w.picks("new.txt");

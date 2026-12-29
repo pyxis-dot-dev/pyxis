@@ -13,6 +13,8 @@
 //!   thumbnails capped at 100 MiB desktop / 64 MiB Android), `%PDF-` magic
 //!   verification, page count cap (5,000), per-page rendered pixel caps
 //!   (`4096 px` max edge, `12M px` max area), and `catch_unwind` isolation.
+//!   What a stream may unpack to and how large a picture may be is limited in
+//!   our copy of the parser (`third_party/hayro-syntax`).
 //! * One PDF in RAM at a time, also while one is still being decrypted: a new
 //!   open stops the one before it ([`PdfOpening`]), and Lock or closing the
 //!   viewer stops it within [`PDF_READ_CHUNK_BYTES`].
@@ -20,13 +22,15 @@
 use crate::errors::AppError;
 use crate::media::{THUMB_SIZE, Thumb};
 use crate::{AppService, Platform, Session};
-use hayro::hayro_interpret::hayro_cmap::BfString;
+use hayro::hayro_interpret::hayro_cmap::{BfString, WritingMode};
 use hayro::hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
-    InterpreterCache, InterpreterSettings, SoftMask, font::GlyphRun, interpret_page,
+    InterpreterCache, InterpreterSettings, SoftMask,
+    font::{Glyph, GlyphRun},
+    interpret_page,
 };
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
-use hayro::kurbo::{BezPath, Rect};
+use hayro::kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use image::codecs::jpeg::JpegEncoder;
@@ -39,7 +43,7 @@ use serde::Serialize;
 use std::fmt;
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -192,7 +196,7 @@ pub(crate) struct PdfOpening {
 
 impl PdfOpening {
     /// Stops the PDF that is being opened, if there is one.
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         crate::guard(&self.newest).store(true, Ordering::SeqCst);
     }
 
@@ -214,6 +218,17 @@ impl PdfOpening {
             result => result,
         }
     }
+}
+
+/// Lock stops an open as well, but the reason is the lock.
+fn locked_or<T>(session: &Session, result: Result<T, AppError>) -> Result<T, AppError> {
+    result.map_err(|e| {
+        if session.closed.load(Ordering::SeqCst) {
+            AppError::locked()
+        } else {
+            e
+        }
+    })
 }
 
 fn check_not_stopped(stopped: &AtomicBool) -> Result<(), AppError> {
@@ -301,6 +316,8 @@ pub struct ActivePdfSession {
     /// can wait briefly for them to finish and release the decrypted PDF bytes.
     in_flight: Mutex<usize>,
     in_flight_done: Condvar,
+    /// Counts the searches. A new one stops the one before it.
+    searches: AtomicU64,
 }
 
 /// RAII guard decrementing [`ActivePdfSession::in_flight`] on drop (including
@@ -467,6 +484,7 @@ pub fn make_pdf_thumbnail(data: &[u8]) -> Result<Thumb, String> {
     if !has_pdf_header(data) {
         return Err("not a PDF header".into());
     }
+    let _turn = crate::media::large_decode();
     let pdf_data = PdfData::from(Arc::new(ZeroizingPdfBytes(Zeroizing::new(data.to_vec()))));
     let parsed = catch_unwind(AssertUnwindSafe(|| Pdf::new(pdf_data)))
         .map_err(|_| "PDF parser panicked".to_string())?;
@@ -507,10 +525,44 @@ pub fn make_pdf_thumbnail(data: &[u8]) -> Result<Thumb, String> {
     Ok(Thumb::from_zeroizing(out, "image/jpeg"))
 }
 
+/// A gap this wide between two letters is a space, in parts of the font size.
+/// Many PDFs have no letter for it. The space of most fonts is a quarter to a
+/// third, and kerning moves letters by less than a tenth.
+const WORD_GAP: f64 = 1.0 / 6.0;
+/// The next letter is on another line, or in another place on the page, if it
+/// is this far off the line, or this far back.
+const LINE_GAP: f64 = 0.5;
+/// The unit of the glyph widths in a PDF.
+const UNITS_PER_EM: f64 = 1000.0;
+
+/// Where the last letter ended.
+#[derive(Clone, Copy)]
+struct TextEnd {
+    at: Point,
+    /// Along the line, as long as the font is large.
+    em: Vec2,
+}
+
+impl TextEnd {
+    /// Whether there is a gap between this and a letter that starts at `next`.
+    fn is_apart_from(self, next: Point) -> bool {
+        let size = self.em.hypot();
+        if !size.is_finite() || size <= 0.0 {
+            return false;
+        }
+        let gap = next - self.at;
+        let along = gap.dot(self.em) / (size * size);
+        let across = gap.cross(self.em) / (size * size);
+        across.abs() > LINE_GAP || !(-LINE_GAP..=WORD_GAP).contains(&along)
+    }
+}
+
 /// Read-only text collector device used exclusively for in-vault PDF search.
 struct TextCollectorDevice {
     out: String,
-    last_run_y: Option<f64>,
+    last: Option<TextEnd>,
+    /// Where the last run started, and its number of letters.
+    last_run: Option<(Affine, usize)>,
     truncated: bool,
 }
 
@@ -518,8 +570,20 @@ impl TextCollectorDevice {
     fn new() -> Self {
         Self {
             out: String::new(),
-            last_run_y: None,
+            last: None,
+            last_run: None,
             truncated: false,
+        }
+    }
+
+    /// One space for any number of them, and none at the start.
+    fn push(&mut self, c: char) {
+        if c == ' ' || c == '\t' || c == '\n' {
+            if !self.out.is_empty() && !self.out.ends_with(' ') {
+                self.out.push(' ');
+            }
+        } else if !c.is_control() {
+            self.out.push(c);
         }
     }
 }
@@ -545,41 +609,42 @@ impl<'a> Device<'a> for TextCollectorDevice {
             return;
         }
         let glyphs = glyph_run.glyphs();
-        if glyphs.is_empty() {
+        let Some(first) = glyphs.first() else {
+            return;
+        };
+        // Text that is filled and outlined is drawn twice in one place.
+        let run = Some((props.transform * first.transform(), glyphs.len()));
+        if run == self.last_run {
             return;
         }
-        // Insert a separator when moving to a new visual line between runs.
-        let first_y = (props.transform * glyphs[0].transform()).as_coeffs()[5];
-        if let Some(prev_y) = self.last_run_y
-            && (first_y - prev_y).abs() > 2.0
-            && !self.out.is_empty()
-            && !self.out.ends_with(' ')
-        {
-            self.out.push(' ');
-        }
-        self.last_run_y = Some(first_y);
+        self.last_run = run;
+        // Letters of vertical text are below each other: only look at whether
+        // the next run is somewhere else.
+        let horizontal = matches!(glyph_run.writing_mode(), WritingMode::Horizontal);
 
-        for pg in glyphs {
+        for (i, pg) in glyphs.iter().enumerate() {
             if self.out.len() >= MAX_PAGE_TEXT_BYTES {
                 self.truncated = true;
                 return;
             }
-            if let Some(bf) = pg.as_unicode() {
-                match bf {
-                    BfString::Char(c) => {
-                        if !c.is_control() || c == ' ' || c == '\t' || c == '\n' {
-                            self.out.push(if c == '\t' || c == '\n' { ' ' } else { c });
-                        }
-                    }
-                    BfString::String(s) => {
-                        for c in s.chars() {
-                            if !c.is_control() || c == ' ' || c == '\t' || c == '\n' {
-                                self.out.push(if c == '\t' || c == '\n' { ' ' } else { c });
-                            }
-                        }
-                    }
-                }
+            let place = props.transform * pg.transform();
+            let origin = place * Point::ZERO;
+            if (horizontal || i == 0) && self.last.is_some_and(|last| last.is_apart_from(origin)) {
+                self.push(' ');
             }
+            match pg.as_unicode() {
+                Some(BfString::Char(c)) => self.push(c),
+                Some(BfString::String(s)) => s.chars().for_each(|c| self.push(c)),
+                None => {}
+            }
+            let width = match &**pg {
+                Glyph::Outline(glyph) => glyph.advance_width(),
+                Glyph::Type3(glyph) => glyph.advance_width(),
+            };
+            self.last = Some(TextEnd {
+                at: place * Point::new(f64::from(width.unwrap_or(0.0)), 0.0),
+                em: place * Point::new(UNITS_PER_EM, 0.0) - origin,
+            });
         }
     }
 }
@@ -641,16 +706,20 @@ impl AppService {
             ));
         }
         check_pdf_size(size)?;
-        session.pdf_opening.run(|stopped| {
+        let opened = session.pdf_opening.run(|stopped| {
             Self::make_room_for_pdf(&session, size)?;
             let raw = read_whole_pdf(&session, &id, size, PDF_READ_CHUNK_BYTES, stopped)?;
             Self::open_pdf_bytes(&session, id, raw, password, stopped)
-        })
+        });
+        locked_or(&session, opened)
     }
 
     /// Closes the PDF that is open, so that switching between large PDFs never
     /// holds two in memory, and checks that there is enough for the next one.
     fn make_room_for_pdf(session: &Session, size: u64) -> Result<(), AppError> {
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
         let prev = crate::guard(&session.active_pdf).take();
         if let Some(prev) = prev {
             prev.cancel_and_drain();
@@ -685,11 +754,12 @@ impl AppService {
         check_pdf_size(size)?;
         let entry_id = disc.entry_id;
         drop(disc);
-        session.pdf_opening.run(|stopped| {
+        let opened = session.pdf_opening.run(|stopped| {
             Self::make_room_for_pdf(&session, size)?;
             let raw = self.read_disc_member_until(disc_token, index, max_pdf_bytes(), stopped)?;
             Self::open_pdf_bytes(&session, entry_id, raw, password, stopped)
-        })
+        });
+        locked_or(&session, opened)
     }
 
     /// The shared tail of [`AppService::open_pdf`] and
@@ -792,6 +862,7 @@ impl AppService {
             cancel: Arc::new(AtomicBool::new(false)),
             in_flight: Mutex::new(0),
             in_flight_done: Condvar::new(),
+            searches: AtomicU64::new(0),
         });
 
         let prev = {
@@ -929,13 +1000,19 @@ impl AppService {
                 "Search query is too long.",
             ));
         }
-        let needle = trimmed.to_lowercase();
+        // The text of a page has one space where there are several.
+        let words: Vec<_> = trimmed.split_whitespace().collect();
+        let needle = words.join(" ").to_lowercase();
+        let turn = active.searches.fetch_add(1, Ordering::SeqCst) + 1;
         let mut hits = Vec::new();
         let interp_settings = InterpreterSettings::default();
 
         for (idx, page) in active.pdf.pages().iter().enumerate() {
             if session.closed.load(Ordering::SeqCst) || active.cancel.load(Ordering::SeqCst) {
                 return Err(AppError::locked());
+            }
+            if active.searches.load(Ordering::SeqCst) != turn {
+                return Err(AppError::kind(Problem::Cancelled));
             }
             if hits.len() >= MAX_SEARCH_HITS {
                 break;
@@ -971,7 +1048,9 @@ impl AppService {
             if count > 0
                 && let Some(pos) = lowered.find(&needle)
             {
-                let snippet = build_snippet(&lowered, pos, needle.len());
+                let start = crate::text::unlowered_index(&text, pos);
+                let end = crate::text::unlowered_index(&text, pos + needle.len());
+                let snippet = build_snippet(&text, start, end - start);
                 hits.push(PdfSearchHit {
                     page_index: idx as u32,
                     match_count: count.min(u32::MAX as usize) as u32,
@@ -1272,7 +1351,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].page_index, 1);
         assert_eq!(hits[0].match_count, 1);
-        assert!(hits[0].snippet.contains("quantum"));
+        assert!(hits[0].snippet.contains("Quantum"));
 
         // Page-1 thumbnail generation produces valid JPEG within 256x256
         let thumb = make_pdf_thumbnail(&pdf_bytes).unwrap();
@@ -1767,5 +1846,133 @@ mod tests {
         drop(active2);
         svc.close_pdf(Some(&token2));
         assert!(weak2.upgrade().is_none());
+    }
+
+    /// A PDF of one page with this content, and this picture as `Im1`.
+    fn pdf_with(content: &[u8], picture: Option<Stream>) -> Vec<u8> {
+        let mut doc = Document::load_mem(&make_sample_pdf(&["x"], [0, 0, 612, 792])).unwrap();
+        let page = *doc.get_pages().get(&1).unwrap();
+        if let Some(picture) = picture {
+            let id = doc.add_object(picture);
+            doc.add_xobject(page, b"Im1".to_vec(), id).unwrap();
+        }
+        doc.change_page_content(page, content.to_vec()).unwrap();
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        buf
+    }
+
+    fn search(svc: &AppService, token: &str, query: &str) -> Vec<PdfSearchHit> {
+        svc.search_pdf(token, query).unwrap()
+    }
+
+    #[test]
+    fn words_are_found_whatever_is_between_them() {
+        let (_dir, svc) = setup_service();
+        let content = b"BT /F1 24 Tf 72 700 Td \
+            [(An) 20 (nual) -300 (Re) -40 (port)] TJ \
+            200 0 Td (Total) Tj 0 -30 Td (Income) Tj \
+            0 -30 Td [(two  ) -500 (spaces)] TJ ET \
+            BT /F1 24 Tf 2 Tr 72 500 Td (Outlined) Tj ET";
+        let pdf = add(&svc, "a.pdf", &pdf_with(content, None));
+        let token = svc.open_pdf(&pdf, None).unwrap().doc_token.unwrap();
+        for query in [
+            "annual report",
+            "Annual  Report",
+            "report total income",
+            "income two spaces",
+        ] {
+            let hits = search(&svc, &token, query);
+            assert_eq!(hits.len(), 1, "{query}");
+            assert!(hits[0].snippet.contains("Annual Report Total"), "{hits:?}");
+        }
+        assert!(search(&svc, &token, "annualreport").is_empty());
+        assert!(search(&svc, &token, "an nual").is_empty());
+        // Filled and outlined is one word, not two.
+        assert_eq!(search(&svc, &token, "outlined")[0].match_count, 1);
+    }
+
+    #[test]
+    fn lock_stops_a_pdf_that_is_being_opened_or_waits_for_it() {
+        let (_dir, svc) = setup_service();
+        let session = svc.current_session().unwrap();
+        while_opening(&session.pdf_opening, |_| svc.lock());
+        let size = 1024 * 1024;
+        let err = AppService::make_room_for_pdf(&session, size).unwrap_err();
+        assert_eq!(err.code, "vault-locked");
+        let err = locked_or(&session, Err::<(), _>(AppError::kind(Problem::Cancelled)));
+        assert_eq!(err.unwrap_err().code, "vault-locked");
+    }
+
+    /// `len` zeros, packed twice.
+    fn packed_twice(len: u64) -> Vec<u8> {
+        fn deflated(data: &mut dyn std::io::Read) -> Vec<u8> {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("x", options).unwrap();
+            std::io::copy(data, &mut zip).unwrap();
+            zip.flush().unwrap();
+            let mut zip = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
+            let mut raw = Vec::new();
+            std::io::copy(&mut zip.by_index_raw(0).unwrap(), &mut raw).unwrap();
+            raw
+        }
+        let once = deflated(&mut std::io::Read::take(std::io::repeat(0), len));
+        deflated(&mut once.as_slice())
+    }
+
+    #[test]
+    fn a_small_pdf_cannot_take_much_memory() {
+        use hayro::hayro_syntax::object::Object as Parsed;
+        use hayro::hayro_syntax::object::stream::ImageDecodeParams;
+
+        let flate = || Object::Name(b"FlateDecode".to_vec());
+        let picture = |len: u64, side: i64| {
+            let dict = Dictionary::from_iter(vec![
+                ("Type", Object::Name(b"XObject".to_vec())),
+                ("Subtype", Object::Name(b"Image".to_vec())),
+                ("Width", Object::Integer(side)),
+                ("Height", Object::Integer(side)),
+                ("BitsPerComponent", Object::Integer(8)),
+                ("ColorSpace", Object::Name(b"DeviceGray".to_vec())),
+                ("Filter", Object::Array(vec![flate(), flate()])),
+            ]);
+            pdf_with(
+                b"q 600 0 0 700 0 0 cm /Im1 Do Q",
+                Some(Stream::new(dict, packed_twice(len))),
+            )
+        };
+        let unpacked = |bytes: &[u8], side: u32| {
+            let pdf = Pdf::new(PdfData::from(Arc::new(bytes.to_vec()))).unwrap();
+            let params = ImageDecodeParams {
+                width: side,
+                height: side,
+                ..ImageDecodeParams::default()
+            };
+            let lengths: Vec<_> = (pdf.objects().into_iter())
+                .filter_map(|object| match object {
+                    Parsed::Stream(stream) if stream.filters().len() == 2 => {
+                        Some(stream.decoded_image(&params).ok().map(|d| d.data.len()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lengths.len(), 1);
+            lengths[0]
+        };
+
+        // An ordinary picture is as it was.
+        assert_eq!(unpacked(&picture(1_000_000, 1000), 1000), Some(1_000_000));
+        // Too much data, whatever size the picture says it has.
+        let bomb = picture(300 << 20, 1000);
+        assert!(bomb.len() < 10_000, "{}", bomb.len());
+        assert_eq!(unpacked(&bomb, 1000), Some(0));
+        assert!(make_pdf_thumbnail(&bomb).is_ok());
+        // Little data, but a picture of 400 million pixels.
+        let huge = picture(1000, 20_000);
+        assert_eq!(unpacked(&huge, 20_000), None);
+        assert!(make_pdf_thumbnail(&huge).is_ok());
     }
 }

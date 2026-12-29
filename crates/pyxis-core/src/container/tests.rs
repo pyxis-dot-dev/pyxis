@@ -1602,6 +1602,54 @@ fn v3_blob_with_extras(
 }
 
 #[test]
+fn files_of_several_batches_come_back_and_leave_nothing_in_the_padding() {
+    let room = data_room(PAGE);
+    let batch = batch_pages(PAGE);
+    for alg in algs() {
+        let scratch = Scratch::new();
+        let (_header, _key, lock, mut c) = create_at(&scratch.vault(), alg, 256);
+        for pages in [1, 2, batch, batch + 1, 2 * batch + 3] {
+            // The last page is nearly empty.
+            let mut data = vec![0u8; (pages - 1) * room + 5];
+            OsRng.fill_bytes(&mut data);
+            c.written_r.clear();
+            let id = c.add(&lock, &format!("{pages}.bin"), &data).unwrap();
+            assert_unique_randoms(&c.written_r);
+
+            let mut exported = Vec::new();
+            assert_eq!(c.export(&id, &mut exported).unwrap(), data.len() as u64);
+            assert_eq!(exported, data);
+            let entry = c.index.entries.iter().find(|e| e.id == id).unwrap();
+            let numbers: HashSet<_> = entry.pages.iter().map(|p| p.index).collect();
+            assert_eq!(numbers.len(), pages);
+            let last = entry.pages.last().unwrap();
+            let envelope = c.disk.read_page(PAGE, last, Ahead::NOTHING).unwrap();
+            let (loc, instance) = (last.index, &last.instance);
+            let plain = open_page(&c.key, &c.params, KIND_DATA, loc, instance, &envelope);
+            let plain = plain.unwrap();
+            assert!(plain[DATA_PAGE_HEAD_LEN + 5..].iter().all(|&b| b == 0));
+        }
+    }
+}
+
+#[test]
+fn export_stops_at_a_damaged_page_of_a_batch() {
+    let scratch = Scratch::new();
+    let dir = scratch.vault();
+    let (_header, _key, lock, mut c) = create_at(&dir, Algorithm::DEFAULT, PAGES * 4);
+    let data = vec![7u8; 6 * data_room(PAGE)];
+    let id = c.add(&lock, "a.bin", &data).unwrap();
+    let entry = c.index.entries.iter().find(|e| e.id == id).unwrap();
+    let offset = data_offset(PAGE, entry.pages[3].index);
+    patch(&pxc(&dir), offset + 40, |b| b[0] ^= 1);
+
+    let mut exported = Vec::new();
+    let err = expect_err(c.export(&id, &mut exported));
+    assert!(matches!(err, ContainerError::Damaged(_)), "{err}");
+    assert_eq!(exported, data[..3 * data_room(PAGE)]);
+}
+
+#[test]
 fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     let scratch = Scratch::new();
     let dir = scratch.vault();
@@ -1616,7 +1664,7 @@ fn index_v3_skips_unknown_fields_and_refuses_unknown_critical_ones() {
     let mut ours = c.index.moved(&c.params, c.index.entries.clone()).unwrap();
     ours.stamps_section = None;
     let ours = encode_index(&params, generation, &ours).unwrap();
-    assert_eq!(ours, v3_blob_with_extras(&c, None, None));
+    assert_eq!(*ours, v3_blob_with_extras(&c, None, None));
 
     // Unknown optional fields and sections (from a newer Pyxis) are skipped.
     let blob = v3_blob_with_extras(&c, Some((0x0042, b"future")), Some((0x0077, b"x")));

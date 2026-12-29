@@ -1,5 +1,5 @@
 use super::s3::{EMPTY_PAYLOAD_SHA256, parse_list_objects_v2_xml, sigv4_sign_request};
-use super::sftp::{HostKeyVerdict, evaluate_host_key, validate_sftp_path};
+use super::sftp::{HostKeyVerdict, as_private_key, evaluate_host_key, validate_sftp_path};
 use super::util::validate_https_endpoint;
 use super::webdav::parse_propfind_xml;
 use super::*;
@@ -1508,4 +1508,26 @@ fn pinned_profiles_come_first_and_keep_their_login() {
         .direct_remote_set_pinned(&"f".repeat(32), true)
         .unwrap_err();
     assert_eq!(e.code, "not-found");
+}
+
+#[test]
+fn a_key_passphrase_keeps_its_spaces() {
+    let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc";
+    let secret = format!("\n {pem}\n\0 two words ");
+    assert_eq!(as_private_key(&secret), Some((pem, Some(" two words "))));
+    assert_eq!(as_private_key(&format!("{pem}\n")), Some((pem, None)));
+    assert_eq!(as_private_key(" a password "), None);
+}
+
+#[test]
+fn a_login_that_did_not_work_is_not_kept() {
+    let app_dir = TempDir::new().unwrap();
+    let svc = make_service(app_dir.path(), None);
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let host = format!("http://127.0.0.1:{}", closed.unwrap().port());
+    let mut draft = profile(DirectProtocol::WebDav, &host);
+    draft.credential_mode = DirectCredentialMode::AskEveryTime;
+    let saved = svc.direct_remote_save(draft, None).unwrap();
+    assert!(svc.direct_remote_select(&saved.id, secret(SECRET)).is_err());
+    assert!(!svc.remote.has_direct_secrets());
 }
