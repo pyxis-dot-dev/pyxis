@@ -303,6 +303,15 @@ jobs:
         working-directory: app
         run: flutter build windows --debug
 
+      - name: The Visual C++ runtime is next to the app
+        run: |
+          for f in msvcp140.dll vcruntime140.dll vcruntime140_1.dll; do
+            if [ ! -f "app/build/windows/x64/runner/Debug/$f" ]; then
+              echo "::error::$f is missing. The app would not start on a PC without it."
+              exit 1
+            fi
+          done
+
   android:
     name: Android Rust FFI check
     needs: changes

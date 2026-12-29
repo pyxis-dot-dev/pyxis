@@ -67,7 +67,10 @@ jobs:
   linux:
     name: Linux AppImage
     needs: verify
-    runs-on: ubuntu-latest
+    # Not `ubuntu-latest`: the AppImage does not start on a system with an
+    # older glibc than the one it was built with. 24.04 has 2.39, and is the
+    # oldest one with libmpv.so.2.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:
       run:
@@ -97,7 +100,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          shared-key: release-linux
+          shared-key: release-linux-24.04
 
       - name: Set up Flutter (stable)
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc  # v2.24.0
@@ -124,7 +127,7 @@ jobs:
         run: |
           set -euo pipefail
           APPIMAGE_RUNTIME="$RUNNER_TEMP/runtime-x86_64" \
-            scripts/build-appimage.sh --skip-flutter-build \
+            scripts/build-appimage.sh --skip-flutter-build --max-glibc 2.39 \
             --out "dist/pyxis-$TAG-linux-x86_64.AppImage"
 
       - name: Upload
@@ -188,7 +191,10 @@ jobs:
           $name = "pyxis-$env:TAG-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
           Copy-Item -Recurse -Path "app/build/windows/x64/runner/Release/*" -Destination "dist/$name"
-          foreach ($f in 'pyxis.exe', 'pyxis_ffi.dll', 'libmpv-2.dll', 'data/app.so') {
+          # The last three are the Visual C++ runtime (app/windows/CMakeLists.txt),
+          # which is not part of Windows.
+          foreach ($f in 'pyxis.exe', 'pyxis_ffi.dll', 'libmpv-2.dll', 'data/app.so',
+              'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
             if (-not (Test-Path "dist/$name/$f")) { throw "bundle is missing $f" }
           }
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
