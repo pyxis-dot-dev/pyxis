@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -209,5 +210,103 @@ void main() {
         expect(find.text('1 / 2'), findsOneWidget);
       },
     );
+
+    FfiEntryInfo pdfNamed(String name) => FfiEntryInfo(
+      id: name.padRight(32, '0'),
+      name: '$name.pdf',
+      size: BigInt.from(400 * 1024 * 1024),
+      kind: 'pdf',
+      tags: const [],
+    );
+
+    Widget viewerOf(PyxisAppController app, FfiEntryInfo entry) =>
+        PdfViewerScreen(key: ValueKey(entry.id), app: app, entry: entry);
+
+    testWidgets('leaving while a PDF is still opening stops it', (
+      tester,
+    ) async {
+      final opening = Completer<void>();
+      final backend = FakePyxisBackend()..fakePdfOpening = opening;
+      final app = await unlockWith(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: viewerOf(app, pdfNamed('a')),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Decrypting PDF in memory…'), findsOneWidget);
+      expect(backend.closedPdfTokens, isEmpty);
+
+      await tester.pumpWidget(const SizedBox());
+      expect(backend.closedPdfTokens, [null]);
+
+      // If it opened all the same, it is closed by its token.
+      opening.complete();
+      await tester.pumpAndSettle();
+      expect(backend.closedPdfTokens, [null, startsWith('fake-pdf-tok-a')]);
+    });
+
+    testWidgets('a viewer that goes away late does not stop the next one', (
+      tester,
+    ) async {
+      final opening = Completer<void>();
+      final backend = FakePyxisBackend()..fakePdfOpening = opening;
+      final app = await unlockWith(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+      Widget screen(List<String> names) => MaterialApp(
+        theme: buildPyxisTheme(),
+        home: Stack(
+          children: [for (final n in names) viewerOf(app, pdfNamed(n))],
+        ),
+      );
+
+      await tester.pumpWidget(screen(['a']));
+      await tester.pumpWidget(screen(['a', 'b']));
+      await tester.pumpWidget(screen(['b']));
+      expect(backend.closedPdfTokens, isEmpty);
+
+      opening.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('b.pdf'), findsOneWidget);
+      expect(find.text('1 / 2'), findsOneWidget);
+    });
+
+    testWidgets('says so when a PDF was closed because memory ran out', (
+      tester,
+    ) async {
+      const message = 'This PDF was closed because memory ran out.';
+      final backend = FakePyxisBackend()
+        ..fakePdfRenderError = const FfiError(
+          code: 'not-enough-memory',
+          message: message,
+          hint: '',
+          detail: '',
+        );
+      final app = await unlockWith(backend);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: viewerOf(app, pdfNamed('a')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(message), findsOneWidget);
+      expect(find.text('Back to vault'), findsOneWidget);
+      expect(find.byType(PageView), findsNothing);
+    });
   });
 }

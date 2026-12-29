@@ -1514,6 +1514,12 @@ class FakePyxisBackend implements PyxisBackend {
   int fakePdfPageCount = 2;
   List<FfiPdfSearchHit> fakePdfSearchHits = const [];
   final List<String?> closedPdfTokens = [];
+
+  /// Opening a PDF takes until this completes.
+  Completer<void>? fakePdfOpening;
+
+  /// What rendering a page of a PDF fails with.
+  FfiError? fakePdfRenderError;
   int pdfRenderCount = 0;
 
   @override
@@ -1814,6 +1820,7 @@ class FakePyxisBackend implements PyxisBackend {
     required String entryId,
     String? password,
   }) async {
+    await fakePdfOpening?.future;
     if (fakePdfPassword != null) {
       if (password == null || password.isEmpty) {
         return const FfiPdfOpenResult(
@@ -1852,6 +1859,8 @@ class FakePyxisBackend implements PyxisBackend {
     required int targetWidthPx,
   }) async {
     pdfRenderCount++;
+    final error = fakePdfRenderError;
+    if (error != null) throw error;
     final png = Uint8List.fromList(const [
       0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
       0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,

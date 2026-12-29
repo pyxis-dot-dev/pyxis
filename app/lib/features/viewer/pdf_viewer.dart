@@ -139,6 +139,10 @@ class PdfViewerScreen extends StatefulWidget {
 }
 
 class _PdfViewerScreenState extends State<PdfViewerScreen> {
+  /// The viewer that asked Rust for a PDF last. A viewer goes away only when
+  /// its closing animation ends, and the next one may be opening by then.
+  static _PdfViewerScreenState? _newest;
+
   final PdfPageByteCache _cache = PdfPageByteCache();
   final Map<String, Future<Uint8List?>> _inflight = {};
   final TextEditingController _passCtrl = TextEditingController();
@@ -185,9 +189,12 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     _doc = null;
     _inflight.clear();
     _cache.clear();
-    if (tok != null) {
+    final isOpening = _loading || _passwordSubmitting;
+    if (tok != null || (isOpening && identical(_newest, this))) {
+      // Without a token this stops the PDF that is still being decrypted.
       unawaited(widget.app.backend.closePdf(docToken: tok).catchError((_) {}));
     }
+    if (identical(_newest, this)) _newest = null;
     _passCtrl.clear();
     _searchCtrl.clear();
     _passCtrl.dispose();
@@ -247,6 +254,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
 
   Future<void> _openDocument({String? password}) async {
     final hadPassword = password != null && password.isNotEmpty;
+    _newest = this;
     setState(() {
       if (hadPassword) {
         _passwordSubmitting = true;
@@ -293,6 +301,23 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     }
   }
 
+  /// Rust closes a large PDF when the device runs out of memory. Then no page
+  /// of it can be shown any more: say why, instead of an error on each page.
+  void _onPdfError(String token, Object error) {
+    final e = PyxisUiError.from(error);
+    if (e.code != 'not-enough-memory' ||
+        !mounted ||
+        _doc?.docToken != token) {
+      return;
+    }
+    _inflight.clear();
+    _cache.clear();
+    setState(() {
+      _doc = null;
+      _error = e.message;
+    });
+  }
+
   int _bucketWidthPx(double logicalWidth, double dpr) {
     final boost = _renderZoom >= 2.2 ? 2.5 : (_renderZoom >= 1.4 ? 1.75 : 1.0);
     final raw = (logicalWidth * dpr * boost).round();
@@ -328,6 +353,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         }
         _cache.put(key, media.bytes);
         return media.bytes;
+      } catch (e) {
+        _onPdfError(tok, e);
+        rethrow;
       } finally {
         _inflight.remove(key);
       }
@@ -425,6 +453,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         _searchExecuted = true;
         _searchError = PyxisUiError.from(e).message;
       });
+      _onPdfError(tok, e);
     }
   }
 

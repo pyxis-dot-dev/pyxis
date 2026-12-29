@@ -495,12 +495,15 @@ it can, but cannot guarantee it:
   zero C/C++ PDFium/JBIG2/JPEG2000 parsers). Raw decrypted PDF bytes never touch disk and never
   cross FFI into Dart: they live exclusively in a `Zeroizing<Vec<u8>>` inside the active unlocked
   `Session` (at most one open PDF at a time) and are dropped and zeroized immediately on viewer
-  close, opening another PDF, or Lock. Because rendering is strictly read-only CPU rasterization,
+  close, opening another PDF, or Lock. A PDF that is still being decrypted counts as well: opening
+  another one waits until it is gone, and viewer close or Lock stops it after at most 16 MiB. A PDF
+  over 64 MiB is also closed before a page or search if less than 128 MiB of RAM is free. Because rendering is strictly read-only CPU rasterization,
   embedded JavaScript (`/JS`, `/OpenAction`, `/AA`), XFA dynamic forms, external links (`/URI`,
   `/Launch`, `/GoToR`, `/SubmitForm`, Windows UNC/SMB paths), and network fetches are completely
-  inert. Untrusted PDFs are bounded by `%PDF-` header verification, size caps (512 MiB desktop /
-  64 MiB Android, plus a `2× size + 128 MiB` available-RAM check when `/proc/meminfo` is present,
-  and 100 MiB desktop / 64 MiB Android for background cover thumbnails), page count cap (5,000),
+  inert. Untrusted PDFs are bounded by `%PDF-` header verification, size caps (512 MiB on
+  desktops and Android phones / 64 MiB on Android TV, plus a `2× size + 128 MiB` available-RAM check
+  when `/proc/meminfo` is present, and 100 MiB desktop / 64 MiB Android for background cover
+  thumbnails), page count cap (5,000),
   per-page rasterization caps (4,096 px max edge and
   12M px max area), per-page text search extraction cap (256 KiB), and `catch_unwind` panic
   isolation. Password-protected PDFs (RC4, AES-128, AES-256 R5/R6) are decrypted strictly in

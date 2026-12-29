@@ -95,7 +95,7 @@ pyxis/
       text.rs           in-vault UTF-8 text & Markdown read/save (<= 16 MiB) and cancellable full-text note search
       video.rs          authenticated Range-read planning for video & audio streams
       avi.rs            pure-Rust RIFF/AVI header pre-validator (anti-polyglot / anti-DoS)
-      pdf.rs            pure-Rust hayro PDF viewer & search backend (zero JS/XFA/links; 512 MiB desktop / 64 MiB Android)
+      pdf.rs            pure-Rust hayro PDF viewer & search backend (zero JS/XFA/links; 512 MiB, 64 MiB on Android TV)
       archive/          pure-Rust .zip / .7z / .rar codecs, Zip-Slip/bomb guards, ArchiveScratch encrypted spillover
       disc/             read-only .iso browsing: sector source over VaultEntryReader, member open/read, extract into the vault
       vidthumb.rs       desktop video thumbnail capture via ffmpeg over loopback (optional ffprobe)
@@ -254,8 +254,8 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 - ✅ **Pure-Rust in-vault PDF viewer (`hayro`):** renders pages to PNG in Rust memory (`Zeroizing`
   buffer, raw PDF bytes never cross into Dart), Page-1 encrypted gallery thumbnails (up to 100 MiB
   desktop / 64 MiB Android), password-protected PDF support, dark-mode invert, in-vault text search,
-  **512 MiB** desktop cap (guarded by dynamic `2× size + 128 MiB` `MemAvailable` RAM headroom check)
-  / **64 MiB** Android cap, 5,000-page & pixel caps, zero JS/XFA/external links.
+  **512 MiB** cap on desktop and Android phones (guarded by dynamic `2× size + 128 MiB`
+  `MemAvailable` RAM headroom check) / **64 MiB** on Android TV, 5,000-page & pixel caps, zero JS/XFA/external links.
 - ✅ **Offline in-vault Text & Markdown editor + full-text search:** create (`+ → New text note…` /
   `Ctrl+N`) and edit UTF-8 `.txt`, `.md`, `.json`, `.yaml`, `.toml`, `.csv`, and code/config files up
   to **16 MiB** (NUL-byte/binary rejection). Edit / Split / Preview Markdown rendering (100% offline,
@@ -499,8 +499,9 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 - **Tag character restrictions.** Emoji joined with a zero-width joiner are refused in tags.
 - **Big vaults rewrite the logical index (`PXCI`)** on each commit inside `vault.pxc`.
 - **Size caps:** Images over 100 MiB aren't shown inline (export instead); very large dimensions
-  (> 20,000 px) get no thumbnail; PDFs are capped at **512 MiB** desktop (guarded by a dynamic
-  `2× size + 128 MiB` `MemAvailable` RAM headroom check) / **64 MiB** Android and 5,000 pages
+  (> 20,000 px) get no thumbnail; PDFs are capped at **512 MiB** on desktop and Android phones
+  (guarded by a dynamic `2× size + 128 MiB` `MemAvailable` RAM headroom check) / **64 MiB** on
+  Android TV and 5,000 pages
   (background Page-1 cover thumbnails are capped at 100 MiB desktop / 64 MiB Android); text/Markdown
   files are capped at **16 MiB**.
 - **Video & audio playback & loopback server:** Primary video and audio playback uses `media_kit`

@@ -405,16 +405,29 @@ impl AppService {
         token: &str,
         index: usize,
     ) -> Result<DiscMemberReader, AppError> {
+        self.open_disc_member_until(token, index, &Arc::new(AtomicBool::new(false)))
+    }
+
+    fn open_disc_member_until(
+        &self,
+        token: &str,
+        index: usize,
+        stopped: &Arc<AtomicBool>,
+    ) -> Result<DiscMemberReader, AppError> {
         let session = self.current_session().ok_or_else(AppError::locked)?;
         let disc = get_active_disc(&session, token)?;
         let entry = file_entry(&disc, index)?;
-        let src = disc_source(
-            &session,
-            &disc,
-            Arc::new(AtomicBool::new(false)),
+        let reader = VaultEntryReader::new(
+            Arc::clone(&session),
+            disc.entry_id,
+            disc.size,
+            Arc::clone(stopped),
             Arc::new(AtomicU64::new(0)),
-            None,
         );
+        let src = VaultSectorSource::new(match session.payload_per_page() {
+            Some(room) => reader.with_page_window(room as usize),
+            None => reader,
+        });
         MemberReader::new(src, entry).map_err(disc_error)
     }
 
@@ -427,7 +440,19 @@ impl AppService {
         index: usize,
         max_bytes: u64,
     ) -> Result<Zeroizing<Vec<u8>>, AppError> {
-        let mut reader = self.open_disc_member(token, index)?;
+        self.read_disc_member_until(token, index, max_bytes, &Arc::new(AtomicBool::new(false)))
+    }
+
+    /// [`read_disc_member`](Self::read_disc_member) that ends early, with an
+    /// error, when `stopped` is raised.
+    pub(crate) fn read_disc_member_until(
+        &self,
+        token: &str,
+        index: usize,
+        max_bytes: u64,
+        stopped: &Arc<AtomicBool>,
+    ) -> Result<Zeroizing<Vec<u8>>, AppError> {
+        let mut reader = self.open_disc_member_until(token, index, stopped)?;
         let size = reader.len();
         if size > max_bytes {
             return Err(AppError::with(
@@ -435,13 +460,9 @@ impl AppService {
                 "This file is too large to open in memory.",
             ));
         }
-        let len = usize::try_from(size).map_err(|_| {
-            AppError::with(
-                Problem::InvalidInput,
-                "This file is too large to open in memory.",
-            )
-        })?;
-        let mut out = Zeroizing::new(vec![0u8; len]);
+        let mut out = crate::pdf::whole_file_buffer(size)?;
+        // The room for it is there, so its length fits a `usize`.
+        out.resize(size as usize, 0);
         reader.read_exact(&mut out).map_err(|e| io_error(&e))?;
         Ok(out)
     }

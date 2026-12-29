@@ -123,6 +123,8 @@ pub struct Session {
     pub image_thumb_persist_scheduled: AtomicBool,
     /// Currently open in-memory PDF viewing session (dropped & zeroized on Lock).
     pub(crate) active_pdf: Mutex<Option<Arc<pdf::ActivePdfSession>>>,
+    /// The PDF that is still being decrypted for the viewer.
+    pub(crate) pdf_opening: pdf::PdfOpening,
     /// The disc image (`.iso`) open in the disc browser. Dropped, and its
     /// names wiped, on Lock.
     pub(crate) active_disc: Mutex<Option<Arc<disc::ActiveDisc>>>,
@@ -176,6 +178,7 @@ impl Session {
             pending_image_thumbs: Mutex::new(HashMap::new()),
             image_thumb_persist_scheduled: AtomicBool::new(false),
             active_pdf: Mutex::new(None),
+            pdf_opening: pdf::PdfOpening::default(),
             active_disc: Mutex::new(None),
             keyfile_digest: Mutex::new(keyfile_digest),
             events: Mutex::new(None),
