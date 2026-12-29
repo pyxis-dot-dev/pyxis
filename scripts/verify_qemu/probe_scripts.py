@@ -310,6 +310,10 @@ kv("gate_tools", ",".join(n for n in ("bash", "python3")
                           if os.access("/run/pxv-gate/" + n, os.X_OK)) or "none")
 # H6: what the UI may execute, tried as pyxis inside the UI's mount namespace.
 ui = run("systemctl", "show", "-p", "MainPID", "--value", "pyxis-ui.service").stdout.strip()
+# A file every other service can see in /dev/shm: the UI has one of its own.
+with open("/dev/shm/pxv-host", "w") as f:
+    f.write("host")
+os.chmod("/dev/shm/pxv-host", 0o644)
 r6, w6 = os.pipe()
 pid = os.fork()
 if pid == 0:
@@ -321,6 +325,7 @@ if pid == 0:
         os.setgroups([pw.pw_gid])
         os.setgid(pw.pw_gid)
         os.setuid(pw.pw_uid)
+        out.append("shm=" + ("shared" if os.path.exists("/dev/shm/pxv-host") else "private"))
         data = open("/usr/bin/true", "rb").read()
         dropped = ("/dev/shm/pxv-h6", "/run/pyxis-ui/pxv-h6", "/run/pyxis/scratch/pxv-h6",
                    "/tmp/pxv-h6", "/var/tmp/pxv-h6")

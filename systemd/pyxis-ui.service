@@ -118,14 +118,22 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 # creates /run/pyxis/vaults before this unit starts (its RuntimeDirectory=).
 ReadWritePaths=/run/pyxis/scratch /run/pyxis/vaults
 
+# A /dev/shm of its own: shared memory can hold drawn frames and decrypted
+# bytes, so no other service sees it, and it is gone when the UI stops.
+# PrivateIPC= does the same for SysV shared memory and message queues.
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,noexec,size=50%%
+
 # H6: nothing is executable except cage, the app and shared libraries
 # (/usr/lib also holds the dynamic loader, Mesa drivers and glycin's image
 # loaders). The writable paths (/dev/shm, /run/pyxis-ui, scratch, vaults)
 # and every other binary in the image (bash, python, coreutils) are noexec
 # for the UI, so a compromised app cannot run a dropped or shipped program.
 # `/` alone reached neither /dev/shm nor the RuntimeDirectory, and `/dev`
-# did not reach /dev/shm (gate H6), so every writable mount is named.
-NoExecPaths=/ /dev /dev/shm /run /tmp /var/tmp /run/pyxis-ui
+# did not reach /dev/shm (gate H6), so every writable mount is named. The one
+# exception is /dev/shm: systemd silently drops the TemporaryFileSystem= above
+# when NoExecPaths= names the same path, so that mount carries noexec itself.
+NoExecPaths=/ /dev /run /tmp /var/tmp /run/pyxis-ui
 ExecPaths=/usr/bin/cage /opt/pyxis /usr/lib
 
 # B7: no capabilities at all (an empty assignment is the empty set). `pyxis`

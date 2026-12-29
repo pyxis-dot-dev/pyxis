@@ -362,6 +362,12 @@ def eval_hardening(report: Report, kv: dict[str, str], running: list[str]) -> No
                and any(ex.get(p) == "denied" for p in dropped),
                ", ".join(f"{p}: {ex.get(p, '?')}" for p in dropped)
                + (f"; {kv.get('ui_exec')}" if "setup" in ex else ""))
+    # The UI must still be able to write there (cage and Mesa share memory),
+    # so "nowrite" is a failure too.
+    report.add(group, "the UI has a /dev/shm of its own, writable and noexec", "H6",
+               ex.get("shm") == "private" and ex.get("/dev/shm/pxv-h6") == "denied",
+               f"/dev/shm: {ex.get('shm', '?')}, "
+               f"a program in it: {ex.get('/dev/shm/pxv-h6', '?')}")
 
     sbx = dict(e.split("=", 1) for e in kv.get("ui_sandbox", "").split(",") if "=" in e)
     ctl = dict(e.split("=", 1) for e in kv.get("ui_sandbox_control", "").split(",")
