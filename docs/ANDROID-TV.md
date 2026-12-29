@@ -332,7 +332,7 @@ PackSource::read(page, ahead)
               up to a fetch window (2 MiB default, 4 MiB on sequential video streak)
             • Issue ONE coalesced range read (HTTP Range or pipelined SFTP READ)
             • Store fetched ciphertext pages in RAM ring + async write to PageCache
-            • Trigger background prefetch for the next 4–8 MiB ahead in `ahead`
+            • (Not built: fetching the next 4–8 MiB in the background)
             • Respect `with_cancel` (from Lock / seek / mpv `cancel_fn`) immediately
 ```
 
@@ -460,7 +460,8 @@ themes work great on TVs).
    and zoom/rotate.
 6. **Audio Player:** Full-screen "Now playing" layout with track list, seek bar, and media keys.
 7. **TV Settings:** Cache size cap (`Off` / `256 MiB` / `512 MiB` / `1 GiB`) + *Delete cached
-   ciphertext* (`clearRemoteCache`), idle auto-lock timeout, credential mode per saved profile, and
+   ciphertext* (`clearRemoteCache`), idle auto-lock timeout and whether it also locks while something
+   plays, credential mode per saved profile, and
    appearance/theme.
 
 ---

@@ -270,9 +270,10 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   skipping, entry-count/depth/size/ratio/decoder-memory caps, and post-commit cleanup.
 - ✅ **Read-only disc images (`.iso`) in the vault:** own ISO 9660 + Joliet + Rock Ridge reader
   (`crates/pyxis-disc`), a disc browser with volume details, folder navigation and sizes, in-RAM
-  previews of pictures, text and PDFs, and extraction of the whole disc or a selection into the
-  vault. Entry/depth/metadata/claimed-size caps, Law 11 name sanitizing and the Law 14 fuzz law
-  cover the parser. Still to come: playing video/audio straight from a disc, UDF and DVD-Video.
+  previews of pictures, text and PDFs, videos played straight from the disc, DVD-Video by title, and
+  extraction of the whole disc or a selection into the vault. Entry/depth/metadata/claimed-size caps,
+  Law 11 name sanitizing and the Law 14 fuzz law cover the parser. Still to come: playing audio
+  straight from a disc, and UDF.
 - ✅ **File manager & tags:** new folder, rename, move, copy, delete with affected-item summary,
   conflict resolution (replace / keep both / skip), toast / `Ctrl+Z` Undo for the last instant
   move/rename, safe export, and vault-wide tag add/remove/rename/delete.
@@ -372,6 +373,8 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 - ⬜ **Fix in-vault audio playback protocol error:** Playing audio files currently fails with
   *"the protocol is either unsupported, or was disabled at compile time"* (check `pyxis://`
   `mpv_stream_cb_add_ro` protocol registration / `audio_controller.dart` `libmpv` player attach).
+  Probably fixed since tracks load without a temporary playlist file (`f989b10`). Play one on each
+  platform, then remove this entry.
 - ⬜ **Keyfile 2FA optional Rekey checkbox:** Add an **"Also replace master key (Rekey)"** checkbox
   with a short explainer on the Settings **Keyfile Second Factor (2FA)** card (matching **Change
   password**), so users replacing or adding a keyfile on a vault with older `vault.pxh` backups can

@@ -50,7 +50,7 @@ The menu of a vault (⋮, the right mouse button, or a long press) has:
 
 - **Pin to the top**, and **Rename…**, which only changes the name on the list, not the folder's.
 - **Find it…**, if a vault is no longer where it was. If it is on a drive, connect that first.
-- **Move…** to another folder, and **Copy path**.
+- **Move…** to another folder, and **Copy path** (cleared from the clipboard after 30 seconds).
 - **Remove from the list…**: the vault itself stays where it is.
 - **Delete vault…**: deletes the vault for good, from this device and, if a sync app keeps its folder,
   from your others. You have to type the name of its folder. Pyxis has no copy.
@@ -82,6 +82,10 @@ When creating a vault (**New vault…** or `pyxis create <dir>`):
    defaults to **64** reserved **1 MiB** data pages (64 MiB of data space; ~**66 MiB** on disk
    including two 1 MiB superblock pages). Unused pages are filled with real dummy ciphertext so
    directory listings reveal only reserved capacity, not file count or individual sizes.
+   **For many small files** (off by default) makes the pages 256 KiB instead of 1 MiB. Every file and
+   every preview takes up at least one page, so a vault of notes, icons or small photos then needs up
+   to four times less space. Such a vault can grow to 256 GiB instead of 1 TiB. On the command line,
+   it is `--page-size 262144 --pages 256`. You can't change it later.
 5. **For a synced folder** (off by default): tick it if Syncthing, Dropbox or the like will keep the
    vault in sync. It then needs no reserved capacity. See
    [Vaults for a synced folder](#vaults-for-a-synced-folder).
@@ -98,11 +102,11 @@ management **without writing plaintext to disk**:
 
 | Category | Extensions | In-Vault Capabilities & Limits |
 | :--- | :--- | :--- |
-| **Images** | `.jpg`, `.jpeg`, `.jfif`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif` | In-memory viewer (zoom, pan, rotate, info, slideshow); bounded 48 MiB RAM thumbnail LRU + encrypted thumbnails persisted in `vault.pxc`; on-demand pure-Rust **EXIF/GPS/XMP metadata scrubber** (JPEG, PNG, WebP) from Photo Details or desktop right-click menu. Max **100 MiB** inline, **20,000 px** for thumbnails. `.svg` (active script risk) and `.heic` are not rendered inline. |
+| **Images** | `.jpg`, `.jpeg`, `.jfif`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif` | In-memory viewer (zoom, pan, rotate, info, slideshow); bounded 48 MiB RAM thumbnail LRU + encrypted thumbnails persisted in `vault.pxc`; on-demand pure-Rust **metadata scrubber** (JPEG, PNG, WebP) from Photo Details or desktop right-click menu. Max **100 MiB** inline, **20,000 px** for thumbnails. `.svg` (active script risk) and `.heic` are not rendered inline. |
 | **Videos** | `.mp4`, `.m4v`, `.webm`, `.mov`, `.mkv`, `.avi`, `.ogv`, `.vob`, `.vro`, `.mpg`, `.mpeg`, `.m2v`, `.m2ts`, `.mts` | Direct in-memory streaming via `libmpv` (`mpv_stream_cb_add_ro` / `pyxis://`, zero temp files, zero sockets). `.avi` undergoes pure-Rust RIFF/AVI header pre-validation and demuxer pinning. `.ts` files open as text (TypeScript), not as video. Thumbnails via desktop `ffmpeg` (optional) or in-player frame capture. |
 | **Audio** | `.mp3`, `.flac`, `.ogg`, `.opus`, `.wav`, `.m4a`, `.aac`, `.wma` | Direct in-memory streaming via `libmpv` (`pyxis://`, zero temp files, zero sockets). Persistent docked mini-player bar in the browser + expandable **Now Playing** sheet (folder queue, shuffle, repeat off/all/one, `0.75×`–`2×` playback speed). Auto-pauses when opening a video and stops immediately on Lock. |
-| **PDFs** | `.pdf` | Pure-Rust offline renderer (`hayro`, zero JS/XFA/external links, zero clipboard writes), encrypted Page-1 cover thumbnails (up to **100 MiB** desktop / **64 MiB** Android), password prompt, dark-mode invert, and in-vault text search. Viewer capped at **512 MiB** on computers and Android phones / **64 MiB** on Android TV (subject to free RAM: twice the PDF's size plus 128 MiB) and **5,000 pages**. |
-| **Text & Markdown** | `.txt`, `.md`, `.json`, `.yaml`, `.toml`, `.csv`, code/config files | Built-in offline UTF-8 text & Markdown editor (`+ → New text note…`, `Ctrl+N`, or click any text file): live Edit / Split / Preview Markdown rendering, Find & Replace (`Ctrl+F` / `Ctrl+H`), prose/monospace & word-wrap toggles, undo/redo, live word/line/cursor stats, atomic encrypted save (`Ctrl+S`), unsaved-changes prompt, full-text search via `Ctrl+K`, and instant RAM wipe on Lock. Capped at **16 MiB**. |
+| **PDFs** | `.pdf` | Pure-Rust offline renderer (`hayro`, zero JS/XFA/external links, zero clipboard writes), encrypted Page-1 cover thumbnails (up to **100 MiB** desktop / **64 MiB** Android), password prompt, dark-mode invert, and in-vault text search. Viewer capped at **512 MiB** on computers and Android phones / **64 MiB** on Android TV (subject to free RAM: twice the PDF's size plus 128 MiB) and **5,000 pages**. Pictures over **144 million pixels** in a PDF (72 million on Android) are left out. |
+| **Text & Markdown** | `.txt`, `.md`, `.json`, `.yaml`, `.toml`, `.csv`, code/config files | Built-in offline UTF-8 text & Markdown editor (`+ → New text note…`, `Ctrl+N`, or click any text file): live Edit / Split / Preview Markdown rendering, Find & Replace (`Ctrl+F` / `Ctrl+H`), prose/monospace & word-wrap toggles, undo/redo, live word/line/cursor stats, atomic encrypted save (`Ctrl+S`), unsaved-changes prompt, full-text search via `Ctrl+K`, and RAM wipe on Lock. If the vault locks while a note has unsaved changes, they are in a new file next to it, `name (unsaved changes).md`. Capped at **16 MiB**. |
 | **Archives** | `.zip`, `.7z`, `.rar` | Pure-Rust inspection, creation, and extraction directly inside the vault. Extracted files stream straight into the vault (up to **64 GiB** per file / **128 GiB** per extraction on a computer, **16 GiB** / **32 GiB** on Android); creating an archive uses hybrid `Zeroizing` RAM (≤ 32 MiB) + ephemeral XChaCha20-Poly1305 encrypted scratch spillover (`0o600`). Zip-Slip/symlink/bomb defenses. |
 | **Disc images** | `.iso` | Browse without extracting: pictures, text, PDFs, and videos open straight from the image, and a **DVD-Video** disc plays by title (see [Playing a DVD image](#playing-a-dvd-image)). Any file or folder can also be extracted into the vault. Read-only; ISO 9660 with Joliet and Rock Ridge. UDF-only discs (Blu-ray and some data discs) are not supported. |
 
@@ -153,9 +157,12 @@ management **without writing plaintext to disk**:
   All choices are saved in `settings.json` and survive restarts. `Ctrl+K` also has quick
   Light/Dark/System theme commands.
 - **Stripping photo metadata (EXIF/GPS):** Open any JPEG, PNG, or WebP photo and open **Details**
-  (`I`) → **Strip EXIF/GPS metadata** (or right-click the image on desktop). Pyxis strips GPS
-  coordinates, camera/software tags, comments, and embedded EXIF thumbnails in pure Rust memory and
-  saves atomically in place while preserving entry id, tags, and upright orientation.
+  (`I`) → **Strip EXIF/GPS metadata** (or right-click the image on desktop). Pyxis keeps the picture
+  and its color profile, and removes everything else in the file: GPS coordinates, camera and software
+  tags, comments, embedded thumbnails, and what some phones put after the picture (the video of a
+  motion photo, the brightness data for HDR screens, so such a photo looks as on a normal screen).
+  It is saved in place and keeps its tags. If Pyxis does not understand a file, it says so and leaves
+  it as it is.
 
 ### Tags
 
@@ -307,8 +314,8 @@ Open the `.iso` from the vault. Nothing is extracted; the video is decrypted in 
   128MiB` (or `--to` / `--to-pages`).
 - **Finding duplicates:** Open **Vault Info & Maintenance** (top-bar **`i`** button) → **Scan for
   duplicates**. Pyxis pre-filters by file size (skipping unique sizes and 0-byte entries) and
-  streams candidate pages through a fresh ephemeral-keyed `HMAC-SHA256` in Rust RAM (zero disk I/O,
-  interruptible on Lock). Identical copies are grouped together with a **Keep** badge on the first
+  streams candidate pages through a fresh ephemeral-keyed `HMAC-SHA256` in Rust RAM (nothing is written
+  to disk). You see how far it is and can cancel it. Identical copies are grouped together with a **Keep** badge on the first
   copy so you can safely delete extra copies and then run **Compact** to shrink `vault.pxc`.
 - **Compacting:** After deleting many files, reclaim unused space from **Vault Info & Maintenance**
   (top-bar **`i`** button) or `pyxis compact <vault>`. Compaction packs live pages toward the front

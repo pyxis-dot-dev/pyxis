@@ -340,8 +340,8 @@ it can, but cannot guarantee it:
   drops its buffer immediately after the copy; Dart memory is the same limit as the bullet above).
   `MediaBytes` (media replies) prints only its length and MIME type through a hand-written
   `Debug`.
-* **Auto-clearing clipboard (30 s):** copying a Recovery Key or using the Text/Markdown editor's
-  **Copy (auto-clears in 30s)** action schedules a 30-second countdown (`SecureClipboardController`)
+* **Auto-clearing clipboard (30 s):** copying a Recovery Key, a vault's path, or using the
+  Text/Markdown editor's **Copy (auto-clears in 30s)** action schedules a 30-second countdown (`SecureClipboardController`)
   and immediately clears the clipboard on vault Lock (only if the clipboard still holds the exact
   text Pyxis copied, so unrelated copies are never overwritten). **Honest limit:** OS clipboard
   history managers (such as Windows Clipboard History, KDE Klipper, or Android clipboard history) or
@@ -398,12 +398,15 @@ it can, but cannot guarantee it:
   in memory and never opens a socket. On desktop only, optional `ffmpeg` video thumbnail generation
   (and the fallback if `mpv_stream_cb_add_ro` fails) uses a short-lived `127.0.0.1` loopback server
   (`crates/pyxis-service/src/loopback.rs`) so `ffmpeg` can HTTP-Range-seek non-faststart MP4s
-  without writing a plaintext temp file to disk. Mitigations: bound to `127.0.0.1` only, random
+  without writing a plaintext temp file to disk. The address with its token is on `ffmpeg`'s command
+  line, which other users of the computer can read. So on Linux, connections of another user are
+  closed (from `/proc/net/tcp`; if that can't be read, and on Windows, only the token protects).
+  Programs of the same user are not kept out. Other mitigations: bound to `127.0.0.1` only, random
   port, stopped on Lock/vault switch/exit, 256-bit per-unlock random token compared in constant
   time, 180-second single-video grant, strict `Host` check, unconditional `Origin` rejection (`403
   Forbidden`, zero CORS headers), `GET`/`HEAD` only (`405 Method Not Allowed` for `OPTIONS` and
-  other methods), connection/header/timeout caps, and immediate `401` cutoff on Lock. Never started
-  on Android.
+  other methods), connection/header/timeout caps, `401` after Lock, and an answer that is being sent
+  stops when the vault locks or the grant ends. Never started on Android.
 * **Auto-lock & lock route cleanup** (app): after 15 minutes without mouse, keyboard or touch input
   (choose off/1/5/15/30 in Settings), with a 30-second warning (`IdleController` in Flutter). It does
   everything Lock does, including stopping a video or slideshow and popping all pushed Flutter
@@ -427,8 +430,10 @@ it can, but cannot guarantee it:
   rekey do); if the session ends anyway (quitting), the original is untouched.
 * **Passwords typed into the app** go to Rust over FFI and the text controllers are cleared right
   after (also when a dialog is cancelled). Dart can't wipe its own immutable `String` copies; Rust
-  wipes its copies (`Zeroizing`). The password strength meter runs locally and sends or stores
-  nothing.
+  wipes its copies (`Zeroizing`).
+* **On-screen keyboards** are asked not to learn from what is typed, in every text field, and not to
+  suggest or correct anything in password and recovery key fields. It is a request: a keyboard app
+  sees every key, and a bad one can ignore it.
 * **Damaged or hostile files** are parsed defensively: lengths are checked, images are size- and
   dimension-capped before decoding, SVG and other active formats are not rendered, and decrypted names
   are shown as text only.
@@ -497,16 +502,19 @@ it can, but cannot guarantee it:
   `Session` (at most one open PDF at a time) and are dropped and zeroized immediately on viewer
   close, opening another PDF, or Lock. A PDF that is still being decrypted counts as well: opening
   another one waits until it is gone, and viewer close or Lock stops it after at most 16 MiB. A PDF
-  over 64 MiB is also closed before a page or search if less than 128 MiB of RAM is free. Because rendering is strictly read-only CPU rasterization,
-  embedded JavaScript (`/JS`, `/OpenAction`, `/AA`), XFA dynamic forms, external links (`/URI`,
+  over 64 MiB is also closed before a page or search if less than 128 MiB of RAM is free. Because
+  rendering is strictly read-only CPU rasterization, embedded JavaScript (`/JS`, `/OpenAction`, `/AA`), XFA dynamic forms, external links (`/URI`,
   `/Launch`, `/GoToR`, `/SubmitForm`, Windows UNC/SMB paths), and network fetches are completely
   inert. Untrusted PDFs are bounded by `%PDF-` header verification, size caps (512 MiB on
   desktops and Android phones / 64 MiB on Android TV, plus a `2× size + 128 MiB` available-RAM check
   when `/proc/meminfo` is present, and 100 MiB desktop / 64 MiB Android for background cover
-  thumbnails), page count cap (5,000),
-  per-page rasterization caps (4,096 px max edge and
+  thumbnails), page count cap (5,000), a cap on what one stream may unpack to (256 MiB on computers,
+  128 MiB on Android, 64 MiB on 32-bit devices) and on the pixels of a picture (144, 72 and 36
+  million), per-page rasterization caps (4,096 px max edge and
   12M px max area), per-page text search extraction cap (256 KiB), and `catch_unwind` panic
-  isolation. Password-protected PDFs (RC4, AES-128, AES-256 R5/R6) are decrypted strictly in
+  isolation. `hayro-syntax` has no limits on unpacking of its own, so Pyxis builds a patched copy
+  (`third_party/hayro-syntax/PYXIS.md`). Covers of PDFs and large pictures are made one at a time.
+  Password-protected PDFs (RC4, AES-128, AES-256 R5/R6) are decrypted strictly in
   memory with passwords wrapped in `Zeroizing<String>` in Rust and cleared from Dart controllers
   on submit, cancel, and dispose. Flutter caches at most 8 rendered page bitmaps (24 MiB) in a
   RAM LRU that zero-fills buffers on eviction, close, and Lock, and never writes PDF text to the
@@ -556,17 +564,25 @@ it can, but cannot guarantee it:
   fetches and **zero** external URL launches, and saved atomically in place via
   `Container::replace_content` (preserving entry id and tags, writing zero temp files). Full-text
   note search (`search_text_files`) streams candidate text entries in Rust RAM, returns bounded
-  line snippets, builds zero on-disk index, and aborts immediately on Lock. Dart `TextEditingController`
-  state is cleared on close and Lock (subject to Dart GC immutable `String` limits).
+  line snippets, builds zero on-disk index, and stops when another search comes, when it is closed and
+  on Lock. The notes it read stay in a bounded `Zeroizing` cache in RAM for the next search, until
+  something in the vault changes or it locks. Dart `TextEditingController`
+  state is cleared on close and Lock (subject to Dart GC immutable `String` limits). Unsaved changes
+  are kept **in the vault** when it locks: as a new file next to the note, never over it. Lock waits
+  for that for at most 3 seconds, and the panic lock of pyxisOS not at all. The message afterwards
+  does not name the note.
 * **Pure-Rust EXIF/GPS metadata scrubber (`crates/pyxis-service/src/exif.rs`)**: `#![forbid(unsafe_code)]`,
-  bounded by the 100 MiB inline image cap. Strips EXIF, GPS, XMP, IPTC, comments, and embedded EXIF
-  thumbnails strictly in RAM (losslessly for upright JPEG, PNG, and WebP while keeping ICC color
-  profiles; orientation-preserving decode/re-encode for EXIF-rotated JPEGs so pixels stay upright)
+  bounded by the 100 MiB inline image cap. It keeps only what is needed to show the picture and its
+  ICC color profile. Everything else goes: EXIF, GPS, XMP, IPTC, comments, thumbnails, data of the
+  camera maker, blocks it does not know, and whatever comes after the end of the picture (second
+  pictures such as an HDR gain map, the video of a motion photo). A file whose structure it does not
+  understand is refused, not called clean. It works strictly in RAM (losslessly for upright JPEG, PNG,
+  and WebP; orientation-preserving decode/re-encode for EXIF-rotated JPEGs so pixels stay upright)
   and commits atomically in place via `Container::replace_content`.
 * **Encrypted duplicate finder (`crates/pyxis-service/src/contain.rs`)**: pre-filters entries by
   byte length (skipping unique sizes and 0-byte entries) and hashes candidate payloads page-by-page
   in O(1) RAM using `HMAC-SHA256` keyed with a fresh random 32-byte per-scan key (`Zeroizing`,
-  wiped on return — never persisted, never crosses FFI). Interrupts immediately if the vault locks.
+  wiped on return — never persisted, never crosses FFI). Stops on Cancel and when the vault locks.
 
 ### Deleting originals after import (best-effort wipe)
 

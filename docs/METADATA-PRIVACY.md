@@ -188,7 +188,9 @@ steps (each power of two also has the 1.25× and 1.5× sizes).
 
 * **Pages:** authenticated fixed-size envelopes. Default page size in code
   is 1 MiB; the minimum accepted is 1 KiB (used by tests). Two superblock
-  slots occupy the first two pages of `vault.pxc`.
+  slots occupy the first two pages of `vault.pxc`. The app also offers
+  256 KiB pages (*For many small files*). The page size is in the header,
+  so anyone who has the vault can see which kind it is.
 * **Capacity:** chosen at create time as `page_count` (minimum 8). The
   header keeps that create-time count (it is in the wrap AAD). Live
   reserved capacity is the authenticated superblock's `page_count`. The
