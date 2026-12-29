@@ -55,6 +55,8 @@ PASSWORDS = (PASSWORD, WRONG_PASSWORD, SERVER_PASSWORD)
 # Its row in the list. A folder follows in a second line, unless the vault is
 # in the app's own storage.
 VAULT_ROW = rf"{VAULT}(\n.*)?"
+# The start screen has the first one until there is a vault to list.
+START_BUTTON = "(New|Add) vault…"
 
 # Argon2 and a debug build are slow on a shared runner.
 SLOW = 180
@@ -327,7 +329,7 @@ class Emulator:
         if self.app == TV:
             self.wait_for(r"Add Remote Vault\n.*", SLOW, tappable=True)
         else:
-            self.wait_for("New vault", SLOW, tappable=True, without="Lock vault")
+            self.wait_for(START_BUTTON, SLOW, tappable=True, without="Lock vault")
         return self.shell("pidof", self.app)
 
     def stop_app(self) -> None:
@@ -555,7 +557,7 @@ def use_phone_app(emu: Emulator, apk: Path) -> None:
     pid = emu.start_app()
 
     step("Create a vault")
-    emu.tap_button("New vault")
+    emu.tap_button("New vault…")
     emu.wait_for("Continue", tappable=True)
     emu.type_into(0, VAULT)
     # Needs no storage permission, unlike the default place.
@@ -575,7 +577,7 @@ def use_phone_app(emu: Emulator, apk: Path) -> None:
 
     step("Lock it")
     emu.tap_button("Lock vault")
-    emu.wait_for("New vault", tappable=True, without="Lock vault")
+    emu.wait_for(START_BUTTON, tappable=True, without="Lock vault")
 
     step("Try a wrong password")
     emu.tap_button(VAULT_ROW)
@@ -688,7 +690,8 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
     volume, folder = emu.plug_in_drive(server.on_usb)
     state = ("find", folder, "-type", "f", "-exec", "sha256sum", "{}", "+")
     before = sorted(emu.shell(*state).splitlines())
-    emu.choose("Scan USB$", "UP", "LEFT")
+    # Up reaches "Manage", which is left of it.
+    emu.choose("Scan USB$", "UP", "RIGHT")
     emu.wait_for_shell("Android asks for access", r"settings", "dumpsys", "activity",
                        "activities", "|", "grep", "topResumedActivity")
     emu.shell("appops", "set", "--uid", emu.app, "MANAGE_EXTERNAL_STORAGE", "allow")

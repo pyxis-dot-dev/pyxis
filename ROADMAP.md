@@ -79,7 +79,10 @@ pyxis/
       lib.rs            AppService, Session, progress/cancel, safe_file_name_for
       contain.rs        container session, check, recover, grow, compact, media backing, encrypted duplicate finder
       files.rs          file-manager commands (fm_check / fm_apply / fm_undo / fm_mkdir / fm_delete / fm_export)
-      config.rs         settings.json (auto-lock, remember last vault, container grow, wipe/delete)
+      config.rs         settings.json (auto-lock, list of vaults, container grow, wipe/delete)
+      vault_list.rs     which vaults are remembered, pinned and named
+      vaults.rs         the start screen's list: add, forget, find, move and delete vaults
+      list_lock.rs      a password for that list (vaults.pxsf), also with quick unlock
       panel.rs          Settings, change password, rekey, grow/compact, OS drag-and-drop
       security.rs       Phase 3 Recovery Key create/remove/emergency unlock & Keyfile 2FA session management
       errors.rs         AppError {code, message, hint, detail}
@@ -278,8 +281,9 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   dialogs), **30-second auto-clearing clipboard** (`SecureClipboardController`, wiped immediately on
   Lock, wired into Recovery Key reveal and Text/Markdown editor), **Recovery Key** one-time reveal &
   emergency unlock dialogs, **Keyfile 2FA** controls on Create/Unlock/Settings, live master-key
-  `mlock`/`VirtualLock` status in About Pyxis, optional "Remember last vault" (path only in
-  `settings.json`, mode `0600`), container growth preference, Vault Info & Maintenance (`Grow`,
+  `mlock`/`VirtualLock` status in About Pyxis, the start screen's list of vaults
+  (add, pin, rename, find, move, remove, delete; paths and names in `settings.json`, mode `0600`, or
+  under a password of its own in `vaults.pxsf`), container growth preference, Vault Info & Maintenance (`Grow`,
   `Compact`, `Check`, `Recover`, and **Encrypted Duplicate Finder** using size pre-filter +
   streaming ephemeral-keyed `HMAC-SHA256`), change password (with optional rekey), standalone rekey,
   optional best-effort wipe, and in-memory Diagnostics log.

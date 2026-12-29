@@ -91,6 +91,7 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   late final BrowserController _browser;
   TvSourcesController? _tvSources;
   AppScreen _lastScreen = AppScreen.start;
+  bool _listWasUnlocked = false;
   AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
 
   @override
@@ -137,6 +138,12 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
             profileId: profile.id,
             mode: nextMode.id,
             credential: secret,
+          );
+        },
+        onSetPinned: (profileId, pinned) async {
+          await widget.backend.directRemoteSetPinned(
+            profileId: profileId,
+            pinned: pinned,
           );
         },
         onSetCacheLimit: (limit) async {
@@ -234,13 +241,11 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
   }
 
   void _recordGlobalActivity() {
-    if (_app.screen == AppScreen.vault) {
-      _app.autoLock.recordActivity();
-    }
+    _app.autoLock.recordActivity();
   }
 
   bool _onGlobalKeyEvent(KeyEvent event) {
-    if (event is KeyDownEvent && _app.screen == AppScreen.vault) {
+    if (event is KeyDownEvent) {
       _app.autoLock.recordActivity();
     }
     return false;
@@ -253,8 +258,14 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
       // dialogs, Container tools) so unlocked vault data never stays visible
       // over StartScreen / UnlockScreen after auto-lock or background lock.
       _navKey.currentState?.popUntil((route) => route.isFirst);
+    } else if (_listWasUnlocked &&
+        _app.listIsLocked &&
+        _app.screen == AppScreen.start) {
+      // So does what is about a vault of the list.
+      _navKey.currentState?.popUntil((route) => route.isFirst);
     }
     _lastScreen = _app.screen;
+    _listWasUnlocked = _app.listIsUnlocked;
   }
 
   @override

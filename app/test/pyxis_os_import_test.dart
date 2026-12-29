@@ -963,69 +963,7 @@ void main() {
     });
   });
 
-  group('F7 widget tests (PyxisOsImportButton & PyxisOsImportScreen)', () {
-    testWidgets('PyxisOsImportButton is offered only when another writable volume B is mounted', (
-      tester,
-    ) async {
-      final backend = FakePyxisBackend();
-      final app = PyxisAppController(backend);
-      addTearDown(() async {
-        app.dispose();
-        await backend.shutdown();
-      });
-
-      const sourceExt4 = PyxisOsVault(
-        device: '/dev/sda1',
-        uuid: 'AAAA-1111',
-        directory: 'Archive',
-        filesystem: 'ext4',
-      );
-      const volA = PyxisOsVolume(
-        device: '/dev/sda1',
-        uuid: 'AAAA-1111',
-        filesystem: 'ext4',
-        vaults: [sourceExt4],
-      );
-      const volB = PyxisOsVolume(
-        device: '/dev/sdb1',
-        uuid: 'BBBB-2222',
-        filesystem: 'vfat',
-        vaults: [],
-      );
-
-      // Only stick A -> hidden.
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildPyxisTheme(),
-          home: Scaffold(
-            body: PyxisOsImportButton(
-              controller: app,
-              source: sourceExt4,
-              volumes: const [volA],
-              busy: false,
-            ),
-          ),
-        ),
-      );
-      expect(find.text('Import to another stick'), findsNothing);
-
-      // Stick A + writable stick B -> visible even when A is read-only ext4.
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildPyxisTheme(),
-          home: Scaffold(
-            body: PyxisOsImportButton(
-              controller: app,
-              source: sourceExt4,
-              volumes: const [volA, volB],
-              busy: false,
-            ),
-          ),
-        ),
-      );
-      expect(find.text('Import to another stick'), findsOneWidget);
-    });
-
+  group('F7 widget tests (PyxisOsImportScreen)', () {
     testWidgets('PyxisOsImportScreen shows phrase, validates wrong password without sysd, then imports and lands in vault', (
       tester,
     ) async {

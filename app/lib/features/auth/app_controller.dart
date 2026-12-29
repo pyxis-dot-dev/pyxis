@@ -80,7 +80,7 @@ class PyxisAppController extends ChangeNotifier {
     strengthChoices = backend.kdfPresets();
 
     autoLock = AutoLockController(
-      onAutoLock: () => lockVault(reason: 'Auto-locked after inactivity.'),
+      onAutoLock: _lockAfterInactivity,
       nowMs: _nowMs,
     );
     autoLock.configure(
@@ -115,9 +115,7 @@ class PyxisAppController extends ChangeNotifier {
     }
 
     _eventSub = backend.subscribeEvents().listen(_onEvent);
-    if (platformInfo.platform == 'android') {
-      unawaited(refreshMobileVaults());
-    }
+    unawaited(refreshVaults());
   }
 
   final PyxisBackend backend;
@@ -141,7 +139,20 @@ class PyxisAppController extends ChangeNotifier {
   AppScreen screen = AppScreen.start;
   FfiFolderInfo? pendingFolder;
   String? pendingKeyfileName;
-  List<FfiVaultEntry> mobileVaults = const [];
+
+  /// The start screen's vaults. pyxisOS keeps no such list (LAW-03.6).
+  FfiVaultList vaultList = const FfiVaultList(
+    state: 'off',
+    lockWithVault: false,
+    vaults: [],
+  );
+
+  /// Whether [vaultList] has been read.
+  bool vaultListLoaded = false;
+
+  /// Quick unlock of the list. Null if there is none on this device, or if
+  /// the list has no password.
+  FfiQuickStatus? listQuickStatus;
   FfiVaultInfo? vaultInfo;
   FfiEntryList? entryList;
   FfiQuickStatus? quickStatus;
@@ -246,7 +257,7 @@ class PyxisAppController extends ChangeNotifier {
 
   /// Set in [dispose]: a save that is still queued (or in flight) must never
   /// write to a dead notifier afterwards.
-  bool _appearanceDisposed = false;
+  bool _disposed = false;
 
   /// Completes when every appearance save queued so far has finished.
   /// Production code never awaits this; tests drain the save queue with it.
@@ -264,17 +275,17 @@ class PyxisAppController extends ChangeNotifier {
   }
 
   Future<void> _saveAppearance(FfiSettingsInput input, int gen) async {
-    if (_appearanceDisposed) return;
+    if (_disposed) return;
     try {
       final view = await backend.saveSettings(input);
       // Skip if a newer tap superseded this save, or if the controller was
       // disposed while it was in flight.
-      if (_appearanceDisposed || gen != _appearanceSaveGen) return;
+      if (_disposed || gen != _appearanceSaveGen) return;
       settings = view;
       _syncThemeFromSettings();
       notifyListeners();
     } catch (e) {
-      if (_appearanceDisposed || gen != _appearanceSaveGen) return;
+      if (_disposed || gen != _appearanceSaveGen) return;
       error = PyxisUiError.from(e);
       notifyListeners();
     }
@@ -458,6 +469,7 @@ class PyxisAppController extends ChangeNotifier {
   void onDesktopDropHover() {
     if (!platformInfo.dropImport || isPyxisOs) return;
     final accepted =
+        screen == AppScreen.start ||
         screen == AppScreen.vault && !(vaultInfo?.readOnly ?? false);
     if (!dropOverlayVisible || dropAccepted != accepted) {
       dropOverlayVisible = true;
@@ -482,6 +494,10 @@ class PyxisAppController extends ChangeNotifier {
       notifyListeners();
     }
     if (!platformInfo.dropImport || isPyxisOs || paths.isEmpty) return;
+    if (screen == AppScreen.start) {
+      unawaited(_vaultsDropped(paths));
+      return;
+    }
     if (screen != AppScreen.vault || (vaultInfo?.readOnly ?? false)) return;
     backend.onDragDrop('drop', paths);
     if (!_desktopDrops.isClosed) {
@@ -565,8 +581,8 @@ class PyxisAppController extends ChangeNotifier {
         notifyListeners();
       },
       windowHidden: () {
-        if (screen == AppScreen.vault && settings.lockWhenHidden) {
-          unawaited(lockVault(reason: 'Locked when window was hidden.'));
+        if (settings.lockWhenHidden) {
+          unawaited(_lockEverything('Locked when window was hidden.'));
         }
       },
       lockedInBackground: () {
@@ -618,14 +634,174 @@ class PyxisAppController extends ChangeNotifier {
 
   // ---- Start screen & vault selection ------------------------------------
 
-  Future<void> refreshMobileVaults() async {
+  /// Goes up with every look at the list, so that a slow one doesn't replace
+  /// what a later one found, or show a list that was locked since.
+  int _vaultListLook = 0;
+
+  bool get listIsLocked => vaultList.state == 'locked';
+  bool get listIsUnlocked => vaultList.state == 'unlocked';
+
+  Future<void> refreshVaults() async {
+    if (isPyxisOs) return;
+    final look = ++_vaultListLook;
     try {
-      mobileVaults = await backend.mobileVaults();
-      notifyListeners();
+      final list = await backend.listVaults();
+      final quick = platformInfo.quickUnlock && list.state != 'off'
+          ? await backend.listQuickStatus()
+          : null;
+      if (_disposed || look != _vaultListLook) return;
+      vaultList = list;
+      vaultListLoaded = true;
+      listQuickStatus = quick;
     } catch (e) {
+      if (_disposed || look != _vaultListLook) return;
       error = PyxisUiError.from(e);
-      notifyListeners();
     }
+    // An open list is locked after inactivity, like a vault.
+    final unlocked = screen == AppScreen.vault || listIsUnlocked;
+    if (autoLock.isUnlocked != unlocked) autoLock.setUnlocked(unlocked);
+    notifyListeners();
+  }
+
+  /// Does something with the list and shows it again. Whether it worked; if
+  /// not, [error] says why, unless the user cancelled it.
+  Future<bool> _withVaultList(Future<void> Function() action) async {
+    clearError();
+    statusBanner = null;
+    _setBusy(true);
+    var done = false;
+    try {
+      await action();
+      done = true;
+    } catch (e) {
+      _setErrorUnlessCancelled(e);
+    }
+    // Also if it failed: the list may be another one now.
+    final failed = error;
+    await refreshVaults();
+    error = failed ?? error;
+    settings = backend.getSettings();
+    clearProgress();
+    _setBusy(false);
+    return done;
+  }
+
+  Future<bool> addExistingVault() =>
+      _withVaultList(() => backend.addExistingVault());
+
+  /// Folders that were dropped on the start screen. With nothing to add them
+  /// to, one is opened.
+  Future<void> _vaultsDropped(List<String> paths) async {
+    if (busy) return;
+    if (listIsLocked || !settings.rememberLastVault) {
+      if (paths.length > 1) {
+        setError('Drop one vault at a time.');
+        return;
+      }
+      clearError();
+      try {
+        await _openFolderInfo(await backend.selectFolderPath(paths.single));
+      } catch (e) {
+        setError(e);
+      }
+      return;
+    }
+    await _withVaultList(() async {
+      for (final path in paths) {
+        await backend.addVaultPath(path);
+      }
+    });
+  }
+
+  Future<bool> forgetVault(String id) =>
+      _withVaultList(() => backend.forgetVault(id));
+
+  Future<bool> forgetAllVaults() => _withVaultList(backend.forgetAllVaults);
+
+  Future<bool> locateVault(String id) =>
+      _withVaultList(() => backend.locateVault(id));
+
+  Future<bool> pinVault(String id, {required bool pinned}) =>
+      _withVaultList(() => backend.pinVault(id, pinned: pinned));
+
+  Future<bool> setVaultLabel(String id, String label) =>
+      _withVaultList(() => backend.setVaultLabel(id, label));
+
+  Future<bool> deleteVault(FfiVaultItem vault, String folderName) =>
+      _withVaultList(() async {
+        final folderGone = await backend.deleteVault(
+          vault.id,
+          folderName: folderName,
+        );
+        statusBanner = folderGone
+            ? 'The vault "${vault.name}" was deleted.'
+            : 'The vault "${vault.name}" was deleted. Its folder has other '
+                  'files in it and was kept.';
+      });
+
+  Future<bool> moveVault(String id) => _withVaultList(() async {
+    final moved = await backend.moveVault(id);
+    if (moved == null) return;
+    statusBanner = moved.oldLeft
+        ? 'Vault moved to ${moved.place}. Old copy could not be removed automatically.'
+        : 'Vault moved to ${moved.place}.';
+  });
+
+  // ---- A password for the list -------------------------------------------
+
+  Future<bool> unlockList(String password) =>
+      _withVaultList(() => backend.listLockUnlock(password));
+
+  Future<bool> unlockListWithBiometrics() =>
+      _withVaultList(backend.listQuickUnlock);
+
+  Future<void> lockList({String? reason}) async {
+    // Gone from the screen at once, whatever else happens.
+    _vaultListLook++;
+    if (listIsUnlocked) {
+      vaultList = FfiVaultList(
+        state: 'locked',
+        lockWithVault: vaultList.lockWithVault,
+        vaults: const [],
+      );
+    }
+    statusBanner = reason;
+    notifyListeners();
+    await backend.listLockNow();
+    settings = backend.getSettings();
+    await refreshVaults();
+  }
+
+  Future<bool> enableListLock(String password) =>
+      _withVaultList(() => backend.listLockEnable(password));
+
+  Future<bool> changeListPassword({
+    required String old,
+    required String new_,
+  }) => _withVaultList(
+    () => backend.listLockChangePassword(old: old, new_: new_),
+  );
+
+  Future<bool> disableListLock() => _withVaultList(backend.listLockDisable);
+
+  Future<bool> resetList() => _withVaultList(backend.listLockReset);
+
+  Future<bool> setLockListWithVault(bool enabled) =>
+      _withVaultList(() => backend.listLockSetWithVault(enabled: enabled));
+
+  Future<bool> enableListQuickUnlock(String password) =>
+      _withVaultList(() => backend.listQuickEnable(password));
+
+  Future<bool> disableListQuickUnlock() =>
+      _withVaultList(backend.listQuickDisable);
+
+  Future<void> _lockAfterInactivity() =>
+      _lockEverything('Auto-locked after inactivity.');
+
+  /// The open vault, and the list.
+  Future<void> _lockEverything(String reason) async {
+    if (screen == AppScreen.vault) await lockVault(reason: reason);
+    if (listIsUnlocked) await lockList(reason: reason);
   }
 
   Future<void> pickExistingVault() async {
@@ -654,25 +830,15 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
-  Future<void> openLastVault() async {
+  Future<void> openKnownVault(String id) async {
     clearError();
     try {
-      final info = await backend.openLastVault();
+      final info = await backend.openKnownVault(id);
       await _openFolderInfo(info);
     } catch (e) {
       error = PyxisUiError.from(e);
-      notifyListeners();
-    }
-  }
-
-  Future<void> openKnownVault(String path) async {
-    clearError();
-    try {
-      final info = await backend.openKnownVault(path);
-      await _openFolderInfo(info);
-    } catch (e) {
-      error = PyxisUiError.from(e);
-      notifyListeners();
+      // Perhaps its folder is gone, which the list then says.
+      await refreshVaults();
     }
   }
 
@@ -733,25 +899,6 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
-  Future<void> moveMobileVault(String vault) async {
-    clearError();
-    _setBusy(true);
-    try {
-      final moved = await backend.moveVault(vault);
-      if (moved != null) {
-        statusBanner = moved.oldLeft
-            ? 'Vault moved to ${moved.place}. Old copy could not be removed automatically.'
-            : 'Vault moved to ${moved.place}.';
-        await refreshMobileVaults();
-      }
-    } catch (e) {
-      error = PyxisUiError.from(e);
-    } finally {
-      clearProgress();
-      _setBusy(false);
-    }
-  }
-
   /// Android: lets the user choose a vault that another app has.
   Future<void> pickRemoteVault() async {
     clearError();
@@ -763,21 +910,6 @@ class PyxisAppController extends ChangeNotifier {
       _setErrorUnlessCancelled(e);
     } finally {
       clearProgress();
-      _setBusy(false);
-    }
-  }
-
-  /// Takes a vault that another app has off the list.
-  Future<void> forgetRemoteVault(String path) async {
-    clearError();
-    _setBusy(true);
-    try {
-      await backend.forgetRemoteVault(path);
-      settings = backend.getSettings();
-      await refreshMobileVaults();
-    } catch (e) {
-      error = PyxisUiError.from(e);
-    } finally {
       _setBusy(false);
     }
   }
@@ -807,17 +939,6 @@ class PyxisAppController extends ChangeNotifier {
   void _setErrorUnlessCancelled(Object raw) {
     final e = PyxisUiError.from(raw);
     if (e.code != 'cancelled') error = e;
-  }
-
-  Future<void> forgetLastVault() async {
-    clearError();
-    try {
-      settings = await backend.forgetLastVault();
-      notifyListeners();
-    } catch (e) {
-      error = PyxisUiError.from(e);
-      notifyListeners();
-    }
   }
 
   Future<void> _keyfileCleared = Future.value();
@@ -1804,9 +1925,7 @@ class PyxisAppController extends ChangeNotifier {
     if (reason != null) {
       statusBanner = reason;
     }
-    if (platformInfo.platform == 'android') {
-      unawaited(refreshMobileVaults());
-    }
+    unawaited(refreshVaults());
     notifyListeners();
   }
 
@@ -1815,6 +1934,8 @@ class PyxisAppController extends ChangeNotifier {
     try {
       settings = await backend.saveSettings(input);
       _syncThemeFromSettings();
+      // It is emptied when nothing is to be remembered.
+      unawaited(refreshVaults());
       autoLock.configure(
         autoLockMinutes: settings.autoLockMinutes,
         playbackKeepsUnlocked: settings.playbackKeepsUnlocked,
@@ -1833,6 +1954,9 @@ class PyxisAppController extends ChangeNotifier {
   Future<void> onAppPaused() async {
     backend.interruptRemote();
     await backend.onAppPaused();
+    // The list may be locked now. It must not be there still when the user
+    // comes back.
+    await refreshVaults();
   }
 
   Future<void> onAppResumed() async {
@@ -1841,13 +1965,15 @@ class PyxisAppController extends ChangeNotifier {
       sharedWaitingCount = waiting;
       notifyListeners();
     }
+    // A stick may have been plugged in, or a folder renamed.
+    await refreshVaults();
   }
 
   @override
   void dispose() {
     // Queued appearance saves check this instead of notifying a dead
     // notifier if they finish after dispose (teardown, app shutdown).
-    _appearanceDisposed = true;
+    _disposed = true;
     audio.removeListener(_onAudioChanged);
     unawaited(_desktopDrops.close());
     unawaited(_eventSub?.cancel());

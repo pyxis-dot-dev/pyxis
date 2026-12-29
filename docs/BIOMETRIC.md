@@ -8,6 +8,11 @@ after a password change or rekey, and whenever you press **Lock & require passwo
 is **off by default**, requires the password to switch on, and is never offered on desktop or in the
 CLI.
 
+The locked list of vaults ([THREAT_MODEL.md](THREAT_MODEL.md), "A password for the list of vaults") can
+be opened with a fingerprint too. It has its own Keystore key and counters, always the **Balanced** rules,
+and does not ask by itself. Everything below about a vault's password and header goes for the list's
+password and `vaults.pxsf` then.
+
 - Android rules & APK builds: [ANDROID.md](ANDROID.md)
 - Desktop & CLI guide: [USER_GUIDE.md](USER_GUIDE.md)
 - On-disk `PXQU` byte layout: [FORMAT.md](FORMAT.md) §8

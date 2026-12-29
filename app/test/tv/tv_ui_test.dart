@@ -109,6 +109,7 @@ const _savedProfile = FfiDirectProfile(
   pathStyle: true,
   pinnedHostKeySha256: 'SHA256:abc',
   credentialMode: 'savedKeystore',
+  pinned: false,
 );
 
 Future<void> _scrollTo(WidgetTester tester, String text) =>

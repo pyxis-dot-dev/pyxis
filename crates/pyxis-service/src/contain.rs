@@ -1090,20 +1090,10 @@ impl AppService {
         Ok(view)
     }
 
-    /// Android with vaults anywhere: list a recovered vault made outside the
-    /// app's own folder on the start screen, as a new vault there would be.
+    /// Lists a recovered vault on the start screen, as a new vault there would
+    /// be.
     pub(crate) fn remember_recovered_vault(&self, dest: &std::path::Path) {
-        if crate::Platform::CURRENT != crate::Platform::Android
-            || !crate::Platform::CURRENT.vaults_anywhere()
-        {
-            return;
-        }
-        let in_app = self
-            .vaults_root()
-            .ok()
-            .flatten()
-            .is_some_and(|root| dest.parent() == Some(root.as_path()));
-        if !in_app && guard(&self.settings).remember_known(dest) {
+        if self.belongs_on_the_list(dest) && guard(&self.settings).remember_known(dest) {
             self.save_settings_now();
         }
     }

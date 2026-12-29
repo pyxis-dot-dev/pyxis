@@ -6,6 +6,7 @@ import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/tv/tv_dialogs.dart';
 import 'package:pyxis/tv/tv_models.dart';
 import 'package:pyxis/tv/tv_theme.dart';
 
@@ -165,6 +166,9 @@ class TvSettingsScreen extends StatelessWidget {
                                   ) ...[
                                     if (i > 0) const SizedBox(height: 12),
                                     _ProfileSettingRow(
+                                      key: ValueKey(
+                                        sources.remoteProfiles[i].id,
+                                      ),
                                       profile: sources.remoteProfiles[i],
                                       sources: sources,
                                     ),
@@ -304,19 +308,36 @@ class _SectionCard extends StatelessWidget {
   }
 }
 
-class _ProfileSettingRow extends StatelessWidget {
-  const _ProfileSettingRow({required this.profile, required this.sources});
+class _ProfileSettingRow extends StatefulWidget {
+  const _ProfileSettingRow({
+    super.key,
+    required this.profile,
+    required this.sources,
+  });
 
   final TvRemoteProfile profile;
   final TvSourcesController sources;
 
   @override
+  State<_ProfileSettingRow> createState() => _ProfileSettingRowState();
+}
+
+class _ProfileSettingRowState extends State<_ProfileSettingRow> {
+  String? _error;
+
+  Future<void> _switchMode() async {
+    setState(() => _error = null);
+    try {
+      await switchTvCredentialMode(context, widget.sources, widget.profile);
+    } catch (e) {
+      if (mounted) setState(() => _error = tvErrorText(e));
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
-    final isSaved = profile.credentialMode == TvCredentialMode.savedKeystore;
-    final nextMode = isSaved
-        ? TvCredentialMode.askEveryTime
-        : TvCredentialMode.savedKeystore;
+    final profile = widget.profile;
 
     return Container(
       padding: const EdgeInsets.all(14),
@@ -362,25 +383,30 @@ class _ProfileSettingRow extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: p.muted, fontSize: 13),
                 ),
+                if (_error != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    _error!,
+                    style: TextStyle(color: p.danger, fontSize: 13),
+                  ),
+                ],
               ],
             ),
           ),
           const SizedBox(width: 12),
           TvActionButton(
-            label: isSaved
-                ? 'Switch to Ask every time'
-                : 'Switch to Save on TV',
+            label: tvCredentialSwitchLabel(profile),
             compact: true,
-            onPressed: () => unawaited(
-              sources.updateProfileCredentialMode(profile.id, nextMode),
-            ),
+            onPressed: () => unawaited(_switchMode()),
           ),
           const SizedBox(width: 10),
           TvActionButton(
             label: 'Remove',
             variant: TvActionVariant.danger,
             compact: true,
-            onPressed: () => unawaited(sources.deleteProfile(profile.id)),
+            onPressed: () => unawaited(
+              confirmRemoveTvRemote(context, widget.sources, profile),
+            ),
           ),
         ],
       ),

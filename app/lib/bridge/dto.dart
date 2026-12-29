@@ -642,6 +642,9 @@ class FfiDirectProfile {
   /// `"saved_keystore"` or `"ask_every_time"`.
   final String credentialMode;
 
+  /// Comes first in the list.
+  final bool pinned;
+
   const FfiDirectProfile({
     required this.id,
     required this.label,
@@ -655,6 +658,7 @@ class FfiDirectProfile {
     required this.pathStyle,
     this.pinnedHostKeySha256,
     required this.credentialMode,
+    required this.pinned,
   });
 
   @override
@@ -670,7 +674,8 @@ class FfiDirectProfile {
       region.hashCode ^
       pathStyle.hashCode ^
       pinnedHostKeySha256.hashCode ^
-      credentialMode.hashCode;
+      credentialMode.hashCode ^
+      pinned.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -688,7 +693,8 @@ class FfiDirectProfile {
           region == other.region &&
           pathStyle == other.pathStyle &&
           pinnedHostKeySha256 == other.pinnedHostKeySha256 &&
-          credentialMode == other.credentialMode;
+          credentialMode == other.credentialMode &&
+          pinned == other.pinned;
 }
 
 class FfiDirectTestResult {
@@ -1174,7 +1180,7 @@ class FfiEntryList {
           tagsReadOnly == other.tagsReadOnly;
 }
 
-class FfiError {
+class FfiError implements FrbException {
   final String code;
   final String message;
   final String hint;
@@ -2893,36 +2899,6 @@ class FfiVaultDetails {
           memoryLocked == other.memoryLocked;
 }
 
-class FfiVaultEntry {
-  final String name;
-  final String place;
-  final String? path;
-
-  /// It is in another app.
-  final bool remote;
-
-  const FfiVaultEntry({
-    required this.name,
-    required this.place,
-    this.path,
-    required this.remote,
-  });
-
-  @override
-  int get hashCode =>
-      name.hashCode ^ place.hashCode ^ path.hashCode ^ remote.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is FfiVaultEntry &&
-          runtimeType == other.runtimeType &&
-          name == other.name &&
-          place == other.place &&
-          path == other.path &&
-          remote == other.remote;
-}
-
 class FfiVaultFeatures {
   final bool rename;
   final bool moveCopy;
@@ -3033,6 +3009,109 @@ class FfiVaultInfo {
           freePages == other.freePages &&
           payloadPerPage == other.payloadPerPage &&
           features == other.features;
+}
+
+/// One vault on the start screen.
+class FfiVaultItem {
+  /// What every call about this vault wants. A path, but not on Android for
+  /// one in the app's own folder.
+  final String id;
+
+  /// The name the user gave it, or that of its folder.
+  final String name;
+  final String folderName;
+
+  /// The folder it is in, shortly. Empty if that says nothing.
+  final String place;
+
+  /// "folder", "app" (in the app's own folder) or "remote" (in another app,
+  /// and can only be viewed).
+  final String kind;
+  final bool missing;
+  final bool pinned;
+
+  /// The last one that was opened.
+  final bool last;
+
+  /// Made for a synced folder.
+  final bool synced;
+  final bool requiresKeyfile;
+  final bool quickUnlock;
+
+  const FfiVaultItem({
+    required this.id,
+    required this.name,
+    required this.folderName,
+    required this.place,
+    required this.kind,
+    required this.missing,
+    required this.pinned,
+    required this.last,
+    required this.synced,
+    required this.requiresKeyfile,
+    required this.quickUnlock,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      folderName.hashCode ^
+      place.hashCode ^
+      kind.hashCode ^
+      missing.hashCode ^
+      pinned.hashCode ^
+      last.hashCode ^
+      synced.hashCode ^
+      requiresKeyfile.hashCode ^
+      quickUnlock.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiVaultItem &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          folderName == other.folderName &&
+          place == other.place &&
+          kind == other.kind &&
+          missing == other.missing &&
+          pinned == other.pinned &&
+          last == other.last &&
+          synced == other.synced &&
+          requiresKeyfile == other.requiresKeyfile &&
+          quickUnlock == other.quickUnlock;
+}
+
+/// The start screen's list of vaults.
+class FfiVaultList {
+  /// "off" (it has no password), "locked" or "unlocked".
+  final String state;
+
+  /// Whether locking a vault also locks the list.
+  final bool lockWithVault;
+
+  /// Empty while the list is locked.
+  final List<FfiVaultItem> vaults;
+
+  const FfiVaultList({
+    required this.state,
+    required this.lockWithVault,
+    required this.vaults,
+  });
+
+  @override
+  int get hashCode => state.hashCode ^ lockWithVault.hashCode ^ vaults.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiVaultList &&
+          runtimeType == other.runtimeType &&
+          state == other.state &&
+          lockWithVault == other.lockWithVault &&
+          vaults == other.vaults;
 }
 
 class FfiVaultSize {

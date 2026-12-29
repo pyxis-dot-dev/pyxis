@@ -9,6 +9,7 @@ import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/auth/pyxis_os_screens.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 import 'package:pyxis/platform/pyxis_os_import.dart';
 import 'package:pyxis/platform/pyxis_os_sticks.dart';
@@ -186,6 +187,7 @@ class PyxisOsRecoverScreen extends StatefulWidget {
     @visibleForTesting this.existingFolders,
     @visibleForTesting this.listVolumeFolders,
     @visibleForTesting this.loadVolumes,
+    @visibleForTesting this.loadPhrase,
     @visibleForTesting this.sourcePathOverride,
     @visibleForTesting this.vaultRootOverride,
     @visibleForTesting this.sysd,
@@ -211,6 +213,9 @@ class PyxisOsRecoverScreen extends StatefulWidget {
   /// Optional async loader for mounted removable volumes (for tests).
   @visibleForTesting
   final Future<List<PyxisOsVolume>> Function()? loadVolumes;
+
+  @visibleForTesting
+  final Future<PhraseResult> Function(PyxisOsVault vault)? loadPhrase;
 
   @visibleForTesting
   final String? sourcePathOverride;
@@ -246,6 +251,12 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
   String? _recoveredFolderName;
   bool _recoveredSameVolume = true;
   String? _recoveredTargetLabel;
+
+  /// From the start screen, where no unlock screen showed the phrase before
+  /// this password field (LAW-04.6).
+  late final bool _fromStart;
+  PhraseResult? _phrase;
+  bool _phraseRequested = false;
 
   PyxisOsVolume? get _selectedTarget {
     if (_targets.isEmpty) return null;
@@ -404,6 +415,16 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
   @override
   void initState() {
     super.initState();
+    _fromStart = widget.controller.vaultInfo == null;
+    final phraseLoader = widget.loadPhrase ?? (isPyxisOs ? showPhrase : null);
+    if (_fromStart && phraseLoader != null) {
+      _phraseRequested = true;
+      unawaited(
+        phraseLoader(widget.source).then((result) {
+          if (mounted) setState(() => _phrase = result);
+        }),
+      );
+    }
     final initialVolumes = widget.volumes ?? widget.controller.osVolumes;
     _targets = writableRecoverTargets(widget.source, initialVolumes);
     for (final volume in _targets) {
@@ -548,7 +569,10 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
       return;
     }
 
-    if (widget.controller.screen == AppScreen.start) {
+    // From the start screen a wrong password changed nothing: ask again.
+    final retry =
+        _fromStart && widget.controller.error?.code == 'wrong-password';
+    if (widget.controller.screen == AppScreen.start && !retry) {
       if (Navigator.of(context).canPop()) {
         Navigator.of(context).pop();
       }
@@ -652,6 +676,7 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const BootTrustNotice(),
+        if (_phraseRequested) PhraseNotice(result: _phrase),
         Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(

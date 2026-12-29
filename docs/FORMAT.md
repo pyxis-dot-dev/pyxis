@@ -529,6 +529,16 @@ Offset 34 onwards is a chunked stream:
 AAD id: `SHA-256("pyxis/v1/single-file" ‖ the 34 prefix bytes)[..16]`.
 Headerless legacy fallback is capped at most 256 MiB.
 
+### 7.1 `vaults.pxsf`: the app's locked list of vaults (optional)
+
+Not a part of any vault: the app keeps it next to its `settings.json` if the list of vaults has a
+password. It is a file as above, so `pyxis decrypt` opens it. It is written again with the same prefix,
+and so the same salt and key, whenever the list changes. Every write has 16 new random bytes in its
+stream, from which the nonces come. A new password makes a new salt.
+
+In it is JSON: `version` (= `1`), `lastVault`, `knownVaults`, `pinnedVaults` and `vaultLabels`, as they
+are in `settings.json` otherwise, then spaces up to a multiple of 16 KiB. The app reads at most 1 MiB.
+
 ---
 
 ## 8. Quick unlock (Android): `quick.gvq` and `quick.gvs` (optional)
@@ -551,6 +561,10 @@ Length: 187 bytes. Magic: `PXQU`.
 | 139 | 48 | XChaCha20-Poly1305(key = QUK, master key) = 32 + 16-byte tag |
 
 AAD: `"pyxis/v1/quick-unlock"` ‖ bytes 0..55.
+
+Quick unlock of the locked list of vaults (§7.1) uses the same file, in `<app data>/quick/list/`. It
+wraps the key of `vaults.pxsf` in place of a master key, and the hash at offset 22 is that of the 34
+prefix bytes of that file in place of `vault.pxh`.
 
 ### 8.2 `quick.gvs`: policy state and counters
 Holds HMAC-SHA256-authenticated quick-unlock policy rules, counters, and timestamps (see

@@ -118,6 +118,9 @@ pub struct DirectProfile {
     /// Pinned SFTP server host-key fingerprint (`SHA256:...`).
     pub pinned_host_key_sha256: Option<String>,
     pub credential_mode: DirectCredentialMode,
+    /// Comes first in the list. Not to be confused with the pinned host key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// Redacting `Debug` implementation (`LAW-07.1` / `LAW-07.2`): never prints
@@ -134,6 +137,7 @@ impl fmt::Debug for DirectProfile {
                 &self.pinned_host_key_sha256.is_some(),
             )
             .field("credential_mode", &self.credential_mode)
+            .field("pinned", &self.pinned)
             .finish_non_exhaustive()
     }
 }
@@ -192,6 +196,14 @@ impl AppService {
         _profile_id: &str,
         _mode: DirectCredentialMode,
         _secret: Option<Zeroizing<String>>,
+    ) -> Result<DirectProfile, AppError> {
+        Err(AppError::kind(Problem::NotOnThisDevice))
+    }
+
+    pub fn direct_remote_set_pinned(
+        &self,
+        _profile_id: &str,
+        _pinned: bool,
     ) -> Result<DirectProfile, AppError> {
         Err(AppError::kind(Problem::NotOnThisDevice))
     }
@@ -268,6 +280,76 @@ fn cred_alias(profile_id: &str) -> String {
 #[cfg(feature = "remote-direct")]
 fn cred_aad(profile_id: &str, protocol: DirectProtocol) -> Vec<u8> {
     format!("pyxis/v1/remote-cred|{profile_id}|{}", protocol.as_str()).into_bytes()
+}
+
+/// The keys in `direct_session_secrets`. A login typed to open a vault has the
+/// profile id alone, and belongs to the server it was typed for. What was staged
+/// for the form belongs to whatever that saves next.
+#[cfg(feature = "remote-direct")]
+fn staged_key(profile_id: &str) -> String {
+    format!("staged/{profile_id}")
+}
+
+/// Same place, for the host key that the user was last asked about. No secret,
+/// but it is to be forgotten together with them.
+#[cfg(feature = "remote-direct")]
+fn shown_host_key(profile_id: &str) -> String {
+    format!("host-key/{profile_id}")
+}
+
+#[cfg(feature = "remote-direct")]
+fn host_key_line(host: &str, port: u16, fingerprint: &str) -> Zeroizing<String> {
+    Zeroizing::new(format!("{}:{port} {fingerprint}", host.to_lowercase()))
+}
+
+/// Scheme, host and port that a profile connects to.
+#[cfg(feature = "remote-direct")]
+fn server_of(profile: &DirectProfile) -> Option<(&'static str, String, u16)> {
+    let default_port = profile.protocol.default_port();
+    if profile.protocol == DirectProtocol::Sftp {
+        let port = profile.port.unwrap_or(default_port);
+        return Some(("sftp", profile.host.to_lowercase(), port));
+    }
+    let url = util::validate_https_endpoint(&profile.host, profile.port).ok()?;
+    let port = url.port.unwrap_or(default_port);
+    Some((url.scheme, url.host.to_lowercase(), port))
+}
+
+#[cfg(feature = "remote-direct")]
+fn same_server(a: &DirectProfile, b: &DirectProfile) -> bool {
+    a.protocol == b.protocol && server_of(a).is_some_and(|server| Some(server) == server_of(b))
+}
+
+/// Whether a login for `a` may be used for `b`. The bucket counts, and how it is
+/// addressed: it can be a part of the host name.
+#[cfg(feature = "remote-direct")]
+fn same_login(a: &DirectProfile, b: &DirectProfile) -> bool {
+    same_server(a, b)
+        && a.username == b.username
+        && a.bucket == b.bucket
+        && a.path_style == b.path_style
+}
+
+/// Whether both are surely the same folder.
+#[cfg(feature = "remote-direct")]
+fn same_place(a: &DirectProfile, b: &DirectProfile) -> bool {
+    let base_path = |p: &DirectProfile| {
+        util::validate_https_endpoint(&p.host, p.port)
+            .ok()
+            .map(|url| url.base_path)
+    };
+    same_login(a, b)
+        && a.remote_path == b.remote_path
+        && a.region == b.region
+        && base_path(a) == base_path(b)
+}
+
+#[cfg(feature = "remote-direct")]
+fn login_again() -> AppError {
+    AppError::with(
+        Problem::InvalidInput,
+        "Enter the server credentials again: the server or the user name is not the same any more.",
+    )
 }
 
 #[cfg(feature = "remote-direct")]
@@ -367,7 +449,9 @@ fn all_profiles_in(parent: &Path) -> Vec<(PathBuf, DirectProfile)> {
             Some((path, p))
         })
         .collect();
-    found.sort_by(|(_, a), (_, b)| crate::cmp_ignore_case(&a.label, &b.label));
+    found.sort_by(|(_, a), (_, b)| {
+        (b.pinned.cmp(&a.pinned)).then_with(|| crate::cmp_ignore_case(&a.label, &b.label))
+    });
     found
 }
 
@@ -391,19 +475,26 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Deletes everything in `dir` but the files in `keep`.
+#[cfg(feature = "remote-direct")]
+fn clear_profile_dir(dir: &Path, keep: &[&str]) -> std::io::Result<()> {
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        if item.file_type()?.is_dir() {
+            fs::remove_dir_all(item.path())?;
+        } else if !keep.iter().any(|name| item.file_name() == *name) {
+            fs::remove_file(item.path())?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "remote-direct")]
 fn delete_profile_dir(dir: &Path) -> std::io::Result<()> {
     if !dir.exists() {
         return Ok(());
     }
-    for item in fs::read_dir(dir)? {
-        let item = item?;
-        if item.file_type()?.is_dir() {
-            fs::remove_dir_all(item.path())?;
-        } else if item.file_name() != DIRECT_FILE {
-            fs::remove_file(item.path())?;
-        }
-    }
+    clear_profile_dir(dir, &[DIRECT_FILE])?;
     remove_file_if_present(&dir.join(DIRECT_FILE))?;
     fs::remove_dir(dir)
 }
@@ -427,12 +518,12 @@ impl AppService {
         Ok(self.remote_root()?.join(profile_id))
     }
 
+    /// What goes into `cred.pxrc`.
     fn seal_direct_cred(
         &self,
-        dir: &Path,
         profile: &DirectProfile,
         secret: &Zeroizing<String>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<u8>, AppError> {
         if secret.is_empty() {
             return Err(AppError::with(
                 Problem::InvalidInput,
@@ -460,14 +551,7 @@ impl AppService {
             sealed: util::hex_encode(&sealed.sealed),
             level: sealed.level,
         };
-        let bytes = serde_json::to_vec(&env).map_err(AppError::of)?;
-        if let Some(parent) = dir.parent() {
-            fs::create_dir_all(parent).map_err(AppError::of)?;
-        }
-        if !dir.exists() {
-            store::create_private_dir(dir).map_err(AppError::of)?;
-        }
-        store::write_file_atomic(dir, CRED_FILE, &bytes).map_err(AppError::of)
+        serde_json::to_vec(&env).map_err(AppError::of)
     }
 
     fn open_direct_cred(
@@ -537,6 +621,78 @@ impl AppService {
         }
     }
 
+    /// The login for `profile`, which may be a changed `saved` that is not saved
+    /// yet. It is only taken from `saved` for the server and the user it is for.
+    fn known_direct_secret(
+        &self,
+        dir: &Path,
+        saved: Option<&DirectProfile>,
+        profile: &DirectProfile,
+    ) -> Result<Zeroizing<String>, AppError> {
+        let staged = guard(&self.remote.direct_session_secrets)
+            .get(&staged_key(&profile.id))
+            .cloned();
+        if let Some(staged) = staged {
+            return Ok(staged);
+        }
+        match saved {
+            Some(saved) if same_login(saved, profile) => {
+                self.resolve_direct_secret(dir, saved, None)
+            }
+            Some(_) => Err(login_again()),
+            None => Err(AppError::with(
+                Problem::RemoteAuthFailed,
+                "Enter the server credentials to connect.",
+            )),
+        }
+    }
+
+    /// A host key pinned for one address says nothing about another one. It goes,
+    /// unless the user was asked about the same key for the new address too.
+    fn drop_foreign_host_key(&self, saved: Option<&DirectProfile>, profile: &mut DirectProfile) {
+        let Some(pin) = &profile.pinned_host_key_sha256 else {
+            return;
+        };
+        let is_foreign = saved.is_some_and(|saved| {
+            saved.pinned_host_key_sha256.as_ref() == Some(pin) && !same_server(saved, profile)
+        });
+        let port = profile.port.unwrap_or(profile.protocol.default_port());
+        let line = host_key_line(&profile.host, port, pin);
+        let secrets = guard(&self.remote.direct_session_secrets);
+        if is_foreign && secrets.get(&shown_host_key(&profile.id)) != Some(&line) {
+            profile.pinned_host_key_sha256 = None;
+        }
+    }
+
+    fn forget_direct_secrets(&self, profile_id: &str) {
+        let mut secrets = guard(&self.remote.direct_session_secrets);
+        secrets.remove(profile_id);
+        secrets.remove(&staged_key(profile_id));
+        secrets.remove(&shown_host_key(profile_id));
+    }
+
+    /// The connection from the last look, which has a login of its own.
+    fn forget_found_direct(&self, dir: &Path) {
+        let mut found = guard(&self.remote.found_direct);
+        if found.as_ref().is_some_and(|f| f.dir == dir) {
+            *found = None;
+        }
+    }
+
+    /// The vault that `dir` was a mirror of is not there any more.
+    fn forget_direct_vault(&self, dir: &Path) {
+        self.forget_found_direct(dir);
+        {
+            let mut pending = guard(&self.pending);
+            if pending.as_deref() == Some(dir) {
+                *pending = None;
+            }
+        }
+        guard(&self.settings).list.forget(dir);
+        self.save_settings_now();
+        self.quick_forget(dir);
+    }
+
     /// Lists all saved direct remote vault profiles.
     pub fn direct_remote_list(&self) -> Result<Vec<DirectProfile>, AppError> {
         if self.device.pyxis_os {
@@ -560,7 +716,7 @@ impl AppService {
             ));
         }
         let (pem, public_line) = sftp::generate_ed25519_keypair()?;
-        guard(&self.remote.direct_session_secrets).insert(profile_id.to_owned(), pem);
+        guard(&self.remote.direct_session_secrets).insert(staged_key(profile_id), pem);
         Ok(public_line)
     }
 
@@ -622,13 +778,13 @@ impl AppService {
             Some(pass) => Zeroizing::new(format!("{}\0{pass}", text.trim())),
             None => Zeroizing::new(text.trim().to_owned()),
         };
-        guard(&self.remote.direct_session_secrets).insert(profile_id.to_owned(), staged);
+        guard(&self.remote.direct_session_secrets).insert(staged_key(profile_id), staged);
         Ok(summary)
     }
 
     /// Discards any unsaved RAM-staged SSH key or credential for `profile_id`.
     pub fn direct_remote_discard_staged_credential(&self, profile_id: &str) {
-        guard(&self.remote.direct_session_secrets).remove(profile_id);
+        guard(&self.remote.direct_session_secrets).remove(&staged_key(profile_id));
     }
 
     /// Tests connectivity, SFTP host key pinning, authentication, and pack-vault
@@ -641,32 +797,33 @@ impl AppService {
         if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
-        let existing_id = is_valid_profile_id(&profile.id);
-        let profile = validate_and_normalize_profile(profile)?;
-        let resolved_secret = if let Some(s) = secret.filter(|s| !s.is_empty()) {
-            s
-        } else if let Some(staged) = guard(&self.remote.direct_session_secrets)
-            .get(&profile.id)
-            .cloned()
-        {
-            staged
-        } else if existing_id {
+        let has_id = is_valid_profile_id(&profile.id);
+        let mut profile = validate_and_normalize_profile(profile)?;
+        let operation = self.begin_operation()?;
+        // Set if there is no login for this server.
+        let mut no_login = None;
+        let secret = {
+            let _files = guard(&self.remote.files);
             let dir = self.direct_profile_dir(&profile.id)?;
-            match self.resolve_direct_secret(&dir, &profile, None) {
-                Ok(s) => s,
-                Err(_) if profile.protocol == DirectProtocol::Sftp => {
-                    // Allow SFTP host-key discovery even before credentials are entered.
-                    Zeroizing::new(String::new())
-                }
-                Err(e) => return Err(e),
+            let saved = profile_of(&dir);
+            self.drop_foreign_host_key(saved.as_ref(), &mut profile);
+            match secret.filter(|s| !s.is_empty()) {
+                Some(typed) => typed,
+                None if !has_id => Zeroizing::new(String::new()),
+                None => match self.known_direct_secret(&dir, saved.as_ref(), &profile) {
+                    Ok(known) => known,
+                    // The host key can be looked at without one.
+                    Err(e) if profile.protocol == DirectProtocol::Sftp => {
+                        no_login = Some(e);
+                        Zeroizing::new(String::new())
+                    }
+                    Err(e) => return Err(e),
+                },
             }
-        } else {
-            Zeroizing::new(String::new())
         };
 
-        let operation = self.begin_operation()?;
         let _waiting = Waiting::new(&self.remote.is_waiting);
-        let client = DirectClient::build(&profile, resolved_secret)?;
+        let client = DirectClient::build(&profile, secret)?;
         let result = run_cancellable(&operation.cancel_flag(), async {
             if let Some(challenge) = client.check_host_key_if_sftp().await? {
                 let message = if challenge.is_mismatch {
@@ -674,6 +831,15 @@ impl AppService {
                 } else {
                     Problem::HostKeyUnknown.message().to_owned()
                 };
+                if !challenge.is_mismatch {
+                    let line = host_key_line(
+                        &challenge.host,
+                        challenge.port,
+                        &challenge.fingerprint_sha256,
+                    );
+                    guard(&self.remote.direct_session_secrets)
+                        .insert(shown_host_key(&profile.id), line);
+                }
                 return Ok(DirectTestResult {
                     ok: false,
                     message,
@@ -696,10 +862,14 @@ impl AppService {
         // Only a goodbye. A server that does not answer is not waited for.
         let _ = util::runtime()
             .block_on(async { tokio::time::timeout(Duration::from_secs(1), client.close()).await });
-        result
+        result.map_err(|e| match no_login {
+            Some(no_login) if e.code == Problem::RemoteAuthFailed.code() => no_login,
+            _ => e,
+        })
     }
 
-    /// Creates or updates a direct remote profile on disk.
+    /// Creates or updates a direct remote profile on disk. A saved login stays,
+    /// but never for another server or user.
     pub fn direct_remote_save(
         &self,
         profile: DirectProfile,
@@ -708,40 +878,80 @@ impl AppService {
         if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }
-        let profile = validate_and_normalize_profile(profile)?;
+        let mut profile = validate_and_normalize_profile(profile)?;
         let _files = guard(&self.remote.files);
         let dir = self.direct_profile_dir(&profile.id)?;
-        let existing = profile_of(&dir);
+        let saved = profile_of(&dir);
+        let is_same_login = saved.as_ref().is_some_and(|s| same_login(s, &profile));
+        let has_moved = saved.as_ref().is_some_and(|s| !same_place(s, &profile));
+        if has_moved && self.current_session().is_some_and(|s| s.dir == dir) {
+            return Err("Lock the vault first.".into());
+        }
+        self.drop_foreign_host_key(saved.as_ref(), &mut profile);
 
-        match profile.credential_mode {
+        let sealed = match profile.credential_mode {
+            DirectCredentialMode::AskEveryTime => None,
             DirectCredentialMode::SavedKeystore => {
                 let to_seal = secret.filter(|s| !s.is_empty()).or_else(|| {
-                    guard(&self.remote.direct_session_secrets)
-                        .get(&profile.id)
-                        .cloned()
+                    let secrets = guard(&self.remote.direct_session_secrets);
+                    let typed = secrets.get(&profile.id).filter(|_| is_same_login);
+                    secrets.get(&staged_key(&profile.id)).or(typed).cloned()
                 });
                 if let Some(s) = to_seal {
-                    self.seal_direct_cred(&dir, &profile, &s)?;
+                    Some(self.seal_direct_cred(&profile, &s)?)
                 } else {
-                    let has_existing_compatible = existing
+                    let has_saved_login = saved
                         .as_ref()
-                        .is_some_and(|e| e.protocol == profile.protocol)
+                        .is_some_and(|s| s.credential_mode == DirectCredentialMode::SavedKeystore)
                         && dir.join(CRED_FILE).is_file();
-                    if !has_existing_compatible {
+                    if !has_saved_login {
                         return Err(AppError::with(
                             Problem::InvalidInput,
                             "Enter the server credentials to save this profile.",
                         ));
                     }
+                    if !is_same_login {
+                        return Err(login_again());
+                    }
+                    None
                 }
-                guard(&self.remote.direct_session_secrets).remove(&profile.id);
             }
-            DirectCredentialMode::AskEveryTime => {
-                self.delete_direct_cred(&dir, &profile.id);
-                guard(&self.remote.direct_session_secrets).remove(&profile.id);
-            }
-        }
+        };
 
+        // In this order, a crash in between never leaves a login with the wrong
+        // server, or the files of one vault with the address of another.
+        if has_moved {
+            self.forget_direct_vault(&dir);
+            clear_profile_dir(&dir, &[DIRECT_FILE, CRED_FILE]).map_err(AppError::of)?;
+        }
+        self.forget_found_direct(&dir);
+        if profile.credential_mode == DirectCredentialMode::AskEveryTime {
+            self.delete_direct_cred(&dir, &profile.id);
+        } else if !is_same_login {
+            remove_file_if_present(&dir.join(CRED_FILE)).map_err(AppError::of)?;
+        }
+        save_profile_file(&dir, &profile)?;
+        if let Some(sealed) = sealed {
+            store::write_file_atomic(&dir, CRED_FILE, &sealed).map_err(AppError::of)?;
+        }
+        self.forget_direct_secrets(&profile.id);
+        Ok(profile)
+    }
+
+    /// Whether a saved profile comes first in the list.
+    pub fn direct_remote_set_pinned(
+        &self,
+        profile_id: &str,
+        pinned: bool,
+    ) -> Result<DirectProfile, AppError> {
+        if self.device.pyxis_os {
+            return Err(AppError::kind(Problem::NotOnThisDevice));
+        }
+        let _files = guard(&self.remote.files);
+        let dir = self.direct_profile_dir(profile_id)?;
+        let mut profile = profile_of(&dir)
+            .ok_or_else(|| AppError::with(Problem::NotFound, "Remote vault profile not found."))?;
+        profile.pinned = pinned;
         save_profile_file(&dir, &profile)?;
         Ok(profile)
     }
@@ -760,25 +970,10 @@ impl AppService {
         if profile_of(&dir).is_none() {
             return Err("That remote vault profile was not found.".into());
         }
-        guard(&self.remote.direct_session_secrets).remove(profile_id);
-        {
-            let mut found = guard(&self.remote.found_direct);
-            if found.as_ref().is_some_and(|f| f.dir == dir) {
-                *found = None;
-            }
-        }
-        {
-            let mut pending = guard(&self.pending);
-            if pending.as_deref() == Some(dir.as_path()) {
-                *pending = None;
-            }
-        }
-        guard(&self.settings).forget(&dir);
-        self.save_settings_now();
-        self.quick_forget(&dir);
+        self.forget_direct_secrets(profile_id);
+        self.forget_direct_vault(&dir);
         self.delete_direct_cred(&dir, profile_id);
-        let _ = delete_profile_dir(&dir);
-        Ok(())
+        delete_profile_dir(&dir).map_err(AppError::of)
     }
 
     /// Switches a saved direct remote profile between `SavedKeystore` and
@@ -806,9 +1001,9 @@ impl AppService {
             DirectCredentialMode::SavedKeystore => {
                 let to_seal = secret
                     .or_else(|| {
-                        guard(&self.remote.direct_session_secrets)
-                            .get(&profile.id)
-                            .cloned()
+                        let secrets = guard(&self.remote.direct_session_secrets);
+                        let staged = secrets.get(&staged_key(&profile.id));
+                        staged.or(secrets.get(&profile.id)).cloned()
                     })
                     .ok_or_else(|| {
                         AppError::with(
@@ -816,8 +1011,9 @@ impl AppService {
                             "Enter the server credentials to save them on this device.",
                         )
                     })?;
-                self.seal_direct_cred(&dir, &profile, &to_seal)?;
-                guard(&self.remote.direct_session_secrets).remove(&profile.id);
+                let sealed = self.seal_direct_cred(&profile, &to_seal)?;
+                store::write_file_atomic(&dir, CRED_FILE, &sealed).map_err(AppError::of)?;
+                self.forget_direct_secrets(&profile.id);
             }
         }
 

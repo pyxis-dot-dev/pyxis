@@ -111,10 +111,32 @@ calls! { w =>
     [Reads] pick_folder();
     [Reads] pick_vault() after w.picks("Photos/vault.pxh");
     [Reads] select_folder_path(w.outside("empty"));
-    [Reads] mobile_vaults();
-    [Reads] open_known_vault(w.outside("Photos"));
+    [Reads] list_vaults();
+    [Reads] open_known_vault(w.selected());
+    [Reads] add_existing_vault() after w.picks("Other copy/vault.pxh");
+    [Reads] add_vault_path(w.outside("Other copy"));
+    [Reads] forget_vault(w.selected()) after w.app.lock();
+    [Reads] forget_all_vaults() after w.app.lock();
+    [Reads] locate_vault(w.selected()) after w.picks("Other copy/vault.pxh");
+    [Reads] pin_vault(w.selected(), true);
+    [Reads] set_vault_label(w.selected(), "Mine".into());
+    [Changes Selected Long] delete_vault(w.selected(), "Photos".into()) after w.app.lock();
+    [Reads] list_lock_enable("list-test-pass".into());
+    [Reads] list_lock_unlock("list-test-pass".into()) after {
+        w.app.list_lock_enable("list-test-pass".into()).ok();
+        w.app.list_lock_now()
+    };
+    [Reads] list_lock_now();
+    [Reads] list_lock_change_password("list-test-pass".into(), "list-new-pass".into())
+        after w.app.list_lock_enable("list-test-pass".into());
+    [Reads] list_lock_disable();
+    [Reads] list_lock_reset();
+    [Reads] list_lock_set_with_vault(true);
+    [Reads Untried] list_quick_status();
+    [Reads Untried] list_quick_enable("list-test-pass".into());
+    [Reads Untried] list_quick_unlock();
+    [Reads Untried] list_quick_disable();
     [Reads Remote Long] pick_remote_vault();
-    [Reads Remote] forget_remote_vault(w.selected()) after w.app.lock();
     [Reads Remote Long] refresh_remote();
     [Reads Remote] remote_details();
     [Reads Remote] clear_remote_cache();
@@ -124,12 +146,12 @@ calls! { w =>
     [Reads Untried] direct_remote_save(w.profile(), Some("x".into()));
     [Reads Untried] direct_remote_delete("none".into());
     [Reads Untried] direct_remote_set_credential_mode("none".into(), "ask_every_time".into(), None);
+    [Reads Untried] direct_remote_set_pinned("none".into(), true);
     [Reads Long Untried] direct_remote_select("none".into(), None);
     [Reads Untried] direct_remote_generate_ssh_key("none".into());
     [Reads Untried] direct_remote_stage_ssh_key_file("none".into(), w.outside("new.txt"), None);
     [Reads] direct_remote_discard_staged_credential("none".into());
     [Reads] interrupt_remote();
-    [Reads] open_last_vault();
     [Reads Untried] move_vault("Photos".into());
     [Reads Untried] mobile_choose_vault("Other".into(), true, None);
 
@@ -236,7 +258,6 @@ calls! { w =>
         text_scale: None,
         reduced_motion: None,
     });
-    [Reads] forget_last_vault();
     [Reads] app_info();
     [Reads] vault_size();
     [Reads] vault_details();
@@ -595,14 +616,15 @@ impl World {
         assert_eq!(entries.len(), template(self.kind).ids.len());
     }
 
-    /// Everything in the vault's folder, wherever that is. On a TV, everything
+    /// Everything in the vault's folder, wherever that is, or nothing if the
+    /// vault was deleted. On a TV, everything
     /// but what Pyxis has for itself.
     fn snapshot(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         if self.kind.is_tv() {
             read_dir(self.host.tmp.path(), &mut files);
             files.retain(|path, _| !path.starts_with(self.dir("app")));
-        } else {
+        } else if self.dir("Photos").exists() {
             read_dir(&self.dir("Photos"), &mut files);
             files.retain(|path, _| !path.ends_with(LOCK_FILE));
         }
@@ -623,9 +645,9 @@ impl World {
         if self.kind != Kind::Remote {
             return self.outside("Photos");
         }
-        let vaults = self.app.mobile_vaults().unwrap();
-        let vault = vaults.into_iter().find(|v| v.remote);
-        vault.and_then(|v| v.path).unwrap()
+        let vaults = self.app.list_vaults().unwrap().vaults;
+        let vault = vaults.into_iter().find(|v| v.kind == "remote");
+        vault.map(|v| v.id).unwrap()
     }
 
     fn picks(&self, name: &str) {
@@ -667,6 +689,7 @@ impl World {
             path_style: false,
             pinned_host_key_sha256: None,
             credential_mode: "ask_every_time".into(),
+            pinned: false,
         }
     }
 

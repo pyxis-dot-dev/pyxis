@@ -8,13 +8,13 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/settings/recovery_dialogs.dart';
 import 'package:pyxis/features/auth/pyxis_os_screens.dart';
+import 'package:pyxis/features/auth/vault_manager.dart';
 import 'package:pyxis/features/container/remote_vault.dart';
 import 'package:pyxis/features/container/synced_vault.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
-/// Start screen: Desktop vault/folder picker + Remembered last vault, or
-/// Android vault list + New/Open/Move vault controls.
-class StartScreen extends StatefulWidget {
+/// Start screen: the vaults, and what can be done with them.
+class StartScreen extends StatelessWidget {
   const StartScreen({
     super.key,
     required this.controller,
@@ -25,99 +25,24 @@ class StartScreen extends StatefulWidget {
   final VoidCallback? onOpenSettings;
 
   @override
-  State<StartScreen> createState() => _StartScreenState();
-}
-
-class _StartScreenState extends State<StartScreen> {
-  Future<void> _showCreateMobileVaultDialog() async {
-    final chosen = await showDialog<({String name, String place})>(
-      context: context,
-      builder: (_) => _NewMobileVaultDialog(
-        vaultsAnywhere: widget.controller.platformInfo.vaultsAnywhere,
-      ),
-    );
-    if (chosen != null && chosen.name.isNotEmpty) {
-      await widget.controller.mobileChooseVault(
-        name: chosen.name,
-        create: true,
-        place: chosen.place,
-      );
-    }
-  }
-
-  Future<void> _moveVault(FfiVaultEntry vault) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Move "${vault.name}"?'),
-        content: const Text(
-          'Pyxis copies the vault to the folder you choose next, then deletes '
-          'it here.\n\nIf a sync app keeps this folder, let it finish first, on '
-          'your other devices too: what arrives after the move stays in the '
-          'old folder.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Choose folder…'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) {
-      await widget.controller.moveMobileVault(vault.path ?? vault.name);
-    }
-  }
-
-  Future<void> _openRemoteVault() async {
-    if (await askForRemoteVault(context)) {
-      await widget.controller.pickRemoteVault();
-    }
-  }
-
-  Future<void> _forgetRemoteVault(FfiVaultEntry vault) async {
-    final path = vault.path;
-    if (path != null && await confirmForgetRemoteVault(context, vault.name)) {
-      await widget.controller.forgetRemoteVault(path);
-    }
-  }
-
-  Widget? _vaultAction(FfiVaultEntry vault) {
-    final c = widget.controller;
-    if (vault.remote) {
-      return IconButton(
-        icon: const PyxisIcon('x', size: 18),
-        tooltip: 'Remove from the list…',
-        onPressed: c.busy ? null : () => _forgetRemoteVault(vault),
-      );
-    }
-    if (!c.platformInfo.vaultsAnywhere) return null;
-    return IconButton(
-      icon: const PyxisIcon('folder-input', size: 18),
-      tooltip: 'Move vault…',
-      onPressed: c.busy ? null : () => _moveVault(vault),
-    );
-  }
-
-  @override
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
-    final c = widget.controller;
-    final isAndroid = c.platformInfo.platform == 'android';
-    final lastVault = c.settings.lastVault;
+    final c = controller;
 
     return Scaffold(
       appBar: AppBar(
         actions: [
-          if (widget.onOpenSettings != null)
+          if (c.listIsUnlocked)
+            IconButton(
+              icon: const PyxisIcon('lock', size: 20),
+              tooltip: 'Lock the list of vaults',
+              onPressed: c.busy ? null : c.lockList,
+            ),
+          if (onOpenSettings != null)
             IconButton(
               icon: const PyxisIcon('settings', size: 20),
               tooltip: 'Settings & About',
-              onPressed: widget.onOpenSettings,
+              onPressed: onOpenSettings,
             ),
         ],
       ),
@@ -171,148 +96,8 @@ class _StartScreenState extends State<StartScreen> {
                 const SizedBox(height: 24),
                 if (kPyxisOs)
                   PyxisOsSticksPanel(controller: c)
-                else if (!isAndroid) ...[
-                  if (lastVault != null) ...[
-                    SizedBox(
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        onPressed: c.busy ? null : c.openLastVault,
-                        icon: PyxisIcon(
-                          'lock',
-                          size: 18,
-                          color: p.onAccent,
-                        ),
-                        label: Text('Unlock ${lastVault.name}'),
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Flexible(
-                          child: Text(
-                            lastVault.path,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 12,
-                              color: p.muted,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        TextButton(
-                          onPressed: c.busy ? null : c.forgetLastVault,
-                          child: const Text('Forget'),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                  ],
-                  Row(
-                    children: [
-                      Expanded(
-                        child: lastVault == null
-                            ? FilledButton.icon(
-                                onPressed: c.busy ? null : c.pickExistingVault,
-                                icon: PyxisIcon(
-                                  'folder',
-                                  size: 18,
-                                  color: p.onAccent,
-                                ),
-                                label: const Text('Open vault…'),
-                              )
-                            : OutlinedButton.icon(
-                                onPressed: c.busy ? null : c.pickExistingVault,
-                                icon: const PyxisIcon('folder', size: 18),
-                                label: const Text('Open vault…'),
-                              ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: c.busy ? null : c.pickFolderForNewOrExisting,
-                          icon: const PyxisIcon('folder-plus', size: 18),
-                          label: const Text('New vault…'),
-                        ),
-                      ),
-                    ],
-                  ),
-                ] else ...[
-                  if (c.mobileVaults.isNotEmpty) ...[
-                    Card(
-                      child: Column(
-                        children: [
-                          for (final v in c.mobileVaults)
-                            ListTile(
-                              leading: const PyxisIcon('lock', size: 18),
-                              title: Text(v.name),
-                              subtitle: Text(
-                                v.remote ? 'On a server, view only' : v.place,
-                                style: TextStyle(
-                                  color: p.muted,
-                                  fontSize: 12,
-                                ),
-                              ),
-                              trailing: _vaultAction(v),
-                              onTap: c.busy
-                                  ? null
-                                  : () {
-                                      if (v.path != null) {
-                                        unawaited(c.openKnownVault(v.path!));
-                                      } else {
-                                        unawaited(
-                                          c.mobileChooseVault(
-                                            name: v.name,
-                                            create: false,
-                                          ),
-                                        );
-                                      }
-                                    },
-                            ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                  ],
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: c.busy ? null : _showCreateMobileVaultDialog,
-                      icon: PyxisIcon(
-                        'plus',
-                        size: 18,
-                        color: p.onAccent,
-                      ),
-                      label: const Text('New vault'),
-                    ),
-                  ),
-                  if (c.platformInfo.vaultsAnywhere) ...[
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: c.busy ? null : c.pickExistingVault,
-                        icon: const PyxisIcon('folder', size: 18),
-                        label: const Text('Open vault from folder…'),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      key: const Key('open-remote-vault'),
-                      onPressed: c.busy ? null : _openRemoteVault,
-                      icon: const PyxisIcon('folder-input', size: 18),
-                      label: const Text('Open vault on a server…'),
-                    ),
-                  ),
-                  if (c.progress != null) ...[
-                    const SizedBox(height: 14),
-                    RemoteWait(app: c),
-                  ],
-                ],
+                else
+                  VaultManager(controller: c),
                 const SizedBox(height: 28),
                 Text(
                   'v${c.appInfo.version} (${c.appInfo.git}) · Offline encrypted storage',
@@ -323,101 +108,6 @@ class _StartScreenState extends State<StartScreen> {
           ),
         ),
       ),
-    );
-  }
-}
-
-/// Asks for the name and place of a new vault on Android.
-///
-/// It owns its text controller: the create screen replaces the start screen
-/// while this dialog still fades out, so the start screen can't.
-class _NewMobileVaultDialog extends StatefulWidget {
-  const _NewMobileVaultDialog({required this.vaultsAnywhere});
-
-  final bool vaultsAnywhere;
-
-  @override
-  State<_NewMobileVaultDialog> createState() => _NewMobileVaultDialogState();
-}
-
-class _NewMobileVaultDialogState extends State<_NewMobileVaultDialog> {
-  final TextEditingController _nameCtrl = TextEditingController();
-  late String _place = widget.vaultsAnywhere ? 'default' : 'app';
-
-  @override
-  void dispose() {
-    _nameCtrl.dispose();
-    super.dispose();
-  }
-
-  void _submit() =>
-      Navigator.of(context).pop((name: _nameCtrl.text.trim(), place: _place));
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('New vault'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          TextField(
-            controller: _nameCtrl,
-            autofocus: true,
-            decoration: const InputDecoration(
-              labelText: 'Vault name',
-              hintText: 'Photos',
-            ),
-            onSubmitted: (_) => _submit(),
-          ),
-          if (widget.vaultsAnywhere) ...[
-            const SizedBox(height: 14),
-            DropdownButtonFormField<String>(
-              initialValue: _place,
-              isExpanded: true,
-              decoration: const InputDecoration(
-                labelText: 'Where to keep it',
-              ),
-              items: const [
-                DropdownMenuItem(
-                  value: 'default',
-                  child: Text(
-                    'Documents/Pyxis (default)',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                DropdownMenuItem(
-                  value: 'pick',
-                  child: Text(
-                    'Choose folder…',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                DropdownMenuItem(
-                  value: 'app',
-                  child: Text(
-                    'Inside Pyxis (app storage)',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-              onChanged: (v) {
-                if (v != null) setState(() => _place = v);
-              },
-            ),
-          ],
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: _submit,
-          child: const Text('Continue'),
-        ),
-      ],
     );
   }
 }

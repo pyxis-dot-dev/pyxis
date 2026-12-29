@@ -6,10 +6,11 @@
 //! # What may go in here (and what never may)
 //!
 //! Only PREFERENCES: auto-lock choices, how renames work, "remember the
-//! last vault" and, if
-//! that is switched on, the last vault's FOLDER PATH (Android sideload
-//! build: also the folder paths of the vaults you opened, `knownVaults`,
-//! for the start screen's list). Never a password,
+//! last vault" and, if that is switched on, the start screen's list of vaults
+//! ([`VaultList`]): the FOLDER PATHS of the vaults you opened, which of them
+//! are pinned, and the names you gave them. If the user locked that list, it is
+//! not in here at all but encrypted in a file of its own (list_lock.rs).
+//! Never a password,
 //! never a key, never a file name from inside a vault, never anything
 //! decrypted. The `Settings` struct below simply has no field that could
 //! hold such a thing, and a test (`only_known_harmless_keys_are_written`)
@@ -37,11 +38,12 @@
 //!    so a crash never leaves a half-written file. On Unix the file is made
 //!    readable by you only (mode 600).
 
+use crate::vault_list::VaultList;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The file name inside the config folder.
 pub const CONFIG_FILE: &str = "settings.json";
@@ -53,8 +55,9 @@ pub const CONFIG_FILE: &str = "settings.json";
 /// fields it doesn't know (including a leftover `renameMode` key).
 pub const CONFIG_VERSION: u32 = 1;
 
-/// A settings file is a few hundred bytes. Anything much bigger is not ours.
-pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+/// A settings file is a few hundred bytes, or some thousand with a long list of
+/// vaults. Anything much bigger is not ours.
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// The auto-lock choices offered in the Settings panel, in minutes (0 = off).
 pub const AUTO_LOCK_CHOICES: [u32; 5] = [0, 1, 5, 15, 30];
@@ -64,12 +67,6 @@ pub const AUTO_LOCK_CHOICES: [u32; 5] = [0, 1, 5, 15, 30];
 /// whoever sits down next. 15 minutes rarely interrupts real use, and a
 /// warning appears 30 seconds before.
 pub const DEFAULT_AUTO_LOCK_MINUTES: u32 = 15;
-
-/// Paths longer than this aren't remembered (no real folder is that long).
-const MAX_PATH_CHARS: usize = 4096;
-
-/// At most this many vault folders in `known_vaults` (most recent first).
-pub const MAX_KNOWN_VAULTS: usize = 32;
 
 /// Everything the settings file holds. `Serialize` (from serde) writes it as
 /// JSON; `rename_all = "camelCase"` makes `auto_lock_minutes` appear as
@@ -86,10 +83,15 @@ pub struct Settings {
     /// Does a playing video or a running slideshow count as "activity"?
     /// Default: no (see `Default` below for why).
     pub playback_keeps_unlocked: bool,
-    /// Remember the folder of the last vault you unlocked.
+    /// Remember the folders of the vaults you unlocked.
     pub remember_last_vault: bool,
-    /// That folder (a path only), if remembering is on.
-    pub last_vault: Option<String>,
+    /// Those folders, if remembering is on.
+    #[serde(flatten)]
+    pub list: VaultList,
+    /// Whether locking a vault also locks the list of vaults, if that has a
+    /// password. Not written while off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub lock_list_with_vault: bool,
     /// Pre-tick "Delete originals after import (best-effort wipe)" for each
     /// import. OFF by default: deleting the user's files must be a choice
     /// they make, and every import with it on still asks first.
@@ -108,11 +110,6 @@ pub struct Settings {
     /// there, see panel.rs).
     #[serde(skip_serializing_if = "is_false")]
     pub delete_after_import: bool,
-    /// Android (sideload build): folders of the vaults opened on this
-    /// device, most recent first, for the start screen. Paths only, kept
-    /// only while "remember" is on. Not written while empty.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub known_vaults: Vec<String>,
     /// Whether the UI follows the OS light/dark setting or stays pinned.
     #[serde(skip_serializing_if = "ThemeModePref::is_default")]
     pub theme_mode: ThemeModePref,
@@ -419,11 +416,11 @@ impl Default for Settings {
             // Convenience by default: it saves picking the folder every
             // time and reveals only a path (see the module docs).
             remember_last_vault: true,
-            last_vault: None,
+            list: VaultList::default(),
+            lock_list_with_vault: false,
             wipe_after_import: false,
             container_grow: ContainerGrow::Ask,
             delete_after_import: false,
-            known_vaults: Vec::new(),
             theme_mode: ThemeModePref::Dark,
             dark_surface: DarkSurface::Midnight,
             light_surface: LightSurface::Daylight,
@@ -455,81 +452,22 @@ impl Settings {
         AUTO_LOCK_CHOICES.contains(&minutes)
     }
 
-    /// Remembers `dir` as the last vault (if remembering is on and the path
-    /// can be stored as text). Returns true if anything changed, so the
-    /// caller knows whether to save.
+    /// Remembers `dir` as the last vault (if remembering is on). Returns true
+    /// if anything changed, so the caller knows whether to save.
     pub fn remember(&mut self, dir: &Path) -> bool {
-        if !self.remember_last_vault {
-            return false;
-        }
-        // Paths that aren't valid UTF-8 can't go into JSON text without
-        // changing them, so they're simply not remembered.
-        let Some(text) = dir.to_str() else {
-            return false;
-        };
-        if text.chars().count() > MAX_PATH_CHARS || !dir.is_absolute() {
-            return false;
-        }
-        if self.last_vault.as_deref() == Some(text) {
-            return false;
-        }
-        self.last_vault = Some(text.to_owned());
-        true
+        self.remember_last_vault && self.list.remember(dir)
     }
 
-    /// Adds `dir` to the front of `known_vaults` (if remembering is on).
-    /// Returns true if anything changed.
+    /// Adds `dir` to the vaults on the list (if remembering is on).
     pub fn remember_known(&mut self, dir: &Path) -> bool {
-        if !self.remember_last_vault {
-            return false;
-        }
-        let Some(text) = dir.to_str().filter(|t| storable_path(t)) else {
-            return false;
-        };
-        if self.known_vaults.first().map(String::as_str) == Some(text) {
-            return false;
-        }
-        self.known_vaults.retain(|p| p != text);
-        self.known_vaults.insert(0, text.to_owned());
-        self.known_vaults.truncate(MAX_KNOWN_VAULTS);
-        true
+        self.remember_last_vault && self.list.remember_known(dir)
     }
 
-    /// A vault moved from `from` to `to`: every remembered path follows.
-    pub fn vault_moved(&mut self, from: &Path, to: &Path) {
-        let (Some(from), Some(to)) = (from.to_str(), to.to_str()) else {
-            return;
-        };
-        if self.last_vault.as_deref() == Some(from) {
-            self.last_vault = Some(to.to_owned());
-        }
-        if let Some(i) = self.known_vaults.iter().position(|p| p == from) {
-            self.known_vaults.remove(i);
-            self.known_vaults.retain(|p| p != to);
-            self.known_vaults
-                .insert(i.min(self.known_vaults.len()), to.to_owned());
-        }
-    }
-
-    /// The vault in `dir` is gone from this device.
-    pub fn forget(&mut self, dir: &Path) {
-        self.known_vaults.retain(|known| Path::new(known) != dir);
-        if self.last_vault_path().as_deref() == Some(dir) {
-            self.last_vault = None;
-        }
-    }
-
-    /// Is `dir` one of the remembered vault folders?
-    pub fn is_known(&self, dir: &Path) -> bool {
-        let Some(text) = dir.to_str() else {
-            return false;
-        };
-        self.last_vault.as_deref() == Some(text) || self.known_vaults.iter().any(|p| p == text)
-    }
-
-    /// The remembered folder as a path, if any.
-    pub fn last_vault_path(&self) -> Option<PathBuf> {
-        self.last_vault.as_ref().map(PathBuf::from)
+    /// The same, with nothing on the list.
+    pub fn without_list(&self) -> Settings {
+        let mut settings = self.clone();
+        settings.list = VaultList::default();
+        settings
     }
 }
 
@@ -555,11 +493,9 @@ pub fn parse(text: &str) -> (Settings, LoadNote) {
             .unwrap_or(defaults.playback_keeps_unlocked),
         remember_last_vault: read_bool(&map, "rememberLastVault")
             .unwrap_or(defaults.remember_last_vault),
-        last_vault: map
-            .get("lastVault")
-            .and_then(Value::as_str)
-            .filter(|p| p.chars().count() <= MAX_PATH_CHARS && Path::new(p).is_absolute())
-            .map(str::to_owned),
+        list: VaultList::read(&map),
+        lock_list_with_vault: read_bool(&map, "lockListWithVault")
+            .unwrap_or(defaults.lock_list_with_vault),
         // Only a real `true` turns it on: a missing, broken or edited value
         // ("yes", 1, ...) falls back to OFF, the safe side.
         wipe_after_import: read_bool(&map, "wipeAfterImport").unwrap_or(defaults.wipe_after_import),
@@ -571,7 +507,6 @@ pub fn parse(text: &str) -> (Settings, LoadNote) {
         // The same "only a real true" rule.
         delete_after_import: read_bool(&map, "deleteAfterImport")
             .unwrap_or(defaults.delete_after_import),
-        known_vaults: read_known(&map),
         // Appearance preferences. Each is read independently: a corrupt value
         // resets only itself.
         theme_mode: read_str(&map, "themeMode")
@@ -597,40 +532,12 @@ pub fn parse(text: &str) -> (Settings, LoadNote) {
     };
     // Remembering switched off but a path still there (edited by hand, or
     // an old bug): don't keep it.
-    let remember = settings.remember_last_vault;
-    let settings = Settings {
-        last_vault: settings.last_vault.filter(|_| remember),
-        known_vaults: if remember {
-            settings.known_vaults
-        } else {
-            Vec::new()
-        },
-        ..settings
+    let settings = if settings.remember_last_vault {
+        settings
+    } else {
+        settings.without_list()
     };
     (settings, LoadNote::Loaded)
-}
-
-/// Absolute, not too long: the only paths kept.
-fn storable_path(text: &str) -> bool {
-    text.chars().count() <= MAX_PATH_CHARS && Path::new(text).is_absolute()
-}
-
-/// `knownVaults`: the usable paths (no duplicates, at most MAX_KNOWN_VAULTS);
-/// anything else in the list is dropped on its own.
-fn read_known(map: &Map<String, Value>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for p in map
-        .get("knownVaults")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        if storable_path(p) && !out.iter().any(|q| q == p) && out.len() < MAX_KNOWN_VAULTS {
-            out.push(p.to_owned());
-        }
-    }
-    out
 }
 
 fn read_bool(map: &Map<String, Value>, key: &str) -> Option<bool> {
@@ -683,6 +590,8 @@ pub fn save(dir: &Path, settings: &Settings) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vault_list::MAX_KNOWN_VAULTS;
+    use std::path::PathBuf;
 
     /// An absolute path on this OS: "/home/user/v" on Unix, "C:/home/user/v"
     /// on Windows. The settings only keep absolute paths, and on Windows a
@@ -694,6 +603,12 @@ mod tests {
         } else {
             path.to_owned()
         }
+    }
+
+    fn last(path: &str) -> VaultList {
+        let mut list = VaultList::default();
+        list.last_vault = Some(path.to_owned());
+        list
     }
 
     #[test]
@@ -714,7 +629,7 @@ mod tests {
             auto_lock_minutes: 5,
             lock_when_hidden: true,
             playback_keeps_unlocked: true,
-            last_vault: Some(abs("/home/user/Vaults/photos")),
+            list: last(&abs("/home/user/Vaults/photos")),
             wipe_after_import: true,
             ..Settings::default()
         };
@@ -795,7 +710,7 @@ mod tests {
         );
         assert!(s.lock_when_hidden, "a good field survives");
         assert!(!s.playback_keeps_unlocked, "a string isn't a bool");
-        assert_eq!(s.last_vault, None, "only absolute paths");
+        assert_eq!(s.list.last_vault, None, "only absolute paths");
     }
 
     #[test]
@@ -809,7 +724,7 @@ mod tests {
         assert_eq!(note, LoadNote::Loaded);
         assert_eq!(s.version, CONFIG_VERSION);
         assert_eq!(s.auto_lock_minutes, 30);
-        assert_eq!(s.last_vault, Some(abs("/v")));
+        assert_eq!(s.list.last_vault, Some(abs("/v")));
         assert!(!s.playback_keeps_unlocked);
 
         let (s, note) = parse(r#"{"version": 99, "autoLockMinutes": 30}"#);
@@ -830,7 +745,7 @@ mod tests {
         assert!(!s.remember(Path::new(&abs("/elsewhere"))));
         // A path left in a file whose switch is off is dropped on load.
         let (s, _) = parse(r#"{"rememberLastVault": false, "lastVault": "/v"}"#);
-        assert_eq!(s.last_vault, None);
+        assert_eq!(s.list.last_vault, None);
     }
 
     #[test]
@@ -839,7 +754,7 @@ mod tests {
         // whether it's safe to store in a plain file (no secrets, no names
         // from inside a vault), then add it to the list.
         let s = Settings {
-            last_vault: Some("/v".into()),
+            list: last("/v"),
             theme_mode: ThemeModePref::Light,
             dark_surface: DarkSurface::Nord,
             light_surface: LightSurface::Paper,
@@ -881,13 +796,28 @@ mod tests {
         // The values themselves are harmless preferences too.
         assert_eq!(value["themeMode"], serde_json::json!("light"));
         assert_eq!(value["customAccentHex"], serde_json::json!("#112233"));
-        // Android's list of vault folders: written only when not empty.
-        let with_known = Settings {
-            known_vaults: vec!["/v".into()],
+        // The list of vaults: written only when there is one. It is folders and
+        // names the user gave them.
+        let mut with_list = Settings {
+            lock_list_with_vault: true,
             ..s.clone()
         };
-        let value = serde_json::to_value(&with_known).unwrap();
-        assert_eq!(value["knownVaults"], serde_json::json!(["/v"]));
+        with_list.list.known_vaults = vec!["/v".into()];
+        with_list.list.pin("/v", true);
+        with_list.list.set_label("/v", "Mine");
+        let mut value = serde_json::to_value(&with_list).unwrap();
+        let more = value.as_object_mut().unwrap();
+        more.retain(|key, _| !keys.contains(&key.as_str()));
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "knownVaults": ["/v"],
+                "lockListWithVault": true,
+                "pinnedVaults": ["/v"],
+                "vaultLabels": { "/v": "Mine" },
+            })
+        );
+        assert!(with_list.without_list().list.is_empty());
         let text = serde_json::to_string(&s).unwrap().to_lowercase();
         for word in ["password", "key", "secret", "token"] {
             // "key" would also match e.g. "monkey"; there is no such field.
@@ -1044,23 +974,23 @@ mod tests {
         assert!(s.remember_known(Path::new(&b)));
         assert!(!s.remember_known(Path::new(&b)), "already first");
         assert!(s.remember_known(Path::new(&a)));
-        assert_eq!(s.known_vaults, [a, b]);
+        assert_eq!(s.list.known_vaults, [a, b]);
         assert!(!s.remember_known(Path::new("relative")));
         for i in 0..40 {
             s.remember_known(&PathBuf::from(abs(&format!("/v{i}"))));
         }
-        assert_eq!(s.known_vaults.len(), MAX_KNOWN_VAULTS);
-        assert_eq!(s.known_vaults[0], abs("/v39"));
+        assert_eq!(s.list.known_vaults.len(), MAX_KNOWN_VAULTS);
+        assert_eq!(s.list.known_vaults[0], abs("/v39"));
 
         let mut s = Settings::default();
         let (old, x, new, y) = (abs("/old"), abs("/x"), abs("/new"), abs("/y"));
         s.remember(Path::new(&old));
         s.remember_known(Path::new(&x));
         s.remember_known(Path::new(&old));
-        s.vault_moved(Path::new(&old), Path::new(&new));
-        assert_eq!(s.last_vault.as_deref(), Some(new.as_str()));
-        assert_eq!(s.known_vaults, [new.as_str(), x.as_str()]);
-        assert!(s.is_known(Path::new(&new)) && !s.is_known(Path::new(&old)));
+        s.list.vault_moved(Path::new(&old), Path::new(&new));
+        assert_eq!(s.list.last_vault.as_deref(), Some(new.as_str()));
+        assert_eq!(s.list.known_vaults, [new.as_str(), x.as_str()]);
+        assert!(s.list.is_known(Path::new(&new)) && !s.list.is_known(Path::new(&old)));
 
         s.remember_last_vault = false;
         assert!(!s.remember_known(Path::new(&y)));
@@ -1072,12 +1002,12 @@ mod tests {
         let (s, _) = parse(&format!(
             r#"{{"version":1,"knownVaults":["{a}",7,"rel","{a}","{b}"]}}"#
         ));
-        assert_eq!(s.known_vaults, [a.as_str(), b.as_str()]);
+        assert_eq!(s.list.known_vaults, [a.as_str(), b.as_str()]);
         let (s, _) = parse(&format!(r#"{{"version":1,"knownVaults":"{a}"}}"#));
-        assert!(s.known_vaults.is_empty());
+        assert!(s.list.known_vaults.is_empty());
         let (s, _) = parse(&format!(
             r#"{{"version":1,"rememberLastVault":false,"knownVaults":["{a}"]}}"#
         ));
-        assert!(s.known_vaults.is_empty(), "remembering off: dropped");
+        assert!(s.list.known_vaults.is_empty(), "remembering off: dropped");
     }
 }

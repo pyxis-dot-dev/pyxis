@@ -42,10 +42,11 @@ use pyxis_service::remote::{
 use pyxis_service::strength::{Estimate, PresetView, StrengthChoices};
 use pyxis_service::synced::{CleanupDetails, SyncStatus, SyncedDetails};
 use pyxis_service::tagcmds::TagChange;
+use pyxis_service::vaults::{VaultItem, VaultListView};
 use pyxis_service::watchdog::MainThreadLag;
 use pyxis_service::{
     AddResult, EntryInfo, EntryList, FolderInfo, GrowPendingView, MoveResult, PendingView,
-    TagCount, VaultEntry, VaultInfo,
+    TagCount, VaultInfo,
 };
 use std::fmt;
 
@@ -181,13 +182,67 @@ impl From<FolderInfo> for FfiFolderInfo {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct FfiVaultEntry {
+/// One vault on the start screen.
+#[derive(Clone)]
+pub struct FfiVaultItem {
+    /// What every call about this vault wants. A path, but not on Android for
+    /// one in the app's own folder.
+    pub id: String,
+    /// The name the user gave it, or that of its folder.
     pub name: String,
+    pub folder_name: String,
+    /// The folder it is in, shortly. Empty if that says nothing.
     pub place: String,
-    pub path: Option<String>,
-    /// It is in another app.
-    pub remote: bool,
+    /// "folder", "app" (in the app's own folder) or "remote" (in another app,
+    /// and can only be viewed).
+    pub kind: String,
+    pub missing: bool,
+    pub pinned: bool,
+    /// The last one that was opened.
+    pub last: bool,
+    /// Made for a synced folder.
+    pub synced: bool,
+    pub requires_keyfile: bool,
+    pub quick_unlock: bool,
+}
+
+impl From<VaultItem> for FfiVaultItem {
+    fn from(v: VaultItem) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+            folder_name: v.folder_name,
+            place: v.place,
+            kind: v.kind.as_str().into(),
+            missing: v.missing,
+            pinned: v.pinned,
+            last: v.last,
+            synced: v.synced,
+            requires_keyfile: v.requires_keyfile,
+            quick_unlock: v.quick_unlock,
+        }
+    }
+}
+
+/// The start screen's list of vaults.
+#[derive(Clone)]
+pub struct FfiVaultList {
+    /// "off" (it has no password), "locked" or "unlocked".
+    pub state: String,
+    /// Whether locking a vault also locks the list.
+    pub lock_with_vault: bool,
+    /// Empty while the list is locked.
+    pub vaults: Vec<FfiVaultItem>,
+}
+
+impl From<VaultListView> for FfiVaultList {
+    fn from(v: VaultListView) -> Self {
+        Self {
+            state: v.state.as_str().into(),
+            lock_with_vault: v.lock_with_vault,
+            vaults: v.vaults.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
 /// The open vault, if it is in another app.
@@ -221,17 +276,6 @@ impl From<CopyDest> for FfiCopyDest {
         Self {
             path: v.path,
             remote_folder: v.remote_folder,
-        }
-    }
-}
-
-impl From<VaultEntry> for FfiVaultEntry {
-    fn from(v: VaultEntry) -> Self {
-        Self {
-            name: v.name,
-            place: v.place,
-            path: v.path,
-            remote: v.remote,
         }
     }
 }
@@ -2151,6 +2195,8 @@ pub struct FfiDirectProfile {
     pub pinned_host_key_sha256: Option<String>,
     /// `"saved_keystore"` or `"ask_every_time"`.
     pub credential_mode: String,
+    /// Comes first in the list.
+    pub pinned: bool,
 }
 
 impl fmt::Debug for FfiDirectProfile {
@@ -2183,6 +2229,7 @@ impl From<DirectProfile> for FfiDirectProfile {
                 DirectCredentialMode::SavedKeystore => "saved_keystore".into(),
                 DirectCredentialMode::AskEveryTime => "ask_every_time".into(),
             },
+            pinned: p.pinned,
         }
     }
 }
@@ -2231,6 +2278,7 @@ impl TryFrom<FfiDirectProfile> for DirectProfile {
             path_style: p.path_style,
             pinned_host_key_sha256: p.pinned_host_key_sha256,
             credential_mode: parse_direct_credential_mode(&p.credential_mode)?,
+            pinned: p.pinned,
         })
     }
 }

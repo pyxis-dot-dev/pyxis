@@ -27,13 +27,13 @@ pub use direct::{
 pub use fetch::with_cancel;
 
 use crate::errors::AppError;
-use crate::{AppService, FolderInfo, Session, VaultEntry, guard, panel};
+use crate::{AppService, FolderInfo, Session, guard, panel};
 use cache::PageCache;
 use fetch::{Fetcher, Limits, RemotePack};
 use mirror::{Place, Reach};
 use pyxis_core::container::{Container, PackSource};
 use pyxis_core::problem::Problem;
-use pyxis_core::store::{self, HEADER_FILE, VaultLock};
+use pyxis_core::store::{self, VaultLock};
 use pyxis_core::vault::{self, VaultKey};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -557,51 +557,13 @@ impl AppService {
         }
     }
 
-    /// The vaults in other apps that were opened before.
-    pub(crate) fn remote_vaults(&self) -> Vec<VaultEntry> {
-        self.purge_mirrors();
-        let Ok(root) = self.remote_root() else {
-            return Vec::new();
-        };
-        if self.device.pyxis_os {
-            return Vec::new();
-        }
-        let settings = guard(&self.settings).clone();
-        (mirror::all_in(&root).into_iter())
-            .filter(|(dir, _)| settings.is_known(dir) && dir.join(HEADER_FILE).is_file())
-            .map(|(dir, place)| VaultEntry {
-                name: place.name,
-                place: String::new(),
-                path: Some(dir.display().to_string()),
-                remote: true,
-            })
-            .collect()
-    }
-
-    /// Takes a vault in another app off the list, and deletes what is on this
-    /// device of it. The vault itself stays as it is.
-    pub fn forget_remote_vault(&self, path: &str) -> Result<(), AppError> {
-        let dir = Path::new(path);
-        if !self.is_remote(dir) {
-            return Err("That vault isn't on the list any more.".into());
-        }
-        if self.current_session().is_some_and(|s| s.dir == dir) {
-            return Err("Lock the vault first.".into());
-        }
-        guard(&self.settings).forget(dir);
-        self.save_settings_now();
-        let mut pending = guard(&self.pending);
-        if pending.as_deref() == Some(dir) {
-            *pending = None;
-        }
-        drop(pending);
-        self.purge_mirrors();
-        Ok(())
-    }
-
     /// Deletes the copies that nobody can get to any more: the vault was taken
     /// off the list, never unlocked, or is not to be remembered.
-    fn purge_mirrors(&self) {
+    pub(crate) fn purge_mirrors(&self) {
+        // While the list is locked, nobody knows which ones are on it.
+        if guard(&self.settings).list.closed {
+            return;
+        }
         // Not while one is being made. The next time will do.
         let _files = match self.remote.files.try_lock() {
             Ok(files) => files,
@@ -610,7 +572,7 @@ impl AppService {
         };
         let Ok(root) = self.remote_root() else { return };
         for (dir, place) in mirror::all_in(&root) {
-            let is_used = guard(&self.settings).is_known(&dir)
+            let is_used = guard(&self.settings).list.is_known(&dir)
                 || guard(&self.pending).as_ref() == Some(&dir)
                 || self.current_session().is_some_and(|s| s.dir == dir);
             if !is_used {

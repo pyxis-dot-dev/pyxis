@@ -5,7 +5,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/auth/pyxis_os_import_screen.dart';
+import 'package:pyxis/features/auth/pyxis_os_recover_screen.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
+import 'package:pyxis/platform/pyxis_os_import.dart';
 import 'package:pyxis/platform/pyxis_os_sticks.dart';
 
 /// pyxisOS start screen body (F9): USB sticks are blocked until the user
@@ -18,6 +20,8 @@ class PyxisOsSticksPanel extends StatefulWidget {
     this.loadSticks = listSticks,
     this.allowStickFn = allowStick,
     this.loadVolumes = findVolumes,
+    this.loadMountedVolumes = listMountedVolumes,
+    this.ejectVolumeFn = ejectVolume,
   });
 
   final PyxisAppController controller;
@@ -29,6 +33,10 @@ class PyxisOsSticksPanel extends StatefulWidget {
   })
   loadVolumes;
 
+  /// Like [loadVolumes], but mounts nothing.
+  final Future<List<PyxisOsVolume>> Function() loadMountedVolumes;
+  final Future<bool> Function(String uuid) ejectVolumeFn;
+
   @override
   State<PyxisOsSticksPanel> createState() => _PyxisOsSticksPanelState();
 }
@@ -38,6 +46,7 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
   List<PyxisOsVolume> _volumes = const [];
   bool _working = false;
   String? _message;
+  bool _messageIsProblem = true;
 
   /// The volume of the stick allowed last; its first vault gets the focus.
   String? _newestUuid;
@@ -46,6 +55,24 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
   /// opened, else the first stick that can be allowed. Focused after every
   /// action, once the buttons are enabled again.
   final FocusNode _nextStep = FocusNode(debugLabel: 'pyxisOS next step');
+
+  /// Focused after an eject that leaves no next step.
+  final FocusNode _lookAgain = FocusNode(debugLabel: 'pyxisOS look again');
+
+  Iterable<PyxisOsStick> get _blocked =>
+      _sticks.where((s) => !s.bootMedium && !s.allowed);
+
+  PyxisOsVault? get _firstVault {
+    final openable = _volumes
+        .expand((volume) => volume.vaults)
+        .where((vault) => vault.writable);
+    return openable.where((vault) => vault.uuid == _newestUuid).firstOrNull ??
+        openable.firstOrNull;
+  }
+
+  PyxisOsStick? get _firstStick => _firstVault == null
+      ? _blocked.where((s) => s.storageOnly).firstOrNull
+      : null;
 
   @override
   void initState() {
@@ -56,6 +83,7 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
   @override
   void dispose() {
     _nextStep.dispose();
+    _lookAgain.dispose();
     super.dispose();
   }
 
@@ -69,10 +97,11 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
   }
 
   Future<void> _run(Future<void> Function() action) async {
-    if (_working) return;
+    if (_working || !mounted) return;
     setState(() {
       _working = true;
       _message = null;
+      _messageIsProblem = true;
     });
     try {
       await action();
@@ -88,18 +117,57 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
     }
   }
 
-  Future<void> _refresh() => _run(() async {
-    final sticks = await widget.loadSticks();
-    final volumes = sticks.any((s) => s.allowed)
-        ? await widget.loadVolumes(wait: Duration.zero)
-        : const <PyxisOsVolume>[];
+  void _show(List<PyxisOsStick> sticks, List<PyxisOsVolume> volumes) {
     if (!mounted) return;
     widget.controller.osVolumes = volumes;
     setState(() {
       _sticks = sticks;
       _volumes = volumes;
     });
-  });
+  }
+
+  Future<void> _load() async {
+    final sticks = await widget.loadSticks();
+    final volumes = sticks.any((s) => s.allowed)
+        ? await widget.loadVolumes(wait: Duration.zero)
+        : const <PyxisOsVolume>[];
+    _show(sticks, volumes);
+  }
+
+  Future<void> _refresh() => _run(_load);
+
+  Future<void> _eject(PyxisOsVolume volume) async {
+    await _run(() async {
+      final bool blocked;
+      try {
+        blocked = await widget.ejectVolumeFn(volume.uuid);
+      } catch (_) {
+        await _load();
+        rethrow;
+      }
+      // A stick with another volume stays allowed, and [_load] would mount
+      // the ejected one again.
+      final sticks = await widget.loadSticks();
+      final anyAllowed = sticks.any((s) => s.allowed);
+      _show(
+        sticks,
+        anyAllowed
+            ? await widget.loadMountedVolumes()
+            : const <PyxisOsVolume>[],
+      );
+      _messageIsProblem = !blocked && anyAllowed;
+      _message = _messageIsProblem
+          ? 'This volume is closed, but pyxisOS did not block its USB stick '
+                'again. If the stick has another volume here, eject that one '
+                'too before you unplug it.'
+          : 'You can unplug the USB stick now.';
+    });
+    if (mounted && _firstVault == null && _firstStick == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _lookAgain.requestFocus();
+      });
+    }
+  }
 
   Future<void> _allow(PyxisOsStick stick) => _run(() async {
     final known = {for (final volume in _volumes) volume.uuid};
@@ -152,7 +220,86 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
     );
     nameCtrl.dispose();
     if (name == null || name.isEmpty) return;
-    await widget.controller.createOsVault(volume, name);
+    await _run(() async {
+      await widget.controller.createOsVault(volume, name);
+      await _reloadOnStart();
+    });
+  }
+
+  /// A failed action may have unmounted the stick (sysd ends an exposure
+  /// together with its read-only mount).
+  Future<void> _reloadOnStart() async {
+    if (mounted && widget.controller.screen == AppScreen.start) await _load();
+  }
+
+  Future<void> _openTool(Future<void> Function() open) async {
+    await open();
+    await _run(_reloadOnStart);
+  }
+
+  Widget _vaultRow(PyxisOsVault vault, bool busy) {
+    final p = PyxisPalette.of(context);
+    final c = widget.controller;
+    final importTargets = writableImportTargets(vault, _volumes);
+    final canRecover = writableRecoverTargets(vault, _volumes).isNotEmpty;
+    final place = vault.writable
+        ? 'On a USB stick'
+        : 'On a USB stick (ext4: read-only for now)';
+    return Row(
+      children: [
+        Expanded(
+          child: ListTile(
+            focusNode: identical(vault, _firstVault) ? _nextStep : null,
+            leading: const PyxisIcon('lock', size: 18),
+            title: Text(vault.directory),
+            subtitle: Text(
+              vault.hasPhraseFiles
+                  ? '$place · Phrase folder found, not checked yet'
+                  : place,
+              style: TextStyle(color: p.muted, fontSize: 12),
+            ),
+            onTap: busy || !vault.writable
+                ? null
+                : () => unawaited(c.openOsVault(vault)),
+          ),
+        ),
+        if (importTargets.isNotEmpty || canRecover)
+          _MoreActionsButton(
+            busy: busy,
+            actions: [
+              if (importTargets.isNotEmpty)
+                (
+                  label: 'Import to another stick',
+                  icon: 'folder-input',
+                  run: () => unawaited(
+                    _openTool(
+                      () => openPyxisOsImportScreen(
+                        context,
+                        controller: c,
+                        source: vault,
+                        targets: importTargets,
+                      ),
+                    ),
+                  ),
+                ),
+              if (canRecover)
+                (
+                  label: 'Recover damaged vault',
+                  icon: 'rotate-ccw',
+                  run: () => unawaited(
+                    _openTool(
+                      () => openPyxisOsRecoverScreen(
+                        context,
+                        controller: c,
+                        source: vault,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+      ],
+    );
   }
 
   @override
@@ -162,16 +309,6 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
     final busy = _working || c.busy;
     final userSticks = _sticks.where((s) => !s.bootMedium).toList();
     final hasBootMedium = _sticks.any((s) => s.bootMedium);
-    final blocked = userSticks.where((s) => !s.allowed).toList();
-    final openable = _volumes
-        .expand((volume) => volume.vaults)
-        .where((vault) => vault.writable);
-    final firstVault =
-        openable.where((vault) => vault.uuid == _newestUuid).firstOrNull ??
-        openable.firstOrNull;
-    final firstStick = firstVault == null
-        ? blocked.where((s) => s.storageOnly).firstOrNull
-        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -180,28 +317,31 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                for (final vault in volume.vaults) ...[
-                  ListTile(
-                    focusNode: identical(vault, firstVault) ? _nextStep : null,
-                    leading: const PyxisIcon('lock', size: 18),
-                    title: Text(vault.directory),
-                    subtitle: Text(
-                      volume.writable
-                          ? 'On a USB stick'
-                          : 'On a USB stick (ext4: read-only for now)',
-                      style: TextStyle(color: p.muted, fontSize: 12),
-                    ),
-                    onTap: busy || !vault.writable
-                        ? null
-                        : () => unawaited(c.openOsVault(vault)),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 8, 0),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          volume.label,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: p.muted,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () => unawaited(_eject(volume)),
+                        child: const Text('Eject'),
+                      ),
+                    ],
                   ),
-                  PyxisOsImportButton(
-                    controller: c,
-                    source: vault,
-                    volumes: _volumes,
-                    busy: busy,
-                  ),
-                ],
+                ),
+                for (final vault in volume.vaults) _vaultRow(vault, busy),
                 for (final name in volume.syncedVaults)
                   ListTile(
                     enabled: false,
@@ -235,11 +375,11 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
           ),
           const SizedBox(height: 12),
         ],
-        for (final stick in blocked)
+        for (final stick in _blocked)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: OutlinedButton.icon(
-              focusNode: identical(stick, firstStick) ? _nextStep : null,
+              focusNode: identical(stick, _firstStick) ? _nextStep : null,
               onPressed: busy || !stick.storageOnly
                   ? null
                   : () => _allow(stick),
@@ -275,10 +415,14 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
             child: Text(
               _message!,
               textAlign: TextAlign.center,
-              style: TextStyle(color: p.warning, fontSize: 13),
+              style: TextStyle(
+                color: _messageIsProblem ? p.warning : p.success,
+                fontSize: 13,
+              ),
             ),
           ),
         TextButton.icon(
+          focusNode: _lookAgain,
           onPressed: busy ? null : _refresh,
           icon: _working
               ? const SizedBox(
@@ -292,6 +436,51 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
       ],
     );
   }
+}
+
+typedef _VaultAction = ({String label, String icon, VoidCallback run});
+
+/// The less common actions for one vault. Opening it focuses the first one.
+class _MoreActionsButton extends StatefulWidget {
+  const _MoreActionsButton({required this.busy, required this.actions});
+
+  final bool busy;
+  final List<_VaultAction> actions;
+
+  @override
+  State<_MoreActionsButton> createState() => _MoreActionsButtonState();
+}
+
+class _MoreActionsButtonState extends State<_MoreActionsButton> {
+  final FocusNode _button = FocusNode(debugLabel: 'More actions');
+
+  @override
+  void dispose() {
+    _button.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => MenuAnchor(
+    childFocusNode: _button,
+    menuChildren: [
+      for (final (i, action) in widget.actions.indexed)
+        MenuItemButton(
+          autofocus: i == 0,
+          leadingIcon: PyxisIcon(action.icon, size: 16),
+          onPressed: widget.busy ? null : action.run,
+          child: Text(action.label),
+        ),
+    ],
+    builder: (context, menu, _) => IconButton(
+      focusNode: _button,
+      icon: const Icon(Icons.more_vert, size: 20),
+      tooltip: 'More actions',
+      onPressed: widget.busy
+          ? null
+          : () => menu.isOpen ? menu.close() : menu.open(),
+    ),
+  );
 }
 
 /// LAW-04.6: the user's phrase (or why there is none), above the password.

@@ -8,10 +8,11 @@
 //! * drag and drop onto the window.
 
 use crate::AppError;
+use crate::list_lock::{self, ListState};
 use crate::providers::EventSink;
+use crate::vault_list::VaultList;
 use crate::{
-    AddResult, AppService, DROP_VALID_FOR, DrainOps, FolderInfo, Progress, classify, config, guard,
-    import, rw_write,
+    AddResult, AppService, DROP_VALID_FOR, DrainOps, Progress, config, guard, import, rw_write,
 };
 use pyxis_core::rekey::{self, RekeyError, RekeyObserver};
 use pyxis_core::store;
@@ -307,15 +308,8 @@ impl AppService {
     /// After a successful unlock/create: remember the folder (if that setting
     /// is on) and save the settings file.
     pub fn remember_vault(&self, dir: &Path) {
-        let list_it = self.is_remote(dir)
-            || crate::Platform::CURRENT == crate::Platform::Android
-                && crate::Platform::CURRENT.vaults_anywhere()
-                && self
-                    .vaults_root()
-                    .ok()
-                    .flatten()
-                    .is_none_or(|root| dir.parent() != Some(root.as_path()));
         let changed = {
+            let list_it = self.belongs_on_the_list(dir);
             let mut s = guard(&self.settings);
             let last = s.remember(dir);
             let known = list_it && s.remember_known(dir);
@@ -333,9 +327,7 @@ impl AppService {
 
     /// Writes the current settings to settings.json (if we have a folder).
     fn save_settings_file(&self) -> Option<String> {
-        let dir = guard(&self.config_dir).clone()?;
-        let settings = guard(&self.settings).clone();
-        match config::save(&dir, &settings) {
+        match self.write_settings() {
             Ok(()) => None,
             Err(e) => {
                 eprintln!("pyxis: couldn't save the settings: {}", e.kind());
@@ -350,12 +342,25 @@ impl AppService {
             *guard(&self.settings_note) = config::LoadNote::Unreadable;
             return;
         };
-        let (settings, note) = config::load(&dir);
+        let (mut settings, note) = config::load(&dir);
         if matches!(
             note,
             config::LoadNote::Unreadable | config::LoadNote::NewerVersion
         ) {
             eprintln!("pyxis: settings file not usable ({note:?}); using defaults");
+        }
+        self.load_list(&dir, &mut settings);
+        // Older versions had only the last vault on a computer. The next one
+        // that is opened must not take its place.
+        if let Some(last) = settings.list.last_vault_path()
+            && !settings
+                .list
+                .known_vaults
+                .iter()
+                .any(|p| Path::new(p) == last)
+            && self.belongs_on_the_list(&last)
+        {
+            settings.remember_known(&last);
         }
         *guard(&self.settings) = settings;
         *guard(&self.settings_note) = note;
@@ -386,7 +391,7 @@ impl AppService {
             container_grow: s.container_grow,
             delete_after_import: s.delete_after_import
                 && self.device.allows(crate::Feature::DeleteOriginals),
-            last_vault: s.last_vault_path().map(|p| LastVault {
+            last_vault: s.list.last_vault_path().map(|p| LastVault {
                 name: self
                     .remote_name(&p)
                     .or_else(|| Some(p.file_name()?.to_string_lossy().into_owned()))
@@ -418,6 +423,9 @@ impl AppService {
     pub fn save_settings(&self, settings: SettingsInput) -> Result<SettingsView, AppError> {
         if !config::Settings::valid_auto_lock(settings.auto_lock_minutes) {
             return Err("That auto-lock time isn't one of the choices.".into());
+        }
+        if !settings.remember_last_vault && self.list_state() == ListState::Locked {
+            return Err(list_lock::list_is_locked());
         }
         if settings.delete_after_import == Some(true) {
             self.check_feature(crate::Feature::DeleteOriginals)?;
@@ -522,48 +530,20 @@ impl AppService {
             if let Some(reduced) = settings.reduced_motion {
                 s.reduced_motion = reduced;
             }
-            if !s.remember_last_vault {
-                s.last_vault = None;
-                s.known_vaults.clear();
+            if !s.remember_last_vault && !s.list.closed {
+                s.list = VaultList::default();
             }
             let auto = s.container_grow == config::ContainerGrow::Auto;
             drop(s);
             self.apply_container_grow_setting(auto);
         }
-        let notice = self.save_settings_file();
+        let mut notice = self.save_settings_file();
+        // Nothing is remembered, so there is nothing to lock.
+        if !settings.remember_last_vault && self.list_state() == ListState::Unlocked {
+            self.disable_list_lock()?;
+            notice = None;
+        }
         Ok(self.settings_view(notice))
-    }
-
-    /// The "Forget" link: drop the remembered folder.
-    pub fn forget_last_vault(&self) -> SettingsView {
-        guard(&self.settings).last_vault = None;
-        let notice = self.save_settings_file();
-        self.settings_view(notice)
-    }
-
-    /// "Unlock <folder>" on the start screen.
-    pub fn open_last_vault(&self) -> Result<FolderInfo, AppError> {
-        let mut path = guard(&self.settings)
-            .last_vault_path()
-            .ok_or("No vault is remembered.")?;
-        if path.is_file() {
-            path = crate::vault_dir_of_header(&path)?;
-        }
-        if !path.is_dir() {
-            return Err(
-                "The remembered vault isn't there (moved, renamed, or on a drive that \
-                 isn't connected). Open it again with \"Open vault…\"."
-                    .into(),
-            );
-        }
-        self.check_vault_location(&path)?;
-        let kind = classify(&path)?;
-        if kind != "vault" {
-            return Err("The remembered folder is no longer a vault.".into());
-        }
-        *guard(&self.pending) = Some(path.clone());
-        self.clear_pending_keyfile();
-        Ok(self.folder_info(&path))
     }
 
     /// Facts about the app.

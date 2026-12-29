@@ -48,12 +48,17 @@ class PyxisOsVault {
     required this.uuid,
     required this.directory,
     required this.filesystem,
+    this.hasPhraseFiles = false,
   });
 
   final String device;
   final String uuid;
   final String directory;
   final String filesystem;
+
+  /// The folder has a `pyxisos-phrase` folder. Anyone can make one, so this
+  /// says nothing about the phrase itself (LAW-04.6); [showPhrase] does.
+  final bool hasPhraseFiles;
 
   /// The read-only copy (LAW-03.3).
   String get readOnlyPath => '/run/pyxis/mounts/$uuid/$directory';
@@ -87,6 +92,11 @@ class PyxisOsVolume {
       .followedBy(syncedVaults);
 
   bool get writable => filesystem == 'vfat' || filesystem == 'exfat';
+
+  String get label {
+    final fs = filesystem.isEmpty ? 'USB' : filesystem.toUpperCase();
+    return 'USB stick ($fs · $uuid)';
+  }
 }
 
 /// Parses a `usb_storage_list` reply from pyxis-sysd.
@@ -115,6 +125,16 @@ Future<List<PyxisOsStick>> listSticks() async =>
 
 Future<void> allowStick(int id) =>
     sysdCall({'op': 'usb_storage_allow', 'id': id});
+
+/// Unmounts the volume [uuid]. True if sysd also blocked its stick again. It
+/// does not while another volume of the same USB device is mounted (M8).
+Future<bool> ejectVolume(String uuid, {SysdCaller call = sysdCall}) async {
+  final reply = await call({
+    'op': 'device_eject',
+    'uuid': uuid,
+  }, timeout: const Duration(seconds: 60));
+  return reply['usb_blocked'] == true;
+}
 
 /// Mounts every listed volume read-only and returns those that sysd could
 /// mount, with their vault folders. Volumes of a just-allowed stick take a
@@ -322,12 +342,17 @@ Future<({List<PyxisOsVault> vaults, List<String> synced})> _vaultFolders(
         }
       }
       if (containerType != FileSystemEntityType.file) continue;
+      final phraseType = await FileSystemEntity.type(
+        '${entry.path}/pyxisos-phrase',
+        followLinks: false,
+      );
       found.add(
         PyxisOsVault(
           device: device,
           uuid: uuid,
           directory: Uri.decodeComponent(name),
           filesystem: filesystem,
+          hasPhraseFiles: phraseType == FileSystemEntityType.directory,
         ),
       );
     }

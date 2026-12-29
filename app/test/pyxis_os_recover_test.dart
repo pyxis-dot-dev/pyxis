@@ -1230,6 +1230,7 @@ void main() {
       File('${volAGood.path}/vault.pxh')
           .writeAsBytesSync(const [0x50, 0x59, 0x58, 0x48]);
       File('${volAGood.path}/vault.pxc').writeAsBytesSync(const [1, 2, 3, 4]);
+      Directory('${volAGood.path}/pyxisos-phrase').createSync();
 
       // Missing vault.pxc -> must NOT be listed as a vault folder.
       final volAMissingPxc = Directory('${mountRoot.path}/AAAA-1111/HeaderOnly')
@@ -1295,6 +1296,7 @@ void main() {
       ]);
       expect(volumes[0].writable, isTrue);
       expect(volumes[0].vaults.map((v) => v.directory).toList(), ['Photos']);
+      expect(volumes[0].vaults.single.hasPhraseFiles, isTrue);
       expect(volumes[0].syncedVaults, ['Synced']);
       expect(volumes[0].folderNames, ['Photos', 'Synced']);
       expect(volumes[1].writable, isTrue);

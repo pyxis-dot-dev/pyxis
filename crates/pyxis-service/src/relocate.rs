@@ -1,5 +1,5 @@
-//! Vaults that live anywhere: "Move vault…" and, on Android (sideload
-//! build), turning the folder picker's answer into a real path.
+//! Vaults that live anywhere: "Move vault…", deleting one and, on Android
+//! (sideload build), turning the folder picker's answer into a real path.
 //!
 //! # Moving a vault (never decrypts)
 //!
@@ -27,7 +27,10 @@
 //! overwriting flash storage doesn't reliably erase anyway.
 
 use crate::errors::AppError;
-use pyxis_core::container::{PACKS_DIR, ROOTS_DIR, pack_files};
+use pyxis_core::container::{
+    COMMIT_MARKER, OLD_CONTAINER, OLD_HEADER, PACKS_DIR, PENDING_CONTAINER, PENDING_HEADER,
+    ROOTS_DIR, pack_files,
+};
 use pyxis_core::problem::Problem;
 use pyxis_core::quick::{QUICK_FILE, QUICK_STATE_FILE};
 use pyxis_core::store::{self, CONTAINER_FILE, HEADER_FILE, LOCK_FILE};
@@ -260,6 +263,104 @@ fn is_leftover(dir: &Path) -> bool {
     kind(dir).is_ok_and(|kind| kind.is_dir())
         && kind(&dir.join(MOVING_FILE)).is_ok_and(|kind| kind.is_file())
         && kind(&dir.join(HEADER_FILE)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Deletes the vault in `dir`, but nothing else that is in its folder. Returns
+/// whether the folder is gone too.
+///
+/// The header goes first: what is left if this is interrupted is no vault any
+/// more, and nothing in it can be decrypted, not even with the password. The
+/// files are deleted, not wiped, for the same reason as after a move.
+pub fn delete_vault(dir: &Path) -> Result<bool, AppError> {
+    let meta = fs::symlink_metadata(dir).map_err(AppError::of)?;
+    if !meta.is_dir() {
+        return Err(err(Problem::InvalidInput, "That isn't a vault folder."));
+    }
+    // Not while a program has it open. The header may be damaged, so it isn't
+    // read, and an interrupted rekey is deleted with the rest.
+    let lock = store::VaultLock::try_exclusive(dir)
+        .map_err(AppError::of)?
+        .ok_or_else(|| AppError::of(store::StoreError::Busy))?;
+    let mut files = files_of(dir, is_vault_file).map_err(AppError::of)?;
+    // With those of an interrupted rekey, of which one may be the good one.
+    files.sort_by_key(|file| {
+        !(file.file_name().and_then(|name| name.to_str()))
+            .is_some_and(|name| name.starts_with(HEADER_FILE))
+    });
+    let dirs = VAULT_DIRS.map(|name| dir.join(name));
+    for vault_dir in &dirs {
+        files.extend(
+            files_of(vault_dir, |name| {
+                let name = without_temp(name);
+                name.ends_with(".pxp") || name.ends_with(".pxr")
+            })
+            .map_err(AppError::of)?,
+        );
+    }
+    for file in files {
+        match fs::remove_file(file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(AppError::of(e)),
+            _ => {}
+        }
+    }
+    sync_dir(dir);
+    drop(lock);
+    // What can't be deleted now is not worth an error: no lock is in it, and
+    // an empty folder is only untidy.
+    let _ = fs::remove_file(dir.join(LOCK_FILE));
+    for vault_dir in &dirs {
+        let _ = fs::remove_dir(vault_dir);
+    }
+    Ok(fs::remove_dir(dir).is_ok())
+}
+
+/// The files of a vault that are right in its folder, but for its lock.
+fn is_vault_file(name: &str) -> bool {
+    let name = without_temp(name);
+    VAULT_FILES.contains(&name)
+        || [
+            MOVING_FILE,
+            PENDING_HEADER,
+            PENDING_CONTAINER,
+            OLD_HEADER,
+            OLD_CONTAINER,
+            COMMIT_MARKER,
+        ]
+        .contains(&name)
+}
+
+/// `vault.pxh` for `vault.pxh.pxtmp` and `vault.pxh.0123456789abcdef.pxtmp`.
+fn without_temp(name: &str) -> &str {
+    let Some(rest) = name.strip_suffix(TMP_SUFFIX) else {
+        return name;
+    };
+    match rest.rsplit_once('.') {
+        Some((name, random))
+            if random.len() == 16 && random.bytes().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            name
+        }
+        _ => rest,
+    }
+}
+
+/// The files in `dir` with a name that `is_ours`. None if there is no such
+/// folder, or if it is a link to one.
+fn files_of(dir: &Path, is_ours: impl Fn(&str) -> bool) -> io::Result<Vec<PathBuf>> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => return Ok(Vec::new()),
+    }
+    let mut files = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let is_file = !item.file_type()?.is_dir();
+        if is_file && item.file_name().to_str().is_some_and(&is_ours) {
+            files.push(item.path());
+        }
+    }
+    Ok(files)
 }
 
 /// Deletes the copy that a move was making in `copy`, but only if it holds

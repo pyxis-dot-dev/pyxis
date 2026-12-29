@@ -65,7 +65,7 @@ pub struct QuickRuntime {
     pub(crate) files: Mutex<()>,
 }
 
-fn read_now(ks: &dyn Keystore) -> Now {
+pub(crate) fn read_now(ks: &dyn Keystore) -> Now {
     #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
     {
         clock::now(ks.device().boot_count)
@@ -119,7 +119,7 @@ pub fn resolve_policy(preset: Option<&str>, custom: Option<Policy>) -> Result<Po
 }
 
 impl AppService {
-    fn quick_root(&self) -> Result<PathBuf, AppError> {
+    pub(crate) fn quick_root(&self) -> Result<PathBuf, AppError> {
         Ok(self.providers.paths.app_data_dir()?.join("quick"))
     }
 
@@ -127,7 +127,7 @@ impl AppService {
         Place::new(&self.quick_root()?, dir)
     }
 
-    fn quick_password_here(&self, dir: &Path) -> bool {
+    pub(crate) fn quick_password_here(&self, dir: &Path) -> bool {
         guard(&self.quick.password_here).contains(dir)
     }
 
@@ -138,7 +138,22 @@ impl AppService {
         guard(&self.pending).clone()
     }
 
-    fn quick_aliases_in_use(&self) -> Vec<String> {
+    /// Whether the vault in `dir` can be unlocked with the fingerprint, or could
+    /// if its rules didn't ask for the password now.
+    pub(crate) fn has_quick_unlock(&self, dir: &Path) -> bool {
+        self.providers.keystore.is_some()
+            && self.quick_place(dir).is_ok_and(|place| place.is_set_up())
+    }
+
+    pub(crate) fn quick_aliases_in_use(&self) -> Vec<String> {
+        // Which vaults there are is not known, so none is given up.
+        if guard(&self.settings).list.closed {
+            let root = self.quick_root().ok();
+            let all = root.and_then(|root| std::fs::read_dir(root).ok());
+            return (all.into_iter().flatten().flatten())
+                .filter_map(|item| flow::alias_in(&item.path()))
+                .collect();
+        }
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Ok(Some(root)) = self.vaults_root() {
             dirs.extend(
@@ -151,21 +166,23 @@ impl AppService {
         }
         {
             let s = guard(&self.settings);
-            dirs.extend(s.known_vaults.iter().map(PathBuf::from));
-            dirs.extend(s.last_vault_path());
+            dirs.extend(s.list.known_vaults.iter().map(PathBuf::from));
+            dirs.extend(s.list.last_vault_path());
         }
         let Ok(root) = self.quick_root() else {
             return Vec::new();
         };
         dirs.iter()
             .filter_map(|d| Place::new(&root, d).ok())
-            .filter_map(|p| flow::alias_in(&p.files))
+            .map(|p| p.files)
+            .chain([Place::of_list(&root, Path::new("")).files])
+            .filter_map(|files| flow::alias_in(&files))
             .collect()
     }
 
     /// Comes first. On a TV there is no quick unlock, and checking a password
     /// for it would lock the vault, which leaves a file next to it.
-    fn require_keystore(&self) -> Result<&dyn Keystore, AppError> {
+    pub(crate) fn require_keystore(&self) -> Result<&dyn Keystore, AppError> {
         if self.device.tv {
             return Err(AppError::kind(Problem::NotOnThisDevice));
         }

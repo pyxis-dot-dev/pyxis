@@ -134,24 +134,57 @@ abstract class PyxisBackend {
 
   FfiSettingsView getSettings();
   Future<FfiSettingsView> saveSettings(FfiSettingsInput input);
-  Future<FfiSettingsView> forgetLastVault();
 
   Future<FfiFolderInfo?> pickFolder();
   Future<FfiFolderInfo?> pickVault();
   Future<FfiFolderInfo> selectFolderPath(String path);
-  Future<FfiFolderInfo> openLastVault();
-  Future<FfiFolderInfo> openKnownVault(String path);
-  Future<List<FfiVaultEntry>> mobileVaults();
+
+  /// The start screen's vaults. The calls below take the id of one of them.
+  Future<FfiVaultList> listVaults();
+  Future<FfiFolderInfo> openKnownVault(String id);
+
+  /// Puts a vault on the list without opening it. Returns its id, or null if
+  /// the picker was cancelled.
+  Future<String?> addExistingVault();
+  Future<String> addVaultPath(String path);
+  Future<void> forgetVault(String id);
+  Future<void> forgetAllVaults();
+
+  /// Lets the user say where a missing vault is now.
+  Future<String?> locateVault(String id);
+  Future<void> pinVault(String id, {required bool pinned});
+
+  /// An empty [label] is the name of the folder again.
+  Future<void> setVaultLabel(String id, String label);
+
+  /// Deletes a vault for good. [folderName] is what the user typed. Returns
+  /// whether its folder is gone too.
+  Future<bool> deleteVault(String id, {required String folderName});
+
+  /// A password for the list itself.
+  Future<void> listLockEnable(String password);
+  Future<void> listLockUnlock(String password);
+  Future<void> listLockNow();
+  Future<void> listLockChangePassword({
+    required String old,
+    required String new_,
+  });
+  Future<void> listLockDisable();
+  Future<void> listLockReset();
+  Future<void> listLockSetWithVault({required bool enabled});
+  Future<FfiQuickStatus> listQuickStatus();
+  Future<void> listQuickEnable(String password);
+  Future<void> listQuickUnlock();
+  Future<void> listQuickDisable();
   Future<FfiFolderInfo> mobileChooseVault({
     required String name,
     required bool create,
     String? place,
   });
-  Future<FfiMoveResult?> moveVault(String vault);
+  Future<FfiMoveResult?> moveVault(String id);
 
   /// Android: a vault that another app has, such as one for a server.
   Future<FfiFolderInfo?> pickRemoteVault();
-  Future<void> forgetRemoteVault(String path);
 
   /// Looks what was saved in the open vault since, if another app has it.
   Future<void> refreshRemote();
@@ -176,6 +209,10 @@ abstract class PyxisBackend {
     required String profileId,
     required String mode,
     String? credential,
+  });
+  Future<FfiDirectProfile> directRemoteSetPinned({
+    required String profileId,
+    required bool pinned,
   });
   Future<FfiFolderInfo> directRemoteSelect({
     required String profileId,
@@ -472,8 +509,6 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<FfiSettingsView> saveSettings(FfiSettingsInput input) =>
       _handle.saveSettings(settings: input);
   @override
-  Future<FfiSettingsView> forgetLastVault() => _handle.forgetLastVault();
-  @override
   Future<FfiFolderInfo?> pickFolder() => _handle.pickFolder();
   @override
   Future<FfiFolderInfo?> pickVault() => _handle.pickVault();
@@ -481,12 +516,58 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<FfiFolderInfo> selectFolderPath(String path) =>
       _handle.selectFolderPath(path: path);
   @override
-  Future<FfiFolderInfo> openLastVault() => _handle.openLastVault();
+  Future<FfiVaultList> listVaults() => _handle.listVaults();
   @override
-  Future<FfiFolderInfo> openKnownVault(String path) =>
-      _handle.openKnownVault(path: path);
+  Future<FfiFolderInfo> openKnownVault(String id) =>
+      _handle.openKnownVault(id: id);
   @override
-  Future<List<FfiVaultEntry>> mobileVaults() => _handle.mobileVaults();
+  Future<String?> addExistingVault() => _handle.addExistingVault();
+  @override
+  Future<String> addVaultPath(String path) => _handle.addVaultPath(path: path);
+  @override
+  Future<void> forgetVault(String id) => _handle.forgetVault(id: id);
+  @override
+  Future<void> forgetAllVaults() => _handle.forgetAllVaults();
+  @override
+  Future<String?> locateVault(String id) => _handle.locateVault(id: id);
+  @override
+  Future<void> pinVault(String id, {required bool pinned}) =>
+      _handle.pinVault(id: id, pinned: pinned);
+  @override
+  Future<void> setVaultLabel(String id, String label) =>
+      _handle.setVaultLabel(id: id, label: label);
+  @override
+  Future<bool> deleteVault(String id, {required String folderName}) =>
+      _handle.deleteVault(id: id, folderName: folderName);
+  @override
+  Future<void> listLockEnable(String password) =>
+      _handle.listLockEnable(password: password);
+  @override
+  Future<void> listLockUnlock(String password) =>
+      _handle.listLockUnlock(password: password);
+  @override
+  Future<void> listLockNow() => _handle.listLockNow();
+  @override
+  Future<void> listLockChangePassword({
+    required String old,
+    required String new_,
+  }) => _handle.listLockChangePassword(old: old, new_: new_);
+  @override
+  Future<void> listLockDisable() => _handle.listLockDisable();
+  @override
+  Future<void> listLockReset() => _handle.listLockReset();
+  @override
+  Future<void> listLockSetWithVault({required bool enabled}) =>
+      _handle.listLockSetWithVault(enabled: enabled);
+  @override
+  Future<FfiQuickStatus> listQuickStatus() => _handle.listQuickStatus();
+  @override
+  Future<void> listQuickEnable(String password) =>
+      _handle.listQuickEnable(password: password);
+  @override
+  Future<void> listQuickUnlock() => _handle.listQuickUnlock();
+  @override
+  Future<void> listQuickDisable() => _handle.listQuickDisable();
   @override
   Future<FfiFolderInfo> mobileChooseVault({
     required String name,
@@ -494,13 +575,9 @@ class FfiPyxisBackend implements PyxisBackend {
     String? place,
   }) => _handle.mobileChooseVault(name: name, create: create, place: place);
   @override
-  Future<FfiMoveResult?> moveVault(String vault) =>
-      _handle.moveVault(vault: vault);
+  Future<FfiMoveResult?> moveVault(String id) => _handle.moveVault(id: id);
   @override
   Future<FfiFolderInfo?> pickRemoteVault() => _handle.pickRemoteVault();
-  @override
-  Future<void> forgetRemoteVault(String path) =>
-      _handle.forgetRemoteVault(path: path);
   @override
   Future<void> refreshRemote() => _handle.refreshRemote();
   @override
@@ -537,6 +614,11 @@ class FfiPyxisBackend implements PyxisBackend {
     mode: mode,
     credential: credential,
   );
+  @override
+  Future<FfiDirectProfile> directRemoteSetPinned({
+    required String profileId,
+    required bool pinned,
+  }) => _handle.directRemoteSetPinned(profileId: profileId, pinned: pinned);
   @override
   Future<FfiFolderInfo> directRemoteSelect({
     required String profileId,

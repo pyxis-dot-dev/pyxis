@@ -464,7 +464,7 @@ fn old_files_in_the_vault_folder_are_removed_and_need_a_new_setup() {
     let ks = FakeKeystore::new();
     // Set up the old way: files beside vault.pxh.
     let old = Place {
-        vault: v.dir.clone(),
+        opens: Opens::Vault(v.dir.clone()),
         files: v.dir.clone(),
     };
     enable(&old, &v.key, &ks, Policy::BALANCED, false, &at(0), &[]).unwrap();
