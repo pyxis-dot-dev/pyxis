@@ -163,16 +163,21 @@ impl VaultList {
             .filter(|text| !self.closed && is_storable(text))
     }
 
-    /// A vault moved from `from` to `to`: every remembered path follows.
+    /// A vault moved from `from` to `to`: every remembered path follows, also
+    /// one that is written differently, such as with `/` on Windows.
     pub fn vault_moved(&mut self, from: &Path, to: &Path) {
-        let (Some(from), Some(to)) = (from.to_str(), to.to_str()) else {
+        let (Some(from_id), Some(to_id)) = (from.to_str(), to.to_str()) else {
             return;
         };
-        if self.last_vault.as_deref() == Some(from) {
-            self.last_vault = Some(to.to_owned());
+        if self.last_vault_path().as_deref() == Some(from) {
+            self.last_vault = Some(to_id.to_owned());
         }
-        replace(&mut self.known_vaults, from, to);
-        self.id_changed(from, to);
+        let known = &mut self.known_vaults;
+        if let Some(at) = known.iter().position(|path| Path::new(path) == from) {
+            known.retain(|path| Path::new(path) != from && Path::new(path) != to);
+            known.insert(at.min(known.len()), to_id.to_owned());
+        }
+        self.id_changed(from_id, to_id);
     }
 
     /// What the user chose for the vault `from` is now for `to`.
@@ -320,6 +325,20 @@ mod tests {
         list.forget(Path::new(&new));
         list.forget(Path::new(&old));
         assert!(list.is_empty());
+    }
+
+    #[test]
+    fn a_moved_vault_is_found_however_its_path_was_written() {
+        let (old, new) = (abs("/vaults/old"), abs("/new"));
+        let mut list = VaultList::default();
+        // The same folder: `//` counts as `/`.
+        let written = abs("/vaults//old");
+        list.remember(Path::new(&written));
+        list.remember_known(Path::new(&old));
+        list.remember_known(Path::new(&written));
+        list.vault_moved(Path::new(&old), Path::new(&new));
+        assert_eq!(list.last_vault.as_ref(), Some(&new));
+        assert_eq!(list.known_vaults, [new]);
     }
 
     #[test]
