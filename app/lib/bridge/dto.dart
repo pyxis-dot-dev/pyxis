@@ -2339,10 +2339,19 @@ class FfiRemoteDetails {
   /// What is on this device of it, encrypted.
   final BigInt cachedBytes;
 
-  const FfiRemoteDetails({required this.name, required this.cachedBytes});
+  /// It can only be viewed, because the user has not allowed Pyxis to change
+  /// files in its folder. Choosing the folder again asks for that.
+  final bool needsPermission;
+
+  const FfiRemoteDetails({
+    required this.name,
+    required this.cachedBytes,
+    required this.needsPermission,
+  });
 
   @override
-  int get hashCode => name.hashCode ^ cachedBytes.hashCode;
+  int get hashCode =>
+      name.hashCode ^ cachedBytes.hashCode ^ needsPermission.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2350,7 +2359,8 @@ class FfiRemoteDetails {
       other is FfiRemoteDetails &&
           runtimeType == other.runtimeType &&
           name == other.name &&
-          cachedBytes == other.cachedBytes;
+          cachedBytes == other.cachedBytes &&
+          needsPermission == other.needsPermission;
 }
 
 class FfiSalvageView {

@@ -5,6 +5,8 @@
 //!
 //! - no call changes a vault that can only be viewed, and one that is there to
 //!   change it is refused (Vault Law 20);
+//! - in a vault that another app has and lets Pyxis change, the same calls
+//!   change it as in any other, except for those labelled `Local`;
 //! - in any other vault, only calls labelled so change it, and they do;
 //! - nothing decrypted is saved on pyxisOS or on a TV;
 //! - only calls labelled so are operations, which run one at a time and have a
@@ -12,7 +14,7 @@
 
 use super::*;
 use crate::dto::{FfiArchiveFormat, FfiCompressionLevel, FfiConflictMode, FfiOpKind};
-use Label::{Changes, Exports, Long, Previews, Reads, Remote, Selected, Synced, Untried};
+use Label::{Changes, Exports, Local, Long, Previews, Reads, Remote, Selected, Synced, Untried};
 use pyxis_core::container::Container;
 use pyxis_core::store::{self, LOCK_FILE};
 use pyxis_core::vault::{self, Algorithm};
@@ -22,7 +24,7 @@ use pyxis_service::providers::{
     FilePickerProvider, HostProviders, PickedEntry, PickedTreeInfo, ShareProvider,
     StaticPathsProvider,
 };
-use pyxis_service::tree::{DIR_MIME, DocChild};
+use pyxis_service::tree::{DIR_MIME, DocChild, FLAG_DIR_SUPPORTS_CREATE};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -50,6 +52,9 @@ enum Label {
     /// Is an operation: see `pyxis_service::operation`. What is one only for a
     /// vault in another app, such as `unlock`, is not labelled.
     Long,
+    /// Is refused for any vault in another app: it writes a new `vault.pxh`,
+    /// needs all of the vault, or makes no sense there.
+    Local,
 
     // How it is tried:
     /// In a vault for a synced folder. Otherwise in one with a single file.
@@ -120,7 +125,7 @@ calls! { w =>
     [Reads] locate_vault(w.selected()) after w.picks("Other copy/vault.pxh");
     [Reads] pin_vault(w.selected(), true);
     [Reads] set_vault_label(w.selected(), "Mine".into());
-    [Changes Selected Long] delete_vault(w.selected(), "Photos".into()) after w.app.lock();
+    [Changes Selected Long Local] delete_vault(w.selected(), "Photos".into()) after w.app.lock();
     [Reads] list_lock_enable("list-test-pass".into());
     [Reads] list_lock_unlock("list-test-pass".into()) after {
         w.app.list_lock_enable("list-test-pass".into()).ok();
@@ -187,7 +192,7 @@ calls! { w =>
     [Changes Long] add_files(String::new(), None, None);
     [Changes Long] add_folder(String::new(), None, None) after w.picks("folder");
     [Changes Long] import_dropped(String::new(), None, None) after w.drops("new.txt");
-    [Changes Long] confirm_container_grow(w.token()) after {
+    [Changes Long Local] confirm_container_grow(w.token()) after {
         w.drops("large.bin");
         let result = w.app.import_dropped(String::new(), None, None);
         w.keep_token(result.ok().and_then(|r| r.pending_grow).map(|p| p.token));
@@ -261,15 +266,15 @@ calls! { w =>
     [Reads] app_info();
     [Reads] vault_size();
     [Reads] vault_details();
-    [Changes] grow_container(None);
+    [Changes Local] grow_container(None);
     [Reads] container_compaction_plan();
-    [Changes] compact_container() after w.app.grow_container(None);
+    [Changes Local] compact_container() after w.app.grow_container(None);
     [Reads Long] check_container();
     [Reads Long] save_open_version(false);
     [Reads Long] convert_vault(w.outside("converted"), PASSWORD.into(), true, false, false);
     [Reads Synced] sync_status();
     [Reads Synced] cleanup_details();
-    [Changes Synced Long] clean_up(false) after w.app.fm_delete(w.item("note.txt"));
+    [Changes Synced Long Local] clean_up(false) after w.app.fm_delete(w.item("note.txt"));
 
     // Merging another copy of the vault
     [Reads] merge_copies();
@@ -294,8 +299,8 @@ calls! { w =>
     [Reads Long] recover_container_into_dir(
         w.outside("Photos"), w.outside("empty"), PASSWORD.into(), PASSWORD.into(), false
     ) after w.app.lock();
-    [Changes] change_password(PASSWORD.into(), "another-test-pass".into(), Some("low".into()));
-    [Changes Long] rekey_vault(PASSWORD.into());
+    [Changes Local] change_password(PASSWORD.into(), "another-test-pass".into(), Some("low".into()));
+    [Changes Long Local] rekey_vault(PASSWORD.into());
     [Reads] kdf_benchmark();
 
     // Android biometric quick unlock
@@ -340,12 +345,12 @@ calls! { w =>
     [Reads] use_keyfile(w.outside("new.txt"));
     [Reads] generate_keyfile();
     [Reads] clear_pending_keyfile();
-    [Changes] generate_recovery_key(PASSWORD.into());
-    [Changes] remove_recovery_key(PASSWORD.into());
-    [Changes Selected] unlock_with_recovery_key(
+    [Changes Local] generate_recovery_key(PASSWORD.into());
+    [Changes Local] remove_recovery_key(PASSWORD.into());
+    [Changes Selected Local] unlock_with_recovery_key(
         template(w.kind).recovery_key.to_string(), "another-test-pass".into(), true, false
     ) after w.selects_again();
-    [Changes] set_keyfile(PASSWORD.into(), true) after {
+    [Changes Local] set_keyfile(PASSWORD.into(), true) after {
         w.picks("new.txt");
         w.app.pick_keyfile()
     };
@@ -402,8 +407,10 @@ enum Kind {
     ViewedSynced,
     /// One of the two copies of the superblock is damaged.
     Damaged,
-    /// In another app, such as one for a server.
+    /// In another app, such as one for a server, which only shows it.
     Remote,
+    /// In another app that lets Pyxis change it.
+    RemoteToChange,
     /// In the TV app.
     TvSingle,
     TvSynced,
@@ -424,8 +431,16 @@ impl Kind {
     fn is_synced(self) -> bool {
         matches!(
             self,
-            Kind::Synced | Kind::ViewedSynced | Kind::Remote | Kind::TvSynced
+            Kind::Synced
+                | Kind::ViewedSynced
+                | Kind::Remote
+                | Kind::RemoteToChange
+                | Kind::TvSynced
         )
+    }
+
+    fn is_remote(self) -> bool {
+        matches!(self, Kind::Remote | Kind::RemoteToChange)
     }
 
     fn is_tv(self) -> bool {
@@ -528,6 +543,8 @@ struct Host {
     tmp: TempDir,
     /// What the user picks next.
     pick: Mutex<PathBuf>,
+    /// The app that has the vault lets Pyxis change it.
+    takes_files: bool,
 }
 
 impl World {
@@ -535,6 +552,7 @@ impl World {
         let host = Arc::new(Host {
             tmp: TempDir::new().unwrap(),
             pick: Mutex::default(),
+            takes_files: kind == Kind::RemoteToChange,
         });
         let world_dir = host.tmp.path().to_path_buf();
         for dir in ["Photos", "Other copy", "empty", "folder", "app"] {
@@ -578,7 +596,7 @@ impl World {
     /// Locks the vault, which can be opened again then.
     fn selects_again(&self) {
         self.app.lock();
-        if self.kind == Kind::Remote {
+        if self.kind.is_remote() {
             self.app.pick_remote_vault().unwrap().unwrap();
         } else {
             self.app.select_folder_path(self.selected()).unwrap();
@@ -610,7 +628,10 @@ impl World {
             _ => self.app.unlock(PASSWORD.into()).unwrap(),
         }
         let info = self.app.vault_info().unwrap();
-        let can_be_changed = matches!(self.kind, Kind::Single | Kind::Synced | Kind::PyxisOs);
+        let can_be_changed = matches!(
+            self.kind,
+            Kind::Single | Kind::Synced | Kind::PyxisOs | Kind::RemoteToChange
+        );
         assert_eq!(info.read_only, !can_be_changed || ANDROID_TV);
         let entries = self.app.list_entries().unwrap().entries;
         assert_eq!(entries.len(), template(self.kind).ids.len());
@@ -642,7 +663,7 @@ impl World {
     /// The folder that this app has selected, which is a mirror if the vault
     /// is in another app.
     fn selected(&self) -> String {
-        if self.kind != Kind::Remote {
+        if !self.kind.is_remote() {
             return self.outside("Photos");
         }
         let vaults = self.app.list_vaults().unwrap().vaults;
@@ -722,6 +743,11 @@ impl Host {
     fn picked(&self) -> PathBuf {
         self.pick.lock().unwrap().clone()
     }
+
+    fn in_vault(&self, uri: &str) -> PathBuf {
+        let path = uri.strip_prefix("content://app/").unwrap();
+        self.tmp.path().join("Photos").join(path)
+    }
 }
 
 /// `content://app/<path in the vault>`
@@ -774,7 +800,11 @@ impl FilePickerProvider for Host {
                     name,
                     mime: if meta.is_dir() { DIR_MIME } else { "" }.into(),
                     size: if meta.is_dir() { 0 } else { meta.len() },
-                    flags: 0,
+                    flags: if self.takes_files {
+                        FLAG_DIR_SUPPORTS_CREATE
+                    } else {
+                        0
+                    },
                 }
             })
             .collect())
@@ -786,6 +816,30 @@ impl FilePickerProvider for Host {
             path => self.tmp.path().join("Photos").join(path),
         };
         Ok(File::open(path).unwrap())
+    }
+
+    fn can_change_tree(&self, _tree_uri: &str) -> bool {
+        self.takes_files
+    }
+
+    fn create_document(
+        &self,
+        _tree: &str,
+        parent: Option<&str>,
+        name: &str,
+        _mime: &str,
+    ) -> Result<(String, String), AppError> {
+        let uri = format!("{}/{name}", parent.unwrap());
+        File::create_new(self.in_vault(&uri)).unwrap();
+        Ok((uri, name.into()))
+    }
+
+    fn open_content_write(&self, uri: &str) -> Result<File, AppError> {
+        Ok(File::create(self.in_vault(uri)).unwrap())
+    }
+
+    fn discard_document(&self, uri: &str) -> bool {
+        fs::remove_file(self.in_vault(uri)).is_ok()
     }
 }
 
@@ -931,6 +985,37 @@ fn law20_a_vault_that_can_only_be_viewed_is_never_changed() {
                     wrong.push(format!("{kind:?}: {} lets the vault be changed", call.name));
                 }
             }
+        }
+    }
+    assert_none(wrong);
+}
+
+#[test]
+fn law20_a_vault_in_another_app_is_only_changed_by_what_is_safe_there() {
+    if ANDROID_TV {
+        return; // No vault can be changed there.
+    }
+    let mut wrong = Vec::new();
+    for call in CALLS {
+        let world = World::new(Kind::RemoteToChange);
+        (call.prepare)(&world);
+        let before = world.snapshot();
+        let result = (call.run)(&world);
+        let after = world.snapshot();
+        let is_to_change = call.is(Changes) && !call.is(Local);
+        if (after != before) != is_to_change {
+            wrong.push(format!(
+                "{}: does it change the vault? ({result:?})",
+                call.name
+            ));
+        }
+        if call.is(Changes) && result.is_ok() != is_to_change {
+            wrong.push(format!("{}: is it refused? ({result:?})", call.name));
+        }
+        // Another app may have no way to replace a file at once.
+        let is_replaced = |(path, old): (&PathBuf, &Vec<u8>)| after.get(path) != Some(old);
+        if before.iter().any(is_replaced) {
+            wrong.push(format!("{}: changes a file that is there", call.name));
         }
     }
     assert_none(wrong);

@@ -86,6 +86,7 @@ List<CommandPaletteItem> buildCommandPaletteItems({
   VoidCallback? onSetOsPhrase,
 }) {
   final readOnly = app.vaultInfo?.readOnly ?? false;
+  final isRemote = app.vaultInfo?.remote ?? false;
   final features = app.vaultInfo?.features;
   final items = <CommandPaletteItem>[];
 
@@ -198,7 +199,7 @@ List<CommandPaletteItem> buildCommandPaletteItems({
       ),
     );
   }
-  if (onOpenMerge != null && !readOnly) {
+  if (onOpenMerge != null && !readOnly && !isRemote) {
     items.add(
       CommandPaletteItem(
         title: 'Merge another copy',

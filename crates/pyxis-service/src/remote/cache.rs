@@ -174,6 +174,11 @@ impl PageCache {
         }
     }
 
+    /// The pack is not in the vault any more.
+    pub(super) fn remove(&self, id: &PackId) {
+        self.delete(&mut guard(&self.state), id);
+    }
+
     pub(super) fn clear(&self) {
         self.keep_only(&HashSet::new());
     }

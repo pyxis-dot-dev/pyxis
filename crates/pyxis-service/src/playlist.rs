@@ -146,7 +146,7 @@ mod tests {
             ("mp3 after zeros", b"\x00\x00\x00\xFF\xFB\x90\x64".to_vec()),
             ("aac", b"\xFF\xF1\x50\x80".to_vec()),
             ("aac in LOAS", b"V\xE0\x00\x20".to_vec()),
-            ("wma", b"0&\xB2\x75\x8E\x66\xCF\x11".to_vec()),
+            ("wma and wmv", b"0&\xB2\x75\x8E\x66\xCF\x11".to_vec()),
             ("mpg", b"\x00\x00\x01\xBA\x44".to_vec()),
             ("flv", b"FLV\x01\x05\x00\x00\x00\x09".to_vec()),
             ("ts", ts.clone()),

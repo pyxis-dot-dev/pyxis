@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) mod clean;
 pub(super) mod disk;
+pub(crate) mod place;
 pub(crate) mod remote;
 mod target;
 
@@ -1519,14 +1520,25 @@ fn a_root_with_a_wrong_value_does_not_count() {
     v.add("a.txt", b"a");
     let (key, params) = (v.c.key_ref_clone(), v.c.params.clone());
     let root = |v: &Vault| {
-        let states = read_states(&v.c.disk, &key, &params).unwrap();
+        let states = read_states(
+            &v.c.disk,
+            &key,
+            &params,
+            &crate::container::Opening::default(),
+        )
+        .unwrap();
         states.current[0].root.clone()
     };
     let good = root(&v);
-    let replaced = read_states(&v.c.disk, &key, &params)
-        .unwrap()
-        .replaced
-        .len();
+    let replaced = read_states(
+        &v.c.disk,
+        &key,
+        &params,
+        &crate::container::Opening::default(),
+    )
+    .unwrap()
+    .replaced
+    .len();
     let page = &good.index_pages[0];
     type Change<'a> = &'a dyn Fn(&mut Root);
     let changes: &[Change] = &[
@@ -1549,7 +1561,13 @@ fn a_root_with_a_wrong_value_does_not_count() {
         let bytes = bad.seal(&key, &params).unwrap();
         let name = format!("roots/{}", file_name(&bad.id, ROOT_ENDING));
         put(&v.dir, &name, &bytes);
-        let opened = read_states(&v.c.disk, &key, &params).unwrap();
+        let opened = read_states(
+            &v.c.disk,
+            &key,
+            &params,
+            &crate::container::Opening::default(),
+        )
+        .unwrap();
         // Some can still be told to be of a state that was replaced.
         let others = opened.unread.len() + opened.replaced.len() - replaced;
         assert_eq!((opened.current.len(), others), (1, 1), "change {i}");
@@ -1558,7 +1576,13 @@ fn a_root_with_a_wrong_value_does_not_count() {
         fs::remove_file(v.dir.join(&name)).unwrap();
         let bytes = good.seal(&key, &params).unwrap();
         put(&v.dir, &name, &bytes);
-        let opened = read_states(&v.c.disk, &key, &params).unwrap();
+        let opened = read_states(
+            &v.c.disk,
+            &key,
+            &params,
+            &crate::container::Opening::default(),
+        )
+        .unwrap();
         assert_eq!((opened.current.len(), opened.unread.len()), (1, 1));
         fs::remove_file(v.dir.join(&name)).unwrap();
     }

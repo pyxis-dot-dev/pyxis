@@ -364,7 +364,7 @@ class _VaultTileState extends State<_VaultTile> {
 
   String get _where {
     final vault = widget.vault;
-    if (vault.kind == 'remote') return 'On a server, view only';
+    if (vault.kind == 'remote') return 'On a server';
     if (vault.missing) return 'Not found. Is its drive connected?';
     return vault.place;
   }

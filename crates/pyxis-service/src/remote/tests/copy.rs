@@ -19,26 +19,28 @@ pub(super) const PATIENCE: Patience = Patience {
 #[derive(Default)]
 pub(super) struct Writes {
     /// The files and folders that were made, in order.
-    made: Mutex<Vec<String>>,
+    pub(super) made: Mutex<Vec<String>>,
     /// It hangs once it has made so many.
-    hangs_after: Mutex<Option<usize>>,
+    pub(super) hangs_after: Mutex<Option<usize>>,
     /// So many of the next files can't be written.
-    failures: Mutex<usize>,
+    pub(super) failures: Mutex<usize>,
     /// So many of the next files are made, but it says that they are not.
-    lost_answers: Mutex<usize>,
-    is_full: AtomicBool,
+    pub(super) lost_answers: Mutex<usize>,
+    pub(super) is_full: AtomicBool,
     /// Files get another ending.
-    renames: AtomicBool,
+    pub(super) renames: AtomicBool,
     /// The files are shorter than what was written.
     loses: AtomicBool,
     /// So many of the next files have a gap when they are read, and it did not
     /// say so.
-    gaps: Mutex<usize>,
+    pub(super) gaps: Mutex<usize>,
     /// So many of the next files are not all there yet when they are read.
-    late: Mutex<usize>,
+    pub(super) late: Mutex<usize>,
     /// Deletes no folder with something in it.
     is_careful: AtomicBool,
     deletes_nothing: AtomicBool,
+    /// The connection breaks when a root is read back.
+    pub(super) breaks_after_root: AtomicBool,
 }
 
 fn is(flag: &AtomicBool) -> bool {
@@ -103,6 +105,10 @@ impl Writes {
             return File::open(path).map_err(AppError::of);
         }
         File::create(path).map_err(AppError::of)
+    }
+
+    pub(super) fn breaks_now(&self, uri: &str) -> bool {
+        is(&self.breaks_after_root) && uri.contains(ROOTS_DIR)
     }
 
     pub(super) fn read(&self, path: &Path) -> Result<File, AppError> {

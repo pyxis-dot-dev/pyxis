@@ -168,7 +168,7 @@ impl AppService {
     ) -> Result<Zeroizing<String>, AppError> {
         self.ensure_not_rekeying()?;
         self.with_checked_session(|session| {
-            session.require_mutable()?;
+            session.require_new_header()?;
             let header = store::read_header(&session.dir).map_err(AppError::of)?;
             let active_kf = session.current_keyfile_digest();
             vault::unlock_with_keyfile(&header, current_password.as_bytes(), active_kf.as_deref())
@@ -191,7 +191,7 @@ impl AppService {
     pub fn remove_recovery_key(&self, current_password: Zeroizing<String>) -> Result<(), AppError> {
         self.ensure_not_rekeying()?;
         self.with_checked_session(|session| {
-            session.require_mutable()?;
+            session.require_new_header()?;
             let header = store::read_header(&session.dir).map_err(AppError::of)?;
             let active_kf = session.current_keyfile_digest();
             vault::unlock_with_keyfile(&header, current_password.as_bytes(), active_kf.as_deref())
@@ -291,7 +291,7 @@ impl AppService {
         };
 
         self.with_checked_session(|session| {
-            session.require_mutable()?;
+            session.require_new_header()?;
             let old_kf = session.current_keyfile_digest();
             let new_header = session
                 .container_change_password_with_keyfile(

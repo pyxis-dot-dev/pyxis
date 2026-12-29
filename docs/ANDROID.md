@@ -51,7 +51,7 @@ controls that would lead to an error. The rules are plain functions unit-tested 
 | --- | --- | --- |
 | Where vaults live | Any folder you choose | Any folder on the phone or SD card (needs "All files access"), or inside Pyxis (`<app data>/vaults/<name>`, deleted on uninstall). Play Store build: inside Pyxis only |
 | Folder picker | Yes | Android's folder picker, for a vault's folder (sideload build only) |
-| Vault on a server | Through a mounted folder | Through another app's folders (`ACTION_OPEN_DOCUMENT_TREE`), view only, vaults for a synced folder only |
+| Vault on a server | Through a mounted folder | Through another app's folders (`ACTION_OPEN_DOCUMENT_TREE`), vaults for a synced folder only; can be changed if that app allows it |
 | Move vault… | Yes | Yes (sideload build only) |
 | Add files | Native file dialog | Android's picker (`ACTION_OPEN_DOCUMENT`, read and write; `content://` files, opened by Rust via JNI) |
 | Add folder | Yes | Yes: Android's folder picker (Storage Access Framework), walked by Rust (`crates/pyxis-service/src/tree.rs`) |
@@ -135,8 +135,10 @@ When `PYXIS_PLAY_STORE=1` is set, `app/android/app/build.gradle.kts` sets
 one that connects to a server and shows its folders in Android's picker (a `DocumentsProvider`), such as
 SFTP-SAF. Pyxis still has no `INTERNET` permission. How to use it: [USER_GUIDE.md](USER_GUIDE.md) §9.
 
-- **Permission:** `ACTION_OPEN_DOCUMENT_TREE`, with a persisted **read** grant for that one folder
-  (`takePersistableUriPermission`). It is given back when the vault is taken off the list.
+- **Permission:** `ACTION_OPEN_DOCUMENT_TREE`, with a persisted **read and write** grant for that one folder
+  (`takePersistableUriPermission`), or only a read grant if the other app gives no more. It is given back when
+  the vault is taken off the list. A vault that an older version put on the list has a read grant only:
+  choose its folder again to change it.
 - **The copy** (`crates/pyxis-service/src/remote/mirror.rs`): `<app data>/remote/<random id>/` has the vault's
   `vault.pxh` and `roots/`, `remote.json` (the folder's address and name in the other app), and `pages/`. It
   is brought up to date before each unlock and with **Look for changes**. If that fails, the vault does not open:
@@ -149,7 +151,7 @@ SFTP-SAF. Pyxis still has no `INTERNET` permission. How to use it: [USER_GUIDE.m
   more than a quarter of the free space. What was not used for longest goes first.
 - **Copying a vault there** (`remote/copy.rs`, `remote/upload.rs`): **Copy into a new vault…** for a synced folder
   can go to a folder of another app. The picked folder is read and written with a grant that is not persisted;
-  only reading is kept if the copy worked and the vault is put on the list. Each pack is made in memory, written
+  it is kept only if the copy worked and the vault is put on the list. Each pack is made in memory, written
   through a `PackTarget` (`crates/pyxis-core/src/container/packs/target.rs`) by one of 3 threads, then read back
   and compared, and written again up to 4 times if that fails. The read-back is needed: when SFTP-SAF's
   connection breaks, it opens another one and goes on, and what was on its way is missing in the middle of the
@@ -157,9 +159,19 @@ SFTP-SAF. Pyxis still has no `INTERNET` permission. How to use it: [USER_GUIDE.m
   copy starts with (at most 32 MiB, encrypted) is on the phone until the end. When the other app also lists all
   packs and the root with the right length, `vault.pxh` is written, so an unfinished copy is no vault. If the
   copy fails, is cancelled, or the vault locks, the new folder is deleted.
-- **View only:** everything that would change the vault is refused in Rust (`view-only`). So is what would
-  download all of it: check, recover, duplicates, and copying into a new vault. Previews are made only from
-  pictures of up to 1 MiB.
+- **Saving a change** (`remote/writer.rs`): the vault can be changed if the grant includes writing and the other
+  app says that files can be made in `packs/` and `roots/` (`FLAG_DIR_SUPPORTS_CREATE`). New packs are uploaded
+  and compared as for a copy, and the root is written last, so a save is there completely or not at all (Vault
+  Law 17). Nothing is stored unencrypted, and no file that is there is ever changed. If the connection breaks,
+  the change is undone in the open vault and what was uploaded is deleted, as far as the other app can be
+  reached. If it breaks just when the root is written, Pyxis can't know the outcome: it says so, and leaves the
+  packs. Cancel works until the root is written. Lock ends all waits. Reading waits while a change is saved.
+- **Refused for these vaults** in Rust (`not-on-this-device`): a new password, recovery key or keyfile, which
+  would replace `vault.pxh` (SAF can't do that in one step), cleaning up, and what would download all of it:
+  check, recover, duplicates, and copying into a new vault. If the vault can't be changed, or on a TV, every
+  change is refused (`view-only`, Vault Law 20).
+- **Previews** are made from pictures of up to 1 MiB, and of files that were just added. They are saved only for
+  those, so that looking at a vault never uploads anything.
 
 ---
 

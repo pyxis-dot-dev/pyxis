@@ -2026,8 +2026,9 @@ class PyxisAppController extends ChangeNotifier {
       sharedWaitingCount = waiting;
       notifyListeners();
     }
-    // A stick may have been plugged in, or a folder renamed.
-    await refreshVaults();
+    // A stick may have been plugged in, or a folder renamed. With a vault open,
+    // nobody sees the list, and a look at each vault on it can be slow.
+    if (screen != AppScreen.vault) await refreshVaults();
   }
 
   @override

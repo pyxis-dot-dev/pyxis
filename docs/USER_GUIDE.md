@@ -103,7 +103,7 @@ management **without writing plaintext to disk**:
 | Category | Extensions | In-Vault Capabilities & Limits |
 | :--- | :--- | :--- |
 | **Images** | `.jpg`, `.jpeg`, `.jfif`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif` | In-memory viewer (zoom, pan, rotate, info, slideshow); bounded 48 MiB RAM thumbnail LRU + encrypted thumbnails persisted in `vault.pxc`; on-demand pure-Rust **metadata scrubber** (JPEG, PNG, WebP) from Photo Details or desktop right-click menu. Max **100 MiB** inline, **20,000 px** for thumbnails. `.svg` (active script risk) and `.heic` are not rendered inline. |
-| **Videos** | `.mp4`, `.m4v`, `.webm`, `.mov`, `.mkv`, `.avi`, `.ogv`, `.vob`, `.vro`, `.mpg`, `.mpeg`, `.m2v`, `.m2ts`, `.mts` | Direct in-memory streaming via `libmpv` (`mpv_stream_cb_add_ro` / `pyxis://`, zero temp files, zero sockets). `.avi` undergoes pure-Rust RIFF/AVI header pre-validation and demuxer pinning. `.ts` files open as text (TypeScript), not as video. Thumbnails via desktop `ffmpeg` (optional) or in-player frame capture. |
+| **Videos** | `.mp4`, `.m4v`, `.webm`, `.mov`, `.mkv`, `.avi`, `.ogv`, `.vob`, `.vro`, `.mpg`, `.mpeg`, `.m2v`, `.m2ts`, `.mts`, `.wmv`, `.asf` | Direct in-memory streaming via `libmpv` (`mpv_stream_cb_add_ro` / `pyxis://`, zero temp files, zero sockets). `.avi` undergoes pure-Rust RIFF/AVI header pre-validation and demuxer pinning. `.ts` files open as text (TypeScript), not as video. DRM-protected `.wmv` files do not play. Thumbnails via desktop `ffmpeg` (optional) or in-player frame capture. |
 | **Audio** | `.mp3`, `.flac`, `.ogg`, `.opus`, `.wav`, `.m4a`, `.aac`, `.wma` | Direct in-memory streaming via `libmpv` (`pyxis://`, zero temp files, zero sockets). Persistent docked mini-player bar in the browser + expandable **Now Playing** sheet (folder queue, shuffle, repeat off/all/one, `0.75×`–`2×` playback speed). Auto-pauses when opening a video and stops immediately on Lock. |
 | **PDFs** | `.pdf` | Pure-Rust offline renderer (`hayro`, zero JS/XFA/external links, zero clipboard writes), encrypted Page-1 cover thumbnails (up to **100 MiB** desktop / **64 MiB** Android), password prompt, dark-mode invert, and in-vault text search. Viewer capped at **512 MiB** on computers and Android phones / **64 MiB** on Android TV (subject to free RAM: twice the PDF's size plus 128 MiB) and **5,000 pages**. Pictures over **144 million pixels** in a PDF (72 million on Android) are left out. |
 | **Text & Markdown** | `.txt`, `.md`, `.json`, `.yaml`, `.toml`, `.csv`, code/config files | Built-in offline UTF-8 text & Markdown editor (`+ → New text note…`, `Ctrl+N`, or click any text file): live Edit / Split / Preview Markdown rendering, Find & Replace (`Ctrl+F` / `Ctrl+H`), prose/monospace & word-wrap toggles, undo/redo, live word/line/cursor stats, atomic encrypted save (`Ctrl+S`), unsaved-changes prompt, full-text search via `Ctrl+K`, and RAM wipe on Lock. If the vault locks while a note has unsaved changes, they are in a new file next to it, `name (unsaved changes).md`. Capped at **16 MiB**. |
@@ -520,8 +520,8 @@ its preview.
 
 ### Opening a vault on a server from an Android phone
 A [vault for a synced folder](#vaults-for-a-synced-folder) can stay on a server, such as a seedbox or a home
-server with SFTP. Pyxis on Android opens it there and downloads only what you look at. It never goes online
-itself: another app connects to the server and shows its folders in Android's file picker.
+server with SFTP. Pyxis on Android opens it there, downloads only what you look at, and uploads only what you
+add or change. It never goes online itself: another app connects to the server and shows its folders in Android's file picker.
 
 1. **On the phone, install an app that connects to your server** and works with Android's file picker. For
    SFTP, that is **SFTP-SAF** from F-Droid. Add your server in it.
@@ -544,9 +544,18 @@ Then pick a folder on your server; the vault gets a folder of its own in it.
 
 About a vault on a server:
 
-- **You can only look at it.** To add or change something, open the vault on a computer.
+- **You can add, change and delete files** as in a vault on the phone, if the other app lets Pyxis write there.
+  Each change is uploaded at once and downloaded again to check it. **Stay in Pyxis until it is done**: if you
+  leave the app or the connection breaks, that change is not saved, and Pyxis says so. The files that were in
+  the vault stay as they were.
+- **If it says "View only"**, Pyxis may only read the folder. A vault that you opened with an older version
+  has to be allowed once: lock it, choose **Open vault on a server…** and pick its folder again. If it still
+  says so, the server or the other app allows no changes.
+- **Some things need a computer:** a new password, recovery key or keyfile, checking the vault, and cleaning it
+  up. Deleted files use space on the server until a computer has cleaned up.
 - **What other devices save** shows when you unlock the vault, or when you tap **Look for changes**. If two
-  devices saved at the same time, open the vault on a computer once: it merges the changes.
+  devices saved at the same time, that also merges the changes. If you can only look at the vault, open it on a
+  computer once to merge them.
 - **What is downloaded stays on the phone, encrypted**, so that it need not be downloaded again: at most 1 GiB,
   and never more than a quarter of the free space. **Vault info** shows how much it is and can delete it.
 - **Without a connection, the vault does not open**, because Pyxis could not tell whether what it has is still

@@ -15,6 +15,7 @@
 
 use crate::chunked::{ChunkedReader, decrypt_stream, encrypt_stream};
 use crate::cipher::{Algorithm, FILE_RANDOM_LEN, FileCipher, VaultKey, derive_aes_entry_key};
+use crate::container::packs::tests::place::{Fault, Shore, open_in};
 use crate::container::packs::tests::remote::{Answer, Server, mirror, open_from};
 use crate::container::packs::tests::{Files, Vault, World, clean::Fleet, on_disk, put};
 use crate::container::{
@@ -2112,6 +2113,74 @@ proptest! {
             let vault = Vault::try_open(&dir).unwrap();
             prop_assert!(vault.files() == world.want);
             prop_assert!(vault.c.sync_state().unwrap().unwrap().is_complete());
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(config(48))]
+
+    /// Law 17: a phone and a computer change a vault on a server, and the
+    /// phone's connection breaks at any moment. A change that the phone called
+    /// saved is there. One that failed is there completely or not at all. The
+    /// vault opens after each of them, and nothing else in it is touched.
+    #[test]
+    fn law17_a_save_to_a_server_is_there_completely_or_not_at_all(
+        seed in any::<u64>(),
+        steps in 1usize..14,
+        faults in proptest::collection::vec((0usize..5, 0usize..5), 14),
+    ) {
+        let scratch = Scratch::new();
+        let mut world = World::new(scratch.vault(), seed % 2 == 0, seed);
+        for _ in 0..3 {
+            world.step();
+        }
+        let first = world.want.clone();
+        drop(world);
+        let (server, here) = (scratch.vault(), scratch.0.join("phone"));
+        let shore = Shore::new(&server);
+        let mut saved = BTreeSet::new();
+        let mut unsure = BTreeSet::new();
+        for (step, (fault, after)) in faults.into_iter().take(steps).enumerate() {
+            let data = vec![step as u8; 1 + 40_000 * (step % 3)];
+            if step % 4 == 3 {
+                let mut computer = Vault::try_open(&server).unwrap();
+                let name = format!("computer {step}");
+                computer.try_add(&name, &data).unwrap();
+                saved.insert((name, data.clone()));
+            }
+            // It is opened again only now and then, so it does not know of
+            // everything that is there.
+            mirror(&server, &here);
+            let mut phone = open_in(&here, shore.clone()).unwrap();
+            for part in 0..2 {
+                shore.fail(after, Fault::ALL[fault]);
+                let name = format!("phone {step} {part}");
+                match phone.try_add(&name, &data) {
+                    Ok(_) => saved.insert((name, data.clone())),
+                    Err(ContainerError::Unreachable) => unsure.insert((name, data.clone())),
+                    Err(e) => return Err(TestCaseError::fail(e.to_string())),
+                };
+            }
+            shore.fail(0, Fault::None);
+            drop(phone);
+            shore.settle();
+            prop_assert!(Vault::try_open(&server).is_ok());
+        }
+
+        let mut computer = Vault::try_open(&server).unwrap();
+        computer.merge_others();
+        let sync = computer.c.sync_state().unwrap().unwrap();
+        prop_assert_eq!((sync.others, sync.missing.len()), (0, 0));
+        let mut found = computer.files();
+        for (name, want) in &first {
+            prop_assert!(found.remove(name).as_ref() == Some(want), "{} was changed", name);
+        }
+        let found: BTreeSet<_> =
+            found.into_iter().map(|(name, file)| (name, file.0.unwrap())).collect();
+        prop_assert!(saved.is_subset(&found), "something that was saved is gone");
+        for file in found.difference(&saved) {
+            prop_assert!(unsure.contains(file), "{} is not what was added", file.0);
         }
     }
 }

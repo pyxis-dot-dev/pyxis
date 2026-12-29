@@ -471,6 +471,7 @@ class PyxisVideoController extends ChangeNotifier {
         'avi' => 'avi',
         'vob' || 'vro' => 'mpeg',
         'm2ts' || 'mts' => 'mpegts',
+        'wmv' || 'asf' => 'asf',
         _ => null,
       };
 

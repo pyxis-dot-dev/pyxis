@@ -420,4 +420,19 @@ void main() {
       expect(backend.vaults, isEmpty);
     });
   });
+
+  testWidgets('with a vault open, coming back looks at no other vault', (
+    tester,
+  ) async {
+    final backend = FakePyxisBackend();
+    final app = PyxisAppController(backend, nowMs: () => 0);
+    addTearDown(app.dispose);
+    await app.onAppResumed();
+    final onStart = backend.listLookups;
+    expect(onStart, greaterThan(1));
+
+    app.screen = AppScreen.vault;
+    await app.onAppResumed();
+    expect(backend.listLookups, onStart);
+  });
 }

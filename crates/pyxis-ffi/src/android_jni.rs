@@ -197,6 +197,12 @@ struct DiscardReply {
     deleted: bool,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ChangeReply {
+    allowed: bool,
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -255,7 +261,9 @@ impl FilePickerProvider for AndroidFilePicker {
     }
 
     fn pick_remote_tree(&self) -> Result<Option<PickedTreeInfo>, AppError> {
-        let picked: PickedTreeReply = call_plugin("pickRemoteTree", serde_json::json!({}))?;
+        // A TV only shows vaults (Vault Law 20).
+        let args = serde_json::json!({ "write": !platform::ANDROID_TV });
+        let picked: PickedTreeReply = call_plugin("pickRemoteTree", args)?;
         Ok(picked_tree(picked))
     }
 
@@ -274,6 +282,11 @@ impl FilePickerProvider for AndroidFilePicker {
         let _: serde_json::Value =
             call_plugin("keepTree", serde_json::json!({ "tree": tree_uri }))?;
         Ok(())
+    }
+
+    fn can_change_tree(&self, tree_uri: &str) -> bool {
+        call_plugin("canChangeTree", serde_json::json!({ "tree": tree_uri }))
+            .is_ok_and(|reply: ChangeReply| reply.allowed)
     }
 
     fn list_tree_children(

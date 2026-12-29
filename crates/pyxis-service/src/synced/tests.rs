@@ -448,3 +448,26 @@ fn pyxis_os_refuses_the_layout_and_says_why() {
     // Nor can one be merged into it.
     is_refusal(os.pick_merge_folder().map(drop));
 }
+
+#[test]
+fn opening_that_takes_long_says_so_and_has_a_cancel_button() {
+    #[derive(Default)]
+    struct Shown(Mutex<Vec<Progress>>);
+    impl EventSink for Shown {
+        fn progress(&self, progress: Progress) {
+            guard(&self.0).push(progress);
+        }
+    }
+    let shown = Shown::default();
+    with_opening(&shown, &|| false, |opening| (opening.progress)(16, 32));
+    assert!(guard(&shown.0).is_empty(), "a quick one shows nothing");
+
+    with_opening(&shown, &|| false, |opening| {
+        std::thread::sleep(SAY_AFTER + Duration::from_millis(300));
+        (opening.progress)(16, 32);
+    });
+    let shown: Vec<_> = (guard(&shown.0).iter())
+        .map(|p| (p.done, p.total, p.cancellable))
+        .collect();
+    assert_eq!(shown, [(0, 0, true), (16, 32, true)]);
+}

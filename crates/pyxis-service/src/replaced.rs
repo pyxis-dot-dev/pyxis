@@ -33,9 +33,22 @@ impl Session {
         self.with_container_res(|c| c.check_saved(id))
     }
 
+    /// An error for the page, of something that was to change the vault. One
+    /// that is in another app knows more about why that did not work.
+    pub(crate) fn container_error(&self, e: ContainerError) -> AppError {
+        let is_unreachable = matches!(e, ContainerError::Unreachable);
+        let error = self.read_error(e);
+        let remote = self.remote.as_ref().filter(|_| is_unreachable);
+        (remote.and_then(|remote| remote.take_save_error())).unwrap_or(error)
+    }
+
     /// A container error for the page. A replaced file is also announced,
     /// because the change that noticed it may have been a background one.
-    pub(crate) fn container_error(&self, e: ContainerError) -> AppError {
+    pub(crate) fn read_error(&self, e: ContainerError) -> AppError {
+        if matches!(e, ContainerError::ChangedOnDisk) && self.remote.is_some() {
+            // The copy that is open here is not the vault.
+            return AppError::kind(Problem::VaultChanged);
+        }
         if matches!(e, ContainerError::ChangedOnDisk) && !self.closed.load(Ordering::SeqCst) {
             let events = guard(&self.events).clone();
             if let Some(events) = events {

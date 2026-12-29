@@ -330,6 +330,30 @@ impl Fetcher {
         guard(&self.0.state).packs = packs;
     }
 
+    /// There is one more, with these bytes. They need not be fetched any more.
+    pub(super) fn add_pack(&self, id: PackId, uri: &str, bytes: &[u8]) {
+        for (index, page) in (0..).zip(bytes.chunks_exact(self.0.page_size as usize)) {
+            // If that fails, they are fetched when they are needed.
+            if self
+                .0
+                .cache
+                .write(PackPage { pack: id, index }, page)
+                .is_err()
+            {
+                break;
+            }
+        }
+        let (uri, bytes) = (uri.into(), bytes.len() as u64);
+        (guard(&self.0.state).packs).insert(id, RemotePack { uri, bytes });
+    }
+
+    /// This one is not in the vault any more. Returns it if it is there.
+    pub(super) fn remove_pack(&self, id: &PackId) -> Option<RemotePack> {
+        let pack = guard(&self.0.state).packs.remove(id);
+        self.0.cache.remove(id);
+        pack
+    }
+
     /// How many reads have failed because nothing arrived.
     pub(super) fn failures(&self) -> u64 {
         guard(&self.0.state).failures
@@ -356,6 +380,11 @@ impl Fetcher {
     pub(super) fn interrupt(&self) {
         guard(&self.0.state).paused_until = Some(Instant::now() + self.0.limits.pause);
         self.0.news.notify_all();
+    }
+
+    /// What [`interrupt`](Self::interrupt) was for did not happen.
+    pub(super) fn resume(&self) {
+        guard(&self.0.state).paused_until = None;
     }
 
     /// Nothing is fetched any more, and all reads fail.

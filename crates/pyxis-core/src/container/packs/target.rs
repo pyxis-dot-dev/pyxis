@@ -64,6 +64,6 @@ impl Container {
 impl Packs {
     /// Whether the packs that are written now stay in the vault folder.
     pub(super) fn is_for_folder(&self) -> bool {
-        self.target.is_none()
+        self.target.is_none() && self.place.is_none()
     }
 }

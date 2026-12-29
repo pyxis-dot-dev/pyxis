@@ -9425,9 +9425,11 @@ impl SseDecode for crate::dto::FfiRemoteDetails {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_name = <String>::sse_decode(deserializer);
         let mut var_cachedBytes = <u64>::sse_decode(deserializer);
+        let mut var_needsPermission = <bool>::sse_decode(deserializer);
         return crate::dto::FfiRemoteDetails {
             name: var_name,
             cached_bytes: var_cachedBytes,
+            needs_permission: var_needsPermission,
         };
     }
 }
@@ -12511,6 +12513,7 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FfiRemoteDetails {
         [
             self.name.into_into_dart().into_dart(),
             self.cached_bytes.into_into_dart().into_dart(),
+            self.needs_permission.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -13896,6 +13899,7 @@ impl SseEncode for crate::dto::FfiRemoteDetails {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.name, serializer);
         <u64>::sse_encode(self.cached_bytes, serializer);
+        <bool>::sse_encode(self.needs_permission, serializer);
     }
 }
 

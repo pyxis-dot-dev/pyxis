@@ -95,6 +95,22 @@ impl Operations {
         guard(&self.running).is_some()
     }
 
+    /// Whether this thread runs the operation.
+    pub(crate) fn is_running_here(&self) -> bool {
+        self.of_this_thread().is_some()
+    }
+
+    /// Whether this thread runs an operation that was cancelled.
+    pub(crate) fn is_cancelled_here(&self) -> bool {
+        (self.of_this_thread()).is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
+    }
+
+    fn of_this_thread(&self) -> Option<Arc<AtomicBool>> {
+        (guard(&self.running).as_ref())
+            .filter(|running| running.thread == thread::current().id())
+            .map(|running| running.cancelled.clone())
+    }
+
     pub(crate) fn begun(&self) -> usize {
         self.begun.load(Ordering::Relaxed)
     }

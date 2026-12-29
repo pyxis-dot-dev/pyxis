@@ -113,6 +113,7 @@ impl PyxisHandle {
     /// Called by Flutter when the app returns to foreground.
     pub fn on_app_resumed(&self) -> u64 {
         self.service.watchdog.event("app resumed".into());
+        self.service.resume_remote();
         let waiting = self.service.pull_shared();
         if waiting > 0 {
             self.events.emit(PyxisEvent::SharedWaiting {

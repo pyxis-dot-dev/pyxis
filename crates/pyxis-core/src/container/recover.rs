@@ -589,7 +589,7 @@ impl Inspector {
             });
         }
         let (key, params) = (&self.key, &self.header_params);
-        let mut states = read_states(&self.disk, key, params)?;
+        let mut states = read_states(&self.disk, key, params, &super::Opening::default())?;
         let at = match self.root {
             None => 0,
             Some(root) => match states.current.iter().position(|state| state.id() == root) {
