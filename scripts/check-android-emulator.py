@@ -690,8 +690,8 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
     volume, folder = emu.plug_in_drive(server.on_usb)
     state = ("find", folder, "-type", "f", "-exec", "sha256sum", "{}", "+")
     before = sorted(emu.shell(*state).splitlines())
-    # Up reaches one of the buttons beside it, on either side.
-    emu.choose("Scan USB$", "UP", "LEFT", "RIGHT")
+    # Up reaches "Manage", which is left of it.
+    emu.choose("Scan USB$", "UP", "RIGHT")
     emu.wait_for_shell("Android asks for access", r"settings", "dumpsys", "activity",
                        "activities", "|", "grep", "topResumedActivity")
     emu.shell("appops", "set", "--uid", emu.app, "MANAGE_EXTERNAL_STORAGE", "allow")

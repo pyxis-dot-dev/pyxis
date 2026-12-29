@@ -184,6 +184,37 @@ void main() {
       expect(tv.opened, ['nas']);
     });
 
+    // The same way as in scripts/check-android-emulator.py.
+    testWidgets('Scan USB is up and right of a vault, and finds a drive', (
+      tester,
+    ) async {
+      final tv = await _Tv.show(
+        tester,
+        TvSourcesController(
+          initialRemoteProfiles: const [_nas],
+          onRefreshUsb: () async => const [_usb],
+        ),
+      );
+      Future<void> goTo(String text, List<LogicalKeyboardKey> arrows) async {
+        for (var i = 0; i < 6 && !tv.isFocused(text); i++) {
+          await tv.press(arrows[i % arrows.length]);
+        }
+        expect(tv.isFocused(text), isTrue, reason: 'no way to "$text"');
+      }
+
+      await goTo('Scan USB', const [
+        LogicalKeyboardKey.arrowUp,
+        LogicalKeyboardKey.arrowRight,
+      ]);
+      await tv.ok();
+      await goTo('Travel', const [
+        LogicalKeyboardKey.arrowDown,
+        LogicalKeyboardKey.arrowLeft,
+      ]);
+      await tv.ok();
+      expect(tv.opened, ['Travel']);
+    });
+
     testWidgets('there is nothing to manage without vaults', (tester) async {
       await _Tv.show(tester, TvSourcesController());
       final manage = tester.widget<TvActionButton>(
