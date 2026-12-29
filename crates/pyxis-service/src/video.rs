@@ -96,6 +96,8 @@ pub fn video_mime(name: &str) -> Option<&'static str> {
         "avi" => "video/x-msvideo",
         "vob" | "vro" | "mpg" | "mpeg" | "m2v" => "video/mpeg",
         "m2ts" | "mts" => "video/mp2t",
+        "wmv" => "video/x-ms-wmv",
+        "asf" => "video/x-ms-asf",
         _ => return None,
     })
 }
@@ -108,6 +110,7 @@ pub fn forced_demuxer(name: &str) -> Option<&'static str> {
         "avi" => "avi",
         "vob" | "vro" => "mpeg",
         "m2ts" | "mts" => "mpegts",
+        "wmv" | "asf" => "asf",
         _ => return None,
     })
 }
@@ -692,6 +695,8 @@ mod tests {
             ("a.webm", "not-media"),
             ("a.vob", "not-media"),
             ("a.m2ts", "not-media"),
+            ("a.wmv", "not-media"),
+            ("a.asf", "not-media"),
             ("a.mp3", "not-media"),
             ("a.avi", "invalid-avi"),
         ] {
@@ -715,6 +720,21 @@ mod tests {
     }
 
     #[test]
+    fn formats_with_one_container_are_pinned() {
+        for (name, demuxer) in [
+            ("clip.avi", Some("avi")),
+            ("VTS_01_1.VOB", Some("mpeg")),
+            ("00001.m2ts", Some("mpegts")),
+            ("Camcorder.WMV", Some("asf")),
+            ("stream.asf", Some("asf")),
+            ("clip.mp4", None),
+            ("clip.mkv", None),
+        ] {
+            assert_eq!(forced_demuxer(name), demuxer, "{name}");
+        }
+    }
+
+    #[test]
     fn only_whitelisted_types_are_served() {
         let tmp = tempfile::tempdir().unwrap();
         let s = session(tmp.path());
@@ -728,6 +748,8 @@ mod tests {
             ("VTS_01_1.VOB", "video/mpeg"),
             ("a.mpg", "video/mpeg"),
             ("00001.m2ts", "video/mp2t"),
+            ("a.WMV", "video/x-ms-wmv"),
+            ("a.asf", "video/x-ms-asf"),
             ("song.mp3", "audio/mpeg"),
             ("lossless.FLAC", "audio/flac"),
             ("voice.opus", "audio/opus"),

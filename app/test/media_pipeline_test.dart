@@ -101,6 +101,8 @@ void main() {
       expect(PyxisVideoController.demuxerFormatForName('RETRO.AVI'), equals('avi'));
       expect(PyxisVideoController.demuxerFormatForName('VTS_01_1.VOB'), 'mpeg');
       expect(PyxisVideoController.demuxerFormatForName('00001.m2ts'), 'mpegts');
+      expect(PyxisVideoController.demuxerFormatForName('Camcorder.WMV'), 'asf');
+      expect(PyxisVideoController.demuxerFormatForName('stream.asf'), 'asf');
       expect(PyxisVideoController.isDvdVideoName('VTS_01_1.VOB'), isTrue);
       expect(PyxisVideoController.isDvdVideoName('clip.mp4'), isFalse);
       expect(PyxisVideoController.isDvdVideoName(null), isFalse);

@@ -141,6 +141,8 @@ pub fn mime_for(name: &str) -> &'static str {
         Some("avi") => "video/x-msvideo",
         Some("ogv") => "video/ogg",
         Some("mpg" | "mpeg") => "video/mpeg",
+        Some("wmv") => "video/x-ms-wmv",
+        Some("asf") => "video/x-ms-asf",
         Some("heic") => "image/heic",
         Some("heif") => "image/heif",
         Some("tif" | "tiff") => "image/tiff",
@@ -941,6 +943,7 @@ mod tests {
     fn mime_types_follow_the_extension() {
         assert_eq!(mime_for("IMG.JPG"), "image/jpeg");
         assert_eq!(mime_for("clip.mov"), "video/quicktime");
+        assert_eq!(mime_for("clip.wmv"), "video/x-ms-wmv");
         assert_eq!(mime_for("x.unknown"), "application/octet-stream");
         assert_eq!(mime_for(".jpg"), "application/octet-stream");
     }

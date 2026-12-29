@@ -90,7 +90,7 @@ pub fn kind_of(name: &str) -> &'static str {
     match extension(name).as_deref() {
         Some(
             "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "ogv" | "vob" | "vro" | "mpg" | "mpeg"
-            | "m2v" | "m2ts" | "mts",
+            | "m2v" | "m2ts" | "mts" | "wmv" | "asf",
         ) => "video",
         Some("mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac" | "wma") => "audio",
         Some("zip" | "7z" | "rar") => "archive",
@@ -707,6 +707,8 @@ mod tests {
         assert_eq!(kind_of("clip.mp4"), "video");
         assert_eq!(kind_of("VIDEO_TS/VTS_01_1.VOB"), "video");
         assert_eq!(kind_of("00001.m2ts"), "video");
+        assert_eq!(kind_of("Camcorder.WMV"), "video");
+        assert_eq!(kind_of("stream.asf"), "video");
         assert_eq!(kind_of("app.ts"), "text"); // TypeScript, not a transport stream
         assert_eq!(kind_of("track.mp3"), "audio");
         assert_eq!(kind_of("album/song.FLAC"), "audio");
