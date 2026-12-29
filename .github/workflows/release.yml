@@ -201,36 +201,27 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # Builds without the signing key: everything that runs here (crates, Gradle
+  # plugins, Dart packages, caches) comes from other people, so the key is
+  # only in the job after this one.
   android:
-    name: Android APK (${{ matrix.app }})
+    name: Android APK (${{ matrix.app }}, unsigned)
     needs: verify
     strategy:
       matrix:
         include:
           - app: phone
-            asset: android
             targets: aarch64-linux-android
             platforms: android-arm64
           # Many TVs have a 64-bit processor, but run 32-bit apps only.
           - app: tv
-            # Sorts after the phone's: Obtainium offers the first APK it finds.
-            asset: androidtv
             targets: aarch64-linux-android,armv7-linux-androideabi
             platforms: android-arm64,android-arm
     runs-on: ubuntu-latest
-    # The ANDROID_KEYSTORE_* secrets live in this environment, which only
-    # v* tags may use, so no other workflow or branch can read the key.
-    environment: release
     timeout-minutes: 90
     defaults:
       run:
         shell: bash
-    env:
-      # SHA-256 of the release signing certificate (CN=Pyxis), as on the
-      # v0.1.0 and v0.1.1 APKs. Another key would make the APK refuse to
-      # install over an existing one, so it is refused here.
-      RELEASE_CERT_SHA256: f4cbecd3b1e986585bd147fb19707609483cd4109cbb40e6dc40ffcf2e9f3b03
-      APK: dist/pyxis-${{ github.ref_name }}-${{ matrix.asset }}.apk
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -250,7 +241,7 @@ jobs:
           cache-bin: "true"
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: cargo install cargo-ndk --version 4.1.2 --locked
 
       - name: Set up Flutter (stable)
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc  # v2.24.0
@@ -266,9 +257,7 @@ jobs:
           test -d "$ndk" || { echo "::error::No Android NDK on this runner"; exit 1; }
           echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
           echo "NDK_HOME=$ndk" >> "$GITHUB_ENV"
-          bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          echo "BUILD_TOOLS=$bt" >> "$GITHUB_ENV"
-          echo "Using NDK $(basename "$ndk"), build-tools $(basename "$bt")"
+          echo "Using NDK $(basename "$ndk")"
 
       - name: Build the release APK (sideload)
         working-directory: app
@@ -278,6 +267,63 @@ jobs:
           flutter pub get
           flutter build apk --release --flavor ${{ matrix.app }} \
             --target-platform ${{ matrix.platforms }}
+
+      - name: Hand over to the signing job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          # Not "release-*": the draft must never pick up an unsigned APK.
+          name: unsigned-android-${{ matrix.app }}
+          path: app/build/app/outputs/flutter-apk/app-${{ matrix.app }}-release.apk
+          retention-days: 1
+          if-no-files-found: error
+
+  # The only job that sees the signing key. It runs Google's zipalign and
+  # apksigner from the runner image and one script from the tagged commit;
+  # nothing is built, installed or taken from a cache here.
+  android-sign:
+    name: Sign the Android APK (${{ matrix.app }})
+    needs: android
+    strategy:
+      matrix:
+        include:
+          - app: phone
+            asset: android
+          - app: tv
+            # Sorts after the phone's: Obtainium offers the first APK it finds.
+            asset: androidtv
+    runs-on: ubuntu-latest
+    # The ANDROID_KEYSTORE_* secrets live in this environment, which only
+    # v* tags may use, so no other workflow or branch can read the key.
+    environment: release
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      # SHA-256 of the release signing certificate (CN=Pyxis), as on the
+      # v0.1.0 and v0.1.1 APKs. Another key would make the APK refuse to
+      # install over an existing one, so it is refused here.
+      RELEASE_CERT_SHA256: f4cbecd3b1e986585bd147fb19707609483cd4109cbb40e6dc40ffcf2e9f3b03
+      APK: dist/pyxis-${{ github.ref_name }}-${{ matrix.asset }}.apk
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the unsigned APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: unsigned-android-${{ matrix.app }}
+          path: unsigned
+
+      - name: Find the Android build tools
+        run: |
+          set -euo pipefail
+          bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          test -x "$bt/apksigner" || { echo "::error::No Android build tools on this runner"; exit 1; }
+          echo "BUILD_TOOLS=$bt" >> "$GITHUB_ENV"
+          echo "Using build-tools $(basename "$bt")"
 
       - name: Align and sign with the release key
         env:
@@ -291,7 +337,7 @@ jobs:
             echo "::error::Set the ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets in the 'release' environment (CONTRIBUTING.md). A release is never signed with a throwaway key."
             exit 1
           fi
-          in=app/build/app/outputs/flutter-apk/app-${{ matrix.app }}-release.apk
+          in=unsigned/app-${{ matrix.app }}-release.apk
           ks="$RUNNER_TEMP/release.jks"
           trap 'rm -f "$ks"' EXIT
           echo "$KS_B64" | base64 -d > "$ks"
@@ -320,7 +366,7 @@ jobs:
 
   draft:
     name: Draft GitHub Release
-    needs: [linux, windows, android]
+    needs: [linux, windows, android-sign]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
