@@ -1,50 +1,92 @@
 # Pyxis User Guide
 
-This guide covers day-to-day use of the Pyxis Flutter app (desktop & mobile) and the `pyxis` CLI:
-creating vaults, viewing photos/videos/audio/PDFs, editing text & Markdown notes, working with
-in-vault archives, shortcuts, duplicate finding, container maintenance, and troubleshooting.
+How to use the Pyxis app on Linux, Windows, and Android, the Android TV app, and the `pyxis` command-line
+tool. "A computer" means Linux or Windows here.
 
-- Security guarantees and limits: [THREAT_MODEL.md](THREAT_MODEL.md)
-- On-disk vault format: [FORMAT.md](FORMAT.md)
-- Android rules & APK builds: [ANDROID.md](ANDROID.md) · [MOBILE-UI.md](MOBILE-UI.md) · [BIOMETRIC.md](BIOMETRIC.md)
+**In a hurry?** [Create a vault](#create-a-vault), click **+** to add files, press `Ctrl+K` to find anything,
+and lock the vault with the 🔒 button when you're done. The rest of this guide can wait until you need it.
+
+Features marked **(0.4.0)** aren't in Pyxis 0.3.0 and older. **Settings & Security → About Pyxis** shows
+which version you have.
 
 ## Contents
 
-- [1. Creating and opening a vault](#1-creating-and-opening-a-vault)
-- [2. Supported formats & in-vault viewers](#2-supported-formats--in-vault-viewers)
-- [3. Adding, organizing, tagging, and exporting](#3-adding-organizing-tagging-and-exporting)
-- [4. In-vault PDF reader & archive manager](#4-in-vault-pdf-reader--archive-manager)
-- [5. Keyboard shortcuts & gestures](#5-keyboard-shortcuts--gestures)
-- [6. Container growth, compaction, check, and recovery](#6-container-growth-compaction-check-and-recovery)
-- [7. Password changes vs. rekeying](#7-password-changes-vs-rekeying)
-- [8. CLI quick reference](#8-cli-quick-reference)
-- [9. Troubleshooting & FAQ](#9-troubleshooting--faq)
+- [1. Create and open a vault](#1-create-and-open-a-vault): which kind to choose, the list of vaults
+- [2. Lock and unlock](#2-lock-and-unlock): auto-lock, fingerprint or face unlock
+- [3. What opens inside the vault](#3-what-opens-inside-the-vault): formats and limits
+- [4. Viewers, players, and the editor](#4-viewers-players-and-the-editor): photos, videos, DVDs, music, PDFs, notes, archives
+- [5. Add, find, organize, and export files](#5-add-find-organize-and-export-files): import, search, tags, themes
+- [6. Keyboard shortcuts and gestures](#6-keyboard-shortcuts-and-gestures)
+- [7. Look after a vault](#7-look-after-a-vault): space, duplicates, checking, repair
+- [8. Passwords, keyfiles, and recovery keys](#8-passwords-keyfiles-and-recovery-keys)
+- [9. Sync a vault and use it on several devices](#9-sync-a-vault-and-use-it-on-several-devices): synced folders, merging
+- [10. Pyxis on an Android phone](#10-pyxis-on-an-android-phone): sharing, saving, vaults on a server
+- [11. Pyxis on an Android TV](#11-pyxis-on-an-android-tv): photos, videos, and music with the remote
+- [12. pyxisOS](#12-pyxisos)
+- [13. The command line](#13-the-command-line)
+- [14. Troubleshooting and questions](#14-troubleshooting-and-questions)
+
+More detail elsewhere: [what Pyxis protects and what it doesn't](THREAT_MODEL.md),
+[the file format](FORMAT.md), [Android in depth](ANDROID.md).
 
 ---
 
-## 1. Creating and opening a vault
+## 1. Create and open a vault
 
-A Pyxis vault is a portable folder containing two files (see [FORMAT.md](FORMAT.md)):
+A vault is an ordinary folder that Pyxis fills with encrypted files. You can copy it, move it, and back it up
+like any other folder. Never rename, change, or delete single files inside it.
 
-- `vault.pxh`: the header file. Its public metadata (algorithm, Argon2id parameters, salt, slot
-  table) is plaintext; the random 32-byte master key is wrapped inside a key slot under your
-  password-derived key, and the entire header is authenticated with an HMAC keyed from the master
-  key.
-- `vault.pxc`: the pre-allocated encrypted container storing all files, empty-folder markers, tags,
-  thumbnails, and the encrypted index.
+### Create a vault
 
-A vault made for a synced folder has the folders `packs/` and `roots/` in place of `vault.pxc`; see
-[Vaults for a synced folder](#vaults-for-a-synced-folder).
+1. Choose **New vault…** on the start screen. Once you have a list of vaults, it's under **Add vault…**.
+   - **On a computer,** pick an empty folder.
+   - **On Android,** type a name and choose where to keep the vault: in `Documents/Pyxis`, in a folder of
+     your choice, or inside Pyxis. A vault inside Pyxis is deleted when you uninstall the app.
+2. Type a password twice. It needs at least **8 characters**, and a passphrase of several random words is much
+   better.
+3. Click **Create vault**.
 
-To **open** an existing vault on desktop, click **Open vault…** and pick the vault's `vault.pxh`
-file (the rest of the vault must sit in the same folder). On Android (sideload build), choose the
-vault's folder (see [ANDROID.md](ANDROID.md)). From then on it is on the start screen's list.
+The other settings are fine for almost everyone. This is what they do:
+
+| Setting | What it does | Can you change it later? |
+| :--- | :--- | :--- |
+| **Encryption cipher** | **XChaCha20-Poly1305** (default) is fast on every device. **AES-256-GCM** is a little faster on processors with AES support. Both are strong. | No |
+| **Unlock strength (Argon2id)** | How much work each password guess costs an attacker, and how long unlocking takes you. **Low** (19 MiB of memory) is for slow devices only, with a long passphrase. **Balanced** (64 MiB) is the default. **High** (256 MiB) costs four times as much per guess. **Paranoid** (1 GiB) needs 1 GiB of free memory on every device that opens the vault, so Android doesn't offer it. | Yes, together with the password |
+| **For many small files** (0.4.0) | Every file and every preview takes up at least 256 KiB instead of 1 MiB. Good for notes, icons, and small photos. The vault can grow to 256 GiB instead of 1 TiB. | No |
+| **For a synced folder** | See the next section. | By copying the vault into a new one |
+| **Optional Keyfile 2FA** | Unlocking also needs a file that only you have. See [Keyfile second factor](#keyfile-second-factor-2fa). | Yes |
+
+> [!IMPORTANT]
+> Nobody can reset a forgotten password, including us. Keep a backup of your vault folder, and think about
+> a [recovery key](#recovery-key).
+
+### Which kind of vault do you need?
+
+| | Ordinary vault (default) | Vault for a synced folder (experimental) |
+| :--- | :--- | :--- |
+| **Good for** | One computer, a USB stick, an external drive, backups, pyxisOS | Syncthing, Dropbox, Nextcloud and the like, several devices, a vault on your own server |
+| **In its folder** | `vault.pxh` and one large file, `vault.pxc` | `vault.pxh` and many files in `packs` and `roots` |
+| **A small change uploads** | Much or all of `vault.pxc` | About 1 MiB |
+| **Two devices save at the same time** | Your sync app leaves a conflict copy, which you [merge](#merging-a-conflict-copy-or-another-vault) | Pyxis merges the changes by itself |
+| **Without the password, one can see** | How much space the vault reserves | When you saved, and about how much |
+| **It can hold** | 1 TiB (256 GiB with **For many small files**) | 1 TiB, or 4 TiB with **For more than 1 TiB** |
+| **Opens in** | Every Pyxis app and pyxisOS; on a TV, only from a USB drive | Pyxis 0.3.0 and later, not pyxisOS |
+
+Not sure? Take the ordinary one. You can [copy a vault](#copy-a-vault-into-a-new-one) into one of the other
+kind at any time.
+
+### Open a vault
+
+- **On a computer,** choose **Open vault…** (or **Add vault… → Existing vault…**) and pick the file
+  `vault.pxh` in the vault's folder. The other files of the vault must be in the same folder.
+- **On Android,** choose the vault's folder. For one on a server, see
+  [below](#opening-a-vault-on-a-server-from-an-android-phone).
 
 ### The list of vaults
 
-The start screen lists the vaults you opened or added; tap one to open it. **Add vault…** makes a new
-one, or puts an existing one on the list without opening it. On a computer, you can also drop vault
-folders on the window.
+*(0.4.0)* The start screen lists the vaults you opened or added. Tap one to open it. **Add vault…** makes a new
+one, or puts an existing one on the list without opening it. On a computer, you can also drop vault folders on
+the window.
 
 The menu of a vault (⋮, the right mouse button, or a long press) has:
 
@@ -52,537 +94,622 @@ The menu of a vault (⋮, the right mouse button, or a long press) has:
 - **Find it…**, if a vault is no longer where it was. If it is on a drive, connect that first.
 - **Move…** to another folder, and **Copy path** (cleared from the clipboard after 30 seconds).
 - **Remove from the list…**: the vault itself stays where it is.
-- **Delete vault…**: deletes the vault for good, from this device and, if a sync app keeps its folder,
-  from your others. You have to type the name of its folder. Pyxis has no copy.
+- **Delete vault…**: deletes the vault for good, from this device and, if a sync app keeps its folder, from
+  your others. You have to type the name of its folder. Pyxis has no copy.
 
-**A password for the list.** In **Settings & Security → Auto-lock & Privacy** you can set one. Then the
-start screen shows neither which vaults you have nor where they are until you type it, and what you open
-without it is not remembered. It is locked at every start and after inactivity, on Android also whenever
-you leave the app, and if you like together with a vault. The lock at the top of the start screen locks
-it at once. On Android, a fingerprint can open it. If you forget the password, reset the list with
-**Forgot it?** and add your vaults again: they and their passwords stay as they are. It does not hide
-the vaults' folders themselves; see [THREAT_MODEL.md](THREAT_MODEL.md).
+**A password for the list.** In **Settings & Security → Auto-lock & Privacy** you can set one. Then the start
+screen shows neither which vaults you have nor where they are until you type it, and what you open without it
+is not remembered. The list is locked at every start and after inactivity, on Android also whenever you leave
+the app, and if you like together with a vault. The lock at the top of the start screen locks it at once. On
+Android, a fingerprint can open it. If you forget the password, reset the list with **Forgot it?** and add
+your vaults again: they and their passwords stay as they are. The password does not hide the vaults' folders
+themselves ([details](THREAT_MODEL.md#a-password-for-the-list-of-vaults-off-by-default)).
 
-To keep no list at all, turn **Remember the vaults you open** off there.
-
-When creating a vault (**New vault…** or `pyxis create <dir>`):
-
-1. **Choose a strong password.** New passwords require at least **8 characters** (existing vaults
-   and single files with shorter passwords still open); longer passphrases are strongly recommended.
-2. **Encryption algorithm** (fixed for the lifetime of the vault):
-   - **XChaCha20-Poly1305** (default): fast on all hardware, including devices without AES acceleration.
-   - **AES-256-GCM**: slightly faster on x86/ARM CPUs with hardware AES acceleration.
-3. **Unlock strength (Argon2id):**
-   - `Low` (19 MiB, 2 passes): for slow devices only; pair with a long passphrase.
-   - `Balanced` (64 MiB, 3 passes, default): ~0.1–0.5 s on a typical desktop.
-   - `High` (256 MiB, 3 passes): 4× higher cost per guess.
-   - `Paranoid` (1 GiB, 4 passes): requires **1 GiB of free RAM** on every device that opens the
-     vault (not offered on Android).
-4. **Reserved container capacity:** Choose how much space `vault.pxc` reserves upfront. The CLI
-   defaults to **64** reserved **1 MiB** data pages (64 MiB of data space; ~**66 MiB** on disk
-   including two 1 MiB superblock pages). Unused pages are filled with real dummy ciphertext so
-   directory listings reveal only reserved capacity, not file count or individual sizes.
-   **For many small files** (off by default) makes the pages 256 KiB instead of 1 MiB. Every file and
-   every preview takes up at least one page, so a vault of notes, icons or small photos then needs up
-   to four times less space. Such a vault can grow to 256 GiB instead of 1 TiB. On the command line,
-   it is `--page-size 262144 --pages 256`. You can't change it later.
-5. **For a synced folder** (off by default): tick it if Syncthing, Dropbox or the like will keep the
-   vault in sync. It then needs no reserved capacity. See
-   [Vaults for a synced folder](#vaults-for-a-synced-folder).
-
-> [!IMPORTANT]
-> Back up your vault folder and never forget your password. There is no password recovery backdoor.
+To keep no list at all, turn off **Remember the vaults you open** there.
 
 ---
 
-## 2. Supported formats & in-vault viewers
+## 2. Lock and unlock
 
-Every file type can be stored and exported. The formats below also support in-vault viewing or
-management **without writing plaintext to disk**:
+Click 🔒 or press `Ctrl+K` and choose **Lock vault**. Locking closes every open file, stops the music, wipes
+the keys and decrypted data from memory, and clears what Pyxis copied to the clipboard.
 
-| Category | Extensions | In-Vault Capabilities & Limits |
+**Pyxis also locks by itself.** You can change this in **Settings & Security → Auto-lock & Privacy**:
+
+- **Auto-lock after inactivity:** off, 1, 5, 15, or 30 minutes. The default is 15. A notice appears 30 seconds
+  before, with a button to stay unlocked. An import, export, or similar job is finished first.
+- **Lock when window is minimized / hidden:** off by default. On Android, Pyxis always locks when you leave
+  the app, and when an SD card or USB drive is taken out.
+- **Keep unlocked during video / slideshow playback:** off by default.
+
+**An unsaved note isn't lost** (0.4.0). If the vault locks while you're writing, your text is in a new file next
+to the note, called `name (unsaved changes).md`.
+
+### Unlock with your fingerprint or face (Android)
+
+Needs Android 9 or later and a fingerprint or face that Android rates as strong.
+
+1. Unlock the vault with its password.
+2. Open **Settings & Security → Quick unlock with biometrics**, type the password once more, and choose how often
+   Pyxis should still ask for it:
+
+   | | Strict | Balanced (recommended) | Relaxed |
+   | :--- | :--- | :--- | :--- |
+   | After this many quick unlocks | 5 | 10 | 25 |
+   | This long after you last typed it | 1 hour | 24 hours | 7 days |
+   | When the vault wasn't used for | 15 minutes | 1 hour | 4 hours |
+
+3. Tap **Turn on quick unlock** and confirm with your fingerprint or face.
+
+Pyxis always asks for the password after a restart of the phone, after three failed attempts, and when a
+fingerprint was added. **Strict** also asks when Pyxis was closed. Changing the vault's password or master key
+turns quick unlock off. **Lock & require password** in the same place locks the vault and asks for the password
+next time. Quick unlock is a trade: it is easier, and weaker than typing the password
+([how it works](BIOMETRIC.md)).
+
+---
+
+## 3. What opens inside the vault
+
+You can store and export files of any type. These open right in the vault, without a decrypted copy on your
+disk:
+
+| Type | File names ending in | Good to know |
 | :--- | :--- | :--- |
-| **Images** | `.jpg`, `.jpeg`, `.jfif`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif` | In-memory viewer (zoom, pan, rotate, info, slideshow); bounded 48 MiB RAM thumbnail LRU + encrypted thumbnails persisted in `vault.pxc`; on-demand pure-Rust **metadata scrubber** (JPEG, PNG, WebP) from Photo Details or desktop right-click menu. Max **100 MiB** inline, **20,000 px** for thumbnails. `.svg` (active script risk) and `.heic` are not rendered inline. |
-| **Videos** | `.mp4`, `.m4v`, `.webm`, `.mov`, `.mkv`, `.avi`, `.ogv`, `.vob`, `.vro`, `.mpg`, `.mpeg`, `.m2v`, `.m2ts`, `.mts`, `.wmv`, `.asf` | Direct in-memory streaming via `libmpv` (`mpv_stream_cb_add_ro` / `pyxis://`, zero temp files, zero sockets). `.avi` undergoes pure-Rust RIFF/AVI header pre-validation and demuxer pinning. `.ts` files open as text (TypeScript), not as video. DRM-protected `.wmv` files do not play. Thumbnails via desktop `ffmpeg` (optional) or in-player frame capture. |
-| **Audio** | `.mp3`, `.flac`, `.ogg`, `.opus`, `.wav`, `.m4a`, `.aac`, `.wma` | Direct in-memory streaming via `libmpv` (`pyxis://`, zero temp files, zero sockets). Persistent docked mini-player bar in the browser + expandable **Now Playing** sheet (folder queue, shuffle, repeat off/all/one, `0.75×`–`2×` playback speed). Auto-pauses when opening a video and stops immediately on Lock. |
-| **PDFs** | `.pdf` | Pure-Rust offline renderer (`hayro`, zero JS/XFA/external links, zero clipboard writes), encrypted Page-1 cover thumbnails (up to **100 MiB** desktop / **64 MiB** Android), password prompt, dark-mode invert, and in-vault text search. Viewer capped at **512 MiB** on computers and Android phones / **64 MiB** on Android TV (subject to free RAM: twice the PDF's size plus 128 MiB) and **5,000 pages**. Pictures over **144 million pixels** in a PDF (72 million on Android) are left out. |
-| **Text & Markdown** | `.txt`, `.md`, `.json`, `.yaml`, `.toml`, `.csv`, code/config files | Built-in offline UTF-8 text & Markdown editor (`+ → New text note…`, `Ctrl+N`, or click any text file): live Edit / Split / Preview Markdown rendering, Find & Replace (`Ctrl+F` / `Ctrl+H`), prose/monospace & word-wrap toggles, undo/redo, live word/line/cursor stats, atomic encrypted save (`Ctrl+S`), unsaved-changes prompt, full-text search via `Ctrl+K`, and RAM wipe on Lock. If the vault locks while a note has unsaved changes, they are in a new file next to it, `name (unsaved changes).md`. Capped at **16 MiB**. |
-| **Archives** | `.zip`, `.7z`, `.rar` | Pure-Rust inspection, creation, and extraction directly inside the vault. Extracted files stream straight into the vault (up to **64 GiB** per file / **128 GiB** per extraction on a computer, **16 GiB** / **32 GiB** on Android); creating an archive uses hybrid `Zeroizing` RAM (≤ 32 MiB) + ephemeral XChaCha20-Poly1305 encrypted scratch spillover (`0o600`). Zip-Slip/symlink/bomb defenses. |
-| **Disc images** | `.iso` | Browse without extracting: pictures, text, PDFs, and videos open straight from the image, and a **DVD-Video** disc plays by title (see [Playing a DVD image](#playing-a-dvd-image)). Any file or folder can also be extracted into the vault. Read-only; ISO 9660 with Joliet and Rock Ridge. UDF-only discs (Blu-ray and some data discs) are not supported. |
+| **Photos** | `.jpg` `.jpeg` `.jfif` `.png` `.webp` `.gif` `.bmp` `.avif` | Up to 100 MiB each. A photo more than 20,000 pixels wide or high gets no preview. AVIF needs Android 12 or later and isn't shown on a computer. HEIC and SVG are [never shown](#why-are-svg-and-heic-not-rendered-in-the-viewer). |
+| **Videos** | `.mp4` `.m4v` `.mkv` `.webm` `.mov` `.avi` `.wmv` `.asf` `.mpg` `.mpeg` `.m2v` `.vob` `.vro` `.mts` `.m2ts` `.ogv` | WMV and ASF since 0.4.0. Files with copy protection (DRM) don't play. `.ts` files open as text, because that is also what TypeScript files are called. |
+| **Music** | `.mp3` `.flac` `.ogg` `.opus` `.wav` `.m4a` `.aac` `.wma` | |
+| **PDFs** | `.pdf` | Up to 512 MiB and 5,000 pages, with or without a password. Pyxis needs free memory of twice the file's size plus 128 MiB. (Up to 0.3.0: 64 MiB on phones.) Very large pictures in a PDF are left out: over 144 megapixels, on Android 72. |
+| **Notes and text** | `.txt` `.md` `.csv` `.tsv` `.json` `.yaml` `.toml` `.xml` `.html` `.ini` `.log`, and most source code | Up to 16 MiB, in UTF-8. HTML is shown as text. |
+| **Archives** | `.zip` `.7z` `.rar` | Up to 10,000 entries. Extracting: 64 GiB per file and 128 GiB in all on a computer, 16 and 32 GiB on Android. A new archive can have 2 GiB on a computer and 512 MiB on Android. |
+| **Disc images** | `.iso` | Data discs and DVDs. No copy-protected discs, Blu-rays, or other discs that only use UDF. |
+
+Android TV opens only photos, videos, and music.
 
 ---
 
-## 3. Adding, organizing, tagging, and exporting
+## 4. Viewers, players, and the editor
 
-### Importing files and folders
+Click a file to open it. The [shortcuts](#6-keyboard-shortcuts-and-gestures) for each viewer are in section 6.
 
-- **App:** Click the top-bar **`+` (Add to vault)** menu and choose **Add files…**, **Add folder…**,
-  **New text note…** (`Ctrl+N`), or **New folder…** (`Ctrl+Shift+N`). On desktop, you can also drag
-  files or folders from your OS file manager directly onto the Pyxis window. Symbolic links are
-  skipped.
-- **CLI:** `pyxis add <vault> <file>`
-- **Deleting originals (off by default):**
-  - **Desktop app:** Enable *Delete originals after import* in **Settings & Security → Imports &
-    Container Growth**. Every import still prompts for confirmation first.
-  - **CLI:** Pass `--wipe-originals`. On a TTY, `pyxis` asks for confirmation; `--yes` skips the
-    prompt, and `--password-stdin` requires `--yes`.
-  - **Verification:** An original is only wiped *after* its encrypted copy is flushed to `vault.pxc`,
-    decrypted back in full, and verified by length and SHA-256. See [THREAT_MODEL.md](THREAT_MODEL.md)
-    §3 for SSD/CoW/sync limits.
+### Photos and slideshows
 
-### Organizing, searching, and appearance
+- Zoom with the mouse wheel and `Ctrl`, by pinching, or with a double tap. **Rotate** turns the picture on the
+  screen only; the file stays as it is.
+- **Slideshow** goes through the pictures by itself, every 2 to 30 seconds, also in random order.
+- **Remove the metadata from a photo:** open **Details** (`I`) and choose **Strip EXIF metadata**, or
+  right-click the file. For JPEG, PNG, and WebP. Pyxis keeps the picture and its color profile and removes
+  everything else: the GPS position, camera and software names, comments, embedded previews, and what some
+  phones put after the picture (the video of a motion photo, the brightness data for HDR screens, so such a
+  photo then looks as it does on a normal screen). The photo is changed in place and keeps its tags. If
+  Pyxis doesn't understand a file, it says so and leaves it as it is.
 
-- **Views, density & sorting:** Switch between lazy `Grid` and `List` views, sort by name/size/type,
-  and search the current folder or the entire vault. Adjust grid density between **1 and 5 columns**
-  with `Ctrl+Scroll` / `⌘+Scroll` (desktop) or two-finger pinch (touch/trackpad).
-- **Command Palette & full-text note search (`Ctrl+K` / `⌘+K`):** Open the global Command Palette
-  (or tap the quick-jump search button in the toolbar) to fuzzy-jump to any file, folder, `#tag`, or
-  vault action, and to search **inside the contents of encrypted text/Markdown notes** (clicking a
-  hit opens the note straight at the matching line).
-- **Selecting, right-click menus, moving & copying:** Select items with click/long-press,
-  `Ctrl/⌘+click`, `Shift+click`, or mouse marquee drag on the grid. On desktop, **right-click** any
-  item (or empty canvas) for a context menu with Open/Play, Strip EXIF/GPS metadata (for
-  JPEG/PNG/WebP), Rename, Move, Copy, Tag, Compress, Extract, Export, and Delete; right-clicking an
-  unselected item temporarily selects it and automatically clears the selection when the menu closes
-  or completes.
-- **Undo:** Immediately after a move or rename, press `Ctrl+Z` / `⌘+Z` or click **Undo** on the
-  toast banner to restore the previous names in the same session.
-- **Conflicts:** When moving or copying onto an existing name, choose **Replace**, **Keep both**
-  (`name (2).ext`), or **Skip**.
-- **Appearance:** In **Settings & Security → Appearance → Customize theme & appearance…**, choose
-  **Dark**, **Light**, or **System** mode; curated dark palettes (**Midnight Slate**, **AMOLED Pure
-  Black**, **Nord Arctic**, **Graphite**) and light palettes (**Daylight**, **Warm Paper**); 7
-  high-contrast accent colors (Blue, Emerald, Violet, Amber, Rose, Teal, Coral) or a validated custom
-  `#RRGGBB` color with a live WCAG contrast badge; plus UI density, text size, and reduced motion.
-  All choices are saved in `settings.json` and survive restarts. `Ctrl+K` also has quick
-  Light/Dark/System theme commands.
-- **Stripping photo metadata (EXIF/GPS):** Open any JPEG, PNG, or WebP photo and open **Details**
-  (`I`) → **Strip EXIF/GPS metadata** (or right-click the image on desktop). Pyxis keeps the picture
-  and its color profile, and removes everything else in the file: GPS coordinates, camera and software
-  tags, comments, embedded thumbnails, and what some phones put after the picture (the video of a
-  motion photo, the brightness data for HDR screens, so such a photo looks as on a normal screen).
-  It is saved in place and keeps its tags. If Pyxis does not understand a file, it says so and leaves
-  it as it is.
+### Videos
 
-### Tags
+Videos play straight from the vault. All videos in the folder form a **playlist** (`Q`), with shuffle and repeat.
 
-- Select one or more files and click **Tag** in the selection bar to add or remove tags.
-- Open the **Tags** tab in the sidebar (or left drawer on mobile) to filter the vault by tag. Each
-  tag row has a **`⋯`** menu to **Rename tag** or **Delete tag** vault-wide.
-- Tag rules: max 48 characters per tag, up to 32 tags per file and 10,000 per vault; matching is
-  case-insensitive (`Beach` and `beach` are the same tag); invisible and text-direction characters
-  are rejected.
-
-### Exporting
-
-Plaintext touches disk only when you explicitly export:
-
-- **Desktop:** Select items and click **Export** in the selection bar (or the export icon inside the
-  viewer). Exporting one file opens a "Save as" dialog; exporting folders or multiple items creates
-  sanitized subfolders inside your chosen destination without overwriting existing files
-  (`name (2)`).
-- **Android:** Use **Save to device** (see [ANDROID.md](ANDROID.md)).
-- **CLI:** `pyxis extract <vault> <id> <output>` (by entry id from `pyxis list`) or
-  `pyxis export <vault> <vault-name> <dest-dir>` (by vault path).
-
----
-
-## 4. In-vault PDF reader & archive manager
-
-### PDF reader
-
-Click any `.pdf` entry to open it in Pyxis's pure-Rust offline reader (`hayro`):
-
-- **Password-protected PDFs:** Pyxis prompts for the document password without leaving bytes on disk
-  or retaining the password in Dart text controllers.
-- **Reading tools:** Page navigation (`←`/`→`, `PageUp`/`PageDown`, `Home`/`End`, or tap the page
-  counter to jump to a page), zoom, rotate, **dark-mode color invert**, and **in-document text
-  search** (up to 500 hits; never touches the system clipboard).
-- **Zero active content:** JavaScript, XFA forms, and external links are inert. Closing the viewer
-  or locking the vault immediately wipes the in-RAM PDF buffer and zero-fills the rendered page
-  cache.
-
-### In-vault archive manager (`.zip`, `.7z`, `.rar`)
-
-- **Compress:** Select files or folders and click **Compress** in the selection bar. Pick a format
-  — **`.7z`** (default, LZMA2 + AES-256), **`.zip`** (WinZip AES-256), or **`.rar`** (RAR5
-  AES-256) — compression level (`Store`, `Fast`, `Normal`, `Max`), an optional archive password,
-  header/filename encryption (`.7z` and `.rar`; `.zip` does not encrypt filenames in its central
-  directory), and optionally **Delete originals inside vault after compressing** (runs only after
-  the archive is durably committed).
-- **Inspect & Extract:** Click any `.zip`, `.7z`, or `.rar` entry (or select it and click
-  **Extract**) to inspect entry counts/encryption and extract directly into a vault folder with
-  conflict handling (`Keep both`, `Skip`, `Replace`) and optional post-extraction archive deletion.
-  Traversal paths (`../`), symlinks, special nodes, and decompression bombs are automatically
-  blocked.
-
----
-
-## 5. Keyboard shortcuts & gestures
-
-### File browser
-
-| Input | Action |
-| :--- | :--- |
-| `Click` / tap | Open folder, image, video, audio, PDF, text note, or archive |
-| `Right-click` (desktop) | Open context menu on item, selection, or empty canvas |
-| `Ctrl+K` / `⌘+K` | Open global Command Palette (files, folders, `#tags`, actions, full-text note search) |
-| `Ctrl+N` / `⌘+N` | New text note in current folder |
-| `Ctrl+Shift+N` | New folder |
-| `Ctrl+A` / `⌘+A` | Select all visible items |
-| `Ctrl+Z` / `⌘+Z` | Undo last move or rename |
-| `F2` | Rename selected item |
-| `Delete` | Delete selected item(s) |
-| `Backspace` | Go up one folder |
-| `Esc` | Clear selection or search query |
-| `Ctrl+click` / `⌘+click` | Toggle item selection |
-| `Shift+click` | Select range |
-| Drag on grid | Marquee box selection (hold `Shift`/`Ctrl`/`⌘` to add) |
-| `Ctrl+Scroll` / `⌘+Scroll` or pinch | Change grid density (`1..5` columns) |
-| Long press (touch) | Start selection mode |
-
-### Text & Markdown editor
-
-| Shortcut | Action |
-| :--- | :--- |
-| `Ctrl+S` / `⌘+S` | Save changes atomically into `vault.pxc` |
-| `Ctrl+F` / `⌘+F` | Open Find bar |
-| `Ctrl+H` / `⌘+H` | Open Find & Replace |
-| `Esc` | Close Find bar, or close editor (prompts if unsaved) |
-
-### Image viewer & slideshow
-
-| Shortcut | Action |
-| :--- | :--- |
-| `←` / `→` | Previous / next image |
-| `Space` | Play / pause slideshow |
-| `=` / `+` / `-` or `Ctrl+Scroll` | Zoom in / out |
-| `0` | Reset zoom and rotation |
-| `R` | Rotate 90° clockwise |
-| `I` | Toggle info panel |
-| `Esc` | Close viewer |
-
-### Video player
-
-| Shortcut | Action |
-| :--- | :--- |
-| `Space` | Play / pause |
-| `←` / `→` | Seek −5 s / +5 s |
-| `PageUp` / `P` / `Shift+←` | Previous video |
-| `PageDown` / `N` / `Shift+→` | Next video |
-| `F` (or double-tap) | Toggle fullscreen |
-| `Esc` | Exit fullscreen, or close player |
-
-*Tip:* Click the **camera/thumbnail icon** inside the video player bar to capture the current frame
-in memory and save it as that video's encrypted thumbnail (works on Android and on desktops without
-`ffmpeg`).
+- **Settings** in the player has the playback speed (0.25× to 3×), how the picture fits, the aspect ratio, zoom
+  and rotation, the audio track, subtitles, an A-B loop, and **Autoplay next video**.
+- **Subtitles** must be inside the video file. Separate `.srt` files are not loaded.
+- **Choose the preview picture:** pause at a good moment and choose **Save current frame as thumbnail**. On
+  Android, and on a computer without `ffmpeg`, this is how a video gets a preview at all.
+- Pyxis remembers where you stopped in each video until you lock the vault.
 
 ### Playing a DVD image
 
 Open the `.iso` from the vault. Nothing is extracted; the video is decrypted in memory as it plays.
 
-- **Play** starts the longest title, which is normally the film. **Titles** lists every title on the
-  disc with its length, for episodes and extras.
-- You can also open any single video file on the disc, such as a `.vob` in `VIDEO_TS`. A film is split
-  over several of these, so playing the title is what gives you the whole film with the right length.
+- **Play** starts the longest title, which is normally the film. **Titles** lists every title on the disc with
+  its length, for episodes and extras.
+- You can also open any single video file on the disc, such as a `.vob` in `VIDEO_TS`. A film is split over
+  several of these, so playing the title is what gives you the whole film with the right length.
 - There are no DVD menus. Audio and subtitle tracks are picked in the player.
 - **Copy-protected (CSS) discs do not play.** Pyxis says so and does not remove the protection.
-- To watch DVD files you copied as loose `.vob` files, add them to the vault and open them like any
-  other video.
+- To watch DVD files you copied as loose `.vob` files, add them to the vault and open them like any other video.
 
-### PDF viewer
+On any other disc image, you can look through the folders, open pictures, text, PDFs, and videos, and extract
+single files or everything into the vault. Music, archives, and disc images on it have to be extracted first.
 
-| Shortcut | Action |
+### Music
+
+Click a song and it plays in a small player at the bottom, while you go on browsing or writing. Click that
+player for the **queue** (the songs of the folder), shuffle, repeat, and speed (0.75× to 2×). Music pauses when
+you open a video and stops when the vault locks.
+
+### PDF reader
+
+- Search the text, click the page number to go to a page, zoom, rotate, and switch on **Dark reading invert**.
+- For a PDF with a password, Pyxis asks for it each time and doesn't store it.
+- Scripts, forms, and links in a PDF do nothing.
+
+### Notes and text files
+
+Make a new note with **+ → New text note…** or `Ctrl+N`, or click any text file.
+
+- Markdown files can be shown as **Edit**, **Split**, or **Preview**. The preview loads no pictures from the
+  internet and opens no links.
+- Find & replace, undo and redo, a prose or monospace font, word wrap, and the font size are in the bar at the
+  top.
+- **Save** with `Ctrl+S`. Pyxis asks before it closes a note with unsaved changes.
+- **Copy (auto-clears in 30s)** empties the clipboard again after 30 seconds.
+
+### Archives
+
+- **Pack files into an archive:** select them and choose **Compress**. The formats are `.7z` (default), `.zip`,
+  and `.rar`, each with an optional password. `.7z` and `.rar` can also encrypt the file names. If you like,
+  Pyxis deletes the originals in the vault once the archive is saved.
+- **Look inside or extract:** click an archive, or select it and choose **Extract**. For files that already
+  exist, choose **Keep both**, **Skip**, or **Replace**.
+- Links in an archive, and entries that point outside the folder you extract to, are skipped, and Pyxis tells you
+  how many. It refuses archives that would unpack to an absurd size.
+
+---
+
+## 5. Add, find, organize, and export files
+
+### Add files
+
+Click **+** at the top and choose **Add files…** or **Add folder…**. On a computer, you can also drag files and
+folders onto the window. On Android, you can [share files to Pyxis](#share-files-to-pyxis). Links to other files
+(symbolic links) are skipped.
+
+- If the vault runs out of reserved space, Pyxis asks before it [grows](#space) (you can switch that to
+  automatic).
+- Adding the same file again adds it a second time. **Scan for duplicates** [finds such copies](#find-duplicates).
+
+**Delete the originals after import** (off by default) is in **Settings & Security → Imports & Container
+Growth**. Pyxis asks before each import and deletes an original only after it has read the encrypted copy back
+and compared it. On a computer, it overwrites the original first. That is a best effort: SSDs, snapshots,
+backups, and synced folders may keep a copy ([details](THREAT_MODEL.md#deleting-originals-after-import-best-effort-wipe)).
+On Android, it is a plain delete.
+
+### Find things
+
+- **`Ctrl+K` finds everything:** files, folders, `#tags`, and actions, and also the text inside your notes. A
+  hit in a note opens it at that line. On a phone, tap the search button in the toolbar.
+- **The search field** above the files looks for names. Switch it between **All vault** and **This folder**.
+- **Sort** by name, size, or type, and switch between a **grid** and a **list**. `Ctrl` and the mouse wheel, or a
+  pinch, change the grid from 1 to 5 columns.
+
+### Rename, move, copy, and delete
+
+Select files with `Ctrl`+click, `Shift`+click, by dragging a box around them, or with a long press. Then use the
+bar that appears, or the right mouse button.
+
+- If a name is taken, choose **Replace**, **Keep both**, or **Skip**.
+- **Undo** (`Ctrl+Z`) takes back the last move or rename. **Deleting can't be undone.**
+
+### Tags
+
+- Select files and choose **Tag** to add or remove tags.
+- The **Tags** tab in the sidebar shows all files with a tag. The **⋯** menu of a tag renames or deletes it in the
+  whole vault.
+- A tag can have 48 characters, a file 32 tags, and a vault 10,000. Upper and lower case don't matter: `Beach`
+  and `beach` are the same tag.
+
+### Exporting
+
+This is the only time Pyxis writes a decrypted copy to your disk.
+
+- **On a computer:** select files or folders, choose **Export**, and pick a folder. Sub-folders are kept, and
+  nothing is overwritten: a taken name gets ` (2)`. The export button inside a viewer saves that one file under a
+  name you choose.
+- **On Android:** choose **Save to device**.
+- pyxisOS and the TV app have no export.
+
+### Appearance
+
+**Settings & Security → Appearance → Customize theme & appearance…** has **Dark**, **Light**, and **System** modes, four dark
+palettes (Midnight Slate, AMOLED Pure Black, Nord Arctic, Graphite), two light ones (Daylight, Warm Paper), seven
+accent colors or your own (`#RRGGBB`), and settings for density, text size, and reduced motion.
+
+---
+
+## 6. Keyboard shortcuts and gestures
+
+### File browser
+
+| Input | Action |
 | :--- | :--- |
-| `←` / `PageUp` | Previous page |
-| `→` / `PageDown` | Next page |
+| Click / tap | Open |
+| Right-click | Menu for the file, the selection, or the folder |
+| `Ctrl+K` | Find files, folders, tags, actions, and text in notes |
+| `Ctrl+N` | New text note |
+| `Ctrl+Shift+N` | New folder |
+| `Ctrl+A` | Select everything shown |
+| `Ctrl+click` / `Shift+click` | Add to the selection / select a range |
+| Drag on the grid | Select with a box (hold `Shift` or `Ctrl` to add) |
+| Long press (touch) | Start selecting |
+| `F2` | Rename |
+| `Delete` | Delete |
+| `Ctrl+Z` | Undo the last move or rename |
+| `Backspace` | Up one folder |
+| `Esc` | Clear the selection or the search |
+| `Ctrl+scroll` or pinch | More or fewer columns |
+
+### Photos
+
+| Input | Action |
+| :--- | :--- |
+| `←` / `→` or swipe | Previous / next photo |
+| `Space` | Start or pause the slideshow |
+| `+` / `-` or `Ctrl+scroll` | Zoom |
+| `0` | Reset zoom and rotation |
+| `R` | Rotate |
+| `I` | Details |
+| `Esc` or swipe down | Close |
+
+### Videos
+
+Press `?` or `H` in the player to see this list.
+
+| Input | Action |
+| :--- | :--- |
+| `Space` / `K` or click | Play or pause |
+| `←` / `→` | Back / forward 5 seconds |
+| `J` / `L`, or double-tap left / right | Back / forward 10 seconds |
+| `,` / `.` | Previous / next frame |
+| `Home` / `End` | Start / end |
+| `1`–`9` | Jump to 10–90 % |
+| `↑` / `↓` or scroll | Volume |
+| `M` | Mute |
+| `[` / `]` | Slower / faster |
+| `Backspace` | Normal speed |
+| Hold on the picture | Double speed while you hold |
+| `+` / `-`, `Ctrl+scroll`, or pinch | Zoom |
+| `Z` | Reset zoom |
+| `N` / `P` | Next / previous video |
+| `Q` | Playlist |
+| `S` | Shuffle |
+| `R` | Repeat off, all, or one |
+| `A` | A-B loop: set the start, set the end, clear |
+| `C` | Subtitles |
+| `F` or double-click | Fullscreen |
+| `Esc` | Close the panel, leave fullscreen, or close the player |
+
+### PDFs
+
+| Input | Action |
+| :--- | :--- |
+| `←` / `→` or `PageUp` / `PageDown` | Previous / next page |
 | `Home` / `End` | First / last page |
-| `Esc` | Close search bar, or close viewer |
+| `Ctrl+F` | Search |
+| `+` / `-` | Zoom |
+| `0` | Reset zoom |
+| `Esc` | Close the search, or the reader |
 
----
+### Text editor
 
-## 6. Container growth, compaction, check, and recovery
-
-- **Growing capacity:** When an import or copy needs more space than reserved in `vault.pxc`:
-  - **App:** Asks before growing by default, or grows automatically when **Settings & Security →
-    Imports & Container Growth → When container runs out of reserved space** is set to **Grow
-    automatically**.
-  - **CLI:** Refuses to grow and reports the required size unless `--auto-grow` is passed (for
-    example on `add`, `mv`, `cp`, or `mkdir`).
-  Growth snaps to fixed ~25% bucket steps so exact file sizes are not exposed. You can also grow
-  manually in **Vault Info & Maintenance** (top-bar **`i`** button) or via `pyxis grow <vault> --by
-  128MiB` (or `--to` / `--to-pages`).
-- **Finding duplicates:** Open **Vault Info & Maintenance** (top-bar **`i`** button) → **Scan for
-  duplicates**. Pyxis pre-filters by file size (skipping unique sizes and 0-byte entries) and
-  streams candidate pages through a fresh ephemeral-keyed `HMAC-SHA256` in Rust RAM (nothing is written
-  to disk). You see how far it is and can cancel it. Identical copies are grouped together with a **Keep** badge on the first
-  copy so you can safely delete extra copies and then run **Compact** to shrink `vault.pxc`.
-- **Compacting:** After deleting many files, reclaim unused space from **Vault Info & Maintenance**
-  (top-bar **`i`** button) or `pyxis compact <vault>`. Compaction packs live pages toward the front
-  and shrinks `vault.pxc` to the smallest bucket that fits.
-- **Checking integrity (`check`):** Run `pyxis check <vault>` or open **Vault Info & Maintenance**
-  (**`i`**) → **Check** (or **Check or recover damaged vault…** on the Unlock screen) to
-  authenticate `vault.pxh`, both superblock copies, the encrypted index, and every referenced
-  data/thumbnail page.
-- **Degraded vaults & recovery (`recover`):** If one of the two superblock copies is damaged, Pyxis
-  opens the vault **read-only** ("Degraded"). Export your files or run `pyxis recover <vault>
-  <new-vault>` (add `--include-partial` on the CLI to salvage intact prefixes of partially damaged
-  files) or **Recover to new container…** in **Vault Info & Maintenance** / the Unlock screen. The new
-  vault opens with the password alone. If the old one needs a keyfile, turn that on again in the
-  new vault's settings.
-- A [vault for a synced folder](#vaults-for-a-synced-folder) has no reserved capacity, so there is
-  nothing to grow. It deletes old data by itself after a month; **Clean up now…** (`pyxis compact`) does
-  it at once. **Check** and **Recover** work as above.
-
----
-
-## 7. Password changes vs. rekeying
-
-- **Change password (`passwd`):** Takes under a second because it only re-wraps the existing 32-byte
-  master key in `vault.pxh`. Any *older backup copy* of `vault.pxh` still opens with the *old*
-  password and holds the same master key.
-- **Rekey (`rekey`):** Generates a **new** random master key and crash-safely re-encrypts all of
-  `vault.pxc` (requiring roughly as much free disk space as the vault). After a rekey, older
-  copies of `vault.pxh` cannot decrypt the current `vault.pxc`.
-- **Which should I run?**
-  - Routine password update on trusted devices: **Change password** is enough.
-  - Old password may have leaked and an attacker might hold an old `vault.pxh` backup: run
-    **Change password** with **Also replace master key (Rekey)** checked (or run **Rekey vault…** /
-    `pyxis passwd` followed by `pyxis rekey`). Snapshots copied *before* the rekey remain readable
-    with their old header and password.
-  - A [vault for a synced folder](#vaults-for-a-synced-folder) gets a new master key as a copy: choose
-    **With a new master key…** in **Vault Info & Maintenance**, or run
-    `pyxis convert <vault> <new-vault> --to synced`. Password and keyfile stay the same. Check the new
-    vault, then delete the old one. (All of it would have to be uploaded again anyway, and this way no
-    device mixes files with the old and the new key.)
-
-### Optional Keyfile Second Factor (2FA) & Printable Recovery Key
-
-- **Keyfile 2FA (off by default):** Attach any file (or generate a random 64-byte `.key` file) on
-  the **Create new vault** screen, in **Settings & Security → Keyfile Second Factor (2FA)**, or on
-  the CLI via `pyxis keyfile generate <out>` + `--keyfile <path>`. When enabled, unlocking requires
-  **both** your password and that exact keyfile (a USB stick or separate device is ideal). Keep a
-  backup of your keyfile — losing it without a Recovery Key means permanent loss of access.
-- **Printable Recovery Key (off by default):** Enable in **Settings & Security → Recovery Key** or
-  via `pyxis recovery create <vault>`. Pyxis shows a one-time 256-bit Crockford Base32 key
-  (`PYXIS-XXXX-...`) that can unlock the vault and reset your password even if you forget your
-  password *and* lose your keyfile (**Unlock screen → Unlock with Recovery Key…** or
-  `pyxis recovery unlock <vault>`). Store the printed key physically separate from your vault,
-  never photograph it, and run **Rekey** if it is ever lost or exposed (Rekey automatically revokes
-  the recovery slot and rotates the master key).
-- **30-second auto-clearing clipboard & master-key `mlock`:** Copying a recovery key or using the
-  Text/Markdown editor's **Copy (auto-clears in 30s)** toolbar button automatically wipes the
-  clipboard after 30 seconds and immediately on Lock. You can verify whether OS master-key memory
-  locking (`mlock` / `VirtualLock`) is active in **Settings & Security → About Pyxis**.
-
----
-
-## 8. CLI quick reference
-
-All subcommands accept `--help`, `--password-stdin` (reads passwords one per line for scripts), and
-the global `--keyfile <PATH>` flag for vaults using Keyfile 2FA:
-
-| Command | Purpose |
+| Input | Action |
 | :--- | :--- |
-| `pyxis create <dir> [--keyfile <path>] [--algorithm xchacha20poly1305\|aes256gcm] [--strength low\|balanced\|high\|paranoid] [--pages N] [--page-size B]` | Create a new container vault (optionally with Keyfile 2FA) |
-| `pyxis create <dir> --synced [--no-padding] [--large] ...` | Create a vault for a synced folder; without padding, its size shows how much is in it; `--large` is for more than 1 TiB |
-| `pyxis convert <vault> <new-vault> --to synced\|single [--no-padding] [--large]` | Copy everything into a new vault with a new master key, for a synced folder or with a single file; `<vault>` is not changed |
-| `pyxis info <vault>` | Show public header metadata, Keyfile 2FA & Recovery Key status, and capacity (no password, no lock) |
-| `pyxis keyfile generate <out>` | Generate a fresh 64-byte random keyfile (mode `0600` on Unix) |
-| `pyxis recovery create <vault>` | Add or rotate an optional 256-bit Printable Recovery Key (Header v3 Slot `2`) |
-| `pyxis recovery remove <vault>` | Remove the Recovery Key slot from the current `vault.pxh` |
-| `pyxis recovery unlock <vault>` | Emergency unlock with a Recovery Key to set a new password (and optional `--keyfile`) |
-| `pyxis add <vault> <path>... [--into <folder>] [--on-conflict fail\|skip\|keep-both\|replace] [--auto-grow] [--wipe-originals] [--yes]` | Encrypt files or folders recursively into the vault |
-| `pyxis list <vault> [--tag <name>]` | List entry ids, sizes, and vault paths |
-| `pyxis extract <vault> <id> <out-file>` | Decrypt one entry by id |
-| `pyxis export <vault> <vault-path> <dest-dir>` | Decrypt a file or folder tree into `<dest-dir>` |
-| `pyxis mkdir <vault> <folder>` | Create an empty folder inside the vault |
-| `pyxis mv <vault> <src> <dest> [--on-conflict replace\|keep-both\|skip] [--auto-grow]` | Move or rename inside the vault |
-| `pyxis cp <vault> <src> <dest> [--on-conflict replace\|keep-both\|skip] [--auto-grow]` | Copy inside the vault |
-| `pyxis rm <vault> <path> [-r]` | Delete a file or folder (`-r` required for folders; no undo) |
-| `pyxis tag <add\|remove\|list\|rename\|delete> <vault> ...` | Manage encrypted vault tags |
-| `pyxis passwd <vault> [--strength ...]` | Fast header-only password / Argon2 strength change |
-| `pyxis rekey <vault>` | Rotate master key and re-encrypt all pages (for a synced folder: `convert … --to synced`) |
-| `pyxis grow <vault> (--by SIZE \| --to SIZE \| --to-pages N)` | Grow reserved container capacity |
-| `pyxis compact <vault>` | Pack live pages forward and shrink container |
-| `pyxis compact <vault> [--yes] [--drop-unread]` | In a vault for a synced folder: delete everything that is not needed any more, now |
-| `pyxis merge <vault> [--dry-run]` | In a vault for a synced folder: bring together what several devices saved at the same time (commands that change the vault do so by themselves) |
-| `pyxis merge <vault> <other> [--dry-run] [--auto-grow] [--other-keyfile <file>]` | Take the changes of a conflict copy (`.pxc`) or another vault folder into `<vault>`; `<other>` is only read |
-| `pyxis check <vault>` | Authenticate header, superblocks, index, and all pages |
-| `pyxis recover <vault> <new-vault> [--include-partial]` | Salvage authentic entries into a fresh container |
-| `pyxis encrypt <in> <out.pxsf> [--algorithm ...]` | Standalone single-file encryption (no vault) |
-| `pyxis decrypt <in.pxsf> <out>` | Standalone single-file decryption |
+| `Ctrl+S` | Save |
+| `Ctrl+F` / `Ctrl+H` | Find / find and replace |
+| `Esc` | Close the find bar, or the editor |
 
 ---
 
-## 9. Troubleshooting & FAQ
+## 7. Look after a vault
 
-### Video won't play on Linux
-Pyxis uses Flutter's `media_kit` backed by **`libmpv`**. Ensure `libmpv` and the Flutter Linux
-runtime libraries are installed:
-- **Debian / Ubuntu:** `sudo apt-get install -y libmpv-dev mpv libgtk-3-dev liblzma-dev` (plus
-  `clang cmake ninja-build pkg-config` when building from source).
-- **Arch Linux:** `sudo pacman -S --needed mpv gtk3 xz` (plus `clang cmake ninja pkgconf` when
-  building from source).
+Click **ⓘ** at the top for **Vault Info & Maintenance**. The same tools exist on the
+[command line](#13-the-command-line), except the search for duplicates.
 
-### Video cards show `▶` instead of thumbnail previews
-- Automatic desktop video thumbnail generation uses `ffmpeg` on your `PATH` (and optional `ffprobe`
-  for smarter seek timestamps; installing `ffprobe` while Pyxis is running is picked up
-  automatically). Video playback itself does not require `ffmpeg`.
-- Even without `ffmpeg` (and on Android), you can open any video and tap the **capture thumbnail**
-  button in the player to save the current frame as its encrypted preview.
+### Space
 
-### Windows SmartScreen warns on CI bundles
-- CI test bundles are unsigned because code-signing certificates are paid. Verify build provenance
-  and run only bundles you trust or compiled yourself.
+An ordinary vault reserves its space in advance, 64 MiB at first, so that its size doesn't tell how much is in it.
 
-### "This vault is locked by another program" (`Busy`)
-- Only one unlocked app session or writing CLI command can hold `.pyxis.lock` at a time. Lock or
-  close the app before running mutating CLI commands (`add`, `mv`, `rm`, `passwd`, `rekey`, `grow`,
-  `compact`). Read-only `pyxis info <vault>` works anytime without taking the lock.
+- **It grows** in steps of about 25 % when you add more than fits. Pyxis asks first, unless you choose **Grow
+  automatically** in **Settings & Security → Imports & Container Growth**. **Grow to …** does it in advance.
+- **Compact** gives back the space of files you deleted.
+
+A [vault for a synced folder](#vaults-for-a-synced-folder) reserves nothing. It deletes old data by itself after
+30 days, or at once with **Clean up now…**.
+
+### Find duplicates
+
+**Scan for duplicates** compares the contents of all files, whatever their names are. It shows identical files
+together and marks the one it would **Keep**. Delete the others one by one or all at once, then **Compact** the
+vault to get the space back.
+
+### Check for damage
+
+**Run integrity check** reads the whole vault and tells you whether anything in it is damaged or was changed.
+It changes nothing. If a vault doesn't open at all, use **Check or recover damaged vault…** on its unlock
+screen.
+
+### Recover a damaged vault
+
+If a vault was damaged, for example because a stick was pulled out while saving, Pyxis may open it as
+**Read-only**. Your files are safe to read.
+
+1. Open **Check & recover…**, or **Vault Info & Maintenance**.
+2. Under **Recover into a new vault**, enter a password for the new vault. Then choose **Choose destination &
+   recover…** (on Android: **Recover into new vault**).
+
+Pyxis copies everything that is intact into a new vault and doesn't touch the old one. **Include partially
+authentic files** also keeps the undamaged beginning of a damaged file. The new vault opens with the password
+alone: if the old one needed a keyfile, turn that on again.
+
+### Copy a vault into a new one
+
+**Copy into a new vault…** makes a new vault with the same password, keyfile, files, folders, and tags, but with a
+new master key and without the recovery key. The old vault stays as it is. Check the new one, then delete the old
+one yourself. Use it
+
+- to turn an ordinary vault into one **for a synced folder**, or back (**With a single file…**),
+- to give a vault for a synced folder a new master key (**With a new master key…**),
+- to copy a vault from your phone [to a server](#opening-a-vault-on-a-server-from-an-android-phone).
+
+- **If the new vault is on a network drive,** such as an `rclone` mount, wait until everything is uploaded before you
+  delete the old one.
+- Pyxis makes no copy while something in the vault is still missing or not merged, because you would delete it with
+  the old vault.
+- If Pyxis is stopped while it copies, the new folder has no `vault.pxh`: empty it and start again.
+
+---
+
+## 8. Passwords, keyfiles, and recovery keys
+
+All of this is in **Settings & Security** while the vault is open. For a vault on a server, do it on a computer.
+
+### Change the password, or replace the key?
+
+Your files are encrypted with a random **master key**. The password only locks that key.
+
+- **Change password** takes about a second, because it only changes the lock. Someone who has an *old copy* of
+  the vault can still open that copy with the *old* password, and finds the same master key in it.
+- **Replace vault master key (Rekey)** makes a new master key and encrypts everything again. It needs about as
+  much free disk space as the vault has. Old copies can't open the vault any more. What was in them when they were
+  copied stays readable with the old password.
+
+| Your situation | What to do |
+| :--- | :--- |
+| You just want another password | **Change password** |
+| Someone may know the old password *and* have an old copy of the vault | **Change password** with **Also replace master key (Rekey)** |
+| The same, with a [vault for a synced folder](#vaults-for-a-synced-folder) | Change the password, then copy the vault with **With a new master key…** in **Vault Info & Maintenance**, and delete the old one |
+
+### Keyfile second factor (2FA)
+
+With a keyfile, unlocking needs **both** your password and one particular file. Any file will do, or let Pyxis make
+one with **Generate keyfile…**. Keep it somewhere else than the vault, for example on a USB stick.
+
+> [!WARNING]
+> Keep a copy of the keyfile. If it is lost or changed by a single byte, only a recovery key opens the vault.
+
+### Recovery key
+
+A recovery key opens the vault if you forget the password or lose the keyfile. It is off until you choose
+**Generate recovery key…**. Pyxis shows the key once (`PYXIS-XXXX-…`): print it or write it down.
+
+- **To use it,** choose **Unlock with Recovery Key…** on the unlock screen and set a new password. The key is then
+  used up, unless you choose to keep it.
+- **Store it away from the vault,** in a safe for example. Whoever has both can read everything. Don't photograph it.
+- **If someone else may have seen it,** replace the master key. That also removes the recovery key. Removing only
+  the recovery key doesn't help against old copies of the vault.
+
+---
+
+## 9. Sync a vault and use it on several devices
 
 ### Can I sync my vault folder with Syncthing / Dropbox / Nextcloud?
-Yes, a vault is an ordinary folder. If you do so regularly, use a
-[vault for a synced folder](#vaults-for-a-synced-folder). For an ordinary one (`vault.pxh` and
-`vault.pxc`), follow these rules:
 
-1. **Lock Pyxis before syncing.** Lock the vault on this device, let the sync app finish, and only
-   then unlock it on another device. A vault that is saved while it uploads can arrive incomplete.
-2. **Change the vault on one device at a time if you can.** If two devices saved changes, your sync app
-   keeps one version and usually saves the other as a "conflict" copy. Merge that copy (below). Until
-   then its changes are missing in the vault.
-3. Cloud version history keeps older snapshots of `vault.pxh` and `vault.pxc` (see
-   [METADATA-PRIVACY.md](METADATA-PRIVACY.md) §2.2 and [THREAT_MODEL.md](THREAT_MODEL.md) §2).
+Yes, a vault is an ordinary folder. If you do so regularly, use a
+[vault for a synced folder](#vaults-for-a-synced-folder). For an ordinary one, follow these rules:
+
+1. **Lock Pyxis before syncing.** Lock the vault on this device, let the sync app finish, and only then unlock it
+   on another device. A vault that is saved while it uploads can arrive incomplete.
+2. **Change the vault on one device at a time if you can.** If two devices saved changes, your sync app keeps one
+   version and usually saves the other as a "conflict" copy. [Merge that copy](#merging-a-conflict-copy-or-another-vault).
+   Until then its changes are missing in the vault.
+3. **The sync service may keep old versions** of the vault, which an old password still opens
+   ([details](THREAT_MODEL.md#tampering-deletion-and-rollback-honest-limits)).
 
 ### Vaults for a synced folder
+
 > [!WARNING]
 > New and experimental. Keep a backup. Pyxis 0.2.0 and older, and pyxisOS, can't open these vaults.
 
-In an ordinary vault, everything is in one large file. Each change makes a sync app upload much or all of
-it again. A vault for a synced folder is many files that never change once they are written, so a sync app
-uploads only what is new: 1 MiB for an edited note or a new name, about 5 MiB for a photo of 3 MB with
-its preview.
+In an ordinary vault, everything is in one large file. Each change makes a sync app upload much or all of it
+again. A vault for a synced folder is many files that never change once they are written, so a sync app uploads
+only what is new: 1 MiB for an edited note or a new name, about 5 MiB for a photo of 3 MB with its preview.
 
-- **Make one:** tick **For a synced folder** when you create a vault (`pyxis create <dir> --synced`). For
-  a vault you have, choose **Copy into a new vault…** in **Vault Info & Maintenance**
-  (`pyxis convert <vault> <new-vault> --to synced`). The new vault has the same password, keyfile and
-  files, but a new master key and no recovery key. The old one stays as it is: check the new one, then
-  delete the old one yourself. The same way leads back to an ordinary vault. Pyxis makes no copy while
-  something is still missing or not merged, because you would delete it with the old vault.
-  The new vault may be on a network mount such as rclone: wait until all is uploaded before you delete the
-  old one. If Pyxis is stopped while it copies, the new folder has no `vault.pxh`: empty it and start again.
-- **If another device saves in the old folder after that**, choose **Merge another copy…** in the new vault
-  and pick the old folder. Its changes are taken over.
-- **Two devices can save at the same time.** The sync app has no conflict to solve, and nothing is lost.
-  When you unlock the vault, Pyxis brings the changes together by itself, by the same rules as for a
-  conflict copy (below). If both devices changed the same file, both versions stay, and Pyxis tells you
-  their names, on the device that merged them. Delete the one you do not need.
-- **While the vault is open**, what other devices save is not taken in by itself. When you come back to the
-  window, Pyxis looks for it and offers **Merge…**. On the command line, commands that change the vault
-  merge too. Those that delete or replace something merge afterwards, so they never take along what you have
-  not seen. Commands that only read tell you that there is something to merge.
-- **If not everything has arrived yet**, Pyxis opens the latest state it can read and tells you what is
-  missing. Such a file is listed but does not open. Let the sync app finish, lock the vault and unlock it
-  again. If the sync app is done and something is still missing, look in its trash or version history for
-  files in `packs/` and `roots/`.
-- **Deleted data stays for 30 days.** Every save adds at least 1 MiB. Pyxis puts what is left of old files
-  together as you go on saving, and deletes what nothing has needed for 30 days when you unlock the vault.
-  The time is for your other devices: one that has not got the newer changes yet can still read all files.
-  A device can be away for longer. It then says that the vault is not completely synced until it has
-  everything, and what you changed there is merged as always.
-- **To delete it at once**, choose **Clean up now…** in **Vault Info & Maintenance**, or run
-  `pyxis compact <vault>`. Do this when **all your devices have synced everything**, and with the vault
-  locked on the others. Then **keep this device connected until your sync app has finished**: until then, it
-  may have the only complete copy. After that, deleted files cannot be recovered.
+**To make one,** tick **For a synced folder** when you create a vault. For a vault you have, choose
+**Copy into a new vault…** in **Vault Info & Maintenance** ([more](#copy-a-vault-into-a-new-one)). If another device
+saves in the old folder after that, choose **Merge another copy…** in the new vault and pick the old folder.
+
+#### Everyday use
+
+- **Two devices can save at the same time.** When you unlock the vault, Pyxis brings the changes together by itself.
+  If both devices changed the same file, both versions stay, and Pyxis tells you their names, on the device that
+  merged them. Delete the one you do not need.
+- **While the vault is open**, Pyxis looks for changes of other devices when you come back to the window, and offers
+  **Merge…**.
+- **If not everything has arrived yet**, Pyxis opens the latest state it can read and tells you what is missing.
+  Such a file is listed but does not open. Let the sync app finish, lock the vault, and unlock it again. If the
+  sync app is done and something is still missing, look in its trash or version history for files in `packs`
+  and `roots`.
+- **Change the password on one device**, and let the sync finish before you change it on another one.
+
+#### Rules for the folder
+
+- **Never delete or rename files in `packs` and `roots`**, and let the sync app sync all of the folder. An app that
+  keeps files "online only" must download them before Pyxis can read them.
+- **To move the vault to another folder**, let the sync finish on all devices first. What arrives later stays in the
+  old folder.
+- **To go back to a backup**, restore it into a new folder. In the old folder, the newer files win.
+
+#### Deleted files and space
+
+- **Deleted data stays for 30 days.** The time is for your other devices: one that has not got the newer changes yet
+  can still read all files. A device can be away for longer. It then says that the vault is not completely synced
+  until it has everything, and what you changed there is merged as always.
+- **To delete it at once**, choose **Clean up now…** in **Vault Info & Maintenance**. Do this when **all your devices
+  have synced everything**, and with the vault locked on the others. Then **keep this device connected until your sync
+  app has finished**: until then, it may have the only complete copy. After that, deleted files cannot be recovered.
 - **Parts of a save that never became complete** stay in the folder. If they are still there after a month,
-  **Clean up now…** offers to delete them (`--drop-unread`). Do that only if no device is still uploading:
-  you can lose files with them, also some that you have not changed.
-- **Hide how full it is** (on by default) adds random data, so that the size of the folder says little
-  about how much is in it. That takes up to a third more space, and at least 8 MiB (32 MiB in a very
-  large vault). Now and then one save
-  uploads more, when the vault reaches its next size. After you delete a lot, the folder shows about how
-  much that was, until it grows again or you clean up. What others can see anyway is in
-  [THREAT_MODEL.md](THREAT_MODEL.md) §2.
-- **It can have up to 1 TiB**, with the padding and what was deleted in the last 30 days, and 100,000 files.
-  For more, tick **For more than 1 TiB** when you make it (`--large`). It can then have **4 TiB**, but:
-  - Every save uploads at least 4 MiB instead of 1, and up to 16 MiB with tens of thousands of files. Each
-    file takes up at least 256 KiB, and its preview as much again. So it is best for videos and other big
-    files.
+  **Clean up now…** offers to delete them. Do that only if no device is still uploading: you can lose files with them,
+  also some that you have not changed.
+
+#### Privacy and size
+
+- **Hide how full it is** (on by default) adds random data, so that the size of the folder says little about how much
+  is in it. That takes up to a third more space, and at least 8 MiB (32 MiB in a very large vault). Now and then one
+  save uploads more, when the vault reaches its next size. After you delete a lot, the folder shows about how much
+  that was, until it grows again or you clean up. [What others can see anyway](THREAT_MODEL.md#vaults-for-a-synced-folder-packs-and-roots)
+- **It can have up to 1 TiB**, with the padding and what was deleted in the last 30 days, and 100,000 files. For more,
+  tick **For more than 1 TiB** when you make it. It can then have **4 TiB**, but:
+  - Every save uploads at least 4 MiB instead of 1, and up to 16 MiB with tens of thousands of files. Each file takes
+    up at least 256 KiB, and its preview as much again. So it is best for videos and other big files.
   - Pyxis needs up to 1 GB of memory while a nearly full one is open. That is too much for many phones.
   - Every device that opens all of it needs room for all of it. Several smaller vaults are often better.
-  - To change it later, copy the vault into a new one.
-- **To move the vault to another folder**, let the sync finish on all devices first. What arrives later
-  stays in the old folder.
-- **Never delete or rename files in `packs/` and `roots/`**, and let the sync app sync all of the folder. An
-  app that keeps files "online only" must download them before Pyxis can read them.
-- **To go back to a backup**, restore it into a new folder. In the old folder, the newer files win.
-- Change the password on one device, and let the sync finish before you change it on another one.
+
+### Merging a conflict copy or another vault
+
+If your sync app left a conflict copy in the vault folder, Pyxis says so when you unlock the vault. Choose
+**Merge…** there, or **Merge another copy…** in **Vault Info & Maintenance**. Pyxis first shows what would change, and
+changes nothing until you choose **Merge**.
+
+- New files, newer versions, new names, tags, and deletions are taken over from the other copy.
+- If **both copies changed the same file**, both versions stay, next to each other. One of them gets a name like
+  `photo (conflict 1a2b3c).jpg`. In the app you can choose to keep only one.
+- If one copy deleted a file and the other one changed it, the changed file stays.
+- Pyxis **never changes or deletes the other copy**. Check your files, then delete it yourself.
+- If several devices have changes, merge on one of them, let the sync app finish, and only then change the vault on
+  the others.
+
+**Another vault's folder** can be merged too. If it has another password, Pyxis asks for it. Files from a vault that
+has nothing to do with this one are only added, and nothing is deleted. On Android, the app offers only copies in or
+next to the vault's folder that have the same key.
+
+<details>
+<summary>Special cases</summary>
+
+- **A copy saved by Pyxis 0.2.0 or older** does not say which files were deleted. Files that only one copy has are then
+  kept and listed; the app lets you delete them right there. So update Pyxis on all devices first.
+- **A conflict copy from before a rekey** does not open with the vault's new key. Put it in a folder of its own, named
+  `vault.pxc`, next to the old `vault.pxh`, and merge that folder with the old password.
+- **A whole vault folder from before a rekey** merges like a conflict copy.
+- **A vault for a synced folder where several devices saved at the same time:** Pyxis takes the state that would open
+  there and says that it is not complete. Unlock that vault and merge there first.
+- **"The other copy is damaged or not completely synced yet":** let the sync app finish and try again. Nothing was
+  merged.
+
+</details>
+
+### "Another program replaced this vault's files"
+
+Your sync app put a newer version of the vault in place while it was open here. Pyxis stops saving, because a save
+would be lost or would damage the new version.
+
+- **Keep my version as a copy** makes a new vault next to this one, called `<name> (my version)`, with everything that
+  was saved here before the swap. It has the same password. On a computer you can pick another place. The change that
+  was just refused may be missing from it: check, and make it again after unlocking the copy or the new version.
+- **To bring the two together**, unlock the new version and merge the copy into it.
+- **Lock vault** closes the version that was open. Unlock again to see the new one. If you did not keep a copy, the
+  version you had open is gone from Pyxis, also when the vault locks by itself.
+- If the sync app wrote into the existing file instead of replacing it, there is no version left to copy, and Pyxis
+  says so. Look in the sync app's own version history.
+- An import that deletes originals keeps every original it has not deleted yet.
+- If the swap happens during a **rekey**, the rekey stops and the version that arrived is opened.
+
+---
+
+## 10. Pyxis on an Android phone
+
+The phone app is the same app as on a computer, with a few differences. It has no internet permission, blocks
+screenshots, and locks whenever you leave it.
+
+### Share files to Pyxis
+
+In your gallery or another app, choose **Share → Pyxis**. Unlock a vault, go to the folder you want, and tap **Import
+here**. Up to 500 files at a time; they wait for 30 minutes. The originals stay where they are, unless you turned on
+[deleting them](#add-files) and the other app allows it.
+
+### Save files from the vault to the phone
+
+Select them and choose **Save to device**. Pyxis warns you that the copies are not encrypted, then asks where to put
+them. Other apps can read them from then on.
+
+### Where your vaults are
+
+- **`Documents/Pyxis`** (default) or any folder you choose, also on an SD card. Android asks you to give Pyxis access to
+  all files, which it needs for this. The vault stays when you uninstall Pyxis, and you can copy it to a computer.
+- **Inside Pyxis:** no other app can see it, and it is **deleted when you uninstall Pyxis**. **Move…** in the vault's
+  menu takes it elsewhere.
 
 ### Opening a vault on a server from an Android phone
-A [vault for a synced folder](#vaults-for-a-synced-folder) can stay on a server, such as a seedbox or a home
-server with SFTP. Pyxis on Android opens it there, downloads only what you look at, and uploads only what you
-add or change. It never goes online itself: another app connects to the server and shows its folders in Android's file picker.
 
-1. **On the phone, install an app that connects to your server** and works with Android's file picker. For
-   SFTP, that is **SFTP-SAF** from F-Droid. Add your server in it.
-2. **Get the vault onto the server.** You can copy a vault that is on the phone straight there, see below. Or
-   make one on a computer with **For a synced folder**, and upload its folder or keep it in sync.
-3. **In Pyxis, choose Open vault on a server…** Your server is in the menu **☰** of the file picker. Pick the
-   vault's folder there, the one with `vault.pxh` in it. From then on it is on the start screen. A vault that
-   you copied there with this phone is on it already.
+A [vault for a synced folder](#vaults-for-a-synced-folder) can stay on a server, such as a seedbox or a home server with
+SFTP. Pyxis on Android opens it there, downloads only what you look at, and uploads only what you add or change. It
+never goes online itself: another app connects to the server and shows its folders in Android's file picker.
 
-**To copy a vault from the phone to the server**, open it and choose **Copy into a new vault…** in **Vault Info
-& Maintenance**. Enter a name, set **Where to keep it** to **Choose folder, or a server…**, and tap **Copy**.
-Then pick a folder on your server; the vault gets a folder of its own in it.
+(Pyxis 0.3.0 can only look at such a vault. Changing it needs 0.4.0.)
 
-- The copy goes straight to the server, so it needs no space on the phone. Pyxis uploads all of the vault and
-  downloads it once to check that it arrived, so **use Wi-Fi**. For a large vault, a computer is better.
+1. **On the phone, install an app that connects to your server** and works with Android's file picker. For SFTP, that is
+   **SFTP-SAF** from F-Droid. Add your server in it.
+2. **Get the vault onto the server.** You can copy a vault that is on the phone straight there, see below. Or make one on
+   a computer with **For a synced folder**, and upload its folder or keep it in sync.
+3. **In Pyxis, choose Open vault on a server…** (or **Add vault… → Vault on a server…**). Your server is in the menu
+   **☰** of the file picker. Pick the vault's folder there, the one with `vault.pxh` in it. From then on it is on the
+   start screen. A vault that you copied there with this phone is on it already.
+
+**To copy a vault from the phone to the server**, open it and choose **Copy into a new vault…** in **Vault Info &
+Maintenance**. Enter a name, set **Where to keep it** to **Choose folder, or a server…**, and tap **Copy**. Then pick a
+folder on your server; the vault gets a folder of its own in it.
+
+- The copy goes straight to the server, so it needs no space on the phone. Pyxis uploads all of the vault and downloads
+  it once to check that it arrived, so **use Wi-Fi**. For a large vault, a computer is better.
 - **Stay in Pyxis until it is done.** If you leave the app, the vault locks and the copy stops.
-- If the copy is stopped or fails, Pyxis deletes what is on the server of it. If it can't, it says so, and you
-  can delete that folder yourself. The vault on the phone is never changed.
+- If the copy is stopped or fails, Pyxis deletes what is on the server of it. If it can't, it says so, and you can delete
+  that folder yourself. The vault on the phone is never changed.
 - Open the new vault and look at your files before you delete the old one.
 
-About a vault on a server:
+**Good to know about a vault on a server:**
 
-- **You can add, change and delete files** as in a vault on the phone, if the other app lets Pyxis write there.
-  Each change is uploaded at once and downloaded again to check it. **Stay in Pyxis until it is done**: if you
-  leave the app or the connection breaks, that change is not saved, and Pyxis says so. The files that were in
-  the vault stay as they were.
-- **If it says "View only"**, Pyxis may only read the folder. A vault that you opened with an older version
-  has to be allowed once: lock it, choose **Open vault on a server…** and pick its folder again. If it still
-  says so, the server or the other app allows no changes.
-- **Some things need a computer:** a new password, recovery key or keyfile, checking the vault, and cleaning it
-  up. Deleted files use space on the server until a computer has cleaned up.
-- **What other devices save** shows when you unlock the vault, or when you tap **Look for changes**. If two
-  devices saved at the same time, that also merges the changes. If you can only look at the vault, open it on a
-  computer once to merge them.
-- **What is downloaded stays on the phone, encrypted**, so that it need not be downloaded again: at most 1 GiB,
-  and never more than a quarter of the free space. **Vault info** shows how much it is and can delete it.
-- **Without a connection, the vault does not open**, because Pyxis could not tell whether what it has is still
-  the newest state. If the connection breaks while the vault is open, only what was downloaded can be seen.
-- **Pictures without a preview** show an icon, and Pyxis makes no previews of videos: it would have to download
-  all of them. Previews that were made on a computer are shown.
+- **You can add, change, and delete files** as in a vault on the phone, if the other app lets Pyxis write there. Each
+  change is uploaded at once and downloaded again to check it. **Stay in Pyxis until it is done**: if you leave the app or
+  the connection breaks, that change is not saved, and Pyxis says so. The files that were in the vault stay as they were.
+- **If it says "View only"**, Pyxis may only read the folder. A vault that you opened with an older version has to be
+  allowed once: lock it, choose **Open vault on a server…** and pick its folder again. If it still says so, the server or
+  the other app allows no changes.
+- **Some things need a computer:** a new password, recovery key, or keyfile, checking the vault, finding duplicates,
+  copying it into a new vault, and [cleaning it up](#how-do-i-clean-up-a-vault-on-a-server). Deleted files use space on the
+  server until then.
+- **What other devices save** shows when you unlock the vault, or when you tap **Look for changes from other devices** at
+  the top. If two devices saved at the same time, that also merges the changes. If you can only look at the vault, open it
+  on a computer once to merge them.
+- **What is downloaded stays on the phone, encrypted**, so that it need not be downloaded again: at most 1 GiB, and never
+  more than a quarter of the free space. **Vault Info & Maintenance** shows how much it is and can delete it.
+- **Without a connection, the vault does not open**, because Pyxis could not tell whether what it has is still the newest
+  state. If the connection breaks while the vault is open, only what was downloaded can be seen.
+- **Pictures without a preview** show an icon, and Pyxis makes no previews of videos: it would have to download all of
+  them. Previews that were made on a computer are shown.
 - The first time you unlock it, or open a file, can take a few seconds. A video starts before it is downloaded.
-- **To take it off the list**, tap **×** next to it. That deletes what was downloaded, not the vault.
+- **To take it off the list**, open its menu (⋮ or a long press) and choose **Remove from the list…**. That deletes what
+  was downloaded, not the vault.
 
 On Linux, `rclone mount` does the same for the desktop app and the command line.
 
-### Pyxis on an Android TV
-The TV app is a separate download, `pyxis-<version>-androidtv.apk`. It shows the photos, videos and music of a
-vault on the TV, with the remote control, and never changes the vault. **It is new and experimental**: tell us
-what does not work on your TV. Unlike all other Pyxis programs it uses the network, but it only connects to
-the server that you enter ([what that server can see](THREAT_MODEL.md#android-tv-a-vault-on-a-server)).
+---
 
-**From a USB drive:** plug in a drive with a vault on it and choose **Scan USB**. All vaults work, also those
-that are one large file. The first time, Android may ask you to let Pyxis see all files. If the vault needs a
-[keyfile](#optional-keyfile-second-factor-2fa--printable-recovery-key), have it on a USB drive too and pick it on the unlock screen.
+## 11. Pyxis on an Android TV
 
-**From your own server,** over SFTP, WebDAV (HTTPS) or S3. This needs a
+<a id="pyxis-on-an-android-tv"></a>
+
+The TV app is a separate download, `pyxis-<version>-androidtv.apk`. It shows the photos, videos, and music of a vault on
+the TV, with the remote control, and never changes the vault. **It is new and experimental**: tell us what does not work
+on your TV. Unlike all other Pyxis programs it uses the network, but it only connects to the server that you enter
+([what that server can see](THREAT_MODEL.md#android-tv-a-vault-on-a-server)).
+
+**From a USB drive:** plug in a drive with a vault on it and choose **Scan USB**. Both kinds of vaults work. The first time,
+Android may ask you to let Pyxis see all files. If the vault needs a [keyfile](#keyfile-second-factor-2fa), have it on a USB
+drive too and pick it on the unlock screen.
+
+**From your own server,** over SFTP, WebDAV (HTTPS), or S3. This needs a
 [vault for a synced folder](#vaults-for-a-synced-folder).
 
-1. **Make a login that can only read the vault's folder**, just for the TV. With OpenSSH, for a user
-   `pyxis-tv` and a vault in `/srv/pyxis-tv/vault`, that is this in `/etc/ssh/sshd_config` (the folder
-   `/srv/pyxis-tv` must belong to `root`):
+1. **Make a login that can only read the vault's folder**, just for the TV. With OpenSSH, for a user `pyxis-tv` and a
+   vault in `/srv/pyxis-tv/vault`, that is this in `/etc/ssh/sshd_config` (the folder `/srv/pyxis-tv` must belong to
+   `root`):
 
    ```text
    Match User pyxis-tv
@@ -591,77 +718,186 @@ that are one large file. The first time, Android may ask you to let Pyxis see al
        AllowTcpForwarding no
    ```
 
-2. **On the TV, choose Add Remote Vault** and enter the server, the login and the folder with `vault.pxh` in
-   it (`/vault` in the example). The Android TV app on a phone makes typing easier. With SFTP, the TV can also
-   make an SSH key, so that you need no password.
-3. **Choose Test connection.** For SFTP, the TV shows the fingerprint of the server's key. Compare it with
-   what `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the server, then trust it. If the key
-   ever changes, Pyxis refuses to connect.
-4. **Choose Save Vault.** The login is kept encrypted on the TV, or pick **Ask every time**. Pyxis refuses to
-   keep it on a TV that has no hardware to protect it. The vault's password is never saved.
+2. **On the TV, choose Add Remote Vault** and enter the server, the login, and the folder with `vault.pxh` in it (`/vault`
+   in the example). The Android TV app on a phone makes typing easier. With SFTP, the TV can also make an SSH key, so that
+   you need no password. WebDAV and S3 need HTTPS with a certificate from a public authority, such as Let's Encrypt; a
+   self-signed one is refused.
+3. **Choose Test connection.** For SFTP, the TV shows the fingerprint of the server's key. Compare it with what
+   `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the server, then trust it. If the key ever changes, Pyxis
+   refuses to connect.
+4. **Choose Save Vault.** The login is kept encrypted on the TV, or pick **Ask every time**. Pyxis refuses to keep it on a
+   TV that has no hardware to protect it. The vault's password is never saved.
 
-- To edit a saved server, test it, pin it or remove it from the TV, hold **OK** on its card, or choose **Manage**
-  first. Nothing on the server or a USB drive is changed or deleted.
-- **Back** goes up one folder. At the top, press it twice to lock the vault. It also locks when you leave the
-  app or the TV goes to sleep, and after a while without a key press, but not while something plays.
-- What was downloaded stays on the TV, encrypted. **Settings** shows how much it is, limits it and deletes it.
-- If a vault needs more memory to unlock than the TV has, change its password on a computer with the
-  **Balanced** strength.
+**Using it:**
 
-### Merging a conflict copy or another vault
-If your sync app left a conflict copy in the vault folder, Pyxis says so when you unlock the vault.
-Choose **Merge…** there, or **Merge another copy…** in **Vault Info & Maintenance** (top-bar **`i`**
-button). Pyxis first shows what would change, and changes nothing until you choose **Merge**. In a terminal:
-`pyxis merge <vault> <other> --dry-run`, then the same without `--dry-run`.
+- Browse by folder or tag, search for file names, and run slideshows. PDFs, notes, archives, and disc images can't be
+  opened on the TV.
+- In a video, press **left** or **right** to jump 10 seconds, or hold to go faster. **Up** or **down** opens the audio
+  tracks, subtitles, speed, and playlist.
+- To edit a saved server, test it, pin it, or remove it from the TV, hold **OK** on its card, or choose **Manage** first.
+  Nothing on the server or a USB drive is changed or deleted.
+- **Back** goes up one folder. At the top, press it twice to lock the vault. It also locks when you leave the app, when the
+  TV goes to sleep, and when you pull out a USB drive.
+- **It also locks after 15 minutes without a key press,** but not while a film, music, or a slideshow is playing. A notice
+  comes 30 seconds before, and any key keeps the vault open. A slideshow that starts over never ends by itself: if the
+  vault should lock then too, choose **Lock anyway** in **Settings**. (0.3.0 locks during a film. Press a key when the
+  notice comes, or choose a longer time.)
+- What was downloaded stays on the TV, encrypted: at most 1 GiB for each vault, and never more than a quarter of the free
+  space. **Settings** shows how much it is and can delete it. There you can also choose a smaller limit, or **Off** to
+  keep nothing. (0.3.0 forgets that choice when it is closed.) Removing the server from the TV deletes it too.
+- If a vault needs more memory to unlock than the TV has, change its password on a computer with the **Balanced** strength.
 
-- New files, newer versions, new names, tags and deletions are taken over from the other copy.
-- If **both copies changed the same file**, both versions stay, next to each other. One of them gets a
-  name like `photo (conflict 1a2b3c).jpg`. In the app you can choose to keep only one. The command
-  always keeps both.
-- If one copy deleted a file and the other one changed it, the changed file stays.
-- Pyxis **never changes or deletes the other copy**. Check your files, then delete it yourself.
-- If several devices have changes, merge on one of them, let the sync app finish, and only then change
-  the vault on the others.
-- **A copy saved by an older Pyxis**, one that cannot merge yet, does not say which files were
-  deleted. Files that only one copy has are then kept and listed; the app lets you delete them right
-  there. So update Pyxis on all devices first.
-- **Another vault folder** can be merged too. If it has another password, Pyxis asks for it. If it is one for
-  a synced folder where several devices saved at the same time, Pyxis takes the state that would open there
-  and says that it is not complete: unlock that vault and merge there first. A folder
-  that is this vault from before a rekey merges like a conflict copy. Files from a vault that has
-  nothing to do with this one are only added, and nothing is deleted. On Android, the app offers only
-  copies in or next to the vault's folder that have the same key.
-- **A conflict copy from before a rekey** does not open with the vault's new key. Put it in a folder of
-  its own, named `vault.pxc`, next to the old `vault.pxh`, and merge that folder with the old password.
-- "The other copy is damaged or not completely synced yet": let the sync app finish and try again. Nothing
-  was merged.
+---
 
-### "Another program replaced this vault's files"
-Your sync app put a newer version of the vault in place while it was open here. Pyxis stops saving,
-because a save would be lost or would damage the new version.
+## 12. pyxisOS
 
-- **Keep my version as a copy** makes a new vault next to this one, called `<name> (my version)`,
-  with everything that was saved here before the swap. It has the same password. On a computer you can
-  pick another place. The change that was just refused may be missing from it: check, and make it again
-  after unlocking the copy or the new version.
-- **To bring the two together**, unlock the new version and merge the copy into it (above).
-- **Lock vault** closes the version that was open. Unlock again to see the new one. If you did not keep
-  a copy, the version you had open is gone from Pyxis, also when the vault locks by itself.
-- If the sync app wrote into the existing file instead of replacing it, there is no version left to
-  copy, and Pyxis says so. Look in the sync app's own version history.
-- An import with "Delete originals" keeps every original it has not deleted yet.
-- If the swap happens during a **rekey**, the rekey stops and the version that arrived is opened.
+pyxisOS starts a PC from a USB stick and runs only Pyxis, from memory and without a network. Use it to open a vault on a PC
+that you do not fully trust. The app is the one described here, without export, synced folders, and the list of vaults.
+How to make the stick and use it is in the [pyxisOS User Guide](../pyxisOS/USER_GUIDE.md).
 
-### Diagnostics log
-If Pyxis feels sluggish or you want to diagnose a stall, open **Settings & Security → About Pyxis →
-Open Diagnostics log**.
+---
 
-- **What it shows:** An in-memory main-thread lag and lifecycle probe (`Peak main-thread lag`,
-  `Pending wait`, and selectable `Lifecycle log` with a **Refresh** button).
-- **Privacy:** Never persisted to disk and never records file or folder names, file contents, tags,
-  passwords, or keys.
+## 13. The command line
+
+`pyxis` can do everything with a vault that doesn't need a screen. It isn't in the releases; build it with
+`cargo install --path crates/pyxis-cli`.
+
+- `pyxis <command> --help` explains every option.
+- `<name>` is a name **inside the vault**, as `pyxis list` shows it, never a path on your disk.
+- `--keyfile <file>` works with every command, for vaults with a [keyfile](#keyfile-second-factor-2fa).
+- `--password-stdin` reads the passwords from standard input for scripts, one per line, in the order in which the command
+  would ask for them. `create` and `passwd` read a new password only once.
+- A command that fails returns a non-zero exit code.
+- Every command that asks for the vault's password needs the vault to be locked in the app. Only `pyxis info` works at
+  any time.
+
+**Vaults**
+
+| Command | What it does |
+| :--- | :--- |
+| `pyxis create <vault>` | Make a new vault. Options: `--algorithm xchacha20poly1305\|aes256gcm`, `--strength low\|balanced\|high\|paranoid`, `--pages <n>` (reserved pages, default 64), `--page-size <bytes>` (default 1 MiB; `--page-size 262144 --pages 256` is **For many small files**) |
+| `pyxis create <vault> --synced` | Make a vault for a synced folder. `--no-padding`: smaller, but its size shows how full it is. `--large`: up to 4 TiB |
+| `pyxis info <vault>` | Show the cipher, strength, capacity, and whether it has a keyfile or recovery key. No password needed. `--check-index` also unlocks the vault and checks its index |
+| `pyxis convert <vault> <new-vault> --to synced\|single` | [Copy the vault](#copy-a-vault-into-a-new-one) into a new one, with a new master key. `--no-padding` and `--large` as above |
+
+**Files**
+
+| Command | What it does |
+| :--- | :--- |
+| `pyxis add <vault> <path>...` | Encrypt files or whole folders into the vault. `--into <folder>`: into a folder in the vault. `--auto-grow`: grow the vault if needed. `--wipe-originals`: wipe the originals after checking the copies (asks first, `--yes` doesn't) |
+| `pyxis list <vault> [--tag <tag>]` | List ids, sizes, and names |
+| `pyxis extract <vault> <id> <file>` | Decrypt one file, by its id |
+| `pyxis export <vault> <name> <folder>` | Decrypt a file or a whole folder, by its name. Overwrites nothing |
+| `pyxis mkdir <vault> <folder>` | Make an empty folder |
+| `pyxis mv <vault> <from> <to>` | Rename or move |
+| `pyxis cp <vault> <from> <to>` | Copy inside the vault |
+| `pyxis rm <vault> <name>` | Delete a file, or a folder with `-r`. There is no undo |
+| `pyxis tag add\|remove <vault> <tag> <name>...` | Add a tag to files, or take it off |
+| `pyxis tag list <vault> [<name>]` | List all tags, or those of a file |
+| `pyxis tag rename <vault> <from> <to>` | Rename a tag everywhere. Onto an existing tag, it merges the two |
+| `pyxis tag delete <vault> <tag>` | Take a tag off every file |
+
+If a name is taken, `add`, `mv`, and `cp` change nothing and list the conflicts. Choose something else with
+`--on-conflict skip`, `replace`, or `keep-both`. `mv`, `cp`, and `mkdir` know `--auto-grow` too.
+
+**Passwords and keys**
+
+| Command | What it does |
+| :--- | :--- |
+| `pyxis passwd <vault> [--strength …]` | Change the password, and the strength if you like |
+| `pyxis rekey <vault>` | Replace the master key and encrypt everything again. For a synced folder, use `convert … --to synced` |
+| `pyxis keyfile generate <file>` | Make a random keyfile |
+| `pyxis recovery create\|remove <vault>` | Make a new recovery key, or remove it |
+| `pyxis recovery unlock <vault>` | Set a new password with the recovery key. The key is then used up, unless you add `--keep-recovery` |
+
+**Maintenance and merging**
+
+| Command | What it does |
+| :--- | :--- |
+| `pyxis grow <vault> --by 128MiB` | Reserve more space (or `--to <size>`, `--to-pages <n>`) |
+| `pyxis compact <vault>` | Give unused space back. In a vault for a synced folder: delete everything that is not needed any more, now. It asks first (`--yes` doesn't). `--drop-unread`: also parts of saves that never became complete |
+| `pyxis check <vault>` | Look for damage. Changes nothing |
+| `pyxis recover <vault> <new-vault>` | Copy everything intact into a new vault. `--include-partial`: also the beginnings of damaged files |
+| `pyxis merge <vault> <other>` | Take in the changes of a conflict copy (a `.pxc` file) or another vault's folder. `--dry-run` only shows them. `--other-keyfile <file>`: the other vault's keyfile. `--auto-grow` as above. Always keeps both versions of a file that both changed |
+| `pyxis merge <vault>` | In a vault for a synced folder: bring together what several devices saved. Commands that change the vault do that by themselves, and commands that only read tell you when there is something to merge |
+
+**Single files, without a vault**
+
+| Command | What it does |
+| :--- | :--- |
+| `pyxis encrypt <file> <file.pxsf>` | Encrypt one file with a password (`--algorithm` as above) |
+| `pyxis decrypt <file.pxsf> <file>` | Decrypt it |
+
+---
+
+## 14. Troubleshooting and questions
+
+### The app doesn't start on Linux
+
+The AppImage needs glibc 2.39 or newer: Ubuntu 24.04, Debian 13, or an up-to-date Arch, for example. Version 0.3.0 needs
+2.43, so Ubuntu 26.04 or Arch. `ldd --version` shows what you have. If yours is too old, starting the AppImage in a
+terminal shows a message such as ``version `GLIBC_2.43' not found``. Then use a newer version of Pyxis, or
+[build it yourself](../README.md#for-developers).
+
+### Windows says that `MSVCP140.dll` or `VCRUNTIME140.dll` is missing
+
+This happens with version 0.3.0, on a PC without them. Later versions bring them along. Install Microsoft's
+[Visual C++ Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist), then start
+Pyxis again.
+
+### Windows SmartScreen warns about Pyxis
+
+The Windows build is not signed, because certificates for that cost money. Check that you got the zip from the
+[Releases page](https://github.com/pyxis-dot-dev/pyxis/releases), compare its checksum
+([how](../README.md#download)), and choose **More info → Run anyway**.
+
+### Video won't play on Linux
+
+The AppImage has everything it needs. If you built Pyxis yourself, install `libmpv`:
+
+- **Debian / Ubuntu:** `sudo apt-get install -y libmpv-dev mpv libgtk-3-dev liblzma-dev`
+- **Arch Linux:** `sudo pacman -S --needed mpv gtk3 xz`
+
+### Videos have no preview picture
+
+On a computer, Pyxis makes them with `ffmpeg`, if it is installed (and better ones if `ffprobe` is there too). Without
+it, and on Android, open the video and choose **Save current frame as thumbnail**.
+
+### "This vault is already open in another program"
+
+A vault can be open in only one place at a time on a computer. Lock it in the app before you use it on the command line,
+and wait for a running command to finish before you open the vault in the app.
+
+### Not enough memory to unlock on Android
+
+The vault was made with a high **Unlock strength**. Close other apps, or change the password on a computer and choose
+**Balanced**.
+
+### How do I clean up a vault on a server?
+
+The phone can't do that, because it would have to download the whole vault. On a computer, mount the server's folder, for
+example with `rclone mount --vfs-cache-mode writes`, open the vault there, and choose **Clean up now…** in **Vault Info &
+Maintenance**, or run `pyxis compact <vault>`. Lock the vault on all other devices first.
 
 ### Why are SVG and HEIC not rendered in the viewer?
-- **SVG** can embed executable scripts and is intentionally refused by the viewer allowlist.
-- **HEIC** is not supported by the current Rust image decoder dependencies. You can still store and
-  export both file types inside a vault.
+
+SVG pictures can contain scripts, so Pyxis refuses to show them. For HEIC, there is no suitable decoder in Pyxis. You can
+still store and export both.
+
+### What does Pyxis store outside the vault?
+
+- A small settings file (`settings.json`): your preferences, and the list of vaults with their paths and names, unless you
+  gave the list a password or turned it off. **Settings & Security → About Pyxis** shows where it is.
+- On Android, the files for quick unlock, if you use it.
+- On Android, what was downloaded of a vault on a server, encrypted. On a TV, also the servers you saved, with their
+  logins encrypted.
+- While Pyxis packs an archive, encrypted temporary files that it deletes afterwards.
+
+No file names, contents, or passwords from a vault are in the settings
+([details](THREAT_MODEL.md#metadata-the-app-stores)). Pyxis sends nothing to anyone.
+
+### Pyxis feels slow
+
+Open **Settings & Security → About Pyxis → Open Diagnostics log**. It shows whether the app got stuck and when, and helps
+with a [bug report](https://github.com/pyxis-dot-dev/pyxis/issues). It is only in memory, and contains no file names,
+contents, or passwords.

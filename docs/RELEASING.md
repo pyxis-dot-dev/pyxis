@@ -13,7 +13,7 @@ Release when `main` has something users should get, and it is in a good state:
 - **Not yet:** CI is red on `main`, a half-finished feature is merged, or you haven't run the QEMU
   gate on this code.
 
-Which number (AGENTS.md section 8): fixes only, `0.1.2` → `0.1.3`; new features, `0.1.x` →
+Which number (AGENTS.md section 9): fixes only, `0.1.2` → `0.1.3`; new features, `0.1.x` →
 `0.2.0`; `1.0.0` is your call.
 
 ## The commands

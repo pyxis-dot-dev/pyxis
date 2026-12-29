@@ -150,7 +150,9 @@ Runs `cage -- /opt/pyxis/pyxis` on `tty1` as `User=pyxis`, `Group=pyxis` (`LAW-0
 - `CapabilityBoundingSet=` (empty), `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `ProtectKernelTunables/Modules`, `ProtectControlGroups`, `RestrictSUIDSGID=yes`.
 - `RestrictAddressFamilies=AF_UNIX AF_NETLINK`: the app cannot open an IP socket (`LAW-05.4`). There is no loopback media server: video plays through libmpv's in-memory `pyxis://` stream callback.
 - `ReadWritePaths=` only `/run/pyxis/scratch` and `/run/pyxis/vaults`.
-- `DeviceAllow=` only DRM (graphics), ALSA (sound) and `tty1`.
+- A `/dev/shm` of its own (`TemporaryFileSystem=`, `noexec`, at most half of the RAM) and `PrivateIPC=yes`: shared memory can hold drawn frames and decrypted bytes, so no other service sees it, and it is gone when the UI stops.
+- `NoExecPaths=/`: only `cage`, `/opt/pyxis` and the libraries in `/usr/lib` can be executed (H6).
+- `DeviceAllow=` only DRM (graphics), ALSA (sound) and `tty1`. Sound goes to ALSA directly: PipeWire is in the image, but nothing starts it (M1).
 - Ordered after `pyxis-sysd.service`, which signals readiness only once its socket exists and stale mounts are gone.
 
 ### `pyxis-sysd.service`

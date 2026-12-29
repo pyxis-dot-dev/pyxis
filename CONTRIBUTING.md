@@ -170,8 +170,8 @@ To redo a failed or wrong release before publishing, delete the draft and the ta
 
 ## Rules
 
-- **Code style & `unsafe`:** `pyxis-core`, `pyxis-cli`, and `pyxis-service` strictly forbid `unsafe`
-  via workspace lints (`unsafe_code = "forbid"`). Only `pyxis-mlock` (tiny OS `mlock`/`VirtualLock`
+- **Code style & `unsafe`:** all crates strictly forbid `unsafe` via workspace lints
+  (`unsafe_code = "forbid"`), except two: only `pyxis-mlock` (tiny OS `mlock`/`VirtualLock`
   helper) and the narrow `pyxis-ffi` crate (`flutter_rust_bridge`, `libmpv` `mpv_stream_cb_add_ro`
   C-ABI callbacks, and Android JNI) permit `unsafe`, and every `unsafe` block must carry a
   `// SAFETY:` comment. Comments explain *why*; crypto changes always include tamper tests for both

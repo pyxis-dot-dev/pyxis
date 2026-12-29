@@ -122,19 +122,20 @@ pre-allocated container (`vault.pxh` + `vault.pxc`) was the sole vault format th
 ### Phase 0 — Single-writer lock (`.pyxis.lock`)
 
 `.pyxis.lock` is an exclusive advisory lock ([FORMAT.md](FORMAT.md)
-§1). It is held for the life of an unlocked app session and for
-each CLI command that may write, so a second app or CLI receives `Busy`
+§1). It is held for the life of an unlocked app session and by
+each CLI command that asks for the password, so a second app or CLI receives `Busy`
 instead of writing at the same time. `pyxis info` only reads the header
-(`read_header`): it never takes the lock and never runs recovery.
+(`read_header`): it never takes the lock and never runs recovery. The Android
+TV app only reads, and opens a vault on a USB drive without the lock.
 Recovery runs when the lock is taken (`open_exclusive`) or when
 `load_header` can take it briefly.
 
 ### Phase 1 — Container (`vault.pxh` + `vault.pxc`)
 
 The usual vault kind: `vault.pxh` (header) plus `vault.pxc`
-(container). The app create screen has a reserved-capacity picker that
-reports allocated size (not guessed usable bytes) and can cancel a long
-allocation.
+(container). The app starts every new vault with 64 MiB of reserved
+capacity, and `pyxis create --pages` can set another size. Writing it can
+be cancelled in the app.
 
 Padding and reserved dummy pages live **inside** the container (size
 buckets for stored objects, plus filled unused pages so the visible
@@ -210,9 +211,9 @@ steps (each power of two also has the 1.25× and 1.5× sizes).
   and mtime change, which is visible without a password and reveals that
   capacity went up by a step on the ladder, not the exact size of that
   write. A finer ladder hides less than doubling would, and reserves less
-  unused space. Compaction (`pyxis compact` / Settings → About → Compact…)
-  relocates live pages toward the front and shrinks `vault.pxc` to the
-  smallest bucket that fits.
+  unused space. Compaction (`pyxis compact`, or **Compact** in **Vault Info &
+  Maintenance**) relocates live pages toward the front and shrinks `vault.pxc`
+  to the smallest bucket that fits.
 * **Thumbnails:** stored as their own pages and listed in the encrypted
   index, not as sidecar files and not as one packed vault-wide region.
   Video frames and image previews share that slot. Image previews are
@@ -491,18 +492,14 @@ Resolved conservatively by the storage core:
    source of truth — so an index-only folder would vanish if the index were
    lost, same as names of files.
 
-Still open (integration / later revisions):
-
-* Whether the exclusive session lock should also block read-only
-  commands other than `info`.
-* A later revision that rewrites extra dummy pages on each commit.
+Still open: a later revision that rewrites extra dummy pages on each commit.
 
 ---
 
 ## 15. What "done" looks like
 
 One exclusive process-held lock for an unlocked session
-(and for each writing CLI command), with `pyxis info` remaining read-only.
+(and for each CLI command that asks for the password), with `pyxis info` remaining read-only.
 
 The container storage core is in `crates/pyxis-core/src/container.rs`
 ([FORMAT.md](FORMAT.md)). A reviewer who inspects the vault folder can see

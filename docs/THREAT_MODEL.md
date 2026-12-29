@@ -1,6 +1,6 @@
 # Pyxis threat model
 
-**Summary.** Pyxis is meant to keep your photos and videos private if someone gets a copy of
+**Summary.** Pyxis is meant to keep your files private if someone gets a copy of
 the vault folder (a stolen laptop or USB drive, a cloud sync account, a backup). Without your password
 they should learn very little and be unable to change files without it being noticed. It does **not**
 protect you from someone who controls your computer while the vault is open, and it can't detect every
@@ -18,8 +18,9 @@ Contents: [1. Assets](#1-assets) · [2. Vault folder at rest](#2-attacker-with-t
 
 ## 1. Assets
 
-* File contents, file names and folder paths stored in a vault.
-* The password and the 32-byte master key derived from it.
+* File contents, file names, folder paths, tags and previews stored in a vault.
+* The password, the optional keyfile and recovery key, and the random 32-byte master key that they
+  unlock.
 * The integrity of what you see: that a file shown under a name is the file you added under that name.
 
 ## 2. Attacker with the vault folder at rest (offline)
@@ -29,12 +30,15 @@ password, and Pyxis is not running on a machine they control.
 
 ### What is protected
 
-* **Contents** of every file: encrypted with XChaCha20-Poly1305 (default) or AES-256-GCM, in 64 KiB
-  authenticated chunks.
-* **Names and folder paths**: stored inside the encrypted data of each entry, and in the encrypted
-  index. File kind (image/video/other) is derived from the name, so it's hidden too.
-* **Integrity of each file**: any modified, truncated, reordered or appended chunk is detected; an
-  entry renamed to another id, copied from another vault, or marked with the wrong algorithm is refused.
+* **Contents and previews** of every file: encrypted with XChaCha20-Poly1305 (default) or AES-256-GCM,
+  in authenticated pages of one size: 1 MiB, 256 KiB in a vault for many small files, 64 KiB in one for
+  a synced folder (256 KiB if it was made for more than 1 TiB).
+* **Names, folder paths and tags**: stored only in the encrypted index. File kind (image/video/other)
+  is derived from the name, so it's hidden too.
+* **Integrity of each file**: each page is bound to its vault, its cipher, its kind, its place and the
+  one time it was written. A page that was changed, cut short, moved, swapped for an older one or taken
+  from another vault is refused. (Putting *all* of a vault back to an older state is not noticed, see
+  [below](#tampering-deletion-and-rollback-honest-limits).)
 * **The header**: the Argon2 settings, salt, algorithm id, key slot table and extensions are
   authenticated (per-slot wrap AAD plus a header MAC keyed from the master key); editing them makes
   unlocking fail.
@@ -151,7 +155,8 @@ copy and gives them the unchanged master key. So `passwd` alone is enough **only
 header copy. That old copies of a vault open with their old password is expected; what matters is
 that the key inside them still fits the vault.
 
-**`rekey`** (`pyxis rekey`, or Settings → Security in the app) gives the vault a new random master key and re-encrypts every page of the container and the index
+**`rekey`** (`pyxis rekey`, or **Settings & Security → Replace vault master key (Rekey)** in the app)
+gives the vault a new random master key and re-encrypts every page of the container and the index
 under it (same password; design and crash safety in [FORMAT.md](FORMAT.md) §6.3). After a rekey, an
 old header + old password unwraps only the OLD master key, which opens none of the pages now in the
 vault, nor anything added later. What it honestly can't do:
@@ -298,7 +303,7 @@ it can, but cannot guarantee it:
   unlocking and the zeroed page is handed straight back to the OS, never to an allocator free-list.
   Derived page/chunk keys and AES/GHASH key schedules live in `Zeroizing` buffers and are wiped on
   drop too. **Settings & Security → About Pyxis** shows whether OS memory locking succeeded for the
-  current session. **Honest limits:** OS per-process limits (`RLIMIT_MEMLOCK` on Linux/macOS,
+  current session. **Honest limits:** OS per-process limits (`RLIMIT_MEMLOCK` on Linux,
   working-set quota on Windows) may cause locking to fall back gracefully to unlocked `Zeroizing`
   RAM; `mlock`/`VirtualLock` does **not** protect against OS hibernation images, crash dumps,
   root/debugger memory inspection, or unlocked file/media buffers in Rust/Dart/GPU RAM. Use
@@ -408,11 +413,12 @@ it can, but cannot guarantee it:
   other methods), connection/header/timeout caps, `401` after Lock, and an answer that is being sent
   stops when the vault locks or the grant ends. Never started on Android.
 * **Auto-lock & lock route cleanup** (app): after 15 minutes without mouse, keyboard or touch input
-  (choose off/1/5/15/30 in Settings), with a 30-second warning (`IdleController` in Flutter). It does
+  (choose off/1/5/15/30 in Settings), with a 30-second warning (`AutoLockController` in Flutter). It does
   everything Lock does, including stopping a video or slideshow and popping all pushed Flutter
   routes/dialogs (`NavigatorState.popUntil((r) => r.isFirst)`) so viewers, settings, and open
   dialogs cannot remain visible over the lock screen. A playing video or slideshow does **not** keep
-  the vault open unless you turn that on; imports and rekeys do (they'd otherwise be cut off).
+  the vault open unless you turn that on (on a TV it does unless you turn it off, see
+  [Android TV](#android-tv-a-vault-on-a-server)); imports and rekeys do (they'd otherwise be cut off).
   Archive and disc-image extractions hold the lock off without counting as activity: if the idle
   time runs out while one runs, the extraction finishes and the vault then locks at once (input in
   the meantime does not cancel that), so a password is needed again. "Lock
@@ -655,15 +661,19 @@ Code: `crates/pyxis-core/src/wipe.rs`, `crates/pyxis-service/src/importer.rs`.
 
 ### Metadata the app stores
 
-The desktop app keeps one small settings file, `settings.json`, in the app's config folder
-(Linux: `~/.config/dev.pyxis.app/`, macOS: `~/Library/Application Support/dev.pyxis.app/`, Windows:
-`%APPDATA%\dev.pyxis.app\`; Settings & Security → About Pyxis shows the exact path). Mode `0600` on
+The app keeps one small settings file, `settings.json`, in its config folder
+(Linux: `~/.config/dev.pyxis.app/`, Windows: `%APPDATA%\dev.pyxis.app\`, Android: the app's private
+storage; Settings & Security → About Pyxis shows the exact path). Mode `0600` on
 Unix, written atomically. It holds only:
 
-* the auto-lock choices (minutes, lock-when-hidden, whether playback counts as activity);
+* the auto-lock choices (minutes, lock-when-hidden, whether playback counts as activity; on a TV
+  `lockWhilePlaying` for the last one);
+* on a TV, how much of each vault on a server may stay there encrypted (`remoteCacheLimit`);
 * whether "Delete originals after import" is on (`wipeAfterImport` on desktop, `deleteAfterImport`
   on Android; both off by default);
 * the container growth preference (`containerGrow`: ask or auto);
+* the appearance: dark, light or like the system, the palettes, the accent color, density, text size and
+  reduced motion;
 * whether to remember vaults, and, if so, the start screen's **list of vaults**: the paths of those you
   opened, created or added (`knownVaults`, at most 32), the last one (`lastVault`), which are pinned
   (`pinnedVaults`) and the names you gave them (`vaultLabels`). Never a password, a key, a file name or
@@ -674,16 +684,19 @@ The list tells anyone who can read your user account's files which vaults you ha
 what you call them (they could also find them by their `vault.pxh` files). Take a vault off it, clear
 it, or turn "Remember the vaults you open" off to remove it, or give it a password (next section). A
 missing, unreadable, oversized or newer-version file is ignored and defaults are used.
-View state (open folder, search text, selection, sort order, active surface/accent theme) lives in
-Flutter memory only and is cleared on Lock (theme choice stays in memory only and is not written to
-`settings.json`). The **Diagnostics log** (Settings & Security → About Pyxis → Open Diagnostics log)
+View state (open folder, search text, selection, sort order) lives in Flutter memory only and is
+cleared on Lock. The **Diagnostics log** (Settings & Security → About Pyxis → Open Diagnostics log)
 is an in-memory main-thread lag and lifecycle probe (`crates/pyxis-service/src/watchdog.rs`); it is
 never persisted to disk and never holds vault file names, paths, tags, or passwords
-([USER_GUIDE.md](USER_GUIDE.md)).
+([USER_GUIDE.md](USER_GUIDE.md#pyxis-feels-slow)).
+
+What else Android and Android TV keep outside a vault (quick unlock files, what was downloaded from a
+server, saved servers) is in the parts on [quick unlock](#quick-unlock-with-biometrics-android-off-by-default),
+[Android](#android-experimental) and [Android TV](#android-tv-a-vault-on-a-server).
 
 ### A password for the list of vaults (off by default)
 
-Settings → Auto-lock & Privacy can give the list a password of its own. The list then is not in
+**Settings & Security → Auto-lock & Privacy** can give the list a password of its own. The list then is not in
 `settings.json` but in `vaults.pxsf` next to it, a password-protected file as `pyxis encrypt` makes
 them ([FORMAT.md](FORMAT.md) §7, Argon2id "Balanced"), filled up to a multiple of 16 KiB. Until the
 password is typed, Pyxis shows no name, no place and no number of vaults, and what is opened meanwhile
@@ -759,7 +772,7 @@ the password and Argon2:
 
 ### Android (experimental)
 
-The Android build (docs/ANDROID.md) keeps the same vault format and
+The Android build ([ANDROID.md](ANDROID.md)) keeps the same vault format and
 cryptography; what changes is where things live and what the phone may do
 with the window. Rust enforces each rule (`crates/pyxis-service/src/platform.rs`);
 the Flutter UI only hides the controls. Android Keystore and SAF file descriptors are bridged
@@ -916,14 +929,19 @@ way there.
 
 **What stays on the TV,** in the app's private storage and not in backups:
 
-* the vault's header and roots, and up to 1 GiB of the packs that were read, encrypted as they
-  came. This can be turned off and deleted, as on the phone. If a server's entry is changed to another
-  folder or server, what was downloaded of the vault before is deleted;
+* for each vault its header and roots, and up to 1 GiB of the packs that were read, encrypted as they
+  came. **Settings** can delete the packs of all vaults at any time, and set a smaller limit or none,
+  which deletes what is over it at once. Removing the server from the TV deletes all of it. So does
+  changing its entry to another folder or server;
 * for each server its address, your user name there, the path and the fingerprint of its key. They
   are **not encrypted**, but are never logged;
 * the server login, if you chose to save it, encrypted with a key in the Android Keystore. A TV has
   no fingerprint reader, so nothing asks before that key is used: someone who controls the TV can
   use it. **Ask every time** keeps the login in memory only, until the vault is locked.
+
+**While something plays, a TV does not lock by itself.** Nobody presses a key during a film, so there
+the idle time counts only when nothing plays. A slideshow in a loop therefore keeps the vault open
+until someone locks it, leaves the app or turns the TV off. **Settings → Lock anyway** changes that.
 
 A TV is also in a room with other people. Passwords are masked, but someone can watch which keys
 you choose on the screen's keyboard.

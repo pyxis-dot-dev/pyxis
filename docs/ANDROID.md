@@ -35,7 +35,7 @@ iOS is not planned (it requires a Mac and a paid developer account).
 | **ABI** | `arm64-v8a` (`aarch64-linux-android`) |
 | **SDK levels** | `minSdk = 24` (Android 7.0) · `targetSdk = 35` (Android 15) · `compileSdk = 36` |
 | **NDK & Java** | NDK `28.2.13676358` · Java 17 bytecode target (OpenJDK 21 in CI) |
-| **Network permission** | None (`INTERNET` is absent from `AndroidManifest.xml`) |
+| **Network permission** | None in a release build. Debug builds have `INTERNET`, because Flutter's tools need it |
 | **Sideload build** *(default)* | Vaults in app-private storage or anywhere on device/SD card (`MANAGE_EXTERNAL_STORAGE`) |
 | **Play Store build** (`PYXIS_PLAY_STORE=1`) | Vaults in `<app data>/vaults/<name>` only; release manifest strips all external storage permissions |
 
@@ -64,6 +64,7 @@ controls that would lead to an error. The rules are plain functions unit-tested 
 | Argon2 "Paranoid" (1 GiB) | Offered | Not offered, and refused for a new vault |
 | Free-memory check before unlock | No | Yes: Argon2 memory + 64 MiB must be free, else `not-enough-memory` |
 | Lock when hidden | A setting | Always: Flutter `WidgetsBindingObserver` calls Rust to lock on `AppLifecycleState.paused`, except while a system picker ticket is held (5 minutes max) |
+| Lock when an SD card or USB drive is taken out | No | Always, also if the vault is somewhere else |
 | Screenshots / recent-apps thumbnail | Allowed | Blocked (`FLAG_SECURE`, set before `super.onCreate`) |
 | Backups | Your choice | Off (`allowBackup="false"` plus exclude-everything rules) |
 | Quick unlock with biometrics | No | Optional, off by default, Android 9+ ([BIOMETRIC.md](BIOMETRIC.md)) |
@@ -79,22 +80,22 @@ Error codes (`crates/pyxis-core/src/problem.rs`, mirrored in `app/lib/core/error
 Images, thumbnails, text/Markdown notes, and rendered PDF pages are returned from Rust to Flutter
 as raw bytes in RAM (never written to disk and zero-wiped on cache eviction or Lock). Videos and
 audio stream directly from `pyxis-core` to `libmpv` (`media_kit`) in memory via
-`mpv_stream_cb_add_ro` (`pyxis://`). No HTTP server is started on Android, and `INTERNET` is absent
-from `AndroidManifest.xml`.
+`mpv_stream_cb_add_ro` (`pyxis://`). No HTTP server is started on Android, and a release build has no
+`INTERNET` permission.
 
 ---
 
 ## Vaults anywhere (sideload build)
 
-A vault is a folder with `vault.pxh` and `vault.pxc`. On sideload builds, Pyxis can keep it in any
-folder on the phone or SD card so uninstalling Pyxis does not delete it, and a new install (or a
-computer) can open it with the password.
+A vault is a folder with `vault.pxh` and `vault.pxc`, or with `vault.pxh`, `packs/`, and `roots/` if it is
+for a synced folder. On sideload builds, Pyxis can keep it in any folder on the phone or SD card so
+uninstalling Pyxis does not delete it, and a new install (or a computer) can open it with the password.
 
 - **Permission:** "All files access" (`MANAGE_EXTERNAL_STORAGE`, Android 11+), or the storage
   permission on Android 10 and older. With it, vault files are plain files so locking, fsync, and
   atomic write-then-rename work just as on desktop (SAF cannot rename over a file or lock one).
 - **Start screen:** Lists vaults inside Pyxis and, while "Remember the vaults you open" is on, external
-  vaults you opened or added (see [USER_GUIDE.md](USER_GUIDE.md), "The list of vaults"). **Add vault…**
+  vaults you opened or added ([user guide](USER_GUIDE.md#the-list-of-vaults)). **Add vault…**
   offers a new vault, with a choice of `Where to keep it` (`Documents/Pyxis (default)`,
   `Choose folder…`, or `Inside Pyxis (app storage)`), an existing one, or one on a server.
 - **Folder picker:** Only folders on internal storage or an SD card / USB drive have a real path;
@@ -133,7 +134,8 @@ When `PYXIS_PLAY_STORE=1` is set, `app/android/app/build.gradle.kts` sets
 
 **Open vault on a server…** (both builds) opens a [vault for a synced folder](FORMAT.md) that another app has:
 one that connects to a server and shows its folders in Android's picker (a `DocumentsProvider`), such as
-SFTP-SAF. Pyxis still has no `INTERNET` permission. How to use it: [USER_GUIDE.md](USER_GUIDE.md) §9.
+SFTP-SAF. Pyxis still has no `INTERNET` permission. How to use it:
+[user guide](USER_GUIDE.md#opening-a-vault-on-a-server-from-an-android-phone).
 
 - **Permission:** `ACTION_OPEN_DOCUMENT_TREE`, with a persisted **read and write** grant for that one folder
   (`takePersistableUriPermission`), or only a read grant if the other app gives no more. It is given back when
@@ -181,9 +183,9 @@ Android's file picker is another app's Activity, so opening it pauses Pyxis—wh
 vault. The picker guard in Rust (`crates/pyxis-service/src/picker.rs`, unit-tested on desktop)
 handles this cleanly:
 
-- Operations that open system UI (Add files, Add folder, Save to device, **Open vault from
-  folder…**, **Choose folder…**, and the "All files access" screen) take a RAII picker ticket right
-  before opening the system UI and release it on drop when it returns.
+- Operations that open system UI (Add files, Add folder, Save to device, choosing a vault or a folder for
+  one, and the "All files access" screen) take a RAII picker ticket right before opening the system UI and
+  release it on drop when it returns.
 - While a ticket is held, and for at most **5 minutes** after it was taken, pausing does not lock.
   If the picker is still open when the 5 minutes expire, a timer locks the vault anyway.
 - Once the picker returns, backgrounding locks immediately again.
@@ -219,9 +221,10 @@ virtual documents skipped, and each file opened only when reached.
 
 ## Share sheet ("Share → Pyxis")
 
-Pyxis registers share-sheet intent filters directly in
-`app/android/app/src/main/AndroidManifest.xml` for single and multiple images, videos, audio files,
-and documents (plus `*/*` for mixed multi-file selections; plain text/links are excluded).
+The phone app registers share-sheet intent filters in
+`app/android/app/src/phone/AndroidManifest.xml` for single and multiple images, videos, audio files,
+and documents (plus `*/*` for mixed multi-file selections; plain text/links are excluded). The TV app is
+not in the share sheet.
 
 - `MainActivity.kt` captures shared `content://` URIs into `SharedInbox` (memory only) on cold start
   (`onCreate`) and warm start (`onNewIntent`, `singleTask`). Rust pulls them via `takeShared` on
@@ -234,13 +237,14 @@ and documents (plus `*/*` for mixed multi-file selections; plain text/links are 
 
 ## Delete originals after import: wipe vs plain delete
 
-Two distinct options with distinct names:
+Two distinct options:
 
-- **Desktop:** *"Delete originals after import (best-effort wipe)"* (`wipeAfterImport`, CLI
-  `--wipe-originals`): overwrite then delete (see [THREAT_MODEL.md](THREAT_MODEL.md)). Always forced
-  off in Rust on Android.
-- **Android:** *"Delete originals after import (plain delete, not a secure wipe; flash storage and
-  trash/backups may keep copies)"* (`deleteAfterImport`, off by default). Every import asks for
+- **Desktop:** **Delete originals after import** (`wipeAfterImport`, CLI `--wipe-originals`): a best-effort
+  wipe that overwrites the file, then deletes it
+  ([threat model](THREAT_MODEL.md#deleting-originals-after-import-best-effort-wipe)). Always forced off in
+  Rust on Android.
+- **Android:** **Delete originals after import (plain delete)** (`deleteAfterImport`, off by default): not a
+  secure erase, and flash storage, a trash folder or backups may keep copies. Every import asks for
   confirmation first. Refused in Rust on desktop.
 
 Order (`crates/pyxis-service/src/importer.rs` `delete_originals`): every file is imported, fsynced,
@@ -279,9 +283,9 @@ See [MOBILE-UI.md](MOBILE-UI.md) for the full Flutter layout and gesture referen
 - A responsive `GridView.builder` (pinch to adjust 1–5 columns) or `ListView.separated`, scrollable
   breadcrumbs, Command Palette & search, sort, native mobile bottom sheets, and a selection bar when
   items are selected.
-- Safe-area padding (`SafeArea`), 44–48 dp touch targets, **Midnight Slate** & **AMOLED Pure Black**
-  themes with WCAG contrast checks (`app/test/security_and_invariants_test.dart`), and in-memory
-  photo (with EXIF/GPS scrubber), video, audio, PDF, and Text/Markdown viewers.
+- Safe-area padding (`SafeArea`), 44–48 dp touch targets, four dark and two light color schemes with WCAG
+  contrast checks (`app/test/security_and_invariants_test.dart`), and in-memory photo (with EXIF/GPS
+  scrubber), video, audio, PDF, and Text/Markdown viewers.
 
 ---
 
@@ -290,7 +294,7 @@ See [MOBILE-UI.md](MOBILE-UI.md) for the full Flutter layout and gesture referen
 ### 1. Tools
 
 - **Rust** stable (2024 edition) with `rustup target add aarch64-linux-android` and
-  `cargo install cargo-ndk`
+  `cargo install cargo-ndk --version 4.1.2 --locked` (the version that CI uses)
 - **Flutter SDK** stable (Dart `^3.14.2`)
 - **OpenJDK 21** and Android SDK/NDK (`platforms;android-36`, `build-tools;36.0.0`,
   `ndk;28.2.13676358`)
@@ -302,10 +306,13 @@ See [MOBILE-UI.md](MOBILE-UI.md) for the full Flutter layout and gesture referen
 - `MainActivity.kt` extends `FlutterFragmentActivity`, sets `FLAG_SECURE` before `super.onCreate`,
   captures share-sheet intents into `SharedInbox`, and registers `PyxisAndroidHost` with Rust via
   JNI (`PyxisBridge.kt`);
-- `PyxisPlugin.kt` and `QuickUnlockPlugin.kt` live beside `MainActivity.kt`;
-- `AndroidManifest.xml` sets `android:allowBackup="false"`, `res/xml/backup_rules.xml`,
-  `res/xml/data_extraction_rules.xml`, share-sheet intent filters, `USE_BIOMETRIC`, and **no**
-  `INTERNET` permission;
+- `PyxisPlugin.kt` and `QuickUnlockPlugin.kt` live beside `MainActivity.kt`, and so do
+  `RemoteCredsPlugin.kt` (saved server logins of the TV app) and `UsbStoragePlugin.kt` (USB drives on a TV,
+  and the signal that a drive or SD card was taken out);
+- `src/main/AndroidManifest.xml` sets `android:allowBackup="false"`, `res/xml/backup_rules.xml`,
+  `res/xml/data_extraction_rules.xml`, `USE_BIOMETRIC`, and **no** `INTERNET` permission. `src/phone/` adds
+  the share-sheet intent filters, `src/tv/` what a TV needs, `INTERNET` included, and `src/debug/` and
+  `src/profile/` the `INTERNET` permission that Flutter's tools need;
 - `app/android/app/build.gradle.kts` defines two apps, `phone` (`dev.pyxis.app`, this document) and
   `tv` (`dev.pyxis.tv`, [ANDROID-TV.md](ANDROID-TV.md)), and runs `cargo ndk` automatically to build
   `libpyxis_ffi.so` for the chosen one before packaging.
@@ -321,7 +328,8 @@ adb install -r build/app/outputs/flutter-apk/app-phone-debug.apk
 flutter build apk --release --flavor phone --target-platform android-arm64
 ```
 
-Always pass `--flavor`: it picks the app to build, and it is part of the APK's file name.
+Always pass `--flavor`: it picks the app to build, and it is part of the APK's file name. Use a release build
+for real vaults: a debug build has the `INTERNET` permission.
 
 For the [TV app](ANDROID-TV.md), also for TVs that run 32-bit apps only (needs
 `rustup target add armv7-linux-androideabi`):
