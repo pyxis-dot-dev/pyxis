@@ -213,7 +213,16 @@ abstract class PyxisBackend {
   /// Null if the open vault is not in another app.
   Future<FfiRemoteDetails?> remoteDetails();
   Future<void> clearRemoteCache();
-  void setRemoteCacheLimit(int? limitBytes);
+
+  /// How much of each vault on a server is kept on this device, encrypted
+  /// (0 = nothing). It is saved, and what is over it is deleted.
+  Future<void> setRemoteCacheLimit(int? limitBytes);
+
+  /// What is on this device of all vaults on servers, encrypted.
+  Future<int> remoteCachedBytes();
+
+  /// Deletes that. No vault has to be open.
+  Future<void> clearAllRemoteCaches();
 
   /// Direct remote vault profiles (Android TV: SFTP, WebDAV HTTPS, S3).
   Future<List<FfiDirectProfile>> directRemoteList();
@@ -606,9 +615,15 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<void> clearRemoteCache() => _handle.clearRemoteCache();
   @override
-  void setRemoteCacheLimit(int? limitBytes) => _handle.setRemoteCacheLimit(
-    limitBytes: limitBytes == null ? null : BigInt.from(limitBytes),
-  );
+  Future<void> setRemoteCacheLimit(int? limitBytes) =>
+      _handle.setRemoteCacheLimit(
+        limitBytes: limitBytes == null ? null : BigInt.from(limitBytes),
+      );
+  @override
+  Future<int> remoteCachedBytes() async =>
+      (await _handle.remoteCachedBytes()).toInt();
+  @override
+  Future<void> clearAllRemoteCaches() => _handle.clearAllRemoteCaches();
   @override
   Future<List<FfiDirectProfile>> directRemoteList() =>
       _handle.directRemoteList();

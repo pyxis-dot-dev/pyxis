@@ -349,9 +349,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
                 'and no recovery key. This vault is unchanged and still open: '
                 'check the new one before you delete it.'
                 '${_isRemote ? '\n\nTo open the new one, lock this vault and '
-                          'choose it in the list of vaults. This phone can show '
-                          'what is in it. To change it, open it on a '
-                          'computer.' : ''}',
+                          'choose it in the list of vaults.' : ''}',
                 style: const TextStyle(fontSize: 13),
               ),
             ),

@@ -183,7 +183,8 @@ impl RamRing {
 pub(crate) struct DirectFetcher {
     client: Arc<DirectClient>,
     page_size: u32,
-    cache: Option<PageCache>,
+    /// `None` while nothing is to be kept on the disk.
+    cache: RwLock<Option<Arc<PageCache>>>,
     ram: Mutex<RamRing>,
     packs: RwLock<HashMap<[u8; 16], u64>>,
     closed: AtomicBool,
@@ -206,7 +207,7 @@ impl DirectFetcher {
         Self {
             client,
             page_size,
-            cache,
+            cache: RwLock::new(cache.map(Arc::new)),
             ram: Mutex::new(RamRing::new(page_size)),
             packs: RwLock::new(packs),
             closed: AtomicBool::new(false),
@@ -220,9 +221,23 @@ impl DirectFetcher {
         Arc::clone(&self.client)
     }
 
+    pub(crate) fn page_size(&self) -> u32 {
+        self.page_size
+    }
+
+    fn cache(&self) -> Option<Arc<PageCache>> {
+        crate::rw_read(&self.cache).clone()
+    }
+
+    /// From now on, pages are kept here. The caller deletes the files of the
+    /// last one if they are not to stay.
+    pub(in crate::remote) fn set_cache(&self, cache: Option<PageCache>) {
+        *crate::rw_write(&self.cache) = cache.map(Arc::new);
+    }
+
     pub(crate) fn set_packs(&self, packs: HashMap<[u8; 16], u64>) {
         let ids: HashSet<[u8; 16]> = packs.keys().copied().collect();
-        if let Some(ref c) = self.cache {
+        if let Some(c) = self.cache() {
             c.keep_only(&ids);
         }
         guard(&self.ram).retain_packs(&ids);
@@ -234,12 +249,12 @@ impl DirectFetcher {
     }
 
     pub(crate) fn cached_bytes(&self) -> u64 {
-        self.cache.as_ref().map_or(0, PageCache::bytes)
+        self.cache().map_or(0, |c| c.bytes())
     }
 
     pub(crate) fn forget_all(&self) {
         guard(&self.ram).clear();
-        if let Some(ref c) = self.cache {
+        if let Some(c) = self.cache() {
             c.clear();
         }
     }
@@ -271,7 +286,7 @@ impl DirectFetcher {
     }
 
     fn is_cached(&self, page: PackPage) -> bool {
-        guard(&self.ram).has(page) || self.cache.as_ref().is_some_and(|c| c.has(page))
+        guard(&self.ram).has(page) || self.cache().is_some_and(|c| c.has(page))
     }
 
     /// Computes how many contiguous pages in `page.pack` starting at
@@ -371,7 +386,7 @@ impl DirectFetcher {
                 pack: page.pack,
                 index: page.index + i,
             };
-            if let Some(ref cache) = self.cache {
+            if let Some(cache) = self.cache() {
                 let _ = cache.write(p, slice);
             }
             if i == 0 {
@@ -417,7 +432,7 @@ impl PackSource for DirectFetcher {
         }
 
         // 2. Shared sparse encrypted disk PageCache hit (if enabled).
-        if let Some(ref cache) = self.cache
+        if let Some(cache) = self.cache()
             && let Some(bytes) = cache.read(page)
         {
             guard(&self.ram).insert(page, bytes.clone());
@@ -436,7 +451,7 @@ impl PackSource for DirectFetcher {
 
     fn forget(&self, page: PackPage) -> bool {
         guard(&self.ram).remove(page);
-        if let Some(ref cache) = self.cache {
+        if let Some(cache) = self.cache() {
             cache.forget(page);
         }
         true

@@ -84,8 +84,8 @@ pub fn image_mime(name: &str) -> Option<&'static str> {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
-        // We can't make AVIF thumbnails (no free pure-Rust decoder in our
-        // feature set), but the webview may still show the full image.
+        // We have no decoder for it, so there are no thumbnails. Android 12
+        // and later can show the picture itself. Computers can't, and say so.
         "avif" => "image/avif",
         _ => return None,
     })

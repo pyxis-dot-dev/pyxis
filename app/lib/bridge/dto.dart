@@ -2567,6 +2567,9 @@ class FfiSettingsView {
   final int autoLockMinutes;
   final bool lockWhenHidden;
   final bool playbackKeepsUnlocked;
+
+  /// Bytes per vault on a server, 0 = off. `None` if nobody chose.
+  final BigInt? remoteCacheLimit;
   final bool rememberLastVault;
   final FfiLastVault? lastVault;
   final bool wipeAfterImport;
@@ -2587,6 +2590,7 @@ class FfiSettingsView {
     required this.autoLockMinutes,
     required this.lockWhenHidden,
     required this.playbackKeepsUnlocked,
+    this.remoteCacheLimit,
     required this.rememberLastVault,
     this.lastVault,
     required this.wipeAfterImport,
@@ -2609,6 +2613,7 @@ class FfiSettingsView {
       autoLockMinutes.hashCode ^
       lockWhenHidden.hashCode ^
       playbackKeepsUnlocked.hashCode ^
+      remoteCacheLimit.hashCode ^
       rememberLastVault.hashCode ^
       lastVault.hashCode ^
       wipeAfterImport.hashCode ^
@@ -2633,6 +2638,7 @@ class FfiSettingsView {
           autoLockMinutes == other.autoLockMinutes &&
           lockWhenHidden == other.lockWhenHidden &&
           playbackKeepsUnlocked == other.playbackKeepsUnlocked &&
+          remoteCacheLimit == other.remoteCacheLimit &&
           rememberLastVault == other.rememberLastVault &&
           lastVault == other.lastVault &&
           wipeAfterImport == other.wipeAfterImport &&

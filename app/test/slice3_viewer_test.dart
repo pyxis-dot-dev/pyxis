@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
@@ -11,6 +12,7 @@ import 'package:pyxis/features/viewer/gallery_view.dart';
 import 'package:pyxis/features/viewer/marquee.dart';
 import 'package:pyxis/features/viewer/photo_viewer.dart';
 import 'package:pyxis/features/viewer/slideshow_controller.dart';
+import 'package:pyxis/media/media_problem.dart';
 
 import 'fake_backend.dart';
 
@@ -46,6 +48,18 @@ void main() {
         ),
         {'a', 'b', 'c'},
       );
+    });
+
+    test('a picture that cannot be shown says why if that is known', () {
+      final damaged = PyxisUiError(code: 'damaged', message: 'Bad.');
+      for (final (error, name, says) in [
+        (Exception('codec'), 'a.avif', contains('Android 12')),
+        (Exception('codec'), 'a.jpg', 'Could not display a.jpg'),
+        (damaged, 'a.avif', 'Could not display a.avif'),
+        (PyxisUiError(code: 'unreachable', message: 'Gone.'), 'a.avif', 'Gone.'),
+      ]) {
+        expect(describePictureProblem(error, name), says);
+      }
     });
 
     test('SlideshowController advances, loops, shuffles without immediate repeat, and notifies playing', () {

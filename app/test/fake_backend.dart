@@ -169,6 +169,9 @@ class FakePyxisBackend implements PyxisBackend {
     autoLockMinutes: _settings.autoLockMinutes,
     lockWhenHidden: _settings.lockWhenHidden,
     playbackKeepsUnlocked: _settings.playbackKeepsUnlocked,
+    remoteCacheLimit: remoteCacheLimitBytes == null
+        ? null
+        : BigInt.from(remoteCacheLimitBytes!),
     rememberLastVault: _settings.rememberLastVault,
     lastVault: lastVault,
     wipeAfterImport: _settings.wipeAfterImport,
@@ -550,7 +553,15 @@ class FakePyxisBackend implements PyxisBackend {
   int unlockReadonlyCalls = 0;
 
   @override
-  void setRemoteCacheLimit(int? limitBytes) {
+  Future<int> remoteCachedBytes() async => cachedBytesOfAll;
+  int cachedBytesOfAll = 0;
+
+  @override
+  Future<void> clearAllRemoteCaches() async => cachedBytesOfAll = 0;
+
+  @override
+  Future<void> setRemoteCacheLimit(int? limitBytes) async {
+    if (limitBytes == 0) cachedBytesOfAll = 0;
     remoteCacheLimitBytes = limitBytes;
     if (limitBytes == 0 && remote != null) {
       remote = FfiRemoteDetails(

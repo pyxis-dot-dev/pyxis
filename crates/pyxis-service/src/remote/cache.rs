@@ -107,6 +107,11 @@ impl PageCache {
         })
     }
 
+    /// Deletes what is over the limit, which may be lower than the last time.
+    pub(super) fn trim(&self) {
+        self.shrink(&mut guard(&self.state), None);
+    }
+
     pub(super) fn has(&self, page: PackPage) -> bool {
         self.find(page).is_some()
     }

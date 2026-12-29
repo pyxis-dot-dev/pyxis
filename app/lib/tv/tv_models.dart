@@ -67,7 +67,7 @@ enum TvCredentialMode {
   final String description;
 }
 
-/// Disk cache cap for encrypted ciphertext pages (`PageCache`).
+/// How much of each vault on a server is kept on the TV, encrypted.
 enum TvCacheLimit {
   off('off', 'Off (RAM only)', 0),
   mb256('256m', '256 MiB', 256 * 1024 * 1024),
@@ -75,6 +75,12 @@ enum TvCacheLimit {
   gb1('1g', '1 GiB', 1024 * 1024 * 1024);
 
   const TvCacheLimit(this.id, this.label, this.bytes);
+
+  /// The choice for what is in the settings. Rust keeps at most 1 GiB of a
+  /// vault if nobody chose.
+  static TvCacheLimit forBytes(int? bytes) => bytes == null
+      ? gb1
+      : values.lastWhere((limit) => limit.bytes <= bytes, orElse: () => off);
 
   final String id;
   final String label;
@@ -442,7 +448,7 @@ class TvSourcesController extends ChangeNotifier {
   TvSourcesController({
     List<TvRemoteProfile> initialRemoteProfiles = const [],
     List<TvUsbVault> initialUsbVaults = const [],
-    TvCacheLimit initialCacheLimit = TvCacheLimit.mb512,
+    TvCacheLimit initialCacheLimit = TvCacheLimit.gb1,
     int initialCachedCiphertextBytes = 0,
     this.onTestConnection,
     this.onCancelTest,
@@ -455,6 +461,7 @@ class TvSourcesController extends ChangeNotifier {
     this.onOpenRemoteVault,
     this.onOpenUsbVault,
     this.onSetCacheLimit,
+    this.onReadCachedBytes,
     this.onUpdateCredentialMode,
     this.onSetPinned,
     this.onGenerateSshKey,
@@ -488,6 +495,9 @@ class TvSourcesController extends ChangeNotifier {
   onOpenRemoteVault;
   final Future<FfiFolderInfo?> Function(TvUsbVault vault)? onOpenUsbVault;
   final Future<void> Function(TvCacheLimit limit)? onSetCacheLimit;
+
+  /// What is on the TV of all vaults on servers.
+  final Future<int> Function()? onReadCachedBytes;
   final Future<void> Function(
     TvRemoteProfile profile,
     TvCredentialMode nextMode, {
@@ -509,6 +519,7 @@ class TvSourcesController extends ChangeNotifier {
   List<TvUsbVault> _usbVaults;
   TvCacheLimit _cacheLimit;
   int _cachedCiphertextBytes;
+  String? _cacheProblem;
   bool _scanningUsb = false;
   bool _askedForUsbAccess = false;
   bool _refreshingRemote = false;
@@ -520,6 +531,9 @@ class TvSourcesController extends ChangeNotifier {
   List<TvUsbVault> get usbVaults => List<TvUsbVault>.unmodifiable(_usbVaults);
   TvCacheLimit get cacheLimit => _cacheLimit;
   int get cachedCiphertextBytes => _cachedCiphertextBytes;
+
+  /// Why the last change to what is kept on the TV did not work.
+  String? get cacheProblem => _cacheProblem;
   bool get scanningUsb => _scanningUsb;
   bool get refreshingRemote => _refreshingRemote;
   String? get notice => _notice;
@@ -550,12 +564,6 @@ class TvSourcesController extends ChangeNotifier {
       if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
       return a.label.toLowerCase().compareTo(b.label.toLowerCase());
     });
-  }
-
-  void setCachedCiphertextBytes(int bytes) {
-    if (_cachedCiphertextBytes == bytes) return;
-    _cachedCiphertextBytes = bytes;
-    notifyListeners();
   }
 
   void clearNotice() {
@@ -702,22 +710,34 @@ class TvSourcesController extends ChangeNotifier {
 
   Future<void> setCacheLimit(TvCacheLimit limit) async {
     if (_cacheLimit == limit) return;
-    if (onSetCacheLimit != null) {
-      await onSetCacheLimit!(limit);
-    }
-    _cacheLimit = limit;
-    if (limit == TvCacheLimit.off) {
-      _cachedCiphertextBytes = 0;
-    }
-    notifyListeners();
+    await _changeCache(() async {
+      await onSetCacheLimit?.call(limit);
+      _cacheLimit = limit;
+      if (limit == TvCacheLimit.off) _cachedCiphertextBytes = 0;
+    });
   }
 
-  Future<void> clearCache() async {
-    if (onClearCache != null) {
-      await onClearCache!();
-    }
+  /// Deletes what is kept of all vaults, whether one is open or not.
+  Future<void> clearCache() => _changeCache(() async {
+    await onClearCache?.call();
     _cachedCiphertextBytes = 0;
-    _notice = 'Deleted cached ciphertext.';
+  });
+
+  Future<void> refreshCachedBytes() => _changeCache(() async {});
+
+  Future<void> _changeCache(Future<void> Function() change) async {
+    _cacheProblem = null;
+    try {
+      await change();
+    } catch (e) {
+      _cacheProblem = PyxisUiError.from(e).toString();
+    }
+    try {
+      _cachedCiphertextBytes =
+          await onReadCachedBytes?.call() ?? _cachedCiphertextBytes;
+    } catch (e) {
+      _cacheProblem ??= PyxisUiError.from(e).toString();
+    }
     notifyListeners();
   }
 

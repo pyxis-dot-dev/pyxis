@@ -42,7 +42,10 @@ pub struct LastVault {
 pub struct SettingsView {
     pub auto_lock_minutes: u32,
     pub lock_when_hidden: bool,
+    /// On by default on a TV, off elsewhere.
     pub playback_keeps_unlocked: bool,
+    /// See `AppService::set_remote_cache_limit`, which changes it.
+    pub remote_cache_limit: Option<u64>,
     pub remember_last_vault: bool,
     pub last_vault: Option<LastVault>,
     /// Pre-tick "Delete originals after import" (off by default).
@@ -385,7 +388,12 @@ impl AppService {
         SettingsView {
             auto_lock_minutes: s.auto_lock_minutes,
             lock_when_hidden: s.lock_when_hidden,
-            playback_keeps_unlocked: s.playback_keeps_unlocked,
+            playback_keeps_unlocked: if self.device.tv {
+                !s.lock_while_playing
+            } else {
+                s.playback_keeps_unlocked
+            },
+            remote_cache_limit: s.remote_cache_limit,
             remember_last_vault: s.remember_last_vault,
             wipe_after_import: s.wipe_after_import,
             container_grow: s.container_grow,
@@ -495,7 +503,11 @@ impl AppService {
             let mut s = guard(&self.settings);
             s.auto_lock_minutes = settings.auto_lock_minutes;
             s.lock_when_hidden = settings.lock_when_hidden;
-            s.playback_keeps_unlocked = settings.playback_keeps_unlocked;
+            if self.device.tv {
+                s.lock_while_playing = !settings.playback_keeps_unlocked;
+            } else {
+                s.playback_keeps_unlocked = settings.playback_keeps_unlocked;
+            }
             s.remember_last_vault = settings.remember_last_vault;
             if let Some(wipe) = wipe {
                 s.wipe_after_import = wipe;
@@ -937,6 +949,47 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(wrong.code, "wrong-password");
+    }
+
+    #[test]
+    fn a_film_keeps_a_tv_unlocked_unless_the_user_says_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |tv| {
+            let providers = HostProviders {
+                paths: Arc::new(StaticPathsProvider {
+                    config_dir: Some(dir.path().to_path_buf()),
+                    data_dir: Some(dir.path().to_path_buf()),
+                }),
+                ..HostProviders::default()
+            };
+            let svc = AppService::new_restricted(providers, false, tv);
+            svc.load_settings();
+            svc
+        };
+        let save = |svc: &AppService, keeps| {
+            let input = serde_json::json!({
+                "autoLockMinutes": 15,
+                "lockWhenHidden": false,
+                "playbackKeepsUnlocked": keeps,
+                "rememberLastVault": true,
+            });
+            svc.save_settings(serde_json::from_value(input).unwrap())
+                .unwrap();
+        };
+        assert!(!start(false).get_settings().playback_keeps_unlocked);
+        assert!(start(true).get_settings().playback_keeps_unlocked);
+
+        // What an older version wrote on a TV was nobody's choice.
+        let old = r#"{"version": 1, "playbackKeepsUnlocked": false}"#;
+        std::fs::write(dir.path().join("settings.json"), old).unwrap();
+        assert!(start(true).get_settings().playback_keeps_unlocked);
+
+        save(&start(true), false);
+        assert!(!start(true).get_settings().playback_keeps_unlocked);
+        save(&start(true), true);
+        assert!(start(true).get_settings().playback_keeps_unlocked);
+        // The same file on a computer still says what it said.
+        assert!(!start(false).get_settings().playback_keeps_unlocked);
     }
 
     #[test]

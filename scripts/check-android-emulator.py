@@ -11,10 +11,10 @@ The phone app creates a vault, locks it, tries a wrong password, unlocks it,
 stops, and unlocks it again.
 
 The TV app opens a vault on an SFTP server, with the keys of a remote control
-only: it checks the server's key, saves the login, shows a picture and plays a
-video, locks, starts again, and must refuse a server with another key. It also
-opens a vault on a USB drive, which must not change, and must lock it when the
-drive is pulled out. The server is OpenSSH on this machine. That makes a system
+only: it checks the server's key, must refuse to save the login on a device
+without a hardware keystore, shows a picture and plays a video, locks, starts
+again, and must refuse a server with another key. It also opens a vault on a USB
+drive, which must not change, and must lock it when the drive is pulled out. The server is OpenSSH on this machine. That makes a system
 user, so this part runs only on GitHub Actions.
 
 Both check that a screenshot of the open vault is blank (FLAG_SECURE), and that

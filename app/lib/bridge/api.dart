@@ -74,6 +74,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   /// vault is not one for a synced folder.
   Future<FfiCleanupDetails?> cleanupDetails();
 
+  /// Deletes that. No vault has to be open.
+  Future<void> clearAllRemoteCaches();
+
   Future<void> clearPendingKeyfile();
 
   /// Deletes what is on this device of the open vault.
@@ -396,7 +399,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   Future<String?> pickRecoverDest();
 
   /// Android: lets the user choose a vault for a synced folder that another
-  /// app has, such as one for a server. It can only be viewed.
+  /// app has, such as one for a server. It can be changed if that app lets
+  /// Pyxis make files there.
   Future<FfiFolderInfo?> pickRemoteVault();
 
   Future<FfiFolderInfo?> pickVault();
@@ -463,6 +467,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<FfiRekeyResult> rekeyVault({required String password});
 
+  /// What is on this device of all vaults on servers, encrypted.
+  Future<BigInt> remoteCachedBytes();
+
   /// `None` if the open vault is not in another app.
   Future<FfiRemoteDetails?> remoteDetails();
 
@@ -513,8 +520,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required bool attachPending,
   });
 
-  /// Sets the encrypted ciphertext cache limit in bytes (`Some(0)` = RAM only).
-  void setRemoteCacheLimit({BigInt? limitBytes});
+  /// How much of each vault on a server is kept on this device, encrypted, in
+  /// bytes (`Some(0)` = nothing). It is saved, and what is over it is deleted.
+  Future<void> setRemoteCacheLimit({BigInt? limitBytes});
 
   /// What the list calls a vault. Empty: the name of its folder again.
   Future<void> setVaultLabel({required String id, required String label});

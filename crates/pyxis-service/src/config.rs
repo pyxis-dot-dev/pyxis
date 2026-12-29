@@ -83,6 +83,16 @@ pub struct Settings {
     /// Does a playing video or a running slideshow count as "activity"?
     /// Default: no (see `Default` below for why).
     pub playback_keeps_unlocked: bool,
+    /// On a TV, in place of the one above: lock even while something plays.
+    /// Nobody touches the remote control during a film, so there it is off by
+    /// default. A name of its own, because older versions wrote the other one
+    /// on every TV without having asked. Not written while off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub lock_while_playing: bool,
+    /// At most this many bytes of each vault on a server are kept on this
+    /// device, encrypted. 0 = nothing is. Not written while nobody chose.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_cache_limit: Option<u64>,
     /// Remember the folders of the vaults you unlocked.
     pub remember_last_vault: bool,
     /// Those folders, if remembering is on.
@@ -413,6 +423,8 @@ impl Default for Settings {
             // Someone actually watching just moves the mouse when the
             // 30-second warning shows, or switches this on.
             playback_keeps_unlocked: false,
+            lock_while_playing: false,
+            remote_cache_limit: None,
             // Convenience by default: it saves picking the folder every
             // time and reveals only a path (see the module docs).
             remember_last_vault: true,
@@ -491,6 +503,9 @@ pub fn parse(text: &str) -> (Settings, LoadNote) {
         lock_when_hidden: read_bool(&map, "lockWhenHidden").unwrap_or(defaults.lock_when_hidden),
         playback_keeps_unlocked: read_bool(&map, "playbackKeepsUnlocked")
             .unwrap_or(defaults.playback_keeps_unlocked),
+        lock_while_playing: read_bool(&map, "lockWhilePlaying")
+            .unwrap_or(defaults.lock_while_playing),
+        remote_cache_limit: map.get("remoteCacheLimit").and_then(Value::as_u64),
         remember_last_vault: read_bool(&map, "rememberLastVault")
             .unwrap_or(defaults.remember_last_vault),
         list: VaultList::read(&map),
@@ -711,6 +726,25 @@ mod tests {
         assert!(s.lock_when_hidden, "a good field survives");
         assert!(!s.playback_keeps_unlocked, "a string isn't a bool");
         assert_eq!(s.list.last_vault, None, "only absolute paths");
+    }
+
+    #[test]
+    fn what_a_tv_keeps_is_only_written_once_chosen() {
+        let text = serde_json::to_string(&Settings::default()).unwrap();
+        for key in ["lockWhilePlaying", "remoteCacheLimit"] {
+            assert!(!text.contains(key), "{key} should be omitted: {text}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings {
+            lock_while_playing: true,
+            // Off, which is not the same as nothing chosen.
+            remote_cache_limit: Some(0),
+            ..Settings::default()
+        };
+        save(dir.path(), &s).unwrap();
+        assert_eq!(load(dir.path()), (s, LoadNote::Loaded));
+        let (s, _) = parse(r#"{"remoteCacheLimit": -1, "lockWhilePlaying": 1}"#);
+        assert_eq!((s.remote_cache_limit, s.lock_while_playing), (None, false));
     }
 
     #[test]

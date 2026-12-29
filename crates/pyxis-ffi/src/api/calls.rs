@@ -146,6 +146,8 @@ calls! { w =>
     [Reads Remote] remote_details();
     [Reads Remote] clear_remote_cache();
     [Reads] set_remote_cache_limit(Some(0));
+    [Reads] remote_cached_bytes();
+    [Reads] clear_all_remote_caches();
     [Reads Untried] direct_remote_list();
     [Reads Long Untried] direct_remote_test(w.profile(), Some("x".into()));
     [Reads Untried] direct_remote_save(w.profile(), Some("x".into()));

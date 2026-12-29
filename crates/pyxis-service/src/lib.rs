@@ -554,7 +554,7 @@ pub struct FolderInfo {
     pub requires_keyfile: bool,
     /// Non-secret header hint: true if this vault has a Recovery Key slot (type 2).
     pub has_recovery_key: bool,
-    /// The vault is in another app, and can only be viewed.
+    /// The vault is in another app or on a server.
     pub remote: bool,
 }
 

@@ -1183,7 +1183,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Unsaved edits will be lost when the vault locks',
+              'Not saved yet. When the vault locks, your changes are kept in a new note',
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,

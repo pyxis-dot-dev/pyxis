@@ -104,7 +104,7 @@ class TvSettingsScreen extends StatelessWidget {
                       _SectionCard(
                         title: 'Ciphertext Cache',
                         subtitle:
-                            'Encrypted pack pages cached locally for faster seeking. Zero plaintext is ever written to disk.',
+                            'Parts of vaults on servers are kept on this TV for faster seeking, encrypted as they came. Nothing decrypted is ever written to disk. The limit is for each vault.',
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -144,6 +144,13 @@ class TvSettingsScreen extends StatelessWidget {
                                 ),
                               ],
                             ),
+                            if (sources.cacheProblem case final problem?) ...[
+                              const SizedBox(height: 10),
+                              Text(
+                                problem,
+                                style: TextStyle(color: p.danger, fontSize: 15),
+                              ),
+                            ],
                           ],
                         ),
                       ),

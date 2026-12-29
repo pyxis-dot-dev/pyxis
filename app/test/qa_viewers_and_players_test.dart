@@ -236,7 +236,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 150));
 
         expect(
-          find.text('Unsaved edits will be lost when the vault locks'),
+          find.text('Not saved yet. When the vault locks, your changes are kept in a new note'),
           findsNothing,
         );
 
@@ -246,7 +246,7 @@ void main() {
         await tester.pump();
 
         expect(
-          find.text('Unsaved edits will be lost when the vault locks'),
+          find.text('Not saved yet. When the vault locks, your changes are kept in a new note'),
           findsOneWidget,
         );
         expect(find.text('Save now'), findsOneWidget);
@@ -256,7 +256,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(backend.fakeTextFiles[entry.id], 'unsaved draft');
         expect(
-          find.text('Unsaved edits will be lost when the vault locks'),
+          find.text('Not saved yet. When the vault locks, your changes are kept in a new note'),
           findsNothing,
         );
 

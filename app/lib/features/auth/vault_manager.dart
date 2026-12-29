@@ -102,7 +102,7 @@ class _VaultManagerState extends State<VaultManager> {
                   choice(
                     'folder-input',
                     'Vault on a server…',
-                    'Through another app. It can only be viewed.',
+                    'Through another app, for a vault made for a synced folder.',
                     _openRemoteVault,
                     key: const Key('open-remote-vault'),
                   ),

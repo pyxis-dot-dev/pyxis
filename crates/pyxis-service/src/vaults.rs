@@ -32,7 +32,7 @@ pub enum VaultPlace {
     Folder,
     /// In the app's own folder (Android). It goes with the app.
     App,
-    /// In another app or on a server. It can only be viewed.
+    /// In another app or on a server.
     Remote,
 }
 
