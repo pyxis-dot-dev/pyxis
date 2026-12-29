@@ -1,5 +1,5 @@
 # LAW-02.2: /var/tmp is RAM only, never backed by persistent media, and cannot
-# carry setuid binaries, device nodes or executables. 1 GiB hard cap.
+# carry setuid binaries, device nodes or executables. At most 5% of RAM.
 
 [Unit]
 Description=pyxisOS /var/tmp (tmpfs, LAW-02)
