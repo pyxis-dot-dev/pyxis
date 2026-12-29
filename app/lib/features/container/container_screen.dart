@@ -95,6 +95,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
       _error = null;
       _status = null;
     });
+    final release = widget.app.autoLock.beginHold();
     try {
       final cap = await widget.app.backend.growContainer();
       // The grow's last update must not stay up on the vault screen.
@@ -112,6 +113,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
       widget.app.progress = null;
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
+      release();
       if (mounted) {
         setState(() {
           _loading = false;
@@ -145,6 +147,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
       _error = null;
       _status = null;
     });
+    final release = widget.app.autoLock.beginHold();
     try {
       final compacted = await widget.app.backend.compactContainer();
       await widget.app.refreshVault();
@@ -159,16 +162,19 @@ class _ContainerScreenState extends State<ContainerScreen> {
     } catch (e) {
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
+      release();
       if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<void> _scanDuplicates() async {
+    widget.app.clearProgress();
     setState(() {
       _scanningDuplicates = true;
       _error = null;
       _status = null;
     });
+    final release = widget.app.autoLock.beginHold();
     try {
       final res = await widget.app.backend.findDuplicates();
       if (mounted) {
@@ -180,8 +186,13 @@ class _ContainerScreenState extends State<ContainerScreen> {
         });
       }
     } catch (e) {
-      if (mounted) setState(() => _error = PyxisUiError.from(e));
+      final error = PyxisUiError.from(e);
+      if (mounted && error.code != 'cancelled') {
+        setState(() => _error = error);
+      }
     } finally {
+      release();
+      widget.app.clearProgress();
       if (mounted) setState(() => _scanningDuplicates = false);
     }
   }
@@ -216,6 +227,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
       _error = null;
       _status = null;
     });
+    final release = widget.app.autoLock.beginHold();
     try {
       final res = await widget.app.backend.fmDelete([
         for (final id in ids) FfiItemRef.entry(id: id),
@@ -223,12 +235,16 @@ class _ContainerScreenState extends State<ContainerScreen> {
       await widget.app.refreshVault();
       final details = await widget.app.backend.vaultDetails();
       final compact = await widget.app.backend.containerCompactionPlan();
-      final refreshedDups = await widget.app.backend.findDuplicates();
+      // Not a new scan: that would read every file of the vault again.
+      final sizes = {
+        for (final e in widget.app.entryList?.entries ?? const <FfiEntryInfo>[])
+          e.id: e.size.toInt(),
+      };
       if (mounted) {
         setState(() {
           _details = details;
           _compactionPlan = compact;
-          _duplicates = refreshedDups;
+          _duplicates = _duplicates?.stillIn(sizes);
           _status =
               'Deleted ${plural(res.deleted.toInt(), 'duplicate file')}.'
               '${compact != null ? ' Run Compact above to reclaim ${formatSize(compact.freedBytes.toInt())} on disk.' : ''}';
@@ -237,6 +253,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
     } catch (e) {
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
+      release();
       if (mounted) setState(() => _loading = false);
     }
   }
@@ -247,6 +264,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
       _error = null;
       _status = null;
     });
+    final release = widget.app.autoLock.beginHold();
     try {
       final report = await widget.app.backend.checkContainer();
       widget.app.clearProgress();
@@ -255,6 +273,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
       widget.app.clearProgress();
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
+      release();
       if (mounted) setState(() => _loading = false);
     }
   }
@@ -275,6 +294,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
       _error = null;
       _status = null;
     });
+    final release = widget.app.autoLock.beginHold();
     try {
       String? dest;
       if (widget.app.platformInfo.platform == 'android') {
@@ -311,6 +331,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
       widget.app.clearProgress();
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
+      release();
       if (mounted) setState(() => _loading = false);
     }
   }
@@ -573,6 +594,22 @@ class _ContainerScreenState extends State<ContainerScreen> {
                       style: TextStyle(color: p.muted, fontSize: 13),
                     ),
                     const SizedBox(height: 12),
+                    if (_scanningDuplicates)
+                      ListenableBuilder(
+                        listenable: widget.app,
+                        builder: (context, _) {
+                          final progress = widget.app.progress;
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: progress == null
+                                ? const LinearProgressIndicator()
+                                : ProgressPanel(
+                                    progress: progress,
+                                    onCancel: widget.app.cancelOperation,
+                                  ),
+                          );
+                        },
+                      ),
                     Wrap(
                       spacing: 10,
                       runSpacing: 10,
@@ -594,7 +631,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
                             style: FilledButton.styleFrom(
                               backgroundColor: p.danger,
                             ),
-                            onPressed: _loading
+                            onPressed: (_loading || _scanningDuplicates)
                                 ? null
                                 : () {
                                     final extraIds = <String>[
@@ -684,7 +721,8 @@ class _ContainerScreenState extends State<ContainerScreen> {
                                         )
                                       else if (!readOnly)
                                         TextButton(
-                                          onPressed: _loading
+                                          onPressed:
+                                              (_loading || _scanningDuplicates)
                                               ? null
                                               : () => unawaited(
                                                   _deleteDuplicateIds(
@@ -801,6 +839,9 @@ class _ContainerScreenState extends State<ContainerScreen> {
                             : (v) => setState(() => _recoverPlace = v),
                       ),
                     TextField(
+                      enableIMEPersonalizedLearning: false,
+                      enableSuggestions: false,
+                      autocorrect: false,
                       controller: _recoverPassCtrl,
                       obscureText: true,
                       decoration: const InputDecoration(

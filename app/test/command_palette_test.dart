@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
@@ -31,6 +34,73 @@ void main() {
       expect(boundary, greaterThan(sub));
       expect(sub, greaterThan(seq));
       expect(fuzzyMatchScore('xyz', 'notes.md'), isNull);
+    });
+  });
+
+  group('Command palette note search', () {
+    /// Opens the palette over a page, with [search] behind it.
+    Future<void> open(
+      WidgetTester tester,
+      Future<List<TextSearchHit>> Function(String) search,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: FilledButton(
+                onPressed: () => showCommandPalette(
+                  ctx,
+                  items: const [],
+                  searchNotes: search,
+                  onOpenNoteHit: (_, _) {},
+                ),
+                child: const Text('OPEN'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('OPEN'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('says that a search failed instead of finding nothing', (
+      tester,
+    ) async {
+      await open(
+        tester,
+        (_) => throw const FfiError(
+          code: 'damaged',
+          message: 'This page is damaged.',
+          hint: '',
+          detail: '',
+        ),
+      );
+      await tester.enterText(find.byType(TextField), 'plan');
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump();
+      expect(find.textContaining('could not be searched'), findsOneWidget);
+      expect(find.textContaining('This page is damaged.'), findsOneWidget);
+    });
+
+    testWidgets('closing the palette stops the search that is running', (
+      tester,
+    ) async {
+      final asked = <String>[];
+      final never = Completer<List<TextSearchHit>>();
+      await open(tester, (q) {
+        asked.add(q);
+        return q.isEmpty ? Future.value(const []) : never.future;
+      });
+      await tester.enterText(find.byType(TextField), 'plan');
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(asked, ['plan']);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsNothing);
+      expect(asked, ['plan', '']);
     });
   });
 

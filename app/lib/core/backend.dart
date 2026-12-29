@@ -119,6 +119,27 @@ class DuplicateScanResult {
         duplicateFiles: (json['duplicateFiles'] as num?)?.toInt() ?? 0,
         reclaimableBytes: (json['reclaimableBytes'] as num?)?.toInt() ?? 0,
       );
+
+  /// What is left of this scan when the vault holds [sizes] (entry id to
+  /// size) now. A file that is gone or has another size is no longer a known
+  /// copy, and one file alone is no duplicate.
+  DuplicateScanResult stillIn(Map<String, int> sizes) {
+    final left = [
+      for (final g in groups)
+        DuplicateGroup(
+          size: g.size,
+          entries: [
+            for (final e in g.entries)
+              if (sizes[e.id] == g.size) e,
+          ],
+        ),
+    ].where((g) => g.entries.length > 1).toList();
+    return DuplicateScanResult(
+      groups: left,
+      duplicateFiles: left.fold(0, (n, g) => n + g.entries.length - 1),
+      reclaimableBytes: left.fold(0, (n, g) => n + g.reclaimableBytes),
+    );
+  }
 }
 
 /// Abstract contract over `PyxisHandle` so UI slices can be tested cleanly in

@@ -409,11 +409,10 @@ class PyxisVideoController extends ChangeNotifier {
   static int _resolveMpvStreamCbAddRo() =>
       LibmpvLibrary.streamCbAddRoAddress();
 
-  /// Builds the loopback fallback video URL matching `loopback.rs`'s
+  /// Builds the loopback fallback URL (video and audio) matching `loopback.rs`'s
   /// `/v/<token>/video/<id>` route, handling trailing slashes cleanly.
   ///
   /// Forbidden on pyxisOS (`LAW-05.4`): throws [StateError] if called there.
-  @visibleForTesting
   static String buildFallbackVideoUri(String base, String entryId) {
     if (isPyxisOs) {
       throw StateError('Loopback video playback is disabled on pyxisOS.');

@@ -247,7 +247,9 @@ class _AudioNowPlayingSheetState extends State<_AudioNowPlayingSheet> {
         final track = audio.currentTrack;
         if (track == null) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (Navigator.of(context).canPop()) {
+            // The user may have closed the sheet in the meantime.
+            if (!context.mounted) return;
+            if (ModalRoute.of(context)?.isCurrent ?? false) {
               Navigator.of(context).pop();
             }
           });

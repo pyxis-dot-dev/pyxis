@@ -224,6 +224,7 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
         .toList();
     final playlist = videos.isNotEmpty ? videos : [entry];
     final idx = playlist.indexWhere((e) => e.id == entry.id);
+    unawaited(widget.app.audio.pause());
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => TvVideoPlayerScreen(

@@ -93,17 +93,51 @@ class BrowserController extends ChangeNotifier {
         tagsReadOnly: true,
       );
 
-  List<BrowserItem> get visibleItems => listBrowserItems(
-    list: entryList,
-    folder: currentFolder,
-    search: searchQuery,
-    searchWholeVault: searchWholeVault,
-    activeTags: activeTags,
-    sortKey: sortKey,
-    sortDir: sortDir,
-  );
+  (FfiEntryList, String, String, bool, SortKey, SortDir)? _itemsAreFor;
+  Set<String> _itemsAreForTags = const {};
+  List<BrowserItem> _items = const [];
 
-  FolderNode get folderTree => buildFolderTree(entryList);
+  /// What the current folder shows. Sorted again only when something it
+  /// depends on is different: the screen asks for it many times.
+  List<BrowserItem> get visibleItems {
+    final list = entryList;
+    final wanted = (
+      list,
+      currentFolder,
+      searchQuery,
+      searchWholeVault,
+      sortKey,
+      sortDir,
+    );
+    if (wanted != _itemsAreFor || !setEquals(activeTags, _itemsAreForTags)) {
+      _items = List.unmodifiable(
+        listBrowserItems(
+          list: list,
+          folder: currentFolder,
+          search: searchQuery,
+          searchWholeVault: searchWholeVault,
+          activeTags: activeTags,
+          sortKey: sortKey,
+          sortDir: sortDir,
+        ),
+      );
+      _itemsAreFor = wanted;
+      _itemsAreForTags = {...activeTags};
+    }
+    return _items;
+  }
+
+  FfiEntryList? _treeIsFor;
+  FolderNode _tree = FolderNode(path: '', name: 'Vault');
+
+  FolderNode get folderTree {
+    final list = entryList;
+    if (!identical(list, _treeIsFor)) {
+      _tree = buildFolderTree(list);
+      _treeIsFor = list;
+    }
+    return _tree;
+  }
 
   bool get hasSelection => selectedKeys.isNotEmpty;
   int get selectionCount => selectedKeys.length;
@@ -294,6 +328,12 @@ class BrowserController extends ChangeNotifier {
     lastUndo = null;
     toastUndoable = false;
     toast = null;
+    // They have the names of the files.
+    _items = const [];
+    _itemsAreFor = null;
+    _itemsAreForTags = const {};
+    _tree = FolderNode(path: '', name: 'Vault');
+    _treeIsFor = null;
     notifyListeners();
   }
 

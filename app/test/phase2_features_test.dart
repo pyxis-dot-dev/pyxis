@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -609,6 +611,83 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(backend.entries.map((e) => e.id), ['dup1']);
+      expect(
+        backend.duplicateScans,
+        1,
+        reason: 'the whole vault is not read again',
+      );
+      expect(find.text('Keep'), findsNothing);
+    });
+
+    test('a scan forgets files that are gone or have another size', () {
+      DuplicateEntry entry(String id) =>
+          DuplicateEntry(id: id, name: id, size: 5, kind: 'other', tags: const []);
+      final scan = DuplicateScanResult(
+        groups: [
+          DuplicateGroup(size: 5, entries: [entry('a'), entry('b'), entry('c')]),
+          DuplicateGroup(size: 5, entries: [entry('d'), entry('e')]),
+        ],
+        duplicateFiles: 3,
+        reclaimableBytes: 15,
+      );
+      final left = scan.stillIn({'a': 5, 'b': 5, 'c': 6, 'd': 5});
+      expect(left.groups.single.entries.map((e) => e.id), ['a', 'b']);
+      expect(left.duplicateFiles, 1);
+      expect(left.reclaimableBytes, 5);
+    });
+
+    testWidgets('the search for duplicates shows progress and can be cancelled', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final backend = FakePyxisBackend();
+      final app = PyxisAppController(backend);
+      await app.unlockWithPassword('correct-horse-battery');
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: ContainerScreen(app: app),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final answer = Completer<void>();
+      backend.duplicatesAnswer = answer.future;
+      backend.operationRunning = true;
+      await tester.ensureVisible(find.text('Scan for duplicates'));
+      await tester.tap(find.text('Scan for duplicates'));
+      await tester.pump();
+      app.progress = const ProgressState(
+        label: 'Comparing files…',
+        done: 1,
+        total: 4,
+        cancellable: true,
+      );
+      app.notifyListeners();
+      await tester.pump();
+      expect(find.text('Comparing files…'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      expect(backend.cancelCalls, 1);
+
+      backend.operationRunning = false;
+      answer.completeError(
+        const FfiError(
+          code: 'cancelled',
+          message: 'Cancelled.',
+          hint: '',
+          detail: '',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Scan for duplicates'), findsOneWidget);
+      expect(find.text('Cancelled.'), findsNothing);
+      expect(app.progress, isNull);
     });
   });
 }

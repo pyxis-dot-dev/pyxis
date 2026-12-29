@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/theme.dart';
@@ -116,6 +115,16 @@ class _VaultManagerState extends State<VaultManager> {
     await choice?.call();
   }
 
+  Future<void> _copyPath(FfiVaultItem vault) async {
+    final messenger = ScaffoldMessenger.of(context);
+    await _app.secureClipboard.copySensitive(vault.id);
+    messenger.showSnackBar(
+      const SnackBar(
+        content: Text('Path copied. The clipboard is cleared in 30 seconds.'),
+      ),
+    );
+  }
+
   Future<void> _rename(FfiVaultItem vault) async {
     final label = await askForVaultLabel(context, vault);
     if (label != null) await _app.setVaultLabel(vault.id, label);
@@ -155,7 +164,7 @@ class _VaultManagerState extends State<VaultManager> {
       (
         label: 'Copy path',
         icon: 'copy',
-        run: () => Clipboard.setData(ClipboardData(text: vault.id)),
+        run: () => _copyPath(vault),
       ),
     if (vault.kind != 'remote' && !vault.missing) ...[
       if (_canPick)
@@ -236,6 +245,7 @@ class _VaultManagerState extends State<VaultManager> {
     return [
       if (searching) ...[
         TextField(
+          enableIMEPersonalizedLearning: false,
           key: const Key('search-vaults'),
           controller: _search,
           decoration: const InputDecoration(
@@ -530,6 +540,9 @@ class _LockedListState extends State<_LockedList> {
             ],
             const SizedBox(height: 12),
             TextField(
+              enableIMEPersonalizedLearning: false,
+              enableSuggestions: false,
+              autocorrect: false,
               key: const Key('list-password'),
               controller: _password,
               focusNode: _focus,

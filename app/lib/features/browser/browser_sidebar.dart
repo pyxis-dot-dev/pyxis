@@ -194,6 +194,7 @@ class _TagCloudList extends StatelessWidget {
       builder: (ctx) => AlertDialog(
         title: const Text('Rename tag'),
         content: TextField(
+          enableIMEPersonalizedLearning: false,
           controller: ctrl,
           autofocus: true,
           decoration: const InputDecoration(labelText: 'New tag name'),

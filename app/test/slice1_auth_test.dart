@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -250,6 +251,33 @@ void main() {
     });
   });
 
+  test('a refresh that ends after Lock brings no names back', () async {
+    final backend = FakePyxisBackend();
+    final controller = PyxisAppController(backend);
+    await controller.pickExistingVault();
+    await controller.unlockWithPassword('correct-horse-battery');
+    expect(controller.entryList, isNotNull);
+
+    final answer = Completer<void>();
+    backend.listAnswer = answer.future;
+    final refresh = controller.refreshVault();
+    await controller.lockVault();
+    expect(controller.entryList, isNull);
+    answer.complete();
+    await refresh.then((_) {}, onError: (_) {});
+    expect(controller.entryList, isNull);
+    expect(controller.vaultInfo, isNull);
+
+    controller.dispose();
+    await backend.shutdown();
+  });
+
+  test('naturalCompare takes numbers of any length by their value', () {
+    final names = ['a10', 'a9', 'a${'9' * 40}', 'a1${'0' * 40}', 'a009', 'a']
+      ..sort(naturalCompare);
+    expect(names, ['a', 'a9', 'a009', 'a10', 'a${'9' * 40}', 'a1${'0' * 40}']);
+  });
+
   group('Slice 1 widget tests (Start, Unlock, CreateVault)', () {
     testWidgets('StartScreen shows desktop actions, remembered vault, and clears wrong password on UnlockScreen', (
       tester,
@@ -350,6 +378,47 @@ void main() {
       await tester.tap(createBtn);
       await tester.pumpAndSettle();
       expect(find.text('CREATED_OK'), findsOneWidget);
+      expect(backend.createdPages, (null, null), reason: 'the usual pages');
+    });
+
+    testWidgets('CreateVaultScreen offers smaller pages for many small files', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 1800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final backend = FakePyxisBackend();
+      final controller = PyxisAppController(backend);
+      addTearDown(() async {
+        controller.dispose();
+        await backend.shutdown();
+      });
+      await controller.pickFolderForNewOrExisting();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: CreateVaultScreen(controller: controller),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final small = find.byKey(const Key('create-small-files'));
+      final synced = find.byKey(const Key('create-synced'));
+      // Vaults for a synced folder have their own page size.
+      await tester.tap(synced);
+      await tester.pumpAndSettle();
+      expect(small, findsNothing);
+      await tester.tap(synced);
+      await tester.pumpAndSettle();
+      await tester.tap(small);
+      await tester.pumpAndSettle();
+
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(0), 'my-strong-passphrase');
+      await tester.enterText(fields.at(1), 'my-strong-passphrase');
+      await tester.tap(find.widgetWithText(FilledButton, 'Create vault'));
+      await tester.pumpAndSettle();
+      expect(backend.createdPages, (256 * 1024, 256));
     });
 
     testWidgets('Android StartScreen opens vault from folder via pickVault and creates vault in external folder', (

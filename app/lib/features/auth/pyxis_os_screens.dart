@@ -198,6 +198,7 @@ class _PyxisOsSticksPanelState extends State<PyxisOsSticksPanel> {
       builder: (ctx) => AlertDialog(
         title: const Text('New vault on this stick'),
         content: TextField(
+          enableIMEPersonalizedLearning: false,
           controller: nameCtrl,
           autofocus: true,
           decoration: const InputDecoration(
@@ -617,6 +618,7 @@ Future<void> showSavePhraseDialog(
             ),
             const SizedBox(height: 12),
             TextField(
+              enableIMEPersonalizedLearning: false,
               controller: ctrl,
               autofocus: true,
               maxLength: 128,

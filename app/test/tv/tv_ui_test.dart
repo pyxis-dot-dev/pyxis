@@ -1923,6 +1923,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(app.settings.autoLockMinutes, 5);
 
+      // Lock also while something plays: only this changes.
+      final keeps = app.settings.playbackKeepsUnlocked;
+      final other = find.byKey(ValueKey('tv_playback_lock_${!keeps}'));
+      await tester.ensureVisible(other);
+      await tester.pumpAndSettle();
+      await tester.tap(other);
+      await tester.pumpAndSettle();
+      expect(app.settings.playbackKeepsUnlocked, !keeps);
+      expect(app.settings.autoLockMinutes, 5);
+
       // Change dark surface & accent preset.
       await _scrollTo(tester, 'AMOLED Pure Black');
       await tester.tap(find.text('AMOLED Pure Black'));

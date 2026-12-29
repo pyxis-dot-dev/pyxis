@@ -103,6 +103,7 @@ class NewVaultPlaceFields extends StatelessWidget {
     return Column(
       children: [
         TextField(
+          enableIMEPersonalizedLearning: false,
           controller: name,
           decoration: InputDecoration(labelText: nameLabel, hintText: nameHint),
         ),
@@ -370,6 +371,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
                   : (v) => setState(() => _place = v),
             ),
           TextField(
+            enableIMEPersonalizedLearning: false,
             key: const Key('convert-password'),
             controller: _password,
             obscureText: true,

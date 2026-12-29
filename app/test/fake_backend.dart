@@ -719,6 +719,9 @@ class FakePyxisBackend implements PyxisBackend {
   Future<FfiMoveResult?> moveVault(String id) async =>
       const FfiMoveResult(path: '/sdcard/Pyxis/Photos', place: 'Device storage', oldLeft: false);
 
+  /// The page size and count [createVault] was asked for last.
+  (int?, int?)? createdPages;
+
   @override
   Future<void> createVault({
     required String password,
@@ -743,6 +746,7 @@ class FakePyxisBackend implements PyxisBackend {
       );
     }
     this.password = password;
+    createdPages = (pageSize, pageCount);
     if (pendingKeyfile != null) {
       requiresKeyfile = true;
       activeKeyfile = pendingKeyfile;
@@ -941,8 +945,12 @@ class FakePyxisBackend implements PyxisBackend {
     ),
   );
 
+  /// [listEntries] is not done before this is.
+  Future<void>? listAnswer;
+
   @override
   Future<FfiEntryList> listEntries() async {
+    await listAnswer;
     final tagCounts = <String, int>{};
     for (final e in entries) {
       for (final t in e.tags) {
@@ -1901,11 +1909,15 @@ class FakePyxisBackend implements PyxisBackend {
     return fakeTextFiles[entryId] ?? '';
   }
 
+  /// Saving a note never ends (a stick that does not answer).
+  bool textWritesHang = false;
+
   @override
   Future<FfiEntryInfo> saveTextFile({
     required String entryId,
     required String content,
   }) async {
+    if (textWritesHang) await Completer<void>().future;
     if (!unlocked) {
       throw const FfiError(
         code: 'vault-locked',
@@ -1942,6 +1954,7 @@ class FakePyxisBackend implements PyxisBackend {
     required String fileName,
     required String content,
   }) async {
+    if (textWritesHang) await Completer<void>().future;
     if (!unlocked) {
       throw const FfiError(
         code: 'vault-locked',
@@ -2067,8 +2080,16 @@ class FakePyxisBackend implements PyxisBackend {
     );
   }
 
+  /// How often the whole vault was searched for duplicates.
+  int duplicateScans = 0;
+
+  /// [findDuplicates] is not done before this is, and fails with it.
+  Future<void>? duplicatesAnswer;
+
   @override
   Future<DuplicateScanResult> findDuplicates() async {
+    duplicateScans++;
+    await duplicatesAnswer;
     if (!unlocked) {
       throw const FfiError(
         code: 'vault-locked',

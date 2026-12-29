@@ -322,6 +322,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _error = null;
       _message = null;
     });
+    final release = widget.app.autoLock.beginHold();
     try {
       await widget.app.backend.changePassword(
         currentPassword: cur,
@@ -357,6 +358,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } catch (e) {
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
+      release();
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -383,6 +385,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             Text(rekeySizeHint(_vaultSize).text),
             const SizedBox(height: 12),
             TextField(
+              enableIMEPersonalizedLearning: false,
+              enableSuggestions: false,
+              autocorrect: false,
               controller: ctrl,
               obscureText: true,
               autofocus: true,
@@ -413,6 +418,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _error = null;
       _message = null;
     });
+    final release = widget.app.autoLock.beginHold();
     try {
       final res = await widget.app.backend.rekeyVault(pass);
       await widget.app.refreshVault();
@@ -423,6 +429,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await widget.app.refreshVault();
       if (mounted) setState(() => _error = PyxisUiError.from(e));
     } finally {
+      release();
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -868,6 +875,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         onChanged: (v) => setState(() => _quickAutoPrompt = v),
                       ),
                       TextField(
+                        enableIMEPersonalizedLearning: false,
+                        enableSuggestions: false,
+                        autocorrect: false,
                         controller: _quickPassCtrl,
                         obscureText: true,
                         decoration: const InputDecoration(
@@ -906,18 +916,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     const SizedBox(height: 10),
                     TextField(
+                      enableIMEPersonalizedLearning: false,
+                      enableSuggestions: false,
+                      autocorrect: false,
                       controller: _curPassCtrl,
                       obscureText: true,
                       decoration: const InputDecoration(labelText: 'Current password'),
                     ),
                     const SizedBox(height: 10),
                     TextField(
+                      enableIMEPersonalizedLearning: false,
+                      enableSuggestions: false,
+                      autocorrect: false,
                       controller: _newPassCtrl,
                       obscureText: true,
                       decoration: const InputDecoration(labelText: 'New password'),
                     ),
                     const SizedBox(height: 10),
                     TextField(
+                      enableIMEPersonalizedLearning: false,
+                      enableSuggestions: false,
+                      autocorrect: false,
                       controller: _confirmPassCtrl,
                       obscureText: true,
                       decoration: const InputDecoration(labelText: 'Confirm new password'),
@@ -1231,6 +1250,9 @@ class _PasswordPromptDialogState extends State<_PasswordPromptDialog> {
           Text(widget.message),
           const SizedBox(height: 12),
           TextField(
+            enableIMEPersonalizedLearning: false,
+            enableSuggestions: false,
+            autocorrect: false,
             controller: _ctrl,
             obscureText: true,
             autofocus: true,

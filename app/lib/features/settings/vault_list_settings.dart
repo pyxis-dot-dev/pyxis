@@ -230,6 +230,9 @@ class _ListPasswordDialogState extends State<_ListPasswordDialog> {
   }) => Padding(
     padding: const EdgeInsets.only(top: 12),
     child: TextField(
+      enableIMEPersonalizedLearning: false,
+      enableSuggestions: false,
+      autocorrect: false,
       controller: text,
       obscureText: true,
       autofocus: first,

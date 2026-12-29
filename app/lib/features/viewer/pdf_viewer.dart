@@ -169,6 +169,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   bool _searchVisible = false;
   bool _searchExecuted = false;
   bool _searching = false;
+  int _searchGen = 0;
   bool _popped = false;
   List<FfiPdfSearchHit> _searchHits = const [];
   String? _searchError;
@@ -406,8 +407,10 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   }
 
   void _closeSearch() {
+    _searchGen++;
     setState(() {
       _searchVisible = false;
+      _searching = false;
       _searchExecuted = false;
       _searchHits = const [];
       _searchError = null;
@@ -419,8 +422,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     final tok = _doc?.docToken;
     final query = _searchCtrl.text.trim();
     if (tok == null) return;
+    // Rust stops the search before this one, which then ends with an error.
+    final gen = ++_searchGen;
     if (query.isEmpty) {
       setState(() {
+        _searching = false;
         _searchExecuted = false;
         _searchHits = const [];
         _searchError = null;
@@ -437,7 +443,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         docToken: tok,
         query: query,
       );
-      if (!mounted || _doc?.docToken != tok) return;
+      if (!mounted || _doc?.docToken != tok || gen != _searchGen) return;
       setState(() {
         _searching = false;
         _searchExecuted = true;
@@ -447,7 +453,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         _goToPage(hits.first.pageIndex);
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || gen != _searchGen) return;
       setState(() {
         _searching = false;
         _searchExecuted = true;
@@ -690,6 +696,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             children: [
               Expanded(
                 child: TextField(
+                  enableIMEPersonalizedLearning: false,
                   controller: _searchCtrl,
                   focusNode: _searchFocus,
                   autofocus: true,
@@ -919,6 +926,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                 ),
                 const SizedBox(height: 14),
                 TextField(
+                  enableIMEPersonalizedLearning: false,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   controller: _passCtrl,
                   autofocus: true,
                   enabled: !_passwordSubmitting,
@@ -1086,6 +1096,7 @@ class _JumpToPageDialogState extends State<_JumpToPageDialog> {
     return AlertDialog(
       title: const Text('Go to page'),
       content: TextField(
+        enableIMEPersonalizedLearning: false,
         controller: _ctrl,
         autofocus: true,
         keyboardType: TextInputType.number,

@@ -6,6 +6,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:pyxis/bridge/api.dart';
 import 'package:pyxis/media/libmpv_library.dart';
 import 'package:pyxis/media/media_problem.dart';
+import 'package:pyxis/media/video_controller.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
@@ -298,7 +299,7 @@ class PyxisAudioController extends ChangeNotifier {
     if (baseUrl == null || baseUrl.isEmpty) {
       return null;
     }
-    return '$baseUrl/$entryId';
+    return PyxisVideoController.buildFallbackVideoUri(baseUrl, entryId);
   }
 
   /// Replaces what libmpv said by the reason Rust noted, if there is one.

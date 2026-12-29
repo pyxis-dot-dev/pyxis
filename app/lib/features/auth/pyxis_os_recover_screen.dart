@@ -776,6 +776,7 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
         ],
         const SizedBox(height: 16),
         TextField(
+          enableIMEPersonalizedLearning: false,
           key: const Key('recover-folder-field'),
           controller: _nameCtrl,
           focusNode: _nameFocus,
@@ -801,6 +802,9 @@ class _PyxisOsRecoverScreenState extends State<PyxisOsRecoverScreen> {
         ),
         const SizedBox(height: 12),
         TextField(
+          enableIMEPersonalizedLearning: false,
+          enableSuggestions: false,
+          autocorrect: false,
           key: const Key('recover-password-field'),
           controller: _passwordCtrl,
           focusNode: _passwordFocus,

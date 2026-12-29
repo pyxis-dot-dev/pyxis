@@ -267,6 +267,9 @@ class _UnlockScreenState extends State<UnlockScreen> {
                   ],
                 ],
                 TextField(
+                  enableIMEPersonalizedLearning: false,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   controller: _passwordCtrl,
                   focusNode: _passwordFocus,
                   autofocus: qs == null || !qs.allowed,
@@ -484,6 +487,14 @@ class KdfStrengthPicker extends StatelessWidget {
   }
 }
 
+/// Pages for many small files. Every file and every preview takes up at least
+/// one page, so 1 MiB pages make a vault of notes and icons many times larger
+/// than what is in it.
+const int kSmallPageBytes = 256 * 1024;
+
+/// As much room at the start (64 MiB) as a vault with the usual 1 MiB pages.
+const int kSmallPageCount = 256;
+
 /// Create new vault screen: passphrase + confirmation, cipher choice, Argon2
 /// strength picker with live benchmarks, and initial container size.
 class CreateVaultScreen extends StatefulWidget {
@@ -504,6 +515,7 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
   bool _synced = false;
   bool _hideUsed = true;
   bool _large = false;
+  bool _smallFiles = false;
   String? _localError;
 
   @override
@@ -539,6 +551,8 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
       password: pass,
       algorithm: _algorithm,
       strength: _strength,
+      pageSize: _smallFiles ? kSmallPageBytes : null,
+      pageCount: _smallFiles ? kSmallPageCount : null,
       synced: _synced,
       hideUsed: _hideUsed,
       large: _large,
@@ -586,6 +600,9 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                   const SizedBox(height: 16),
                 ],
                 TextField(
+                  enableIMEPersonalizedLearning: false,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   controller: _passwordCtrl,
                   autofocus: true,
                   obscureText: _obscure,
@@ -601,6 +618,9 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                 ),
                 const SizedBox(height: 12),
                 TextField(
+                  enableIMEPersonalizedLearning: false,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   controller: _confirmCtrl,
                   obscureText: _obscure,
                   enabled: !c.busy,
@@ -642,6 +662,25 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                   enabled: !c.busy,
                   onChanged: (v) => setState(() => _strength = v),
                 ),
+                if (!_synced) ...[
+                  const SizedBox(height: 8),
+                  CheckboxListTile(
+                    key: const Key('create-small-files'),
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: _smallFiles,
+                    onChanged: c.busy
+                        ? null
+                        : (v) => setState(() => _smallFiles = v ?? false),
+                    title: const Text('For many small files'),
+                    subtitle: const Text(
+                      'A small file and its preview take up 256 KiB each instead '
+                      'of 1 MiB. The vault can grow to 256 GiB instead of 1 TiB. '
+                      'You can\'t change this later.',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ],
                 // pyxisOS can't open these vaults yet.
                 if (!isPyxisOs) ...[
                   const SizedBox(height: 8),

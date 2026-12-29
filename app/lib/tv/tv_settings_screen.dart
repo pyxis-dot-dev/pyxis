@@ -28,13 +28,13 @@ class TvSettingsScreen extends StatelessWidget {
   final TvSourcesController sources;
   final VoidCallback onBack;
 
-  Future<void> _setAutoLockMinutes(int minutes) async {
+  Future<void> _setAutoLock({int? minutes, bool? whilePlaying}) async {
     final s = app.settings;
     await app.saveSettings(
       FfiSettingsInput(
-        autoLockMinutes: minutes,
+        autoLockMinutes: minutes ?? s.autoLockMinutes,
         lockWhenHidden: s.lockWhenHidden,
-        playbackKeepsUnlocked: s.playbackKeepsUnlocked,
+        playbackKeepsUnlocked: whilePlaying ?? s.playbackKeepsUnlocked,
         rememberLastVault: s.rememberLastVault,
         wipeAfterImport: s.wipeAfterImport,
         containerGrow: s.containerGrow,
@@ -180,19 +180,57 @@ class TvSettingsScreen extends StatelessWidget {
                       _SectionCard(
                         title: 'Auto-Lock Idle Timeout',
                         subtitle:
-                            'Locks the vault automatically when idle. Active video or slideshow playback keeps the vault unlocked.',
-                        child: Wrap(
-                          spacing: 10,
-                          runSpacing: 10,
+                            'Locks the vault when nobody has pressed a button for this long.',
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            for (final mins in _kTvAutoLockMinutes)
-                              TvActionButton(
-                                label: '$mins min',
-                                compact: true,
-                                selected: app.settings.autoLockMinutes == mins,
-                                onPressed: () =>
-                                    unawaited(_setAutoLockMinutes(mins)),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 10,
+                              children: [
+                                for (final mins in _kTvAutoLockMinutes)
+                                  TvActionButton(
+                                    label: '$mins min',
+                                    compact: true,
+                                    selected:
+                                        app.settings.autoLockMinutes == mins,
+                                    onPressed: () => unawaited(
+                                      _setAutoLock(minutes: mins),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 14),
+                            Text(
+                              'While a video, music or a slideshow is playing',
+                              style: TextStyle(
+                                color: p.text,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
                               ),
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 10,
+                              children: [
+                                for (final (label, keeps) in const [
+                                  ('Lock anyway', false),
+                                  ('Stay unlocked', true),
+                                ])
+                                  TvActionButton(
+                                    key: ValueKey('tv_playback_lock_$keeps'),
+                                    label: label,
+                                    compact: true,
+                                    selected:
+                                        app.settings.playbackKeepsUnlocked ==
+                                        keeps,
+                                    onPressed: () => unawaited(
+                                      _setAutoLock(whilePlaying: keeps),
+                                    ),
+                                  ),
+                              ],
+                            ),
                           ],
                         ),
                       ),

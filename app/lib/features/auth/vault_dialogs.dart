@@ -170,6 +170,7 @@ class _TextDialogState extends State<_TextDialog> {
             Text(widget.text),
             const SizedBox(height: 12),
             TextField(
+              enableIMEPersonalizedLearning: false,
               controller: _text,
               autofocus: true,
               maxLength: widget.maxLength,
@@ -242,6 +243,7 @@ class _NewMobileVaultDialogState extends State<_NewMobileVaultDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           TextField(
+            enableIMEPersonalizedLearning: false,
             controller: _nameCtrl,
             autofocus: true,
             decoration: const InputDecoration(
