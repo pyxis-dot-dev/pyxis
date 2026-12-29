@@ -121,8 +121,10 @@ ReadWritePaths=/run/pyxis/scratch /run/pyxis/vaults
 # A /dev/shm of its own: shared memory can hold drawn frames and decrypted
 # bytes, so no other service sees it, and it is gone when the UI stops.
 # PrivateIPC= does the same for SysV shared memory and message queues.
+# One `%` only: systemd passes these options on as they are, and with `%%` the
+# kernel refuses the mount, so the UI never starts.
 PrivateIPC=yes
-TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,noexec,size=50%%
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,noexec,size=50%
 
 # H6: nothing is executable except cage, the app and shared libraries
 # (/usr/lib also holds the dynamic loader, Mesa drivers and glycin's image
