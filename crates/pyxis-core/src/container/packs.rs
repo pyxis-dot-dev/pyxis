@@ -655,22 +655,51 @@ fn list_files(folder: &Path, ending: &str) -> io::Result<Vec<([u8; 16], u64)>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut found = Vec::new();
+    let mut items = Vec::new();
     for item in listing {
         let item = item?;
-        let name = item.file_name();
-        let Some(id) = name.to_str().and_then(|name| id_of(name, ending)) else {
-            continue;
-        };
-        match item.metadata() {
-            Ok(meta) if meta.file_type().is_file() => found.push((id, meta.len())),
-            Ok(_) => {}
-            // A sync app may have removed it since.
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if let Some(id) = (item.file_name().to_str()).and_then(|name| id_of(name, ending)) {
+            items.push((id, item));
         }
     }
-    Ok(found)
+    let found = side_by_side(&items, |(id, item)| match item.metadata() {
+        Ok(meta) => Ok(meta.file_type().is_file().then_some((*id, meta.len()))),
+        // A sync app may have removed it since.
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    });
+    found.into_iter().filter_map(Result::transpose).collect()
+}
+
+/// `f` of each of them, in the same order. A vault can have thousands of files,
+/// and the folder can be on a server, where each one takes a round trip. So
+/// they are not looked at one after the other.
+fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const THREADS: usize = 16;
+    let f = &f;
+    let share = items.len().div_ceil(THREADS).max(8);
+    std::thread::scope(|scope| {
+        let mut shares = items.chunks(share);
+        let first = shares.next().unwrap_or_default();
+        let others: Vec<_> = shares
+            .map(|share| {
+                let thread = std::thread::Builder::new().name("pyxis-files".into());
+                let started =
+                    thread.spawn_scoped(scope, move || share.iter().map(f).collect::<Vec<R>>());
+                (share, started)
+            })
+            .collect();
+        let mut done: Vec<R> = first.iter().map(f).collect();
+        for (share, started) in others {
+            match started.map(|thread| thread.join()) {
+                Ok(Ok(results)) => done.extend(results),
+                Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                // There can be no more threads.
+                Err(_) => done.extend(share.iter().map(f)),
+            }
+        }
+        done
+    })
 }
 
 /// The page counts a pack may have.

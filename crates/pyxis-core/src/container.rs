@@ -626,6 +626,33 @@ impl Disk {
 const NO_SINGLE_FILE: ContainerError =
     ContainerError::InvalidInput("internal: a pack vault has no vault.pxc");
 
+/// Somebody who waits until a vault is open.
+#[derive(Clone, Copy)]
+pub struct Opening<'a> {
+    /// Gets how many of the vault's saves were read, and how many there are.
+    pub progress: &'a (dyn Fn(u64, u64) + Sync),
+    /// Then it ends with [`ContainerError::Cancelled`].
+    pub should_stop: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl Default for Opening<'_> {
+    fn default() -> Self {
+        Opening {
+            progress: &|_, _| {},
+            should_stop: &|| false,
+        }
+    }
+}
+
+impl Opening<'_> {
+    fn check(&self) -> Result<(), ContainerError> {
+        if (self.should_stop)() {
+            return Err(ContainerError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
 /// An unlocked container. The caller must keep the `VaultLock` they opened
 /// it with for as long as they write (and until they drop this).
 pub struct Container {
@@ -2481,13 +2508,20 @@ impl Container {
     /// Opens an existing container vault. `lock` must be the exclusive lock
     /// for `dir` (from `store::open_exclusive`).
     pub fn open(dir: &Path, key: VaultKey, lock: &VaultLock) -> Result<Container, ContainerError> {
-        Container::open_at(
-            dir,
-            &dir.join(HEADER_FILE),
-            &dir.join(CONTAINER_FILE),
-            key,
-            lock,
-        )
+        Container::open_watched(dir, key, lock, &Opening::default())
+    }
+
+    /// [`open`](Self::open) for somebody who waits. A pack vault has a small
+    /// file for every save of the last month, which takes long if its folder is
+    /// on a server.
+    pub fn open_watched(
+        dir: &Path,
+        key: VaultKey,
+        lock: &VaultLock,
+        opening: &Opening<'_>,
+    ) -> Result<Container, ContainerError> {
+        let (header, container) = (dir.join(HEADER_FILE), dir.join(CONTAINER_FILE));
+        Container::open_paths(dir, &header, &container, key, lock, opening)
     }
 
     /// Opens a pack vault for viewing whose packs are in `source`. `dir` has
@@ -2507,7 +2541,7 @@ impl Container {
                 "only a vault for a synced folder can be opened from somewhere else",
             ));
         }
-        Container::open_packs(dir, params, key, Some(source), true)
+        Container::open_packs(dir, params, key, Some(source), true, &Opening::default())
     }
 
     /// Opens an existing vault (either single-file `vault.pxc` or pack layout)
@@ -2518,7 +2552,7 @@ impl Container {
         let container_path = dir.join(CONTAINER_FILE);
         let params = read_checked_header(&header_path, &key)?.container().clone();
         if params.layout != Layout::SingleFile {
-            return Container::open_packs(dir, params, key, None, true);
+            return Container::open_packs(dir, params, key, None, true, &Opening::default());
         }
         Container::open_single_file(dir, &container_path, params, key, true)
     }
@@ -2538,10 +2572,22 @@ impl Container {
         key: VaultKey,
         lock: &VaultLock,
     ) -> Result<Container, ContainerError> {
+        let opening = Opening::default();
+        Container::open_paths(dir, header_path, container_path, key, lock, &opening)
+    }
+
+    fn open_paths(
+        dir: &Path,
+        header_path: &Path,
+        container_path: &Path,
+        key: VaultKey,
+        lock: &VaultLock,
+        opening: &Opening<'_>,
+    ) -> Result<Container, ContainerError> {
         check_lock(lock, dir)?;
         let params = read_checked_header(header_path, &key)?.container().clone();
         if params.layout != Layout::SingleFile {
-            return Container::open_packs(dir, params, key, None, false);
+            return Container::open_packs(dir, params, key, None, false, opening);
         }
         Container::open_single_file(dir, container_path, params, key, false)
     }

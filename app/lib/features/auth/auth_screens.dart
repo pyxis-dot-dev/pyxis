@@ -368,7 +368,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
                   const SizedBox(height: 14),
                   PyxisErrorBanner(error: c.error!, onDismiss: c.clearError),
                 ],
-                if (isRemote && c.busy) ...[
+                if (c.busy && (isRemote || c.progress != null)) ...[
                   const SizedBox(height: 14),
                   RemoteWait(app: c),
                 ],

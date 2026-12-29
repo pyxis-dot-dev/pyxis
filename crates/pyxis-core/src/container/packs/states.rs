@@ -12,15 +12,15 @@
 
 use super::{
     MAX_PACK_PAGES, PackId, PackSource, Packs, ROOT_ENDING, ROOT_LEN, ROOTS_DIR, RootId, file_name,
-    list_files, table,
+    list_files, side_by_side, table,
 };
 use crate::container::merge::take_in;
 use crate::container::read::PageSource;
 use crate::container::stamps::{Dot, SeenWriter};
 use crate::container::{
     Container, ContainerError, Disk, IndexReader, KIND_ROOT, LogicalIndex, MAX_INDEX_BYTES,
-    PackState, PageRef, decode_index, index_room, open_page, pages_for_bytes, payload_size,
-    read_at, seal_page,
+    Opening, PackState, PageRef, decode_index, index_room, open_page, pages_for_bytes,
+    payload_size, read_at, seal_page,
 };
 use crate::vault::{ContainerParams, EntryId, VaultKey};
 use std::collections::{HashMap, HashSet};
@@ -28,6 +28,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const ROOT_MAGIC: &[u8; 4] = b"PXRT";
 const ROOT_VERSION: u8 = 1;
@@ -225,6 +226,7 @@ pub(crate) fn read_states(
     disk: &Disk,
     key: &VaultKey,
     params: &ContainerParams,
+    opening: &Opening<'_>,
 ) -> Result<States, ContainerError> {
     let packs = disk.packs()?;
     let mut states = States {
@@ -233,12 +235,9 @@ pub(crate) fn read_states(
         unread: Vec::new(),
     };
     let mut roots = Vec::new();
-    for (id, len) in list_files(&packs.dir.join(ROOTS_DIR), ROOT_ENDING)? {
-        let root = if len == u64::from(ROOT_LEN) {
-            packs.read_root(id, key, params)
-        } else {
-            Err(ContainerError::NotHere)
-        };
+    let files = list_files(&packs.dir.join(ROOTS_DIR), ROOT_ENDING)?;
+    let read = packs.read_roots(&files, key, params, opening)?;
+    for ((id, _), root) in files.into_iter().zip(read) {
         match root {
             Ok(root) => roots.push(root),
             Err(e @ ContainerError::UnsupportedFormat(_)) => return Err(e),
@@ -249,6 +248,7 @@ pub(crate) fn read_states(
     // A state mostly has a greater generation than those it replaced.
     roots.sort_by_key(|root| std::cmp::Reverse(root.rank()));
     for root in roots {
+        opening.check()?;
         let is_replaced = (states.current.iter())
             .any(|newer: &State| root.is_replaced_by(&newer.index.stamps.writers));
         if is_replaced {
@@ -288,6 +288,30 @@ pub(crate) fn read_states(
 }
 
 impl Packs {
+    /// Reads these roots: (id, length of the file). There is one for every save
+    /// of the last month. On a server, each of them takes several round trips.
+    fn read_roots(
+        &self,
+        files: &[(RootId, u64)],
+        key: &VaultKey,
+        params: &ContainerParams,
+        opening: &Opening<'_>,
+    ) -> Result<Vec<Result<Root, ContainerError>>, ContainerError> {
+        let done = AtomicU64::new(0);
+        let roots = side_by_side(files, |(id, len)| {
+            opening.check()?;
+            let root = if *len == u64::from(ROOT_LEN) {
+                self.read_root(*id, key, params)
+            } else {
+                Err(ContainerError::NotHere)
+            };
+            let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+            (opening.progress)(done, files.len() as u64);
+            Ok(root)
+        });
+        roots.into_iter().collect()
+    }
+
     fn read_root(
         &self,
         id: RootId,
@@ -361,6 +385,7 @@ impl Container {
         key: VaultKey,
         source: Option<Arc<dyn PackSource>>,
         read_only: bool,
+        opening: &Opening<'_>,
     ) -> Result<Container, ContainerError> {
         let mut disk = Disk::Packs(Packs::new(dir));
         let is_view_only = read_only || source.is_some();
@@ -370,7 +395,7 @@ impl Container {
         if read_only {
             disk.packs_mut()?.set_read_only();
         }
-        let mut states = read_states(&disk, &key, &params)?;
+        let mut states = read_states(&disk, &key, &params, opening)?;
         if states.current.is_empty() {
             return Err(ContainerError::NotSynced);
         }
@@ -422,7 +447,7 @@ impl Container {
         if packs.unread.is_empty() && here.iter().all(|(id, _)| known.contains(id)) {
             return Ok(());
         }
-        let mut states = read_states(&self.disk, &self.key, &self.params)?;
+        let mut states = read_states(&self.disk, &self.key, &self.params, &Opening::default())?;
         let writers = &self.index.stamps.writers;
         let packs = self.disk.packs_mut()?;
         (states.current)

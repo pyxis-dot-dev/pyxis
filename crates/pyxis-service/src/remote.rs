@@ -65,6 +65,9 @@ const MAX_PREVIEW_SOURCE: u64 = 1 << 20;
 /// How long previews wait until they are saved, so that one save has many.
 /// Reading has to wait for a save, which takes longer in another app.
 const PREVIEWS_WAIT: Duration = Duration::from_millis(200);
+/// For a synced folder, which may be on a server. Every save adds files there,
+/// nothing can be read meanwhile, and each makes the next unlock slower.
+const SYNCED_PREVIEWS_WAIT: Duration = Duration::from_secs(2);
 const REMOTE_PREVIEWS_WAIT: Duration = Duration::from_secs(5);
 
 const LOOK_LABEL: &str = "Checking what is new in the vault…";
@@ -322,6 +325,7 @@ impl Session {
 
     pub(crate) fn previews_wait(&self) -> Duration {
         match self.remote {
+            None if self.is_synced() => SYNCED_PREVIEWS_WAIT,
             None => PREVIEWS_WAIT,
             Some(_) => REMOTE_PREVIEWS_WAIT,
         }

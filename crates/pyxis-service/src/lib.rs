@@ -1217,8 +1217,18 @@ impl AppService {
                 ..Session::new(dir, key, lock, container)
             });
         }
-        let mut container = Container::open(&dir, key.duplicate(), &lock).map_err(AppError::of)?;
-        let both_kept = synced::catch_up(&mut container, &lock)?;
+        // One for a synced folder may be on a server, and take long.
+        let is_synced = store::read_header(&dir).is_ok_and(|header| synced::is_synced(&header));
+        let operation = is_synced.then(|| self.begin_operation()).transpose()?;
+        let cancel = operation.as_ref().map(operation::Operation::cancel_flag);
+        let should_stop = || (cancel.as_ref()).is_some_and(|cancel| cancel.load(Ordering::SeqCst));
+        let events = &*self.providers.events;
+        let (container, both_kept) = synced::with_opening(events, &should_stop, |opening| {
+            let mut container = Container::open_watched(&dir, key.duplicate(), &lock, opening)
+                .map_err(AppError::of)?;
+            let both_kept = synced::catch_up(&mut container, &lock, &should_stop)?;
+            Ok::<_, AppError>((container, both_kept))
+        })?;
         Ok(Session {
             both_kept: Mutex::new(both_kept),
             ..Session::new(dir, key, lock, container)
