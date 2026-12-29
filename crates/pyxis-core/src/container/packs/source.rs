@@ -2,7 +2,8 @@
 //! somewhere else, such as a server.
 //!
 //! The vault folder then has only `vault.pxh` and the roots. Such a vault can
-//! be read and not changed: a [`PackSource`] has nothing to write with.
+//! be read and not changed: a [`PackSource`] has nothing to write with. For
+//! that, there is [`PackPlace`](super::PackPlace).
 
 use super::{PageRef, file_name};
 use crate::container::ContainerError;

@@ -8,6 +8,11 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/progress_panel.dart';
 
+/// How a vault in another app that can only be viewed can be changed.
+const kRemoteNeedsPermission =
+    'Pyxis is only allowed to read this vault. To add or change files, lock it '
+    'and choose its folder again with "Open vault on a server…".';
+
 /// Says what is needed for a vault in another app. Whether to choose one now.
 Future<bool> askForRemoteVault(BuildContext context) async {
   final chosen = await showDialog<bool>(
@@ -16,15 +21,16 @@ Future<bool> askForRemoteVault(BuildContext context) async {
       title: const Text('Open a vault on a server'),
       content: const SingleChildScrollView(
         child: Text(
-          'Pyxis itself never goes online. It reads the vault through another '
-          'app that connects to your server and shows its folders in '
-          'Android\'s file picker, such as SFTP-SAF from F-Droid.\n\n'
+          'Pyxis itself never goes online. It reads and changes the vault '
+          'through another app that connects to your server and shows its '
+          'folders in Android\'s file picker, such as SFTP-SAF from F-Droid.'
+          '\n\n'
           '1. Set up your server in that app.\n'
           '2. Choose the vault\'s folder there: the one with vault.pxh in it. '
           'The menu at the top left of the file picker lists your server.\n\n'
-          'Only vaults made "For a synced folder" work. You can look at '
-          'everything, but not change it. Only what you open is downloaded, '
-          'and it stays encrypted on this phone.',
+          'Only vaults made "For a synced folder" work. Only what you open is '
+          'downloaded, and it stays encrypted on this phone. What you add or '
+          'change is uploaded at once, if that app lets Pyxis change files.',
         ),
       ),
       actions: [
@@ -128,6 +134,7 @@ class _RemoteVaultCardState extends State<RemoteVaultCard> {
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
     final cached = _details?.cachedBytes.toInt();
+    final readOnly = widget.app.vaultInfo?.readOnly ?? false;
     return Card(
       key: const Key('remote-vault-card'),
       child: Padding(
@@ -141,11 +148,27 @@ class _RemoteVaultCardState extends State<RemoteVaultCard> {
             ),
             const SizedBox(height: 6),
             Text(
-              'Pyxis reads this vault through another app, and downloads only '
-              'what you open. To add or change files, or to check the vault, '
-              'open it on a computer.',
+              readOnly
+                  ? 'Pyxis reads this vault through another app, and downloads '
+                        'only what you open. To change its password, or to '
+                        'check it, open it on a computer.'
+                  : 'Pyxis reads and changes this vault through another app. '
+                        'It downloads only what you open, and uploads what you '
+                        'add or change at once: stay in Pyxis until that is '
+                        'done. To change its password, to check it or to clean '
+                        'it up, open it on a computer.',
               style: TextStyle(color: p.muted, fontSize: 13),
             ),
+            if (readOnly && _details != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                _details!.needsPermission
+                    ? kRemoteNeedsPermission
+                    : 'That app does not let Pyxis change files in this '
+                          'vault\'s folder, so you can only look at them.',
+                style: const TextStyle(fontSize: 13),
+              ),
+            ],
             if (_error != null) ...[
               const SizedBox(height: 12),
               PyxisErrorBanner(error: _error!),

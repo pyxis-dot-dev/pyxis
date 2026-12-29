@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 mod clean;
+mod place;
 mod save;
 mod source;
 mod states;
@@ -45,6 +46,7 @@ pub(crate) mod tests;
 mod tidy;
 
 pub use clean::{CleanupPlan, Expired};
+pub use place::{PackPlace, root_name};
 pub(super) use save::{MAX_PAGES_TO_FILL, too_large};
 pub use source::{Ahead, PackPage, PackSource, SourceError, is_root_name, pack_id, pack_name};
 pub use states::{OtherState, SyncState};
@@ -84,8 +86,10 @@ pub(crate) struct Packs {
     /// The vault folder.
     dir: PathBuf,
     /// Where the packs are, if they are not in that folder. The vault can't be
-    /// changed then.
+    /// changed then, unless `place` says how.
     source: Option<Arc<dyn PackSource>>,
+    /// The same, if new files can be written there.
+    place: Option<Arc<dyn PackPlace>>,
     /// Opened strictly read-only (e.g. a USB drive on Android TV; no lock, zero writes).
     read_only: bool,
     /// Where new packs go, if not to that folder.
@@ -151,6 +155,7 @@ impl Packs {
         Box::new(Packs {
             dir: dir.to_path_buf(),
             source: None,
+            place: None,
             read_only: false,
             target: None,
             handles: Mutex::new(Vec::new()),
@@ -394,14 +399,16 @@ impl Packs {
     fn write_pack(&mut self, id: PackId, pages: u32, bytes: Vec<u8>) -> Result<(), ContainerError> {
         // Listed first: if writing fails half way, what is there is removed.
         self.draft.written.push((id, pages));
-        match &self.target {
-            Some(target) => target.write(id, bytes),
-            None => self.write_new(PACKS_DIR, &file_name(&id, PACK_ENDING), &bytes),
+        self.check_writable()?;
+        match (&self.target, &self.place) {
+            (Some(target), _) => target.write(id, bytes),
+            (None, Some(place)) => place.write_pack(id, bytes),
+            (None, None) => self.write_new(PACKS_DIR, &file_name(&id, PACK_ENDING), &bytes),
         }
     }
 
     fn write_new(&self, folder: &str, name: &str, bytes: &[u8]) -> Result<(), ContainerError> {
-        self.check_local()?;
+        self.check_writable()?;
         let folder = self.dir.join(folder);
         match store::create_private_dir(&folder) {
             Ok(()) => store::sync_dir(&self.dir),
@@ -465,6 +472,9 @@ impl Packs {
 
     /// Whether the file is not there. If that cannot be known, it may be.
     fn is_gone(&self, id: &PackId) -> bool {
+        if self.source.is_some() {
+            return false; // Nobody asks there just for this.
+        }
         matches!(self.pack_path(id).try_exists(), Ok(false))
     }
 
@@ -472,12 +482,20 @@ impl Packs {
     /// root that lists it, it is not part of the vault.
     fn delete_pack(&self, id: &PackId) -> bool {
         self.forget_handle(id);
+        if let (Some(place), Ok(())) = (&self.place, self.check_writable()) {
+            place.delete_pack(*id);
+            return true;
+        }
         self.check_local().is_ok() && delete(&self.pack_path(id))
     }
 
-    /// Whether the file is gone.
+    /// Whether the file is gone, also in the place where the vault is.
     fn delete_root(&self, id: &RootId) -> bool {
-        self.check_local().is_ok() && delete(&self.root_path(id))
+        if self.check_writable().is_err() {
+            return false;
+        }
+        let is_gone = delete(&self.root_path(id));
+        (self.place.as_ref()).map_or(is_gone, |place| place.delete_root(*id))
     }
 
     /// The packs that are completely there: (id, pages).

@@ -477,9 +477,15 @@ impl Packs {
         pages: &[PageRef],
     ) -> Result<(), ContainerError> {
         let needed: HashSet<PackId> = pages.iter().map(|p| p.instance).collect();
+        let here: Option<HashMap<PackId, u64>> =
+            (self.source.as_ref()).map(|source| source.packs().into_iter().collect());
         for pack in index.packs.list.iter().filter(|p| needed.contains(&p.id)) {
             let len = u64::from(pack.pages) * u64::from(page_size);
-            check_file_here(&self.pack_path(&pack.id), len)?;
+            match &here {
+                Some(here) if here.get(&pack.id) == Some(&len) => {}
+                Some(_) => return Err(ContainerError::NotHere),
+                None => check_file_here(&self.pack_path(&pack.id), len)?,
+            }
         }
         Ok(())
     }
@@ -497,7 +503,10 @@ impl Packs {
         params: &ContainerParams,
     ) -> Result<(), ContainerError> {
         let bytes = root.seal(key, params)?;
-        self.write_new(ROOTS_DIR, &file_name(&root.id, ROOT_ENDING), &bytes)
+        // The copy first, if it is one: a root that is only here is deleted
+        // when the copy is brought up to date.
+        self.write_new(ROOTS_DIR, &file_name(&root.id, ROOT_ENDING), &bytes)?;
+        self.send_root(&root.id, &bytes)
     }
 }
 

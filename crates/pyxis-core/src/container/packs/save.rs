@@ -145,8 +145,10 @@ impl Container {
             self.disk.packs_mut()?.keep_draft();
             return Err(ContainerError::SimulatedCrash);
         }
+        self.disk.packs()?.wait_for_draft()?;
         // Writing all that may have taken a while.
         self.check_file()?;
+        self.check_place()?;
         let root = Root {
             id: fresh_id(),
             generation,
@@ -502,10 +504,8 @@ impl Container {
             return Ok(());
         }
         match store::read_header(&self.dir) {
-            Ok(now) if *now.container() == self.params && now.verify_mac(&self.key).is_ok() => {
-                Ok(())
-            }
-            Ok(_) | Err(StoreError::Vault(_)) => Err(ContainerError::ChangedOnDisk),
+            Ok(now) => self.check_header(now),
+            Err(StoreError::Vault(_)) => Err(ContainerError::ChangedOnDisk),
             Err(StoreError::Io(e)) if e.kind() == ErrorKind::NotFound && self.dir.is_dir() => {
                 Err(ContainerError::ChangedOnDisk)
             }

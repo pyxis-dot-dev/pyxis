@@ -43,6 +43,10 @@ pub const DIR_MIME: &str = "vnd.android.document/directory";
 /// DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT.
 pub const FLAG_VIRTUAL_DOCUMENT: u32 = 1 << 9;
 
+/// DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE: files can be made in
+/// this folder.
+pub const FLAG_DIR_SUPPORTS_CREATE: u32 = 1 << 3;
+
 /// The most files and folders one Add folder looks at.
 pub const MAX_TREE_ENTRIES: usize = 20_000;
 

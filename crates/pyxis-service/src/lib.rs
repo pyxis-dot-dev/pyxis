@@ -13,7 +13,7 @@ use pyxis_core::store::{self, HEADER_FILE};
 use pyxis_core::tags::{self, Tags};
 use pyxis_core::vault::{self, Algorithm, VaultKey};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -134,9 +134,12 @@ pub struct Session {
     pub(crate) events: Mutex<Option<Arc<dyn EventSink>>>,
     /// Another copy of the vault that is being merged (merge.rs).
     pub(crate) merge: Mutex<merge::MergeState>,
-    /// Files of which both versions were kept when this session started
-    /// (synced.rs).
-    pub(crate) both_kept: Vec<(vault::EntryId, vault::EntryId)>,
+    /// Files of which both versions were kept when this session started, or
+    /// looked for changes (synced.rs).
+    pub(crate) both_kept: Mutex<Vec<(vault::EntryId, vault::EntryId)>>,
+    /// The files that were added in this session, if the vault is in another
+    /// app (remote.rs).
+    pub(crate) added: Mutex<HashSet<vault::EntryId>>,
     /// Set if the vault is in another app (remote.rs).
     pub(crate) remote: Option<Arc<remote::Remote>>,
     /// True when opened strictly read-only (e.g. USB drive on Android TV via
@@ -180,7 +183,8 @@ impl Session {
             keyfile_digest: Mutex::new(keyfile_digest),
             events: Mutex::new(None),
             merge: Mutex::default(),
-            both_kept: Vec::new(),
+            both_kept: Mutex::default(),
+            added: Mutex::default(),
             remote: None,
             force_read_only: false,
             dir,
@@ -363,7 +367,7 @@ pub struct AppService {
     /// Set while a vault is unlocked.
     pub(crate) session: Mutex<Option<Arc<Session>>>,
     /// The long operation that is running now, and its Cancel.
-    pub(crate) operations: operation::Operations,
+    pub(crate) operations: Arc<operation::Operations>,
     /// Limits parallel image decoding.
     pub decode_slots: media::Semaphore,
     /// Limits parallel full-size picture requests.
@@ -455,7 +459,7 @@ impl AppService {
             providers,
             pending: Mutex::new(None),
             session: Mutex::new(None),
-            operations: operation::Operations::default(),
+            operations: Arc::default(),
             decode_slots: media::Semaphore::new(DECODE_SLOTS),
             full_slots: media::Semaphore::new(FULL_SLOTS),
             video_server: Mutex::new(None),
@@ -1038,7 +1042,7 @@ pub fn schedule_image_thumb_persist(session: Arc<Session>) {
     let _ = std::thread::Builder::new()
         .name("pyxis-thumb-flush".into())
         .spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(session.previews_wait());
             session.persist_queued_image_thumbs();
             session
                 .image_thumb_persist_scheduled
@@ -1206,16 +1210,17 @@ impl AppService {
         key: VaultKey,
         lock: store::VaultLock,
     ) -> Result<Session, AppError> {
-        if let Some((container, remote)) = self.open_remote(&dir, &key, &lock)? {
+        if let Some((container, remote, both_kept)) = self.open_remote(&dir, &key, &lock)? {
             return Ok(Session {
                 remote: Some(Arc::new(remote)),
+                both_kept: Mutex::new(both_kept),
                 ..Session::new(dir, key, lock, container)
             });
         }
         let mut container = Container::open(&dir, key.duplicate(), &lock).map_err(AppError::of)?;
         let both_kept = synced::catch_up(&mut container, &lock)?;
         Ok(Session {
-            both_kept,
+            both_kept: Mutex::new(both_kept),
             ..Session::new(dir, key, lock, container)
         })
     }
@@ -1801,7 +1806,7 @@ impl AppService {
             let id = parse_id(id)?;
             self.ensure_not_rekeying()?;
             let session = self.current_session().ok_or_else(AppError::locked)?;
-            if session.is_read_only() {
+            if session.is_read_only() || !session.keeps_preview(&id) {
                 return Ok(false);
             }
             let (entry_name, _) = self.with_checked_session(|s| {

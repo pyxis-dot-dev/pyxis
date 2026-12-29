@@ -91,10 +91,10 @@ cryptographic law.
 | 14 | Untrusted media, archive, disc & scratch safety | `pyxis-service` (with `pyxis-disc`) | `law14_avi_and_pdf_parsers_never_panic`, `law14_pdf_thumbnailer_never_panics`, `law14_disc_parsers_never_panic`, `law14_dvd_tables_never_panic`, `law14_archive_scratch_hides_plaintext_and_detects_tamper` |
 | 15 | Recovery key & keyfile 2FA integrity | `pyxis-core` | `law15_recovery_key_and_keyfile_2fa_integrity` |
 | 16 | Merging loses nothing and revives nothing | `pyxis-core` | `law16_merging_loses_nothing_and_revives_nothing` |
-| 17 | A partly synced vault is a saved one or none | `pyxis-core` | `law17_a_partly_synced_vault_opens_at_a_saved_state_or_not_at_all` |
+| 17 | A partly synced vault is a saved one or none | `pyxis-core` | `law17_a_partly_synced_vault_opens_at_a_saved_state_or_not_at_all`, `law17_a_save_to_a_server_is_there_completely_or_not_at_all` |
 | 18 | Cleaning up deletes nothing that is needed | `pyxis-core` | `law18_cleaning_up_deletes_nothing_that_is_needed` |
 | 19 | Only the TV app uses the network, and trusts nothing from it | `pyxis-service` (`law19_remote…` and `law19_hostile…` with `remote-direct`) | `law19_playlists_never_reach_the_player`, `law19_the_playlist_check_never_panics`, `law19_remote_listings_never_panic_or_escape`, `law19_remote_listings_keep_every_name`, `law19_hostile_listings_are_parsed_quickly`, `scripts/check-network-code.py`, `scripts/check-android-app.py` |
-| 20 | A vault that can only be viewed is never changed | `pyxis-ffi` | `law20_a_vault_that_can_only_be_viewed_is_never_changed`, `every_call_does_what_its_label_says` |
+| 20 | A vault that can only be viewed is never changed, and one in another app only safely | `pyxis-ffi` | `law20_a_vault_that_can_only_be_viewed_is_never_changed`, `law20_a_vault_in_another_app_is_only_changed_by_what_is_safe_there`, `every_call_does_what_its_label_says` |
 
 ## 1. Round trip
 
@@ -401,6 +401,12 @@ it is needed: a read that fails because the server is away says so, and is never
 taken for damage or for an empty file. Once all files have arrived, the vault
 opens with everything that was saved, also if somebody opened it in between.
 
+A save to a vault on a server is there completely or not at all, wherever the
+connection breaks: all of its packs arrive and are compared first, and the root
+that makes them count comes last. If Pyxis cannot find out whether the root
+arrived, it says that the change may be saved or not, and deletes none of its
+packs.
+
 **Why:** sync apps bring files in any order and stop in the middle. An index of
 one state with the data of another would show wrong files, or lose some at the
 next save.
@@ -503,21 +509,33 @@ have property tests.
   that is not on them is only found if it is noticed in review.
 * A C library could open a socket itself. `libmpv` can, and is kept from it by its
   options and by the check above ([THREAT_MODEL.md](docs/THREAT_MODEL.md)).
-* On a phone, a vault can be opened through another app that has access to the
-  network. That app only ever gets encrypted data.
+* On a phone, a vault can be opened and changed through another app that has
+  access to the network. That app only ever gets encrypted data.
 
-## 20. A vault that can only be viewed is never changed
+## 20. A vault that can only be viewed is never changed, and one in another app only safely
 
 **Rule:** some vaults can only be viewed: any vault on an Android TV, one that
-another app or a server has, one that was opened read-only, and one of which a
-part of the header area is damaged. Whatever the app asks for, no file of such a
-vault changes, nothing is added to its folder, and a call that is there to change
-a vault is refused. That also holds for a locked vault. On a TV, no vault is made
-or copied either.
+another app has without letting Pyxis change it, one that was opened read-only,
+and one of which a part of the header area is damaged. Whatever the app asks for,
+no file of such a vault changes, nothing is added to its folder, and a call that
+is there to change a vault is refused. That also holds for a locked vault. On a
+TV, no vault is made or copied either.
 
-**Why:** the app hides the buttons that do not apply, but hiding is only for
-looks. The rule has to hold in every one of the calls that Rust offers to the
-app, and there are more than a hundred, with a new one every few weeks.
+A vault that another app has, such as one for a server, can be changed on a phone
+if that app allows it and the user gave Pyxis the right to write in its folder.
+Then:
+
+* Pyxis only adds files there. It never writes into a file that is in the vault
+  or replaces one, and deletes only files of its own save that failed.
+* What needs more than that is refused, with a reason: a new password, recovery
+  key or keyfile (they replace `vault.pxh`), cleaning up, and deleting the vault.
+
+**Why:** another app may have no way to replace a file in one step. A connection
+that breaks in the middle of a new `vault.pxh` would lose the vault.
+
+The app hides the buttons that do not apply, but hiding is only for looks. The
+rule has to hold in every one of the calls that Rust offers to the app, and there
+are more than a hundred, with a new one every few weeks.
 
 **Checked by:** `crates/pyxis-ffi/src/api/calls.rs` has a table with every call
 of the bridge and a label that says what it does to the vault. A call without a

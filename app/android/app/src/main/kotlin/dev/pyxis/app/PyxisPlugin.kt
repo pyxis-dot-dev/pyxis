@@ -18,6 +18,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Process
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -139,10 +140,11 @@ class PyxisPlugin(private val activity: FragmentActivity) {
 
   fun dispatch(command: String, args: JSONObject): JSONObject = when (command) {
     "pickTree" -> pickTree()
-    "pickRemoteTree" -> pickRemoteTree()
+    "pickRemoteTree" -> pickRemoteTree(args)
     "pickNewVaultTree" -> pickNewVaultTree()
     "keepTree" -> keepTree(args)
     "releaseTree" -> releaseTree(args)
+    "canChangeTree" -> canChangeTree(args)
     "pickSaveFolder" -> pickSaveFolder()
     "pickSaveFile" -> pickSaveFile(args)
     "createDocument" -> createDocument(args)
@@ -212,30 +214,56 @@ class PyxisPlugin(private val activity: FragmentActivity) {
     return treeResult(launchForResult(intent))
   }
 
-  // The folder of a vault in another app. The permission to read it is kept
-  // until releaseTree, so the vault can be opened again later.
-  private fun pickRemoteTree(): JSONObject {
+  // The folder of a vault in another app. The permission to read it, and to
+  // change it, is kept until releaseTree, so the vault can be opened again
+  // later.
+  private fun pickRemoteTree(args: JSONObject): JSONObject {
     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
     intent.addFlags(
       Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
     )
+    if (args.optBoolean("write", false)) intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
     val result = launchForResult(intent)
     val out = treeResult(result)
-    if (out.has("uri")) {
-      try {
-        result?.data?.data?.let {
-          resolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-      } catch (_: SecurityException) {
-        // It can be read until Pyxis is closed. After that, listChildren says
-        // "not-allowed", and the user has to choose the folder again.
-      }
-    }
+    if (out.has("uri")) result?.data?.data?.let { persist(it) }
     return out
   }
 
+  private fun persist(tree: Uri) {
+    // The other app may only allow reading.
+    val both = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    for (flags in intArrayOf(both, Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
+      try {
+        resolver.takePersistableUriPermission(tree, flags)
+        return
+      } catch (_: SecurityException) {
+        // With neither, it can be used until Pyxis is closed. After that,
+        // listChildren says "not-allowed", and the user has to choose the
+        // folder again.
+      }
+    }
+  }
+
+  // Whether files in the tree can be changed, and not only read.
+  private fun canChangeTree(args: JSONObject): JSONObject {
+    val allowed = try {
+      val tree = Uri.parse(args.getString("tree"))
+      val root =
+        DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+      activity.checkUriPermission(
+        root,
+        Process.myPid(),
+        Process.myUid(),
+        Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+      ) == PackageManager.PERMISSION_GRANTED
+    } catch (_: Exception) {
+      false
+    }
+    return JSONObject().put("allowed", allowed)
+  }
+
   // The folder for a new vault, on the phone or in another app. The permission
-  // ends with the app, unless keepTree keeps the part that is for reading.
+  // ends with the app, unless keepTree keeps it.
   private fun pickNewVaultTree(): JSONObject {
     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
     intent.addFlags(
@@ -246,21 +274,18 @@ class PyxisPlugin(private val activity: FragmentActivity) {
   }
 
   private fun keepTree(args: JSONObject): JSONObject {
-    val out = JSONObject()
-    try {
-      val tree = Uri.parse(args.getString("tree"))
-      resolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    } catch (_: SecurityException) {
-      // As in pickRemoteTree.
-    }
-    return out
+    persist(Uri.parse(args.getString("tree")))
+    return JSONObject()
   }
 
   private fun releaseTree(args: JSONObject): JSONObject {
     val out = JSONObject()
     try {
       val tree = Uri.parse(args.getString("tree"))
-      resolver.releasePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      resolver.releasePersistableUriPermission(
+        tree,
+        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+      )
     } catch (_: SecurityException) {
       // It was not kept, or the user took it back.
     }

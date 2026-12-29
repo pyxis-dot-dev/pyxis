@@ -513,8 +513,8 @@ its preview.
 
 ### Opening a vault on a server from an Android phone
 A [vault for a synced folder](#vaults-for-a-synced-folder) can stay on a server, such as a seedbox or a home
-server with SFTP. Pyxis on Android opens it there and downloads only what you look at. It never goes online
-itself: another app connects to the server and shows its folders in Android's file picker.
+server with SFTP. Pyxis on Android opens it there, downloads only what you look at, and uploads only what you
+add or change. It never goes online itself: another app connects to the server and shows its folders in Android's file picker.
 
 1. **On the phone, install an app that connects to your server** and works with Android's file picker. For
    SFTP, that is **SFTP-SAF** from F-Droid. Add your server in it.
@@ -537,9 +537,18 @@ Then pick a folder on your server; the vault gets a folder of its own in it.
 
 About a vault on a server:
 
-- **You can only look at it.** To add or change something, open the vault on a computer.
+- **You can add, change and delete files** as in a vault on the phone, if the other app lets Pyxis write there.
+  Each change is uploaded at once and downloaded again to check it. **Stay in Pyxis until it is done**: if you
+  leave the app or the connection breaks, that change is not saved, and Pyxis says so. The files that were in
+  the vault stay as they were.
+- **If it says "View only"**, Pyxis may only read the folder. A vault that you opened with an older version
+  has to be allowed once: lock it, choose **Open vault on a server…** and pick its folder again. If it still
+  says so, the server or the other app allows no changes.
+- **Some things need a computer:** a new password, recovery key or keyfile, checking the vault, and cleaning it
+  up. Deleted files use space on the server until a computer has cleaned up.
 - **What other devices save** shows when you unlock the vault, or when you tap **Look for changes**. If two
-  devices saved at the same time, open the vault on a computer once: it merges the changes.
+  devices saved at the same time, that also merges the changes. If you can only look at the vault, open it on a
+  computer once to merge them.
 - **What is downloaded stays on the phone, encrypted**, so that it need not be downloaded again: at most 1 GiB,
   and never more than a quarter of the free space. **Vault info** shows how much it is and can delete it.
 - **Without a connection, the vault does not open**, because Pyxis could not tell whether what it has is still

@@ -228,7 +228,7 @@ impl Container {
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
-        self.disk.packs()?;
+        self.disk.packs()?.check_local()?;
         self.ensure_can_commit()?;
         if self.has_open_streams() {
             return Err(ContainerError::InvalidInput(

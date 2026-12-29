@@ -9,7 +9,7 @@
 
 use crate::errors::AppError;
 use crate::remote::NewSynced;
-use crate::{AppService, Feature, Session};
+use crate::{AppService, Feature, Session, guard};
 use pyxis_core::container::{self, Container, MAX_PACK_PAGE_SIZE, PACK_PAGE_SIZE, SyncState};
 use pyxis_core::problem::Problem;
 use pyxis_core::store::{self, VaultLock};
@@ -145,7 +145,8 @@ impl Session {
                 return Ok(None);
             };
             let name = |id: &EntryId| c.meta(id).ok().map(|(name, _)| name);
-            let pairs = (self.both_kept.iter()).filter_map(|(a, b)| Some([name(a)?, name(b)?]));
+            let both_kept = guard(&self.both_kept);
+            let pairs = (both_kept.iter()).filter_map(|(a, b)| Some([name(a)?, name(b)?]));
             Ok(Some(SyncStatus {
                 both_kept: pairs.flatten().collect(),
                 ..SyncStatus::from(&sync)

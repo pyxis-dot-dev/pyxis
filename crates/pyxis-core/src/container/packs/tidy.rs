@@ -102,6 +102,11 @@ impl Container {
         if why == Why::Compaction {
             return Ok(()); // which has moved more than this would
         }
+        if self.disk.check_local().is_err() {
+            // Each of these packs would have to be fetched first. A device
+            // that has them all does this with its next save.
+            return Ok(());
+        }
         let mut sparse = self.index.sparse_packs(next, 50);
         if sparse.is_empty() {
             return Ok(());

@@ -6,9 +6,10 @@
 //! as with any other vault. It is a copy: it can be deleted at any time.
 
 use super::fetch::{Opener, RemotePack};
+use super::upload::{self, Folder};
 use crate::errors::AppError;
 use crate::providers::FilePickerProvider;
-use crate::tree::{DIR_MIME, DocChild};
+use crate::tree::{DIR_MIME, DocChild, FLAG_DIR_SUPPORTS_CREATE};
 use pyxis_core::container::{PACKS_DIR, ROOT_LEN, ROOTS_DIR, is_root_name, pack_id};
 use pyxis_core::problem::Problem;
 use pyxis_core::store::{self, CONTAINER_FILE, HEADER_FILE};
@@ -204,8 +205,24 @@ fn no_permission() -> AppError {
     e
 }
 
+/// Where new files of the vault go.
+#[derive(Clone)]
+pub(super) struct Folders {
+    pub(super) packs: Folder,
+    pub(super) roots: Folder,
+    /// The other app says that files can be made in both.
+    pub(super) take_files: bool,
+}
+
+/// What the other app has besides the files that are copied.
+pub(super) struct There {
+    pub(super) packs: HashMap<[u8; 16], RemotePack>,
+    pub(super) folders: Folders,
+}
+
 /// The files of a vault that the other app has.
 struct Found {
+    folders: Folders,
     header: Vec<u8>,
     roots: Vec<DocChild>,
     packs: Vec<DocChild>,
@@ -238,7 +255,16 @@ fn find(place: &Place, reach: &Reach, should_stop: &dyn Fn() -> bool) -> Result<
         Roots(Vec<DocChild>),
         Packs(Vec<DocChild>),
     }
+    let of = |folder: &DocChild| Folder {
+        id: folder.id.clone(),
+        uri: folder.uri.clone(),
+    };
     let mut found = Found {
+        folders: Folders {
+            packs: of(packs),
+            roots: of(roots),
+            take_files: (packs.flags & roots.flags & FLAG_DIR_SUPPORTS_CREATE) != 0,
+        },
         header: Vec::new(),
         roots: Vec::new(),
         packs: Vec::new(),
@@ -278,7 +304,21 @@ pub(super) fn single_file() -> AppError {
     e
 }
 
-/// Brings the copy in `dir` up to date, and returns the packs that there are.
+/// Reads the `vault.pxh` that is there now.
+pub(super) fn read_header(
+    place: &Place,
+    reach: &Reach,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, AppError> {
+    let top = upload::list(reach, place, &place.root, should_stop)?;
+    let header = (top.into_iter())
+        .find(|child| child.name == HEADER_FILE)
+        .ok_or_else(|| AppError::kind(Problem::VaultChanged))?;
+    let read = reach.read(header.uri, header.size, MAX_HEADER_LEN);
+    upload::one(reach, read, should_stop)
+}
+
+/// Brings the copy in `dir` up to date, and returns what else there is.
 /// `progress` gets how many of the new roots are here.
 pub(super) fn update(
     dir: &Path,
@@ -286,7 +326,7 @@ pub(super) fn update(
     reach: &Reach,
     should_stop: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<HashMap<[u8; 16], RemotePack>, AppError> {
+) -> Result<There, AppError> {
     let found = find(place, reach, should_stop)?;
     let header = Header::from_bytes(&found.header).map_err(AppError::of)?;
     if header.container().layout == Layout::SingleFile {
@@ -338,7 +378,10 @@ pub(super) fn update(
         let (uri, bytes) = (pack.uri.into(), pack.size);
         Some((pack_id(&pack.name)?, RemotePack { uri, bytes }))
     });
-    Ok(packs.collect())
+    Ok(There {
+        packs: packs.collect(),
+        folders: found.folders,
+    })
 }
 
 /// The roots in this folder and their lengths.

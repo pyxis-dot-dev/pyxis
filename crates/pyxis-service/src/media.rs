@@ -531,7 +531,7 @@ fn serve_container(session: &Session, variant: Variant, id: &EntryId) -> Reply {
     {
         return reply;
     }
-    if variant == Variant::Thumb && size > session.max_preview_source() {
+    if variant == Variant::Thumb && size > session.max_preview_source(id) {
         return Reply::error(404, "no preview yet");
     }
     let data = match session.container_read(id) {
@@ -635,7 +635,7 @@ fn serve_container_pdf_thumb(session: &Session, id: &EntryId, size: u64) -> Repl
     if size > crate::pdf::max_pdf_thumb_bytes() {
         return Reply::error(413, "PDF is too large for a thumbnail");
     }
-    if size > session.max_preview_source() {
+    if size > session.max_preview_source(id) {
         return Reply::error(404, "no preview yet");
     }
     let data = match session.container_read(id) {

@@ -197,11 +197,11 @@ impl AppService {
             let roots = roots_in(&made.join(ROOTS_DIR)).map_err(AppError::of)?;
             folder.complete(&uploads, roots, (HEADER_FILE, header))
         });
-        uploads.stop();
+        uploads.stop(&|| false);
         result
     }
 
-    fn patience(&self) -> Patience {
+    pub(super) fn patience(&self) -> Patience {
         #[cfg(test)]
         if let Some(patience) = *guard(&self.remote.patience) {
             return patience;

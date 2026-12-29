@@ -4,12 +4,13 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
+import 'package:pyxis/features/container/remote_vault.dart';
 import 'package:pyxis/features/container/synced_vault.dart';
 
 /// Says so when the open vault may lack changes: a sync app left conflict
 /// copies in its folder, or another device saved at the same time, or not
 /// everything has arrived yet. Also which files are there twice now, because
-/// two devices had changed them.
+/// two devices had changed them, or that one in another app could be changed.
 class ConflictCopyBanner extends StatefulWidget {
   const ConflictCopyBanner({
     super.key,
@@ -32,6 +33,7 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner>
   String? _notSynced;
   String? _bothKept;
   bool _isSynced = false;
+  bool _needsPermission = false;
 
   /// The copies that the text is about.
   String _copies = '';
@@ -53,6 +55,7 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner>
   }
 
   bool get _isRemote => widget.app.vaultInfo?.remote ?? false;
+  bool get _isReadOnly => widget.app.vaultInfo?.readOnly ?? false;
 
   /// Changes from other devices may have arrived in the meantime.
   @override
@@ -65,9 +68,11 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner>
       final backend = widget.app.backend;
       final status = await backend.syncStatus();
       final copies = await backend.mergeCopies();
+      final remote = _isRemote ? await backend.remoteDetails() : null;
       if (!mounted) return;
       setState(() {
         _isSynced = status != null;
+        _needsPermission = remote?.needsPermission ?? false;
         _others = status == null ? 0 : status.others.toInt();
         _notSynced = status == null
             ? null
@@ -96,8 +101,10 @@ class _ConflictCopyBannerState extends State<ConflictCopyBanner>
       ?_notSynced,
       if (_isRemote && _others > 0)
         'Other devices changed this vault at the same time, and not all of '
-            'those changes are shown here. Open the vault on a computer to '
-            'merge them.',
+            'those changes are shown here. '
+            '${_isReadOnly ? 'Open the vault on a computer' : 'Look for changes again'} '
+            'to merge them.',
+      if (_needsPermission) kRemoteNeedsPermission,
       if (_hasOtherDevice)
         'Another device changed this vault at the same time. Its changes are '
             'not in here yet.',

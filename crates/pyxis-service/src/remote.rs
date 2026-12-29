@@ -3,8 +3,10 @@
 //! Android lets the user choose a folder of such an app, and Pyxis then reads
 //! the vault in it through that app. Pyxis itself never goes to the network.
 //! Only vaults for a synced folder work, because their files never change and
-//! can be read a page at a time. They can be viewed and not changed. But the
-//! open vault can be copied into a new one there ([`copy`]).
+//! can be read a page at a time. They can also be changed if that app lets
+//! Pyxis make files there ([`writer`]), except for what would need all of the
+//! vault or a new `vault.pxh`. And the open vault can be copied into a new one
+//! there ([`copy`]).
 //!
 //! What was read is kept in the app's own folder, `<app data>/remote/<id>`, as
 //! it came: encrypted ([`mirror`], [`cache`]). Before the vault is unlocked,
@@ -18,6 +20,7 @@ pub mod direct;
 mod fetch;
 mod mirror;
 mod upload;
+mod writer;
 
 pub use copy::CopyDest;
 pub(crate) use copy::NewSynced;
@@ -29,19 +32,21 @@ pub use fetch::with_cancel;
 use crate::errors::AppError;
 use crate::{AppService, FolderInfo, Session, guard, panel};
 use cache::PageCache;
-use fetch::{Fetcher, Limits, RemotePack};
-use mirror::{Place, Reach};
+use fetch::{Fetcher, Limits};
+use mirror::{Place, Reach, There};
 use pyxis_core::container::{Container, PackSource};
 use pyxis_core::problem::Problem;
 use pyxis_core::store::{self, VaultLock};
-use pyxis_core::vault::{self, VaultKey};
+use pyxis_core::vault::{self, EntryId, VaultKey};
 use serde::Serialize;
+#[cfg(feature = "remote-direct")]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
+use writer::Writer;
 
 const REMOTE_DIR: &str = "remote";
 const PAGES_DIR: &str = "pages";
@@ -56,6 +61,11 @@ const MAX_CACHE: u64 = 1 << 30;
 const CACHE_PART: u64 = 4;
 
 const MAX_PREVIEW_SOURCE: u64 = 1 << 20;
+
+/// How long previews wait until they are saved, so that one save has many.
+/// Reading has to wait for a save, which takes longer in another app.
+const PREVIEWS_WAIT: Duration = Duration::from_millis(200);
+const REMOTE_PREVIEWS_WAIT: Duration = Duration::from_secs(5);
 
 const LOOK_LABEL: &str = "Checking what is new in the vault…";
 
@@ -100,7 +110,7 @@ impl RemoteState {
 struct Found {
     dir: PathBuf,
     at: Instant,
-    packs: HashMap<[u8; 16], RemotePack>,
+    there: There,
 }
 
 struct Waiting<'a>(&'a AtomicBool);
@@ -125,6 +135,10 @@ enum RemoteKind {
     Saf {
         place: Place,
         packs: Arc<Fetcher>,
+        /// If the vault can be changed.
+        writer: Option<Arc<Writer>>,
+        /// It could be, if the user allowed it.
+        needs_permission: bool,
     },
     #[cfg(feature = "remote-direct")]
     Direct {
@@ -134,10 +148,6 @@ enum RemoteKind {
 }
 
 impl Remote {
-    fn saf(place: Place, packs: Arc<Fetcher>) -> Self {
-        Self(RemoteKind::Saf { place, packs })
-    }
-
     #[cfg(feature = "remote-direct")]
     fn direct(profile: DirectProfile, packs: Arc<direct::DirectFetcher>) -> Self {
         Self(RemoteKind::Direct { profile, packs })
@@ -145,7 +155,12 @@ impl Remote {
 
     pub(crate) fn close(&self) {
         match &self.0 {
-            RemoteKind::Saf { packs, .. } => packs.close(),
+            RemoteKind::Saf { packs, writer, .. } => {
+                if let Some(writer) = writer {
+                    writer.close();
+                }
+                packs.close();
+            }
             #[cfg(feature = "remote-direct")]
             RemoteKind::Direct { packs, .. } => packs.close(),
         }
@@ -201,12 +216,64 @@ impl Remote {
         }
     }
 
-    pub(crate) fn pack_source(&self) -> Arc<dyn PackSource> {
+    /// The app was not left after all, or is back.
+    fn resume(&self) {
         match &self.0 {
-            RemoteKind::Saf { packs, .. } => packs.clone(),
+            RemoteKind::Saf { packs, .. } => packs.resume(),
             #[cfg(feature = "remote-direct")]
-            RemoteKind::Direct { packs, .. } => packs.clone(),
+            RemoteKind::Direct { .. } => {}
         }
+    }
+
+    fn needs_permission(&self) -> bool {
+        matches!(
+            self.0,
+            RemoteKind::Saf {
+                needs_permission: true,
+                ..
+            }
+        )
+    }
+
+    fn writer(&self) -> Option<&Arc<Writer>> {
+        match &self.0 {
+            RemoteKind::Saf { writer, .. } => writer.as_ref(),
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { .. } => None,
+        }
+    }
+
+    /// Why the last save did not work, if nobody was told yet.
+    pub(crate) fn take_save_error(&self) -> Option<AppError> {
+        self.writer().and_then(|writer| writer.take_error())
+    }
+
+    /// Opens the state of the vault that is the newest one, and takes in what
+    /// other devices saved at the same time if it can be changed.
+    fn open(
+        &self,
+        dir: &Path,
+        key: VaultKey,
+        lock: &VaultLock,
+    ) -> Result<(Container, BothKept), AppError> {
+        let source = match (&self.0, self.writer()) {
+            (_, Some(writer)) => {
+                let mut container =
+                    Container::open_in(dir, key, lock, writer.clone()).map_err(AppError::of)?;
+                let merged = container.merge_other_states(lock, &fetch::is_cancelled);
+                // What is left is shown, and tried again the next time.
+                let _ = writer.take_error();
+                return Ok((container, merged.both_kept));
+            }
+            (RemoteKind::Saf { packs, .. }, None) => {
+                Container::open_from(dir, key, lock, packs.clone())
+            }
+            #[cfg(feature = "remote-direct")]
+            (RemoteKind::Direct { packs, .. }, None) => {
+                Container::open_from(dir, key, lock, packs.clone())
+            }
+        };
+        Ok((source.map_err(AppError::of)?, Vec::new()))
     }
 }
 
@@ -217,20 +284,51 @@ pub struct RemoteDetails {
     pub name: String,
     /// What is on this device of it, encrypted.
     pub cached_bytes: u64,
+    /// It can only be viewed, because the user has not allowed Pyxis to change
+    /// files in its folder. Choosing the folder again asks for that.
+    pub needs_permission: bool,
 }
+
+/// The files of which both versions were kept.
+type BothKept = Vec<(EntryId, EntryId)>;
 
 pub(crate) fn view_only() -> AppError {
     AppError::kind(Problem::ViewOnly)
 }
 
 impl Session {
-    /// The largest file that is read only to make a preview of it. From another
-    /// app, showing a folder must not download everything in it.
-    pub(crate) fn max_preview_source(&self) -> u64 {
-        match self.remote {
-            None => u64::MAX,
-            Some(_) => MAX_PREVIEW_SOURCE,
+    /// The size up to which this file is read only to make a preview of it.
+    /// From another app, showing a folder must not download everything in it.
+    pub(crate) fn max_preview_source(&self, id: &EntryId) -> u64 {
+        if self.keeps_preview(id) {
+            u64::MAX
+        } else {
+            MAX_PREVIEW_SOURCE
         }
+    }
+
+    /// Whether a preview of this file is saved when there is none. Looking at
+    /// a vault in another app must not upload anything, so there it is only
+    /// done for what was added here.
+    pub(crate) fn keeps_preview(&self, id: &EntryId) -> bool {
+        self.remote.is_none() || guard(&self.added).contains(id)
+    }
+
+    pub(crate) fn was_added(&self, id: EntryId) {
+        if self.remote.is_some() {
+            guard(&self.added).insert(id);
+        }
+    }
+
+    pub(crate) fn previews_wait(&self) -> Duration {
+        match self.remote {
+            None => PREVIEWS_WAIT,
+            Some(_) => REMOTE_PREVIEWS_WAIT,
+        }
+    }
+
+    pub(crate) fn is_view_only_remote(&self) -> bool {
+        (self.remote.as_ref()).is_some_and(|remote| remote.writer().is_none())
     }
 
     /// Runs `f`, which reads the vault through something that takes a failed
@@ -253,10 +351,25 @@ impl Session {
     /// For what makes no sense, or takes far too long, with a vault in
     /// another app.
     pub(crate) fn require_local(&self) -> Result<(), AppError> {
-        match self.remote {
-            None => Ok(()),
-            Some(_) => Err(view_only()),
+        if self.is_view_only_remote() {
+            return Err(view_only());
         }
+        if self.remote.is_none() {
+            return Ok(());
+        }
+        let mut e = AppError::with(
+            Problem::NotOnThisDevice,
+            "This can't be done with a vault on a server.",
+        );
+        e.hint = "Open the vault on a computer for this, in its own folder.".into();
+        Err(e)
+    }
+
+    /// For what writes a new `vault.pxh`. Another app may have no way to put
+    /// it in the place of the old one at once, and without it a vault is lost.
+    pub(crate) fn require_new_header(&self) -> Result<(), AppError> {
+        self.require_mutable()?;
+        self.require_local()
     }
 }
 
@@ -401,11 +514,11 @@ impl AppService {
         );
         // The last update must not stay up as a progress bar.
         self.emit_progress(String::new(), 0, 0);
-        let packs = result?;
+        let there = result?;
         *guard(&self.remote.found) = Some(Found {
             dir: dir.to_owned(),
             at: Instant::now(),
-            packs,
+            there,
         });
         Ok(())
     }
@@ -460,10 +573,10 @@ impl AppService {
         dir: &Path,
         key: &VaultKey,
         lock: &VaultLock,
-    ) -> Result<Option<(Container, Remote)>, AppError> {
+    ) -> Result<Option<(Container, Remote, BothKept)>, AppError> {
         #[cfg(feature = "remote-direct")]
-        if let Some(opened) = self.open_direct_remote(dir, key, lock)? {
-            return Ok(Some(opened));
+        if let Some((container, remote)) = self.open_direct_remote(dir, key, lock)? {
+            return Ok(Some((container, remote, Vec::new())));
         }
         let Some(place) = self.remote_place(dir) else {
             return Ok(None);
@@ -472,10 +585,10 @@ impl AppService {
         if !self.may_open.load(Ordering::SeqCst) {
             return Err(AppError::kind(Problem::Cancelled));
         }
-        let packs = (guard(&self.remote.found).take())
+        let there = (guard(&self.remote.found).take())
             .filter(|found| found.dir == dir)
             .ok_or_else(mirror::unreachable)?
-            .packs;
+            .there;
         let header = store::read_header(dir).map_err(AppError::of)?;
         let page_size = header.container().page_size;
         let pages = dir.join(PAGES_DIR);
@@ -483,12 +596,36 @@ impl AppService {
             PageCache::open(pages, page_size, self.cache_limit_for(dir)).map_err(AppError::of)?;
         let open = self.reach().opener();
         let fetcher = Arc::new(Fetcher::new(open, page_size, cache, self.remote_limits()));
-        fetcher.set_packs(packs);
-        let container = self.cancellable(|| {
-            Container::open_from(dir, key.duplicate(), lock, fetcher.clone()).map_err(AppError::of)
+        fetcher.set_packs(there.packs);
+        // The TV app has no way to change anything (Vault Law 20).
+        let could_be_changed = there.folders.take_files && !self.device.tv;
+        let is_allowed = could_be_changed && self.providers.picker.can_change_tree(&place.uri);
+        let writer = is_allowed.then(|| {
+            Arc::new(Writer::new(
+                self.reach(),
+                place.clone(),
+                there.folders,
+                self.patience(),
+                fetcher.clone(),
+                self.operations.clone(),
+                self.providers.events.clone(),
+            ))
+        });
+        let remote = Remote(RemoteKind::Saf {
+            place,
+            packs: fetcher,
+            writer,
+            needs_permission: could_be_changed && !is_allowed,
+        });
+        let (container, both_kept) = self.cancellable(|| {
+            let opened = remote.open(dir, key.duplicate(), lock)?;
+            // What it merges stops then, but that is no error.
+            if fetch::is_cancelled() {
+                return Err(AppError::kind(Problem::Cancelled));
+            }
+            Ok(opened)
         })?;
-        let packs = fetcher;
-        Ok(Some((container, Remote::saf(place, packs))))
+        Ok(Some((container, remote, both_kept)))
     }
 
     /// Looks what other devices have saved in the open vault since it was
@@ -501,7 +638,8 @@ impl AppService {
         let _operation = self.begin_operation()?;
         let _files = guard(&self.remote.files);
         match &remote.0 {
-            RemoteKind::Saf { place, packs } => {
+            // Nothing can be saved meanwhile: what is found may not have it.
+            RemoteKind::Saf { place, packs, .. } => session.with_held_lock(|lock| {
                 self.look_at_remote(&session.dir, place)?;
                 self.same_open_session(&session)?;
                 // The password may be another one now.
@@ -509,9 +647,9 @@ impl AppService {
                 let Some(found) = guard(&self.remote.found).take() else {
                     return Err(mirror::unreachable());
                 };
-                packs.set_packs(found.packs);
-                self.cancellable(|| session.reopen_remote(remote))
-            }
+                packs.set_packs(found.there.packs);
+                self.cancellable(|| session.reopen_remote(remote, lock))
+            }),
             #[cfg(feature = "remote-direct")]
             RemoteKind::Direct { profile, packs } => {
                 self.look_at_direct_remote(&session.dir, profile, Some(packs.client()))?;
@@ -521,7 +659,9 @@ impl AppService {
                     return Err(mirror::unreachable());
                 };
                 packs.set_packs(found.packs);
-                self.cancellable(|| session.reopen_remote(remote))
+                self.cancellable(|| {
+                    session.with_held_lock(|lock| session.reopen_remote(remote, lock))
+                })
             }
         }
     }
@@ -532,6 +672,7 @@ impl AppService {
             Ok(session.remote.as_ref().map(|remote| RemoteDetails {
                 name: remote.name().to_owned(),
                 cached_bytes: remote.cached_bytes(),
+                needs_permission: remote.needs_permission(),
             }))
         })
     }
@@ -554,6 +695,14 @@ impl AppService {
             .and_then(|session| session.remote.clone());
         if let Some(remote) = remote {
             remote.interrupt();
+        }
+    }
+
+    /// The app is on the screen again, with the vault still open, for example
+    /// after the user has chosen files to add.
+    pub fn resume_remote(&self) {
+        if let Some(remote) = self.current_session().and_then(|s| s.remote.clone()) {
+            remote.resume();
         }
     }
 
@@ -594,11 +743,9 @@ impl AppService {
 
 impl Session {
     /// Opens the state that is the newest one now.
-    fn reopen_remote(&self, remote: &Remote) -> Result<(), AppError> {
-        let container = self.with_held_lock(|lock| {
-            let key = self.with_key(|key| Ok(key.duplicate()))?;
-            Container::open_from(&self.dir, key, lock, remote.pack_source()).map_err(AppError::of)
-        })?;
+    fn reopen_remote(&self, remote: &Remote, lock: &VaultLock) -> Result<(), AppError> {
+        let key = self.with_key(|key| Ok(key.duplicate()))?;
+        let (container, both_kept) = remote.open(&self.dir, key, lock)?;
         {
             let mut open = crate::rw_write(&self.container);
             if self.closed.load(Ordering::SeqCst) {
@@ -606,6 +753,7 @@ impl Session {
             }
             *open = Some(container);
         }
+        *guard(&self.both_kept) = both_kept;
         // Contents may have changed under ids that stay the same.
         self.forget_all_media();
         Ok(())

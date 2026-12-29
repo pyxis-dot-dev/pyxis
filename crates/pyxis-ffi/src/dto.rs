@@ -251,6 +251,9 @@ pub struct FfiRemoteDetails {
     pub name: String,
     /// What is on this device of it, encrypted.
     pub cached_bytes: u64,
+    /// It can only be viewed, because the user has not allowed Pyxis to change
+    /// files in its folder. Choosing the folder again asks for that.
+    pub needs_permission: bool,
 }
 
 impl From<RemoteDetails> for FfiRemoteDetails {
@@ -258,6 +261,7 @@ impl From<RemoteDetails> for FfiRemoteDetails {
         Self {
             name: v.name,
             cached_bytes: v.cached_bytes,
+            needs_permission: v.needs_permission,
         }
     }
 }
