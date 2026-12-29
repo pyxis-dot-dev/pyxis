@@ -437,6 +437,75 @@ fn a_month_can_be_recovered_and_not_more() {
 }
 
 #[test]
+fn what_was_not_deleted_in_time_is_deleted_the_next_time() {
+    let scratch = Scratch::new();
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    let dir = v.dir.clone();
+    for i in 0..40 {
+        let id = v.add(&format!("old {i}"), &[1; LONG]);
+        v.delete(&id);
+    }
+    v.add("kept", b"kept");
+    let files = v.files();
+    wait(70 * DAY);
+    v.add("new", b"new");
+    wait(70 * DAY);
+    v.add("newer", b"newer");
+    drop(v);
+    let all = count(&dir);
+    for left in [0_usize, 3, 30, 1000] {
+        let mut v = Vault::try_open(&dir).unwrap();
+        let before = count(&dir);
+        let left = std::cell::Cell::new(left);
+        let goes_on = || left.replace(left.get().saturating_sub(1)) > 0;
+        v.c.delete_expired_while(&v.lock, &goes_on).unwrap();
+        assert!(count(&dir).0 <= before.0 && count(&dir).1 <= before.1);
+        drop(v);
+        // What is left is a vault like any other.
+        let v = Vault::try_open(&dir).unwrap();
+        assert!(v.sync().is_complete());
+        let now = v.files();
+        assert!(files.iter().all(|(name, file)| now.get(name) == Some(file)));
+    }
+    let (packs, roots) = count(&dir);
+    assert!(packs < all.0 && roots < 4, "{packs} {roots}");
+}
+
+#[test]
+fn opening_says_how_far_it_is_and_can_be_cancelled() {
+    use crate::container::Opening;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let scratch = Scratch::new();
+    let mut v = Vault::create(scratch.dir("vault"), false);
+    for i in 0..40 {
+        v.add(&format!("file {i}"), b"x");
+    }
+    let (dir, key) = (v.dir.clone(), v.c.key_ref_clone());
+    let roots = count(&dir).1 as u64;
+    drop(v);
+    let lock = store::open_exclusive(&dir).unwrap().0;
+    let read = AtomicU64::new(0);
+    let progress = |done, total| {
+        assert_eq!(total, roots);
+        read.fetch_max(done, Ordering::SeqCst);
+    };
+    let open = |should_stop: &(dyn Fn() -> bool + Sync)| {
+        let (progress, should_stop): (&(dyn Fn(u64, u64) + Sync), _) = (&progress, should_stop);
+        let opening = Opening {
+            progress,
+            should_stop,
+        };
+        Container::open_watched(&dir, key.duplicate(), &lock, &opening).map(drop)
+    };
+    open(&|| false).unwrap();
+    assert_eq!(read.swap(0, Ordering::SeqCst), roots);
+    let stopped = open(&|| read.load(Ordering::SeqCst) >= 5);
+    assert!(matches!(stopped, Err(ContainerError::Cancelled)));
+    assert!(read.load(Ordering::SeqCst) < roots);
+    open(&|| false).unwrap();
+}
+
+#[test]
 fn nothing_is_deleted_before_other_states_are_merged() {
     let scratch = Scratch::new();
     let mut v = Vault::create(scratch.dir("vault"), false);

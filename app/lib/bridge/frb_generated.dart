@@ -7984,11 +7984,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiRemoteDetails dco_decode_ffi_remote_details(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
     return FfiRemoteDetails(
       name: dco_decode_String(arr[0]),
       cachedBytes: dco_decode_u_64(arr[1]),
+      needsPermission: dco_decode_bool(arr[2]),
     );
   }
 
@@ -10294,7 +10295,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_name = sse_decode_String(deserializer);
     var var_cachedBytes = sse_decode_u_64(deserializer);
-    return FfiRemoteDetails(name: var_name, cachedBytes: var_cachedBytes);
+    var var_needsPermission = sse_decode_bool(deserializer);
+    return FfiRemoteDetails(
+      name: var_name,
+      cachedBytes: var_cachedBytes,
+      needsPermission: var_needsPermission,
+    );
   }
 
   @protected
@@ -12818,6 +12824,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.name, serializer);
     sse_encode_u_64(self.cachedBytes, serializer);
+    sse_encode_bool(self.needsPermission, serializer);
   }
 
   @protected

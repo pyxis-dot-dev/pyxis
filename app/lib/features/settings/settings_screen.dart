@@ -494,6 +494,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final platform = app.platformInfo;
     final unlocked = app.screen == AppScreen.vault;
     final readOnly = app.vaultInfo?.readOnly ?? false;
+    final isRemote = app.vaultInfo?.remote ?? false;
     final qs = app.quickStatus;
     final sizeHint = rekeySizeHint(_vaultSize);
     final canRekey = _canRekey;
@@ -891,8 +892,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ],
 
-          // Change Password & Rekey (unlocked + writable)
-          if (unlocked && !readOnly) ...[
+          // Change Password & Rekey (unlocked + writable). In another app, that
+          // needs a computer.
+          if (unlocked && !readOnly && !isRemote) ...[
             const SizedBox(height: 14),
             Card(
               child: Padding(

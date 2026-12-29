@@ -1,11 +1,13 @@
-//! Puts a new vault into a folder of another app.
+//! Puts files into a folder of another app: those of a new vault
+//! ([`NewVault`]), and what is saved in one that is there ([`super::writer`]).
 //!
-//! Its packs go there while they are made, a few at the same time: the other
+//! The packs go there while they are made, a few at the same time: the other
 //! app may wait for its server after every piece that it writes. What could
 //! not be written is written again. Each file is read back: when an app loses
 //! its connection and finds another one, a part can be missing in the middle,
-//! and it does not say so. `vault.pxh` comes last, when everything else is
-//! there. So what is not finished is no vault, and it gets deleted.
+//! and it does not say so. `vault.pxh` of a new vault comes last, when
+//! everything else is there. So what is not finished is no vault, and it gets
+//! deleted.
 //!
 //! Everything here is encrypted. Of what goes wrong only the kind is told, and
 //! not the address of a file, which may have the name of a server in it.
@@ -16,7 +18,7 @@ use crate::errors::AppError;
 use crate::guard;
 use crate::providers::{FilePickerProvider, PickedTreeInfo};
 use crate::tree::{DIR_MIME, DocChild};
-use pyxis_core::container::{ContainerError, PACKS_DIR, PackTarget, ROOTS_DIR, pack_name};
+use pyxis_core::container::{ContainerError, PACKS_DIR, PackTarget, ROOTS_DIR, pack_id, pack_name};
 use pyxis_core::problem::Problem;
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -63,9 +65,9 @@ impl Default for Patience {
 
 /// A folder in the other app.
 #[derive(Clone)]
-struct Folder {
-    id: String,
-    uri: String,
+pub(super) struct Folder {
+    pub(super) id: String,
+    pub(super) uri: String,
 }
 
 /// The folder of a vault that is being made in another app.
@@ -120,38 +122,25 @@ impl NewVault {
         &self.place
     }
 
-    /// Starts to write files there. `progress` gets the bytes that are written
-    /// (one that is not read back yet counts half), and is only called by who
-    /// waits for them.
+    /// Starts to write files there. `progress` gets the bytes that are written.
     pub(super) fn uploads(
         &self,
         patience: Patience,
         should_stop: impl Fn() -> bool + Send + Sync + 'static,
         progress: impl Fn(u64) + Send + Sync + 'static,
     ) -> Result<Arc<Uploads>, AppError> {
-        let shared = Arc::new(Shared {
-            picker: self.reach.picker.clone(),
-            tree: self.place.uri.clone(),
+        Uploads::start(
+            &self.reach,
+            &self.place,
+            self.packs.clone(),
             patience,
-            state: Mutex::new(State {
-                writing: vec![None; THREADS],
-                ..State::default()
-            }),
-            changed: Condvar::new(),
-        });
-        for me in 0..THREADS {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("pyxis-upload".into())
-                .spawn(move || shared.work(me))
-                .map_err(AppError::of)?;
-        }
-        Ok(Arc::new(Uploads {
-            shared,
-            packs: self.packs.clone(),
-            should_stop: Box::new(should_stop),
-            progress: Box::new(progress),
-        }))
+            Hooks {
+                should_stop: Box::new(should_stop),
+                progress: Box::new(move |done, _| progress(done)),
+                stored: Box::new(|_, _, _| {}),
+            },
+        )
+        .map(Arc::new)
     }
 
     /// Writes everything but the packs, which are there. The last one is
@@ -177,7 +166,8 @@ impl NewVault {
     fn check(&self, uploads: &Uploads, folder: &Folder) -> Result<(), AppError> {
         let started = Instant::now();
         loop {
-            let there = list(&self.reach, &self.place, &folder.id, &uploads.should_stop)?;
+            let stop = &uploads.should_stop;
+            let there = list(&self.reach, &self.place, &folder.id, stop)?;
             let there: HashSet<_> = there.iter().map(|c| (c.name.as_str(), c.size)).collect();
             let is_complete = (guard(&uploads.shared.state).written.iter())
                 .filter(|written| written.folder == folder.id)
@@ -228,7 +218,7 @@ fn cannot_write() -> AppError {
     e
 }
 
-fn list(
+pub(super) fn list(
     reach: &Reach,
     place: &Place,
     folder: &str,
@@ -237,7 +227,7 @@ fn list(
     one(reach, reach.list(place, folder), should_stop)
 }
 
-fn one<T: Send + 'static>(
+pub(super) fn one<T: Send + 'static>(
     reach: &Reach,
     job: Job<T>,
     should_stop: &dyn Fn() -> bool,
@@ -306,7 +296,7 @@ fn create(
 }
 
 /// Deletes what has these addresses. False if something may be left.
-fn discard(reach: &Reach, uris: Vec<String>) -> Result<bool, AppError> {
+pub(super) fn discard(reach: &Reach, uris: Vec<String>) -> Result<bool, AppError> {
     let jobs = uris.into_iter().map(|uri| {
         let picker = reach.picker.clone();
         Box::new(move || Ok(picker.discard_document(&uri))) as Job<bool>
@@ -349,7 +339,21 @@ pub(super) struct Uploads {
     shared: Arc<Shared>,
     packs: Folder,
     should_stop: Box<dyn Fn() -> bool + Send + Sync>,
-    progress: Box<dyn Fn(u64) + Send + Sync>,
+    progress: Box<dyn Fn(u64, u64) + Send + Sync>,
+}
+
+pub(super) type OnStored = Box<dyn Fn(&str, &str, &[u8]) + Send + Sync>;
+
+/// What whoever writes files has to say about it.
+pub(super) struct Hooks {
+    /// Asked by who waits.
+    pub(super) should_stop: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Gets the bytes that are written (one that is not read back yet counts
+    /// half) and those there are in all. Only called by who waits.
+    pub(super) progress: Box<dyn Fn(u64, u64) + Send + Sync>,
+    /// Gets the name, the address and the content of a file that is there.
+    /// Must not take long. Not called for one that was given up before.
+    pub(super) stored: OnStored,
 }
 
 /// What the threads have.
@@ -359,6 +363,7 @@ struct Shared {
     patience: Patience,
     state: Mutex<State>,
     changed: Condvar,
+    stored: OnStored,
 }
 
 #[derive(Default)]
@@ -369,6 +374,8 @@ struct State {
     /// Bytes of all these files.
     held: usize,
     written: Vec<Written>,
+    /// The names of files that are being written and are to be deleted then.
+    unwanted: HashSet<String>,
     /// Why it was given up.
     failed: Option<AppError>,
     is_over: bool,
@@ -380,8 +387,9 @@ struct Upload {
     bytes: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Writing {
+    name: Arc<str>,
     /// When it was started, or something was last written or read back.
     since: Instant,
     bytes: u64,
@@ -401,6 +409,12 @@ impl State {
         written.chain(writing).sum()
     }
 
+    /// Those that are written or are to be.
+    fn all_bytes(&self) -> u64 {
+        let written: u64 = self.written.iter().map(|file| file.bytes).sum();
+        written + self.held as u64
+    }
+
     fn is_idle(&self) -> bool {
         self.writing.iter().all(Option::is_none)
     }
@@ -413,9 +427,73 @@ impl State {
 }
 
 impl Uploads {
+    /// Starts the threads that write files into folders of this place.
+    pub(super) fn start(
+        reach: &Reach,
+        place: &Place,
+        packs: Folder,
+        patience: Patience,
+        hooks: Hooks,
+    ) -> Result<Uploads, AppError> {
+        let Hooks {
+            should_stop,
+            progress,
+            stored,
+        } = hooks;
+        let shared = Arc::new(Shared {
+            picker: reach.picker.clone(),
+            tree: place.uri.clone(),
+            patience,
+            state: Mutex::new(State {
+                writing: vec![None; THREADS],
+                ..State::default()
+            }),
+            changed: Condvar::new(),
+            stored,
+        });
+        // If a thread can't be started, dropping this ends the others.
+        let uploads = Uploads {
+            shared: shared.clone(),
+            packs,
+            should_stop,
+            progress,
+        };
+        for me in 0..THREADS {
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name("pyxis-upload".into())
+                .spawn(move || shared.work(me))
+                .map_err(AppError::of)?;
+        }
+        Ok(uploads)
+    }
+
+    /// Writes a pack, as [`put`](Self::put).
+    pub(super) fn put_pack(&self, id: &[u8; 16], bytes: Vec<u8>) -> Result<(), AppError> {
+        self.put(&self.packs, pack_name(id), bytes)
+    }
+
+    /// This file is not needed any more, if it is still on its way.
+    pub(super) fn forget(&self, name: &str) {
+        let mut state = guard(&self.shared.state);
+        let state = &mut *state;
+        if let Some(at) = state.waiting.iter().position(|upload| upload.name == name)
+            && let Some(upload) = state.waiting.remove(at)
+        {
+            state.held -= upload.bytes.len();
+        } else if state.writing.iter().flatten().any(|w| &*w.name == name) {
+            state.unwanted.insert(name.to_owned());
+        }
+    }
+
     /// Writes a file. Returns before that is done, unless there is much to
     /// write already.
-    fn put(&self, folder: &Folder, name: String, bytes: Vec<u8>) -> Result<(), AppError> {
+    pub(super) fn put(
+        &self,
+        folder: &Folder,
+        name: String,
+        bytes: Vec<u8>,
+    ) -> Result<(), AppError> {
         let mut state = guard(&self.shared.state);
         if let Some(e) = &state.failed {
             return Err(e.clone());
@@ -431,7 +509,7 @@ impl Uploads {
         self.wait_until(|state| state.held <= MAX_HELD)
     }
 
-    fn wait_for_all(&self) -> Result<(), AppError> {
+    pub(super) fn wait_for_all(&self) -> Result<(), AppError> {
         self.wait_until(|state| state.waiting.is_empty() && state.is_idle())
     }
 
@@ -449,12 +527,12 @@ impl Uploads {
             if let Some(e) = &state.failed {
                 return Err(e.clone());
             }
-            let (bytes, is_done) = (state.bytes(), is_done(&state));
+            let (bytes, all, is_done) = (state.bytes(), state.all_bytes(), is_done(&state));
             if !is_done {
                 let waited = self.shared.changed.wait_timeout(state, LOOK_EVERY);
                 drop(waited.unwrap_or_else(PoisonError::into_inner));
             }
-            (self.progress)(bytes);
+            (self.progress)(bytes, all);
             if is_done {
                 return Ok(());
             }
@@ -466,17 +544,19 @@ impl Uploads {
         guard(&self.shared.state).failed.clone()
     }
 
-    /// Nothing more is written after this, unless the other app is stuck.
-    pub(super) fn stop(&self) {
+    /// Nothing more is written after this, if it returns true. False if the
+    /// other app is stuck, or `leave` said not to wait for it any longer.
+    pub(super) fn stop(&self, leave: &dyn Fn() -> bool) -> bool {
         let mut state = guard(&self.shared.state);
         state.is_over = true;
         state.waiting.clear();
         self.shared.changed.notify_all();
         let give_up_at = Instant::now() + self.shared.patience.stop;
-        while !state.is_idle() && Instant::now() < give_up_at {
+        while !state.is_idle() && Instant::now() < give_up_at && !leave() {
             let waited = self.shared.changed.wait_timeout(state, LOOK_EVERY);
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
+        state.is_idle()
     }
 }
 
@@ -490,7 +570,7 @@ impl Drop for Uploads {
 
 impl PackTarget for Uploads {
     fn write(&self, id: [u8; 16], bytes: Vec<u8>) -> Result<(), ContainerError> {
-        (self.put(&self.packs, pack_name(&id), bytes)).map_err(|e| failed(&e))
+        self.put_pack(&id, bytes).map_err(|e| failed(&e))
     }
 
     fn finish(&self) -> Result<(), ContainerError> {
@@ -499,7 +579,7 @@ impl PackTarget for Uploads {
 }
 
 /// [`Uploads::error`] says more.
-fn failed(e: &AppError) -> ContainerError {
+pub(super) fn failed(e: &AppError) -> ContainerError {
     if e.code == Problem::Cancelled.code() {
         ContainerError::Cancelled
     } else {
@@ -521,8 +601,24 @@ fn cannot_save() -> AppError {
 impl Shared {
     fn work(&self, me: usize) {
         while let Some(upload) = self.next(me) {
-            let result = self.store(me, &upload);
+            let mut uri = None;
+            let result = self.store(me, &upload, &mut uri);
             let mut state = guard(&self.state);
+            // Nobody would know of a pack that is there after it was given up.
+            // A root was given up only if nobody could wait for it any longer,
+            // and all that it needs is there.
+            let is_pack = pack_id(&upload.name).is_some();
+            let is_unwanted = state.unwanted.remove(&upload.name) || (is_pack && state.is_over);
+            if result.is_err() || is_unwanted {
+                drop(state);
+                if let Some(uri) = &uri {
+                    // If that does not work, it is a file that no vault lists.
+                    self.picker.discard_document(uri);
+                }
+                state = guard(&self.state);
+            } else if let Some(uri) = &uri {
+                (self.stored)(&upload.name, uri, &upload.bytes);
+            }
             state.writing[me] = None;
             state.held -= upload.bytes.len();
             match result {
@@ -531,6 +627,7 @@ impl Shared {
                     name: upload.name,
                     bytes: upload.bytes.len() as u64,
                 }),
+                Err(_) if is_unwanted => {}
                 Err(e) => state.give_up(e),
             }
             drop(state);
@@ -546,6 +643,7 @@ impl Shared {
             }
             if let Some(upload) = state.waiting.pop_front() {
                 state.writing[me] = Some(Writing {
+                    name: upload.name.as_str().into(),
                     since: Instant::now(),
                     bytes: 0,
                 });
@@ -559,15 +657,16 @@ impl Shared {
     /// all. Whether to go on.
     fn moved(&self, me: usize, bytes: usize) -> bool {
         let mut state = guard(&self.state);
-        state.writing[me] = Some(Writing {
-            since: Instant::now(),
-            bytes: bytes as u64 / 2,
-        });
+        if let Some(writing) = &mut state.writing[me] {
+            writing.since = Instant::now();
+            writing.bytes = bytes as u64 / 2;
+        }
         !state.is_over
     }
 
-    fn store(&self, me: usize, upload: &Upload) -> Result<(), AppError> {
-        let mut result = self.try_to_store(me, upload, false);
+    /// `uri` is the address of the file, if there is one now.
+    fn store(&self, me: usize, upload: &Upload, uri: &mut Option<String>) -> Result<(), AppError> {
+        let mut result = self.try_to_store(me, upload, false, uri);
         for pause in self.patience.pauses {
             match &result {
                 Err(e) if e.code != Problem::DiskFull.code() => {}
@@ -576,7 +675,7 @@ impl Shared {
             if !self.pause(me, 0, pause) {
                 break;
             }
-            result = self.try_to_store(me, upload, true);
+            result = self.try_to_store(me, upload, true, uri);
         }
         result
     }
@@ -595,7 +694,13 @@ impl Shared {
         false
     }
 
-    fn try_to_store(&self, me: usize, upload: &Upload, is_again: bool) -> Result<(), AppError> {
+    fn try_to_store(
+        &self,
+        me: usize,
+        upload: &Upload,
+        is_again: bool,
+        made: &mut Option<String>,
+    ) -> Result<(), AppError> {
         let picker = &*self.picker;
         // The other app may have made the file and then lost its connection.
         // Another one would get another name.
@@ -615,6 +720,7 @@ impl Shared {
                 create(picker, &self.tree, parent, &upload.name, FILE_MIME)?
             }
         };
+        *made = Some(uri.clone());
         let mut file = picker.open_content_write(&uri).map_err(|_| cannot_save())?;
         let mut written = 0;
         let result = (upload.bytes.chunks(PIECE)).try_for_each(|piece| {

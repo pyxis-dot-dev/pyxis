@@ -12,6 +12,8 @@ import 'package:pyxis/features/auth/auth_screens.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
 import 'package:pyxis/features/browser/vault_shell.dart';
 import 'package:pyxis/features/container/container_screen.dart';
+import 'package:pyxis/features/container/remote_vault.dart';
+import 'package:pyxis/features/settings/settings_screen.dart';
 import 'package:pyxis/media/media_cache.dart';
 
 import 'fake_backend.dart';
@@ -44,6 +46,7 @@ void main() {
       ..remote = FfiRemoteDetails(
         name: 'Photos',
         cachedBytes: BigInt.from(3 * 1024 * 1024),
+        needsPermission: true,
       );
     final app = PyxisAppController(backend);
     addTearDown(() async {
@@ -142,7 +145,7 @@ void main() {
     ];
     await app.refreshVaults();
     await show(tester, app, () => StartScreen(controller: app));
-    expect(find.text('On a server, view only'), findsOneWidget);
+    expect(find.text('On a server'), findsOneWidget);
     Finder menu(String id) => find.byKey(Key('vault-actions-$id'));
     final remove = find.text('Remove from the list…');
     // One in the app's own folder is always there.
@@ -225,6 +228,7 @@ void main() {
     expect(find.textContaining('has been uploaded'), findsOneWidget);
     expect(find.textContaining('on a computer to merge'), findsOneWidget);
     expect(find.text('Merge…'), findsNothing);
+    expect(find.textContaining('only allowed to read'), findsOneWidget);
 
     backend.fakeSync = FfiSyncStatus(
       unread: BigInt.zero,
@@ -240,7 +244,49 @@ void main() {
     await tap(tester, look);
     expect(backend.refreshCalls, 2);
     expect(app.error, isNull);
+    // What is left is how it can be changed.
+    expect(find.textContaining('on a computer to merge'), findsNothing);
+    await tap(tester, find.byTooltip('Dismiss'));
     expect(banner, findsNothing);
+  });
+
+  testWidgets('one that can be changed offers to add files', (tester) async {
+    final (backend, app) = await start(tester);
+    backend.remoteReadOnly = false;
+    backend.remote = FfiRemoteDetails(
+      name: 'Photos',
+      cachedBytes: BigInt.zero,
+      needsPermission: false,
+    );
+    await app.pickRemoteVault();
+    await app.unlockWithPassword(_password);
+    backend.fakeSync = FfiSyncStatus(
+      unread: BigInt.zero,
+      others: BigInt.one,
+      missing: const [],
+      bothKept: const [],
+    );
+    final browser = BrowserController(app);
+    addTearDown(browser.dispose);
+    await show(
+      tester,
+      app,
+      () => VaultShell(app: app, browser: browser, onOpenMerge: () {}),
+    );
+    expect(find.text('View only'), findsNothing);
+    expect(find.byTooltip('Add to vault'), findsOneWidget);
+    expect(find.byKey(const Key('look-for-changes')), findsOneWidget);
+    expect(find.textContaining('Look for changes again'), findsOneWidget);
+    expect(find.textContaining('only allowed to read'), findsNothing);
+
+    // Its password is only changed on a computer.
+    await show(tester, app, () => SettingsScreen(app: app));
+    expect(find.text('Change password'), findsNothing);
+    expect(find.textContaining('Recovery Key'), findsNothing);
+    await show(tester, app, () => ContainerScreen(app: app));
+    expect(find.textContaining('stay in Pyxis'), findsOneWidget);
+    expect(find.text('Integrity check'), findsNothing);
+    expect(find.text('Other copies'), findsNothing);
   });
 
   testWidgets('its details offer only what works', (tester) async {
@@ -249,6 +295,7 @@ void main() {
     await app.unlockWithPassword(_password);
     await show(tester, app, () => ContainerScreen(app: app));
     expect(find.text('Vault details'), findsOneWidget);
+    expect(find.textContaining('choose its folder again'), findsOneWidget);
     for (final title in [
       'Container capacity',
       'Other copies',
@@ -311,5 +358,36 @@ void main() {
   test('its problems have their own words', () {
     expect(PyxisUiError.from(_unreachable).code, 'unreachable');
     expect(PyxisUiError(code: 'view-only').code, 'view-only');
+  });
+
+  testWidgets('a vault in a slow folder shows how far it is, with a Cancel', (
+    tester,
+  ) async {
+    final (backend, app) = await start(tester);
+    backend.remote = null;
+    app.busy = true;
+    // The spinner never settles.
+    Future<void> look() => tester.pumpWidget(
+      MaterialApp(
+        key: UniqueKey(),
+        theme: buildPyxisTheme(),
+        home: UnlockScreen(controller: app),
+      ),
+    );
+    await look();
+    expect(find.byType(RemoteWait), findsNothing);
+    app.progress = const ProgressState(
+      label: 'Opening the vault…',
+      done: 16,
+      total: 32,
+      cancellable: true,
+      bytes: false,
+    );
+    await look();
+    expect(find.text('Opening the vault…'), findsOneWidget);
+    expect(find.text('Cancel'), findsOneWidget);
+    app
+      ..progress = null
+      ..busy = false;
   });
 }

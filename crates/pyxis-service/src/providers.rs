@@ -93,7 +93,8 @@ pub trait FilePickerProvider: Send + Sync + 'static {
     }
 
     /// Android: SAF folder picker for a vault in another app. The permission
-    /// to read it is kept until [`release_tree`](Self::release_tree).
+    /// to read it, and to change it if that app allows it, is kept until
+    /// [`release_tree`](Self::release_tree).
     fn pick_remote_tree(&self) -> Result<Option<PickedTreeInfo>, AppError> {
         Err(AppError::kind(Problem::NotOnThisDevice))
     }
@@ -111,9 +112,15 @@ pub trait FilePickerProvider: Send + Sync + 'static {
     }
 
     /// Android: what [`pick_new_vault_tree`](Self::pick_new_vault_tree) gave
-    /// can be read until [`release_tree`](Self::release_tree).
+    /// can be read and changed until [`release_tree`](Self::release_tree).
     fn keep_tree(&self, _tree_uri: &str) -> Result<(), AppError> {
         Err(AppError::kind(Problem::NotOnThisDevice))
+    }
+
+    /// Android: whether the user has allowed Pyxis to change files in a
+    /// picked tree, and not only to read them.
+    fn can_change_tree(&self, _tree_uri: &str) -> bool {
+        false
     }
 
     /// Android: list children of a folder inside a picked SAF tree. Fails if

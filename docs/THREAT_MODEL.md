@@ -810,9 +810,10 @@ through Dart.
   entries, each folder once) and the same name rules as on a computer; a
   folder picker open counts like the file picker for the background-lock
   exception (5 minutes at most).
-* **A vault on a server** is read through another app that you chose, such as an SFTP app. That app and the
-  server see what a sync service would see (§2, *Vaults for a synced folder*), and also **which parts are
-  read and when**: opening a file reads the packs with its data. They never get a key, a password or anything
+* **A vault on a server** is read and changed through another app that you chose, such as an SFTP app. That app
+  and the server see what a sync service would see (§2, *Vaults for a synced folder*), and also **which parts
+  are read and when**: opening a file reads the packs with its data. They see **when you change something and
+  how much is uploaded**, too. They never get a key, a password or anything
   decrypted, and every page they give is authenticated. They can keep data back, which shows as "can't be
   reached" or as not completely uploaded, and they can show an **older state** of the vault, which nothing can
   detect. On the phone, in Pyxis's private storage (`<app data>/remote/`, not in backups):
@@ -824,10 +825,14 @@ through Dart.
     name there and the path.** It is never logged or put into an error message. It is deleted when the vault is
     removed from the list, or once it is locked if "Remember the vaults you open" is off.
   A vault can also be **copied there**. That app gets only encrypted files, and Pyxis may write in the folder you
-  pick until it is closed. Pyxis reads every file back and compares it before the copy counts as done, because an
+  pick for as long as the vault is on the list. Pyxis reads every file back and compares it before the copy counts as done, because an
   app that loses its connection can leave a gap without saying so. What a server damages after that is noticed
   when you open the file. A copy that was not finished is no vault, but if it can't be deleted, its encrypted
   files stay on the server, and Pyxis says so.
+  **Changes** are saved in the same way: only new, encrypted files are added, and no file that is there is
+  replaced. The other app can say that it stored something and lose it later, or delete the vault, as any server
+  can: keep a backup. Pyxis has the right to write in that folder until the vault is removed from the list, but
+  the password is still needed to add anything that a device would accept.
 * **Memory.** Argon2 "Paranoid" (1 GiB) can't be chosen for a new vault,
   and before unlocking Pyxis checks that the vault's Argon2 memory plus 64
   MiB is free, so a phone doesn't kill the app mid-unlock. Decrypted

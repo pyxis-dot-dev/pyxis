@@ -519,6 +519,9 @@ class FakePyxisBackend implements PyxisBackend {
 
   /// The vault in another app that is open, or that can be chosen.
   FfiRemoteDetails? remote;
+
+  /// Pyxis is only allowed to read it.
+  bool remoteReadOnly = true;
   int refreshCalls = 0;
   int interruptCalls = 0;
   final List<String> forgotten = [];
@@ -550,7 +553,11 @@ class FakePyxisBackend implements PyxisBackend {
   void setRemoteCacheLimit(int? limitBytes) {
     remoteCacheLimitBytes = limitBytes;
     if (limitBytes == 0 && remote != null) {
-      remote = FfiRemoteDetails(name: remote!.name, cachedBytes: BigInt.zero);
+      remote = FfiRemoteDetails(
+        name: remote!.name,
+        cachedBytes: BigInt.zero,
+        needsPermission: remoteReadOnly,
+      );
     }
   }
 
@@ -668,7 +675,11 @@ class FakePyxisBackend implements PyxisBackend {
       ),
     );
     selectedPath = '/data/remote/${p.id}';
-    remote = FfiRemoteDetails(name: p.label, cachedBytes: BigInt.zero);
+    remote = FfiRemoteDetails(
+      name: p.label,
+      cachedBytes: BigInt.zero,
+      needsPermission: remoteReadOnly,
+    );
     return FfiFolderInfo(
       path: p.label,
       kind: 'vault',
@@ -709,7 +720,11 @@ class FakePyxisBackend implements PyxisBackend {
 
   @override
   Future<void> clearRemoteCache() async {
-    remote = FfiRemoteDetails(name: remote!.name, cachedBytes: BigInt.zero);
+    remote = FfiRemoteDetails(
+      name: remote!.name,
+      cachedBytes: BigInt.zero,
+      needsPermission: remoteReadOnly,
+    );
   }
 
   @override
@@ -920,7 +935,7 @@ class FakePyxisBackend implements PyxisBackend {
   Future<FfiVaultInfo> vaultInfo() async => FfiVaultInfo(
     algorithm: 'XChaCha20-Poly1305',
     algorithmId: 1,
-    readOnly: readOnly || remote != null,
+    readOnly: readOnly || (remote != null && remoteReadOnly),
     remote: remote != null,
     warning: vaultWarning,
     reservedBytes: BigInt.from(16 * 1024 * 1024),

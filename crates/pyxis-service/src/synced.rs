@@ -8,16 +8,28 @@
 //! more work, or arrives later, is offered like any other copy (`merge.rs`).
 
 use crate::errors::AppError;
+use crate::providers::EventSink;
 use crate::remote::NewSynced;
-use crate::{AppService, Feature, Session};
-use pyxis_core::container::{self, Container, MAX_PACK_PAGE_SIZE, PACK_PAGE_SIZE, SyncState};
+use crate::{AppService, Feature, Progress, ProgressUnit, Session, guard};
+use pyxis_core::container::{
+    self, Container, MAX_PACK_PAGE_SIZE, Opening, PACK_PAGE_SIZE, SyncState,
+};
 use pyxis_core::problem::Problem;
 use pyxis_core::store::{self, VaultLock};
 use pyxis_core::vault::{self, EntryId, Header, Layout};
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
+
+/// How long old files are deleted while somebody waits for the vault to open.
+/// The next time goes on with it.
+const CLEANING: Duration = Duration::from_secs(3);
+/// Opening that is done sooner shows nothing.
+const SAY_AFTER: Duration = Duration::from_secs(1);
 
 /// Whether the vault has the pack layout, for synced folders.
 pub(crate) fn is_synced(header: &Header) -> bool {
@@ -94,10 +106,67 @@ impl From<&SyncState> for SyncStatus {
 pub(crate) fn catch_up(
     container: &mut Container,
     lock: &VaultLock,
+    should_stop: &dyn Fn() -> bool,
 ) -> Result<Vec<(EntryId, EntryId)>, AppError> {
-    let merged = container.merge_other_states(lock, &|| false);
-    container.delete_expired(lock).map_err(AppError::of)?;
+    let merged = container.merge_other_states(lock, should_stop);
+    if should_stop() {
+        return Err(AppError::kind(Problem::Cancelled));
+    }
+    let start = Instant::now();
+    let goes_on = || start.elapsed() < CLEANING && !should_stop();
+    container
+        .delete_expired_while(lock, &goes_on)
+        .map_err(AppError::of)?;
     Ok(merged.both_kept)
+}
+
+/// Runs `f`, which opens a vault that may be on a server. If that takes long,
+/// it says so, and how far it is.
+pub(crate) fn with_opening<T>(
+    events: &dyn EventSink,
+    should_stop: &(dyn Fn() -> bool + Sync),
+    f: impl FnOnce(&Opening<'_>) -> T,
+) -> T {
+    let start = Instant::now();
+    let shown = Mutex::new((0, 0));
+    let show = || {
+        let (done, total) = *guard(&shown);
+        events.progress(Progress {
+            label: "Opening the vault…".into(),
+            done,
+            total,
+            cancellable: true,
+            unit: ProgressUnit::Items,
+        });
+    };
+    let progress = |done: u64, total: u64| {
+        {
+            let mut shown = guard(&shown);
+            shown.0 = done.max(shown.0);
+            shown.1 = total;
+        }
+        // The events are for people: not one for every file.
+        if done.is_multiple_of(16) && start.elapsed() >= SAY_AFTER {
+            show();
+        }
+    };
+    std::thread::scope(|scope| {
+        let (ended, end) = mpsc::channel::<()>();
+        // Also if nothing is counted yet: there has to be a Cancel button.
+        let timer = std::thread::Builder::new().name("pyxis-opening".into());
+        let _ = timer.spawn_scoped(scope, || {
+            let end = end;
+            if end.recv_timeout(SAY_AFTER) == Err(RecvTimeoutError::Timeout) {
+                show();
+            }
+        });
+        let result = f(&Opening {
+            progress: &progress,
+            should_stop,
+        });
+        drop(ended);
+        result
+    })
 }
 
 impl Session {
@@ -145,7 +214,8 @@ impl Session {
                 return Ok(None);
             };
             let name = |id: &EntryId| c.meta(id).ok().map(|(name, _)| name);
-            let pairs = (self.both_kept.iter()).filter_map(|(a, b)| Some([name(a)?, name(b)?]));
+            let both_kept = guard(&self.both_kept);
+            let pairs = (both_kept.iter()).filter_map(|(a, b)| Some([name(a)?, name(b)?]));
             Ok(Some(SyncStatus {
                 both_kept: pairs.flatten().collect(),
                 ..SyncStatus::from(&sync)

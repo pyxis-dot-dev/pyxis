@@ -79,8 +79,8 @@ pub use merge::{
 pub use mutate::{ContainerChanges, ContainerOutcome};
 pub use packs::{
     Ahead, CleanupPlan, Expired, MAX_PACK_PAGE_SIZE, OtherState, PACK_PAGE_SIZE, PACKS_DIR,
-    PackFile, PackPage, PackSource, PackTarget, ROOT_LEN, ROOTS_DIR, SourceError, SyncState,
-    is_root_name, pack_files, pack_id, pack_name,
+    PackFile, PackPage, PackPlace, PackSource, PackTarget, ROOT_LEN, ROOTS_DIR, SourceError,
+    SyncState, is_root_name, pack_files, pack_id, pack_name, root_name,
 };
 pub use plan::{
     ContainerConflict, ContainerConflictKind, ContainerSource, Planned, available_name,
@@ -586,6 +586,15 @@ impl Disk {
         }
     }
 
+    /// [`ContainerError::ViewOnly`] unless new files can be written, wherever
+    /// the vault is.
+    fn check_writable(&self) -> Result<(), ContainerError> {
+        match self {
+            Disk::File(_) => Ok(()),
+            Disk::Packs(packs) => packs.check_writable(),
+        }
+    }
+
     /// The envelope of a page.
     fn read_page(
         &self,
@@ -617,6 +626,33 @@ impl Disk {
 const NO_SINGLE_FILE: ContainerError =
     ContainerError::InvalidInput("internal: a pack vault has no vault.pxc");
 
+/// Somebody who waits until a vault is open.
+#[derive(Clone, Copy)]
+pub struct Opening<'a> {
+    /// Gets how many of the vault's saves were read, and how many there are.
+    pub progress: &'a (dyn Fn(u64, u64) + Sync),
+    /// Then it ends with [`ContainerError::Cancelled`].
+    pub should_stop: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl Default for Opening<'_> {
+    fn default() -> Self {
+        Opening {
+            progress: &|_, _| {},
+            should_stop: &|| false,
+        }
+    }
+}
+
+impl Opening<'_> {
+    fn check(&self) -> Result<(), ContainerError> {
+        if (self.should_stop)() {
+            return Err(ContainerError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
 /// An unlocked container. The caller must keep the `VaultLock` they opened
 /// it with for as long as they write (and until they drop this).
 pub struct Container {
@@ -625,7 +661,8 @@ pub struct Container {
     /// is staged under a temporary name.
     path: PathBuf,
     disk: Disk,
-    /// True when opened read-only (no lock, zero writes) or from a `PackSource`.
+    /// True when opened read-only (no lock, zero writes) or from a `PackSource`
+    /// that is no `PackPlace`.
     read_only: bool,
     /// The commit `vault.pxc` must still be at when we write to it.
     mark: guard::DiskMark,
@@ -2471,13 +2508,20 @@ impl Container {
     /// Opens an existing container vault. `lock` must be the exclusive lock
     /// for `dir` (from `store::open_exclusive`).
     pub fn open(dir: &Path, key: VaultKey, lock: &VaultLock) -> Result<Container, ContainerError> {
-        Container::open_at(
-            dir,
-            &dir.join(HEADER_FILE),
-            &dir.join(CONTAINER_FILE),
-            key,
-            lock,
-        )
+        Container::open_watched(dir, key, lock, &Opening::default())
+    }
+
+    /// [`open`](Self::open) for somebody who waits. A pack vault has a small
+    /// file for every save of the last month, which takes long if its folder is
+    /// on a server.
+    pub fn open_watched(
+        dir: &Path,
+        key: VaultKey,
+        lock: &VaultLock,
+        opening: &Opening<'_>,
+    ) -> Result<Container, ContainerError> {
+        let (header, container) = (dir.join(HEADER_FILE), dir.join(CONTAINER_FILE));
+        Container::open_paths(dir, &header, &container, key, lock, opening)
     }
 
     /// Opens a pack vault for viewing whose packs are in `source`. `dir` has
@@ -2497,7 +2541,7 @@ impl Container {
                 "only a vault for a synced folder can be opened from somewhere else",
             ));
         }
-        Container::open_packs(dir, params, key, Some(source), true)
+        Container::open_packs(dir, params, key, Some(source), true, &Opening::default())
     }
 
     /// Opens an existing vault (either single-file `vault.pxc` or pack layout)
@@ -2508,7 +2552,7 @@ impl Container {
         let container_path = dir.join(CONTAINER_FILE);
         let params = read_checked_header(&header_path, &key)?.container().clone();
         if params.layout != Layout::SingleFile {
-            return Container::open_packs(dir, params, key, None, true);
+            return Container::open_packs(dir, params, key, None, true, &Opening::default());
         }
         Container::open_single_file(dir, &container_path, params, key, true)
     }
@@ -2516,7 +2560,7 @@ impl Container {
     /// Whether this vault can only be read (remote `PackSource` or opened
     /// strictly read-only via [`Container::open_readonly`]).
     pub fn is_view_only(&self) -> bool {
-        self.read_only || self.disk.check_local().is_err()
+        self.read_only || self.disk.check_writable().is_err()
     }
 
     /// Opens a container from explicit header and container paths (used to
@@ -2528,10 +2572,22 @@ impl Container {
         key: VaultKey,
         lock: &VaultLock,
     ) -> Result<Container, ContainerError> {
+        let opening = Opening::default();
+        Container::open_paths(dir, header_path, container_path, key, lock, &opening)
+    }
+
+    fn open_paths(
+        dir: &Path,
+        header_path: &Path,
+        container_path: &Path,
+        key: VaultKey,
+        lock: &VaultLock,
+        opening: &Opening<'_>,
+    ) -> Result<Container, ContainerError> {
         check_lock(lock, dir)?;
         let params = read_checked_header(header_path, &key)?.container().clone();
         if params.layout != Layout::SingleFile {
-            return Container::open_packs(dir, params, key, None, false);
+            return Container::open_packs(dir, params, key, None, false, opening);
         }
         Container::open_single_file(dir, container_path, params, key, false)
     }
@@ -3705,6 +3761,9 @@ impl Container {
     /// writes `vault.pxh`.
     pub(crate) fn ensure_can_write_header(&self) -> Result<(), ContainerError> {
         self.check_can_commit()?;
+        // Another place may have no way to put a new file in the place of an
+        // old one at once. A vault without `vault.pxh` is lost.
+        self.disk.check_local()?;
         self.check_file()
     }
 
@@ -3712,7 +3771,7 @@ impl Container {
         if self.read_only {
             return Err(ContainerError::ViewOnly);
         }
-        self.disk.check_local()?;
+        self.disk.check_writable()?;
         if self.health != SuperblockHealth::Clean {
             return Err(ContainerError::UncertainState);
         }

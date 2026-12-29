@@ -175,9 +175,10 @@ impl Session {
         self.container_health() == Some(SuperblockHealth::Degraded)
     }
 
-    /// A vault in another app or opened strictly read-only is too.
+    /// A vault that was opened strictly read-only is too, and one in another
+    /// app, unless files can be made there.
     pub fn is_read_only(&self) -> bool {
-        self.force_read_only || self.remote.is_some() || self.is_degraded()
+        self.force_read_only || self.is_view_only_remote() || self.is_degraded()
     }
 
     pub fn features(&self) -> VaultFeatures {
@@ -211,10 +212,9 @@ impl Session {
     }
 
     pub fn require_mutable(&self) -> Result<(), AppError> {
-        if self.force_read_only {
+        if self.force_read_only || self.is_view_only_remote() {
             return Err(crate::remote::view_only());
         }
-        self.require_local()?;
         if self.is_degraded() {
             Err(AppError::of(ContainerError::UncertainState))
         } else {
@@ -232,7 +232,7 @@ impl Session {
     ) -> Result<T, AppError> {
         self.with_container(f)
             .ok_or_else(|| AppError::from("The vault's container is not open."))?
-            .map_err(|e| self.container_error(e))
+            .map_err(|e| self.read_error(e))
     }
 
     fn with_container_mut<T>(&self, f: impl FnOnce(&mut Container) -> T) -> Option<T> {
@@ -292,7 +292,7 @@ impl Session {
         new_keyfile_digest: Option<&[u8; 32]>,
         new_kdf: Option<pyxis_core::KdfParams>,
     ) -> Result<pyxis_core::vault::Header, AppError> {
-        self.require_mutable()?;
+        self.require_new_header()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -315,7 +315,7 @@ impl Session {
         old_header: &pyxis_core::vault::Header,
         new_header: &pyxis_core::vault::Header,
     ) -> Result<(), AppError> {
-        self.require_mutable()?;
+        self.require_new_header()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
@@ -348,10 +348,10 @@ impl Session {
         if image.is_empty() || image.len() > pyxis_core::thumbs::THUMB_MAX_IMAGE {
             return;
         }
-        if self.closed.load(Ordering::SeqCst) || self.is_read_only() {
+        if self.closed.load(Ordering::SeqCst) || self.is_read_only() || !self.keeps_preview(&id) {
             return;
         }
-        if guard(&self.lock).is_none() {
+        if self.remote.is_none() && guard(&self.lock).is_none() {
             return;
         }
         guard(&self.pending_image_thumbs).insert(id, image);
@@ -464,9 +464,11 @@ impl Session {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
-        self.with_held_lock(|lock| {
+        let id = self.with_held_lock(|lock| {
             self.with_container_mut_res(|c| c.add_from_reader(lock, name, size, reader))
-        })
+        })?;
+        self.was_added(id);
+        Ok(id)
     }
 
     /// Starts streaming a new file of unknown length into the container
@@ -503,7 +505,10 @@ impl Session {
             self.container_stream_abort(sid);
             return Err(AppError::locked());
         }
-        self.with_held_lock(|lock| self.with_container_mut_res(|c| c.stream_finish(lock, sid)))
+        let id = self
+            .with_held_lock(|lock| self.with_container_mut_res(|c| c.stream_finish(lock, sid)))?;
+        self.was_added(id);
+        Ok(id)
     }
 
     #[cfg(test)]
@@ -583,7 +588,14 @@ impl Session {
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
-        self.with_held_lock(|lock| self.with_container_mut_res(|c| c.add_batch(lock, source)))
+        let outcome =
+            self.with_held_lock(|lock| self.with_container_mut_res(|c| c.add_batch(lock, source)))?;
+        for status in &outcome.statuses {
+            if let container::BatchAddStatus::Added(id) = status {
+                self.was_added(*id);
+            }
+        }
+        Ok(outcome)
     }
 
     pub fn container_delete(&self, id: &EntryId) -> Result<(), AppError> {
@@ -664,6 +676,7 @@ impl Session {
     /// Compact the container to the smallest bucket that fits its contents,
     /// rewriting live pages toward the front and truncating trailing space.
     pub fn container_compact(&self) -> Result<Option<CompactionPlanDto>, AppError> {
+        self.require_local()?;
         self.require_mutable()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -683,6 +696,7 @@ impl Session {
         progress: &mut dyn FnMut(u64, u64),
         should_stop: &dyn Fn() -> bool,
     ) -> Result<(), AppError> {
+        self.require_local()?;
         self.require_mutable()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());

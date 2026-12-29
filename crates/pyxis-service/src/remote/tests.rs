@@ -1,6 +1,6 @@
 use super::*;
 use crate::providers::{FilePickerProvider, HostProviders, PickedTreeInfo, StaticPathsProvider};
-use crate::tree::{DIR_MIME, DocChild};
+use crate::tree::{DIR_MIME, DocChild, FLAG_DIR_SUPPORTS_CREATE};
 use crate::vaults::VaultPlace;
 use crate::{DrainOps, media};
 use pyxis_core::container::{PACKS_DIR, ROOTS_DIR};
@@ -12,6 +12,7 @@ use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 mod copy;
+mod save;
 
 const PASSWORD: &str = "remote-test-pass";
 const PAGE: u32 = 1024;
@@ -35,6 +36,10 @@ struct OtherApp {
     granted: AtomicUsize,
     /// The id of the folder that the user chooses next.
     chosen: Mutex<String>,
+    /// It says that files can be made in its folders.
+    takes_files: AtomicBool,
+    /// The user has allowed Pyxis to change them.
+    may_change: AtomicBool,
     /// How it writes.
     writes: copy::Writes,
 }
@@ -90,6 +95,11 @@ impl FilePickerProvider for OtherApp {
         Ok(())
     }
 
+    fn can_change_tree(&self, tree_uri: &str) -> bool {
+        assert!(tree_uri.starts_with("content://app/tree/root"));
+        self.may_change.load(Ordering::SeqCst)
+    }
+
     fn create_document(
         &self,
         _tree: &str,
@@ -130,7 +140,11 @@ impl FilePickerProvider for OtherApp {
                     } else {
                         self.writes.len_of(meta.len())
                     },
-                    flags: 0,
+                    flags: if meta.is_dir() && self.takes_files.load(Ordering::SeqCst) {
+                        FLAG_DIR_SUPPORTS_CREATE
+                    } else {
+                        0
+                    },
                 }
             })
             .collect())
@@ -139,6 +153,10 @@ impl FilePickerProvider for OtherApp {
     fn open_content_read(&self, uri: &str) -> Result<File, AppError> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         self.answer()?;
+        if self.writes.breaks_now(uri) {
+            self.is_offline.store(true, Ordering::SeqCst);
+            self.answer()?;
+        }
         self.writes.read(&self.path(uri))
     }
 }
@@ -172,6 +190,8 @@ impl World {
             opened: AtomicUsize::new(0),
             granted: AtomicUsize::new(0),
             chosen: Mutex::new("root".into()),
+            takes_files: AtomicBool::new(false),
+            may_change: AtomicBool::new(false),
             writes: copy::Writes::default(),
         });
         fs::create_dir(&app.server).unwrap();

@@ -91,6 +91,15 @@ impl Container {
     /// while data is missing, or while other states are to be merged or cannot
     /// be read yet.
     pub fn delete_expired(&mut self, lock: &VaultLock) -> Result<Expired, ContainerError> {
+        self.delete_expired_while(lock, &|| true)
+    }
+
+    /// The same as long as `goes_on` says so. The rest is for the next time.
+    pub fn delete_expired_while(
+        &mut self,
+        lock: &VaultLock,
+        goes_on: &dyn Fn() -> bool,
+    ) -> Result<Expired, ContainerError> {
         check_lock(lock, &self.dir)?;
         let now = now();
         let Disk::Packs(packs) = &self.disk else {
@@ -105,7 +114,7 @@ impl Container {
         }
         let roots = self.expired_roots(now)?;
         let packs = self.disk.packs_mut()?;
-        let roots = packs.delete_roots(&roots);
+        let roots = packs.delete_roots(&roots, goes_on);
         // In case that a clock was wrong.
         let in_roots: HashSet<PackId> = (packs.replaced.iter())
             .chain(&packs.absorbed)
@@ -117,7 +126,7 @@ impl Container {
             .filter(|pack| pack.state.is_expired(now) && !in_roots.contains(&pack.id))
             .map(|pack| pack.id)
             .collect();
-        let packs = packs.delete_packs(&expired);
+        let packs = packs.delete_packs(&expired, goes_on);
         Ok(Expired { packs, roots })
     }
 
@@ -228,7 +237,7 @@ impl Container {
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
         check_lock(lock, &self.dir)?;
-        self.disk.packs()?;
+        self.disk.packs()?.check_local()?;
         self.ensure_can_commit()?;
         if self.has_open_streams() {
             return Err(ContainerError::InvalidInput(
@@ -268,12 +277,15 @@ impl Container {
         self.save_draft(next, Why::Compaction, crash)?;
         let now = now();
         let packs = self.disk.packs_mut()?;
-        packs.delete_roots(&packs.replaced.iter().map(|root| root.id).collect());
+        packs.delete_roots(
+            &packs.replaced.iter().map(|root| root.id).collect(),
+            &|| true,
+        );
         let retired: Vec<PackId> = (self.index.packs.list.iter())
             .filter(|pack| pack.state.is_expired(now))
             .map(|pack| pack.id)
             .collect();
-        packs.delete_packs(&retired);
+        packs.delete_packs(&retired, &|| true);
         if drop_unread {
             packs.delete_old_unread(&self.index.packs)?;
         }
@@ -283,10 +295,11 @@ impl Container {
 
 impl Packs {
     /// Deletes these of the roots that were replaced. How many are gone.
-    fn delete_roots(&mut self, roots: &HashSet<RootId>) -> usize {
+    fn delete_roots(&mut self, roots: &HashSet<RootId>, goes_on: &dyn Fn() -> bool) -> usize {
         let before = self.replaced.len();
         let mut replaced = std::mem::take(&mut self.replaced);
-        replaced.retain(|root| !(roots.contains(&root.id) && self.delete_root(&root.id)));
+        replaced
+            .retain(|root| !(roots.contains(&root.id) && goes_on() && self.delete_root(&root.id)));
         self.replaced = replaced;
         let gone = before - self.replaced.len();
         if gone > 0 {
@@ -298,8 +311,9 @@ impl Packs {
     }
 
     /// Deletes the files of these packs that are here. How many are gone.
-    fn delete_packs(&self, packs: &[PackId]) -> usize {
+    fn delete_packs(&self, packs: &[PackId], goes_on: &dyn Fn() -> bool) -> usize {
         (packs.iter())
+            .take_while(|_| goes_on())
             .filter(|id| self.pack_path(id).exists() && self.delete_pack(id))
             .count()
     }
