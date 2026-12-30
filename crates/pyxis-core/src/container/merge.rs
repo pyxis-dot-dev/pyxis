@@ -105,6 +105,7 @@ impl OtherCopy {
             disk: &self.0.disk,
             key: &self.0.key,
             params: &self.0.params,
+            repair: None,
         }
     }
 }
@@ -656,6 +657,7 @@ impl Container {
             self.key_ref_clone(),
             self.params.clone(),
         );
+        let repair = self.repair.clone();
         let mut work_free = self.free.clone();
         let mut done = 0u64;
         progress(0, bytes);
@@ -666,6 +668,7 @@ impl Container {
                     disk: &disk,
                     key: &key,
                     params: &params,
+                    repair: repair.as_deref(),
                 },
                 Side::Theirs => other.pages(),
             };

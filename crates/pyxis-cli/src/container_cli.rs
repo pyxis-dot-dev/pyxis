@@ -7,7 +7,7 @@
 
 use super::{
     CliResult, ConflictArg, Passwords, TagAction, TrashAction, Unlocked, check_new_password,
-    confirm, create_new_file, describe_kdf, progress_bar, warn_about_strength,
+    confirm, create_new_file, describe_kdf, progress_bar, repair_cli, warn_about_strength,
 };
 use pyxis_core::container::{
     self, CheckReport, Container, ContainerChanges, ContainerConflictKind, ContainerError,
@@ -357,6 +357,9 @@ pub(crate) fn show_info(
             );
         }
     }
+    if pyxis_core::repair::is_protected(dir) {
+        println!("Repair data: yes (see `pyxis protect`)");
+    }
     for copy in container::find_copies(dir)? {
         println!("Other copy: {} (see `pyxis merge`)", copy.display());
     }
@@ -663,6 +666,7 @@ pub(crate) fn export(dir: &Path, name: &str, dest: &Path, unlocked: Unlocked) ->
         exported += 1;
         bytes += entry.size;
     }
+    repair_cli::tell_repaired(&c);
     println!(
         "Exported {exported} file(s) ({bytes} bytes) into {}.",
         dest.display()
@@ -696,6 +700,7 @@ pub(crate) fn extract(dir: &Path, id: &EntryId, output: &Path, unlocked: Unlocke
         return Err(e.into());
     }
     guard.disarm();
+    repair_cli::tell_repaired(&c);
     println!("Extracted {} -> {}", entry.name, output.display());
     Ok(())
 }
@@ -1160,9 +1165,15 @@ pub(crate) fn check(pw: &mut Passwords, dir: &Path) -> CliResult {
     )?;
     bar.finish_and_clear();
     print_check(&report);
+    let not_repaired = CheckReport {
+        repaired_pages: 0,
+        ..report.clone()
+    };
     if report.is_fully_ok() {
         println!("This container checked out. Nothing was changed.");
         Ok(())
+    } else if not_repaired.is_fully_ok() {
+        Err(format!("{} page(s) are damaged, but nothing is lost: run `pyxis protect` to repair them (the vault was not changed)", report.repaired_pages).into())
     } else if is_only_not_synced(&report) {
         Err("this folder is not completely synced or merged yet, as said above; nothing is known to be damaged (the vault was not changed)".into())
     } else {

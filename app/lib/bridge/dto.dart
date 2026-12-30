@@ -261,6 +261,10 @@ class FfiCheckView {
   /// Of a vault for a synced folder.
   final FfiSyncStatus? syncStatus;
 
+  /// Damaged pages that could be read with the repair data, so nothing in
+  /// them is lost.
+  final BigInt repairedPages;
+
   const FfiCheckView({
     required this.headerOk,
     required this.slots,
@@ -274,6 +278,7 @@ class FfiCheckView {
     required this.damaged,
     required this.partial,
     this.syncStatus,
+    required this.repairedPages,
   });
 
   @override
@@ -289,7 +294,8 @@ class FfiCheckView {
       healthy.hashCode ^
       damaged.hashCode ^
       partial.hashCode ^
-      syncStatus.hashCode;
+      syncStatus.hashCode ^
+      repairedPages.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -307,7 +313,8 @@ class FfiCheckView {
           healthy == other.healthy &&
           damaged == other.damaged &&
           partial == other.partial &&
-          syncStatus == other.syncStatus;
+          syncStatus == other.syncStatus &&
+          repairedPages == other.repairedPages;
 }
 
 /// What cleaning up a vault for a synced folder would do.
@@ -2254,6 +2261,48 @@ class FfiPresetView {
           memoryWarning == other.memoryWarning;
 }
 
+/// The repair data of the open vault (`vault.pxr`).
+class FfiProtection {
+  final bool isOn;
+  final BigInt bytes;
+
+  /// If not, it will be in a moment.
+  final bool upToDate;
+
+  /// Damaged pages that could not be repaired.
+  final BigInt lostPages;
+
+  /// Why it could not be brought up to date.
+  final String? problem;
+
+  const FfiProtection({
+    required this.isOn,
+    required this.bytes,
+    required this.upToDate,
+    required this.lostPages,
+    this.problem,
+  });
+
+  @override
+  int get hashCode =>
+      isOn.hashCode ^
+      bytes.hashCode ^
+      upToDate.hashCode ^
+      lostPages.hashCode ^
+      problem.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiProtection &&
+          runtimeType == other.runtimeType &&
+          isOn == other.isOn &&
+          bytes == other.bytes &&
+          upToDate == other.upToDate &&
+          lostPages == other.lostPages &&
+          problem == other.problem;
+}
+
 class FfiQuickPolicy {
   final int passwordEveryMins;
   final int idleMins;
@@ -2410,6 +2459,27 @@ class FfiRemoteDetails {
           name == other.name &&
           cachedBytes == other.cachedBytes &&
           needsPermission == other.needsPermission;
+}
+
+/// What a repair of the open vault did.
+class FfiRepaired {
+  final BigInt pages;
+
+  /// Damaged pages that could not be repaired.
+  final BigInt lost;
+
+  const FfiRepaired({required this.pages, required this.lost});
+
+  @override
+  int get hashCode => pages.hashCode ^ lost.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiRepaired &&
+          runtimeType == other.runtimeType &&
+          pages == other.pages &&
+          lost == other.lost;
 }
 
 class FfiSalvageView {
@@ -2975,6 +3045,9 @@ class FfiVaultDetails {
   final bool requiresKeyfile;
   final bool memoryLocked;
 
+  /// Missing if this vault can't have repair data.
+  final FfiProtection? protection;
+
   const FfiVaultDetails({
     required this.folder,
     required this.algorithm,
@@ -2992,6 +3065,7 @@ class FfiVaultDetails {
     required this.hasRecoveryKey,
     required this.requiresKeyfile,
     required this.memoryLocked,
+    this.protection,
   });
 
   @override
@@ -3011,7 +3085,8 @@ class FfiVaultDetails {
       synced.hashCode ^
       hasRecoveryKey.hashCode ^
       requiresKeyfile.hashCode ^
-      memoryLocked.hashCode;
+      memoryLocked.hashCode ^
+      protection.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3033,7 +3108,8 @@ class FfiVaultDetails {
           synced == other.synced &&
           hasRecoveryKey == other.hasRecoveryKey &&
           requiresKeyfile == other.requiresKeyfile &&
-          memoryLocked == other.memoryLocked;
+          memoryLocked == other.memoryLocked &&
+          protection == other.protection;
 }
 
 class FfiVaultFeatures {
@@ -3360,4 +3436,11 @@ sealed class PyxisEvent with _$PyxisEvent {
   /// Another program replaced the open vault's files. Nothing more can be
   /// saved to it; the open version can be kept as a copy.
   const factory PyxisEvent.vaultFileReplaced() = PyxisEvent_VaultFileReplaced;
+
+  /// Pages of the open vault were damaged. So many were repaired with the
+  /// repair data, and so many could not be.
+  const factory PyxisEvent.vaultRepaired({
+    required BigInt pages,
+    required BigInt lost,
+  }) = PyxisEvent_VaultRepaired;
 }

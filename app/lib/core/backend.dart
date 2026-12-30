@@ -367,6 +367,13 @@ abstract class PyxisBackend {
   Future<FfiCompactionPlan?> compactContainer();
   Future<FfiCheckView> checkContainer();
 
+  /// Makes repair data for the open vault, or checks the vault against it and
+  /// repairs what is damaged.
+  Future<FfiRepaired> protectVault();
+
+  /// Deletes the repair data of the open vault.
+  Future<void> unprotectVault();
+
   /// What a sync app still has to bring to the open vault. Null if it is not
   /// one for a synced folder.
   Future<FfiSyncStatus?> syncStatus();
@@ -891,6 +898,10 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<FfiCompactionPlan?> compactContainer() => _handle.compactContainer();
   @override
   Future<FfiCheckView> checkContainer() => _handle.checkContainer();
+  @override
+  Future<FfiRepaired> protectVault() => _handle.protectVault();
+  @override
+  Future<void> unprotectVault() => _handle.unprotectVault();
   @override
   Future<FfiSyncStatus?> syncStatus() => _handle.syncStatus();
   @override

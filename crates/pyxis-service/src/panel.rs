@@ -159,6 +159,8 @@ pub struct VaultDetails {
     pub has_recovery_key: bool,
     pub requires_keyfile: bool,
     pub master_key_locked: bool,
+    /// Missing if this vault can't have repair data.
+    pub protection: Option<crate::protect::ProtectionView>,
 }
 
 // ---- Vault size and free space (for the rekey hints) ---------------------------
@@ -612,6 +614,7 @@ impl AppService {
                 has_recovery_key: header.has_recovery_key(),
                 requires_keyfile: header.requires_keyfile(),
                 master_key_locked,
+                protection: session.protection_view(),
             })
         })
     }

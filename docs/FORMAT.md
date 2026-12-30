@@ -24,6 +24,7 @@ Contents:
 - [7. Single files: `pyxis encrypt` / `decrypt` (no vault)](#7-single-files-pyxis-encrypt--decrypt-no-vault)
 - [8. Quick unlock (Android): `quick.gvq` and `quick.gvs` (optional)](#8-quick-unlock-android-quickgvq-and-quickgvs-optional)
 - [9. Versions and compatibility](#9-versions-and-compatibility)
+- [10. `vault.pxr`: repair data (optional)](#10-vaultpxr-repair-data-optional)
 
 Conventions: `‖` is concatenation. Integers are **little-endian** unless marked **BE** (big-endian).
 "KiB" = 1024 bytes; "MiB" = 1,048,576 bytes. All random bytes come from the operating system's CSPRNG (`OsRng`).
@@ -36,6 +37,7 @@ Conventions: `‖` is concatenation. Integers are **little-endian** unless marke
 my-vault/
   vault.pxh                 header (version 3; 175 bytes with one password slot, at most 16 KiB)
   vault.pxc                 pre-allocated container file
+  vault.pxr                 repair data for both, if it is turned on (section 10)
   .pyxis.lock               advisory lock, empty, not secret; safe to delete when no program has the vault open
 ```
 
@@ -608,3 +610,76 @@ Holds HMAC-SHA256-authenticated quick-unlock policy rules, counters, and timesta
   field is refused with "made by a newer version of Pyxis"; nothing is changed.
 * Header magic `PYXH`, superblock `PXSB`, index `PXCI`, root `PXRT`.
 * Temp file suffix: `.pxtmp`.
+* `vault.pxr` has a version of its own. A reader that does not know it, or has no use for it, ignores the file.
+
+---
+
+## 10. `vault.pxr`: repair data (optional)
+
+With this file, damaged pages of `vault.pxc` can be worked out again, and so can a lost `vault.pxh`. If the
+file is there, repair data is turned on. It is made from encrypted pages without any key, and nothing in it is
+authenticated: **a reader must authenticate every page that it gets from it**, as any other page (§4.1). Only a
+vault with a single file can have it. (The files in `roots/` of the pack layout end in `.pxr` as well, but have
+nothing to do with it.)
+
+Here, *page* `i` is byte `i × page_size` and on of `vault.pxc`: pages 0 and 1 are the superblocks.
+
+**Stripes.** Every 768 pages are a group, and the last group can be smaller. A group of `n` pages has
+`s = ceil(n / 48)` stripes. Stripe `k` has the pages `k, k + s, k + 2s, …` of the group, at most 48. Each stripe
+has 3 parity pages. So up to 3 damaged pages of a stripe can be repaired, and in a full group up to 48 in a row.
+
+**Parity.** A byte is an element of the field with 256 elements and the polynomial `0x11D`. With `d_i` for a byte
+of page number `i` of the stripe (from 0), the parity pages have at the same place
+
+- `P0 = sum of d_i`, `P1 = sum of 2^i · d_i`, `P2 = sum of 4^i · d_i` (adding is XOR).
+
+**Blocks.** Pages are checked and repaired in blocks of `page_size / 64` bytes (rounded down), but at least 1024
+and at most 16384. The last block of a page also has what is left over. So 3 damaged blocks at each place of a
+stripe can be repaired, also if more than 3 of its pages are damaged. The hash of a block is the first 16 bytes
+of its SHA-256.
+
+**Layout:**
+
+| Part | Bytes |
+| --- | --- |
+| Head | 32768, see below |
+| For each stripe, in the order of the groups | record, then the 3 parity pages |
+
+| Head | Bytes |
+| --- | --- |
+| magic `PXRP` | 4 |
+| version = `1` | 1 |
+| length of the copy of `vault.pxh`, or 0 | 2 |
+| 0 | 1 |
+| vault id, as in the header (§3) | 16 |
+| page size | 4 |
+| number of pages in `vault.pxc`, with the superblocks | 4 |
+| SHA-256(`"pyxis/repair/head"` ‖ bytes 0–31 ‖ bytes 64–32767) | 32 |
+| copy of `vault.pxh`, then zeros | 32704 |
+
+| Record of a stripe with `d` pages | Bytes |
+| --- | --- |
+| SHA-256(`"pyxis/repair/stripe"` ‖ vault id ‖ number of its first page in the file ‖ `s` ‖ `d` ‖ the rest of the record), numbers with 4 bytes | 32 |
+| the first 16 bytes of each page (its `R`, §4.1) | 16 · d |
+| the hashes of the blocks of each page, then of each parity page | 16 · blocks · (d + 3) |
+
+A head or a record with a wrong hash is as good as none. A page whose hashes are all zeros was lost already when
+the record was written, and can't be repaired.
+
+**Bringing it up to date.** Other programs that change the vault may not know the file, so it can be older than the
+vault. That is no problem, because Pyxis can tell a page that was written from a damaged one:
+
+- Every write of a page has a new `R`, so all of its blocks change, and they look random. If the `R` or any block
+  is still the same, or a block is one byte again and again, or can't be read, but the page is not as recorded, it
+  is **damaged**. It is worked out from the record, and written back only if all its hashes are right.
+- If all blocks are new, the page **was written**. The stripe gets new parity and a new record.
+
+For speed, only the `R` of each page is compared, unless all of the vault is to be checked. A page that is damaged
+somewhere else is found when it is read: it does not authenticate.
+
+A superblock is repaired only if no page was written since the record. Otherwise the last save would be undone, and
+nobody would notice.
+
+**The copy of the header** is deleted from the file (length 0), and that is on the disk, before `vault.pxh` is
+replaced or a rekey is committed (§6.3). The new one is copied after that. Otherwise the old password would open the
+vault with the copy. The copy is used only if `vault.pxh` is missing or can't be parsed. It is then written back.

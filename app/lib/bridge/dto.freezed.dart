@@ -352,7 +352,7 @@ extension PyxisEventPatterns on PyxisEvent {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PyxisEvent_Progress value)?  progress,TResult Function( PyxisEvent_WindowHidden value)?  windowHidden,TResult Function( PyxisEvent_LockedInBackground value)?  lockedInBackground,TResult Function( PyxisEvent_FileDrop value)?  fileDrop,TResult Function( PyxisEvent_SharedWaiting value)?  sharedWaiting,TResult Function( PyxisEvent_VaultFileReplaced value)?  vaultFileReplaced,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PyxisEvent_Progress value)?  progress,TResult Function( PyxisEvent_WindowHidden value)?  windowHidden,TResult Function( PyxisEvent_LockedInBackground value)?  lockedInBackground,TResult Function( PyxisEvent_FileDrop value)?  fileDrop,TResult Function( PyxisEvent_SharedWaiting value)?  sharedWaiting,TResult Function( PyxisEvent_VaultFileReplaced value)?  vaultFileReplaced,TResult Function( PyxisEvent_VaultRepaired value)?  vaultRepaired,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case PyxisEvent_Progress() when progress != null:
@@ -361,7 +361,8 @@ return windowHidden(_that);case PyxisEvent_LockedInBackground() when lockedInBac
 return lockedInBackground(_that);case PyxisEvent_FileDrop() when fileDrop != null:
 return fileDrop(_that);case PyxisEvent_SharedWaiting() when sharedWaiting != null:
 return sharedWaiting(_that);case PyxisEvent_VaultFileReplaced() when vaultFileReplaced != null:
-return vaultFileReplaced(_that);case _:
+return vaultFileReplaced(_that);case PyxisEvent_VaultRepaired() when vaultRepaired != null:
+return vaultRepaired(_that);case _:
   return orElse();
 
 }
@@ -379,7 +380,7 @@ return vaultFileReplaced(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PyxisEvent_Progress value)  progress,required TResult Function( PyxisEvent_WindowHidden value)  windowHidden,required TResult Function( PyxisEvent_LockedInBackground value)  lockedInBackground,required TResult Function( PyxisEvent_FileDrop value)  fileDrop,required TResult Function( PyxisEvent_SharedWaiting value)  sharedWaiting,required TResult Function( PyxisEvent_VaultFileReplaced value)  vaultFileReplaced,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PyxisEvent_Progress value)  progress,required TResult Function( PyxisEvent_WindowHidden value)  windowHidden,required TResult Function( PyxisEvent_LockedInBackground value)  lockedInBackground,required TResult Function( PyxisEvent_FileDrop value)  fileDrop,required TResult Function( PyxisEvent_SharedWaiting value)  sharedWaiting,required TResult Function( PyxisEvent_VaultFileReplaced value)  vaultFileReplaced,required TResult Function( PyxisEvent_VaultRepaired value)  vaultRepaired,}){
 final _that = this;
 switch (_that) {
 case PyxisEvent_Progress():
@@ -388,7 +389,8 @@ return windowHidden(_that);case PyxisEvent_LockedInBackground():
 return lockedInBackground(_that);case PyxisEvent_FileDrop():
 return fileDrop(_that);case PyxisEvent_SharedWaiting():
 return sharedWaiting(_that);case PyxisEvent_VaultFileReplaced():
-return vaultFileReplaced(_that);}
+return vaultFileReplaced(_that);case PyxisEvent_VaultRepaired():
+return vaultRepaired(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -402,7 +404,7 @@ return vaultFileReplaced(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PyxisEvent_Progress value)?  progress,TResult? Function( PyxisEvent_WindowHidden value)?  windowHidden,TResult? Function( PyxisEvent_LockedInBackground value)?  lockedInBackground,TResult? Function( PyxisEvent_FileDrop value)?  fileDrop,TResult? Function( PyxisEvent_SharedWaiting value)?  sharedWaiting,TResult? Function( PyxisEvent_VaultFileReplaced value)?  vaultFileReplaced,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PyxisEvent_Progress value)?  progress,TResult? Function( PyxisEvent_WindowHidden value)?  windowHidden,TResult? Function( PyxisEvent_LockedInBackground value)?  lockedInBackground,TResult? Function( PyxisEvent_FileDrop value)?  fileDrop,TResult? Function( PyxisEvent_SharedWaiting value)?  sharedWaiting,TResult? Function( PyxisEvent_VaultFileReplaced value)?  vaultFileReplaced,TResult? Function( PyxisEvent_VaultRepaired value)?  vaultRepaired,}){
 final _that = this;
 switch (_that) {
 case PyxisEvent_Progress() when progress != null:
@@ -411,7 +413,8 @@ return windowHidden(_that);case PyxisEvent_LockedInBackground() when lockedInBac
 return lockedInBackground(_that);case PyxisEvent_FileDrop() when fileDrop != null:
 return fileDrop(_that);case PyxisEvent_SharedWaiting() when sharedWaiting != null:
 return sharedWaiting(_that);case PyxisEvent_VaultFileReplaced() when vaultFileReplaced != null:
-return vaultFileReplaced(_that);case _:
+return vaultFileReplaced(_that);case PyxisEvent_VaultRepaired() when vaultRepaired != null:
+return vaultRepaired(_that);case _:
   return null;
 
 }
@@ -428,7 +431,7 @@ return vaultFileReplaced(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)?  progress,TResult Function()?  windowHidden,TResult Function()?  lockedInBackground,TResult Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult Function( BigInt count)?  sharedWaiting,TResult Function()?  vaultFileReplaced,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)?  progress,TResult Function()?  windowHidden,TResult Function()?  lockedInBackground,TResult Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult Function( BigInt count)?  sharedWaiting,TResult Function()?  vaultFileReplaced,TResult Function( BigInt pages,  BigInt lost)?  vaultRepaired,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case PyxisEvent_Progress() when progress != null:
 return progress(_that.label,_that.done,_that.total,_that.cancellable,_that.bytes);case PyxisEvent_WindowHidden() when windowHidden != null:
@@ -436,7 +439,8 @@ return windowHidden();case PyxisEvent_LockedInBackground() when lockedInBackgrou
 return lockedInBackground();case PyxisEvent_FileDrop() when fileDrop != null:
 return fileDrop(_that.phase,_that.count,_that.accepted);case PyxisEvent_SharedWaiting() when sharedWaiting != null:
 return sharedWaiting(_that.count);case PyxisEvent_VaultFileReplaced() when vaultFileReplaced != null:
-return vaultFileReplaced();case _:
+return vaultFileReplaced();case PyxisEvent_VaultRepaired() when vaultRepaired != null:
+return vaultRepaired(_that.pages,_that.lost);case _:
   return orElse();
 
 }
@@ -454,7 +458,7 @@ return vaultFileReplaced();case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)  progress,required TResult Function()  windowHidden,required TResult Function()  lockedInBackground,required TResult Function( String phase,  BigInt count,  bool accepted)  fileDrop,required TResult Function( BigInt count)  sharedWaiting,required TResult Function()  vaultFileReplaced,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)  progress,required TResult Function()  windowHidden,required TResult Function()  lockedInBackground,required TResult Function( String phase,  BigInt count,  bool accepted)  fileDrop,required TResult Function( BigInt count)  sharedWaiting,required TResult Function()  vaultFileReplaced,required TResult Function( BigInt pages,  BigInt lost)  vaultRepaired,}) {final _that = this;
 switch (_that) {
 case PyxisEvent_Progress():
 return progress(_that.label,_that.done,_that.total,_that.cancellable,_that.bytes);case PyxisEvent_WindowHidden():
@@ -462,7 +466,8 @@ return windowHidden();case PyxisEvent_LockedInBackground():
 return lockedInBackground();case PyxisEvent_FileDrop():
 return fileDrop(_that.phase,_that.count,_that.accepted);case PyxisEvent_SharedWaiting():
 return sharedWaiting(_that.count);case PyxisEvent_VaultFileReplaced():
-return vaultFileReplaced();}
+return vaultFileReplaced();case PyxisEvent_VaultRepaired():
+return vaultRepaired(_that.pages,_that.lost);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -476,7 +481,7 @@ return vaultFileReplaced();}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)?  progress,TResult? Function()?  windowHidden,TResult? Function()?  lockedInBackground,TResult? Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult? Function( BigInt count)?  sharedWaiting,TResult? Function()?  vaultFileReplaced,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String label,  BigInt done,  BigInt total,  bool cancellable,  bool bytes)?  progress,TResult? Function()?  windowHidden,TResult? Function()?  lockedInBackground,TResult? Function( String phase,  BigInt count,  bool accepted)?  fileDrop,TResult? Function( BigInt count)?  sharedWaiting,TResult? Function()?  vaultFileReplaced,TResult? Function( BigInt pages,  BigInt lost)?  vaultRepaired,}) {final _that = this;
 switch (_that) {
 case PyxisEvent_Progress() when progress != null:
 return progress(_that.label,_that.done,_that.total,_that.cancellable,_that.bytes);case PyxisEvent_WindowHidden() when windowHidden != null:
@@ -484,7 +489,8 @@ return windowHidden();case PyxisEvent_LockedInBackground() when lockedInBackgrou
 return lockedInBackground();case PyxisEvent_FileDrop() when fileDrop != null:
 return fileDrop(_that.phase,_that.count,_that.accepted);case PyxisEvent_SharedWaiting() when sharedWaiting != null:
 return sharedWaiting(_that.count);case PyxisEvent_VaultFileReplaced() when vaultFileReplaced != null:
-return vaultFileReplaced();case _:
+return vaultFileReplaced();case PyxisEvent_VaultRepaired() when vaultRepaired != null:
+return vaultRepaired(_that.pages,_that.lost);case _:
   return null;
 
 }
@@ -805,5 +811,75 @@ String toString() {
 
 
 
+
+/// @nodoc
+
+
+class PyxisEvent_VaultRepaired extends PyxisEvent {
+  const PyxisEvent_VaultRepaired({required this.pages, required this.lost}): super._();
+  
+
+ final  BigInt pages;
+ final  BigInt lost;
+
+/// Create a copy of PyxisEvent
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PyxisEvent_VaultRepairedCopyWith<PyxisEvent_VaultRepaired> get copyWith => _$PyxisEvent_VaultRepairedCopyWithImpl<PyxisEvent_VaultRepaired>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is PyxisEvent_VaultRepaired&&(identical(other.pages, pages) || other.pages == pages)&&(identical(other.lost, lost) || other.lost == lost));
+}
+
+
+@override
+int get hashCode {
+    return Object.hash(runtimeType,pages,lost);
+}
+
+@override
+String toString() {
+    return 'PyxisEvent.vaultRepaired(pages: $pages, lost: $lost)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PyxisEvent_VaultRepairedCopyWith<$Res> implements $PyxisEventCopyWith<$Res> {
+  factory $PyxisEvent_VaultRepairedCopyWith(PyxisEvent_VaultRepaired value, $Res Function(PyxisEvent_VaultRepaired) _then) = _$PyxisEvent_VaultRepairedCopyWithImpl;
+@useResult
+$Res call({
+ BigInt pages, BigInt lost
+});
+
+
+
+
+}
+/// @nodoc
+class _$PyxisEvent_VaultRepairedCopyWithImpl<$Res>
+    implements $PyxisEvent_VaultRepairedCopyWith<$Res> {
+  _$PyxisEvent_VaultRepairedCopyWithImpl(this._self, this._then);
+
+  final PyxisEvent_VaultRepaired _self;
+  final $Res Function(PyxisEvent_VaultRepaired) _then;
+
+/// Create a copy of PyxisEvent
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? pages = null,Object? lost = null,}) {
+  return _then(PyxisEvent_VaultRepaired(
+pages: null == pages ? _self.pages : pages // ignore: cast_nullable_to_non_nullable
+as BigInt,lost: null == lost ? _self.lost : lost // ignore: cast_nullable_to_non_nullable
+as BigInt,
+  ));
+}
+
+
+}
 
 // dart format on

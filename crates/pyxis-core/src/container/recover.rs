@@ -28,9 +28,10 @@ use super::{
     HEADER_FILE, IndexEntry, KIND_DATA, KIND_THUMB, LogicalIndex, MAX_PAGE_SIZE, NO_MOVES, PageRef,
     PageSource, SuperParsed, SuperblockHealth, check_lock, create_staged_container,
     create_unfinished, data_room, decode_index, expected_file_len, index_room, pages_for_bytes,
-    validate_superblock_pair, vault_path_exists,
+    repair_slots, validate_superblock_pair, vault_path_exists,
 };
 use crate::cipher::FILE_RANDOM_LEN;
+use crate::repair::Repair;
 use crate::store::{self, VaultLock};
 use crate::vault::{EntryId, Layout, VaultError, VaultKey};
 use crate::{KdfParams, container::capacity_buckets, new_password_ok};
@@ -97,6 +98,8 @@ pub struct CheckReport {
     pub partial: Vec<PartialEntry>,
     /// Of a pack vault: what the sync app still has to bring.
     pub sync: Option<SyncState>,
+    /// So many damaged pages could only be read with the repair file.
+    pub repaired_pages: usize,
 }
 
 impl CheckReport {
@@ -111,6 +114,7 @@ impl CheckReport {
             && self.damaged.is_empty()
             && self.partial.is_empty()
             && self.sync.as_ref().is_none_or(SyncState::is_complete)
+            && self.repaired_pages == 0
     }
 }
 
@@ -408,6 +412,8 @@ pub(super) struct Snapshot {
 
 pub(super) struct Inspector {
     disk: Disk,
+    /// Not for the pages of another file.
+    repair: Option<Repair>,
     key: VaultKey,
     /// Create-time header parameters (page_count may be smaller than live).
     header_params: ContainerParams,
@@ -467,6 +473,7 @@ impl Inspector {
         };
         let kdf = header.kdf()?;
         Ok(Inspector {
+            repair: Some(Repair::new(dir, &params.vault_id, params.page_size)),
             disk,
             key,
             header_params: params,
@@ -489,6 +496,11 @@ impl Inspector {
         };
         let kdf = header.kdf()?;
         Ok(Inspector {
+            repair: Some(Repair::new(
+                &container.dir,
+                &params.vault_id,
+                params.page_size,
+            )),
             disk,
             key: container.key_ref_clone(),
             header_params: params,
@@ -507,6 +519,7 @@ impl Inspector {
         let mut inspector = Self::from_open(container)?;
         inspector.disk.file()?;
         inspector.disk = Disk::File(open_container_file(path)?);
+        inspector.repair = None;
         Ok(inspector)
     }
 
@@ -573,8 +586,11 @@ impl Inspector {
 
     fn inspect_slots(&mut self) -> Result<Slots, ContainerError> {
         let (file, p) = (self.disk.file()?, &self.header_params);
-        let s0 = Container::try_open_slot(file, &self.key, p, 0);
-        let s1 = Container::try_open_slot(file, &self.key, p, 1);
+        let mut s0 = Container::try_open_slot(file, &self.key, p, 0);
+        let mut s1 = Container::try_open_slot(file, &self.key, p, 1);
+        if let Some(repair) = &self.repair {
+            repair_slots(repair, file, &self.key, p, [&mut s0, &mut s1]);
+        }
         Ok([s0, s1])
     }
 
@@ -723,6 +739,7 @@ impl Inspector {
             disk: &self.disk,
             key: &self.key,
             params,
+            repair: self.repair.as_ref(),
         }
     }
 
@@ -756,6 +773,7 @@ impl Inspector {
             damaged: Vec::new(),
             partial: Vec::new(),
             sync: loaded.sync,
+            repaired_pages: 0,
         };
         match &loaded.usable {
             None => {
@@ -777,6 +795,7 @@ impl Inspector {
                 self.classify_entries(&live.params, index, &mut report, progress, should_stop)?;
             }
         }
+        report.repaired_pages = (self.repair.as_ref()).map_or(0, |repair| repair.used_for().len());
         Ok((loaded.usable, report))
     }
 

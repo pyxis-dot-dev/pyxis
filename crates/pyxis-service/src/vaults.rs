@@ -5,13 +5,14 @@
 use crate::errors::AppError;
 use crate::list_lock::{ListState, list_is_locked};
 use crate::platform::{self, Feature};
+use crate::protect;
 use crate::vault_list::{MAX_LABEL_CHARS, MAX_PINNED_VAULTS, VaultList};
 use crate::{
     AppService, FolderInfo, MoveResult, classify, guard, panel, relocate, remote, synced,
     vault_dir_of_header,
 };
 use pyxis_core::problem::Problem;
-use pyxis_core::store::{self, HEADER_FILE};
+use pyxis_core::store;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -87,7 +88,7 @@ struct Look {
 }
 
 fn look_at(dir: &Path) -> Look {
-    if !dir.join(HEADER_FILE).is_file() {
+    if !protect::is_vault(dir) {
         return Look::default();
     }
     let header = store::read_header(dir).ok();
@@ -243,7 +244,7 @@ impl AppService {
             .map(|item| item.path())
             .filter(|dir| {
                 platform::check_android_location(false, Some(&root), dir).is_ok()
-                    && dir.join(HEADER_FILE).is_file()
+                    && protect::is_vault(dir)
             })
             .collect();
         dirs.sort();
@@ -571,7 +572,7 @@ impl AppService {
                 "That isn't the name of the vault's folder. Nothing was deleted.",
             ));
         }
-        if !dir.join(HEADER_FILE).is_file() {
+        if !protect::is_vault(&dir) {
             return Err(not_there());
         }
         // Needs the vault's header to know which files are its own.

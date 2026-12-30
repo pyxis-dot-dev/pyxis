@@ -169,7 +169,12 @@ impl Root {
         key: &VaultKey,
         params: &ContainerParams,
     ) -> Result<LogicalIndex, ContainerError> {
-        let pages = PageSource { disk, key, params };
+        let pages = PageSource {
+            disk,
+            key,
+            params,
+            repair: None,
+        };
         let blob = pages.index_blob(&self.index_pages)?;
         if blob.len() != self.index_len as usize {
             return Err(ContainerError::Damaged("an index has the wrong length"));

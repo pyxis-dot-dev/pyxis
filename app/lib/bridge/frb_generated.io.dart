@@ -125,6 +125,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiPendingView dco_decode_box_autoadd_ffi_pending_view(dynamic raw);
 
   @protected
+  FfiProtection dco_decode_box_autoadd_ffi_protection(dynamic raw);
+
+  @protected
   FfiQuickPolicy dco_decode_box_autoadd_ffi_quick_policy(dynamic raw);
 
   @protected
@@ -370,6 +373,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiPresetView dco_decode_ffi_preset_view(dynamic raw);
 
   @protected
+  FfiProtection dco_decode_ffi_protection(dynamic raw);
+
+  @protected
   FfiQuickPolicy dco_decode_ffi_quick_policy(dynamic raw);
 
   @protected
@@ -383,6 +389,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiRemoteDetails dco_decode_ffi_remote_details(dynamic raw);
+
+  @protected
+  FfiRepaired dco_decode_ffi_repaired(dynamic raw);
 
   @protected
   FfiSalvageView dco_decode_ffi_salvage_view(dynamic raw);
@@ -617,6 +626,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiPendingView? dco_decode_opt_box_autoadd_ffi_pending_view(dynamic raw);
 
   @protected
+  FfiProtection? dco_decode_opt_box_autoadd_ffi_protection(dynamic raw);
+
+  @protected
   FfiQuickPolicy? dco_decode_opt_box_autoadd_ffi_quick_policy(dynamic raw);
 
   @protected
@@ -807,6 +819,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiPendingView sse_decode_box_autoadd_ffi_pending_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiProtection sse_decode_box_autoadd_ffi_protection(
     SseDeserializer deserializer,
   );
 
@@ -1094,6 +1111,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiPresetView sse_decode_ffi_preset_view(SseDeserializer deserializer);
 
   @protected
+  FfiProtection sse_decode_ffi_protection(SseDeserializer deserializer);
+
+  @protected
   FfiQuickPolicy sse_decode_ffi_quick_policy(SseDeserializer deserializer);
 
   @protected
@@ -1109,6 +1129,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   FfiRemoteDetails sse_decode_ffi_remote_details(SseDeserializer deserializer);
+
+  @protected
+  FfiRepaired sse_decode_ffi_repaired(SseDeserializer deserializer);
 
   @protected
   FfiSalvageView sse_decode_ffi_salvage_view(SseDeserializer deserializer);
@@ -1413,6 +1436,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  FfiProtection? sse_decode_opt_box_autoadd_ffi_protection(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FfiQuickPolicy? sse_decode_opt_box_autoadd_ffi_quick_policy(
     SseDeserializer deserializer,
   );
@@ -1647,6 +1675,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ffi_pending_view(
     FfiPendingView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_protection(
+    FfiProtection self,
     SseSerializer serializer,
   );
 
@@ -2041,6 +2075,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_ffi_preset_view(FfiPresetView self, SseSerializer serializer);
 
   @protected
+  void sse_encode_ffi_protection(FfiProtection self, SseSerializer serializer);
+
+  @protected
   void sse_encode_ffi_quick_policy(
     FfiQuickPolicy self,
     SseSerializer serializer,
@@ -2069,6 +2106,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     FfiRemoteDetails self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_ffi_repaired(FfiRepaired self, SseSerializer serializer);
 
   @protected
   void sse_encode_ffi_salvage_view(
@@ -2460,6 +2500,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_ffi_pending_view(
     FfiPendingView? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_protection(
+    FfiProtection? self,
     SseSerializer serializer,
   );
 

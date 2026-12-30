@@ -18,6 +18,7 @@ import 'package:pyxis/features/browser/command_palette.dart';
 import 'package:pyxis/features/browser/conflict_copy_banner.dart';
 import 'package:pyxis/features/browser/context_menu.dart';
 import 'package:pyxis/features/browser/progress_panel.dart';
+import 'package:pyxis/features/browser/vault_repaired_banner.dart';
 import 'package:pyxis/features/browser/vault_replaced_banner.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 import 'package:pyxis/features/player/audio_mini_player.dart';
@@ -774,6 +775,8 @@ class _VaultShellState extends State<VaultShell> {
                       ],
                     ),
                   ),
+                if (app.repairedPages > 0 || app.lostPages > 0)
+                  VaultRepairedBanner(app: app),
                 if (app.vaultReplaced)
                   VaultReplacedBanner(app: app)
                 else if (widget.onOpenMerge != null && (!readOnly || isRemote))

@@ -295,3 +295,16 @@ fn deleting_a_vault_follows_no_links() {
     assert!(!delete_vault(&dir).unwrap());
     assert!(elsewhere.join("00ff.pxp").is_file());
 }
+
+#[test]
+fn repair_data_moves_with_the_vault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = vault_in(tmp.path(), "Trip");
+    fs::write(src.join(REPAIR_FILE), b"repair data").unwrap();
+    let target = tmp.path().join("target");
+    fs::create_dir(&target).unwrap();
+    let moved = move_vault(&src, &target, &no_limit, &mut |_, _| {}).unwrap();
+    let copy = fs::read(moved.dest.join(REPAIR_FILE)).unwrap();
+    assert_eq!(copy, b"repair data");
+    assert!(!src.exists());
+}

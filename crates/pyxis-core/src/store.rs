@@ -11,6 +11,7 @@
 //!   .pyxis.lock        <- advisory lock (not secret; see VaultLock)
 //! ```
 
+use crate::repair;
 use crate::vault::{self, EntryId, Header, ID_LEN, VaultError};
 use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
 use fs4::fs_std::FileExt;
@@ -174,9 +175,27 @@ impl Drop for VaultLock {
 /// Reads and parses `vault.pxh` without running crash recovery and without
 /// taking the vault lock. A read-only command can use this so it never
 /// writes anything; most callers want `load_header` instead.
+///
+/// If `vault.pxh` is gone or can't be parsed, this is the copy in the repair
+/// file, if there is one. [`open_exclusive`] puts that back in its place.
 pub fn read_header(dir: &Path) -> Result<Header, StoreError> {
+    read_header_file(dir).or_else(|e| match e {
+        e if is_header_lost(&e) => repair::header_copy(dir).ok_or(e),
+        e => Err(e),
+    })
+}
+
+fn read_header_file(dir: &Path) -> Result<Header, StoreError> {
     let bytes = read_header_bytes(&dir.join(HEADER_FILE))?;
     Ok(Header::from_bytes(&bytes)?)
+}
+
+fn is_header_lost(e: &StoreError) -> bool {
+    match e {
+        StoreError::Io(e) => e.kind() == ErrorKind::NotFound,
+        StoreError::Vault(e) => *e == VaultError::BadHeader,
+        _ => false,
+    }
 }
 
 /// The raw bytes of a header file, refusing anything larger than
@@ -247,7 +266,12 @@ pub fn load_header(dir: &Path) -> Result<Header, StoreError> {
 pub fn open_exclusive(dir: &Path) -> Result<(VaultLock, Header), StoreError> {
     let lock = VaultLock::try_exclusive(dir)?.ok_or(StoreError::Busy)?;
     crate::rekey::recover(dir, &lock)?;
-    let header = read_header(dir)?;
+    let header = match read_header_file(dir) {
+        Err(e) if is_header_lost(&e) && repair::restore_header(dir, &lock)? => {
+            read_header_file(dir)?
+        }
+        header => header?,
+    };
     Ok((lock, header))
 }
 
@@ -271,7 +295,7 @@ pub fn replace_header(dir: &Path, old: &Header, new: &Header) -> Result<(), Stor
 
 /// Refuses with [`StoreError::HeaderChanged`] unless `vault.pxh` is `expected`.
 pub fn check_header(dir: &Path, expected: &Header) -> Result<(), StoreError> {
-    match read_header(dir) {
+    match read_header_file(dir) {
         Ok(now) if now == *expected => Ok(()),
         Ok(_) | Err(StoreError::Vault(_)) => Err(StoreError::HeaderChanged),
         Err(StoreError::Io(e)) if e.kind() == ErrorKind::NotFound => Err(StoreError::HeaderChanged),
@@ -297,12 +321,17 @@ fn write_header<E: From<io::Error>>(
     // could leave a renamed-but-empty file on some file systems.
     file.sync_all()?;
     drop(file);
-    if let Err(e) = before_rename() {
+    // The old header must be gone from the repair file first: if the password
+    // was changed, the old one must not open the vault any more.
+    if let Err(e) = before_rename().and_then(|()| Ok(repair::forget_header(dir)?)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
     fs::rename(&tmp_path, dir.join(HEADER_FILE))?;
     sync_dir(dir);
+    // The new one is in place. Without a copy of it, only a vault.pxh that is
+    // lost can't be repaired, and the next update makes the copy.
+    drop(repair::keep_header(dir, header));
     Ok(())
 }
 

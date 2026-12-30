@@ -43,6 +43,9 @@ pub trait EventSink: Send + Sync + 'static {
     /// Another program replaced the open vault's files, so nothing more can
     /// be saved to it. May come more than once.
     fn vault_file_replaced(&self) {}
+    /// Pages of the open vault were damaged. So many were repaired, and so many
+    /// could not be.
+    fn vault_repaired(&self, _pages: u64, _lost: u64) {}
 }
 
 /// No-op event sink for tests and headless callers.

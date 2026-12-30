@@ -97,6 +97,7 @@ Any other file can be stored and exported, too. The user guide has [all formats 
 ### 🧰 Look after it
 
 - **Check** a vault for damage, and **recover** everything that's still intact into a new one.
+- **Repair damage** 🧪 by itself: with repair data next to the vault (about 7% of its size), Pyxis restores parts that the disk damaged or lost.
 - **Find duplicates** by content and delete the extra copies.
 - **Manage space:** a vault grows in steps as you add files, and gives space back when you compact it.
 - **Copy a vault into a new one** when you want a new master key, or the other kind of vault.
@@ -236,7 +237,7 @@ sudo pacman -S --needed clang cmake ninja pkgconf gtk3 xz mpv
 # The `pyxis` command-line tool
 cargo install --path crates/pyxis-cli
 
-# Local checks: fmt, clippy, Rust tests + the 20 laws, Flutter analyze & test
+# Local checks: fmt, clippy, Rust tests + the 21 laws, Flutter analyze & test
 ./test.sh --quick                 # Rust + Flutter (skips the Android cross-check)
 ./test.sh                         # full suite, including the Android Rust FFI check
 
@@ -295,6 +296,7 @@ pyxis rekey my-vault                              # new master key; re-encrypts 
 pyxis grow my-vault --by 128MiB
 pyxis compact my-vault
 pyxis check my-vault
+pyxis protect my-vault                            # keep repair data, and repair damage with it
 pyxis recover my-vault my-vault-clean             # copy authentic entries into a new vault
 
 # Take in a sync app's conflict copy, or another vault (it is only read)

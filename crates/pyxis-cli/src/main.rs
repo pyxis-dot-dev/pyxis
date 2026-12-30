@@ -1,6 +1,7 @@
 mod add_cli;
 mod container_cli;
 mod merge_cli;
+mod repair_cli;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -301,6 +302,17 @@ enum Command {
     /// superblock copies, the index and every referenced page. Lists any
     /// entries that do not check out, by name. Changes nothing.
     Check { dir: PathBuf },
+    /// Keep repair data next to the vault (vault.pxr, about 7% of its size), so
+    /// that Pyxis can repair pages that the disk damages or loses. It is
+    /// brought up to date after every change. If there is some already, all of
+    /// the vault is checked against it, and damage is repaired.
+    /// It is no backup: a lost or broken disk takes both files with it.
+    Protect {
+        dir: PathBuf,
+        /// Delete the repair data.
+        #[arg(long)]
+        off: bool,
+    },
     /// Copy every fully authenticated entry from a container
     /// vault into a NEW container. The source is not changed. The new
     /// container uses the same password (change it afterwards with
@@ -564,8 +576,17 @@ fn run(cli: Cli) -> CliResult {
     };
     let mut pw = Passwords::new(cli.password_stdin, keyfile_digest);
     let pw = &mut pw;
+    let changed = repair_cli::changed_vault(&cli.command);
+    run_command(pw, cli.command)?;
+    match changed {
+        Some(dir) => repair_cli::refresh(&dir),
+        None => Ok(()),
+    }
+}
+
+fn run_command(pw: &mut Passwords, command: Command) -> CliResult {
     // `match` runs the branch that matches which variant we got.
-    match cli.command {
+    match command {
         Command::Encrypt {
             input,
             output,
@@ -693,6 +714,7 @@ fn run(cli: Cli) -> CliResult {
             container_cli::mkdir(&dir, &folder, auto_grow, unlocked)
         }
         Command::Check { dir } => container_cli::check(pw, &dir),
+        Command::Protect { dir, off } => repair_cli::protect(pw, &dir, off),
         Command::Recover {
             dir,
             dest,

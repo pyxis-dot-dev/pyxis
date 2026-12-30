@@ -283,6 +283,8 @@ calls! { w =>
     [Reads] container_compaction_plan();
     [Changes Local] compact_container() after w.app.grow_container(None);
     [Reads Long] check_container();
+    [Changes Long Local] protect_vault();
+    [Changes Long Local] unprotect_vault() after drop(w.app.protect_vault());
     [Reads Long] save_open_version(false);
     [Reads Long] convert_vault(w.outside("converted"), PASSWORD.into(), true, false, false);
     [Reads Synced] sync_status();
