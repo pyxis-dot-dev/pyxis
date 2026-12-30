@@ -486,6 +486,24 @@ impl AppService {
     ) -> Result<(Zeroizing<Vec<u8>>, &'static str), AppError> {
         let mime = self.member_name_check(token, index, media::image_mime)?;
         let bytes = self.read_disc_member(token, index, media::MAX_FULL_BYTES)?;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if crate::heic::is_heic(&bytes) {
+            let session = self.current_session().ok_or_else(AppError::locked)?;
+            let bmp = crate::heic::decode_for_viewer(&bytes, &|| {
+                session.closed.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .map_err(|_| {
+                if session.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    AppError::locked()
+                } else {
+                    AppError::unsupported_media("can't show this HEIC image")
+                }
+            })?;
+            if session.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(AppError::locked());
+            }
+            return Ok((bmp, "image/bmp"));
+        }
         Ok((bytes, mime))
     }
 

@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -61,6 +62,16 @@ void main() {
       ]) {
         expect(describePictureProblem(error, name), says);
       }
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      expect(describePictureProblem(Exception('codec'), 'IMG_1.HEIC'), contains('FFmpeg'));
+      expect(
+        describePictureProblem(
+          const FfiError(code: 'unsupported-media', message: 'no ffmpeg', hint: '', detail: ''),
+          'IMG_1.HEIC',
+        ),
+        contains('FFmpeg'),
+      );
+      debugDefaultTargetPlatformOverride = null;
     });
 
     test('SlideshowController advances, loops, shuffles without immediate repeat, and notifies playing', () {

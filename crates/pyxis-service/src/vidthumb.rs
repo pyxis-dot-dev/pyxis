@@ -101,8 +101,12 @@ fn ffmpeg_args(format: Option<&str>, look: Look) -> Vec<String> {
 }
 
 /// The next picture from `ffmpeg`, or `None` at the end. PPM is a line with the
-/// format, one with the size and one with 255, and then the pixels.
-fn next_picture(from: &mut impl BufRead) -> io::Result<Option<RgbImage>> {
+/// format, one with the size and one with 255, and then the pixels. `fits` says
+/// whether it may have this width and height.
+pub(crate) fn next_picture(
+    from: &mut impl BufRead,
+    fits: impl Fn(u32, u32) -> bool,
+) -> io::Result<Option<RgbImage>> {
     let bad = || io::Error::from(io::ErrorKind::InvalidData);
     let mut head = Vec::new();
     for _ in 0..3 {
@@ -121,11 +125,10 @@ fn next_picture(from: &mut impl BufRead) -> io::Result<Option<RgbImage>> {
     };
     let width = number("P6").ok_or_else(bad)?;
     let height = number("").ok_or_else(bad)?;
-    let sizes = 1..=MAX_SIDE;
-    if !sizes.contains(&width) || !sizes.contains(&height) || number("") != Some(255) {
+    if !fits(width, height) || number("") != Some(255) {
         return Err(bad());
     }
-    let mut pixels = vec![0; (width * height * 3) as usize];
+    let mut pixels = vec![0; width as usize * height as usize * 3];
     from.read_exact(&mut pixels)?;
     Ok(RgbImage::from_raw(width, height, pixels))
 }
@@ -275,38 +278,37 @@ pub fn grab<R: Read + Seek + Send>(
     result
 }
 
-/// What `command` makes of `video`, up to [`MAX_FRAMES`]. After `deadline`,
-/// what there is by then.
-fn pictures_from(
+/// Runs `command` with `input` piped to its stdin and parses PPM frames from
+/// stdout until `on_picture` returns `false`, stdout closes, or `deadline`
+/// passes. The child process is always killed and reaped before returning.
+pub(crate) fn pipe_pictures(
     mut command: Command,
-    mut video: impl Read + Send,
+    mut input: impl Read + Send,
     deadline: Instant,
-    cancel: &AtomicBool,
-    closed: &AtomicBool,
-) -> Result<Vec<RgbImage>, GrabError> {
-    // What it says could have something about the video in it.
+    fits: impl Fn(u32, u32) -> bool + Send,
+    mut on_picture: impl FnMut(Option<RgbImage>) -> bool,
+) -> io::Result<()> {
+    // What it says could have something about the media in it.
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        command.env_clear();
         command.process_group(0);
     }
-    let (mut child, mut input) = spawn_with_input(command).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => GrabError::Missing,
-        _ => GrabError::Failed,
-    })?;
+    let (mut child, mut to_child) = spawn_with_input(command)?;
     let Some(output) = child.stdout.take() else {
         kill_child(&mut child);
-        return Err(GrabError::Failed);
+        return Err(io::ErrorKind::BrokenPipe.into());
     };
 
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut piece = zeroize::Zeroizing::new(vec![0; 64 * 1024]);
-            // Ends with the video, or when nobody wants more of it. That is not
+            // Ends with the input, or when nobody wants more of it. That is not
             // a problem: the pictures say whether it was enough.
-            while let Ok(n @ 1..) = video.read(&mut piece) {
-                if input.write_all(&piece[..n]).is_err() {
+            while let Ok(n @ 1..) = input.read(&mut piece) {
+                if to_child.write_all(&piece[..n]).is_err() {
                     break;
                 }
             }
@@ -314,32 +316,69 @@ fn pictures_from(
         let (tx, rx) = mpsc::channel();
         scope.spawn(move || {
             let mut output = BufReader::new(output);
-            while let Ok(Some(picture)) = next_picture(&mut output) {
+            while let Ok(Some(picture)) = next_picture(&mut output, &fits) {
                 if tx.send(picture).is_err() {
                     break;
                 }
             }
         });
 
-        let mut pictures = Vec::new();
-        let result = loop {
-            if stopped(cancel, closed) {
-                break Err(GrabError::Cancelled);
-            }
+        loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || pictures.len() >= MAX_FRAMES {
-                break Ok(pictures);
+            if left.is_zero() {
+                break;
             }
-            match rx.recv_timeout(left.min(Duration::from_millis(50))) {
-                Ok(picture) => pictures.push(picture),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(pictures),
+            let found = match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok(picture) => Some(picture),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if !on_picture(found) {
+                break;
             }
-        };
+        }
         // Both threads end with it: their pipes have no other end any more.
         kill_child(&mut child);
-        result
-    })
+    });
+    Ok(())
+}
+
+/// What `command` makes of `video`, up to [`MAX_FRAMES`]. After `deadline`,
+/// what there is by then.
+fn pictures_from(
+    command: Command,
+    video: impl Read + Send,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    closed: &AtomicBool,
+) -> Result<Vec<RgbImage>, GrabError> {
+    let mut pictures = Vec::new();
+    let mut cancelled = false;
+    pipe_pictures(
+        command,
+        video,
+        deadline,
+        |width, height| (1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height),
+        |picture| {
+            if stopped(cancel, closed) {
+                cancelled = true;
+                return false;
+            }
+            if let Some(picture) = picture {
+                pictures.push(picture);
+            }
+            pictures.len() < MAX_FRAMES
+        },
+    )
+    .map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => GrabError::Missing,
+        _ => GrabError::Failed,
+    })?;
+    if cancelled || stopped(cancel, closed) {
+        Err(GrabError::Cancelled)
+    } else {
+        Ok(pictures)
+    }
 }
 
 /// Starts `command` with something to write its input to.
@@ -442,14 +481,19 @@ mod tests {
 
     #[test]
     fn pictures_are_read_and_wrong_ones_refused() {
+        let fits =
+            |width, height| (1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height);
         let mut from = Cursor::new(b"P6\n2 1\n255\nabcdefP6\n1 1\n255\nxyz".to_vec());
-        let first = next_picture(&mut from).unwrap().unwrap();
+        let first = next_picture(&mut from, fits).unwrap().unwrap();
         assert_eq!(
             (first.dimensions(), first.as_raw().as_slice()),
             ((2, 1), &b"abcdef"[..])
         );
-        assert_eq!(next_picture(&mut from).unwrap().unwrap().as_raw(), b"xyz");
-        assert!(next_picture(&mut from).unwrap().is_none());
+        assert_eq!(
+            next_picture(&mut from, fits).unwrap().unwrap().as_raw(),
+            b"xyz"
+        );
+        assert!(next_picture(&mut from, fits).unwrap().is_none());
 
         for bad in [
             &b"P6\n2 1\n255\nabc"[..],
@@ -461,7 +505,10 @@ mod tests {
             b"P6",
             &[0xFF; 100],
         ] {
-            assert!(next_picture(&mut Cursor::new(bad)).is_err(), "{bad:?}");
+            assert!(
+                next_picture(&mut Cursor::new(bad), fits).is_err(),
+                "{bad:?}"
+            );
         }
     }
 

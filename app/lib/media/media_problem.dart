@@ -1,18 +1,28 @@
+import 'package:flutter/foundation.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/errors.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
 
 /// What to show in the place of the picture [name].
 String describePictureProblem(Object error, String name) {
   final problem = PyxisUiError.from(error);
   if (problem.code == 'unreachable') return problem.toString();
   // If Rust could not read the file, the format is not why.
-  final couldBeRead = error is! FfiError && error is! PyxisUiError;
+  final couldBeRead =
+      problem.code == 'unsupported-media' ||
+      (error is! FfiError && error is! PyxisUiError);
   if (couldBeRead) {
     final (type, since) = switch (name.toLowerCase().split('.').last) {
       'avif' => ('AVIF', 12),
       'heic' || 'heif' => ('HEIC', 9),
       _ => ('', 0),
     };
+    if (type == 'HEIC' && defaultTargetPlatform != TargetPlatform.android) {
+      return isPyxisOs
+          ? 'Could not display $name. Pyxis can\'t show HEIC pictures on pyxisOS yet.'
+          : 'Could not display $name. Pyxis needs FFmpeg to show HEIC pictures on '
+                'a computer. Install it, and then start Pyxis again.';
+    }
     if (since > 0) {
       return 'Could not display $name. Pyxis can show $type pictures only on '
           'Android $since or later.';
