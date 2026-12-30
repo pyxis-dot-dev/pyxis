@@ -82,6 +82,7 @@ class FakePyxisBackend implements PyxisBackend {
     wipeAfterImport: false,
     containerGrow: 'ask',
     deleteAfterImport: false,
+    deleteForGood: false,
     autoLockChoices: Uint32List.fromList([0, 1, 5, 15, 30]),
     notice: null,
     themeMode: 'dark',
@@ -177,6 +178,7 @@ class FakePyxisBackend implements PyxisBackend {
     wipeAfterImport: _settings.wipeAfterImport,
     containerGrow: _settings.containerGrow,
     deleteAfterImport: _settings.deleteAfterImport,
+    deleteForGood: _settings.deleteForGood,
     themeMode: _settings.themeMode,
     darkSurface: _settings.darkSurface,
     lightSurface: _settings.lightSurface,
@@ -201,6 +203,7 @@ class FakePyxisBackend implements PyxisBackend {
       wipeAfterImport: input.wipeAfterImport ?? _settings.wipeAfterImport,
       containerGrow: input.containerGrow ?? _settings.containerGrow,
       deleteAfterImport: input.deleteAfterImport ?? _settings.deleteAfterImport,
+      deleteForGood: input.deleteForGood ?? _settings.deleteForGood,
       themeMode: input.themeMode ?? _settings.themeMode,
       darkSurface: input.darkSurface ?? _settings.darkSurface,
       lightSurface: input.lightSurface ?? _settings.lightSurface,
@@ -1141,6 +1144,62 @@ class FakePyxisBackend implements PyxisBackend {
       );
     }
     return FfiDeleteResult(deleted: BigInt.from(count), errors: const []);
+  }
+
+  /// Deleted files, by the time they were deleted.
+  final Map<int, List<FfiEntryInfo>> trash = {};
+  int emptiedForImport = 0;
+
+  @override
+  Future<FfiTrashResult> fmTrash(List<FfiItemRef> items) async {
+    final before = [...entries];
+    final res = await fmDelete(items);
+    final gone = before.where((e) => !entries.contains(e)).toList();
+    trash[1767225600000 + trash.length] = gone;
+    return FfiTrashResult(
+      files: res.deleted,
+      errors: const [],
+      undo: [for (final e in gone) FfiUndoItem(id: e.id, name: e.name)],
+    );
+  }
+
+  @override
+  Future<List<FfiTrashItem>> trashList() async => [
+    for (final MapEntry(key: time, value: files) in trash.entries)
+      for (final e in files)
+        FfiTrashItem(
+          id: e.id,
+          name: e.name,
+          isFolder: false,
+          size: e.size,
+          deletedAt: time,
+        ),
+  ];
+
+  @override
+  Future<int> trashRestore(List<String> ids) async {
+    var count = 0;
+    for (final files in trash.values) {
+      final back = files.where((e) => ids.contains(e.id)).toList();
+      entries.addAll(back);
+      files.removeWhere(back.contains);
+      count += back.length;
+    }
+    return count;
+  }
+
+  @override
+  Future<void> trashDelete(List<String> ids) async {
+    for (final files in trash.values) {
+      files.removeWhere((e) => ids.contains(e.id));
+    }
+  }
+
+  @override
+  Future<FfiAddResult> emptyTrashAndImport(String token) {
+    emptiedForImport++;
+    trash.clear();
+    return addFiles(prefix: '');
   }
 
   @override

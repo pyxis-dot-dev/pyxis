@@ -20,6 +20,7 @@ FfiMergePreview _preview({
   List<FfiMergeConflict> conflicts = const [],
   List<FfiMergeUnsure> unsure = const [],
 }) => FfiMergePreview(
+  inTrash: BigInt.zero,
   sameVault: sameVault,
   complete: complete,
   nothingNew: nothingNew,

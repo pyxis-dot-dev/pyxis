@@ -18,7 +18,8 @@
 use super::INDEX_VERSION_V1;
 use super::{
     About, Container, ContainerError, ContainerSource, CrashAt, EntryKind, IndexEntry, KIND_DATA,
-    KIND_THUMB, LogicalIndex, NO_MOVES, Stamps, check_lock, index_version, plan_relocate,
+    KIND_THUMB, LogicalIndex, NO_MOVES, Stamps, check_lock, index_version, is_reserved,
+    plan_relocate,
 };
 use crate::KdfParams;
 use crate::ops;
@@ -446,6 +447,11 @@ impl Container {
 
     /// Creates an empty folder record in one copy-on-write commit.
     pub fn mkdir(&mut self, lock: &VaultLock, folder: &str) -> Result<EntryId, ContainerError> {
+        if is_reserved(folder) {
+            return Err(ContainerError::InvalidInput(
+                "the name .pyxis-trash is reserved",
+            ));
+        }
         let id = self.fresh_unused_id(&BTreeSet::new())?;
         self.mkdir_inner(lock, id, folder, None)?;
         Ok(id)

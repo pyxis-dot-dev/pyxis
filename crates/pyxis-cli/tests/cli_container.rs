@@ -433,6 +433,37 @@ fn container_mkdir_and_tags() {
 }
 
 #[test]
+fn a_deleted_file_can_be_restored_until_the_trash_is_emptied() {
+    let tmp = scratch("trash");
+    let vault = tmp.join("vault");
+    create_container(&vault, None);
+    let input = tmp.join("photo.bin");
+    fs::write(&input, b"hello-trash").unwrap();
+    ok(&["add", s(&vault), s(&input), "--into", "album"], PW);
+
+    ok(&["rm", "-r", "--trash", s(&vault), "album"], PW);
+    assert!(!ok(&["list", s(&vault)], PW).contains("photo.bin"));
+    let trash = ok(&["trash", "list", s(&vault)], PW);
+    assert!(trash.contains("0 days ago"), "{trash}");
+    assert!(trash.contains("album/photo.bin"), "{trash}");
+
+    // Another file has that name now.
+    ok(&["add", s(&vault), s(&input), "--into", "album"], PW);
+    let restored = ok(&["trash", "restore", s(&vault), "album"], PW);
+    assert!(restored.contains("album/photo (2).bin"), "{restored}");
+    let listing = ok(&["list", s(&vault)], PW);
+    assert!(listing.contains("2 file(s)"), "{listing}");
+
+    ok(&["rm", "--trash", s(&vault), "album/photo.bin"], PW);
+    ok(&["trash", "empty", s(&vault)], PW);
+    let trash = ok(&["trash", "list", s(&vault)], PW);
+    assert!(trash.contains("0 file(s)"), "{trash}");
+    let gone = run(&["trash", "restore", s(&vault), "album"], PW);
+    assert!(!gone.status.success());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn grow_snaps_to_a_bucket_and_reopen_keeps_files() {
     let tmp = scratch("grow");
     let vault = tmp.join("vault");

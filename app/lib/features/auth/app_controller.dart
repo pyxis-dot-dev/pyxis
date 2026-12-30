@@ -232,6 +232,7 @@ class PyxisAppController extends ChangeNotifier {
     wipeAfterImport: settings.wipeAfterImport,
     containerGrow: settings.containerGrow,
     deleteAfterImport: settings.deleteAfterImport,
+    deleteForGood: settings.deleteForGood,
     themeMode: themeMode.id,
     darkSurface: darkSurface.id,
     lightSurface: lightSurface.id,

@@ -418,6 +418,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiTagCount dco_decode_ffi_tag_count(dynamic raw);
 
   @protected
+  FfiTrashItem dco_decode_ffi_trash_item(dynamic raw);
+
+  @protected
+  FfiTrashResult dco_decode_ffi_trash_result(dynamic raw);
+
+  @protected
   FfiUndoItem dco_decode_ffi_undo_item(dynamic raw);
 
   @protected
@@ -530,6 +536,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<FfiTagCount> dco_decode_list_ffi_tag_count(dynamic raw);
+
+  @protected
+  List<FfiTrashItem> dco_decode_list_ffi_trash_item(dynamic raw);
 
   @protected
   List<FfiUndoItem> dco_decode_list_ffi_undo_item(dynamic raw);
@@ -1137,6 +1146,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FfiTagCount sse_decode_ffi_tag_count(SseDeserializer deserializer);
 
   @protected
+  FfiTrashItem sse_decode_ffi_trash_item(SseDeserializer deserializer);
+
+  @protected
+  FfiTrashResult sse_decode_ffi_trash_result(SseDeserializer deserializer);
+
+  @protected
   FfiUndoItem sse_decode_ffi_undo_item(SseDeserializer deserializer);
 
   @protected
@@ -1289,6 +1304,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<FfiTagCount> sse_decode_list_ffi_tag_count(SseDeserializer deserializer);
+
+  @protected
+  List<FfiTrashItem> sse_decode_list_ffi_trash_item(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<FfiUndoItem> sse_decode_list_ffi_undo_item(SseDeserializer deserializer);
@@ -2102,6 +2122,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_ffi_tag_count(FfiTagCount self, SseSerializer serializer);
 
   @protected
+  void sse_encode_ffi_trash_item(FfiTrashItem self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_trash_result(
+    FfiTrashResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_ffi_undo_item(FfiUndoItem self, SseSerializer serializer);
 
   @protected
@@ -2299,6 +2328,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_ffi_tag_count(
     List<FfiTagCount> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_trash_item(
+    List<FfiTrashItem> self,
     SseSerializer serializer,
   );
 

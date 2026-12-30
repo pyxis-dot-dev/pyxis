@@ -283,7 +283,15 @@ Select files with `Ctrl`+click, `Shift`+click, by dragging a box around them, or
 bar that appears, or the right mouse button.
 
 - If a name is taken, choose **Replace**, **Keep both**, or **Skip**.
-- **Undo** (`Ctrl+Z`) takes back the last move or rename. **Deleting can't be undone.**
+- **Undo** (`Ctrl+Z`) takes back the last move, rename, or move to the trash.
+- **Delete** moves files and folders to the **Trash**, at the bottom of the sidebar. There you can restore them, or
+  delete them for good. A restored file whose name is in use now gets a number.
+- **Files stay in the trash for at least 30 days.** After that they are deleted for good the next time you add or
+  delete something. Until then they need space in the vault, and **anyone with the password can still open them**.
+- **To delete at once**, press `Shift+Delete`, or empty the trash. To do without the trash, turn off **Move deleted
+  files to the trash** in **Settings & Security → Imports & Container Growth**.
+- A file you **replace** when you move, copy, or extract something does not go to the trash.
+- If one device deleted a file and another one changed it at the same time, the file comes back out of the trash.
 
 ### Tags
 
@@ -328,8 +336,9 @@ accent colors or your own (`#RRGGBB`), and settings for density, text size, and 
 | Drag on the grid | Select with a box (hold `Shift` or `Ctrl` to add) |
 | Long press (touch) | Start selecting |
 | `F2` | Rename |
-| `Delete` | Delete |
-| `Ctrl+Z` | Undo the last move or rename |
+| `Delete` | Move to the trash |
+| `Shift+Delete` | Delete for good |
+| `Ctrl+Z` | Undo the last move, rename, or move to the trash |
 | `Backspace` | Up one folder |
 | `Esc` | Clear the selection or the search |
 | `Ctrl+scroll` or pinch | More or fewer columns |
@@ -546,7 +555,7 @@ saves in the old folder after that, choose **Merge another copy…** in the new 
 
 #### Deleted files and space
 
-- **Deleted data stays for 30 days.** The time is for your other devices: one that has not got the newer changes yet
+- **Deleted data stays for 30 days**, after it has left the [trash](#rename-move-copy-and-delete). The time is for your other devices: one that has not got the newer changes yet
   can still read all files. A device can be away for longer. It then says that the vault is not completely synced
   until it has everything, and what you changed there is merged as always.
 - **To delete it at once**, choose **Clean up now…** in **Vault Info & Maintenance**. Do this when **all your devices
@@ -798,7 +807,10 @@ How to make the stick and use it is in the [pyxisOS User Guide](../pyxisOS/USER_
 | `pyxis mkdir <vault> <folder>` | Make an empty folder |
 | `pyxis mv <vault> <from> <to>` | Rename or move |
 | `pyxis cp <vault> <from> <to>` | Copy inside the vault |
-| `pyxis rm <vault> <name>` | Delete a file, or a folder with `-r`. There is no undo |
+| `pyxis rm <vault> <name>` | Delete a file, or a folder with `-r`. There is no undo, unless you add `--trash` |
+| `pyxis trash list <vault>` | List what is in the trash |
+| `pyxis trash restore <vault> <name>` | Put a file or folder back, by the name it had |
+| `pyxis trash empty <vault>` | Delete everything in the trash for good |
 | `pyxis tag add\|remove <vault> <tag> <name>...` | Add a tag to files, or take it off |
 | `pyxis tag list <vault> [<name>]` | List all tags, or those of a file |
 | `pyxis tag rename <vault> <from> <to>` | Rename a tag everywhere. Onto an existing tag, it merges the two |

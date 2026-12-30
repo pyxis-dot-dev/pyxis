@@ -446,12 +446,18 @@ Future<void> _runCheckedFileOp(
 }
 
 /// Confirms deleting the selected entries/folders.
-Future<void> showDeleteConfirmDialog(
+/// Moves the selection to the trash. Asks first if it is to be deleted for
+/// good: with [forGood], or if the trash is switched off in the settings.
+Future<void> deleteSelection(
   BuildContext context,
-  BrowserController browser,
-) async {
+  BrowserController browser, {
+  bool forGood = false,
+}) async {
   final n = browser.selectionCount;
   if (n == 0) return;
+  if (!forGood && !browser.app.settings.deleteForGood) {
+    return browser.deleteSelected(forGood: false);
+  }
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
@@ -475,7 +481,7 @@ Future<void> showDeleteConfirmDialog(
     ),
   );
   if (ok == true) {
-    await browser.deleteSelected();
+    await browser.deleteSelected(forGood: true);
   }
 }
 
@@ -663,6 +669,8 @@ class _ManageTagsDialogState extends State<_ManageTagsDialog> {
   }
 }
 
+enum _GrowChoice { emptyTrash, grow }
+
 /// Handles `pendingGrow` and `pending` (wipe / plain-delete) prompts returned
 /// by Rust after an import command.
 Future<void> handlePendingImportResult(
@@ -674,7 +682,17 @@ Future<void> handlePendingImportResult(
   while (current != null && context.mounted) {
     if (current.pendingGrow != null) {
       final grow = current.pendingGrow!;
-      final ok = await showDialog<bool>(
+      final List<FfiTrashItem> inTrash;
+      try {
+        inTrash = await browser.app.backend.trashList();
+      } catch (e) {
+        browser.app.backend.discardImport(grow.token);
+        browser.app.setError(e);
+        return;
+      }
+      if (!context.mounted) return;
+      final trashBytes = inTrash.fold(BigInt.zero, (sum, i) => sum + i.size);
+      final choice = await showDialog<_GrowChoice>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Grow vault container?'),
@@ -683,22 +701,31 @@ Future<void> handlePendingImportResult(
             'Current size: ${formatSize(grow.currentBytes.toInt())}\n'
             'New size: ${formatSize(grow.proposedBytes.toInt())} '
             '(+${formatSize(grow.extraBytes.toInt())})'
-            '${grow.availableBytes != null ? '\nFree space: ${formatSize(grow.availableBytes!.toInt())}' : ''}',
+            '${grow.availableBytes != null ? '\nFree space: ${formatSize(grow.availableBytes!.toInt())}' : ''}'
+            '${inTrash.isEmpty ? '' : '\n\nThe trash holds ${formatSize(trashBytes.toInt())}. To empty it deletes these files for good.'}',
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
+              onPressed: () => Navigator.of(ctx).pop(),
               child: const Text('Cancel'),
             ),
+            if (inTrash.isNotEmpty)
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(_GrowChoice.emptyTrash),
+                child: const Text('Empty trash & import'),
+              ),
             FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
+              onPressed: () => Navigator.of(ctx).pop(_GrowChoice.grow),
               child: const Text('Grow & import'),
             ),
           ],
         ),
       );
-      if (ok == true) {
-        current = await browser.confirmPendingGrow(grow.token);
+      if (choice != null) {
+        current = await browser.confirmPendingGrow(
+          grow.token,
+          emptyTrash: choice == _GrowChoice.emptyTrash,
+        );
       } else {
         browser.app.backend.discardImport(grow.token);
         return;

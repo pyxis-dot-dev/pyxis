@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/browser/browser_controller.dart';
+import 'package:pyxis/features/browser/trash_screen.dart';
 import 'package:pyxis/features/browser/vault_tree.dart';
 
 /// Responsive sidebar / mobile drawer containing the Folder Tree and Tag Cloud.
@@ -58,6 +60,24 @@ class BrowserSidebar extends StatelessWidget {
                     browser: browser,
                     onNavigateDone: onNavigateDone,
                   ),
+          ),
+          Divider(height: 1, color: p.line),
+          ListTile(
+            key: const Key('open-trash'),
+            dense: true,
+            leading: PyxisIcon('trash-2', size: 15, color: p.muted),
+            title: const Text('Trash'),
+            onTap: () {
+              final navigator = Navigator.of(context);
+              onNavigateDone?.call();
+              unawaited(
+                navigator.push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => TrashScreen(browser: browser),
+                  ),
+                ),
+              );
+            },
           ),
         ],
       ),

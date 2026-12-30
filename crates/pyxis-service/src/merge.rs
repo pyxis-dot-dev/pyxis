@@ -96,6 +96,8 @@ pub struct MergePreview {
     pub updated: Vec<String>,
     pub deleted: Vec<String>,
     pub renamed: Vec<MergeRename>,
+    /// How many files change in the trash only.
+    pub in_trash: u64,
     pub retagged: u64,
     pub conflicts: Vec<MergeConflictItem>,
     pub unsure: Vec<MergeUnsureItem>,
@@ -126,6 +128,7 @@ impl From<&MergeReport> for MergePreview {
             renamed: (r.renamed.iter().cloned())
                 .map(|(from, to)| MergeRename { from, to })
                 .collect(),
+            in_trash: r.in_trash as u64,
             retagged: r.retagged as u64,
             conflicts: (r.conflicts.iter())
                 .map(|c| MergeConflictItem {

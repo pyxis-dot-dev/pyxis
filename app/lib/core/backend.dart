@@ -312,6 +312,9 @@ abstract class PyxisBackend {
   Future<FfiAddResult> importDropped({required String prefix, bool? wipe, bool? delete});
   Future<FfiAddResult> confirmImport({required String token, required bool wipe, bool? delete});
   Future<FfiAddResult> confirmContainerGrow(String token);
+
+  /// Asks again if an empty trash does not make enough room.
+  Future<FfiAddResult> emptyTrashAndImport(String token);
   void discardImport(String token);
   Future<int> sharedWaiting();
   Future<FfiAddResult> importShared({required String prefix, bool? delete});
@@ -325,6 +328,12 @@ abstract class PyxisBackend {
   Future<FfiOpResult> fmUndo(List<FfiUndoItem> items);
   Future<String> fmMkdir(String path);
   Future<FfiDeleteResult> fmDelete(List<FfiItemRef> items);
+  Future<FfiTrashResult> fmTrash(List<FfiItemRef> items);
+  Future<List<FfiTrashItem>> trashList();
+
+  /// Says how many files are back.
+  Future<int> trashRestore(List<String> ids);
+  Future<void> trashDelete(List<String> ids);
   Future<FfiExportResult?> fmExport(List<FfiItemRef> items);
 
   Future<FfiArchiveInspection> inspectArchive(String entryId, {String? password});
@@ -775,6 +784,9 @@ class FfiPyxisBackend implements PyxisBackend {
   Future<FfiAddResult> confirmContainerGrow(String token) =>
       _handle.confirmContainerGrow(token: token);
   @override
+  Future<FfiAddResult> emptyTrashAndImport(String token) =>
+      _handle.emptyTrashAndImport(token: token);
+  @override
   void discardImport(String token) => _handle.discardImport(token: token);
   @override
   Future<int> sharedWaiting() async => (await _handle.sharedWaiting()).toInt();
@@ -804,6 +816,16 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<FfiDeleteResult> fmDelete(List<FfiItemRef> items) =>
       _handle.fmDelete(items: items);
+  @override
+  Future<FfiTrashResult> fmTrash(List<FfiItemRef> items) =>
+      _handle.fmTrash(items: items);
+  @override
+  Future<List<FfiTrashItem>> trashList() => _handle.trashList();
+  @override
+  Future<int> trashRestore(List<String> ids) async =>
+      (await _handle.trashRestore(ids: ids)).toInt();
+  @override
+  Future<void> trashDelete(List<String> ids) => _handle.trashDelete(ids: ids);
   @override
   Future<FfiExportResult?> fmExport(List<FfiItemRef> items) =>
       _handle.fmExport(items: items);

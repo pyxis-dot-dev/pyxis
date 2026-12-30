@@ -6,13 +6,13 @@
 //! go through this backend.
 
 use super::{
-    CliResult, ConflictArg, Passwords, TagAction, Unlocked, check_new_password, confirm,
-    create_new_file, describe_kdf, progress_bar, warn_about_strength,
+    CliResult, ConflictArg, Passwords, TagAction, TrashAction, Unlocked, check_new_password,
+    confirm, create_new_file, describe_kdf, progress_bar, warn_about_strength,
 };
 use pyxis_core::container::{
     self, CheckReport, Container, ContainerChanges, ContainerConflictKind, ContainerError,
     DEFAULT_PAGE_SIZE, EntryKind, GrowthPlan, MAX_PACK_PAGE_SIZE, PACK_PAGE_SIZE, SalvageOptions,
-    SalvageReport, SuperblockHealth, SyncState, format_byte_size,
+    SalvageReport, SuperblockHealth, SyncState, TRASH_DAYS, format_byte_size,
 };
 use pyxis_core::kdf::Strength;
 use pyxis_core::ops;
@@ -22,6 +22,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) fn warn_if_degraded(c: &Container) {
     if c.health() == SuperblockHealth::Degraded {
@@ -364,7 +365,7 @@ pub(crate) fn show_info(
         let (c, _lock) = open_opened(dir, unlocked)?;
         warn_if_degraded(&c);
         let files = c
-            .list()
+            .visible()
             .iter()
             .filter(|e| e.kind == EntryKind::File)
             .count();
@@ -592,7 +593,7 @@ pub(crate) fn list(dir: &Path, tag: Option<&str>, unlocked: Unlocked) -> CliResu
     println!("Algorithm: {algorithm}");
     let wanted = tag.map(|tag| c.tags().ids_with(tag));
     let mut rows: Vec<_> = c
-        .list()
+        .visible()
         .into_iter()
         .filter(|e| match &wanted {
             Some(ids) => e.kind == EntryKind::File && ids.contains(&e.id),
@@ -673,7 +674,7 @@ pub(crate) fn extract(dir: &Path, id: &EntryId, output: &Path, unlocked: Unlocke
     let (c, _lock) = open_opened(dir, unlocked)?;
     warn_if_degraded(&c);
     let entry = c
-        .list()
+        .visible()
         .into_iter()
         .find(|e| e.id == *id)
         .ok_or(pyxis_core::container::ContainerError::NotFound)?;
@@ -699,18 +700,24 @@ pub(crate) fn extract(dir: &Path, id: &EntryId, output: &Path, unlocked: Unlocke
     Ok(())
 }
 
-pub(crate) fn remove(dir: &Path, name: &str, recursive: bool, unlocked: Unlocked) -> CliResult {
+pub(crate) fn remove(
+    dir: &Path,
+    name: &str,
+    recursive: bool,
+    trash: bool,
+    unlocked: Unlocked,
+) -> CliResult {
     let (mut c, lock) = open_to_delete(dir, unlocked)?;
     warn_if_degraded(&c);
-    let same_name = c.list().iter().filter(|e| e.name == name).count();
-    delete_named(&mut c, &lock, name, recursive)?;
+    let same_name = c.visible().iter().filter(|e| e.name == name).count();
+    delete_named(&mut c, &lock, name, recursive, trash)?;
     catch_up(&mut c, &lock)?;
     let prefix = format!("{name}/");
     if same_name > 1 && !recursive {
         eprintln!(
             "This vault had {same_name} files with that name. One was deleted: run the command again for the next."
         );
-    } else if (c.list().iter()).any(|e| e.name == name || e.name.starts_with(&prefix)) {
+    } else if (c.visible().iter()).any(|e| e.name == name || e.name.starts_with(&prefix)) {
         eprintln!(
             "\"{name}\" is still there: another device has changed it, or added something to it."
         );
@@ -718,8 +725,14 @@ pub(crate) fn remove(dir: &Path, name: &str, recursive: bool, unlocked: Unlocked
     Ok(())
 }
 
-fn delete_named(c: &mut Container, lock: &VaultLock, name: &str, recursive: bool) -> CliResult {
-    let entries = c.list();
+fn delete_named(
+    c: &mut Container,
+    lock: &VaultLock,
+    name: &str,
+    recursive: bool,
+    trash: bool,
+) -> CliResult {
+    let entries = c.visible();
     let exact: Vec<_> = entries.iter().filter(|e| e.name == name).cloned().collect();
     let prefix = format!("{name}/");
     let children: Vec<_> = entries
@@ -737,6 +750,10 @@ fn delete_named(c: &mut Container, lock: &VaultLock, name: &str, recursive: bool
             )
             .into());
         }
+        if trash {
+            let ids: Vec<_> = exact.iter().chain(&children).map(|e| e.id).collect();
+            return move_to_trash(c, lock, &ids);
+        }
         let n = c.delete_tree(lock, name)?;
         println!(
             "Deleted the folder {name}/ ({n} entr{})",
@@ -744,8 +761,80 @@ fn delete_named(c: &mut Container, lock: &VaultLock, name: &str, recursive: bool
         );
         return Ok(());
     }
+    if trash {
+        return move_to_trash(c, lock, &[exact[0].id]);
+    }
     c.delete(lock, &exact[0].id)?;
     println!("Deleted {name}");
+    Ok(())
+}
+
+fn move_to_trash(c: &mut Container, lock: &VaultLock, ids: &[EntryId]) -> CliResult {
+    let out = c.trash(lock, ids, now_ms()?)?;
+    for name in &out.too_long {
+        eprintln!("Warning: {name}: this path is too long for the trash. It was not deleted.");
+    }
+    println!(
+        "Moved {} item(s) to the trash. They stay there for at least {TRASH_DAYS} days.",
+        out.moved.len()
+    );
+    if out.moved.is_empty() {
+        return Err("nothing was moved to the trash".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn now_ms() -> Result<u64, Box<dyn Error>> {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH);
+    let time = time.map_err(|_| "the clock of this computer is wrong")?;
+    Ok(u64::try_from(time.as_millis())?)
+}
+
+pub(crate) fn trash(action: TrashAction, unlocked: Unlocked) -> CliResult {
+    match action {
+        TrashAction::List { dir } => {
+            let (c, _lock) = open_opened(&dir, unlocked)?;
+            warn_if_degraded(&c);
+            let now = now_ms()?;
+            let mut files = 0;
+            for e in c.trashed() {
+                let days = now.saturating_sub(e.deleted_at) / (24 * 60 * 60 * 1000);
+                if e.kind == EntryKind::Folder {
+                    println!("{days:>3} days ago  {:>10}        {}/", "folder", e.name);
+                } else {
+                    println!("{days:>3} days ago  {:>10} bytes  {}", e.size, e.name);
+                    files += 1;
+                }
+            }
+            println!("{files} file(s) in the trash");
+        }
+        TrashAction::Restore { dir, name } => {
+            let (mut c, lock) = open_to_change(&dir, unlocked)?;
+            warn_if_degraded(&c);
+            let name = name.strip_suffix('/').unwrap_or(&name);
+            let prefix = format!("{name}/");
+            let ids: Vec<_> = (c.trashed().into_iter())
+                .filter(|e| e.name == name || e.name.starts_with(&prefix))
+                .map(|e| e.id)
+                .collect();
+            if ids.is_empty() {
+                return Err(format!("\"{name}\" is not in the trash (see `trash list`)").into());
+            }
+            let files = c.restore(&lock, &ids)?;
+            for (_, name) in &files {
+                println!("  {name}");
+            }
+            println!("Restored {} file(s).", files.len());
+        }
+        TrashAction::Empty { dir } => {
+            let (mut c, lock) = open_to_delete(&dir, unlocked)?;
+            warn_if_degraded(&c);
+            let ids: Vec<_> = c.trashed().iter().map(|e| e.id).collect();
+            c.delete_trashed(&lock, &ids)?;
+            catch_up(&mut c, &lock)?;
+            println!("Deleted {} item(s) for good.", ids.len());
+        }
+    }
     Ok(())
 }
 
@@ -781,7 +870,7 @@ fn move_or_copy_in(
     copy: bool,
     on_conflict: ConflictArg,
 ) -> CliResult {
-    let entries = c.list();
+    let entries = c.visible();
     let source = container::find_source(&entries, from)
         .ok_or_else(|| format!("\"{from}\" is not a file or folder in this vault (see `list`)"))?;
     let into = to.strip_suffix('/');
@@ -911,7 +1000,7 @@ fn matching_files(
     c: &Container,
     name: &str,
 ) -> Result<Vec<pyxis_core::container::ListedEntry>, Box<dyn Error>> {
-    let entries = c.list();
+    let entries = c.visible();
     let exact: Vec<_> = entries
         .iter()
         .filter(|e| e.name == name && e.kind == EntryKind::File)
@@ -957,7 +1046,7 @@ pub(crate) fn mkdir(dir: &Path, folder: &str, auto_grow: bool, unlocked: Unlocke
 }
 
 fn container_file_ids(c: &Container, names: &[String]) -> Result<Vec<EntryId>, Box<dyn Error>> {
-    let entries = c.list();
+    let entries = c.visible();
     let mut ids = Vec::new();
     for name in names {
         let source = container::find_source(&entries, name).ok_or_else(|| {
@@ -1005,7 +1094,7 @@ pub(crate) fn tag(action: TagAction, unlocked: Unlocked) -> CliResult {
         }
         TagAction::List { name, .. } => match name {
             None => {
-                let all = c.tags().all();
+                let all = c.visible_tags();
                 for (tag, count) in &all {
                     println!("{count:>6}  {tag}");
                 }
@@ -1013,7 +1102,7 @@ pub(crate) fn tag(action: TagAction, unlocked: Unlocked) -> CliResult {
             }
             Some(name) => {
                 let ids = container_file_ids(&c, &[name])?;
-                let entries = c.list();
+                let entries = c.visible();
                 for id in ids {
                     let file = entries
                         .iter()

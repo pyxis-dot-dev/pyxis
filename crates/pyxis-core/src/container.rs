@@ -68,6 +68,9 @@ mod stamps_tests;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod trash;
+#[cfg(test)]
+mod trash_tests;
 
 pub use compact::{CompactionPlan, describe_compaction};
 pub use dates::{EntryDates, Taken};
@@ -98,6 +101,7 @@ pub use rekey::{
     COMMIT_MARKER, OLD_CONTAINER, OLD_HEADER, PENDING_CONTAINER, PENDING_HEADER, needs_recover,
 };
 pub use stream::StreamId;
+pub use trash::{TRASH_DAYS, TRASH_FOLDER, TrashOutcome, TrashedEntry, is_reserved, is_trashed};
 
 /// Domain-separation label for every container page and superblock slot.
 /// FORMAT: part of the on-disk format; never change it.

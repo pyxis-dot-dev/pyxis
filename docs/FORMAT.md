@@ -218,6 +218,11 @@ or empty segments, no control chars, no Unicode BiDi overrides or invisible/BOM 
 page count (u32) ‖ `(page index u32, instance 16)` each, thumbnail size (u32), thumbnail page count
 (u32) ‖ `(page index, instance)` each.
 
+**The trash** is a convention for names, and no part of the format: a file or folder that was deleted but can
+still be restored has the name `.pyxis-trash/<time>-<id>/<old name>`. `<time>` is when it was deleted, in ms
+since 1970 UTC in decimal digits, and `<id>` is 8 lowercase hex digits. Any other name is not in the trash. An
+older Pyxis shows a folder.
+
 A TLV type with the top bit set (`0x8000`) is critical: an unknown one is refused as "newer version of
 Pyxis". A higher index version is refused the same way. Section type `1` is the tags table, `2` the
 change stamps (§4.4). Other unknown sections are skipped, and not kept when the index is rewritten.
@@ -296,6 +301,9 @@ from what was merged, so that all devices arrive at the same ones:
   SHA-256(`pyxis/v1/merge-stamp` ‖ entry id ‖ the joined stamps, sorted)`[0..16]`. If just one of the two
   stamps is from a baseline, which stands for a lost stamp and not for a change, the other one is kept
   instead, and of two such stamps the greater one.
+* If one copy has moved an entry to the trash (§4.3) and has not seen the content stamp that the other copy
+  holds, the entry gets its name from outside the trash. The stamp of the name is a new one, made in the same
+  way from the two stamps of the name.
 * If the same file was added in both copies (another entry id, but the same name and content), the entry
   with the smallest id stays. Its content stamp is made in the same way, always a new one. A tag that only
   the other entry has moves to this one, with a stamp made from the one it had.

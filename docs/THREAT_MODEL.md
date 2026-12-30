@@ -664,6 +664,21 @@ Code: `crates/pyxis-core/src/wipe.rs`, `crates/pyxis-service/src/importer.rs`.
 * The metadata of the deletion (that a file of that size existed and was removed, the random name in
   the folder's journal) is not hidden.
 
+### The trash
+
+"Delete" in the app moves files to the trash of the vault, unless the user turns that off or presses
+`Shift+Delete`. A file in the trash is an ordinary encrypted entry under another name, so nothing outside the
+vault says what was deleted or when.
+
+* **It is not gone.** Whoever unlocks the vault can open it for at least 30 days, and until the next import or
+  deletion after that. Someone who has to delete a file for certain has to empty the trash as well.
+* **A deletion for good starts with the date of this device.** With a clock that is years ahead, files leave the
+  trash too early. A clock that is behind only keeps them for longer.
+* **The trash never deletes a change nobody has seen.** If another device changed the file at the same time, a
+  merge takes it out of the trash. A file that was *restored* on one device while another one, which does not know
+  that yet, deletes it for good after its 30 days, is deleted.
+* Only names that Pyxis writes itself count as trash. An import, an archive or a new name can't put a file there.
+
 ### Metadata the app stores
 
 The app keeps one small settings file, `settings.json`, in its config folder

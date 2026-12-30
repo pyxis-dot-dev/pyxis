@@ -408,8 +408,9 @@ impl Session {
         }
     }
 
+    /// Everything in the vault but the trash.
     pub fn container_list(&self) -> Result<Vec<container::ListedEntry>, AppError> {
-        self.with_container(|c| c.list())
+        self.with_container(|c| c.visible())
             .ok_or_else(|| AppError::from("The vault's container is not open."))
     }
 
@@ -773,11 +774,12 @@ impl Session {
         self.with_held_lock(|lock| self.with_container_mut_res(|c| c.fill_in_dates(lock, found)))
     }
 
+    /// As [`Self::container_list`], with the tags of all files.
     pub fn with_list_and_tags<T>(
         &self,
         f: impl FnOnce(Vec<container::ListedEntry>, &pyxis_core::tags::Tags) -> T,
     ) -> Result<T, AppError> {
-        self.with_container(|c| f(c.list(), c.tags()))
+        self.with_container(|c| f(c.visible(), c.tags()))
             .ok_or_else(|| AppError::from("The vault's container is not open."))
     }
 

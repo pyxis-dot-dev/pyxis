@@ -13,6 +13,10 @@
 //! whichever order, the same files come out, and an older Pyxis sees two
 //! files like any others.
 //!
+//! A file in the trash is deleted in this sense as well. If another device
+//! has changed it at the same time, it comes back out of the trash
+//! ([`Merger::settle_name`]).
+//!
 //! What a merge adds is worked out from the two copies alone, never from who
 //! merges or when. Two devices that merge at the same time so end up equal,
 //! and do not have to merge again because of it.
@@ -24,7 +28,7 @@
 use super::Shared;
 use super::pages::Versions;
 use crate::container::stamps::{Dot, EntryStamp, SeenWriter, Stamps, WriterId};
-use crate::container::{About, ContainerError, EntryKind, IndexEntry, LogicalIndex};
+use crate::container::{About, ContainerError, EntryKind, IndexEntry, LogicalIndex, is_trashed};
 use crate::ops;
 use crate::tags::{MAX_TAGS_PER_ENTRY, TagError, Tags, tag_key};
 use crate::vault::{EntryId, MAX_NAME_LEN};
@@ -425,7 +429,7 @@ impl<'a> Merger<'a> {
         let (x, y) = (self.ours.get(id), self.theirs.get(id));
         let mut twin = None;
         let (name, tags) = match (x, y) {
-            (Some(x), Some(y)) => (self.join_names(x, y), self.join_tags(x, y)),
+            (Some(x), Some(y)) => (self.settle_name(id, x, y), self.join_tags(x, y)),
             // A copy without the entry has no say about its name and tags,
             // unless it has the same version under the first id.
             (Some(one), None) | (None, Some(one)) => {
@@ -602,6 +606,29 @@ impl<'a> Merger<'a> {
                 rank(&self.ours, ours) > rank(&self.theirs, theirs)
             }
         }
+    }
+
+    /// The name of an entry that both copies have. If one device has put the
+    /// file in the trash without knowing what another one saved in it, the
+    /// file comes back: that version was never deleted by anybody.
+    fn settle_name(&mut self, id: &EntryId, x: Held<'_>, y: Held<'_>) -> (Dot, String) {
+        let (dot, name) = self.join_names(x, y);
+        let stays = match (is_trashed(&x.entry.name), is_trashed(&y.entry.name)) {
+            (true, false) => y,
+            (false, true) => x,
+            _ => return (dot, name),
+        };
+        let trash = self.other(stays.side);
+        if !is_trashed(&name)
+            || x.stamp.content == y.stamp.content
+            || trash.has_seen(&stays.stamp.content)
+        {
+            return (dot, name);
+        }
+        // A new stamp, so that a device that has only seen the trash follows.
+        let dot = merged_dot(id, vec![x.stamp.name, y.stamp.name]);
+        self.made.push(dot);
+        (dot, stays.entry.name.clone())
     }
 
     fn join_names(&self, x: Held<'_>, y: Held<'_>) -> (Dot, String) {

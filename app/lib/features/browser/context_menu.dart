@@ -90,6 +90,7 @@ Future<void> showVaultItemContextMenu(
     browser.setSelectionKeys({item.selectionKey});
   }
   final readOnly = app.vaultInfo?.readOnly ?? false;
+  final asksFirst = app.settings.deleteForGood ? '…' : '';
   final features = app.vaultInfo?.features;
   final single = browser.selectionCount == 1;
   final entry = item.entry;
@@ -151,8 +152,8 @@ Future<void> showVaultItemContextMenu(
         value: 'delete',
         icon: 'trash-2',
         label: browser.selectionCount > 1
-            ? 'Delete ${browser.selectionCount} items…'
-            : 'Delete…',
+            ? 'Delete ${browser.selectionCount} items$asksFirst'
+            : 'Delete$asksFirst',
         color: p.danger,
       ),
     ],
@@ -199,7 +200,7 @@ Future<void> showVaultItemContextMenu(
       case 'export':
         await browser.exportSelected();
       case 'delete':
-        await showDeleteConfirmDialog(context, browser);
+        await deleteSelection(context, browser);
     }
   } finally {
     if (!wasAlreadySelected && browser.hasSelection) {

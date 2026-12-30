@@ -48,6 +48,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late bool _rememberLastVault;
   late bool _wipeAfterImport;
   late bool _deleteAfterImport;
+  late bool _deleteForGood;
   late String _containerGrow;
 
   FfiVaultSize? _vaultSize;
@@ -91,6 +92,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _rememberLastVault = s.rememberLastVault;
     _wipeAfterImport = s.wipeAfterImport;
     _deleteAfterImport = s.deleteAfterImport;
+    _deleteForGood = s.deleteForGood;
     _containerGrow = s.containerGrow;
   }
 
@@ -275,6 +277,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         wipeAfterImport: _wipeAfterImport,
         containerGrow: _containerGrow,
         deleteAfterImport: _deleteAfterImport,
+        deleteForGood: _deleteForGood,
       ),
     );
     if (mounted) {
@@ -770,6 +773,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     },
                   ),
                   const SizedBox(height: 8),
+                  SwitchListTile(
+                    key: const Key('use-trash'),
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Move deleted files to the trash'),
+                    subtitle: const Text(
+                      'You can restore them for at least 30 days. Until then '
+                      'they stay in the encrypted vault and need space there.',
+                    ),
+                    value: !_deleteForGood,
+                    onChanged: (v) {
+                      setState(() => _deleteForGood = !v);
+                      unawaited(_persistSettings());
+                    },
+                  ),
                   if (platform.wipeOriginals) ...[
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,

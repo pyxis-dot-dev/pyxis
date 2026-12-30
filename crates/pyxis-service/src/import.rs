@@ -16,6 +16,7 @@
 //! * Every resulting name goes through `vault::clean_entry_path`, the same
 //!   validator that `seal_entry_stream` enforces.
 
+use pyxis_core::container::is_reserved;
 use pyxis_core::vault::clean_entry_path;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -111,16 +112,17 @@ pub struct ImportPlan {
 /// The prefix comes from the web page, so it is untrusted: it's validated with
 /// the same strict rules as every entry name.
 pub fn join_prefix(prefix: &str, name: &str) -> Option<String> {
-    if prefix.is_empty() {
+    let name = if prefix.is_empty() {
         clean_entry_path(name)
     } else {
         clean_entry_path(&format!("{prefix}/{name}"))
-    }
+    };
+    name.filter(|name| !is_reserved(name))
 }
 
 /// Checks a folder prefix sent by the page. "" means the top level.
 pub fn check_prefix(prefix: &str) -> Result<(), String> {
-    if prefix.is_empty() || clean_entry_path(prefix).is_some() {
+    if prefix.is_empty() || clean_entry_path(prefix).is_some_and(|p| !is_reserved(&p)) {
         Ok(())
     } else {
         Err("That folder name isn't allowed.".into())

@@ -120,6 +120,10 @@ pub struct Settings {
     /// there, see panel.rs).
     #[serde(skip_serializing_if = "is_false")]
     pub delete_after_import: bool,
+    /// The normal "Delete" deletes for good, instead of moving to the trash.
+    /// Not written while off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub delete_for_good: bool,
     /// Whether the UI follows the OS light/dark setting or stays pinned.
     #[serde(skip_serializing_if = "ThemeModePref::is_default")]
     pub theme_mode: ThemeModePref,
@@ -433,6 +437,7 @@ impl Default for Settings {
             wipe_after_import: false,
             container_grow: ContainerGrow::Ask,
             delete_after_import: false,
+            delete_for_good: false,
             theme_mode: ThemeModePref::Dark,
             dark_surface: DarkSurface::Midnight,
             light_surface: LightSurface::Daylight,
@@ -522,6 +527,7 @@ pub fn parse(text: &str) -> (Settings, LoadNote) {
         // The same "only a real true" rule.
         delete_after_import: read_bool(&map, "deleteAfterImport")
             .unwrap_or(defaults.delete_after_import),
+        delete_for_good: read_bool(&map, "deleteForGood").unwrap_or(defaults.delete_for_good),
         // Appearance preferences. Each is read independently: a corrupt value
         // resets only itself.
         theme_mode: read_str(&map, "themeMode")
@@ -967,6 +973,18 @@ mod tests {
         let text = serde_json::to_string(&on).unwrap();
         assert!(text.contains(r#""deleteAfterImport":true"#), "{text}");
         assert_eq!(parse(&text).0, on);
+    }
+
+    #[test]
+    fn deleted_files_go_to_the_trash_unless_that_is_really_off() {
+        for text in [r#"{"version":1}"#, r#"{"version":1,"deleteForGood":1}"#] {
+            assert!(!parse(text).0.delete_for_good, "{text}");
+        }
+        let off = Settings {
+            delete_for_good: true,
+            ..Settings::default()
+        };
+        assert_eq!(parse(&serde_json::to_string(&off).unwrap()).0, off);
     }
 
     #[test]

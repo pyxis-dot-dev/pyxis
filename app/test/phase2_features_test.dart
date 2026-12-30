@@ -233,7 +233,8 @@ void main() {
       expect(find.text('Open'), findsOneWidget);
       expect(find.text('Strip EXIF metadata'), findsOneWidget);
       expect(find.text('Rename…'), findsOneWidget);
-      expect(find.text('Delete…'), findsOneWidget);
+      // In the menu, and in the bar for the selection.
+      expect(find.text('Delete'), findsNWidgets(2));
 
       // Tap "Strip EXIF metadata" from the right-click menu.
       await tester.tap(find.text('Strip EXIF metadata'));

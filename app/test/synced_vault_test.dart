@@ -447,6 +447,7 @@ void main() {
     backend.openMergeAnswer = (path, password) {
       expect((path, password), (_otherDevice.path, null));
       return FfiMergePreview(
+        inTrash: BigInt.zero,
         sameVault: true,
         complete: true,
         nothingNew: false,

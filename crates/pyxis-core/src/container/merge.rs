@@ -20,7 +20,7 @@ use super::recover::{Inspector, Snapshot};
 use super::stamps::{SeenWriter, WriterId};
 use super::{
     Container, ContainerError, CrashAt, Disk, IndexEntry, IndexSize, LogicalIndex, NO_MOVES,
-    PageSource, check_lock, data_room, pages_for_bytes, placeholder_pages,
+    PageSource, check_lock, data_room, is_trashed, pages_for_bytes, placeholder_pages,
 };
 use crate::quick::same_key;
 use crate::store::{self, VaultLock};
@@ -173,6 +173,9 @@ pub struct MergeReport {
     pub deleted: Vec<String>,
     /// Files and folders in this vault that get another name (old, new).
     pub renamed: Vec<(String, String)>,
+    /// How many files and folders change in the trash only. One that goes
+    /// there is in `deleted`, and one that comes out of it in `added`.
+    pub in_trash: usize,
     /// How many files and folders in this vault get other tags.
     pub retagged: usize,
     /// Both versions are kept unless [`MergeChoices`] says otherwise.
@@ -194,6 +197,7 @@ impl MergeReport {
             && self.updated.is_empty()
             && self.deleted.is_empty()
             && self.renamed.is_empty()
+            && self.in_trash == 0
             && self.retagged == 0
             && self.conflicts.is_empty()
             && self.unsure.iter().all(|file| file.is_ours)
@@ -250,27 +254,43 @@ impl MergeReport {
             // The same file may have been here under another id.
             let same = (merged.joined.get(&e.id)).filter(|_| !ours.by_id.contains_key(&e.id));
             let Some(&pos) = ours.by_id.get(same.unwrap_or(&e.id)) else {
-                if !listed.contains(&e.id) {
+                if is_trashed(&e.name) {
+                    report.in_trash += 1;
+                } else if !listed.contains(&e.id) {
                     report.added.push(e.name.clone());
                 }
                 continue;
             };
             let old = &ours.entries[pos];
-            if stamp.content != ours.stamps.entries[pos].content
+            let is_updated = stamp.content != ours.stamps.entries[pos].content
                 && *from != (Side::Ours, pos)
                 && same.is_none()
-                && !listed.contains(&e.id)
-            {
-                report.updated.push(e.name.clone());
-            }
-            if old.name != e.name {
-                report.renamed.push((old.name.clone(), e.name.clone()));
+                && !listed.contains(&e.id);
+            match (is_trashed(&old.name), is_trashed(&e.name)) {
+                (false, true) => report.deleted.push(old.name.clone()),
+                (true, false) => report.added.push(e.name.clone()),
+                (true, true) => {
+                    report.in_trash += usize::from(is_updated || old.name != e.name);
+                }
+                (false, false) => {
+                    if is_updated {
+                        report.updated.push(e.name.clone());
+                    }
+                    if old.name != e.name {
+                        report.renamed.push((old.name.clone(), e.name.clone()));
+                    }
+                }
             }
             report.retagged += usize::from(ours.tags.get(&old.id) != merged.tags.get(&e.id));
         }
         let elsewhere: HashSet<&EntryId> = merged.joined.values().collect();
         for e in &ours.entries {
-            if !at.contains_key(&e.id) && !elsewhere.contains(&e.id) {
+            if at.contains_key(&e.id) || elsewhere.contains(&e.id) {
+                continue;
+            }
+            if is_trashed(&e.name) {
+                report.in_trash += 1;
+            } else {
                 report.deleted.push(e.name.clone());
             }
         }
