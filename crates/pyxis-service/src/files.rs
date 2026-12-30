@@ -450,7 +450,7 @@ fn plan_desktop_item(job: &ExportJob, windows: bool) -> Result<DesktopExportItem
     let expected_rel = raw_parts.join("/");
     let mut clean_parts = Vec::with_capacity(raw_parts.len());
     for seg in &raw_parts {
-        let clean = crate::safe_file_name_for(seg, windows);
+        let clean = ops::safe_file_name_for(seg, windows);
         if !is_safe_path_segment(&clean) {
             return Err("that path is not safe to export".into());
         }

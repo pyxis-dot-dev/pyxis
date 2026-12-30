@@ -139,6 +139,10 @@ class PdfViewerScreen extends StatefulWidget {
 }
 
 class _PdfViewerScreenState extends State<PdfViewerScreen> {
+  /// The viewer that asked Rust for a PDF last. A viewer goes away only when
+  /// its closing animation ends, and the next one may be opening by then.
+  static _PdfViewerScreenState? _newest;
+
   final PdfPageByteCache _cache = PdfPageByteCache();
   final Map<String, Future<Uint8List?>> _inflight = {};
   final TextEditingController _passCtrl = TextEditingController();
@@ -165,6 +169,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   bool _searchVisible = false;
   bool _searchExecuted = false;
   bool _searching = false;
+  int _searchGen = 0;
   bool _popped = false;
   List<FfiPdfSearchHit> _searchHits = const [];
   String? _searchError;
@@ -185,9 +190,12 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     _doc = null;
     _inflight.clear();
     _cache.clear();
-    if (tok != null) {
+    final isOpening = _loading || _passwordSubmitting;
+    if (tok != null || (isOpening && identical(_newest, this))) {
+      // Without a token this stops the PDF that is still being decrypted.
       unawaited(widget.app.backend.closePdf(docToken: tok).catchError((_) {}));
     }
+    if (identical(_newest, this)) _newest = null;
     _passCtrl.clear();
     _searchCtrl.clear();
     _passCtrl.dispose();
@@ -247,6 +255,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
 
   Future<void> _openDocument({String? password}) async {
     final hadPassword = password != null && password.isNotEmpty;
+    _newest = this;
     setState(() {
       if (hadPassword) {
         _passwordSubmitting = true;
@@ -293,6 +302,23 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     }
   }
 
+  /// Rust closes a large PDF when the device runs out of memory. Then no page
+  /// of it can be shown any more: say why, instead of an error on each page.
+  void _onPdfError(String token, Object error) {
+    final e = PyxisUiError.from(error);
+    if (e.code != 'not-enough-memory' ||
+        !mounted ||
+        _doc?.docToken != token) {
+      return;
+    }
+    _inflight.clear();
+    _cache.clear();
+    setState(() {
+      _doc = null;
+      _error = e.message;
+    });
+  }
+
   int _bucketWidthPx(double logicalWidth, double dpr) {
     final boost = _renderZoom >= 2.2 ? 2.5 : (_renderZoom >= 1.4 ? 1.75 : 1.0);
     final raw = (logicalWidth * dpr * boost).round();
@@ -328,6 +354,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         }
         _cache.put(key, media.bytes);
         return media.bytes;
+      } catch (e) {
+        _onPdfError(tok, e);
+        rethrow;
       } finally {
         _inflight.remove(key);
       }
@@ -378,8 +407,10 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   }
 
   void _closeSearch() {
+    _searchGen++;
     setState(() {
       _searchVisible = false;
+      _searching = false;
       _searchExecuted = false;
       _searchHits = const [];
       _searchError = null;
@@ -391,8 +422,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
     final tok = _doc?.docToken;
     final query = _searchCtrl.text.trim();
     if (tok == null) return;
+    // Rust stops the search before this one, which then ends with an error.
+    final gen = ++_searchGen;
     if (query.isEmpty) {
       setState(() {
+        _searching = false;
         _searchExecuted = false;
         _searchHits = const [];
         _searchError = null;
@@ -409,7 +443,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         docToken: tok,
         query: query,
       );
-      if (!mounted || _doc?.docToken != tok) return;
+      if (!mounted || _doc?.docToken != tok || gen != _searchGen) return;
       setState(() {
         _searching = false;
         _searchExecuted = true;
@@ -419,12 +453,13 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         _goToPage(hits.first.pageIndex);
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || gen != _searchGen) return;
       setState(() {
         _searching = false;
         _searchExecuted = true;
         _searchError = PyxisUiError.from(e).message;
       });
+      _onPdfError(tok, e);
     }
   }
 
@@ -661,6 +696,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             children: [
               Expanded(
                 child: TextField(
+                  enableIMEPersonalizedLearning: false,
                   controller: _searchCtrl,
                   focusNode: _searchFocus,
                   autofocus: true,
@@ -890,6 +926,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                 ),
                 const SizedBox(height: 14),
                 TextField(
+                  enableIMEPersonalizedLearning: false,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   controller: _passCtrl,
                   autofocus: true,
                   enabled: !_passwordSubmitting,
@@ -1057,6 +1096,7 @@ class _JumpToPageDialogState extends State<_JumpToPageDialog> {
     return AlertDialog(
       title: const Text('Go to page'),
       content: TextField(
+        enableIMEPersonalizedLearning: false,
         controller: _ctrl,
         autofocus: true,
         keyboardType: TextInputType.number,

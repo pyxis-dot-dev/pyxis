@@ -6,6 +6,7 @@ import 'package:pyxis/core/media_theme.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/viewer/slideshow_controller.dart';
+import 'package:pyxis/media/media_problem.dart';
 import 'package:pyxis/tv/tv_theme.dart';
 
 /// Full-screen 10-foot Android TV photo viewer and slideshow reusing
@@ -68,8 +69,9 @@ class _TvPhotoViewerScreenState extends State<TvPhotoViewerScreen> {
     super.dispose();
   }
 
+  /// The slideshow does this too, so it says nothing about whether somebody is
+  /// there. What the viewer presses counts anyway.
   void _onSlideChanged() {
-    widget.app.autoLock.recordActivity();
     if (mounted) setState(() {});
   }
 
@@ -163,8 +165,13 @@ class _TvPhotoViewerScreenState extends State<TvPhotoViewerScreen> {
                           if (frame != null) return child;
                           return _PhotoPlaceholder(entry: entry, name: _baseName(entry.name));
                         },
-                        errorBuilder: (_, _, _) =>
-                            _PhotoPlaceholder(entry: entry, name: _baseName(entry.name)),
+                        errorBuilder: (_, error, _) => _PhotoPlaceholder(
+                          entry: entry,
+                          name: describePictureProblem(
+                            error,
+                            _baseName(entry.name),
+                          ),
+                        ),
                       ),
                     )
                   else
@@ -323,6 +330,7 @@ class _PhotoPlaceholder extends StatelessWidget {
           const SizedBox(height: 16),
           Text(
             name,
+            textAlign: TextAlign.center,
             style: TextStyle(
               color: p.text,
               fontSize: 22,

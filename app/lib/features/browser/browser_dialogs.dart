@@ -17,6 +17,7 @@ Future<void> showNewFolderDialog(
     builder: (ctx) => AlertDialog(
       title: const Text('New folder'),
       content: TextField(
+        enableIMEPersonalizedLearning: false,
         controller: ctrl,
         autofocus: true,
         decoration: const InputDecoration(
@@ -135,6 +136,7 @@ class _NewTextNoteDialogState extends State<_NewTextNoteDialog> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             TextField(
+              enableIMEPersonalizedLearning: false,
               controller: _ctrl,
               autofocus: true,
               decoration: InputDecoration(
@@ -206,6 +208,7 @@ Future<void> showRenameDialog(
     builder: (ctx) => AlertDialog(
       title: const Text('Rename'),
       content: TextField(
+        enableIMEPersonalizedLearning: false,
         controller: ctrl,
         autofocus: true,
         decoration: const InputDecoration(labelText: 'New name'),
@@ -606,6 +609,7 @@ class _ManageTagsDialogState extends State<_ManageTagsDialog> {
                 const SizedBox(height: 14),
               ],
               TextField(
+                enableIMEPersonalizedLearning: false,
                 controller: _ctrl,
                 autofocus: true,
                 enabled: !_busy,

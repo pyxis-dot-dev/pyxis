@@ -378,6 +378,26 @@ class PyxisVideoController extends ChangeNotifier {
               'auto',
               waitForInitialization: false,
             );
+            // libmpv before 0.38, which the AppImage has, knows only yes and
+            // no, and `yes` also changes pictures that are fine. There the
+            // filter that `auto` uses is named instead. It needs the pictures
+            // in RAM; DVD video is small enough to decode without the GPU.
+            final mode = await platform.getProperty(
+              'file-local-options/deinterlace',
+              waitForInitialization: false,
+            );
+            if (mode != 'auto') {
+              for (final (name, value) in const [
+                ('hwdec', 'no'),
+                ('vf', 'bwdif=deint=interlaced'),
+              ]) {
+                await platform.setProperty(
+                  'file-local-options/$name',
+                  value,
+                  waitForInitialization: false,
+                );
+              }
+            }
           }
           // Resume point, as a file-local `start` so mpv opens straight at it
           // instead of decoding from 0 and visibly jumping.
@@ -409,11 +429,10 @@ class PyxisVideoController extends ChangeNotifier {
   static int _resolveMpvStreamCbAddRo() =>
       LibmpvLibrary.streamCbAddRoAddress();
 
-  /// Builds the loopback fallback video URL matching `loopback.rs`'s
+  /// Builds the loopback fallback URL (video and audio) matching `loopback.rs`'s
   /// `/v/<token>/video/<id>` route, handling trailing slashes cleanly.
   ///
   /// Forbidden on pyxisOS (`LAW-05.4`): throws [StateError] if called there.
-  @visibleForTesting
   static String buildFallbackVideoUri(String base, String entryId) {
     if (isPyxisOs) {
       throw StateError('Loopback video playback is disabled on pyxisOS.');

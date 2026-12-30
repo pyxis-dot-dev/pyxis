@@ -8,9 +8,11 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "**/*.md"]
+    # docs/FORMAT.md is checked against the code (format_doc), so it does not
+    # count as documentation only.
+    paths: ["**", "!docs/**", "!**/*.md", "docs/FORMAT.md"]
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths: ["**", "!docs/**", "!**/*.md", "docs/FORMAT.md"]
 
 permissions:
   contents: read
@@ -300,6 +302,15 @@ jobs:
       - name: flutter build windows (debug smoke check)
         working-directory: app
         run: flutter build windows --debug
+
+      - name: The Visual C++ runtime is next to the app
+        run: |
+          for f in msvcp140.dll vcruntime140.dll vcruntime140_1.dll; do
+            if [ ! -f "app/build/windows/x64/runner/Debug/$f" ]; then
+              echo "::error::$f is missing. The app would not start on a PC without it."
+              exit 1
+            fi
+          done
 
   android:
     name: Android Rust FFI check

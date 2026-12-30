@@ -20,7 +20,7 @@ use pyxis_core::store::{self, VaultLock};
 use pyxis_core::vault::{Algorithm, EntryId, Header, Layout};
 use std::error::Error;
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn warn_if_degraded(c: &Container) {
@@ -156,33 +156,40 @@ fn leaf(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 
-/// A free path under `dest` for `relative` (vault name). Never overwrites:
-/// a taken leaf gets " (2)" before the extension.
-fn unique_dest(dest: &Path, relative: &str) -> Result<PathBuf, Box<dyn Error>> {
+/// Where to save `relative` (a name in the vault) in the folder `dest`. Makes the
+/// folders for it, and never goes through a link in `dest`, which could lead
+/// anywhere. A taken name gets " (2)" before the extension.
+fn export_path(dest: &Path, relative: &str) -> Result<PathBuf, Box<dyn Error>> {
     let relative = vault_relative(relative)?;
-    let candidate = dest.join(&relative);
-    if !candidate.exists() {
-        return Ok(candidate);
-    }
-    let parent = candidate.parent().unwrap_or(dest).to_path_buf();
-    let file_name = candidate
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let (stem, ext) = match file_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && !file_name.starts_with('.') => {
-            (stem, Some(ext))
+    let mut parts: Vec<_> = (relative.split('/'))
+        .map(|part| ops::safe_file_name_for(part, cfg!(windows)))
+        .collect();
+    let leaf = parts.pop().unwrap_or_default();
+    let mut folder = dest.to_path_buf();
+    for part in parts {
+        folder.push(part);
+        match fs::symlink_metadata(&folder) {
+            Ok(found) if found.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{} is a link or a file, not a folder: nothing is saved there",
+                    folder.display()
+                )
+                .into());
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => fs::create_dir(&folder)?,
+            Err(e) => return Err(e.into()),
         }
-        _ => (file_name, None),
-    };
-    for n in 2..10_000u32 {
-        let name = match ext {
-            Some(ext) => format!("{stem} ({n}).{ext}"),
-            None => format!("{stem} ({n})"),
-        };
-        let path = parent.join(name);
-        if !path.exists() {
-            return Ok(path);
+    }
+    for n in 1..10_000u32 {
+        let path = folder.join(match n {
+            1 => leaf.clone(),
+            n => ops::with_number(&leaf, n),
+        });
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e.into()),
         }
     }
     Err("could not find a free name in the destination folder".into())
@@ -240,9 +247,8 @@ pub(crate) fn create_container(
     });
     match layout {
         Layout::SingleFile => eprintln!(
-            "Warning: the container format is experimental. Reserved capacity grows in coarse \
-size steps when a write would not fit (or when you run `pyxis grow`). The file size \
-is visible without a password, so a grow reveals that capacity went up by a step."
+            "Reserved capacity grows in coarse size steps when a write would not fit (or when you \
+run `pyxis grow`). The file size is visible without a password, so a grow reveals that capacity went up by a step."
         ),
         Layout::Packs { .. } => eprintln!("Warning: {SYNCED_WARNING}"),
     }
@@ -274,10 +280,7 @@ is visible without a password, so a grow reveals that capacity went up by a step
         ),
     }?;
     let took = started.elapsed();
-    println!(
-        "Created experimental container vault at {} ({algorithm})",
-        dir.display()
-    );
+    println!("Created container vault at {} ({algorithm})", dir.display());
     match layout {
         Layout::SingleFile => println!(
             "Capacity:   {} (visible without a password; grows later in fixed size steps if you confirm)",
@@ -456,7 +459,7 @@ fn pages_for_capacity(page_size: u32, bytes: u64) -> Result<u32, Box<dyn Error>>
     u32::try_from(pages).map_err(|_| "that size is too large".into())
 }
 
-/// Grow the reserved capacity of an experimental container vault.
+/// Grow the reserved capacity of a container vault.
 pub(crate) fn grow(
     pw: &mut Passwords,
     dir: &Path,
@@ -499,7 +502,7 @@ pub(crate) fn grow(
     Ok(())
 }
 
-/// Compact an experimental container vault to the smallest bucket that fits
+/// Compact a container vault to the smallest bucket that fits
 /// its contents plus headroom.
 pub(crate) fn compact(pw: &mut Passwords, dir: &Path, yes: bool, drop_unread: bool) -> CliResult {
     let unlocked = super::unlock_vault(pw, dir)?;
@@ -629,10 +632,7 @@ pub(crate) fn export(dir: &Path, name: &str, dest: &Path, unlocked: Unlocked) ->
     let mut bytes = 0u64;
     for entry in entries {
         let relative = export_relative(name, &entry.name);
-        let out_path = unique_dest(dest, &relative)?;
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let out_path = export_path(dest, &relative)?;
         let renamed = out_path.file_name() != Path::new(&relative).file_name();
         let file = create_new_file(&out_path)?;
         // Unlink the partial plaintext on error or panic unwind; disarmed
@@ -698,10 +698,15 @@ pub(crate) fn extract(dir: &Path, id: &EntryId, output: &Path, unlocked: Unlocke
 pub(crate) fn remove(dir: &Path, name: &str, recursive: bool, unlocked: Unlocked) -> CliResult {
     let (mut c, lock) = open_to_delete(dir, unlocked)?;
     warn_if_degraded(&c);
+    let same_name = c.list().iter().filter(|e| e.name == name).count();
     delete_named(&mut c, &lock, name, recursive)?;
     catch_up(&mut c, &lock)?;
     let prefix = format!("{name}/");
-    if (c.list().iter()).any(|e| e.name == name || e.name.starts_with(&prefix)) {
+    if same_name > 1 && !recursive {
+        eprintln!(
+            "This vault had {same_name} files with that name. One was deleted: run the command again for the next."
+        );
+    } else if (c.list().iter()).any(|e| e.name == name || e.name.starts_with(&prefix)) {
         eprintln!(
             "\"{name}\" is still there: another device has changed it, or added something to it."
         );

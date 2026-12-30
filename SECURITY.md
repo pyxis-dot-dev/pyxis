@@ -23,8 +23,9 @@ There is no bug bounty.
 ## Supported versions
 
 Only the latest tagged release and the default branch (`main`) are supported.
-The current on-disk format is header version 3 and index version 3 in the container layout
-(`vault.pxh` + `vault.pxc`; see [docs/FORMAT.md](docs/FORMAT.md)).
+The current on-disk format is header version 3, with index version 3 in an ordinary vault (`vault.pxh` +
+`vault.pxc`) and index version 4 in a vault for a synced folder (`vault.pxh`, `packs/`, and `roots/`); see
+[docs/FORMAT.md](docs/FORMAT.md).
 
 ## In scope
 
@@ -56,10 +57,11 @@ The current on-disk format is header version 3 and index version 3 in the contai
 These are known and described in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md):
 
 - Metadata visible without the password: the reserved capacity of the container file (`vault.pxc`),
-  the algorithm, and the Argon2 parameters (including which strength preset) in `vault.pxh`.
+  the algorithm, and the Argon2 parameters (including which strength preset) in `vault.pxh`. A vault for
+  a synced folder also shows how many saves there were, when, and about how large each was.
 - Container rollback: replacing `vault.pxc` with an older copy — or restoring only the superblock
   pages (keeping as little as one previous superblock page for a one-commit rollback) — is not
-  detected without external state.
+  detected without external state. The same goes for deleting the newest files in `roots/`.
 - A vault created with the "Low" Argon2 preset being cheaper to guess-test (it is documented and
   warned about).
 - An old `vault.pxh` copy still opening with the old password after `passwd`, and still holding the
@@ -68,8 +70,8 @@ These are known and described in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md):
 - "Delete originals after import" leaving recoverable copies on SSDs, journaling or copy-on-write
   file systems, snapshots, backups, cloud sync or trash folders, and its time-of-check/time-of-use
   limits against other programs running as you. It is documented as best effort.
-- The app's `settings.json` revealing the path of the last vault folder (documented; can be turned
-  off).
+- The app's list of vaults revealing where they are and what you call them, unless you give the list a
+  password or turn it off.
 - Auto-lock not running while the computer is asleep or the app is frozen (it locks on the next tick,
   and Flutter pops all pushed viewer/settings/dialog routes back to the lock screen).
 - Weak passwords being guessable. Only a minimum length of 8 characters is enforced for new

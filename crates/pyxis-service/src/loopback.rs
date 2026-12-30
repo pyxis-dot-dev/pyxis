@@ -51,7 +51,9 @@
 //!    it, through the `video_source` command. Desktop thumbnails hand
 //!    `ffmpeg` (whose arguments other local programs can read) a separate
 //!    token that opens only that one video, expires, and is revoked when
-//!    the grab ends (`thumb_url`).
+//!    the grab ends (`thumb_url`), which also cuts what it is still loading.
+//!    On Linux a connection of another user is closed without an answer
+//!    (`is_of_another_user`).
 //! 8. **CORS only for the app page**: `Access-Control-Allow-Origin` is sent
 //!    only when `Origin` is our own page (see `cors_allow_origin`). That lets
 //!    the page draw one decoded frame onto a canvas for a video thumbnail.
@@ -230,15 +232,34 @@ fn token_matches(ours: &str, candidate: &str) -> bool {
 
 /// The session token opens every video; a thumbnail grant opens only its
 /// own video, and only until it expires or is revoked.
-fn token_allows(shared: &Shared, token: &str, id: &EntryId) -> bool {
+fn token_allows(shared: &Shared, token: &str, id: &EntryId) -> Option<Access> {
     if token_matches(&shared.token, token) {
-        return true;
+        return Some(Access::Session);
     }
     let now = Instant::now();
-    crate::guard(&shared.grants).get(id).is_some_and(|list| {
-        list.iter()
-            .any(|g| g.until > now && token_matches(&g.token, token))
-    })
+    (crate::guard(&shared.grants).get(id)?.iter())
+        .find(|g| g.until > now && token_matches(&g.token, token))
+        .map(|g| Access::Grant(g.key))
+}
+
+/// What a request was let in with.
+#[derive(Clone, Copy)]
+enum Access {
+    Session,
+    /// The key of a [`Grant`].
+    Grant(u64),
+}
+
+impl Access {
+    /// Whether an answer that is on its way may go on.
+    fn is_still_good(self, shared: &Shared, id: &EntryId) -> bool {
+        let Access::Grant(key) = self else {
+            return true;
+        };
+        let now = Instant::now();
+        (crate::guard(&shared.grants).get(id))
+            .is_some_and(|list| list.iter().any(|g| g.key == key && g.until > now))
+    }
 }
 
 impl LoopbackServer {
@@ -396,6 +417,55 @@ fn refuse_gently(mut stream: TcpStream) {
     }
 }
 
+/// Whether the other end of `stream` belongs to a program of another user, who
+/// may have seen the link in the arguments of `ffmpeg`. The kernel's list of
+/// connections has the owner of each. Where it can't be read, only the token
+/// protects the video, as on other systems.
+#[cfg(target_os = "linux")]
+fn is_of_another_user(stream: &TcpStream, port: u16) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(SocketAddr::V4(client)) = stream.peer_addr() else {
+        return true;
+    };
+    let Ok(us) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return false;
+    };
+    // A connection can be missing when others come and go meanwhile.
+    for _ in 0..3 {
+        let Ok(list) = std::fs::read_to_string("/proc/net/tcp") else {
+            return false;
+        };
+        if let Some(owner) = owner_of(&list, client, port) {
+            return owner != us;
+        }
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_of_another_user(_: &TcpStream, _: u16) -> bool {
+    false
+}
+
+/// The user id in the line of `/proc/net/tcp` for a connection from `client`
+/// to our `port`.
+#[cfg(target_os = "linux")]
+fn owner_of(list: &str, client: std::net::SocketAddrV4, port: u16) -> Option<u32> {
+    let address = |ip: Ipv4Addr, port: u16| {
+        let ip = u32::from_ne_bytes(ip.octets());
+        format!("{ip:08X}:{port:04X}")
+    };
+    let from = address(*client.ip(), client.port());
+    let to = address(Ipv4Addr::LOCALHOST, port);
+    list.lines().skip(1).find_map(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        if fields.next()? != from || fields.next()? != to {
+            return None;
+        }
+        fields.nth(4)?.parse().ok()
+    })
+}
+
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     for stream in listener.incoming() {
         if shared.stopping.load(Ordering::SeqCst) {
@@ -407,6 +477,9 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         // Belt and braces: we only listen on 127.0.0.1, so this can't fail,
         // but a connection from anywhere else must never be answered.
         if !matches!(stream.peer_addr(), Ok(addr) if addr.ip().is_loopback()) {
+            continue;
+        }
+        if is_of_another_user(&stream, shared.port) {
             continue;
         }
         if shared.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -500,8 +573,14 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
         Answer::Reply(reply, is_head) => {
             let _ = write_reply(&mut stream, reply, is_head);
         }
-        Answer::Video { id, plan, is_head } => {
-            let _ = stream_video(&mut stream, shared, &id, plan, is_head);
+        Answer::Video {
+            id,
+            access,
+            plan,
+            is_head,
+        } => {
+            let may_go_on = || access.is_still_good(shared, &id);
+            let _ = stream_video(&mut stream, shared, &id, plan, is_head, &may_go_on);
         }
     }
     let _ = stream.flush();
@@ -518,7 +597,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
 ///
 /// Before EVERY piece we check that the vault is still unlocked (the weak
 /// session link can still be upgraded, `closed` is not set, the server isn't
-/// stopping). After Lock the connection is closed mid-answer, and the player
+/// stopping), and that the link for a thumbnail was not taken back. After Lock the connection is closed mid-answer, and the player
 /// sees an error instead of more video.
 ///
 /// Integrity: each piece is fully checked before it is written. If a later
@@ -535,11 +614,15 @@ fn write_all_interruptible(
     mut buf: &[u8],
     shared: &Shared,
     timeout: Duration,
+    may_go_on: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let mut deadline = Instant::now() + timeout;
     while !buf.is_empty() {
         if shared.stopping.load(Ordering::SeqCst) || shared.session.upgrade().is_none() {
             return Err(io::Error::other("locked"));
+        }
+        if !may_go_on() {
+            return Err(io::Error::other("the link was taken back"));
         }
         match stream.write(buf) {
             Ok(0) => {
@@ -576,6 +659,7 @@ fn stream_video(
     id: &EntryId,
     plan: video::Plan,
     is_head: bool,
+    may_go_on: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let (status, headers) = plan.headers();
     write_head(stream, status, plan.mime, plan.len, &headers)?;
@@ -593,13 +677,14 @@ fn stream_video(
             let Some(session) = shared.session.upgrade() else {
                 return Err(io::Error::other("locked"));
             };
-            if shared.stopping.load(Ordering::SeqCst) {
+            if shared.stopping.load(Ordering::SeqCst) || !may_go_on() {
                 return Err(io::Error::other("locked"));
             }
             video::read_source(&session, id, pos, left.min(MAX_RESPONSE_BYTES))
                 .map_err(|_| io::Error::other("piece failed"))?
         };
-        write_all_interruptible(stream, &piece, shared, shared.limits.write_timeout)?;
+        let timeout = shared.limits.write_timeout;
+        write_all_interruptible(stream, &piece, shared, timeout, may_go_on)?;
         pos += piece.len() as u64;
         left -= piece.len() as u64;
     }
@@ -646,6 +731,7 @@ enum Answer {
     /// A video to stream: everything is checked and the entry is open.
     Video {
         id: EntryId,
+        access: Access,
         plan: video::Plan,
         is_head: bool,
     },
@@ -663,6 +749,7 @@ fn answer(raw: &[u8], shared: &Shared) -> Answer {
 /// A request that passed every check: the video id and its Range header.
 struct Checked<'a> {
     id: EntryId,
+    access: Access,
     range: Option<&'a str>,
     shared: &'a Shared,
 }
@@ -678,6 +765,7 @@ impl Checked<'_> {
         match video::plan(session.as_deref(), &self.id, self.range, None) {
             Ok(plan) => Answer::Video {
                 id: self.id,
+                access: self.access,
                 plan,
                 is_head,
             },
@@ -768,11 +856,17 @@ fn check_request<'a>(
     let Some(id) = store::from_hex(id_text) else {
         return Err((Reply::error(404, "not found"), is_head));
     };
-    if !token_allows(shared, token, &id) {
+    let Some(access) = token_allows(shared, token, &id) else {
         return Err((Reply::error(404, "not found"), is_head));
-    }
+    };
 
-    Ok((Checked { id, range, shared }, is_head))
+    let checked = Checked {
+        id,
+        access,
+        range,
+        shared,
+    };
+    Ok((checked, is_head))
 }
 
 fn reason(status: u16) -> &'static str {
@@ -1104,6 +1198,61 @@ mod tests {
         let probe = format!("GET /nope HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
         assert_eq!(raw(port, probe.as_bytes()).0, 404);
         drop(idle);
+    }
+
+    #[test]
+    fn taking_a_thumbnail_link_back_cuts_what_is_still_loading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = big_session_with(tmp.path(), Algorithm::DEFAULT);
+        let size = 3 * MAX_RESPONSE_BYTES as usize;
+        let id = add(&s, "big.webm", &vec![7u8; size]);
+        let id = store::from_hex(&id).unwrap();
+        let server = LoopbackServer::start(Arc::downgrade(&s), quick()).unwrap();
+        for take_back in [false, true] {
+            let thumb = server.thumb_url(&id, Duration::from_secs(60)).unwrap();
+            let host = format!("127.0.0.1:{}", server.port());
+            let path = thumb.as_str().split_once(&host).unwrap().1.to_owned();
+            let mut client = TcpStream::connect(&host).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            client.write_all(request.as_bytes()).unwrap();
+            let mut first = [0u8; 1024];
+            client.read_exact(&mut first).unwrap();
+            let kept = (!take_back).then_some(thumb);
+            thread::sleep(WRITE_POLL_SLICE * 2);
+            let mut rest = Vec::new();
+            let _ = client.read_to_end(&mut rest);
+            assert_eq!(rest.len() < size - 1024, take_back, "{}", rest.len());
+            drop(kept);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_owner_of_a_connection_is_found() {
+        let list = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            \x20  0: 0100007F:9C40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 1 1 0 100 0 0 10 0\n\
+            \x20  1: 0100007F:9C40 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1001        0 2 1 0 20 4 30 10 -1\n\
+            \x20  2: 0100007F:D431 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1002        0 3 1 0 20 4 30 10 -1\n";
+        let list = if cfg!(target_endian = "little") {
+            list.to_owned()
+        } else {
+            list.replace("0100007F", "7F000001")
+        };
+        let client = |port| std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        assert_eq!(owner_of(&list, client(0xD431), 0x9C40), Some(1002));
+        assert_eq!(owner_of(&list, client(0x9C40), 0xD431), Some(1001));
+        assert_eq!(owner_of(&list, client(0xD432), 0x9C40), None);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        assert!(!is_of_another_user(&stream, port));
+        // Its own end is not one that connected to this port.
+        assert!(is_of_another_user(&stream, port ^ 1));
     }
 
     #[test]

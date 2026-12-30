@@ -2,7 +2,11 @@
 # Build Pyxis-x86_64.AppImage from the Flutter Linux release bundle.
 #
 # Usage:
-#   scripts/build-appimage.sh [--skip-flutter-build] [--out PATH]
+#   scripts/build-appimage.sh [--skip-flutter-build] [--max-glibc X.Y] [--out PATH]
+#
+# The AppImage starts only on systems whose glibc is at least as new as that of
+# the build machine. --max-glibc fails the build if it needs a newer one than
+# X.Y; the release uses it.
 #
 # Environment:
 #   FLUTTER           flutter binary (default: `flutter` on PATH)
@@ -33,14 +37,16 @@ APPDIR="$WORK/Pyxis.AppDir"
 OUT="$ROOT/build/Pyxis-x86_64.AppImage"
 APP_ID="dev.pyxis.app"
 BUILD_FLUTTER=1
+MAX_GLIBC=""
 
 die() { echo "build-appimage: $*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --skip-flutter-build) BUILD_FLUTTER=0 ;;
+    --max-glibc) shift; [ $# -gt 0 ] || die "--max-glibc needs a version"; MAX_GLIBC="$1" ;;
     --out) shift; [ $# -gt 0 ] || die "--out needs a path"; OUT="$1" ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
   shift
@@ -141,6 +147,23 @@ for so in "$APPDIR"/usr/bin/lib/*.so; do
     die "$(basename "$so") has a build-machine RUNPATH"
   fi
 done
+
+# The newest glibc that a file in the AppDir asks for.
+newest_glibc() {
+  local elf
+  while IFS= read -r -d '' elf; do
+    [ "$(head -c 4 "$elf" | tr -d '\0')" = $'\x7fELF' ] || continue
+    readelf --wide --version-info "$elf" |
+      sed -n 's/.*Name: GLIBC_\([0-9][0-9.]*\).*/\1/p' | sed "s|\$| ${elf#"$APPDIR"/}|"
+  done < <(find "$APPDIR" -type f -print0) | sort -V | tail -n 1
+}
+read -r needs_glibc needs_glibc_for <<<"$(newest_glibc)"
+[ -n "$needs_glibc" ] || die "could not tell which glibc is needed"
+echo "build-appimage: needs glibc $needs_glibc ($needs_glibc_for)"
+if [ -n "$MAX_GLIBC" ] &&
+    [ "$(printf '%s\n' "$MAX_GLIBC" "$needs_glibc" | sort -V | tail -n 1)" != "$MAX_GLIBC" ]; then
+  die "$needs_glibc_for needs glibc $needs_glibc, but at most $MAX_GLIBC is allowed: build on an older system"
+fi
 
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"

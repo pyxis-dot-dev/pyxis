@@ -1,3 +1,19 @@
+import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/errors.dart';
+
+/// What to show in the place of the picture [name].
+String describePictureProblem(Object error, String name) {
+  final problem = PyxisUiError.from(error);
+  if (problem.code == 'unreachable') return problem.toString();
+  // If Rust could not read the file, the format is not why.
+  final couldBeRead = error is! FfiError && error is! PyxisUiError;
+  if (couldBeRead && name.toLowerCase().endsWith('.avif')) {
+    return 'Could not display $name. Pyxis can show AVIF pictures only on '
+        'Android 12 or later.';
+  }
+  return 'Could not display $name';
+}
+
 /// What to tell the user about a problem code of `videoProblem`: why Rust did
 /// not hand a file to the player, or stopped doing so.
 String describeMediaProblem(String code, {String kind = 'video'}) => switch (code) {

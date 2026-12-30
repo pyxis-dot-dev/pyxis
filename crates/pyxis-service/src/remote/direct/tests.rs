@@ -1,5 +1,5 @@
 use super::s3::{EMPTY_PAYLOAD_SHA256, parse_list_objects_v2_xml, sigv4_sign_request};
-use super::sftp::{HostKeyVerdict, evaluate_host_key, validate_sftp_path};
+use super::sftp::{HostKeyVerdict, as_private_key, evaluate_host_key, validate_sftp_path};
 use super::util::validate_https_endpoint;
 use super::webdav::parse_propfind_xml;
 use super::*;
@@ -936,7 +936,7 @@ fn loopback_s3_end_to_end_and_ram_only_cache_limit() {
     let creds = Arc::new(FakeRemoteCreds::default());
     let svc = make_service(app_dir.path(), Some(creds));
     // Set cache limit to 0 -> strictly RAM-only (no disk PageCache writes).
-    svc.set_remote_cache_limit(Some(0));
+    svc.set_remote_cache_limit(Some(0)).unwrap();
 
     let draft = DirectProfile {
         id: String::new(),
@@ -987,6 +987,88 @@ fn loopback_s3_end_to_end_and_ram_only_cache_limit() {
     assert_eq!(svc.list_entries().unwrap().entries.len(), 2);
 
     svc.lock();
+}
+
+#[test]
+fn the_cache_limit_is_kept_and_holds_at_once() {
+    let vault_dir = TempDir::new().unwrap();
+    let app_dir = TempDir::new().unwrap();
+    let payload: Vec<u8> = (0..(PAGE_SIZE as usize * 6))
+        .map(|i| (i % 199) as u8)
+        .collect();
+    create_test_pack_vault(vault_dir.path(), &[("a.bin", &payload)]);
+    let server = LoopbackServer::start(
+        vault_dir.path().to_path_buf(),
+        ServerMode::WebDav,
+        None,
+        "/vault".into(),
+    );
+    let creds = Arc::new(FakeRemoteCreds::default());
+    let start = || {
+        let svc = make_service(app_dir.path(), Some(creds.clone()));
+        svc.load_settings();
+        svc
+    };
+    let svc = start();
+    assert_eq!(svc.get_settings().remote_cache_limit, None);
+    assert_eq!(svc.remote_cached_bytes().unwrap(), 0);
+    svc.clear_all_remote_caches().unwrap();
+
+    let saved = svc
+        .direct_remote_save(
+            profile(DirectProtocol::WebDav, &server.base_url()),
+            secret("p"),
+        )
+        .unwrap();
+    let pages = app_dir
+        .path()
+        .join("remote")
+        .join(&saved.id)
+        .join(PAGES_DIR);
+    let files = || fs::read_dir(&pages).map_or(0, Iterator::count);
+    let read_it = |svc: &AppService| {
+        let id = crate::parse_id(&svc.list_entries().unwrap().entries[0].id).unwrap();
+        let session = svc.current_session().unwrap();
+        assert_eq!(session.container_read(&id).unwrap().as_slice(), payload);
+    };
+    let open = |svc: &AppService| {
+        svc.direct_remote_select(&saved.id, None).unwrap();
+        svc.unlock(Zeroizing::new(VAULT_PASS.into())).unwrap();
+        read_it(svc);
+    };
+    open(&svc);
+    assert!(files() > 0 && svc.remote_cached_bytes().unwrap() > 0);
+
+    // Off: what was kept is gone although the vault is open, and nothing new
+    // is kept, but it can still be read.
+    svc.set_remote_cache_limit(Some(0)).unwrap();
+    assert!(!pages.exists());
+    svc.refresh_remote().unwrap();
+    read_it(&svc);
+    assert!(!pages.exists());
+    assert_eq!(svc.remote_details().unwrap().unwrap().cached_bytes, 0);
+
+    // On again, with the vault still open.
+    svc.set_remote_cache_limit(Some(1 << 28)).unwrap();
+    svc.clear_remote_cache().unwrap();
+    read_it(&svc);
+    assert!(files() > 0);
+    svc.lock();
+
+    // It still holds the next time, and without an open vault.
+    let svc = start();
+    assert_eq!(svc.get_settings().remote_cache_limit, Some(1 << 28));
+    assert!(svc.remote_cached_bytes().unwrap() > 0);
+    svc.clear_all_remote_caches().unwrap();
+    assert!(!pages.exists());
+    assert_eq!(svc.remote_cached_bytes().unwrap(), 0);
+
+    // A lower limit deletes what is over it.
+    open(&svc);
+    svc.lock();
+    assert!(files() > 0);
+    svc.set_remote_cache_limit(Some(1)).unwrap();
+    assert_eq!(files(), 0);
 }
 
 #[test]
@@ -1508,4 +1590,26 @@ fn pinned_profiles_come_first_and_keep_their_login() {
         .direct_remote_set_pinned(&"f".repeat(32), true)
         .unwrap_err();
     assert_eq!(e.code, "not-found");
+}
+
+#[test]
+fn a_key_passphrase_keeps_its_spaces() {
+    let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc";
+    let secret = format!("\n {pem}\n\0 two words ");
+    assert_eq!(as_private_key(&secret), Some((pem, Some(" two words "))));
+    assert_eq!(as_private_key(&format!("{pem}\n")), Some((pem, None)));
+    assert_eq!(as_private_key(" a password "), None);
+}
+
+#[test]
+fn a_login_that_did_not_work_is_not_kept() {
+    let app_dir = TempDir::new().unwrap();
+    let svc = make_service(app_dir.path(), None);
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let host = format!("http://127.0.0.1:{}", closed.unwrap().port());
+    let mut draft = profile(DirectProtocol::WebDav, &host);
+    draft.credential_mode = DirectCredentialMode::AskEveryTime;
+    let saved = svc.direct_remote_save(draft, None).unwrap();
+    assert!(svc.direct_remote_select(&saved.id, secret(SECRET)).is_err());
+    assert!(!svc.remote.has_direct_secrets());
 }

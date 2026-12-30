@@ -91,7 +91,7 @@ impl VaultEntryReader {
             ));
         }
         if self.cancel.load(Ordering::SeqCst) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled."));
+            return Err(io::Error::new(CANCELLED, "Cancelled."));
         }
         Ok(())
     }
@@ -126,6 +126,11 @@ impl VaultEntryReader {
         Ok(got)
     }
 }
+
+/// The kind of error that a read or write ends with after Cancel. Not
+/// `Interrupted`, although it fits: `read_exact`, `write_all` and `io::copy`
+/// then try again until it works, which it never does.
+pub(crate) const CANCELLED: io::ErrorKind = io::ErrorKind::ConnectionAborted;
 
 /// So whoever gets the error can still tell a vault that can't be reached from
 /// a damaged file.
@@ -280,13 +285,13 @@ mod tests {
 
         // Cancel: even bytes already decrypted in the window are refused.
         r.cancel.store(true, Ordering::SeqCst);
+        assert_eq!(r.read(&mut first).unwrap_err().kind(), CANCELLED);
+        assert_eq!(r.seek(SeekFrom::Start(0)).unwrap_err().kind(), CANCELLED);
+        // `Interrupted` would make this try again, for ever.
+        assert_eq!(r.read_exact(&mut first).unwrap_err().kind(), CANCELLED);
         assert_eq!(
-            r.read(&mut first).unwrap_err().kind(),
-            io::ErrorKind::Interrupted
-        );
-        assert_eq!(
-            r.seek(SeekFrom::Start(0)).unwrap_err().kind(),
-            io::ErrorKind::Interrupted
+            io::copy(&mut r, &mut io::sink()).unwrap_err().kind(),
+            CANCELLED
         );
         r.cancel.store(false, Ordering::SeqCst);
         r.read_exact(&mut first).unwrap();

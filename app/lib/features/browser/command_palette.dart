@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/backend.dart';
+import 'package:pyxis/core/errors.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
@@ -382,7 +383,9 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
   int _selectedIdx = 0;
   Timer? _noteSearchTimer;
   int _searchGen = 0;
+  bool _searchSent = false;
   bool _searchingNotes = false;
+  String? _noteError;
   List<CommandPaletteItem> _noteItems = const [];
 
   @override
@@ -444,22 +447,28 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
     _noteSearchTimer?.cancel();
     final searcher = widget.searchNotes;
     final onHit = widget.onOpenNoteHit;
+    // An answer to an earlier search is not wanted any more.
+    final gen = ++_searchGen;
     if (searcher == null || onHit == null || q.length < 2) {
-      if (_noteItems.isNotEmpty || _searchingNotes) {
-        setState(() {
-          _noteItems = const [];
-          _searchingNotes = false;
-        });
-      }
+      _stopNoteSearch();
+      setState(() {
+        _noteItems = const [];
+        _noteError = null;
+        _searchingNotes = false;
+      });
       return;
     }
 
-    final gen = ++_searchGen;
-    setState(() => _searchingNotes = true);
+    setState(() {
+      _searchingNotes = true;
+      _noteError = null;
+    });
     _noteSearchTimer = Timer(const Duration(milliseconds: 140), () async {
       try {
+        _searchSent = true;
         final hits = await searcher(q);
         if (!mounted || gen != _searchGen) return;
+        _searchSent = false;
         setState(() {
           _searchingNotes = false;
           _noteItems = [
@@ -475,19 +484,31 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
               ),
           ];
         });
-      } catch (_) {
+      } catch (e) {
         if (!mounted || gen != _searchGen) return;
+        _searchSent = false;
         setState(() {
           _searchingNotes = false;
           _noteItems = const [];
+          _noteError = PyxisUiError.from(e).message;
         });
       }
     });
   }
 
+  /// Rust stops the search that is running when another one comes, also one
+  /// for nothing. Reading every note of a large vault takes a while.
+  void _stopNoteSearch() {
+    if (!_searchSent) return;
+    _searchSent = false;
+    // It fails when the vault was locked, which ends the search too.
+    unawaited(widget.searchNotes?.call('').then((_) {}, onError: (_) {}));
+  }
+
   @override
   void dispose() {
     _noteSearchTimer?.cancel();
+    _stopNoteSearch();
     _queryCtrl.removeListener(_onQueryChanged);
     _queryCtrl.dispose();
     _inputFocus.dispose();
@@ -544,6 +565,7 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
           child: TextField(
+            enableIMEPersonalizedLearning: false,
             controller: _queryCtrl,
             focusNode: _inputFocus,
             autofocus: true,
@@ -689,13 +711,18 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
             children: [
               Expanded(
                 child: Text(
-                  _searchingNotes
+                  _noteError != null
+                      ? 'Your notes could not be searched: $_noteError'
+                      : _searchingNotes
                       ? 'Searching encrypted notes…'
                       : widget.asBottomSheet
                           ? 'Searches files, inside encrypted notes, #tags & actions'
                           : '↑↓ navigate · Enter open · Esc close',
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11, color: p.muted),
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: _noteError != null ? p.danger : p.muted,
+                  ),
                 ),
               ),
             ],

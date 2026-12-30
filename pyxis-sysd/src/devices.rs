@@ -858,7 +858,7 @@ struct PreparedMount {
 
 /// `target` is the root of another filesystem than its parent directory.
 /// An unreadable parent counts as mounted (refuse rather than chown).
-fn is_mount_point(target: &Path, metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_mount_point(target: &Path, metadata: &fs::Metadata) -> bool {
     target
         .parent()
         .and_then(|parent| fs::symlink_metadata(parent).ok())

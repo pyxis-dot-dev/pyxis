@@ -407,6 +407,7 @@ class _MergeScreenState extends State<MergeScreen> {
         ),
         const SizedBox(height: 12),
         TextField(
+          enableIMEPersonalizedLearning: false,
           key: const Key('merge-password'),
           controller: _password,
           obscureText: true,

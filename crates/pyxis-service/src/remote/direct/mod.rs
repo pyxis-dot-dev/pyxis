@@ -501,6 +501,23 @@ fn delete_profile_dir(dir: &Path) -> std::io::Result<()> {
 
 #[cfg(feature = "remote-direct")]
 impl AppService {
+    /// Where pages of this vault are kept. `None` if none are to be, and then
+    /// what was kept before is deleted.
+    pub(super) fn direct_page_cache(
+        &self,
+        dir: &Path,
+        page_size: u32,
+    ) -> Result<Option<PageCache>, AppError> {
+        let limit = self.cache_limit_for(dir);
+        if limit == 0 {
+            super::delete_pages(dir).map_err(AppError::of)?;
+            return Ok(None);
+        }
+        let cache = PageCache::open(dir.join(PAGES_DIR), page_size, limit).map_err(AppError::of)?;
+        cache.trim();
+        Ok(Some(cache))
+    }
+
     pub(super) fn direct_profile_of(&self, dir: &Path) -> Option<DirectProfile> {
         if self.device.pyxis_os || dir.parent() != self.remote_root().ok().as_deref() {
             return None;
@@ -1038,15 +1055,16 @@ impl AppService {
         let profile = profile_of(&dir)
             .ok_or_else(|| AppError::with(Problem::NotFound, "Remote vault profile not found."))?;
 
-        if profile.credential_mode == DirectCredentialMode::AskEveryTime
-            && let Some(ref s) = server_secret
-        {
-            guard(&self.remote.direct_session_secrets).insert(profile.id.clone(), s.clone());
-        }
-
+        let typed = (profile.credential_mode == DirectCredentialMode::AskEveryTime)
+            .then(|| server_secret.clone())
+            .flatten();
         let resolved = self.resolve_direct_secret(&dir, &profile, server_secret)?;
         let client = Arc::new(DirectClient::build(&profile, resolved)?);
         self.look_at_direct_remote(&dir, &profile, Some(client))?;
+        // Kept until Lock, now that the server has taken it.
+        if let Some(typed) = typed {
+            guard(&self.remote.direct_session_secrets).insert(profile.id.clone(), typed);
+        }
 
         *guard(&self.pending) = Some(dir.clone());
         self.clear_pending_keyfile();
@@ -1124,13 +1142,7 @@ impl AppService {
             .ok_or_else(mirror::unreachable)?;
         let header = store::read_header(dir).map_err(AppError::of)?;
         let page_size = header.container().page_size;
-        let limit = self.cache_limit_for(dir);
-        let cache = if limit == 0 {
-            None
-        } else {
-            let pages = dir.join(PAGES_DIR);
-            Some(PageCache::open(pages, page_size, limit).map_err(AppError::of)?)
-        };
+        let cache = self.direct_page_cache(dir, page_size)?;
         let fetcher = Arc::new(DirectFetcher::new(
             found.client,
             page_size,

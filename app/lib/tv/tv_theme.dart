@@ -692,6 +692,7 @@ class _TvTextFieldState extends State<TvTextField> with WidgetsBindingObserver {
           children: [
             Expanded(
               child: TextField(
+                enableIMEPersonalizedLearning: false,
                 key: widget.fieldKey,
                 controller: widget.controller,
                 focusNode: _innerFocus,

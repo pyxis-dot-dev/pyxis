@@ -123,6 +123,10 @@ pub struct Session {
     pub image_thumb_persist_scheduled: AtomicBool,
     /// Currently open in-memory PDF viewing session (dropped & zeroized on Lock).
     pub(crate) active_pdf: Mutex<Option<Arc<pdf::ActivePdfSession>>>,
+    /// The PDF that is still being decrypted for the viewer.
+    pub(crate) pdf_opening: pdf::PdfOpening,
+    /// The search in all notes, and the notes it has decrypted.
+    pub(crate) notes: text::NoteSearch,
     /// The disc image (`.iso`) open in the disc browser. Dropped, and its
     /// names wiped, on Lock.
     pub(crate) active_disc: Mutex<Option<Arc<disc::ActiveDisc>>>,
@@ -179,6 +183,8 @@ impl Session {
             pending_image_thumbs: Mutex::new(HashMap::new()),
             image_thumb_persist_scheduled: AtomicBool::new(false),
             active_pdf: Mutex::new(None),
+            pdf_opening: pdf::PdfOpening::default(),
+            notes: text::NoteSearch::default(),
             active_disc: Mutex::new(None),
             keyfile_digest: Mutex::new(keyfile_digest),
             events: Mutex::new(None),
@@ -349,6 +355,9 @@ impl Session {
         guard(&self.thumbs).clear();
         guard(&self.video_problems).clear();
         guard(&self.pending_image_thumbs).clear();
+        self.notes.close();
+        // One that is still being opened has no place in `active_pdf` yet.
+        self.pdf_opening.stop();
         let pdf = guard(&self.active_pdf).take();
         if let Some(pdf) = pdf {
             pdf.cancel_and_drain();
@@ -545,7 +554,7 @@ pub struct FolderInfo {
     pub requires_keyfile: bool,
     /// Non-secret header hint: true if this vault has a Recovery Key slot (type 2).
     pub has_recovery_key: bool,
-    /// The vault is in another app, and can only be viewed.
+    /// The vault is in another app or on a server.
     pub remote: bool,
 }
 
@@ -883,46 +892,7 @@ pub fn parse_id(text: &str) -> Result<vault::EntryId, AppError> {
 /// A decrypted file name is only used as a suggestion in the save dialog,
 /// and we strip any folder parts from it first.
 pub fn safe_file_name(name: &str) -> String {
-    safe_file_name_for(name, cfg!(windows))
-}
-
-fn safe_file_name_for(name: &str, windows: bool) -> String {
-    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
-    if last.is_empty() || last == "." || last == ".." {
-        return "file".to_string();
-    }
-    if !windows {
-        return last.to_string();
-    }
-    let cleaned: String = last
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim_end_matches(['.', ' ']);
-    if cleaned.is_empty() {
-        return "file".to_string();
-    }
-    let stem = cleaned
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit());
-    if reserved {
-        format!("_{cleaned}")
-    } else {
-        cleaned.to_string()
-    }
+    pyxis_core::ops::safe_file_name_for(name, cfg!(windows))
 }
 
 /// A temp file next to `dest` for an export, with a random part so its
@@ -1355,7 +1325,7 @@ impl AppService {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn lock_in_background(self: &Arc<Self>) {
         self.app_left();
-        if !self.has_something_open() {
+        if !self.has_something_open() && !self.remote.has_direct_secrets() {
             return;
         }
         if let picker::OnSuspend::Skip {
@@ -1378,6 +1348,8 @@ impl AppService {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn lock_now_in_background(&self) {
         self.lock_list();
+        // Also of a server whose vault was not unlocked yet.
+        self.remote.clear_direct_secrets();
         if self.current_session().is_none() {
             return;
         }
@@ -1390,7 +1362,6 @@ impl AppService {
             self.lock_after_rekey.store(false, Ordering::SeqCst);
         }
         let ending = self.begin_end_session();
-        self.remote.clear_direct_secrets();
         self.forget_picked_folder();
         self.providers.events.locked_in_background();
         // Spawn drain off the calling (UI) thread; fail-closed work already ran.
@@ -2780,7 +2751,7 @@ mod tests {
 
     #[test]
     fn export_names_are_safe_on_every_system() {
-        use super::safe_file_name_for as name;
+        use pyxis_core::ops::safe_file_name_for as name;
         for windows in [false, true] {
             assert_eq!(name("a/b/../photo.jpg", windows), "photo.jpg");
             assert_eq!(name("..", windows), "file");

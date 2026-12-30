@@ -35,6 +35,18 @@ String _stripCodeComments(String src) {
   return noBlock.replaceAll(RegExp(r'//[^\n]*'), '');
 }
 
+/// The arguments of a call, from just after its opening bracket at [start].
+String _argumentsAt(String code, int start) {
+  var depth = 1;
+  var i = start;
+  for (; i < code.length && depth > 0; i++) {
+    final c = code[i];
+    if (c == '(') depth++;
+    if (c == ')') depth--;
+  }
+  return code.substring(start, i);
+}
+
 String _stripXmlComments(String xml) {
   return xml.replaceAll(RegExp(r'<!--[\s\S]*?-->'), '');
 }
@@ -246,6 +258,33 @@ void main() {
       }
     });
 
+    test('No text field lets the keyboard learn what is typed', () {
+      final field = RegExp(r'\bTextField\(|\bTextFormField\(');
+      var fields = 0;
+      for (final file in Directory('lib')
+          .listSync(recursive: true)
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.dart'))) {
+        final code = _stripCodeComments(file.readAsStringSync());
+        for (final m in field.allMatches(code)) {
+          fields++;
+          final args = _argumentsAt(code, m.end);
+          expect(
+            args,
+            contains('enableIMEPersonalizedLearning: false'),
+            reason: '${file.path}: a text field without it',
+          );
+          // The TV's own field is told by whoever uses it.
+          if (args.contains('obscureText:') &&
+              !args.contains('obscureText: widget.obscureText')) {
+            expect(args, contains('enableSuggestions: false'), reason: file.path);
+            expect(args, contains('autocorrect: false'), reason: file.path);
+          }
+        }
+      }
+      expect(fields, greaterThan(40), reason: 'the search still finds them');
+    });
+
     test('UI widgets resolve colors via PyxisPalette.of(context) instead of hardcoded PyxisColors', () {
       final libDir = Directory('lib');
       for (final entity in libDir.listSync(recursive: true)) {
@@ -311,8 +350,14 @@ void main() {
         isTrue,
         reason: 'USE_FINGERPRINT must carry tools:node="remove" on the same tag',
       );
-      expect(manifest, contains('android.intent.action.SEND'));
-      expect(manifest, contains('android.intent.action.SEND_MULTIPLE'));
+      // Only the phone app is in the share menu: the TV app can't add files.
+      final phone = _stripXmlComments(
+        File('android/app/src/phone/AndroidManifest.xml').readAsStringSync(),
+      );
+      expect(phone, contains('android.intent.action.SEND"'));
+      expect(phone, contains('android.intent.action.SEND_MULTIPLE"'));
+      expect(phone, isNot(contains('uses-permission')));
+      expect(manifest, isNot(contains('android.intent.action.SEND')));
       expect(manifest.contains('android.permission.INTERNET'), isFalse);
 
       final playStore = _stripXmlComments(
@@ -578,6 +623,7 @@ void main() {
         File('android/app/src/tv/AndroidManifest.xml').readAsStringSync(),
       );
       expect(tvManifest, contains('android.permission.INTERNET'));
+      expect(tvManifest, isNot(contains('android.intent.action.SEND')));
       expect(tvManifest, contains('android.intent.category.LEANBACK_LAUNCHER'));
       expect(tvManifest, contains('android:banner="@drawable/tv_banner"'));
       expect(

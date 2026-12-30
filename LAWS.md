@@ -295,7 +295,8 @@ free-map reconstruction, or crash ordering could permanently destroy user data.
 **Rule:** untrusted or adversarial bytes fed to the pure-Rust AVI RIFF
 validator (`avi::validate_avi_header`) or PDF sanitizer/opener
 (`pdf::sanitize_page_points`, `pdf::open_pdf`) never panic and enforce hard
-bounds. The disc image parsers (`pyxis_disc::inspect`, `MemberReader`)
+bounds. That includes what a PDF unpacks to: a small file cannot take much
+memory. The disc image parsers (`pyxis_disc::inspect`, `MemberReader`)
 never panic on garbage, lying lengths, directory loops, broken multi-extent
 chains, `CE` loops, truncated images or out-of-range extents. Anything they
 accept stays inside the image and the `DiscLimits` caps: every extent lies

@@ -23,7 +23,7 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
 
 /// One duplicate file entry returned by [`AppService::find_duplicates`].
@@ -56,23 +56,37 @@ pub struct DuplicateScanResult {
 
 struct EphemeralMacWriter<'a> {
     mac: Hmac<Sha256>,
-    closed: &'a AtomicBool,
+    /// Lock and Cancel.
+    stop: &'a dyn Fn() -> bool,
+    /// Called with how many bytes there are more.
+    read: &'a mut dyn FnMut(u64),
 }
 
 impl Write for EphemeralMacWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "vault locked",
-            ));
+        if (self.stop)() {
+            // Not `Interrupted`: `write_all` would try again, for ever.
+            return Err(std::io::Error::other("stopped"));
         }
         self.mac.update(buf);
+        (self.read)(buf.len() as u64);
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// Files are compared this many bytes before the progress bar moves again.
+const DUPLICATES_SHOWN_EVERY: u64 = 16 * 1024 * 1024;
+
+/// Takes the progress bar away when it is dropped.
+struct EndProgress<'a>(&'a AppService);
+
+impl Drop for EndProgress<'_> {
+    fn drop(&mut self) {
+        self.0.emit_progress(String::new(), 0, 0);
     }
 }
 
@@ -162,7 +176,9 @@ impl Session {
         let container = self.with_key(|key| {
             Container::open(&self.dir, key.duplicate(), lock).map_err(AppError::of)
         })?;
-        *crate::rw_write(&self.container) = Some(container);
+        let mut open = crate::rw_write(&self.container);
+        self.notes.vault_changes();
+        *open = Some(container);
         Ok(())
     }
 
@@ -236,7 +252,10 @@ impl Session {
     }
 
     fn with_container_mut<T>(&self, f: impl FnOnce(&mut Container) -> T) -> Option<T> {
-        crate::rw_write(&self.container).as_mut().map(f)
+        let mut container = crate::rw_write(&self.container);
+        // While nobody can read: what a search has kept may be old after this.
+        self.notes.vault_changes();
+        container.as_mut().map(f)
     }
 
     pub(crate) fn with_container_mut_res<T>(
@@ -1251,6 +1270,9 @@ impl AppService {
         }
 
         session.require_local()?;
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
+        let _progress = EndProgress(self);
 
         let snapshot: Vec<(EntryId, String, u64, Vec<String>)> =
             session.with_list_and_tags(|entries, tags| {
@@ -1269,36 +1291,53 @@ impl AppService {
         for (id, name, size, tags) in snapshot {
             by_size.entry(size).or_default().push((id, name, tags));
         }
+        by_size.retain(|_, same| same.len() > 1);
+        let total: u64 = (by_size.iter())
+            .map(|(size, same)| size.saturating_mul(same.len() as u64))
+            .fold(0, u64::saturating_add);
 
         let mut ephemeral_key = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *ephemeral_key)
             .map_err(|_| AppError::from("Could not gather randomness for duplicate scan."))?;
 
+        let label = || "Comparing files…".to_owned();
+        let (mut done, mut shown) = (0u64, 0u64);
+        self.emit_progress(label(), 0, total);
+        let stop = || cancel.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst);
+
         let mut groups: Vec<DuplicateGroup> = Vec::new();
         for (size, candidates) in by_size {
-            if candidates.len() < 2 {
-                continue;
-            }
             let mut by_digest: HashMap<[u8; 32], Vec<DuplicateEntry>> = HashMap::new();
             for (id, name, tags) in candidates {
+                let end = done.saturating_add(size);
+                let mac = Hmac::<Sha256>::new_from_slice(&*ephemeral_key)
+                    .map_err(|_| AppError::from("Could not initialize duplicate digest."))?;
+                let mut read = |bytes: u64| {
+                    done = done.saturating_add(bytes);
+                    if done - shown >= DUPLICATES_SHOWN_EVERY {
+                        shown = done;
+                        self.emit_progress(label(), done, total);
+                    }
+                };
+                let mut writer = EphemeralMacWriter {
+                    mac,
+                    stop: &stop,
+                    read: &mut read,
+                };
+                let exported = session.container_export(&id, &mut writer);
+                let mac = writer.mac;
+                done = end;
                 if session.closed.load(Ordering::SeqCst) {
                     return Err(AppError::locked());
                 }
-                let mac = Hmac::<Sha256>::new_from_slice(&*ephemeral_key)
-                    .map_err(|_| AppError::from("Could not initialize duplicate digest."))?;
-                let mut writer = EphemeralMacWriter {
-                    mac,
-                    closed: &session.closed,
-                };
-                if let Err(err) = session.container_export(&id, &mut writer) {
-                    if session.closed.load(Ordering::SeqCst) {
-                        return Err(AppError::locked());
-                    }
-                    // Skip unreadable/damaged entries rather than aborting the whole scan.
-                    let _ = err;
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(AppError::kind(pyxis_core::problem::Problem::Cancelled));
+                }
+                // Skip unreadable/damaged entries rather than aborting the whole scan.
+                if exported.is_err() {
                     continue;
                 }
-                let digest: [u8; 32] = writer.mac.finalize().into_bytes().into();
+                let digest: [u8; 32] = mac.finalize().into_bytes().into();
                 let kind = crate::media::kind_of(&name);
                 by_digest.entry(digest).or_default().push(DuplicateEntry {
                     id: store::to_hex(&id),
@@ -1691,6 +1730,64 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Stops the scan as soon as it shows how far it is.
+    #[derive(Default)]
+    struct StopsTheScan {
+        svc: std::sync::OnceLock<std::sync::Weak<AppService>>,
+        by_lock: bool,
+        shown: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::EventSink for StopsTheScan {
+        fn progress(&self, p: crate::Progress) {
+            let is_running = !p.label.is_empty();
+            crate::guard(&self.shown).push(p.label);
+            let svc = self.svc.get().and_then(std::sync::Weak::upgrade).unwrap();
+            match svc.current_session() {
+                Some(session) if is_running && self.by_lock => {
+                    session.closed.store(true, Ordering::SeqCst);
+                }
+                Some(_) if is_running => svc.operations.cancel(),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_and_lock_stop_the_search_for_duplicates() {
+        for (by_lock, code) in [(false, "cancelled"), (true, "vault-locked")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_h, key, lock, container) = Container::create_for_tests(
+                dir.path(),
+                b"dup-test-pw",
+                Algorithm::DEFAULT,
+                4096,
+                64,
+            )
+            .unwrap();
+            let events = std::sync::Arc::new(StopsTheScan {
+                by_lock,
+                ..StopsTheScan::default()
+            });
+            let svc = AppService::new(crate::providers::HostProviders {
+                events: events.clone(),
+                ..crate::providers::HostProviders::default()
+            });
+            events.svc.set(std::sync::Arc::downgrade(&svc)).unwrap();
+            let session = Session::new(dir.path().to_path_buf(), key, lock, container);
+            for name in ["a", "b"] {
+                session
+                    .container_add_from_reader(name, 3000, &mut Cursor::new(&[1u8; 3000]))
+                    .unwrap();
+            }
+            *crate::guard(&svc.session) = Some(std::sync::Arc::new(session));
+
+            assert_eq!(svc.find_duplicates().unwrap_err().code, code);
+            assert_eq!(*crate::guard(&events.shown), ["Comparing files…", ""]);
+            assert!(!svc.operations.is_running());
+        }
     }
 
     #[test]

@@ -279,6 +279,7 @@ class _PyxisOsImportScreenState extends State<PyxisOsImportScreen> {
                       ),
                       const SizedBox(height: 12),
                       TextField(
+                        enableIMEPersonalizedLearning: false,
                         controller: _nameCtrl,
                         focusNode: _nameFocus,
                         autofocus: true,
@@ -302,6 +303,9 @@ class _PyxisOsImportScreenState extends State<PyxisOsImportScreen> {
                       ),
                       const SizedBox(height: 12),
                       TextField(
+                        enableIMEPersonalizedLearning: false,
+                        enableSuggestions: false,
+                        autocorrect: false,
                         controller: _passwordCtrl,
                         focusNode: _passwordFocus,
                         obscureText: _obscure,

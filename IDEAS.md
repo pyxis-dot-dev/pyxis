@@ -2,7 +2,7 @@
 
 Exploratory, uncommitted ideas that build on owning the full stack: the authenticated container format (`pyxis-core`), the offline desktop & Android apps, and the air-gapped, `toram`, TPM-attested OS (`pyxisOS`).
 
-These are separate from the committed phases in [ROADMAP.md](ROADMAP.md) (sharded cloud sync, Android direct-to-vault camera, post-quantum hybrid sharing) and the security fixes in [pyxisOS/REMEDIATION.md](pyxisOS/REMEDIATION.md). None of these relax [LAWS.md](LAWS.md) or [pyxisOS/laws.md](pyxisOS/laws.md).
+These are separate from the committed phases in [ROADMAP.md](ROADMAP.md) (such as an Android direct-to-vault camera and post-quantum hybrid sharing) and the security fixes in [pyxisOS/REMEDIATION.md](pyxisOS/REMEDIATION.md). None of these relax [LAWS.md](LAWS.md) or [pyxisOS/laws.md](pyxisOS/laws.md).
 
 ---
 

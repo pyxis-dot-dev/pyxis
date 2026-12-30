@@ -170,7 +170,7 @@ proptest! {
         // 3. Exported file names (desktop Export / Android Save to device):
         //    always exactly one leaf, never a traversal, on both platforms.
         for windows in [false, true] {
-            let out = crate::safe_file_name_for(&raw, windows);
+            let out = pyxis_core::ops::safe_file_name_for(&raw, windows);
             prop_assert!(!out.is_empty(), "{:?}", raw);
             prop_assert!(!out.contains('/') && !out.contains('\\'), "{:?} -> {:?}", raw, out);
             prop_assert!(out != "." && out != "..", "{:?} -> {:?}", raw, out);

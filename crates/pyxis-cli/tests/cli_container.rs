@@ -1001,3 +1001,38 @@ fn a_synced_vault_can_be_made_for_4_tib() {
     assert!(out.contains("Limit:      4 TiB"), "{out}");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// Export must stay in the folder that the user named, and must not take a link
+/// that leads nowhere for a free name.
+#[cfg(unix)]
+#[test]
+fn export_does_not_follow_links_in_the_destination() {
+    use std::os::unix::fs::symlink;
+    let tmp = scratch("export-links");
+    let vault = tmp.join("vault");
+    let photo = tmp.join("photo.bin");
+    fs::write(&photo, b"a photo").unwrap();
+    create_container(&vault, None);
+    ok(&["add", s(&vault), s(&photo)], PW);
+    ok(&["mkdir", s(&vault), "Trip"], PW);
+    ok(&["mv", s(&vault), "photo.bin", "Trip/photo.bin"], PW);
+
+    let (dest, outside) = (tmp.join("dest"), tmp.join("outside"));
+    fs::create_dir_all(&dest).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, dest.join("Trip")).unwrap();
+    let refused = run(&["export", s(&vault), "Trip", s(&dest)], PW);
+    assert!(!refused.status.success());
+    assert!(fs::read_dir(&outside).unwrap().next().is_none());
+
+    fs::remove_file(dest.join("Trip")).unwrap();
+    fs::create_dir(dest.join("Trip")).unwrap();
+    symlink(outside.join("new.bin"), dest.join("Trip/photo.bin")).unwrap();
+    ok(&["export", s(&vault), "Trip", s(&dest)], PW);
+    assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    assert_eq!(
+        fs::read(dest.join("Trip/photo (2).bin")).unwrap(),
+        b"a photo"
+    );
+    fs::remove_dir_all(&tmp).unwrap();
+}

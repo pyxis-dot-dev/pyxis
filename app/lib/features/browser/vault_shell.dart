@@ -875,6 +875,7 @@ class _VaultShellState extends State<VaultShell> {
                               child: SizedBox(
                                 height: 40,
                                 child: TextField(
+                                  enableIMEPersonalizedLearning: false,
                                   controller: _searchCtrl,
                                   focusNode: _searchFocus,
                                   textAlignVertical: TextAlignVertical.center,
@@ -1201,6 +1202,7 @@ class _VaultShellState extends State<VaultShell> {
                         SizedBox(
                           width: 240,
                           child: TextField(
+                            enableIMEPersonalizedLearning: false,
                             controller: _searchCtrl,
                             focusNode: _searchFocus,
                             decoration: InputDecoration(

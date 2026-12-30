@@ -106,6 +106,43 @@ void main() {
       ]);
     });
 
+    test('BrowserController sorts again only when something is different', () async {
+      final backend = FakePyxisBackend(initialEntries: sampleList.entries);
+      final app = PyxisAppController(backend);
+      final browser = BrowserController(app);
+      addTearDown(() async {
+        browser.dispose();
+        app.dispose();
+        await backend.shutdown();
+      });
+      await app.unlockWithPassword('correct-horse-battery');
+
+      final items = browser.visibleItems;
+      expect(items, isNotEmpty);
+      expect(identical(browser.visibleItems, items), isTrue);
+      expect(identical(browser.folderTree, browser.folderTree), isTrue);
+
+      browser.setSort(SortKey.name, dir: SortDir.desc);
+      expect(
+        browser.visibleItems.map((i) => i.name),
+        isNot(items.map((i) => i.name)),
+      );
+      browser.setSort(SortKey.name, dir: SortDir.asc);
+      expect(
+        browser.visibleItems.map((i) => i.name),
+        items.map((i) => i.name),
+      );
+
+      final tree = browser.folderTree;
+      await app.refreshVault();
+      expect(identical(browser.folderTree, tree), isFalse);
+
+      await app.lockVault();
+      browser.resetOnLock();
+      expect(browser.visibleItems, isEmpty);
+      expect(browser.folderTree.children, isEmpty);
+    });
+
     test('BrowserController.resetOnLock wipes folder, search, tags, selection, and toast', () async {
       final backend = FakePyxisBackend(
         initialEntries: sampleList.entries,

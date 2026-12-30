@@ -42,6 +42,7 @@ use serde::Serialize;
 #[cfg(feature = "remote-direct")]
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -82,8 +83,6 @@ pub(crate) struct RemoteState {
     /// The last direct remote vault that was looked at.
     #[cfg(feature = "remote-direct")]
     found_direct: Mutex<Option<direct::FoundDirect>>,
-    /// Optional disk `PageCache` cap override in bytes (`Some(0)` = RAM-only).
-    cache_limit_override: Mutex<Option<u64>>,
     /// Session-only transport secrets for `AskEveryTime` direct profiles.
     /// Held strictly in `Zeroizing` RAM and wiped on Lock, deletion, or drop.
     #[cfg(feature = "remote-direct")]
@@ -107,6 +106,22 @@ impl RemoteState {
             guard(&self.direct_session_secrets).clear();
             *guard(&self.found_direct) = None;
         }
+    }
+
+    /// Whether [`clear_direct_secrets`](Self::clear_direct_secrets) would wipe
+    /// anything.
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(test, feature = "remote-direct")
+    ))]
+    pub(crate) fn has_direct_secrets(&self) -> bool {
+        #[cfg(feature = "remote-direct")]
+        let has =
+            !guard(&self.direct_session_secrets).is_empty() || guard(&self.found_direct).is_some();
+        #[cfg(not(feature = "remote-direct"))]
+        let has = false;
+        has
     }
 }
 
@@ -378,15 +393,103 @@ impl Session {
 }
 
 impl AppService {
-    /// Sets the encrypted ciphertext `PageCache` disk limit for remote vaults.
-    /// `None` restores the default (`min(1 GiB, free / 4)`); `Some(0)` runs
-    /// strictly RAM-only without writing to `PageCache`.
-    pub fn set_remote_cache_limit(&self, limit_bytes: Option<u64>) {
-        *guard(&self.remote.cache_limit_override) = limit_bytes;
+    /// How much of each vault on a server is kept on this device, encrypted.
+    /// `None` is the default (`min(1 GiB, free / 4)`), which also holds for
+    /// every other limit. `Some(0)` keeps nothing on the disk.
+    ///
+    /// What is over it now is deleted at once. It is a setting, so it still
+    /// holds the next time the app runs.
+    pub fn set_remote_cache_limit(&self, limit_bytes: Option<u64>) -> Result<(), AppError> {
+        if self.device.pyxis_os {
+            return Err(AppError::kind(Problem::NotOnThisDevice));
+        }
+        guard(&self.settings).remote_cache_limit = limit_bytes;
+        let saved = self.write_settings().map_err(AppError::of);
+        let open = self.apply_cache_limit_to_open()?;
+        for dir in self.dirs_with_pages()? {
+            if open.as_ref() == Some(&dir) {
+                continue;
+            }
+            let limit = self.cache_limit_for(&dir);
+            if limit == 0 {
+                delete_pages(&dir).map_err(AppError::of)?;
+            } else {
+                // The size of a page does not matter to delete whole files.
+                (PageCache::open(dir.join(PAGES_DIR), 1, limit).map_err(AppError::of)?).trim();
+            }
+        }
+        saved
+    }
+
+    /// Returns the folder of the open vault, if it is on a server.
+    fn apply_cache_limit_to_open(&self) -> Result<Option<PathBuf>, AppError> {
+        let Some(session) = self.current_session() else {
+            return Ok(None);
+        };
+        let Some(remote) = &session.remote else {
+            return Ok(None);
+        };
+        match &remote.0 {
+            // It holds for this one from the next time it is opened.
+            RemoteKind::Saf { packs, .. } => {
+                if self.cache_limit_for(&session.dir) == 0 {
+                    packs.forget_all();
+                }
+            }
+            #[cfg(feature = "remote-direct")]
+            RemoteKind::Direct { packs, .. } => {
+                // First, so that nothing is written to what is deleted.
+                packs.set_cache(None);
+                packs.set_cache(self.direct_page_cache(&session.dir, packs.page_size())?);
+            }
+        }
+        Ok(Some(session.dir.clone()))
+    }
+
+    /// What is on this device of all vaults on servers, encrypted.
+    pub fn remote_cached_bytes(&self) -> Result<u64, AppError> {
+        Ok((self.dirs_with_pages()?.iter())
+            .map(|dir| pages_on_disk(dir))
+            .sum())
+    }
+
+    /// Deletes that. No vault has to be open.
+    pub fn clear_all_remote_caches(&self) -> Result<(), AppError> {
+        // The open vault knows what it has, and has to forget it too.
+        let open = self.current_session().filter(|s| s.remote.is_some());
+        if let Some(remote) = open.as_ref().and_then(|s| s.remote.as_ref()) {
+            remote.forget_all();
+        }
+        for dir in self.dirs_with_pages()? {
+            if open.as_ref().is_none_or(|s| s.dir != dir) {
+                delete_pages(&dir).map_err(AppError::of)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The folders of the vaults on servers that have a folder for pages.
+    fn dirs_with_pages(&self) -> Result<Vec<PathBuf>, AppError> {
+        let items = match fs::read_dir(self.remote_root()?) {
+            Ok(items) => items,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(AppError::of(e)),
+        };
+        let mut dirs = Vec::new();
+        for item in items {
+            let dir = item.map_err(AppError::of)?.path();
+            // Not one that a link leads to.
+            let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+            if is_dir(&dir) && is_dir(&dir.join(PAGES_DIR)) {
+                dirs.push(dir);
+            }
+        }
+        Ok(dirs)
     }
 
     pub(super) fn cache_limit_for(&self, dir: &Path) -> u64 {
-        match *guard(&self.remote.cache_limit_override) {
+        let chosen = guard(&self.settings).remote_cache_limit;
+        match chosen {
             Some(0) => 0,
             Some(limit) => limit.min(cache_limit(dir)),
             None => cache_limit(dir),
@@ -755,6 +858,7 @@ impl Session {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(AppError::locked());
             }
+            self.notes.vault_changes();
             *open = Some(container);
         }
         *guard(&self.both_kept) = both_kept;
@@ -768,14 +872,24 @@ fn cache_limit(dir: &Path) -> u64 {
     let Some(free) = panel::free_space(dir) else {
         return MAX_CACHE;
     };
-    let used = fs::read_dir(dir.join(PAGES_DIR))
+    ((free + pages_on_disk(dir)) / CACHE_PART).min(MAX_CACHE)
+}
+
+fn pages_on_disk(dir: &Path) -> u64 {
+    let items = fs::read_dir(dir.join(PAGES_DIR))
         .into_iter()
         .flatten()
         .flatten();
-    let used: u64 = (used.filter_map(|item| item.metadata().ok()))
+    (items.filter_map(|item| item.metadata().ok()))
         .map(|meta| cache::bytes_on_disk(&meta))
-        .sum();
-    ((free + used) / CACHE_PART).min(MAX_CACHE)
+        .sum()
+}
+
+fn delete_pages(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir.join(PAGES_DIR)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

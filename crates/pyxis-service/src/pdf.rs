@@ -8,22 +8,29 @@
 //!   active unlocked [`Session`], wiped immediately on `close_pdf`, opening
 //!   another PDF, or vault Lock (`Session::close`).
 //! * Zero JavaScript, zero XFA, zero external URI/Launch/GoToR/SMB execution.
-//! * Strict pre-parse size caps (512 MiB desktop / 64 MiB Android, bounded by
-//!   available system RAM when known; cover thumbnails capped at 100 MiB desktop
-//!   / 64 MiB Android), `%PDF-` magic verification, page count cap (5,000),
-//!   per-page rendered pixel caps (`4096 px` max edge, `12M px` max area), and
-//!   `catch_unwind` isolation.
+//! * Strict pre-parse size caps (512 MiB on desktops and Android phones, 64 MiB
+//!   on Android TV, bounded by available system RAM when known; cover
+//!   thumbnails capped at 100 MiB desktop / 64 MiB Android), `%PDF-` magic
+//!   verification, page count cap (5,000), per-page rendered pixel caps
+//!   (`4096 px` max edge, `12M px` max area), and `catch_unwind` isolation.
+//!   What a stream may unpack to and how large a picture may be is limited in
+//!   our copy of the parser (`third_party/hayro-syntax`).
+//! * One PDF in RAM at a time, also while one is still being decrypted: a new
+//!   open stops the one before it ([`PdfOpening`]), and Lock or closing the
+//!   viewer stops it within [`PDF_READ_CHUNK_BYTES`].
 
 use crate::errors::AppError;
 use crate::media::{THUMB_SIZE, Thumb};
 use crate::{AppService, Platform, Session};
-use hayro::hayro_interpret::hayro_cmap::BfString;
+use hayro::hayro_interpret::hayro_cmap::{BfString, WritingMode};
 use hayro::hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
-    InterpreterCache, InterpreterSettings, SoftMask, font::GlyphRun, interpret_page,
+    InterpreterCache, InterpreterSettings, SoftMask,
+    font::{Glyph, GlyphRun},
+    interpret_page,
 };
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
-use hayro::kurbo::{BezPath, Rect};
+use hayro::kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use image::codecs::jpeg::JpegEncoder;
@@ -36,7 +43,7 @@ use serde::Serialize;
 use std::fmt;
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -44,10 +51,22 @@ use zeroize::Zeroizing;
 
 /// Maximum decrypted PDF size kept in RAM when opened in the viewer on desktop (512 MiB).
 pub const MAX_PDF_BYTES_DESKTOP: u64 = 512 * 1024 * 1024;
-/// Maximum decrypted PDF size kept in RAM when opened in the viewer on Android (64 MiB).
-pub const MAX_PDF_BYTES_ANDROID: u64 = 64 * 1024 * 1024;
+/// Maximum decrypted PDF size kept in RAM when opened in the viewer on an
+/// Android phone or tablet (512 MiB). Those builds are 64-bit only.
+pub const MAX_PDF_BYTES_ANDROID: u64 = 512 * 1024 * 1024;
+/// The same in the Android TV app (64 MiB): it also runs as a 32-bit program,
+/// which may not have room for one large buffer, on devices with little RAM.
+pub const MAX_PDF_BYTES_ANDROID_TV: u64 = 64 * 1024 * 1024;
 /// Maximum PDF size decrypted in the background for a grid cover thumbnail on desktop (100 MiB).
 pub const MAX_PDF_THUMB_BYTES_DESKTOP: u64 = 100 * 1024 * 1024;
+/// The same on Android (64 MiB).
+pub const MAX_PDF_THUMB_BYTES_ANDROID: u64 = 64 * 1024 * 1024;
+/// A PDF larger than this is closed when the device runs out of memory while
+/// it is open ([`check_open_pdf_memory`]). Closing a smaller one frees little.
+const PDF_CLOSE_WHEN_LOW_BYTES: u64 = 64 * 1024 * 1024;
+/// How much of a PDF is decrypted between two looks at whether it is still
+/// wanted. Lock waits for the read of one such part at most.
+const PDF_READ_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 /// Minimum extra free RAM required on top of `2 × PDF size` before decrypting a
 /// PDF into memory when `/proc/meminfo` `MemAvailable` is available (128 MiB).
 const PDF_MEMORY_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
@@ -75,20 +94,39 @@ pub const PDF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Platform-appropriate byte limit for opening a PDF in the in-memory viewer.
 pub const fn max_pdf_bytes() -> u64 {
-    match Platform::CURRENT {
+    max_pdf_bytes_on(Platform::CURRENT, crate::platform::ANDROID_TV)
+}
+
+const fn max_pdf_bytes_on(platform: Platform, tv: bool) -> u64 {
+    match platform {
         Platform::Desktop => MAX_PDF_BYTES_DESKTOP,
+        Platform::Android if tv => MAX_PDF_BYTES_ANDROID_TV,
         Platform::Android => MAX_PDF_BYTES_ANDROID,
     }
 }
 
 /// Platform-appropriate byte limit for background Page-1 cover thumbnails.
-/// Kept smaller than [`max_pdf_bytes`] on desktop so scrolling a folder full of
-/// large PDFs never causes parallel RAM spikes.
+/// Kept smaller than [`max_pdf_bytes`] so scrolling a folder full of large
+/// PDFs never causes parallel RAM spikes.
 pub const fn max_pdf_thumb_bytes() -> u64 {
     match Platform::CURRENT {
         Platform::Desktop => MAX_PDF_THUMB_BYTES_DESKTOP,
-        Platform::Android => MAX_PDF_BYTES_ANDROID,
+        Platform::Android => MAX_PDF_THUMB_BYTES_ANDROID,
     }
+}
+
+fn check_pdf_size(size: u64) -> Result<(), AppError> {
+    let limit = max_pdf_bytes();
+    if size > limit {
+        return Err(AppError::with(
+            Problem::InvalidInput,
+            format!(
+                "PDF is too large to open safely in memory (limit {} MiB).",
+                limit / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Checks whether the host has enough available RAM (`>= 2 × size + 128 MiB`)
@@ -115,6 +153,87 @@ pub fn check_pdf_memory_budget(
                 avail_bytes / (1024 * 1024),
             ),
         ));
+    }
+    Ok(())
+}
+
+/// Whether a PDF of `size_bytes` may stay open while the device has this much
+/// free memory. Looked at before every page and search, because Android 14 to
+/// 17 (API 34 to 37) do not warn an app in the foreground before they end it.
+fn check_open_pdf_memory(size_bytes: u64, available_kib: Option<u64>) -> Result<(), AppError> {
+    let is_low = available_kib
+        .is_some_and(|available| available.saturating_mul(1024) < PDF_MEMORY_HEADROOM_BYTES);
+    if is_low && size_bytes > PDF_CLOSE_WHEN_LOW_BYTES {
+        return Err(AppError::with(
+            Problem::NotEnoughMemory,
+            "This PDF was closed because the device is running out of memory.",
+        ));
+    }
+    Ok(())
+}
+
+/// An empty buffer with room for `size` bytes, so that decrypting into it
+/// never moves (and leaves behind) what is already there. An error, not an
+/// abort, if there is no room for it.
+pub(crate) fn whole_file_buffer(size: u64) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    let mut out = Zeroizing::new(Vec::new());
+    usize::try_from(size)
+        .ok()
+        .and_then(|len| out.try_reserve_exact(len).ok())
+        .ok_or_else(|| AppError::kind(Problem::NotEnoughMemory))?;
+    Ok(out)
+}
+
+/// The PDF that is being opened, so that it can be stopped. Only the newest
+/// is wanted, and it waits until the one before it has let go of its memory.
+#[derive(Default)]
+pub(crate) struct PdfOpening {
+    /// Raised to stop the newest open.
+    newest: Mutex<Arc<AtomicBool>>,
+    /// Held while a PDF is decrypted and parsed.
+    turn: Mutex<()>,
+}
+
+impl PdfOpening {
+    /// Stops the PDF that is being opened, if there is one.
+    pub(crate) fn stop(&self) {
+        crate::guard(&self.newest).store(true, Ordering::SeqCst);
+    }
+
+    /// Stops the PDF that is being opened, and runs `open` when it is gone.
+    /// `open` gets the flag that tells it to stop.
+    fn run<T>(
+        &self,
+        open: impl FnOnce(&Arc<AtomicBool>) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        std::mem::replace(&mut *crate::guard(&self.newest), Arc::clone(&stopped))
+            .store(true, Ordering::SeqCst);
+        let _turn = crate::guard(&self.turn);
+        let result = check_not_stopped(&stopped)
+            .and_then(|()| crate::remote::with_cancel(&stopped, || open(&stopped)));
+        match result {
+            // What a read says that was cut off is not what went wrong.
+            Err(_) if stopped.load(Ordering::SeqCst) => Err(AppError::kind(Problem::Cancelled)),
+            result => result,
+        }
+    }
+}
+
+/// Lock stops an open as well, but the reason is the lock.
+fn locked_or<T>(session: &Session, result: Result<T, AppError>) -> Result<T, AppError> {
+    result.map_err(|e| {
+        if session.closed.load(Ordering::SeqCst) {
+            AppError::locked()
+        } else {
+            e
+        }
+    })
+}
+
+fn check_not_stopped(stopped: &AtomicBool) -> Result<(), AppError> {
+    if stopped.load(Ordering::SeqCst) {
+        return Err(AppError::kind(Problem::Cancelled));
     }
     Ok(())
 }
@@ -187,6 +306,8 @@ pub struct PdfSearchHit {
 pub struct ActivePdfSession {
     pub doc_token: Zeroizing<String>,
     pub entry_id: EntryId,
+    /// Bytes of the decrypted PDF in memory.
+    size: u64,
     pdf: Pdf,
     pages: Vec<PdfPageSize>,
     cancel: Arc<AtomicBool>,
@@ -195,6 +316,8 @@ pub struct ActivePdfSession {
     /// can wait briefly for them to finish and release the decrypted PDF bytes.
     in_flight: Mutex<usize>,
     in_flight_done: Condvar,
+    /// Counts the searches. A new one stops the one before it.
+    searches: AtomicU64,
 }
 
 /// RAII guard decrementing [`ActivePdfSession::in_flight`] on drop (including
@@ -361,6 +484,7 @@ pub fn make_pdf_thumbnail(data: &[u8]) -> Result<Thumb, String> {
     if !has_pdf_header(data) {
         return Err("not a PDF header".into());
     }
+    let _turn = crate::media::large_decode();
     let pdf_data = PdfData::from(Arc::new(ZeroizingPdfBytes(Zeroizing::new(data.to_vec()))));
     let parsed = catch_unwind(AssertUnwindSafe(|| Pdf::new(pdf_data)))
         .map_err(|_| "PDF parser panicked".to_string())?;
@@ -401,10 +525,44 @@ pub fn make_pdf_thumbnail(data: &[u8]) -> Result<Thumb, String> {
     Ok(Thumb::from_zeroizing(out, "image/jpeg"))
 }
 
+/// A gap this wide between two letters is a space, in parts of the font size.
+/// Many PDFs have no letter for it. The space of most fonts is a quarter to a
+/// third, and kerning moves letters by less than a tenth.
+const WORD_GAP: f64 = 1.0 / 6.0;
+/// The next letter is on another line, or in another place on the page, if it
+/// is this far off the line, or this far back.
+const LINE_GAP: f64 = 0.5;
+/// The unit of the glyph widths in a PDF.
+const UNITS_PER_EM: f64 = 1000.0;
+
+/// Where the last letter ended.
+#[derive(Clone, Copy)]
+struct TextEnd {
+    at: Point,
+    /// Along the line, as long as the font is large.
+    em: Vec2,
+}
+
+impl TextEnd {
+    /// Whether there is a gap between this and a letter that starts at `next`.
+    fn is_apart_from(self, next: Point) -> bool {
+        let size = self.em.hypot();
+        if !size.is_finite() || size <= 0.0 {
+            return false;
+        }
+        let gap = next - self.at;
+        let along = gap.dot(self.em) / (size * size);
+        let across = gap.cross(self.em) / (size * size);
+        across.abs() > LINE_GAP || !(-LINE_GAP..=WORD_GAP).contains(&along)
+    }
+}
+
 /// Read-only text collector device used exclusively for in-vault PDF search.
 struct TextCollectorDevice {
     out: String,
-    last_run_y: Option<f64>,
+    last: Option<TextEnd>,
+    /// Where the last run started, and its number of letters.
+    last_run: Option<(Affine, usize)>,
     truncated: bool,
 }
 
@@ -412,8 +570,20 @@ impl TextCollectorDevice {
     fn new() -> Self {
         Self {
             out: String::new(),
-            last_run_y: None,
+            last: None,
+            last_run: None,
             truncated: false,
+        }
+    }
+
+    /// One space for any number of them, and none at the start.
+    fn push(&mut self, c: char) {
+        if c == ' ' || c == '\t' || c == '\n' {
+            if !self.out.is_empty() && !self.out.ends_with(' ') {
+                self.out.push(' ');
+            }
+        } else if !c.is_control() {
+            self.out.push(c);
         }
     }
 }
@@ -439,41 +609,42 @@ impl<'a> Device<'a> for TextCollectorDevice {
             return;
         }
         let glyphs = glyph_run.glyphs();
-        if glyphs.is_empty() {
+        let Some(first) = glyphs.first() else {
+            return;
+        };
+        // Text that is filled and outlined is drawn twice in one place.
+        let run = Some((props.transform * first.transform(), glyphs.len()));
+        if run == self.last_run {
             return;
         }
-        // Insert a separator when moving to a new visual line between runs.
-        let first_y = (props.transform * glyphs[0].transform()).as_coeffs()[5];
-        if let Some(prev_y) = self.last_run_y
-            && (first_y - prev_y).abs() > 2.0
-            && !self.out.is_empty()
-            && !self.out.ends_with(' ')
-        {
-            self.out.push(' ');
-        }
-        self.last_run_y = Some(first_y);
+        self.last_run = run;
+        // Letters of vertical text are below each other: only look at whether
+        // the next run is somewhere else.
+        let horizontal = matches!(glyph_run.writing_mode(), WritingMode::Horizontal);
 
-        for pg in glyphs {
+        for (i, pg) in glyphs.iter().enumerate() {
             if self.out.len() >= MAX_PAGE_TEXT_BYTES {
                 self.truncated = true;
                 return;
             }
-            if let Some(bf) = pg.as_unicode() {
-                match bf {
-                    BfString::Char(c) => {
-                        if !c.is_control() || c == ' ' || c == '\t' || c == '\n' {
-                            self.out.push(if c == '\t' || c == '\n' { ' ' } else { c });
-                        }
-                    }
-                    BfString::String(s) => {
-                        for c in s.chars() {
-                            if !c.is_control() || c == ' ' || c == '\t' || c == '\n' {
-                                self.out.push(if c == '\t' || c == '\n' { ' ' } else { c });
-                            }
-                        }
-                    }
-                }
+            let place = props.transform * pg.transform();
+            let origin = place * Point::ZERO;
+            if (horizontal || i == 0) && self.last.is_some_and(|last| last.is_apart_from(origin)) {
+                self.push(' ');
             }
+            match pg.as_unicode() {
+                Some(BfString::Char(c)) => self.push(c),
+                Some(BfString::String(s)) => s.chars().for_each(|c| self.push(c)),
+                None => {}
+            }
+            let width = match &**pg {
+                Glyph::Outline(glyph) => glyph.advance_width(),
+                Glyph::Type3(glyph) => glyph.advance_width(),
+            };
+            self.last = Some(TextEnd {
+                at: place * Point::new(f64::from(width.unwrap_or(0.0)), 0.0),
+                em: place * Point::new(UNITS_PER_EM, 0.0) - origin,
+            });
         }
     }
 }
@@ -534,28 +705,26 @@ impl AppService {
                 "This file is not a PDF document.",
             ));
         }
-        let limit = max_pdf_bytes();
-        if size > limit {
-            return Err(AppError::with(
-                Problem::InvalidInput,
-                format!(
-                    "PDF is too large to open safely in memory (limit {} MiB).",
-                    limit / (1024 * 1024)
-                ),
-            ));
-        }
+        check_pdf_size(size)?;
+        let opened = session.pdf_opening.run(|stopped| {
+            Self::make_room_for_pdf(&session, size)?;
+            let raw = read_whole_pdf(&session, &id, size, PDF_READ_CHUNK_BYTES, stopped)?;
+            Self::open_pdf_bytes(&session, id, raw, password, stopped)
+        });
+        locked_or(&session, opened)
+    }
 
-        // Release any previously open PDF before checking free RAM and
-        // allocating the new buffer so switching between large PDFs never holds
-        // two documents in memory at the same time.
-        if let Some(prev) = crate::guard(&session.active_pdf).take() {
-            prev.cancel();
-            drop(prev);
+    /// Closes the PDF that is open, so that switching between large PDFs never
+    /// holds two in memory, and checks that there is enough for the next one.
+    fn make_room_for_pdf(session: &Session, size: u64) -> Result<(), AppError> {
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
         }
-        check_pdf_memory_budget(size, pyxis_core::kdf::available_memory_kib())?;
-
-        let raw = session.container_read(&id)?;
-        Self::open_pdf_bytes(&session, id, raw, password)
+        let prev = crate::guard(&session.active_pdf).take();
+        if let Some(prev) = prev {
+            prev.cancel_and_drain();
+        }
+        check_pdf_memory_budget(size, pyxis_core::kdf::available_memory_kib())
     }
 
     /// Opens a `.pdf` file of the open disc image (`disc::inspect_disc`)
@@ -581,25 +750,16 @@ impl AppService {
                 "This file is not a PDF document.",
             ));
         }
-        let limit = max_pdf_bytes();
-        if member.size > limit {
-            return Err(AppError::with(
-                Problem::InvalidInput,
-                format!(
-                    "PDF is too large to open safely in memory (limit {} MiB).",
-                    limit / (1024 * 1024)
-                ),
-            ));
-        }
-        if let Some(prev) = crate::guard(&session.active_pdf).take() {
-            prev.cancel();
-            drop(prev);
-        }
-        check_pdf_memory_budget(member.size, pyxis_core::kdf::available_memory_kib())?;
+        let size = member.size;
+        check_pdf_size(size)?;
         let entry_id = disc.entry_id;
         drop(disc);
-        let raw = self.read_disc_member(disc_token, index, limit)?;
-        Self::open_pdf_bytes(&session, entry_id, raw, password)
+        let opened = session.pdf_opening.run(|stopped| {
+            Self::make_room_for_pdf(&session, size)?;
+            let raw = self.read_disc_member_until(disc_token, index, max_pdf_bytes(), stopped)?;
+            Self::open_pdf_bytes(&session, entry_id, raw, password, stopped)
+        });
+        locked_or(&session, opened)
     }
 
     /// The shared tail of [`AppService::open_pdf`] and
@@ -611,6 +771,7 @@ impl AppService {
         id: EntryId,
         raw: Zeroizing<Vec<u8>>,
         password: Option<Zeroizing<String>>,
+        stopped: &AtomicBool,
     ) -> Result<PdfOpenResult, AppError> {
         if session.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
@@ -622,6 +783,7 @@ impl AppService {
             ));
         }
 
+        let size = raw.len() as u64;
         let pdf_data = PdfData::from(Arc::new(ZeroizingPdfBytes(raw)));
         let supplied_pw = password.as_ref().map(|p| p.as_str()).unwrap_or("");
         let has_user_pw = password.as_ref().is_some_and(|p| !p.is_empty());
@@ -694,11 +856,13 @@ impl AppService {
         let active = Arc::new(ActivePdfSession {
             doc_token: Zeroizing::new(doc_token.clone()),
             entry_id: id,
+            size,
             pdf,
             pages: pages.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
             in_flight: Mutex::new(0),
             in_flight_done: Condvar::new(),
+            searches: AtomicU64::new(0),
         });
 
         let prev = {
@@ -706,6 +870,8 @@ impl AppService {
             if session.closed.load(Ordering::SeqCst) {
                 return Err(AppError::locked());
             }
+            // `close_pdf` raises this before it looks into the slot.
+            check_not_stopped(stopped)?;
             slot.replace(active)
         };
         if let Some(prev) = prev {
@@ -730,6 +896,7 @@ impl AppService {
     ) -> Result<PdfRenderedPage, AppError> {
         let session = self.current_session().ok_or_else(AppError::locked)?;
         let active = get_active_pdf(&session, doc_token)?;
+        self.close_pdf_if_memory_is_low(&active, pyxis_core::kdf::available_memory_kib())?;
 
         let idx = page_index as usize;
         if idx >= active.pages.len() {
@@ -820,6 +987,7 @@ impl AppService {
     pub fn search_pdf(&self, doc_token: &str, query: &str) -> Result<Vec<PdfSearchHit>, AppError> {
         let session = self.current_session().ok_or_else(AppError::locked)?;
         let active = get_active_pdf(&session, doc_token)?;
+        self.close_pdf_if_memory_is_low(&active, pyxis_core::kdf::available_memory_kib())?;
         let _in_flight = active.enter_op()?;
 
         let trimmed = query.trim();
@@ -832,13 +1000,19 @@ impl AppService {
                 "Search query is too long.",
             ));
         }
-        let needle = trimmed.to_lowercase();
+        // The text of a page has one space where there are several.
+        let words: Vec<_> = trimmed.split_whitespace().collect();
+        let needle = words.join(" ").to_lowercase();
+        let turn = active.searches.fetch_add(1, Ordering::SeqCst) + 1;
         let mut hits = Vec::new();
         let interp_settings = InterpreterSettings::default();
 
         for (idx, page) in active.pdf.pages().iter().enumerate() {
             if session.closed.load(Ordering::SeqCst) || active.cancel.load(Ordering::SeqCst) {
                 return Err(AppError::locked());
+            }
+            if active.searches.load(Ordering::SeqCst) != turn {
+                return Err(AppError::kind(Problem::Cancelled));
             }
             if hits.len() >= MAX_SEARCH_HITS {
                 break;
@@ -874,7 +1048,9 @@ impl AppService {
             if count > 0
                 && let Some(pos) = lowered.find(&needle)
             {
-                let snippet = build_snippet(&lowered, pos, needle.len());
+                let start = crate::text::unlowered_index(&text, pos);
+                let end = crate::text::unlowered_index(&text, pos + needle.len());
+                let snippet = build_snippet(&text, start, end - start);
                 hits.push(PdfSearchHit {
                     page_index: idx as u32,
                     match_count: count.min(u32::MAX as usize) as u32,
@@ -886,13 +1062,27 @@ impl AppService {
         Ok(hits)
     }
 
+    /// A large PDF is closed before the system ends the whole app for it.
+    fn close_pdf_if_memory_is_low(
+        &self,
+        active: &ActivePdfSession,
+        available_kib: Option<u64>,
+    ) -> Result<(), AppError> {
+        check_open_pdf_memory(active.size, available_kib)
+            .inspect_err(|_| self.close_pdf(Some(&active.doc_token)))
+    }
+
     /// Closes the active PDF session, cancelling any in-flight work and
     /// waiting briefly (up to [`PDF_CLOSE_DRAIN_TIMEOUT`]) for in-flight
     /// renders/searches to drop their references and zeroize the PDF buffer.
+    /// Without a token, a PDF that is still being opened is stopped as well.
     pub fn close_pdf(&self, doc_token: Option<&str>) {
         let Some(session) = self.current_session() else {
             return;
         };
+        if doc_token.is_none() {
+            session.pdf_opening.stop();
+        }
         let prev = {
             let mut slot = crate::guard(&session.active_pdf);
             let should_clear = match (slot.as_ref(), doc_token) {
@@ -908,6 +1098,33 @@ impl AppService {
             prev.cancel_and_drain();
         }
     }
+}
+
+/// All of a PDF in the vault, decrypted part by part, so that Lock and the
+/// viewer's Back don't wait for the rest of it.
+fn read_whole_pdf(
+    session: &Session,
+    id: &EntryId,
+    size: u64,
+    part: u64,
+    stopped: &AtomicBool,
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    // Whole vault pages: a page that two parts share is decrypted twice.
+    let page = session.payload_per_page().map_or(1, u64::from).max(1);
+    let part = page * (part / page).max(1);
+    let mut out = whole_file_buffer(size)?;
+    let mut pos = 0;
+    while pos < size {
+        check_not_stopped(stopped)?;
+        let want = part.min(size - pos);
+        let bytes = session.container_read_range(id, pos, want)?;
+        if bytes.len() as u64 != want {
+            return Err(AppError::kind(Problem::Damaged));
+        }
+        out.extend_from_slice(&bytes);
+        pos += want;
+    }
+    Ok(out)
 }
 
 fn get_active_pdf(session: &Session, doc_token: &str) -> Result<Arc<ActivePdfSession>, AppError> {
@@ -1134,7 +1351,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].page_index, 1);
         assert_eq!(hits[0].match_count, 1);
-        assert!(hits[0].snippet.contains("quantum"));
+        assert!(hits[0].snippet.contains("Quantum"));
 
         // Page-1 thumbnail generation produces valid JPEG within 256x256
         let thumb = make_pdf_thumbnail(&pdf_bytes).unwrap();
@@ -1389,7 +1606,6 @@ mod tests {
     fn pdf_memory_budget_allows_headroom_and_refuses_low_ram() {
         assert_eq!(MAX_PDF_BYTES_DESKTOP, 512 * 1024 * 1024);
         assert_eq!(MAX_PDF_THUMB_BYTES_DESKTOP, 100 * 1024 * 1024);
-        assert_eq!(MAX_PDF_BYTES_ANDROID, 64 * 1024 * 1024);
 
         // Unknown free RAM (Windows/macOS) falls back to the static ceiling.
         assert!(check_pdf_memory_budget(400 * 1024 * 1024, None).is_ok());
@@ -1398,6 +1614,131 @@ mod tests {
         assert!(check_pdf_memory_budget(400 * 1024 * 1024, Some(928 * 1024)).is_ok());
         let err = check_pdf_memory_budget(400 * 1024 * 1024, Some(512 * 1024)).unwrap_err();
         assert_eq!(err.code, "not-enough-memory");
+    }
+
+    #[test]
+    fn a_phone_opens_as_much_as_a_desktop_and_a_tv_does_not() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(max_pdf_bytes_on(Platform::Desktop, false), 512 * MIB);
+        assert_eq!(max_pdf_bytes_on(Platform::Android, false), 512 * MIB);
+        assert_eq!(max_pdf_bytes_on(Platform::Android, true), 64 * MIB);
+        // Covers are made while browsing: they did not grow with the viewer.
+        assert_eq!(MAX_PDF_THUMB_BYTES_ANDROID, 64 * MIB);
+    }
+
+    #[test]
+    fn a_pdf_is_read_in_parts_until_it_is_stopped_or_locked() {
+        let (_dir, svc) = setup_service();
+        let session = svc.current_session().unwrap();
+        let data: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+        let size = data.len() as u64;
+        let id = store::from_hex(&add(&svc, "parts.pdf", &data)).unwrap();
+        let go = AtomicBool::new(false);
+        let page = u64::from(session.payload_per_page().unwrap());
+        // Smaller than a page, not a multiple of one, one page, all at once.
+        for part in [1, page + 7, page, 2 * page, size * 2] {
+            let read = read_whole_pdf(&session, &id, size, part, &go).unwrap();
+            assert_eq!(*read, data, "in parts of {part}");
+        }
+        // The file is not as long as it was said to be.
+        assert!(read_whole_pdf(&session, &id, size + 1, page, &go).is_err());
+
+        let stopped = AtomicBool::new(true);
+        let err = read_whole_pdf(&session, &id, size, page, &stopped).unwrap_err();
+        assert_eq!(err.code, "cancelled");
+        svc.lock();
+        let err = read_whole_pdf(&session, &id, size, page, &go).unwrap_err();
+        assert_eq!(err.code, "vault-locked");
+    }
+
+    #[test]
+    fn a_buffer_there_is_no_room_for_is_an_error() {
+        assert_eq!(whole_file_buffer(100).unwrap().capacity(), 100);
+        let err = whole_file_buffer(u64::MAX).unwrap_err();
+        assert_eq!(err.code, "not-enough-memory");
+    }
+
+    /// Runs `open` on another thread until it is told to stop, and calls
+    /// `meanwhile` when it runs.
+    fn while_opening(opening: &PdfOpening, meanwhile: impl FnOnce(&AtomicBool)) {
+        let is_open = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                opening.run(|stopped| {
+                    is_open.store(true, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !stopped.load(Ordering::SeqCst) {
+                        assert!(Instant::now() < deadline, "nobody stopped it");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    is_open.store(false, Ordering::SeqCst);
+                    Ok(())
+                })
+            });
+            while !is_open.load(Ordering::SeqCst) && !first.is_finished() {
+                std::thread::yield_now();
+            }
+            meanwhile(&is_open);
+            assert!(first.join().unwrap().is_ok());
+        });
+    }
+
+    #[test]
+    fn the_next_pdf_stops_the_one_being_opened_and_waits_until_it_is_gone() {
+        let opening = PdfOpening::default();
+        while_opening(&opening, |is_open| {
+            let was_open = opening.run(|_| Ok(is_open.load(Ordering::SeqCst)));
+            assert!(!was_open.unwrap(), "two PDFs in memory");
+        });
+        // An error of a read that was cut off is reported as what it is.
+        let err = opening
+            .run(|stopped| {
+                stopped.store(true, Ordering::SeqCst);
+                Err::<(), _>(AppError::kind(Problem::Unreachable))
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "cancelled");
+    }
+
+    #[test]
+    fn closing_without_a_token_stops_a_pdf_that_is_being_opened() {
+        let (_dir, svc) = setup_service();
+        let session = svc.current_session().unwrap();
+        while_opening(&session.pdf_opening, |_| {
+            // The viewer of another PDF does not stop this one.
+            svc.close_pdf(Some("0123456789abcdef0123456789abcdef"));
+            assert!(!crate::guard(&session.pdf_opening.newest).load(Ordering::SeqCst));
+            svc.close_pdf(None);
+        });
+        // And the next one opens as always.
+        let pdf = add(&svc, "a.pdf", &make_sample_pdf(&["A"], [0, 0, 612, 792]));
+        assert!(svc.open_pdf(&pdf, None).unwrap().doc_token.is_some());
+    }
+
+    #[test]
+    fn a_large_pdf_is_closed_when_memory_runs_out_and_a_small_one_is_not() {
+        let low = Some(PDF_MEMORY_HEADROOM_BYTES / 1024 - 1);
+        let enough = Some(PDF_MEMORY_HEADROOM_BYTES / 1024);
+        let (_dir, svc) = setup_service();
+        let session = svc.current_session().unwrap();
+        let pdf = add(&svc, "a.pdf", &make_sample_pdf(&["A"], [0, 0, 612, 792]));
+        let token = svc.open_pdf(&pdf, None).unwrap().doc_token.unwrap();
+
+        let active = get_active_pdf(&session, &token).unwrap();
+        assert!(svc.close_pdf_if_memory_is_low(&active, low).is_ok());
+        assert!(svc.render_pdf_page(&token, 0, 100).is_ok());
+        drop(active);
+
+        // The same PDF, as if it were large.
+        let mut active = crate::guard(&session.active_pdf).take().unwrap();
+        Arc::get_mut(&mut active).unwrap().size = PDF_CLOSE_WHEN_LOW_BYTES + 1;
+        *crate::guard(&session.active_pdf) = Some(Arc::clone(&active));
+        for fine in [enough, None] {
+            assert!(svc.close_pdf_if_memory_is_low(&active, fine).is_ok());
+        }
+        let err = svc.close_pdf_if_memory_is_low(&active, low).unwrap_err();
+        assert_eq!(err.code, "not-enough-memory");
+        assert!(crate::guard(&session.active_pdf).is_none());
     }
 
     #[test]
@@ -1505,5 +1846,133 @@ mod tests {
         drop(active2);
         svc.close_pdf(Some(&token2));
         assert!(weak2.upgrade().is_none());
+    }
+
+    /// A PDF of one page with this content, and this picture as `Im1`.
+    fn pdf_with(content: &[u8], picture: Option<Stream>) -> Vec<u8> {
+        let mut doc = Document::load_mem(&make_sample_pdf(&["x"], [0, 0, 612, 792])).unwrap();
+        let page = *doc.get_pages().get(&1).unwrap();
+        if let Some(picture) = picture {
+            let id = doc.add_object(picture);
+            doc.add_xobject(page, b"Im1".to_vec(), id).unwrap();
+        }
+        doc.change_page_content(page, content.to_vec()).unwrap();
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        buf
+    }
+
+    fn search(svc: &AppService, token: &str, query: &str) -> Vec<PdfSearchHit> {
+        svc.search_pdf(token, query).unwrap()
+    }
+
+    #[test]
+    fn words_are_found_whatever_is_between_them() {
+        let (_dir, svc) = setup_service();
+        let content = b"BT /F1 24 Tf 72 700 Td \
+            [(An) 20 (nual) -300 (Re) -40 (port)] TJ \
+            200 0 Td (Total) Tj 0 -30 Td (Income) Tj \
+            0 -30 Td [(two  ) -500 (spaces)] TJ ET \
+            BT /F1 24 Tf 2 Tr 72 500 Td (Outlined) Tj ET";
+        let pdf = add(&svc, "a.pdf", &pdf_with(content, None));
+        let token = svc.open_pdf(&pdf, None).unwrap().doc_token.unwrap();
+        for query in [
+            "annual report",
+            "Annual  Report",
+            "report total income",
+            "income two spaces",
+        ] {
+            let hits = search(&svc, &token, query);
+            assert_eq!(hits.len(), 1, "{query}");
+            assert!(hits[0].snippet.contains("Annual Report Total"), "{hits:?}");
+        }
+        assert!(search(&svc, &token, "annualreport").is_empty());
+        assert!(search(&svc, &token, "an nual").is_empty());
+        // Filled and outlined is one word, not two.
+        assert_eq!(search(&svc, &token, "outlined")[0].match_count, 1);
+    }
+
+    #[test]
+    fn lock_stops_a_pdf_that_is_being_opened_or_waits_for_it() {
+        let (_dir, svc) = setup_service();
+        let session = svc.current_session().unwrap();
+        while_opening(&session.pdf_opening, |_| svc.lock());
+        let size = 1024 * 1024;
+        let err = AppService::make_room_for_pdf(&session, size).unwrap_err();
+        assert_eq!(err.code, "vault-locked");
+        let err = locked_or(&session, Err::<(), _>(AppError::kind(Problem::Cancelled)));
+        assert_eq!(err.unwrap_err().code, "vault-locked");
+    }
+
+    /// `len` zeros, packed twice.
+    fn packed_twice(len: u64) -> Vec<u8> {
+        fn deflated(data: &mut dyn std::io::Read) -> Vec<u8> {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("x", options).unwrap();
+            std::io::copy(data, &mut zip).unwrap();
+            zip.flush().unwrap();
+            let mut zip = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
+            let mut raw = Vec::new();
+            std::io::copy(&mut zip.by_index_raw(0).unwrap(), &mut raw).unwrap();
+            raw
+        }
+        let once = deflated(&mut std::io::Read::take(std::io::repeat(0), len));
+        deflated(&mut once.as_slice())
+    }
+
+    #[test]
+    fn a_small_pdf_cannot_take_much_memory() {
+        use hayro::hayro_syntax::object::Object as Parsed;
+        use hayro::hayro_syntax::object::stream::ImageDecodeParams;
+
+        let flate = || Object::Name(b"FlateDecode".to_vec());
+        let picture = |len: u64, side: i64| {
+            let dict = Dictionary::from_iter(vec![
+                ("Type", Object::Name(b"XObject".to_vec())),
+                ("Subtype", Object::Name(b"Image".to_vec())),
+                ("Width", Object::Integer(side)),
+                ("Height", Object::Integer(side)),
+                ("BitsPerComponent", Object::Integer(8)),
+                ("ColorSpace", Object::Name(b"DeviceGray".to_vec())),
+                ("Filter", Object::Array(vec![flate(), flate()])),
+            ]);
+            pdf_with(
+                b"q 600 0 0 700 0 0 cm /Im1 Do Q",
+                Some(Stream::new(dict, packed_twice(len))),
+            )
+        };
+        let unpacked = |bytes: &[u8], side: u32| {
+            let pdf = Pdf::new(PdfData::from(Arc::new(bytes.to_vec()))).unwrap();
+            let params = ImageDecodeParams {
+                width: side,
+                height: side,
+                ..ImageDecodeParams::default()
+            };
+            let lengths: Vec<_> = (pdf.objects().into_iter())
+                .filter_map(|object| match object {
+                    Parsed::Stream(stream) if stream.filters().len() == 2 => {
+                        Some(stream.decoded_image(&params).ok().map(|d| d.data.len()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lengths.len(), 1);
+            lengths[0]
+        };
+
+        // An ordinary picture is as it was.
+        assert_eq!(unpacked(&picture(1_000_000, 1000), 1000), Some(1_000_000));
+        // Too much data, whatever size the picture says it has.
+        let bomb = picture(300 << 20, 1000);
+        assert!(bomb.len() < 10_000, "{}", bomb.len());
+        assert_eq!(unpacked(&bomb, 1000), Some(0));
+        assert!(make_pdf_thumbnail(&bomb).is_ok());
+        // Little data, but a picture of 400 million pixels.
+        let huge = picture(1000, 20_000);
+        assert_eq!(unpacked(&huge, 20_000), None);
+        assert!(make_pdf_thumbnail(&huge).is_ok());
     }
 }

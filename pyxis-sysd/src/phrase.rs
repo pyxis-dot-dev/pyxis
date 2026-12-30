@@ -29,7 +29,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
 use crate::{
-    devices::valid_component,
+    devices::{is_mount_point, valid_component},
     error::{Error, ErrorCode, Result},
     exposure::VAULT_ROOT,
 };
@@ -214,7 +214,7 @@ fn list_sealed(phrases: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn read_sealed_file(path: &Path) -> Result<String> {
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(OFlag::O_NOFOLLOW.bits())
         .open(path)
@@ -225,9 +225,15 @@ fn read_sealed_file(path: &Path) -> Result<String> {
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         return Err(Error::invalid("phrase file is not a small regular file"));
     }
+    // The size above is what the medium claims. A device that lies about it
+    // must not fill the RAM, so the read has its own limit.
     let mut blob = String::new();
-    file.read_to_string(&mut blob)
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut blob)
         .map_err(|_| Error::invalid("phrase file is not text"))?;
+    if blob.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::invalid("phrase file is not a small regular file"));
+    }
     let blob = blob.trim().to_owned();
     if blob.is_empty() || !blob.bytes().all(is_base64_byte) {
         return Err(Error::invalid("phrase file is not a sealed credential"));
@@ -521,10 +527,33 @@ fn sync_directory(path: &Path) -> Result<()> {
         .map_err(|_| Error::io("cannot flush the phrase directory"))
 }
 
+/// The vault directory is still the exposed medium. When a lock or a pulled
+/// stick ended the exposure, the same path is a plain directory in RAM.
+fn is_exposed(vault: &Path) -> bool {
+    fs::symlink_metadata(vault)
+        .is_ok_and(|metadata| metadata.file_type().is_dir() && is_mount_point(vault, &metadata))
+}
+
+fn not_exposed() -> Error {
+    Error::new(
+        ErrorCode::NotFound,
+        "the vault exposure ended before the phrase was saved",
+    )
+}
+
 /// The fast half: write the new file (temporary name, flushed, renamed),
 /// then remove this PC's old ones. A crash in between leaves two files that
 /// unseal here; the next save replaces both.
-fn write_blocking(sealed: &SealedPhrase) -> Result<usize> {
+///
+/// A lock may end the exposure at any moment and never waits for this, so
+/// `exposed` is asked before the first write and again after the new file is
+/// in place: what went to the empty mount point is removed, not reported as
+/// saved.
+fn write_blocking(sealed: &SealedPhrase, exposed: impl Fn(&Path) -> bool) -> Result<usize> {
+    let vault = sealed.phrases.parent().ok_or_else(not_exposed)?;
+    if !exposed(vault) {
+        return Err(not_exposed());
+    }
     match fs::symlink_metadata(&sealed.phrases) {
         Ok(metadata) if metadata.file_type().is_dir() => {}
         Ok(_) => return Err(Error::invalid("phrase directory is not a directory")),
@@ -571,6 +600,11 @@ fn write_blocking(sealed: &SealedPhrase) -> Result<usize> {
         let _ = fs::remove_file(&temporary);
         return Err(Error::io("cannot write the phrase file"));
     }
+    if !exposed(vault) {
+        let _ = fs::remove_file(&target);
+        let _ = fs::remove_dir(&sealed.phrases);
+        return Err(not_exposed());
+    }
     sync_directory(&sealed.phrases)?;
     let mut replaced = 0;
     for old in &sealed.replace {
@@ -587,17 +621,84 @@ fn write_blocking(sealed: &SealedPhrase) -> Result<usize> {
 /// LAW-00.5: write a sealed phrase. The caller checks, right before, that the
 /// session is unlocked and the exposure is live.
 pub(crate) async fn write(sealed: SealedPhrase) -> Result<usize> {
-    tokio::task::spawn_blocking(move || write_blocking(&sealed))
+    tokio::task::spawn_blocking(move || write_blocking(&sealed, is_exposed))
         .await
         .map_err(|_| Error::io("phrase task failed"))?
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, fs, path::PathBuf};
+
     use super::{
-        decode_base64, encode_request, is_sealed_file_name, parse_reply, valid_phrase,
-        valid_vault_directory,
+        MAX_FILE_BYTES, PHRASE_DIRECTORY, SealedPhrase, decode_base64, encode_request, is_exposed,
+        is_sealed_file_name, parse_reply, read_sealed_file, valid_phrase, valid_vault_directory,
+        write_blocking,
     };
+
+    /// A folder of its own, removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> std::io::Result<Self> {
+            let path =
+                std::env::temp_dir().join(format!("pyxis-sysd-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_phrase_is_written_only_while_the_vault_is_exposed() -> std::io::Result<()> {
+        let vault = TempDir::new("phrase-exposed")?;
+        let phrases = vault.0.join(PHRASE_DIRECTORY);
+        let sealed = SealedPhrase {
+            phrases: phrases.clone(),
+            blob: "YWJj".to_owned(),
+            replace: Vec::new(),
+        };
+
+        // A plain folder in RAM is what a released exposure leaves behind.
+        assert!(!is_exposed(&vault.0));
+        assert!(!is_exposed(&vault.0.join("missing")));
+        assert!(is_exposed(std::path::Path::new("/proc")), "a real mount");
+        assert!(write_blocking(&sealed, is_exposed).is_err());
+        assert!(!phrases.exists(), "nothing is written there");
+
+        // The exposure ends while the file is written.
+        let asked = Cell::new(0);
+        let ends = write_blocking(&sealed, |_| {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        });
+        assert!(ends.is_err(), "not reported as saved");
+        assert!(!phrases.exists(), "nothing stays behind");
+
+        assert_eq!(write_blocking(&sealed, |_| true).ok(), Some(0));
+        assert_eq!(fs::read_dir(&phrases)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sealed_file_is_read_up_to_its_limit() -> std::io::Result<()> {
+        let folder = TempDir::new("phrase-limit")?;
+        let file = folder.0.join("0123456789abcdef.cred");
+        fs::write(&file, "YWJj\n")?;
+        assert_eq!(read_sealed_file(&file).ok().as_deref(), Some("YWJj"));
+        let limit = MAX_FILE_BYTES as usize;
+        fs::write(&file, "A".repeat(limit))?;
+        assert!(read_sealed_file(&file).is_ok());
+        fs::write(&file, "A".repeat(limit + 1))?;
+        assert!(read_sealed_file(&file).is_err());
+        Ok(())
+    }
 
     #[test]
     fn varlink_requests_and_replies() {

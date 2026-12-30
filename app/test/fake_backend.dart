@@ -169,6 +169,9 @@ class FakePyxisBackend implements PyxisBackend {
     autoLockMinutes: _settings.autoLockMinutes,
     lockWhenHidden: _settings.lockWhenHidden,
     playbackKeepsUnlocked: _settings.playbackKeepsUnlocked,
+    remoteCacheLimit: remoteCacheLimitBytes == null
+        ? null
+        : BigInt.from(remoteCacheLimitBytes!),
     rememberLastVault: _settings.rememberLastVault,
     lastVault: lastVault,
     wipeAfterImport: _settings.wipeAfterImport,
@@ -550,7 +553,15 @@ class FakePyxisBackend implements PyxisBackend {
   int unlockReadonlyCalls = 0;
 
   @override
-  void setRemoteCacheLimit(int? limitBytes) {
+  Future<int> remoteCachedBytes() async => cachedBytesOfAll;
+  int cachedBytesOfAll = 0;
+
+  @override
+  Future<void> clearAllRemoteCaches() async => cachedBytesOfAll = 0;
+
+  @override
+  Future<void> setRemoteCacheLimit(int? limitBytes) async {
+    if (limitBytes == 0) cachedBytesOfAll = 0;
     remoteCacheLimitBytes = limitBytes;
     if (limitBytes == 0 && remote != null) {
       remote = FfiRemoteDetails(
@@ -734,6 +745,9 @@ class FakePyxisBackend implements PyxisBackend {
   Future<FfiMoveResult?> moveVault(String id) async =>
       const FfiMoveResult(path: '/sdcard/Pyxis/Photos', place: 'Device storage', oldLeft: false);
 
+  /// The page size and count [createVault] was asked for last.
+  (int?, int?)? createdPages;
+
   @override
   Future<void> createVault({
     required String password,
@@ -758,6 +772,7 @@ class FakePyxisBackend implements PyxisBackend {
       );
     }
     this.password = password;
+    createdPages = (pageSize, pageCount);
     if (pendingKeyfile != null) {
       requiresKeyfile = true;
       activeKeyfile = pendingKeyfile;
@@ -956,8 +971,12 @@ class FakePyxisBackend implements PyxisBackend {
     ),
   );
 
+  /// [listEntries] is not done before this is.
+  Future<void>? listAnswer;
+
   @override
   Future<FfiEntryList> listEntries() async {
+    await listAnswer;
     final tagCounts = <String, int>{};
     for (final e in entries) {
       for (final t in e.tags) {
@@ -1529,6 +1548,12 @@ class FakePyxisBackend implements PyxisBackend {
   int fakePdfPageCount = 2;
   List<FfiPdfSearchHit> fakePdfSearchHits = const [];
   final List<String?> closedPdfTokens = [];
+
+  /// Opening a PDF takes until this completes.
+  Completer<void>? fakePdfOpening;
+
+  /// What rendering a page of a PDF fails with.
+  FfiError? fakePdfRenderError;
   int pdfRenderCount = 0;
 
   @override
@@ -1829,6 +1854,7 @@ class FakePyxisBackend implements PyxisBackend {
     required String entryId,
     String? password,
   }) async {
+    await fakePdfOpening?.future;
     if (fakePdfPassword != null) {
       if (password == null || password.isEmpty) {
         return const FfiPdfOpenResult(
@@ -1867,6 +1893,8 @@ class FakePyxisBackend implements PyxisBackend {
     required int targetWidthPx,
   }) async {
     pdfRenderCount++;
+    final error = fakePdfRenderError;
+    if (error != null) throw error;
     final png = Uint8List.fromList(const [
       0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
       0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
@@ -1907,11 +1935,15 @@ class FakePyxisBackend implements PyxisBackend {
     return fakeTextFiles[entryId] ?? '';
   }
 
+  /// Saving a note never ends (a stick that does not answer).
+  bool textWritesHang = false;
+
   @override
   Future<FfiEntryInfo> saveTextFile({
     required String entryId,
     required String content,
   }) async {
+    if (textWritesHang) await Completer<void>().future;
     if (!unlocked) {
       throw const FfiError(
         code: 'vault-locked',
@@ -1948,6 +1980,7 @@ class FakePyxisBackend implements PyxisBackend {
     required String fileName,
     required String content,
   }) async {
+    if (textWritesHang) await Completer<void>().future;
     if (!unlocked) {
       throw const FfiError(
         code: 'vault-locked',
@@ -2073,8 +2106,16 @@ class FakePyxisBackend implements PyxisBackend {
     );
   }
 
+  /// How often the whole vault was searched for duplicates.
+  int duplicateScans = 0;
+
+  /// [findDuplicates] is not done before this is, and fails with it.
+  Future<void>? duplicatesAnswer;
+
   @override
   Future<DuplicateScanResult> findDuplicates() async {
+    duplicateScans++;
+    await duplicatesAnswer;
     if (!unlocked) {
       throw const FfiError(
         code: 'vault-locked',

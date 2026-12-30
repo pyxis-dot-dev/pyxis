@@ -798,6 +798,42 @@ class PyxisAppController extends ChangeNotifier {
   Future<void> _lockAfterInactivity() =>
       _lockEverything('Auto-locked after inactivity.');
 
+  /// Counts the locks, for what was asked of the vault before one.
+  int _locks = 0;
+
+  final Set<Future<bool> Function()> _unsavedWork = {};
+  String? _unsavedNotice;
+  Future<void>? _pausing;
+
+  /// The longest that Lock waits for an open note to be kept.
+  static const Duration kKeepUnsavedLimit = Duration(seconds: 3);
+
+  /// [keep] is called before the vault locks. It saves what an editor has not
+  /// saved yet, and says whether there was anything. Returns how to stop that.
+  VoidCallback keepBeforeLock(Future<bool> Function() keep) {
+    _unsavedWork.add(keep);
+    return () => _unsavedWork.remove(keep);
+  }
+
+  /// Locking goes on whatever happens here, and does not wait long for it.
+  Future<void> _keepUnsavedWork() async {
+    if (screen != AppScreen.vault || _unsavedWork.isEmpty) return;
+    try {
+      final kept = await Future.wait([
+        for (final keep in _unsavedWork.toList()) keep(),
+      ]).timeout(kKeepUnsavedLimit);
+      if (kept.contains(true)) {
+        _unsavedNotice =
+            'The unsaved changes to your note are in a new file next to it.';
+      }
+    } catch (_) {
+      _unsavedNotice = 'The unsaved changes to your note could not be kept.';
+    }
+  }
+
+  @visibleForTesting
+  Future<void> keepUnsavedWorkForTest() => _keepUnsavedWork();
+
   /// The open vault, and the list.
   Future<void> _lockEverything(String reason) async {
     if (screen == AppScreen.vault) await lockVault(reason: reason);
@@ -1606,7 +1642,7 @@ class PyxisAppController extends ChangeNotifier {
   Future<void> panic() async {
     if (!kPyxisOs) return;
     try {
-      await lockVault();
+      await lockVault(keepUnsaved: false);
     } finally {
       await panicLock();
     }
@@ -1847,9 +1883,15 @@ class PyxisAppController extends ChangeNotifier {
       autoLockMinutes: settings.autoLockMinutes,
       playbackKeepsUnlocked: settings.playbackKeepsUnlocked,
     );
-    vaultInfo = await backend.vaultInfo();
-    entryList = await backend.listEntries();
-    sharedWaitingCount = await backend.sharedWaiting();
+    final locks = _locks;
+    final info = await backend.vaultInfo();
+    final entries = await backend.listEntries();
+    final waiting = await backend.sharedWaiting();
+    // Locked again already, for example because the app was left.
+    if (locks != _locks) return;
+    vaultInfo = info;
+    entryList = entries;
+    sharedWaitingCount = waiting;
     mediaCache.maxThumbLoads = vaultInfo!.remote ? _remoteThumbLoads : null;
     screen = AppScreen.vault;
     autoLock.setUnlocked(true);
@@ -1861,9 +1903,14 @@ class PyxisAppController extends ChangeNotifier {
 
   Future<void> refreshVault() async {
     if (screen != AppScreen.vault) return;
+    final locks = _locks;
     try {
-      vaultInfo = await backend.vaultInfo();
-      entryList = await backend.listEntries();
+      final info = await backend.vaultInfo();
+      final entries = await backend.listEntries();
+      // The names of a locked vault must not come back.
+      if (locks != _locks) return;
+      vaultInfo = info;
+      entryList = entries;
       notifyListeners();
     } catch (e) {
       final err = PyxisUiError.from(e);
@@ -1876,8 +1923,14 @@ class PyxisAppController extends ChangeNotifier {
     }
   }
 
-  Future<void> lockVault({String? reason, bool requirePassword = false}) async {
+  /// [keepUnsaved] is false when not even a moment may be lost.
+  Future<void> lockVault({
+    String? reason,
+    bool requirePassword = false,
+    bool keepUnsaved = true,
+  }) async {
     autoLock.setUnlocked(false);
+    if (keepUnsaved) await _keepUnsavedWork();
     backend.interruptRemote();
     unawaited(secureClipboard.clearNow());
     await audio.stopOnLock();
@@ -1896,6 +1949,7 @@ class PyxisAppController extends ChangeNotifier {
   }
 
   Future<void> _handleLockedLocally({String? reason}) async {
+    _locks++;
     autoLock.setUnlocked(false);
     if (kPyxisOs) {
       // LAW-03.4: every lock path ends the write exposure.
@@ -1922,8 +1976,10 @@ class PyxisAppController extends ChangeNotifier {
     settings = backend.getSettings();
     _syncThemeFromSettings();
     screen = AppScreen.start;
-    if (reason != null) {
-      statusBanner = reason;
+    final notice = [?reason, ?_unsavedNotice].join(' ');
+    _unsavedNotice = null;
+    if (notice.isNotEmpty) {
+      statusBanner = notice;
     }
     unawaited(refreshVaults());
     notifyListeners();
@@ -1951,7 +2007,10 @@ class PyxisAppController extends ChangeNotifier {
     backend.cancelOperation();
   }
 
-  Future<void> onAppPaused() async {
+  Future<void> onAppPaused() => _pausing = _pause();
+
+  Future<void> _pause() async {
+    if (platformInfo.alwaysLockInBackground) await _keepUnsavedWork();
     backend.interruptRemote();
     await backend.onAppPaused();
     // The list may be locked now. It must not be there still when the user
@@ -1960,6 +2019,8 @@ class PyxisAppController extends ChangeNotifier {
   }
 
   Future<void> onAppResumed() async {
+    // Whoever called [onAppPaused] gets its errors.
+    await _pausing?.then((_) {}, onError: (_) {});
     final waiting = await backend.onAppResumed();
     if (waiting != sharedWaitingCount) {
       sharedWaitingCount = waiting;

@@ -660,6 +660,13 @@ struct RemoteCredArgs<'a> {
     keep: &'a [String],
 }
 
+impl Drop for RemoteCredArgs<'_> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.secret.zeroize();
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct RemoteCredReply {
     #[serde(default)]

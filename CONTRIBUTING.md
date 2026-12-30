@@ -48,7 +48,7 @@ PYXIS_LAWS_CASES=1000 cargo test -p pyxis-service --lib laws::
 The workflows live in `.github/workflows/`:
 
 - **`ci.yml`** runs on every push to `main` (full suite) and every pull request (except docs-only
-  changes; PRs path-filter to the jobs affected by the changed files):
+  changes, but `docs/FORMAT.md` is checked against the code and counts as code; PRs path-filter to the jobs affected by the changed files):
   - **Rust workspace** on **Ubuntu and Windows**: `cargo fmt` (Linux), `cargo clippy
     --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. On Ubuntu also
     `scripts/check-network-code.py`: only the Android TV app may contain network code (Vault Law 19).
@@ -88,7 +88,9 @@ The workflows live in `.github/workflows/`:
   other changes that could stop an app from starting on Android.
 - **`release.yml`** runs when a `vX.Y.Z` tag is pushed: it builds the Linux AppImage, Windows zip,
   and the signed APKs for phones and TVs and puts them, with `SHA256SUMS.txt`, on a **draft** GitHub Release
-  ([Publishing a release](#publishing-a-release), below).
+  ([Publishing a release](#publishing-a-release), below). The APKs are built without the signing key.
+  A second job signs them: it builds nothing, installs nothing and uses no cache, so the code of others
+  that a build runs never sees the key.
 
 Actions are pinned to commit hashes (Dependabot proposes updates), and workflows receive a read-only
 token (`ci.yml`, `release-build.yml`, `pyxisos-gate.yml` and `android-emulator.yml` use no secrets;
@@ -168,8 +170,8 @@ To redo a failed or wrong release before publishing, delete the draft and the ta
 
 ## Rules
 
-- **Code style & `unsafe`:** `pyxis-core`, `pyxis-cli`, and `pyxis-service` strictly forbid `unsafe`
-  via workspace lints (`unsafe_code = "forbid"`). Only `pyxis-mlock` (tiny OS `mlock`/`VirtualLock`
+- **Code style & `unsafe`:** all crates strictly forbid `unsafe` via workspace lints
+  (`unsafe_code = "forbid"`), except two: only `pyxis-mlock` (tiny OS `mlock`/`VirtualLock`
   helper) and the narrow `pyxis-ffi` crate (`flutter_rust_bridge`, `libmpv` `mpv_stream_cb_add_ro`
   C-ABI callbacks, and Android JNI) permit `unsafe`, and every `unsafe` block must carry a
   `// SAFETY:` comment. Comments explain *why*; crypto changes always include tamper tests for both

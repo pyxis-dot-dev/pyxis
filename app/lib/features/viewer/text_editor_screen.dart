@@ -97,6 +97,19 @@ String textFileBadge(String fileName) {
   return ext.length <= 5 ? ext : ext.substring(0, 5);
 }
 
+/// Where the unsaved changes to the note at [path] are kept: a name next to it
+/// that is not in [taken].
+String draftPathFor(String path, Set<String> taken) {
+  final slash = path.lastIndexOf('/');
+  final dot = path.lastIndexOf('.');
+  final split = dot > slash + 1 ? dot : path.length;
+  final (stem, ext) = (path.substring(0, split), path.substring(split));
+  for (var n = 1; ; n++) {
+    final draft = '$stem (unsaved changes${n == 1 ? '' : ' $n'})$ext';
+    if (!taken.contains(draft)) return draft;
+  }
+}
+
 enum _EditorMode { edit, split, preview }
 
 /// [TextEditingController] subclass that paints all Find & Replace match ranges
@@ -182,7 +195,8 @@ class _FindHighlightTextController extends TextEditingController {
 ///
 /// Security invariants:
 /// * Plaintext lives strictly in memory while the vault is unlocked and is
-///   wiped immediately on vault Lock or screen disposal.
+///   wiped immediately on vault Lock or screen disposal. Unsaved changes are
+///   first kept in the vault, in a file next to the note.
 /// * Saves atomically back into `vault.pxc` via `PyxisBackend.saveTextFile`
 ///   with zero temporary plaintext files.
 class TextEditorScreen extends StatefulWidget {
@@ -262,6 +276,11 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
   DateTime _lastActivityPing = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _savedToastTimer;
   Timer? _debounceTimer;
+  late final VoidCallback _stopKeeping;
+  Future<bool>? _saveRunning;
+
+  /// The file with the changes that were not saved when the app was left.
+  FfiEntryInfo? _draft;
 
   bool get _readOnly => widget.app.vaultInfo?.readOnly ?? false;
   bool get _isMarkdown => isMarkdownFileName(_entry.name);
@@ -273,6 +292,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     _entry = widget.entry;
     _monospace = !_isMarkdown && !_entry.name.toLowerCase().endsWith('.txt');
     _autoLockWarning = widget.app.autoLock.isWarning;
+    _stopKeeping = widget.app.keepBeforeLock(_keepDraft);
     widget.app.addListener(_onAppStateChanged);
     widget.app.autoLock.addListener(_onAutoLockChanged);
     _textCtrl.addListener(_onTextOrSelectionChanged);
@@ -354,6 +374,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
   void dispose() {
     _savedToastTimer?.cancel();
     _debounceTimer?.cancel();
+    _stopKeeping();
     widget.app.removeListener(_onAppStateChanged);
     widget.app.autoLock.removeListener(_onAutoLockChanged);
     _textCtrl.removeListener(_onTextOrSelectionChanged);
@@ -461,7 +482,45 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     }
   }
 
-  Future<bool> _save() async {
+  /// Called before the vault locks. The note itself stays as it was saved: the
+  /// user did not say that these changes are to replace it.
+  Future<bool> _keepDraft() async {
+    await _saveRunning;
+    if (!mounted || _readOnly || !_isDirty) return false;
+    final backend = widget.app.backend;
+    final text = _textCtrl.text;
+    final draft = _draft;
+    if (draft != null) {
+      _draft = await backend.saveTextFile(entryId: draft.id, content: text);
+    } else {
+      final taken = {
+        ...?widget.app.entryList?.entries.map((e) => e.name),
+        ...?widget.app.entryList?.folders,
+      };
+      final path = draftPathFor(_entry.name, taken);
+      final slash = path.lastIndexOf('/');
+      _draft = await backend.createTextFile(
+        folder: slash < 0 ? '' : path.substring(0, slash),
+        fileName: path.substring(slash + 1),
+        content: text,
+      );
+    }
+    return true;
+  }
+
+  /// The changes are in the note now, or the user does not want them.
+  Future<void> _dropDraft() async {
+    final draft = _draft;
+    if (draft == null) return;
+    _draft = null;
+    await widget.app.backend.fmDelete([FfiItemRef.entry(id: draft.id)]);
+  }
+
+  Future<bool> _save() => _saveRunning ??= _saveNow().whenComplete(() {
+    _saveRunning = null;
+  });
+
+  Future<bool> _saveNow() async {
     if (_readOnly || _saving || _loading || _error != null) return false;
     if (!_isDirty) return true;
 
@@ -472,6 +531,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
         entryId: _entry.id,
         content: snapshot,
       );
+      await _dropDraft();
       if (!mounted) return false;
       _savedText = snapshot;
       _entry = updated;
@@ -537,6 +597,14 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     if (choice == 'save') {
       final ok = await _save();
       if (!ok || !mounted || _popped) return;
+    } else {
+      try {
+        await _dropDraft();
+        unawaited(widget.app.refreshVault());
+      } catch (e) {
+        widget.app.setError(e);
+      }
+      if (!mounted || _popped) return;
     }
     _popped = true;
     Navigator.of(context).pop();
@@ -1115,7 +1183,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Unsaved edits will be lost when the vault locks',
+              'Not saved yet. When the vault locks, your changes are kept in a new note',
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
@@ -1159,6 +1227,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
             children: [
               Expanded(
                 child: TextField(
+                  enableIMEPersonalizedLearning: false,
                   controller: _findCtrl,
                   focusNode: _findFocus,
                   decoration: InputDecoration(
@@ -1265,6 +1334,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
               children: [
                 Expanded(
                   child: TextField(
+                    enableIMEPersonalizedLearning: false,
                     controller: _replaceCtrl,
                     decoration: const InputDecoration(
                       isDense: true,
@@ -1369,6 +1439,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
     );
 
     final field = TextField(
+      enableIMEPersonalizedLearning: false,
       controller: _textCtrl,
       undoController: _undoCtrl,
       scrollController: _wordWrap ? _editorScrollCtrl : null,

@@ -57,6 +57,19 @@ void main() {
       expect(textFileBadge('config.json'), 'JSON');
       expect(textFileBadge('plain'), 'TXT');
     });
+
+    test('draftPathFor names a new file next to the note', () {
+      expect(draftPathFor('Notes/plan.md', {}), 'Notes/plan (unsaved changes).md');
+      expect(draftPathFor('plan', {}), 'plan (unsaved changes)');
+      expect(draftPathFor('a.b/.notes', {}), 'a.b/.notes (unsaved changes)');
+      expect(
+        draftPathFor('x.txt', {
+          'x (unsaved changes).txt',
+          'x (unsaved changes 2).txt',
+        }),
+        'x (unsaved changes 3).txt',
+      );
+    });
   });
 
   group('TextEditorScreen widget tests', () {
@@ -247,6 +260,118 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('ROOT'), findsOneWidget);
       expect(find.textContaining('Alpha beta alpha.'), findsNothing);
+    });
+
+    /// The editor on top of a page, with changes that are not saved.
+    Future<(FakePyxisBackend, PyxisAppController, FfiEntryInfo)> editing(
+      WidgetTester tester,
+    ) async {
+      final (backend, app, entry) = await setupVault();
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildPyxisTheme(),
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: FilledButton(
+                onPressed: () => Navigator.of(ctx).push<void>(
+                  MaterialPageRoute<void>(
+                    builder: (_) => TextEditorScreen(app: app, entry: entry),
+                  ),
+                ),
+                child: const Text('ROOT'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('ROOT'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).first, 'Not saved yet');
+      await tester.pump();
+      return (backend, app, entry);
+    }
+
+    testWidgets('locking keeps unsaved changes in a new file next to the note', (
+      tester,
+    ) async {
+      final (backend, app, entry) = await editing(tester);
+
+      await app.lockVault(reason: 'Auto-locked after inactivity.');
+      await tester.pumpAndSettle();
+
+      final draft = backend.entries.singleWhere((e) => e.id != entry.id);
+      expect(draft.name, 'Notes/journal (unsaved changes).md');
+      expect(backend.fakeTextFiles[draft.id], 'Not saved yet');
+      expect(
+        backend.fakeTextFiles[entry.id],
+        '# Secret Title\n\nAlpha beta alpha.',
+        reason: 'the note stays as it was saved',
+      );
+      expect(app.statusBanner, startsWith('Auto-locked after inactivity.'));
+      expect(app.statusBanner, contains('in a new file next to it'));
+      expect(app.statusBanner, isNot(contains('journal')));
+      expect(backend.unlocked, isFalse);
+      expect(find.textContaining('Not saved yet'), findsNothing);
+    });
+
+    testWidgets('locking goes on when unsaved changes cannot be kept', (
+      tester,
+    ) async {
+      final (backend, app, _) = await editing(tester);
+      backend.textWritesHang = true;
+
+      final locked = app.lockVault();
+      await tester.pump(PyxisAppController.kKeepUnsavedLimit);
+      await locked;
+      await tester.pumpAndSettle();
+
+      expect(backend.unlocked, isFalse);
+      expect(app.statusBanner, contains('could not be kept'));
+      expect(find.text('ROOT'), findsOneWidget);
+    });
+
+    testWidgets('the panic lock does not wait for unsaved changes', (
+      tester,
+    ) async {
+      final (backend, app, _) = await editing(tester);
+
+      await app.lockVault(keepUnsaved: false);
+      await tester.pumpAndSettle();
+
+      expect(backend.unlocked, isFalse);
+      expect(backend.entries, hasLength(1));
+    });
+
+    testWidgets('a note without changes leaves no file behind on lock', (
+      tester,
+    ) async {
+      final (backend, app, _) = await editing(tester);
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 3));
+
+      await app.lockVault();
+      await tester.pumpAndSettle();
+      expect(backend.entries, hasLength(1));
+      expect(app.statusBanner, isNull);
+    });
+
+    testWidgets('the kept file goes away once the note is saved', (tester) async {
+      final (backend, app, entry) = await editing(tester);
+      // The phone app keeps the changes when it is left, too. Here the vault
+      // is still open when the user comes back.
+      await app.keepUnsavedWorkForTest();
+      expect(backend.entries, hasLength(2));
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 3));
+      expect(backend.entries.map((e) => e.id), [entry.id]);
+      expect(backend.fakeTextFiles[entry.id], 'Not saved yet');
     });
 
     testWidgets('VaultShell + Add menu creates a new text note and opens callback', (

@@ -891,6 +891,8 @@ pub struct FfiSettingsView {
     pub auto_lock_minutes: u32,
     pub lock_when_hidden: bool,
     pub playback_keeps_unlocked: bool,
+    /// Bytes per vault on a server, 0 = off. `None` if nobody chose.
+    pub remote_cache_limit: Option<u64>,
     pub remember_last_vault: bool,
     pub last_vault: Option<FfiLastVault>,
     pub wipe_after_import: bool,
@@ -914,6 +916,7 @@ impl From<SettingsView> for FfiSettingsView {
             auto_lock_minutes: v.auto_lock_minutes,
             lock_when_hidden: v.lock_when_hidden,
             playback_keeps_unlocked: v.playback_keeps_unlocked,
+            remote_cache_limit: v.remote_cache_limit,
             remember_last_vault: v.remember_last_vault,
             last_vault: v.last_vault.map(Into::into),
             wipe_after_import: v.wipe_after_import,

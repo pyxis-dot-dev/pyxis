@@ -327,6 +327,9 @@ class _RecoveryKeyUnlockDialogState extends State<_RecoveryKeyUnlockDialog> {
               ),
               const SizedBox(height: 12),
               TextField(
+                enableIMEPersonalizedLearning: false,
+                enableSuggestions: false,
+                autocorrect: false,
                 controller: _recCtrl,
                 autofocus: true,
                 enabled: !_busy,
@@ -342,6 +345,9 @@ class _RecoveryKeyUnlockDialogState extends State<_RecoveryKeyUnlockDialog> {
               ),
               const SizedBox(height: 12),
               TextField(
+                enableIMEPersonalizedLearning: false,
+                enableSuggestions: false,
+                autocorrect: false,
                 controller: _passCtrl,
                 obscureText: _obscure,
                 enabled: !_busy,
@@ -355,6 +361,9 @@ class _RecoveryKeyUnlockDialogState extends State<_RecoveryKeyUnlockDialog> {
               ),
               const SizedBox(height: 10),
               TextField(
+                enableIMEPersonalizedLearning: false,
+                enableSuggestions: false,
+                autocorrect: false,
                 controller: _confirmCtrl,
                 obscureText: _obscure,
                 enabled: !_busy,

@@ -9,14 +9,16 @@ use super::{
 use crate::container::grow::check_disk_space;
 use crate::container::stamps::{Dot, now};
 use crate::container::{
-    Container, ContainerError, CrashAt, Disk, KIND_DATA, KIND_THUMB, LogicalIndex, MAX_INDEX_BYTES,
-    NO_MOVES, PACK_INDEX_VERSION, PageLists, PageRef, capacity_pages_at_least, check_lock,
-    encode_index_body, encode_index_head, fresh_id, index_room, pages_for_bytes, stamps,
+    Container, ContainerError, CrashAt, Disk, IndexSize, KIND_DATA, KIND_THUMB, LogicalIndex,
+    MAX_INDEX_BYTES, NO_MOVES, PACK_INDEX_VERSION, PageLists, PageRef, capacity_pages_at_least,
+    check_lock, encode_index_body, encode_index_head, fresh_id, index_room, pages_for_bytes,
+    stamps,
 };
 use crate::store::{self, StoreError, VaultLock};
 use crate::vault::Layout;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
+use zeroize::Zeroizing;
 
 /// Sizes of the whole vault are counted in these many pages.
 pub(super) const UNIT: u32 = MIN_PACK_PAGES;
@@ -49,7 +51,7 @@ pub(super) struct Plan {
     /// Those of `table` that have to be written: (id, pages).
     new_padding: Vec<(PackId, u32)>,
     surplus: Vec<PackId>,
-    index: Vec<u8>,
+    index: Zeroizing<Vec<u8>>,
     pub(super) room: Room,
 }
 
@@ -374,8 +376,10 @@ impl Container {
 
         let mut numbers = table.numbers();
         numbers.insert(first_pack, table.list.len() as u32);
-        let mut index = encode_index_head(&self.params, PACK_INDEX_VERSION, generation);
-        let mut body = Vec::new();
+        let head = encode_index_head(&self.params, PACK_INDEX_VERSION, generation);
+        // All of it at once: a vector that grows leaves copies behind that are
+        // not wiped.
+        let mut body = Zeroizing::new(Vec::with_capacity(IndexSize::of(next)?.bytes()));
         encode_index_body(next, PageLists::Extents(&numbers), &mut body)?;
         let room = index_room(self.params.page_size) as u32;
 
@@ -403,7 +407,7 @@ impl Container {
             let fitted = fit_padding(&padding, padded, used, MAX_UNITS_TO_FILL, is_larger);
             n_padding = n_padding.max(fitted.kept.len() + n_dropped(&fitted) + fitted.new);
             let rows = listed + sizes.len() + n_padding;
-            let len = index.len() + TABLE_FIXED_LEN + rows * ROW_LEN + body.len();
+            let len = head.len() + TABLE_FIXED_LEN + rows * ROW_LEN + body.len();
             if len > MAX_INDEX_BYTES {
                 return Err(super::super::DIRECTORY_TOO_LARGE);
             }
@@ -450,6 +454,9 @@ impl Container {
                 state: PackState::Padding,
             }));
         table.padded = padded;
+        let len = head.len() + TABLE_FIXED_LEN + table.list.len() * ROW_LEN + body.len();
+        let mut index = Zeroizing::new(Vec::with_capacity(len));
+        index.extend_from_slice(&head);
         table.encode(&mut index);
         index.extend_from_slice(&body);
         if pages_for_bytes(room, index.len() as u64)? != index_pages {

@@ -12,7 +12,7 @@
   - `cargo build -p pyxis-ffi`
   - `cd app && flutter analyze`
   - `cd app && PYXIS_FFI_LIB=../target/debug/libpyxis_ffi.so flutter test`
-- [ ] No `unsafe` code added outside the narrow `pyxis-ffi` C-ABI/JNI boundary (and any `unsafe` in `pyxis-ffi` has a `// SAFETY:` comment and unit tests).
+- [ ] No `unsafe` code added outside `pyxis-mlock` and the narrow `pyxis-ffi` C-ABI/JNI boundary (and any `unsafe` there has a `// SAFETY:` comment and unit tests).
 - [ ] No real passwords, keys, or personal files included in code or tests.
 - [ ] If this adds a feature, platform, build flavor or Cargo feature, it has all three (delete if not):
   - a CI job that compiles and tests it on every PR: <!-- which -->

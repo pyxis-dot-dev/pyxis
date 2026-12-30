@@ -1,6 +1,6 @@
 # Pyxis threat model
 
-**Summary.** Pyxis is meant to keep your photos and videos private if someone gets a copy of
+**Summary.** Pyxis is meant to keep your files private if someone gets a copy of
 the vault folder (a stolen laptop or USB drive, a cloud sync account, a backup). Without your password
 they should learn very little and be unable to change files without it being noticed. It does **not**
 protect you from someone who controls your computer while the vault is open, and it can't detect every
@@ -18,8 +18,9 @@ Contents: [1. Assets](#1-assets) · [2. Vault folder at rest](#2-attacker-with-t
 
 ## 1. Assets
 
-* File contents, file names and folder paths stored in a vault.
-* The password and the 32-byte master key derived from it.
+* File contents, file names, folder paths, tags and previews stored in a vault.
+* The password, the optional keyfile and recovery key, and the random 32-byte master key that they
+  unlock.
 * The integrity of what you see: that a file shown under a name is the file you added under that name.
 
 ## 2. Attacker with the vault folder at rest (offline)
@@ -29,12 +30,15 @@ password, and Pyxis is not running on a machine they control.
 
 ### What is protected
 
-* **Contents** of every file: encrypted with XChaCha20-Poly1305 (default) or AES-256-GCM, in 64 KiB
-  authenticated chunks.
-* **Names and folder paths**: stored inside the encrypted data of each entry, and in the encrypted
-  index. File kind (image/video/other) is derived from the name, so it's hidden too.
-* **Integrity of each file**: any modified, truncated, reordered or appended chunk is detected; an
-  entry renamed to another id, copied from another vault, or marked with the wrong algorithm is refused.
+* **Contents and previews** of every file: encrypted with XChaCha20-Poly1305 (default) or AES-256-GCM,
+  in authenticated pages of one size: 1 MiB, 256 KiB in a vault for many small files, 64 KiB in one for
+  a synced folder (256 KiB if it was made for more than 1 TiB).
+* **Names, folder paths and tags**: stored only in the encrypted index. File kind (image/video/other)
+  is derived from the name, so it's hidden too.
+* **Integrity of each file**: each page is bound to its vault, its cipher, its kind, its place and the
+  one time it was written. A page that was changed, cut short, moved, swapped for an older one or taken
+  from another vault is refused. (Putting *all* of a vault back to an older state is not noticed, see
+  [below](#tampering-deletion-and-rollback-honest-limits).)
 * **The header**: the Argon2 settings, salt, algorithm id, key slot table and extensions are
   authenticated (per-slot wrap AAD plus a header MAC keyed from the master key); editing them makes
   unlocking fail.
@@ -151,7 +155,8 @@ copy and gives them the unchanged master key. So `passwd` alone is enough **only
 header copy. That old copies of a vault open with their old password is expected; what matters is
 that the key inside them still fits the vault.
 
-**`rekey`** (`pyxis rekey`, or Settings → Security in the app) gives the vault a new random master key and re-encrypts every page of the container and the index
+**`rekey`** (`pyxis rekey`, or **Settings & Security → Replace vault master key (Rekey)** in the app)
+gives the vault a new random master key and re-encrypts every page of the container and the index
 under it (same password; design and crash safety in [FORMAT.md](FORMAT.md) §6.3). After a rekey, an
 old header + old password unwraps only the OLD master key, which opens none of the pages now in the
 vault, nor anything added later. What it honestly can't do:
@@ -298,7 +303,7 @@ it can, but cannot guarantee it:
   unlocking and the zeroed page is handed straight back to the OS, never to an allocator free-list.
   Derived page/chunk keys and AES/GHASH key schedules live in `Zeroizing` buffers and are wiped on
   drop too. **Settings & Security → About Pyxis** shows whether OS memory locking succeeded for the
-  current session. **Honest limits:** OS per-process limits (`RLIMIT_MEMLOCK` on Linux/macOS,
+  current session. **Honest limits:** OS per-process limits (`RLIMIT_MEMLOCK` on Linux,
   working-set quota on Windows) may cause locking to fall back gracefully to unlocked `Zeroizing`
   RAM; `mlock`/`VirtualLock` does **not** protect against OS hibernation images, crash dumps,
   root/debugger memory inspection, or unlocked file/media buffers in Rust/Dart/GPU RAM. Use
@@ -340,8 +345,8 @@ it can, but cannot guarantee it:
   drops its buffer immediately after the copy; Dart memory is the same limit as the bullet above).
   `MediaBytes` (media replies) prints only its length and MIME type through a hand-written
   `Debug`.
-* **Auto-clearing clipboard (30 s):** copying a Recovery Key or using the Text/Markdown editor's
-  **Copy (auto-clears in 30s)** action schedules a 30-second countdown (`SecureClipboardController`)
+* **Auto-clearing clipboard (30 s):** copying a Recovery Key, a vault's path, or using the
+  Text/Markdown editor's **Copy (auto-clears in 30s)** action schedules a 30-second countdown (`SecureClipboardController`)
   and immediately clears the clipboard on vault Lock (only if the clipboard still holds the exact
   text Pyxis copied, so unrelated copies are never overwritten). **Honest limit:** OS clipboard
   history managers (such as Windows Clipboard History, KDE Klipper, or Android clipboard history) or
@@ -398,18 +403,22 @@ it can, but cannot guarantee it:
   in memory and never opens a socket. On desktop only, optional `ffmpeg` video thumbnail generation
   (and the fallback if `mpv_stream_cb_add_ro` fails) uses a short-lived `127.0.0.1` loopback server
   (`crates/pyxis-service/src/loopback.rs`) so `ffmpeg` can HTTP-Range-seek non-faststart MP4s
-  without writing a plaintext temp file to disk. Mitigations: bound to `127.0.0.1` only, random
+  without writing a plaintext temp file to disk. The address with its token is on `ffmpeg`'s command
+  line, which other users of the computer can read. So on Linux, connections of another user are
+  closed (from `/proc/net/tcp`; if that can't be read, and on Windows, only the token protects).
+  Programs of the same user are not kept out. Other mitigations: bound to `127.0.0.1` only, random
   port, stopped on Lock/vault switch/exit, 256-bit per-unlock random token compared in constant
   time, 180-second single-video grant, strict `Host` check, unconditional `Origin` rejection (`403
   Forbidden`, zero CORS headers), `GET`/`HEAD` only (`405 Method Not Allowed` for `OPTIONS` and
-  other methods), connection/header/timeout caps, and immediate `401` cutoff on Lock. Never started
-  on Android.
+  other methods), connection/header/timeout caps, `401` after Lock, and an answer that is being sent
+  stops when the vault locks or the grant ends. Never started on Android.
 * **Auto-lock & lock route cleanup** (app): after 15 minutes without mouse, keyboard or touch input
-  (choose off/1/5/15/30 in Settings), with a 30-second warning (`IdleController` in Flutter). It does
+  (choose off/1/5/15/30 in Settings), with a 30-second warning (`AutoLockController` in Flutter). It does
   everything Lock does, including stopping a video or slideshow and popping all pushed Flutter
   routes/dialogs (`NavigatorState.popUntil((r) => r.isFirst)`) so viewers, settings, and open
   dialogs cannot remain visible over the lock screen. A playing video or slideshow does **not** keep
-  the vault open unless you turn that on; imports and rekeys do (they'd otherwise be cut off).
+  the vault open unless you turn that on (on a TV it does unless you turn it off, see
+  [Android TV](#android-tv-a-vault-on-a-server)); imports and rekeys do (they'd otherwise be cut off).
   Archive and disc-image extractions hold the lock off without counting as activity: if the idle
   time runs out while one runs, the extraction finishes and the vault then locks at once (input in
   the meantime does not cancel that), so a password is needed again. "Lock
@@ -427,8 +436,10 @@ it can, but cannot guarantee it:
   rekey do); if the session ends anyway (quitting), the original is untouched.
 * **Passwords typed into the app** go to Rust over FFI and the text controllers are cleared right
   after (also when a dialog is cancelled). Dart can't wipe its own immutable `String` copies; Rust
-  wipes its copies (`Zeroizing`). The password strength meter runs locally and sends or stores
-  nothing.
+  wipes its copies (`Zeroizing`).
+* **On-screen keyboards** are asked not to learn from what is typed, in every text field, and not to
+  suggest or correct anything in password and recovery key fields. It is a request: a keyboard app
+  sees every key, and a bad one can ignore it.
 * **Damaged or hostile files** are parsed defensively: lengths are checked, images are size- and
   dimension-capped before decoding, SVG and other active formats are not rendered, and decrypted names
   are shown as text only.
@@ -495,15 +506,21 @@ it can, but cannot guarantee it:
   zero C/C++ PDFium/JBIG2/JPEG2000 parsers). Raw decrypted PDF bytes never touch disk and never
   cross FFI into Dart: they live exclusively in a `Zeroizing<Vec<u8>>` inside the active unlocked
   `Session` (at most one open PDF at a time) and are dropped and zeroized immediately on viewer
-  close, opening another PDF, or Lock. Because rendering is strictly read-only CPU rasterization,
-  embedded JavaScript (`/JS`, `/OpenAction`, `/AA`), XFA dynamic forms, external links (`/URI`,
+  close, opening another PDF, or Lock. A PDF that is still being decrypted counts as well: opening
+  another one waits until it is gone, and viewer close or Lock stops it after at most 16 MiB. A PDF
+  over 64 MiB is also closed before a page or search if less than 128 MiB of RAM is free. Because
+  rendering is strictly read-only CPU rasterization, embedded JavaScript (`/JS`, `/OpenAction`, `/AA`), XFA dynamic forms, external links (`/URI`,
   `/Launch`, `/GoToR`, `/SubmitForm`, Windows UNC/SMB paths), and network fetches are completely
-  inert. Untrusted PDFs are bounded by `%PDF-` header verification, size caps (512 MiB desktop /
-  64 MiB Android, plus a `2× size + 128 MiB` available-RAM check when `/proc/meminfo` is present,
-  and 100 MiB desktop / 64 MiB Android for background cover thumbnails), page count cap (5,000),
-  per-page rasterization caps (4,096 px max edge and
+  inert. Untrusted PDFs are bounded by `%PDF-` header verification, size caps (512 MiB on
+  desktops and Android phones / 64 MiB on Android TV, plus a `2× size + 128 MiB` available-RAM check
+  when `/proc/meminfo` is present, and 100 MiB desktop / 64 MiB Android for background cover
+  thumbnails), page count cap (5,000), a cap on what one stream may unpack to (256 MiB on computers,
+  128 MiB on Android, 64 MiB on 32-bit devices) and on the pixels of a picture (144, 72 and 36
+  million), per-page rasterization caps (4,096 px max edge and
   12M px max area), per-page text search extraction cap (256 KiB), and `catch_unwind` panic
-  isolation. Password-protected PDFs (RC4, AES-128, AES-256 R5/R6) are decrypted strictly in
+  isolation. `hayro-syntax` has no limits on unpacking of its own, so Pyxis builds a patched copy
+  (`third_party/hayro-syntax/PYXIS.md`). Covers of PDFs and large pictures are made one at a time.
+  Password-protected PDFs (RC4, AES-128, AES-256 R5/R6) are decrypted strictly in
   memory with passwords wrapped in `Zeroizing<String>` in Rust and cleared from Dart controllers
   on submit, cancel, and dispose. Flutter caches at most 8 rendered page bitmaps (24 MiB) in a
   RAM LRU that zero-fills buffers on eviction, close, and Lock, and never writes PDF text to the
@@ -553,17 +570,25 @@ it can, but cannot guarantee it:
   fetches and **zero** external URL launches, and saved atomically in place via
   `Container::replace_content` (preserving entry id and tags, writing zero temp files). Full-text
   note search (`search_text_files`) streams candidate text entries in Rust RAM, returns bounded
-  line snippets, builds zero on-disk index, and aborts immediately on Lock. Dart `TextEditingController`
-  state is cleared on close and Lock (subject to Dart GC immutable `String` limits).
+  line snippets, builds zero on-disk index, and stops when another search comes, when it is closed and
+  on Lock. The notes it read stay in a bounded `Zeroizing` cache in RAM for the next search, until
+  something in the vault changes or it locks. Dart `TextEditingController`
+  state is cleared on close and Lock (subject to Dart GC immutable `String` limits). Unsaved changes
+  are kept **in the vault** when it locks: as a new file next to the note, never over it. Lock waits
+  for that for at most 3 seconds, and the panic lock of pyxisOS not at all. The message afterwards
+  does not name the note.
 * **Pure-Rust EXIF/GPS metadata scrubber (`crates/pyxis-service/src/exif.rs`)**: `#![forbid(unsafe_code)]`,
-  bounded by the 100 MiB inline image cap. Strips EXIF, GPS, XMP, IPTC, comments, and embedded EXIF
-  thumbnails strictly in RAM (losslessly for upright JPEG, PNG, and WebP while keeping ICC color
-  profiles; orientation-preserving decode/re-encode for EXIF-rotated JPEGs so pixels stay upright)
+  bounded by the 100 MiB inline image cap. It keeps only what is needed to show the picture and its
+  ICC color profile. Everything else goes: EXIF, GPS, XMP, IPTC, comments, thumbnails, data of the
+  camera maker, blocks it does not know, and whatever comes after the end of the picture (second
+  pictures such as an HDR gain map, the video of a motion photo). A file whose structure it does not
+  understand is refused, not called clean. It works strictly in RAM (losslessly for upright JPEG, PNG,
+  and WebP; orientation-preserving decode/re-encode for EXIF-rotated JPEGs so pixels stay upright)
   and commits atomically in place via `Container::replace_content`.
 * **Encrypted duplicate finder (`crates/pyxis-service/src/contain.rs`)**: pre-filters entries by
   byte length (skipping unique sizes and 0-byte entries) and hashes candidate payloads page-by-page
   in O(1) RAM using `HMAC-SHA256` keyed with a fresh random 32-byte per-scan key (`Zeroizing`,
-  wiped on return — never persisted, never crosses FFI). Interrupts immediately if the vault locks.
+  wiped on return — never persisted, never crosses FFI). Stops on Cancel and when the vault locks.
 
 ### Deleting originals after import (best-effort wipe)
 
@@ -636,15 +661,19 @@ Code: `crates/pyxis-core/src/wipe.rs`, `crates/pyxis-service/src/importer.rs`.
 
 ### Metadata the app stores
 
-The desktop app keeps one small settings file, `settings.json`, in the app's config folder
-(Linux: `~/.config/dev.pyxis.app/`, macOS: `~/Library/Application Support/dev.pyxis.app/`, Windows:
-`%APPDATA%\dev.pyxis.app\`; Settings & Security → About Pyxis shows the exact path). Mode `0600` on
+The app keeps one small settings file, `settings.json`, in its config folder
+(Linux: `~/.config/dev.pyxis.app/`, Windows: `%APPDATA%\dev.pyxis.app\`, Android: the app's private
+storage; Settings & Security → About Pyxis shows the exact path). Mode `0600` on
 Unix, written atomically. It holds only:
 
-* the auto-lock choices (minutes, lock-when-hidden, whether playback counts as activity);
+* the auto-lock choices (minutes, lock-when-hidden, whether playback counts as activity; on a TV
+  `lockWhilePlaying` for the last one);
+* on a TV, how much of each vault on a server may stay there encrypted (`remoteCacheLimit`);
 * whether "Delete originals after import" is on (`wipeAfterImport` on desktop, `deleteAfterImport`
   on Android; both off by default);
 * the container growth preference (`containerGrow`: ask or auto);
+* the appearance: dark, light or like the system, the palettes, the accent color, density, text size and
+  reduced motion;
 * whether to remember vaults, and, if so, the start screen's **list of vaults**: the paths of those you
   opened, created or added (`knownVaults`, at most 32), the last one (`lastVault`), which are pinned
   (`pinnedVaults`) and the names you gave them (`vaultLabels`). Never a password, a key, a file name or
@@ -655,16 +684,19 @@ The list tells anyone who can read your user account's files which vaults you ha
 what you call them (they could also find them by their `vault.pxh` files). Take a vault off it, clear
 it, or turn "Remember the vaults you open" off to remove it, or give it a password (next section). A
 missing, unreadable, oversized or newer-version file is ignored and defaults are used.
-View state (open folder, search text, selection, sort order, active surface/accent theme) lives in
-Flutter memory only and is cleared on Lock (theme choice stays in memory only and is not written to
-`settings.json`). The **Diagnostics log** (Settings & Security → About Pyxis → Open Diagnostics log)
+View state (open folder, search text, selection, sort order) lives in Flutter memory only and is
+cleared on Lock. The **Diagnostics log** (Settings & Security → About Pyxis → Open Diagnostics log)
 is an in-memory main-thread lag and lifecycle probe (`crates/pyxis-service/src/watchdog.rs`); it is
 never persisted to disk and never holds vault file names, paths, tags, or passwords
-([USER_GUIDE.md](USER_GUIDE.md)).
+([USER_GUIDE.md](USER_GUIDE.md#pyxis-feels-slow)).
+
+What else Android and Android TV keep outside a vault (quick unlock files, what was downloaded from a
+server, saved servers) is in the parts on [quick unlock](#quick-unlock-with-biometrics-android-off-by-default),
+[Android](#android-experimental) and [Android TV](#android-tv-a-vault-on-a-server).
 
 ### A password for the list of vaults (off by default)
 
-Settings → Auto-lock & Privacy can give the list a password of its own. The list then is not in
+**Settings & Security → Auto-lock & Privacy** can give the list a password of its own. The list then is not in
 `settings.json` but in `vaults.pxsf` next to it, a password-protected file as `pyxis encrypt` makes
 them ([FORMAT.md](FORMAT.md) §7, Argon2id "Balanced"), filled up to a multiple of 16 KiB. Until the
 password is typed, Pyxis shows no name, no place and no number of vaults, and what is opened meanwhile
@@ -740,7 +772,7 @@ the password and Argon2:
 
 ### Android (experimental)
 
-The Android build (docs/ANDROID.md) keeps the same vault format and
+The Android build ([ANDROID.md](ANDROID.md)) keeps the same vault format and
 cryptography; what changes is where things live and what the phone may do
 with the window. Rust enforces each rule (`crates/pyxis-service/src/platform.rs`);
 the Flutter UI only hides the controls. Android Keystore and SAF file descriptors are bridged
@@ -897,14 +929,19 @@ way there.
 
 **What stays on the TV,** in the app's private storage and not in backups:
 
-* the vault's header and roots, and up to 1 GiB of the packs that were read, encrypted as they
-  came. This can be turned off and deleted, as on the phone. If a server's entry is changed to another
-  folder or server, what was downloaded of the vault before is deleted;
+* for each vault its header and roots, and up to 1 GiB of the packs that were read, encrypted as they
+  came. **Settings** can delete the packs of all vaults at any time, and set a smaller limit or none,
+  which deletes what is over it at once. Removing the server from the TV deletes all of it. So does
+  changing its entry to another folder or server;
 * for each server its address, your user name there, the path and the fingerprint of its key. They
   are **not encrypted**, but are never logged;
 * the server login, if you chose to save it, encrypted with a key in the Android Keystore. A TV has
   no fingerprint reader, so nothing asks before that key is used: someone who controls the TV can
   use it. **Ask every time** keeps the login in memory only, until the vault is locked.
+
+**While something plays, a TV does not lock by itself.** Nobody presses a key during a film, so there
+the idle time counts only when nothing plays. A slideshow in a loop therefore keeps the vault open
+until someone locks it, leaves the app or turns the TV off. **Settings → Lock anyway** changes that.
 
 A TV is also in a room with other people. Passwords are masked, but someone can watch which keys
 you choose on the screen's keyboard.

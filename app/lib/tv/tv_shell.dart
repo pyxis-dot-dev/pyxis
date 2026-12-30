@@ -149,12 +149,6 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
     final ok = active?.isUsb == true
         ? await widget.app.unlockReadonlyWithPassword(passphrase)
         : await widget.app.unlockWithPassword(passphrase);
-    if (ok && remote != null) {
-      final details = await widget.app.backend.remoteDetails();
-      if (details != null) {
-        _sources.setCachedCiphertextBytes(details.cachedBytes.toInt());
-      }
-    }
     return ok;
   }
 
@@ -206,6 +200,7 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
   }
 
   void _openSettings() {
+    unawaited(_sources.refreshCachedBytes());
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (routeContext) => TvSettingsScreen(
@@ -224,6 +219,7 @@ class _TvPyxisShellState extends State<TvPyxisShell> {
         .toList();
     final playlist = videos.isNotEmpty ? videos : [entry];
     final idx = playlist.indexWhere((e) => e.id == entry.id);
+    unawaited(widget.app.audio.pause());
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => TvVideoPlayerScreen(

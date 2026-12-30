@@ -24,10 +24,11 @@ and invariant tests (`app/test/`). Real-device QA across multiple phones is stil
   - Android Keystore and SAF file descriptors cross directly over Rust ↔ Kotlin JNI
     (`crates/pyxis-ffi/src/android_jni.rs`) and never enter the Dart VM heap.
 - **Accessibility & theme:**
-  - Selectable high-contrast dark Material 3 themes (**Midnight Slate** & **AMOLED Pure Black**
-    `#000000` canvas / `#0A0A0C` panels) plus 4 WCAG AAA accent presets (Blue, Emerald, Violet,
-    Amber) via `PyxisPalette` `ThemeExtension` (`app/lib/core/theme.dart`), verified by automated
-    contrast and palette-enforcement tests in `app/test/security_and_invariants_test.dart`.
+  - Material 3 color schemes: four dark ones (**Midnight Slate**, **AMOLED Pure Black** with a `#000000`
+    canvas, **Nord Arctic**, **Graphite**) and two light ones (**Daylight**, **Warm Paper**), with seven
+    accent colors or a custom one, via the `PyxisPalette` `ThemeExtension` (`app/lib/core/theme.dart`),
+    verified by automated contrast and palette-enforcement tests in
+    `app/test/security_and_invariants_test.dart`. Density, text size, and reduced motion can be set too.
   - Semantic labels/tooltips, `SafeArea` / `MediaQuery.paddingOf(context)` insets, system font
     scaling via `MediaQuery.textScalerOf(context)`, 44–48 dp touch targets, and subtle haptics
     (multi-select, pinch column snaps, double-back exit).
@@ -39,7 +40,7 @@ and invariant tests (`app/test/`). Real-device QA across multiple phones is stil
 ```text
 ┌────────────────────────────────────┐
 │ ☰  Vault Name     ＋  ▶  ⓘ  ⚙  🔒 │  Top AppBar (drawer, title, Add, Slideshow, Info, Settings, Lock)
-│ ⌂ › Vacation › 2024   ⌘K 🔍 ⇅ ⊞   │  Compact single-row toolbar (breadcrumbs, palette/search, sort, grid/list)
+│ ⌂ › Vacation › 2024      🔍 ⇅ ⊞   │  Compact single-row toolbar (breadcrumbs, search, sort, grid/list)
 │ [Selection bar when items picked]  │  Rename · Move · Copy · Tag · Compress · Extract · Save/Export · Delete
 │ ┌──────┐ ┌──────┐ ┌──────┐        │
 │ │      │ │      │ │      │  Grid  │  Lazy GridView.builder (pinch to adjust 1..5 cols) or ListView.separated
@@ -54,7 +55,7 @@ and invariant tests (`app/test/`). Real-device QA across multiple phones is stil
   - **`+` (Add to vault)** popup menu: **Add files…**, **Add folder…**, **New text note…**, **New
     folder…**.
   - **Slideshow**, **Vault info & maintenance (`i`)** (including **Duplicate Finder**), **Settings
-    (`⚙`)**, and **Lock (`🔒`)**.
+    (`⚙`)**, and **Lock (`🔒`)**. A vault on a server also has **Look for changes from other devices**.
 - **Mobile bottom sheets & Back behavior:**
   - On mobile widths (`< 680 px`), entry details, tag picker, sort/filter, Command Palette, Now
     Playing audio sheet, and archive dialogs present as ergonomic draggable modal bottom sheets.
@@ -84,12 +85,14 @@ and invariant tests (`app/test/`). Real-device QA across multiple phones is stil
   - Pinch and double-tap to zoom; drag to pan while zoomed.
   - Vertical swipe-down to dismiss (`drag > 110 dp` or fast downward flick).
   - Tap toggles clean mobile HUD controls (rotate, compact slideshow pill, details bottom sheet with
-    **Strip EXIF/GPS metadata**, save/export, close).
+    **Strip EXIF metadata**, save/export, close).
 - **Video player (`app/lib/features/player/video_player_screen.dart`):**
   - `PageView` horizontal swipe between videos (auto-pauses any active audio track).
-  - Tap toggles HUD controls (play/pause, seek slider, fullscreen, in-player frame-capture
-    thumbnail button).
-  - Double-tap toggles fullscreen; `PopScope` exits fullscreen on Back before closing the player.
+  - Tap toggles HUD controls (play/pause, seek slider, fullscreen, playlist, settings, and **Save current
+    frame as thumbnail**).
+  - Double-tap on the left or right third jumps 10 seconds back or forward, in the middle it toggles
+    fullscreen. Holding plays at double speed. Pinch zooms, and drag pans while zoomed.
+  - `PopScope` exits fullscreen on Back before closing the player.
 - **Audio player (`app/lib/features/player/audio_mini_player.dart`):**
   - Tapping any audio file starts streaming via `pyxis://` (`libmpv`) and docks a compact mini-player
     bar at the bottom of `VaultShell` so you can keep browsing or writing notes.

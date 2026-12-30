@@ -133,6 +133,49 @@ Future<void> _pressBack(WidgetTester tester) async {
 void main() {
   setUpAll(_loadRoboto);
   group('TV platform & models', () {
+    test('the cache limit shown is the one that holds', () {
+      expect(TvCacheLimit.forBytes(null), TvCacheLimit.gb1);
+      for (final limit in TvCacheLimit.values) {
+        expect(TvCacheLimit.forBytes(limit.bytes), limit);
+      }
+      expect(TvCacheLimit.forBytes(5), TvCacheLimit.off);
+      expect(TvCacheLimit.forBytes(1 << 40), TvCacheLimit.gb1);
+    });
+
+    test('what is kept on the TV is asked for, and a failure is said', () async {
+      var kept = 7;
+      var fails = false;
+      final sources = TvSourcesController(
+        initialCacheLimit: TvCacheLimit.mb256,
+        onReadCachedBytes: () async => kept,
+        onClearCache: () async {
+          if (fails) throw const FfiError(code: 'io', message: 'No.', hint: '', detail: '');
+          kept = 0;
+        },
+        onSetCacheLimit: (limit) async {
+          if (fails) throw const FfiError(code: 'io', message: 'No.', hint: '', detail: '');
+          if (limit == TvCacheLimit.off) kept = 0;
+        },
+      );
+      addTearDown(sources.dispose);
+      await sources.refreshCachedBytes();
+      expect(sources.cachedCiphertextBytes, 7);
+
+      fails = true;
+      await sources.clearCache();
+      expect(sources.cachedCiphertextBytes, 7);
+      expect(sources.cacheProblem, 'No.');
+      await sources.setCacheLimit(TvCacheLimit.off);
+      expect(sources.cacheLimit, TvCacheLimit.mb256);
+      expect(sources.cachedCiphertextBytes, 7);
+
+      fails = false;
+      await sources.setCacheLimit(TvCacheLimit.off);
+      expect(sources.cacheLimit, TvCacheLimit.off);
+      expect(sources.cachedCiphertextBytes, 0);
+      expect(sources.cacheProblem, isNull);
+    });
+
     test('debugPyxisTvOverride controls isPyxisTvActive in tests', () {
       addTearDown(() => debugPyxisTvOverride = null);
       expect(isPyxisTv, isFalse);
@@ -1058,6 +1101,36 @@ void main() {
       return backend;
     }
 
+    testWidgets('the settings show what holds, and change it for all vaults', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      debugPyxisTvOverride = true;
+      addTearDown(() => debugPyxisTvOverride = null);
+      // As it was left the last time.
+      final backend = FakePyxisBackend(platform: 'android')
+        ..remoteCacheLimitBytes = TvCacheLimit.mb256.bytes
+        ..cachedBytesOfAll = 128 * 1024 * 1024;
+      await tester.pumpWidget(PyxisApp(backend: backend));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Settings'));
+      await tester.pumpAndSettle();
+      expect(find.text('Cached ciphertext: 128 MB'), findsOneWidget);
+      final chosen = tester.widget<TvActionButton>(
+        find.widgetWithText(TvActionButton, '256 MiB'),
+      );
+      expect(chosen.selected, isTrue);
+
+      // No vault is open.
+      await tester.tap(find.text('Delete cached ciphertext'));
+      await tester.pumpAndSettle();
+      expect(backend.cachedBytesOfAll, 0);
+      expect(find.text('Cached ciphertext: 0 B'), findsOneWidget);
+      await tester.tap(find.text('Off (RAM only)'));
+      await tester.pumpAndSettle();
+      expect(backend.remoteCacheLimitBytes, 0);
+    });
+
     testWidgets('a vault that can not be opened says why', (tester) async {
       final backend = await start(tester);
       backend.nextError = const FfiError(
@@ -1773,6 +1846,50 @@ void main() {
       expect(find.text('OPEN_PHOTOS'), findsOneWidget);
     });
 
+    testWidgets('a slideshow locks after the idle time if the user wants that', (
+      tester,
+    ) async {
+      _setTvViewport(tester);
+      var now = 1000000;
+      final photos = _sampleEntries().where((e) => e.kind == 'image').toList();
+      final backend = FakePyxisBackend(
+        platform: 'android',
+        initialEntries: photos,
+      );
+      final app = PyxisAppController(backend, nowMs: () => now);
+      addTearDown(() async {
+        app.dispose();
+        await backend.shutdown();
+      });
+      await tester.pumpWidget(
+        _wrapTv(
+          TvPhotoViewerScreen(
+            app: app,
+            images: photos,
+            initialIndex: 0,
+            autoStartSlideshow: true,
+          ),
+          app: app,
+        ),
+      );
+      for (final keepsUnlocked in [true, false]) {
+        app.autoLock.configure(
+          autoLockMinutes: 1,
+          playbackKeepsUnlocked: keepsUnlocked,
+        );
+        app.autoLock.setUnlocked(true);
+        app.autoLock.setPlayingSource('slideshow', true);
+        // Slides change every 5 seconds.
+        for (var i = 0; i < 12; i++) {
+          now += 5000;
+          await tester.pump(const Duration(seconds: 5));
+        }
+        expect(app.autoLock.isUnlocked, keepsUnlocked);
+      }
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    });
+
     testWidgets('Full-screen audio player controls and Lock teardown in TvPyxisShell', (
       tester,
     ) async {
@@ -1921,6 +2038,16 @@ void main() {
       await _scrollTo(tester, '5 min');
       await tester.tap(find.text('5 min'));
       await tester.pumpAndSettle();
+      expect(app.settings.autoLockMinutes, 5);
+
+      // Lock also while something plays: only this changes.
+      final keeps = app.settings.playbackKeepsUnlocked;
+      final other = find.byKey(ValueKey('tv_playback_lock_${!keeps}'));
+      await tester.ensureVisible(other);
+      await tester.pumpAndSettle();
+      await tester.tap(other);
+      await tester.pumpAndSettle();
+      expect(app.settings.playbackKeepsUnlocked, !keeps);
       expect(app.settings.autoLockMinutes, 5);
 
       // Change dark surface & accent preset.

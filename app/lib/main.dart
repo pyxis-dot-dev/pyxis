@@ -102,6 +102,9 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
     _browser = BrowserController(_app);
     if (isPyxisTvActive) {
       _tvSources = TvSourcesController(
+        initialCacheLimit: TvCacheLimit.forBytes(
+          _app.settings.remoteCacheLimit?.toInt(),
+        ),
         onTestConnection: (profile, secret) async {
           final res = await widget.backend.directRemoteTest(
             profile: profile.toFfi(),
@@ -146,17 +149,11 @@ class _PyxisAppState extends State<PyxisApp> with WidgetsBindingObserver {
             pinned: pinned,
           );
         },
-        onSetCacheLimit: (limit) async {
-          widget.backend.setRemoteCacheLimit(limit.bytes);
-        },
-        onClearCache: () => widget.backend.clearRemoteCache(),
-        onRefreshRemoteVault: (_) async {
-          await _app.refreshRemote();
-          final details = await widget.backend.remoteDetails();
-          if (details != null) {
-            _tvSources?.setCachedCiphertextBytes(details.cachedBytes.toInt());
-          }
-        },
+        onSetCacheLimit: (limit) =>
+            widget.backend.setRemoteCacheLimit(limit.bytes),
+        onClearCache: widget.backend.clearAllRemoteCaches,
+        onReadCachedBytes: widget.backend.remoteCachedBytes,
+        onRefreshRemoteVault: (_) => _app.refreshRemote(),
         onOpenRemoteVault: (profile, {serverSecret}) async {
           final ok = await _app.selectDirectRemoteVault(
             profile.id,

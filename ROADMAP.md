@@ -1,10 +1,11 @@
 # Pyxis roadmap
 
 Pyxis is a cross-platform encrypted media and document vault built on a pure-Rust cryptographic core
-and a Flutter desktop & Android UI. This document records the goals, fixed design decisions,
-architecture, current status, known limitations, and backlog.
+and a Flutter UI for desktop, Android, Android TV, and pyxisOS. This document records the goals, fixed
+design decisions, architecture, current status, known limitations, and backlog.
 
-For an overview, start with the [README](README.md).
+For an overview, start with the [README](README.md). To learn how to use Pyxis, read the
+[User Guide](docs/USER_GUIDE.md).
 
 ---
 
@@ -16,12 +17,13 @@ For an overview, start with the [README](README.md).
   password.
 - Built-in file browser, image viewer (with pure-Rust EXIF/GPS scrubber), PDF reader, offline
   text/Markdown editor with full-text search, streaming video & audio player, in-vault archive
-  manager, and encrypted duplicate finder.
+  manager, disc image browser, and encrypted duplicate finder.
 - **Decrypted data never written to disk** unless the user explicitly exports it.
 - Each vault chooses its algorithm: XChaCha20-Poly1305 or AES-256-GCM.
 - A versioned format, so new features (like recovery keys and post-quantum key sharing) can be added
   without breaking existing vaults.
-- Runs on Linux, Windows, and Android using free tools and services only.
+- Runs on Linux, Windows, Android phones and Android TV, and from a USB stick of its own (pyxisOS),
+  using free tools and services only.
 
 ### Non-goals (for now)
 
@@ -29,7 +31,7 @@ For an overview, start with the [README](README.md).
   the phone app, the CLI and pyxisOS stay 100% offline. Only the separate, read-only Android TV app
   connects to a server, and only to one you enter ([Vault Law 19](LAWS.md)).
 - No macOS. The Flutter runner in `app/macos/` is left from the start of the project. Nobody builds or
-  tests it.
+  tests it. No iOS either: it requires a Mac and a paid developer account.
 - No hand-rolled crypto. Pyxis only combines well-reviewed crates.
 - Not claiming protection against malware running as your user or someone watching your screen.
 
@@ -44,6 +46,8 @@ For an overview, start with the [README](README.md).
 | Password hashing | Argon2id, parameters stored in the header | Memory-hard; tunable presets |
 | Key design | Random 32-byte master key wrapped by a password-derived KEK | Changing the password re-wraps 32 bytes instead of re-encrypting everything |
 | Storage format | Authenticated fixed-size container pages (`vault.pxc`) + header v3 (`vault.pxh`) | Hides file count & individual sizes; streaming random access; tamper detection |
+| Storage format for synced folders | The same pages in many files that are written once (`packs/`, `roots/`) | A small change uploads about 1 MiB; two devices never change the same file |
+| Network | None, except in the separate, read-only Android TV app ([Vault Law 19](LAWS.md)) | What has no network code can't send anything |
 | UI & bridge | **Flutter** (`app/`, Dart `^3.14.2`) + `flutter_rust_bridge` v2 (`pyxis-ffi`) + `media_kit` (`libmpv`) | Native desktop & Android UI, zero WebView quirks, direct in-memory video callbacks |
 | Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`; narrow `unsafe` only in `pyxis-mlock` (OS `mlock`/`VirtualLock`) and `pyxis-ffi` (C-ABI/JNI); Clippy `-D warnings`; `rustfmt`; 20 property-test laws | Minimizes memory-safety attack surface while keeping OS key locking and zero-copy C/JNI interop |
 
@@ -75,6 +79,10 @@ pyxis/
       kdf.rs            Argon2 strength presets, floors, benchmark and time estimate
       problem.rs        plain-language errors with stable codes for the app and CLI
     pyxis-cli/          command-line tool (`pyxis`, unsafe_code = "forbid")
+      main.rs           arguments, passwords, single files, keyfiles and recovery keys
+      container_cli.rs  commands on a vault: create, list, export, mv, cp, rm, tags, rekey, check, recover, ...
+      add_cli.rs        `add` for several files and folders
+      merge_cli.rs      `merge`
     pyxis-service/      UI-agnostic application service layer (unsafe_code = "forbid")
       lib.rs            AppService, Session, progress/cancel, safe_file_name_for
       contain.rs        container session, check, recover, grow, compact, media backing, encrypted duplicate finder
@@ -84,7 +92,14 @@ pyxis/
       vaults.rs         the start screen's list: add, forget, find, move and delete vaults
       list_lock.rs      a password for that list (vaults.pxsf), also with quick unlock
       panel.rs          Settings, change password, rekey, grow/compact, OS drag-and-drop
-      security.rs       Phase 3 Recovery Key create/remove/emergency unlock & Keyfile 2FA session management
+      security.rs       Recovery Key create/remove/emergency unlock & Keyfile 2FA session management
+      operation.rs      one long operation at a time, each with its own Cancel
+      merge.rs          merges a conflict copy or another vault into the open one
+      synced.rs         vaults for a synced folder: make, copy from one layout to the other, clean up
+      replaced.rs       keeps the open version if a sync app replaced the vault's files
+      readonly_unlock.rs  pyxisOS: checks the password before the vault folder becomes writable
+      remote/           a vault on a server: copy of its header and roots, page cache, fetch, upload, copy there
+      remote/direct/    SFTP, WebDAV and S3 clients (`remote-direct` feature, only in the Android TV app)
       errors.rs         AppError {code, message, hint, detail}
       tagcmds.rs        tag commands (tags_add / tags_remove / tags_rename / tags_delete)
       strength.rs       Argon2 presets and off-thread benchmark
@@ -95,7 +110,8 @@ pyxis/
       text.rs           in-vault UTF-8 text & Markdown read/save (<= 16 MiB) and cancellable full-text note search
       video.rs          authenticated Range-read planning for video & audio streams
       avi.rs            pure-Rust RIFF/AVI header pre-validator (anti-polyglot / anti-DoS)
-      pdf.rs            pure-Rust hayro PDF viewer & search backend (zero JS/XFA/links; 512 MiB desktop / 64 MiB Android)
+      playlist.rs       refuses text (such as a playlist) that is named like a video or a song
+      pdf.rs            pure-Rust hayro PDF viewer & search backend (zero JS/XFA/links; 512 MiB, 64 MiB on Android TV)
       archive/          pure-Rust .zip / .7z / .rar codecs, Zip-Slip/bomb guards, ArchiveScratch encrypted spillover
       disc/             read-only .iso browsing: sector source over VaultEntryReader, member open/read, extract into the vault
       vidthumb.rs       desktop video thumbnail capture via ffmpeg over loopback (optional ffprobe)
@@ -109,19 +125,27 @@ pyxis/
       devicesave.rs     Android "Save to device" through system pickers
       watchdog.rs       main-thread lag & lifecycle probe for Diagnostics
       quick/            Android biometric quick-unlock policy, HMAC state, Keystore bridge
-      laws.rs           property tests for Laws 11 & 14 (LAWS.md)
-    pyxis-disc/         own ISO 9660 + Joliet + Rock Ridge reader, El Torito info (no I/O of its own, unsafe_code = "forbid")
+      laws.rs           property tests for Laws 11, 14 & 19 (LAWS.md)
+    pyxis-disc/         own ISO 9660 + Joliet + Rock Ridge reader, El Torito info, DVD title tables (no I/O of its own, unsafe_code = "forbid")
     pyxis-ffi/          flutter_rust_bridge v2 adapter (narrow unsafe C-ABI / JNI boundary)
       api.rs            PyxisHandle FFI methods & lifecycle
+      api/calls.rs      what each call may do to a vault, tried out in tests (Law 20)
       dto.rs            serializable DTOs & MediaBytes
       mpv_stream.rs     direct in-memory libmpv mpv_stream_cb_add_ro callbacks (`pyxis://` video & audio)
       android_jni.rs    direct Rust <-> Kotlin JNI for Keystore & SAF file descriptors
       providers.rs      desktop & Android HostProviders wiring
-  app/                  Flutter desktop & Android app
-    lib/                Dart UI (auth, browser + command_palette + context_menu, viewer + text_editor + pdf_viewer, player + audio_mini_player, archive, disc, container, settings, diagnostics)
+  app/                  Flutter app for desktop, Android, Android TV, and the pyxisOS kiosk
+    lib/features/       the screens: auth, browser, viewer, player, disc, container, settings, diagnostics
+    lib/core/, lib/media/, lib/platform/, lib/bridge/  theme and backend access, players and caches, platform channels, generated FFI bindings
+    lib/tv/             the Android TV screens, for a remote control
     test/               Flutter widget, unit, invariant, and live-FFI integration tests
-    android/            directly owned Kotlin & Gradle Android project (MainActivity, QuickUnlockPlugin, PyxisBridge)
-    linux/, windows/, macos/  directly owned desktop Flutter runners
+    android/            directly owned Kotlin & Gradle Android project, with the flavors `phone` and `tv`
+    linux/, windows/    directly owned desktop Flutter runners
+  pyxis-sysd/           pyxisOS: the system daemon (sticks, vault folders, USB policy, panic lock, TPM phrase)
+  systemd/, mkosi/      pyxisOS: units, mounts, and the definition of the image
+  third_party/          a copy of `hayro-syntax` with limits on unpacking (see its PYXIS.md)
+  scripts/, semgrep/, .github/  build, release and check scripts, static rules, CI
+  docs/, pyxisOS/       documentation, and the pyxisOS laws
 ```
 
 Rules:
@@ -134,7 +158,9 @@ Rules:
 
 ## 4. The vault format (current: header version 3)
 
-A summary; the byte-level spec is [docs/FORMAT.md](docs/FORMAT.md).
+A summary of the ordinary layout; the byte-level spec is [docs/FORMAT.md](docs/FORMAT.md). A vault for a
+synced folder has the same header and the same kind of pages, in `packs/` and `roots/` instead of
+`vault.pxc` (§4.5 there).
 
 ```text
 vault-folder/
@@ -210,21 +236,25 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 
 #### Command line (`crates/pyxis-cli`)
 
-- ✅ `create` (`--algorithm`, `--strength`, `--pages`, `--page-size`, `--synced`), `convert`, `info` (shows Keyfile 2FA &
-  Recovery Key status), global `--keyfile <PATH>`, `keyfile generate`, `recovery create|remove|unlock`,
-  `add` (`--wipe-originals`, `--auto-grow`), `list` (`--tag`), `extract`, `export`, `mkdir`, `mv`
-  (`--auto-grow`), `cp` (`--auto-grow`), `rm`, `tag` (`add`/`remove`/`list`/`rename`/`delete`),
-  `passwd` (`--strength`), `rekey`, `grow`, `compact`, `check`, `recover`, `encrypt`, `decrypt`;
-  progress bars; `--password-stdin` for scripts.
+- ✅ **Vaults:** `create` (`--algorithm`, `--strength`, `--pages`, `--page-size`; `--synced`, `--no-padding`,
+  `--large`), `info` (shows Keyfile 2FA & Recovery Key status; `--check-index`), `convert` (`--to synced|single`).
+- ✅ **Files:** `add` (`--into`, `--on-conflict`, `--auto-grow`, `--wipe-originals`), `list` (`--tag`), `extract`,
+  `export`, `mkdir`, `mv` and `cp` (`--on-conflict`, `--auto-grow`), `rm`, `tag`
+  (`add`/`remove`/`list`/`rename`/`delete`).
+- ✅ **Passwords and keys:** `passwd` (`--strength`), `rekey`, `keyfile generate`, `recovery
+  create|remove|unlock` (`--keep-recovery`), and `--keyfile <PATH>` for every command.
+- ✅ **Maintenance:** `grow`, `compact`, `check`, `recover` (`--include-partial`), `merge` (`--dry-run`,
+  `--other-keyfile`).
+- ✅ **Single files:** `encrypt`, `decrypt`. Progress bars, and `--password-stdin` for scripts.
 
 #### Desktop & cross-platform app (`app/`, `crates/pyxis-service`, `crates/pyxis-ffi`)
 
 - ✅ **Browser & Command Palette:** adaptive `AppBar` + sidebar/drawer (`Folders` & `Tags` tabs),
   breadcrumbs, lazy `GridView.builder` and `ListView.separated` views, natural sorting, vault/folder
   search, grid density pinch / `Ctrl+Scroll` (`1..5` columns), mouse marquee selection (with
-  scrollbar-gutter guard), `Ctrl/⌘+click` and `Shift+click` selection, **desktop right-click context
+  scrollbar-gutter guard), `Ctrl+click` and `Shift+click` selection, **desktop right-click context
   menus** (item, multi-selection, and empty canvas; auto-deselects temporary single-item selection
-  on dismiss), global **`Ctrl+K` / `⌘+K` Command Palette** (fuzzy jump across files, folders,
+  on dismiss), global **`Ctrl+K` Command Palette** (fuzzy jump across files, folders,
   `#tags`, actions, and live full-text note search), and desktop keyboard shortcuts (`Ctrl+N`,
   `Ctrl+Shift+N`, `Ctrl+A`, `Ctrl+Z`, `F2`, `Delete`, `Backspace`, `Esc`).
 - ✅ **Themes & visual polish:** Persistent **Dark / Light / System** modes with four dark
@@ -254,8 +284,8 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 - ✅ **Pure-Rust in-vault PDF viewer (`hayro`):** renders pages to PNG in Rust memory (`Zeroizing`
   buffer, raw PDF bytes never cross into Dart), Page-1 encrypted gallery thumbnails (up to 100 MiB
   desktop / 64 MiB Android), password-protected PDF support, dark-mode invert, in-vault text search,
-  **512 MiB** desktop cap (guarded by dynamic `2× size + 128 MiB` `MemAvailable` RAM headroom check)
-  / **64 MiB** Android cap, 5,000-page & pixel caps, zero JS/XFA/external links.
+  **512 MiB** cap on desktop and Android phones (guarded by dynamic `2× size + 128 MiB`
+  `MemAvailable` RAM headroom check) / **64 MiB** on Android TV, 5,000-page & pixel caps, zero JS/XFA/external links.
 - ✅ **Offline in-vault Text & Markdown editor + full-text search:** create (`+ → New text note…` /
   `Ctrl+N`) and edit UTF-8 `.txt`, `.md`, `.json`, `.yaml`, `.toml`, `.csv`, and code/config files up
   to **16 MiB** (NUL-byte/binary rejection). Edit / Split / Preview Markdown rendering (100% offline,
@@ -270,15 +300,17 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   skipping, entry-count/depth/size/ratio/decoder-memory caps, and post-commit cleanup.
 - ✅ **Read-only disc images (`.iso`) in the vault:** own ISO 9660 + Joliet + Rock Ridge reader
   (`crates/pyxis-disc`), a disc browser with volume details, folder navigation and sizes, in-RAM
-  previews of pictures, text and PDFs, and extraction of the whole disc or a selection into the
-  vault. Entry/depth/metadata/claimed-size caps, Law 11 name sanitizing and the Law 14 fuzz law
-  cover the parser. Still to come: playing video/audio straight from a disc, UDF and DVD-Video.
+  previews of pictures, text and PDFs, videos played straight from the disc, DVD-Video by title, and
+  extraction of the whole disc or a selection into the vault. Entry/depth/metadata/claimed-size caps,
+  Law 11 name sanitizing and the Law 14 fuzz law cover the parser. Still to come: playing audio
+  straight from a disc, and UDF.
 - ✅ **File manager & tags:** new folder, rename, move, copy, delete with affected-item summary,
   conflict resolution (replace / keep both / skip), toast / `Ctrl+Z` Undo for the last instant
   move/rename, safe export, and vault-wide tag add/remove/rename/delete.
-- ✅ **Settings, lock safety & container tools:** auto-lock (`IdleController`), optional lock on
+- ✅ **Settings, lock safety & container tools:** auto-lock (`AutoLockController`), optional lock on
   minimize/background, automatic route-popping on lock (`popUntil` clears viewers, settings, and
-  dialogs), **30-second auto-clearing clipboard** (`SecureClipboardController`, wiped immediately on
+  dialogs), unsaved notes kept in the vault as a new file, **30-second auto-clearing clipboard**
+  (`SecureClipboardController`, wiped immediately on
   Lock, wired into Recovery Key reveal and Text/Markdown editor), **Recovery Key** one-time reveal &
   emergency unlock dialogs, **Keyfile 2FA** controls on Create/Unlock/Settings, live master-key
   `mlock`/`VirtualLock` status in About Pyxis, the start screen's list of vaults
@@ -287,6 +319,8 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   `Compact`, `Check`, `Recover`, and **Encrypted Duplicate Finder** using size pre-filter +
   streaming ephemeral-keyed `HMAC-SHA256`), change password (with optional rekey), standalone rekey,
   optional best-effort wipe, and in-memory Diagnostics log.
+- ✅ **Merging and synced folders:** merge a conflict copy or another vault, and 🧪 vaults for a synced
+  folder (Phase 5 below).
 
 #### Android (🧪 experimental; [docs/ANDROID.md](docs/ANDROID.md))
 
@@ -304,6 +338,31 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 - ✅ Quick unlock with biometrics (off by default, Android 9+; [docs/BIOMETRIC.md](docs/BIOMETRIC.md)),
   communicating directly over Rust ↔ Kotlin JNI (`QuickUnlockPlugin.kt` ↔ `android_jni.rs`) so
   secrets never enter the Dart VM heap.
+- 🧪 **Vaults on a server, through another app** such as SFTP-SAF: look at them (since 0.3.0), change them
+  (since 0.4.0), and copy a vault from the phone there. Pyxis itself still has no permission for the network.
+  Changing the password, checking and cleaning up such a vault need a computer.
+
+#### Android TV (🧪 experimental; [docs/ANDROID-TV.md](docs/ANDROID-TV.md))
+
+- ✅ A separate app (`dev.pyxis.tv`, since 0.3.0) that only reads: photos and slideshows, videos, and music,
+  by folder or tag, with a remote control.
+- ✅ Vaults on a USB drive (both layouts), and vaults for a synced folder on a server over SFTP, WebDAV
+  (HTTPS), or S3. The login is kept encrypted with a key in the Android Keystore, or asked every time.
+- ✅ The only Pyxis program with network code. The Cargo features `remote-direct` and `android-tv` keep that
+  code out of all others, and CI checks it (Vault Law 19).
+- ⬜ Real TVs: only an emulator test so far. The checklist is in
+  [docs/ANDROID-TV.md](docs/ANDROID-TV.md#9-what-is-tested-and-what-is-not-yet).
+
+#### pyxisOS ([pyxisOS/README.md](pyxisOS/README.md))
+
+- ✅ A signed image that starts from a USB stick, runs from memory, and shows only Pyxis: Secure Boot,
+  dm-verity, no network, no swap, no writing to the PC's disks, a USB allow-list, a panic hotkey, and a phrase
+  that shows whether the stick is still yours.
+- ✅ The [security findings](pyxisOS/REMEDIATION.md) are fixed and checked on the real image, except one that is
+  partly done (H1: the drivers for the sticks' file systems still run in the kernel).
+- ⬜ Vaults for a synced folder. pyxisOS refuses them with a message.
+- Not in the releases: the image has to be built and signed by whoever uses it
+  ([pyxisOS/BUILDING.md](pyxisOS/BUILDING.md)).
 
 #### Testing and CI
 
@@ -316,10 +375,15 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   & theme invariant (`security_and_invariants_test.dart`), PDF/archive/text/audio/EXIF/duplicate UI,
   media pipeline, and live-FFI round-trip tests (`ffi_roundtrip_test.dart`, auto-detecting
   `libpyxis_ffi.so` when `PYXIS_FFI_LIB` is unset).
-- ✅ **GitHub Actions:** `ci.yml` runs Rust fmt/clippy/tests on Ubuntu and Windows, Flutter +
-  Live FFI on Linux, and a blocking **Android Rust FFI check** (`aarch64-linux-android`). Weekly
-  `cargo audit`, Dependabot, commit-pinned actions, read-only tokens, plus manual `release-build.yml`
-  (Linux & Windows) and `android-apk.yml` workflows.
+- ✅ **GitHub Actions** (what each does is in [CONTRIBUTING.md](CONTRIBUTING.md)):
+  - `ci.yml`, on every PR, runs what the change can break: Rust fmt/clippy/tests and Flutter + Live FFI on Linux
+    and Windows, the Rust code for Android and for the TV app's network, the finished Android apps with their
+    permissions, and the Semgrep rules.
+  - `android-emulator.yml` uses the phone app and the TV app on emulators, `pyxisos-gate.yml` builds and boots
+    the pyxisOS image, and `audit.yml` runs `cargo audit`: each weekly, and on PRs that touch their files.
+  - `release.yml` builds the downloads for a version tag as a draft release. `release-build.yml` and
+    `android-apk.yml` build test versions by hand.
+  - Dependabot, commit-pinned actions, and read-only tokens.
 
 ### Performance
 
@@ -372,6 +436,8 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 - ⬜ **Fix in-vault audio playback protocol error:** Playing audio files currently fails with
   *"the protocol is either unsupported, or was disabled at compile time"* (check `pyxis://`
   `mpv_stream_cb_add_ro` protocol registration / `audio_controller.dart` `libmpv` player attach).
+  Probably fixed since tracks load without a temporary playlist file (`f989b10`). Play one on each
+  platform, then remove this entry.
 - ⬜ **Keyfile 2FA optional Rekey checkbox:** Add an **"Also replace master key (Rekey)"** checkbox
   with a short explainer on the Settings **Keyfile Second Factor (2FA)** card (matching **Change
   password**), so users replacing or adding a keyfile on a vault with older `vault.pxh` backups can
@@ -471,8 +537,8 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   hardware; see [docs/BIOMETRIC.md](docs/BIOMETRIC.md) §5) and verify the adaptive Flutter phone UI,
   Kotlin bridge, share-sheet cold/warm starts, and per-provider deletion across more Android versions
   and OEMs (see [docs/ANDROID.md](docs/ANDROID.md)).
-- iOS requires a Mac and a paid developer account, so it is out of scope while the project uses free
-  tools only.
+- ⬜ **Android TV on real devices:** the checklist in
+  [docs/ANDROID-TV.md](docs/ANDROID-TV.md#9-what-is-tested-and-what-is-not-yet).
 
 ---
 
@@ -482,15 +548,16 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   `Ctrl+Z`, not copies or deletes; multi-step undo/redo is planned in Phase 4).
 - **Copies run without progress or cancel.** Import, export, archive operations, and rekey have
   progress and cancel.
-- **Duplicate names are allowed when importing.** Importing the same file twice creates two entries
-  with the same path (the file manager itself refuses clashes or asks). Use **Vault Info &
-  Maintenance → Scan for duplicates** to detect identical copies and reclaim space with **Compact**.
+- **Duplicate names are allowed when importing in the app.** Importing the same file twice creates two entries
+  with the same path (the file manager itself refuses clashes or asks, and so does `pyxis add`). Use **Vault
+  Info & Maintenance → Scan for duplicates** to detect identical copies and reclaim space with **Compact**.
 - **Flutter/GPU and `libmpv` memory cannot be zeroized from Rust.** While media is displayed,
   decoded pixels and video frames live in Flutter's `ImageCache`, GPU textures, or `libmpv` decoder
   buffers. Pyxis wipes its own Rust `Zeroizing` buffers and Dart `Uint8List` LRU caches (`MediaMemoryCache`,
   `PdfPageByteCache`) on eviction and Lock, and clears Flutter's `ImageCache`, but cannot control OS
   swap, hibernation files, or driver/GPU internals.
-- **SVG is intentionally unsupported** (SVG can carry scripts). HEIC viewing is not supported.
+- **SVG is intentionally unsupported** (SVG can carry scripts). HEIC viewing is not supported, and AVIF only
+  on Android 12 and later: the computer versions of Flutter have no decoder for it.
 - **The container index lives in RAM while unlocked** (`String`s in memory, dropped on Lock).
 - **Container writes need a writable vault folder.** A degraded container (one superblock invalid)
   opens read-only until recovered with `recover`.
@@ -499,8 +566,9 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 - **Tag character restrictions.** Emoji joined with a zero-width joiner are refused in tags.
 - **Big vaults rewrite the logical index (`PXCI`)** on each commit inside `vault.pxc`.
 - **Size caps:** Images over 100 MiB aren't shown inline (export instead); very large dimensions
-  (> 20,000 px) get no thumbnail; PDFs are capped at **512 MiB** desktop (guarded by a dynamic
-  `2× size + 128 MiB` `MemAvailable` RAM headroom check) / **64 MiB** Android and 5,000 pages
+  (> 20,000 px) get no thumbnail; PDFs are capped at **512 MiB** on desktop and Android phones
+  (guarded by a dynamic `2× size + 128 MiB` `MemAvailable` RAM headroom check) / **64 MiB** on
+  Android TV and 5,000 pages
   (background Page-1 cover thumbnails are capped at 100 MiB desktop / 64 MiB Android); text/Markdown
   files are capped at **16 MiB**.
 - **Video & audio playback & loopback server:** Primary video and audio playback uses `media_kit`
@@ -514,11 +582,11 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
 - **A copy of `vault.pxh` made before `passwd` still opens with the previous password** (the master
   key stays the same). Run `rekey` to replace the master key for future commits; snapshots copied
   before the rekey remain readable under the old header and password.
-- **Concurrent access:** `.pyxis.lock` prevents two local writers; do not mutate the same synced
-  vault concurrently from two machines. If a sync app replaces `vault.pxc` while it is open, Pyxis
+- **Concurrent access:** `.pyxis.lock` prevents two local writers; do not change the same ordinary
+  vault (`vault.pxc`) on two machines at once. If a sync app replaces `vault.pxc` while it is open, Pyxis
   refuses to save and offers to keep the open version as a copy. A replacement in the instant after
   the last check is only noticed at the next change. Conflict copies are merged by hand
-  (`pyxis merge`). Not tested with real sync clients, on Windows, or on Android.
+  (**Merge another copy…**, `pyxis merge`). Not tested with real sync clients, on Windows, or on Android.
 - **Vaults for a synced folder are new and experimental**, and not tested with real sync clients either.
   Each save adds 1 MiB or more, and the data of deleted files stays for 30 days. A device that gets a
   deletion before the newer state cannot open some files, or the vault, until the rest has arrived. They
@@ -582,16 +650,14 @@ Post-Quantum Hybrid Sharing are tracked in **Phases 3–6** under §5 above.)*
 
 ---
 
-## 9. Before a public release
+## 9. Before version 1.0
 
-- [x] Threat model document: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
-- [x] Format specification document: [docs/FORMAT.md](docs/FORMAT.md) (checked by `tests/format_doc.rs`).
-- [x] 14 security laws and property tests: [LAWS.md](LAWS.md).
-- [x] `SECURITY.md` (GitHub Private Vulnerability Reporting) and `CONTRIBUTING.md`.
-- [x] Open-source license: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
-- [x] README states the status plainly: pre-release, no independent audit, keep backups.
-- [ ] Turn on GitHub private vulnerability reporting right when the repository goes public.
-- [x] CI with tests, clippy, fmt, Flutter + live FFI, Android check, and `cargo audit` (Linux and
-      Windows).
+Done: the [threat model](docs/THREAT_MODEL.md), the [format specification](docs/FORMAT.md) (checked by
+`tests/format_doc.rs`), 20 laws with property tests ([LAWS.md](LAWS.md)), private vulnerability reporting on
+GitHub ([SECURITY.md](SECURITY.md)), CI for all platforms, and the license.
+
+Still open:
+
 - [ ] Ask experienced reviewers to read `vault.rs`, `container.rs`, `chunked.rs`, and `mpv_stream.rs` first.
 - [ ] Verify no test data with real passwords or personal files in git history.
+- [ ] The independent security review and the tests on real hardware (§5, *Verification & Platform QA*).

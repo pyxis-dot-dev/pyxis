@@ -474,6 +474,7 @@ class _CustomHexRow extends StatelessWidget {
           children: [
             Expanded(
               child: TextField(
+                enableIMEPersonalizedLearning: false,
                 controller: controller,
                 decoration: InputDecoration(
                   labelText: 'Custom accent (#RRGGBB)',

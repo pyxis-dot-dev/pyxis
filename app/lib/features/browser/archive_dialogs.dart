@@ -174,6 +174,7 @@ class _CompressDialogState extends State<_CompressDialog> {
                 ),
                 const SizedBox(height: 10),
                 TextField(
+                enableIMEPersonalizedLearning: false,
                 controller: _nameCtrl,
                 enabled: !_busy,
                 decoration: InputDecoration(
@@ -224,6 +225,9 @@ class _CompressDialogState extends State<_CompressDialog> {
               ),
               const SizedBox(height: 14),
               TextField(
+                enableIMEPersonalizedLearning: false,
+                enableSuggestions: false,
+                autocorrect: false,
                 controller: _passCtrl,
                 enabled: !_busy,
                 obscureText: _obscure,
@@ -241,6 +245,9 @@ class _CompressDialogState extends State<_CompressDialog> {
               if (hasPassword) ...[
                 const SizedBox(height: 10),
                 TextField(
+                  enableIMEPersonalizedLearning: false,
+                  enableSuggestions: false,
+                  autocorrect: false,
                   controller: _confirmCtrl,
                   enabled: !_busy,
                   obscureText: _obscure,
@@ -573,6 +580,9 @@ class _ExtractDialogState extends State<_ExtractDialog> {
                     children: [
                       Expanded(
                         child: TextField(
+                          enableIMEPersonalizedLearning: false,
+                          enableSuggestions: false,
+                          autocorrect: false,
                           controller: _passCtrl,
                           enabled: !_extracting,
                           obscureText: _obscure,

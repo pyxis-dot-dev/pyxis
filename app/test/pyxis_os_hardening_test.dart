@@ -375,7 +375,7 @@ void main() {
         },
       );
       expect(loopbackCalled, isTrue);
-      expect(fallback, 'http://127.0.0.1:9999/v/tok/ef01');
+      expect(fallback, 'http://127.0.0.1:9999/v/tok/video/ef01');
     });
   });
 }

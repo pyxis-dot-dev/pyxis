@@ -48,6 +48,16 @@ pub const THUMB_SIZE: u32 = 256;
 /// Decoder limits against decompression bombs.
 const MAX_DIMENSION: u32 = 20_000;
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+/// A picture with more pixels than this waits for its turn (about 72 MiB when
+/// it is decoded).
+const LARGE_IMAGE_PIXELS: u64 = 24_000_000;
+
+/// Held while something large is decoded for a preview: one at a time, so
+/// that a folder of huge photos or PDFs does not take the memory of a phone.
+pub(crate) fn large_decode() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    crate::guard(&TURN)
+}
 /// How much RAM the thumbnail cache may use before it forgets old entries.
 pub const THUMB_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
@@ -74,8 +84,8 @@ pub fn image_mime(name: &str) -> Option<&'static str> {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
-        // We can't make AVIF thumbnails (no free pure-Rust decoder in our
-        // feature set), but the webview may still show the full image.
+        // We have no decoder for it, so there are no thumbnails. Android 12
+        // and later can show the picture itself. Computers can't, and say so.
         "avif" => "image/avif",
         _ => return None,
     })
@@ -157,6 +167,9 @@ pub fn make_thumbnail(data: &[u8]) -> Result<Thumb, String> {
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let (width, height) = decoder.dimensions();
+    let is_large = u64::from(width) * u64::from(height) > LARGE_IMAGE_PIXELS;
+    let turn = is_large.then(large_decode);
     let img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
 
     // Downscale BEFORE applying orientation so rotating/flipping runs over the
@@ -168,6 +181,7 @@ pub fn make_thumbnail(data: &[u8]) -> Result<Thumb, String> {
         img.thumbnail(THUMB_SIZE, THUMB_SIZE)
         // the big decoded `img` is dropped (freed) right here
     };
+    drop(turn);
     small.apply_orientation(orientation);
 
     let mut bytes = Zeroizing::new(Vec::new());

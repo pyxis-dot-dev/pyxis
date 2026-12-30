@@ -992,57 +992,72 @@ fn seal_dummy_pages(
     if page_size == 0 || !buf.len().is_multiple_of(page_size) {
         return Err(ContainerError::InvalidInput("internal: bad dummy batch"));
     }
-    let n_pages = buf.len() / page_size;
     let mut plain = vec![0u8; payload_size(params.page_size) as usize];
     plain[0] = KIND_DUMMY;
     let plain = plain.as_slice();
-    let seal_run = |start: usize, part: &mut [u8]| {
-        let mut rs = Vec::with_capacity(part.len() / page_size);
-        for (i, out) in part.chunks_exact_mut(page_size).enumerate() {
-            let loc = u32::try_from(start + i)
-                .ok()
-                .and_then(|n| first.checked_add(n))
-                .ok_or(ContainerError::InvalidInput(
-                    "internal: page number overflow",
-                ))?;
-            let instance = instance.copied().unwrap_or_else(fresh_id);
-            rs.push(seal_page_into(
-                key, params, KIND_DUMMY, loc, &instance, plain, out,
-            )?);
-        }
-        Ok::<_, ContainerError>(rs)
-    };
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, MAX_SEAL_THREADS)
-        .min(n_pages.max(1));
-    if workers <= 1 {
-        return seal_run(0, buf);
+    let pages: Vec<_> = buf.chunks_exact_mut(page_size).collect();
+    let sealed = work_on_pages(pages, |i, out| {
+        let loc = (u32::try_from(i).ok())
+            .and_then(|n| first.checked_add(n))
+            .ok_or(ContainerError::InvalidInput(
+                "internal: page number overflow",
+            ))?;
+        let instance = instance.copied().unwrap_or_else(fresh_id);
+        seal_page_into(key, params, KIND_DUMMY, loc, &instance, plain, out)
+    })?;
+    sealed.into_iter().collect()
+}
+
+/// At most this many threads encrypt or decrypt pages at once.
+const MAX_PAGE_THREADS: usize = 8;
+
+/// About how much of a file is encrypted or decrypted at once.
+const BATCH_BYTES: usize = if cfg!(test) {
+    8 * 1024
+} else {
+    8 * 1024 * 1024
+};
+
+/// How many pages a batch has.
+fn batch_pages(page_size: u32) -> usize {
+    (BATCH_BYTES / page_size.max(1) as usize).max(1)
+}
+
+/// Calls `work` with the number of each page and the page, on several
+/// threads. Returns what it returned, in the order of the pages.
+fn work_on_pages<P: Send, T: Send>(
+    pages: Vec<P>,
+    work: impl Fn(usize, P) -> T + Sync,
+) -> Result<Vec<T>, ContainerError> {
+    let n_pages = pages.len();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_PAGE_THREADS)
+        .min(n_pages);
+    let mut pages = pages.into_iter().enumerate();
+    if threads <= 1 {
+        return Ok(pages.map(|(i, page)| work(i, page)).collect());
     }
-    let per = n_pages.div_ceil(workers);
-    std::thread::scope(|s| {
-        let handles: Vec<_> = buf
-            .chunks_mut(per * page_size)
-            .enumerate()
-            .map(|(w, part)| {
-                let seal_run = &seal_run;
-                s.spawn(move || seal_run(w * per, part))
+    let per_thread = n_pages.div_ceil(threads);
+    let work = &work;
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads)
+            .map(|_| {
+                let part: Vec<_> = pages.by_ref().take(per_thread).collect();
+                scope.spawn(move || -> Vec<T> {
+                    part.into_iter().map(|(i, page)| work(i, page)).collect()
+                })
             })
             .collect();
         let mut all = Vec::with_capacity(n_pages);
-        for h in handles {
-            let rs = h
-                .join()
-                .map_err(|_| ContainerError::Damaged("could not encrypt a page"))??;
-            all.extend(rs);
+        for thread in threads {
+            all.extend(
+                (thread.join()).map_err(|_| ContainerError::Damaged("could not work on a page"))?,
+            );
         }
         Ok(all)
     })
 }
-
-/// At most this many threads seal pages at once during a grow.
-const MAX_SEAL_THREADS: usize = 8;
 
 /// During a long write (a grow, a large import), ask the OS to start
 /// writing to disk after this many bytes...
@@ -1114,13 +1129,13 @@ fn open_page(
         .map_err(|_| ContainerError::Damaged("a page failed its integrity check"))
 }
 
-fn padded(payload: usize, bytes: &[u8]) -> Result<Vec<u8>, ContainerError> {
+fn padded(payload: usize, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
     if bytes.len() > payload {
         return Err(ContainerError::InvalidInput(
             "internal: page contents too large",
         ));
     }
-    let mut out = vec![0u8; payload];
+    let mut out = Zeroizing::new(vec![0u8; payload]);
     out[..bytes.len()].copy_from_slice(bytes);
     Ok(out)
 }
@@ -1183,7 +1198,7 @@ fn encode_superblock(
     other_gen: u64,
     index_pages: &[PageRef],
     free: &[u8],
-) -> Result<Vec<u8>, ContainerError> {
+) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
     let payload = payload_size(params.page_size) as usize;
     let mut body = Vec::new();
     body.extend_from_slice(SUPER_MAGIC);
@@ -1312,13 +1327,16 @@ fn encode_index(
     params: &ContainerParams,
     generation: u64,
     index: &LogicalIndex,
-) -> Result<Vec<u8>, ContainerError> {
+) -> Result<Zeroizing<Vec<u8>>, ContainerError> {
     let version = index.version;
     let entries = &index.entries;
     if entries.len() > MAX_ENTRIES as usize {
         return Err(TOO_MANY_FILES);
     }
-    let mut body = encode_index_head(params, version, generation);
+    // All of it at once: a vector that grows leaves copies behind that are not
+    // wiped.
+    let mut body = Zeroizing::new(Vec::with_capacity(IndexSize::of(index)?.bytes()));
+    body.extend_from_slice(&encode_index_head(params, version, generation));
     if version >= INDEX_VERSION {
         encode_index_body(index, PageLists::Pages, &mut body)?;
     } else {
@@ -1327,7 +1345,7 @@ fn encode_index(
             encode_entry_fixed(e, PageLists::Pages, &mut body)?;
         }
         if version == INDEX_VERSION_V2 {
-            body.extend_from_slice(&index.tags.encode_plain()?);
+            body.extend_from_slice(&Zeroizing::new(index.tags.encode_plain()?));
         }
     }
     if body.len() > MAX_INDEX_BYTES {
@@ -1355,9 +1373,10 @@ fn encode_index_body(
         return Err(TOO_MANY_FILES);
     }
     body.extend_from_slice(&(index.entries.len() as u32).to_le_bytes());
+    let mut rec = Zeroizing::new(Vec::new());
     for e in &index.entries {
         // Record: length (u32), fixed fields, then TLV fields.
-        let mut rec = Vec::new();
+        rec.clear();
         encode_entry_fixed(e, lists, &mut rec)?;
         if let Some(id) = &e.pages_id {
             encode_tlv(ENTRY_FIELD_PAGES_ID, id, &mut rec);
@@ -1368,7 +1387,8 @@ fn encode_index_body(
         body.extend_from_slice(&(rec.len() as u32).to_le_bytes());
         body.extend_from_slice(&rec);
     }
-    encode_tlv(INDEX_SECTION_TAGS, &index.tags.encode_plain()?, body);
+    let tags = Zeroizing::new(index.tags.encode_plain()?);
+    encode_tlv(INDEX_SECTION_TAGS, &tags, body);
     if let Some(stamps) = &index.stamps_section {
         encode_tlv(INDEX_SECTION_STAMPS, stamps, body);
     }
@@ -1529,6 +1549,11 @@ impl IndexSize {
 
     /// Index pages the index takes in a container like `params`, or an error
     /// if it is too large for any.
+    /// With the stamps, if there are any.
+    fn bytes(&self) -> usize {
+        self.plain.saturating_add(self.stamps.unwrap_or(0))
+    }
+
     fn pages(&self, params: &ContainerParams) -> Result<u32, ContainerError> {
         if self.plain > MAX_INDEX_BYTES {
             return Err(DIRECTORY_TOO_LARGE);
@@ -1966,19 +1991,30 @@ fn pages_for_bytes(payload: u32, len: u64) -> Result<u32, ContainerError> {
     u32::try_from(n).map_err(|_| ContainerError::Full)
 }
 
+/// What comes before the bytes in a data or thumbnail page: the kind, the id of
+/// the file, where in the file they belong, and how many they are.
+const DATA_PAGE_HEAD_LEN: usize = 1 + vault::ID_LEN + 8 + 4;
+
+fn data_page_head(
+    kind: u8,
+    id: &EntryId,
+    offset_in_file: u64,
+    len: usize,
+) -> [u8; DATA_PAGE_HEAD_LEN] {
+    let mut head = [0u8; DATA_PAGE_HEAD_LEN];
+    head[0] = kind;
+    head[1..17].copy_from_slice(id);
+    head[17..25].copy_from_slice(&offset_in_file.to_le_bytes());
+    head[25..].copy_from_slice(&(len as u32).to_le_bytes());
+    head
+}
+
 fn data_room(page_size: u32) -> usize {
-    (payload_size(page_size) as usize).saturating_sub(29)
+    (payload_size(page_size) as usize).saturating_sub(DATA_PAGE_HEAD_LEN)
 }
 
 fn index_room(page_size: u32) -> usize {
     (payload_size(page_size) as usize).saturating_sub(9)
-}
-
-fn split_into_pages(payload: usize, blob: &[u8]) -> Vec<Vec<u8>> {
-    if blob.is_empty() {
-        return Vec::new();
-    }
-    blob.chunks(payload).map(|c| c.to_vec()).collect()
 }
 
 /// Source of entries for [`Container::add_batch`].
@@ -2132,15 +2168,70 @@ impl Container {
         offset_in_file: u64,
         chunk: &[u8],
     ) -> Result<PageRef, ContainerError> {
+        if chunk.len() > data_room(self.params.page_size) {
+            return Err(ContainerError::InvalidInput(
+                "internal: page contents too large",
+            ));
+        }
         let payload = payload_size(self.params.page_size) as usize;
-        let mut body = Vec::with_capacity(29 + chunk.len());
-        body.push(kind);
-        body.extend_from_slice(id);
-        body.extend_from_slice(&offset_in_file.to_le_bytes());
-        body.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-        body.extend_from_slice(chunk);
-        let plain = padded(payload, &body)?;
+        let mut plain = Zeroizing::new(vec![0u8; payload]);
+        let (head, body) = plain.split_at_mut(DATA_PAGE_HEAD_LEN);
+        head.copy_from_slice(&data_page_head(kind, id, offset_in_file, chunk.len()));
+        body[..chunk.len()].copy_from_slice(chunk);
         self.write_page(kind, page, &plain)
+    }
+
+    /// [`write_page`](Self::write_page) for each of `pages`, whose contents are
+    /// in `plain`, one after the other. The pages of `vault.pxc` are encrypted
+    /// on several threads and then written in order.
+    fn write_pages(
+        &mut self,
+        kind: u8,
+        pages: &[u32],
+        plain: &[u8],
+        refs: &mut Vec<PageRef>,
+    ) -> Result<(), ContainerError> {
+        let payload = payload_size(self.params.page_size) as usize;
+        if plain.len() != pages.len() * payload {
+            return Err(ContainerError::InvalidInput("internal: bad page batch"));
+        }
+        if self.disk.is_packs() || pages.len() == 1 {
+            for (&page, plain) in pages.iter().zip(plain.chunks_exact(payload)) {
+                refs.push(self.write_page(kind, page, plain)?);
+            }
+            return Ok(());
+        }
+        let (key, params) = (&self.key, &self.params);
+        let work = pages.iter().zip(plain.chunks_exact(payload)).collect();
+        let sealed = work_on_pages(work, |_, (&page, plain): (&u32, &[u8])| {
+            let instance = fresh_id();
+            let page = PageRef {
+                index: page,
+                instance,
+            };
+            let mut envelope = vec![0u8; params.page_size as usize];
+            let r = seal_page_into(
+                key,
+                params,
+                kind,
+                page.index,
+                &page.instance,
+                plain,
+                &mut envelope,
+            )?;
+            Ok::<_, ContainerError>((page, r, envelope))
+        })?;
+        for page in sealed {
+            let (page, _r, envelope) = page?;
+            #[cfg(test)]
+            self.written_r.push(_r);
+            self.check_file_if_due(envelope.len() as u64)?;
+            let offset = data_offset(self.params.page_size, page.index);
+            write_at(self.disk.file_mut()?, offset, &envelope)?;
+            self.note_written(envelope.len() as u64)?;
+            refs.push(page);
+        }
+        Ok(())
     }
 
     /// Where the contents of the files are read from.
@@ -2173,8 +2264,8 @@ impl Container {
                 "page size is too small for the index",
             ));
         }
-        let chunks = split_into_pages(data_room, blob);
-        if chunks.is_empty() {
+        let chunks = blob.chunks(data_room);
+        if blob.is_empty() {
             return Ok(Vec::new());
         }
         if chunks.len() != allocated.len() {
@@ -2184,11 +2275,11 @@ impl Container {
         }
         let mut refs = Vec::new();
         for (seq, (page, chunk)) in allocated.iter().zip(chunks).enumerate() {
-            let mut body = Vec::new();
+            let mut body = Zeroizing::new(Vec::with_capacity(9 + chunk.len()));
             body.push(KIND_INDEX);
             body.extend_from_slice(&(seq as u32).to_le_bytes());
             body.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-            body.extend_from_slice(&chunk);
+            body.extend_from_slice(chunk);
             let plain = padded(payload, &body)?;
             refs.push(self.write_page(KIND_INDEX, *page, &plain)?);
         }
@@ -3061,13 +3152,23 @@ impl Container {
         let mut refs = Vec::with_capacity(data_pages.len());
         let mut remaining = size;
         let mut offset = 0u64;
-        for &page in data_pages {
-            let take = remaining.min(room as u64) as usize;
-            let mut chunk = vec![0u8; take];
-            reader.read_exact(&mut chunk)?;
-            refs.push(self.write_data_page(KIND_DATA, page, id, offset, &chunk)?);
-            offset += take as u64;
-            remaining -= take as u64;
+        let payload = payload_size(self.params.page_size) as usize;
+        let batch = batch_pages(self.params.page_size).min(data_pages.len());
+        let mut plain = Zeroizing::new(vec![0u8; batch * payload]);
+        for pages in data_pages.chunks(batch.max(1)) {
+            let plain = &mut plain[..pages.len() * payload];
+            for page in plain.chunks_exact_mut(payload) {
+                let take = remaining.min(room as u64) as usize;
+                let (head, body) = page.split_at_mut(DATA_PAGE_HEAD_LEN);
+                head.copy_from_slice(&data_page_head(KIND_DATA, id, offset, take));
+                let (body, padding) = body.split_at_mut(take);
+                reader.read_exact(body)?;
+                // There may be some of the batch before.
+                padding.fill(0);
+                offset += take as u64;
+                remaining -= take as u64;
+            }
+            self.write_pages(KIND_DATA, pages, plain, &mut refs)?;
         }
         if remaining != 0 {
             return Err(ContainerError::InvalidInput(
@@ -3287,9 +3388,8 @@ impl Container {
         let (size, pages, pages_id) = (e.size, &e.pages, e.pages_id());
         let room = data_room(self.params.page_size) as u64;
         let mut written = 0u64;
-        for i in 0..pages.len() {
-            let n = pages.len();
-            let (got_id, offset, chunk) = self.pages().nth_page(pages, i, n, KIND_DATA)?;
+        for (i, page) in self.pages().each(pages, KIND_DATA).enumerate() {
+            let (got_id, offset, chunk) = page?;
             if got_id != *pages_id {
                 return Err(ContainerError::Damaged("data page belongs to another file"));
             }

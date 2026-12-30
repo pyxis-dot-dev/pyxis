@@ -90,7 +90,7 @@ Byte layouts: [FORMAT.md](FORMAT.md) §8.
 ### 3.2 Policy rules (decided in Rust)
 
 All decisions live in `crates/pyxis-service/src/quick/policy.rs`: a pure function
-`decide(policy, marks, now, password_typed_in_this_process)`, unit-tested on desktop. Anything
+`decide(policy, marks, now, password_in_this_process)`, unit-tested on desktop. Anything
 unknown, unreadable, or out of range fails closed (**password required**):
 
 | Rule | Allowed choices | Strict | Balanced *(default)* | Relaxed |

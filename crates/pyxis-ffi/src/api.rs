@@ -355,7 +355,8 @@ impl PyxisHandle {
     }
 
     /// Android: lets the user choose a vault for a synced folder that another
-    /// app has, such as one for a server. It can only be viewed.
+    /// app has, such as one for a server. It can be changed if that app lets
+    /// Pyxis make files there.
     pub fn pick_remote_vault(&self) -> Result<Option<FfiFolderInfo>, FfiError> {
         self.service
             .pick_remote_vault()
@@ -381,10 +382,22 @@ impl PyxisHandle {
         self.service.clear_remote_cache().map_err(Into::into)
     }
 
-    /// Sets the encrypted ciphertext cache limit in bytes (`Some(0)` = RAM only).
-    #[frb(sync)]
-    pub fn set_remote_cache_limit(&self, limit_bytes: Option<u64>) {
-        self.service.set_remote_cache_limit(limit_bytes);
+    /// How much of each vault on a server is kept on this device, encrypted, in
+    /// bytes (`Some(0)` = nothing). It is saved, and what is over it is deleted.
+    pub fn set_remote_cache_limit(&self, limit_bytes: Option<u64>) -> Result<(), FfiError> {
+        self.service
+            .set_remote_cache_limit(limit_bytes)
+            .map_err(Into::into)
+    }
+
+    /// What is on this device of all vaults on servers, encrypted.
+    pub fn remote_cached_bytes(&self) -> Result<u64, FfiError> {
+        self.service.remote_cached_bytes().map_err(Into::into)
+    }
+
+    /// Deletes that. No vault has to be open.
+    pub fn clear_all_remote_caches(&self) -> Result<(), FfiError> {
+        self.service.clear_all_remote_caches().map_err(Into::into)
     }
 
     /// Lists saved direct remote vault profiles (Android TV).

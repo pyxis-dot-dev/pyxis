@@ -1,6 +1,8 @@
 [workspace]
 members = ["crates/pyxis-mlock", "crates/pyxis-core", "crates/pyxis-cli", "crates/pyxis-service", "crates/pyxis-ffi", "crates/pyxis-disc", "pyxis-sysd"]
 resolver = "2"
+# A patched copy of a crate from crates.io, not one of ours (see [patch] below).
+exclude = ["third_party"]
 
 # Shared package metadata. Each crate opts in with `{version,edition,license}.workspace = true`.
 # Dual license, the usual choice for Rust projects: users may pick either.
@@ -45,3 +47,8 @@ all = { level = "warn", priority = -1 }
 # encrypting a big file takes ~40x longer while you develop.
 [profile.dev.package.pyxis-core]
 opt-level = 3
+
+# The PDF parser with limits on how much a stream may unpack to
+# (third_party/hayro-syntax/PYXIS.md).
+[patch.crates-io]
+hayro-syntax = { path = "third_party/hayro-syntax" }

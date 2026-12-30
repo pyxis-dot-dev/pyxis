@@ -13,6 +13,7 @@ import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/context_menu.dart';
 import 'package:pyxis/features/viewer/slideshow_controller.dart';
+import 'package:pyxis/media/media_problem.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Modern encrypted photo lightbox with animated `PageView` swiping,
@@ -134,8 +135,9 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   }
 
   void _onPageChanged(int page) {
-    widget.app.autoLock.recordActivity();
     if (_slideshow.currentIndex == page) {
+      // The slideshow did it, which says nothing about whether somebody is
+      // there, or a key or button, which counted already.
       _prefetchNeighbors(page);
       return;
     }
@@ -917,13 +919,6 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
 }
 
 /// Why the photo [name] does not show.
-String _describeProblem(Object error, String name) {
-  final problem = PyxisUiError.from(error);
-  return problem.code == 'unreachable'
-      ? problem.toString()
-      : 'Could not display $name';
-}
-
 /// Individual photo page inside [PageView] featuring instant cached-thumbnail
 /// preview, smooth full-res fade-in, animated focal-point double-tap zoom, and
 /// pinch-to-zoom that yields cleanly to horizontal page swipes at 1.0x scale.
@@ -1283,7 +1278,7 @@ class _ZoomablePhotoPageState extends State<_ZoomablePhotoPage>
                         PyxisIcon('image', size: 48, color: p.muted),
                         const SizedBox(height: 8),
                         Text(
-                          _describeProblem(error, entry.name),
+                          describePictureProblem(error, entry.name),
                           textAlign: TextAlign.center,
                           style: TextStyle(color: p.muted),
                         ),

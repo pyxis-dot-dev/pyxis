@@ -119,6 +119,27 @@ class DuplicateScanResult {
         duplicateFiles: (json['duplicateFiles'] as num?)?.toInt() ?? 0,
         reclaimableBytes: (json['reclaimableBytes'] as num?)?.toInt() ?? 0,
       );
+
+  /// What is left of this scan when the vault holds [sizes] (entry id to
+  /// size) now. A file that is gone or has another size is no longer a known
+  /// copy, and one file alone is no duplicate.
+  DuplicateScanResult stillIn(Map<String, int> sizes) {
+    final left = [
+      for (final g in groups)
+        DuplicateGroup(
+          size: g.size,
+          entries: [
+            for (final e in g.entries)
+              if (sizes[e.id] == g.size) e,
+          ],
+        ),
+    ].where((g) => g.entries.length > 1).toList();
+    return DuplicateScanResult(
+      groups: left,
+      duplicateFiles: left.fold(0, (n, g) => n + g.entries.length - 1),
+      reclaimableBytes: left.fold(0, (n, g) => n + g.reclaimableBytes),
+    );
+  }
 }
 
 /// Abstract contract over `PyxisHandle` so UI slices can be tested cleanly in
@@ -192,7 +213,16 @@ abstract class PyxisBackend {
   /// Null if the open vault is not in another app.
   Future<FfiRemoteDetails?> remoteDetails();
   Future<void> clearRemoteCache();
-  void setRemoteCacheLimit(int? limitBytes);
+
+  /// How much of each vault on a server is kept on this device, encrypted
+  /// (0 = nothing). It is saved, and what is over it is deleted.
+  Future<void> setRemoteCacheLimit(int? limitBytes);
+
+  /// What is on this device of all vaults on servers, encrypted.
+  Future<int> remoteCachedBytes();
+
+  /// Deletes that. No vault has to be open.
+  Future<void> clearAllRemoteCaches();
 
   /// Direct remote vault profiles (Android TV: SFTP, WebDAV HTTPS, S3).
   Future<List<FfiDirectProfile>> directRemoteList();
@@ -585,9 +615,15 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<void> clearRemoteCache() => _handle.clearRemoteCache();
   @override
-  void setRemoteCacheLimit(int? limitBytes) => _handle.setRemoteCacheLimit(
-    limitBytes: limitBytes == null ? null : BigInt.from(limitBytes),
-  );
+  Future<void> setRemoteCacheLimit(int? limitBytes) =>
+      _handle.setRemoteCacheLimit(
+        limitBytes: limitBytes == null ? null : BigInt.from(limitBytes),
+      );
+  @override
+  Future<int> remoteCachedBytes() async =>
+      (await _handle.remoteCachedBytes()).toInt();
+  @override
+  Future<void> clearAllRemoteCaches() => _handle.clearAllRemoteCaches();
   @override
   Future<List<FfiDirectProfile>> directRemoteList() =>
       _handle.directRemoteList();

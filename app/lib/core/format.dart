@@ -72,9 +72,7 @@ int naturalCompare(String a, String b) {
       while (eb < b.length && _isDigit(b.codeUnitAt(eb))) {
         eb++;
       }
-      final na = BigInt.parse(a.substring(ia, ea));
-      final nb = BigInt.parse(b.substring(ib, eb));
-      final cmp = na.compareTo(nb);
+      final cmp = _compareNumbers(a, ia, ea, b, ib, eb);
       if (cmp != 0) return cmp;
       final lenCmp = (ea - ia).compareTo(eb - ib);
       if (lenCmp != 0) return lenCmp;
@@ -89,6 +87,24 @@ int naturalCompare(String a, String b) {
     ib++;
   }
   return a.length.compareTo(b.length);
+}
+
+/// Compares the digits of [a] from [ia] to [ea] with those of [b] as numbers
+/// of any length.
+int _compareNumbers(String a, int ia, int ea, String b, int ib, int eb) {
+  while (ia < ea && a.codeUnitAt(ia) == 0x30) {
+    ia++;
+  }
+  while (ib < eb && b.codeUnitAt(ib) == 0x30) {
+    ib++;
+  }
+  final longer = (ea - ia).compareTo(eb - ib);
+  if (longer != 0) return longer;
+  for (; ia < ea; ia++, ib++) {
+    final cmp = a.codeUnitAt(ia).compareTo(b.codeUnitAt(ib));
+    if (cmp != 0) return cmp;
+  }
+  return 0;
 }
 
 bool _isDigit(int c) => c >= 0x30 && c <= 0x39;
