@@ -8,10 +8,10 @@
 //! extra trailing bytes are ignored and overwritten on the next grow.
 
 use super::{
-    Container, ContainerError, CrashAt, Disk, EntryKind, GrowProgress, GrowProgressFn, IndexEntry,
-    IndexSize, LogicalIndex, MIN_PAGE_COUNT, NO_MOVES, Stamps, bit_set, check_lock, count_free,
-    data_payload_bytes, encode_superblock, expected_file_len, free_map_len, pages_for_bytes,
-    placeholder_pages, validate_create_params,
+    About, Container, ContainerError, CrashAt, Disk, EntryKind, GrowProgress, GrowProgressFn,
+    IndexEntry, IndexSize, LogicalIndex, MIN_PAGE_COUNT, NO_MOVES, Stamps, bit_set, check_lock,
+    count_free, data_payload_bytes, encode_superblock, expected_file_len, free_map_len,
+    pages_for_bytes, placeholder_pages, validate_create_params,
 };
 use crate::store::VaultLock;
 use crate::vault::{self, ContainerParams, Layout, new_entry_id};
@@ -110,6 +110,7 @@ pub fn page_count_for_contents(
             thumb_pages: placeholder_pages(n_thumb),
             pages_id: None,
             moves: NO_MOVES,
+            about: About::default(),
         });
     }
     // As long as the stamps of files that were added one after the other.
@@ -121,7 +122,7 @@ pub fn page_count_for_contents(
         layout: Layout::SingleFile,
     };
     let index = LogicalIndex::to_save(&params, preview, tags.clone(), stamps)?;
-    let n_index = IndexSize::of(&index)?.pages(&params)?;
+    let n_index = IndexSize::of(&index)?.pages_with_dates(entries.len(), &params)?;
     let needed = n_data.saturating_add(n_index.saturating_mul(2));
     capacity_pages_at_least(needed)
 }
@@ -367,10 +368,12 @@ impl Container {
                 thumb_pages: Vec::new(),
                 pages_id: None,
                 moves: NO_MOVES,
+                about: About::default(),
             });
         }
         let next = self.next_index(preview, self.index.tags.clone())?;
-        let n_index = i64::from(IndexSize::of(&next)?.pages(&self.params)?);
+        let size = IndexSize::of(&next)?;
+        let n_index = i64::from(size.pages_with_dates(sizes.len(), &self.params)?);
         // The same two rules as `would_exhaust_slack`, per commit, with the
         // free / pinned / live-index counts carried from one to the next.
         // Returns how many more free pages the worst commit lacks.

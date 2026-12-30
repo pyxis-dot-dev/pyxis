@@ -36,6 +36,7 @@ use crate::vault::{
 };
 use crate::{KdfParams, TAG_LEN, new_password_ok};
 use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
+use dates::About;
 pub(crate) use packs::PACK_PAGE_COUNT;
 use packs::{PackState, PackTable, Packs};
 use read::PageSource;
@@ -49,6 +50,7 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 mod compact;
+mod dates;
 mod grow;
 mod guard;
 #[cfg(test)]
@@ -68,6 +70,7 @@ mod stream;
 mod tests;
 
 pub use compact::{CompactionPlan, describe_compaction};
+pub use dates::{EntryDates, Taken};
 pub use grow::{
     GrowthPlan, PlannedEntry, available_disk_bytes, capacity_buckets, capacity_pages_at_least,
     describe_growth, format_byte_size, next_capacity_pages, page_count_for_contents,
@@ -123,7 +126,8 @@ const INDEX_VERSION_V1: u8 = 1;
 /// Second layout: entries, then the raw tags table.
 const INDEX_VERSION_V2: u8 = 2;
 /// Index TLV types (entry fields and sections) with this bit set must be
-/// understood; other unknown types are skipped (and not kept on rewrite).
+/// understood. Of the other unknown ones, a field stays with its entry until
+/// the content changes, and a section is skipped and not kept.
 const INDEX_CRITICAL: u16 = 0x8000;
 /// Index section: the tags table.
 const INDEX_SECTION_TAGS: u16 = 1;
@@ -379,6 +383,10 @@ pub struct ListedEntry {
     pub kind: EntryKind,
     pub size: u64,
     pub has_thumbnail: bool,
+    pub dates: EntryDates,
+    /// When the content was saved in the vault, in seconds since 1970 by the
+    /// clock of the device that did it.
+    pub saved_at: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -399,6 +407,7 @@ pub(crate) struct IndexEntry {
     /// The id its pages were written for, if it is not `id`.
     pub(crate) pages_id: Option<EntryId>,
     pub(crate) moves: Moves,
+    pub(crate) about: About,
 }
 
 /// How often this content and its thumbnail were put on other pages. Only
@@ -1384,6 +1393,7 @@ fn encode_index_body(
         if e.moves != NO_MOVES {
             encode_tlv(ENTRY_FIELD_MOVES, &e.moves.encode(), &mut rec);
         }
+        e.about.encode(&mut rec);
         body.extend_from_slice(&(rec.len() as u32).to_le_bytes());
         body.extend_from_slice(&rec);
     }
@@ -1488,6 +1498,7 @@ impl IndexSize {
             } else {
                 size.plus_record(e.name.len(), e.pages.len() + e.thumb_pages.len())
             };
+            size = size.plus_bytes(e.about.len());
             if size.plain > MAX_INDEX_BYTES {
                 return Err(DIRECTORY_TOO_LARGE);
             }
@@ -1515,11 +1526,12 @@ impl IndexSize {
         )
     }
 
-    /// With one more file, added by the writer whose change this is.
-    fn plus_new_file(self, name_len: usize, pages: u32) -> IndexSize {
+    /// With one more file, added by the writer whose change this is. Its
+    /// optional fields take `about` bytes.
+    fn plus_new_file(self, name_len: usize, pages: u32, about: usize) -> IndexSize {
         IndexSize {
             stamps: self.stamps.map(|len| len.saturating_add(stamps::ENTRY_LEN)),
-            ..self.plus_record(name_len, pages as usize)
+            ..self.plus_record(name_len, pages as usize).plus_bytes(about)
         }
     }
 
@@ -1719,6 +1731,8 @@ pub(crate) fn decode_index(
                         moves.ok_or(ContainerError::Damaged("index has a wrong move count"))?;
                 } else if kind & INDEX_CRITICAL != 0 {
                     return Err(ContainerError::UnsupportedFormat("index"));
+                } else {
+                    entry.about.read_field(kind, value);
                 }
             }
             entry
@@ -1977,6 +1991,7 @@ fn decode_entry_fixed(
         thumb_pages,
         pages_id: None,
         moves: NO_MOVES,
+        about: About::default(),
     })
 }
 
@@ -2025,6 +2040,10 @@ pub trait BatchAddSource {
     }
     fn name(&self, i: usize) -> &str;
     fn size(&self, i: usize) -> u64;
+    /// Asked just before [`open_reader`](Self::open_reader).
+    fn dates(&mut self, _i: usize) -> EntryDates {
+        EntryDates::default()
+    }
     fn stopped(&self) -> bool;
     fn open_reader(&mut self, i: usize) -> Result<Box<dyn Read + '_>, String>;
 }
@@ -2811,15 +2830,19 @@ impl Container {
 
     /// Names, sizes and types from the encrypted index (already decrypted).
     pub fn list(&self) -> Vec<ListedEntry> {
+        let stamps = &self.index.stamps.entries;
         self.index
             .entries
             .iter()
-            .map(|e| ListedEntry {
+            .enumerate()
+            .map(|(i, e)| ListedEntry {
                 id: e.id,
                 name: e.name.clone(),
                 kind: e.kind,
                 size: e.size,
                 has_thumbnail: !e.thumb_pages.is_empty(),
+                dates: e.about.dates(),
+                saved_at: stamps.get(i).map(|s| s.saved_at).filter(|&secs| secs != 0),
             })
             .collect()
     }
@@ -2856,8 +2879,21 @@ impl Container {
         size: u64,
         reader: &mut R,
     ) -> Result<EntryId, ContainerError> {
+        self.add_with_dates(lock, name, size, EntryDates::default(), reader)
+    }
+
+    /// [`add_from_reader`](Self::add_from_reader) for a file whose dates are
+    /// known.
+    pub fn add_with_dates<R: Read>(
+        &mut self,
+        lock: &VaultLock,
+        name: &str,
+        size: u64,
+        dates: EntryDates,
+        reader: &mut R,
+    ) -> Result<EntryId, ContainerError> {
         let id = alloc_unique_id(&self.index.by_id, &HashSet::new())?;
-        self.add_as(lock, id, name, size, reader)?;
+        self.add_as(lock, id, name, size, dates.into(), reader)?;
         Ok(id)
     }
 
@@ -2869,9 +2905,10 @@ impl Container {
         id: EntryId,
         name: &str,
         size: u64,
+        about: About,
         reader: &mut R,
     ) -> Result<(), ContainerError> {
-        let added = self.add_inner(lock, id, name, size, reader, None);
+        let added = self.add_inner(lock, id, name, size, about, reader, None);
         self.discard_failed(added)
     }
 
@@ -2885,16 +2922,19 @@ impl Container {
         crash: CrashAt,
     ) -> Result<EntryId, ContainerError> {
         let id = alloc_unique_id(&self.index.by_id, &HashSet::new())?;
-        self.add_inner(lock, id, name, size, reader, Some(crash))?;
+        let about = About::default();
+        self.add_inner(lock, id, name, size, about, reader, Some(crash))?;
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_inner<R: Read>(
         &mut self,
         lock: &VaultLock,
         id: EntryId,
         name: &str,
         size: u64,
+        about: About,
         reader: &mut R,
         crash: Option<CrashAt>,
     ) -> Result<(), ContainerError> {
@@ -2919,6 +2959,12 @@ impl Container {
             return Err(ContainerError::InvalidInput("page size is too small"));
         }
         let n_data = pages_for_bytes(room as u32, size)?;
+        let about = IndexSize::after_change_by(&self.index, &self.writer)?.that_fits(
+            about,
+            name.len(),
+            n_data,
+            &self.params,
+        );
         let mut new_entries = self.index.entries.clone();
         let pos = new_entries.len();
         new_entries.push(IndexEntry {
@@ -2931,6 +2977,7 @@ impl Container {
             thumb_pages: Vec::new(),
             pages_id: None,
             moves: NO_MOVES,
+            about,
         });
         let mut next = self.next_index(new_entries, self.index.tags.clone())?;
         let n_index = self.reserve(lock, &mut next, n_data)?;
@@ -3030,7 +3077,9 @@ impl Container {
                     continue;
                 }
             };
-            let mut next_size = staged_size.plus_new_file(name.len(), n_data);
+            let about = source.dates(i).into();
+            let about = staged_size.that_fits(about, name.len(), n_data, &self.params);
+            let mut next_size = staged_size.plus_new_file(name.len(), n_data, about.len());
             let n_index = match next_size.pages(&self.params) {
                 Ok(n) if self.index.entries.len() + staged.len() < MAX_ENTRIES as usize => n,
                 _ => {
@@ -3048,7 +3097,7 @@ impl Container {
                     used_ids.clear();
                     staged_size = IndexSize::after_change_by(&self.index, &self.writer)?;
                 }
-                let solo = staged_size.plus_new_file(name.len(), n_data);
+                let solo = staged_size.plus_new_file(name.len(), n_data, about.len());
                 next_size = match self.reserve_size(lock, solo, n_data) {
                     Ok(size) => size,
                     Err(e) => {
@@ -3087,6 +3136,7 @@ impl Container {
                         thumb_pages: Vec::new(),
                         pages_id: None,
                         moves: NO_MOVES,
+                        about,
                     });
                     *status = BatchAddStatus::Added(id);
                     uncommitted.push(i);
@@ -3616,6 +3666,7 @@ impl Container {
         entry.thumb_pages = Vec::new();
         entry.pages_id = None;
         entry.moves = NO_MOVES;
+        entry.about = entry.about.with_new_content(stamps::now());
         let mut next = self.next_index(new_entries, self.index.tags.clone())?;
         let n_index = self.reserve(lock, &mut next, n_data)?;
 

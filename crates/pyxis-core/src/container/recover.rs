@@ -1421,6 +1421,11 @@ impl Inspector {
                 pages_id: None,
                 moves: NO_MOVES,
                 name: old.name.clone(),
+                about: if size == old.size {
+                    old.about.clone()
+                } else {
+                    old.about.of_a_part()
+                },
                 ..*old
             };
             if new.kind == EntryKind::File {
@@ -1458,7 +1463,12 @@ impl Inspector {
         dest_lock: &VaultLock,
     ) -> Result<(), ContainerError> {
         let mut reader = self.pages(params).reader(entry, size);
-        dest.add_as(dest_lock, entry.id, &entry.name, size, &mut reader)
+        let about = if size == entry.size {
+            entry.about.clone()
+        } else {
+            entry.about.of_a_part()
+        };
+        dest.add_as(dest_lock, entry.id, &entry.name, size, about, &mut reader)
     }
 }
 
@@ -1551,7 +1561,7 @@ fn data_pages(page_size: u32, plan: &WorkPlan, index: &LogicalIndex) -> (u32, us
         };
         data = data.saturating_add(pages(bytes));
         data = data.saturating_add(pages(u64::from(thumb)));
-        names_len = names_len.saturating_add(e.name.len().saturating_add(64));
+        names_len = names_len.saturating_add(e.name.len().saturating_add(96));
     }
     (data, names_len)
 }

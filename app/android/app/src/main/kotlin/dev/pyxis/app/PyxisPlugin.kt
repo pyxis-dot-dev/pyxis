@@ -479,6 +479,7 @@ class PyxisPlugin(private val activity: FragmentActivity) {
         DocumentsContract.Document.COLUMN_MIME_TYPE,
         DocumentsContract.Document.COLUMN_SIZE,
         DocumentsContract.Document.COLUMN_FLAGS,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED,
       )
       val giveUpAt = SystemClock.elapsedRealtime() + LOADING_MS
       while (true) {
@@ -499,6 +500,7 @@ class PyxisPlugin(private val activity: FragmentActivity) {
             child.put("mime", text(2) ?: "")
             child.put("size", number(3).coerceAtLeast(0L))
             child.put("flags", number(4))
+            child.put("modified", number(5))
             children.put(child)
           }
           val extras: Bundle? = c.extras

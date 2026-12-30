@@ -581,6 +581,7 @@ fn sample_index() -> LogicalIndex {
         thumb_pages: Vec::new(),
         pages_id: None,
         moves: NO_MOVES,
+        about: Default::default(),
     };
     let mut tags = Tags::new();
     tags.add(&[[1; 16], [3; 16]], "beach").unwrap();
@@ -676,7 +677,7 @@ fn the_size_of_an_index_is_known_before_files_are_added() {
     for name in ["first file", "2"] {
         let size = IndexSize::after_change_by(&c.index, &c.writer)
             .unwrap()
-            .plus_new_file(name.len(), 3);
+            .plus_new_file(name.len(), 3, 0);
         let data = vec![1; data_room(PAGE) * 2 + 1];
         c.add(&lock, name, &data).unwrap();
         let saved =
@@ -998,6 +999,7 @@ fn an_index_at_the_size_limit_is_saved_without_stamps() {
             thumb_pages: Vec::new(),
             pages_id: None,
             moves: NO_MOVES,
+            about: Default::default(),
         })
         .collect();
     let stamps = Stamps::baseline(&index_page([1; 16]), &entries, &Tags::new());
@@ -1010,7 +1012,7 @@ fn an_index_at_the_size_limit_is_saved_without_stamps() {
     let index = LogicalIndex::to_save(&params, entries, Tags::new(), stamps).unwrap();
     let size = IndexSize::of(&index).unwrap();
     assert!(size.plain <= MAX_INDEX_BYTES);
-    assert!(size.plus_new_file(0, 0).stamps.is_none());
+    assert!(size.plus_new_file(0, 0, 0).stamps.is_none());
     assert!(index.stamps_section.is_none());
 
     let blob = encode_index(&params, 7, &index).unwrap();

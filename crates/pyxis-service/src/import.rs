@@ -47,6 +47,9 @@ pub struct ImportItem {
     /// and delete the original after it is safely in the vault. Always
     /// `None` on a desktop.
     pub origin: Option<String>,
+    /// Android: when the file was last changed (seconds since 1970), if the
+    /// app that holds it says so. Otherwise the open file is asked.
+    pub modified: Option<i64>,
 }
 
 /// A file handle opened before the import starts (Android picker). Taken
@@ -210,6 +213,7 @@ pub fn plan_folder_import(root: &Path, prefix: &str) -> Result<ImportPlan, Strin
                     source: item.path(),
                     opened: None,
                     origin: None,
+                    modified: None,
                     name,
                     size,
                     size_known: true,
@@ -280,6 +284,7 @@ pub fn plan_dropped(paths: &[PathBuf], prefix: &str) -> Result<ImportPlan, Strin
                     source: path.clone(),
                     opened: None,
                     origin: None,
+                    modified: None,
                     name,
                     size: meta.len(),
                     size_known: true,
