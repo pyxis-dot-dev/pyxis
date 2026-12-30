@@ -675,6 +675,12 @@ impl PyxisHandle {
             .map_err(Into::into)
     }
 
+    pub fn save_picture_thumb(&self, id: String, bytes: Vec<u8>) -> Result<(), FfiError> {
+        self.service
+            .save_picture_thumb(&id, bytes)
+            .map_err(Into::into)
+    }
+
     pub fn generate_video_thumb(&self, id: String) -> Result<bool, FfiError> {
         self.service.generate_video_thumb(&id).map_err(Into::into)
     }

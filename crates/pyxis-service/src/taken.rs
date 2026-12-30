@@ -407,6 +407,46 @@ fn exif_item<R: Read + Seek>(file: &mut Pieces<'_, R>, meta: Range<u64>) -> Opti
     place_of_item(&places, exif_item_id(&names)?)
 }
 
+/// How many pixels the largest picture in a HEIC or AVIF file has, by what the
+/// file says. 0 if it says nothing: no decoder can do anything with it then.
+pub(crate) fn heif_pixels(data: &[u8]) -> u64 {
+    let len = data.len() as u64;
+    let mut file = Pieces {
+        file: &mut std::io::Cursor::new(data),
+        len,
+        reads: MAX_READS,
+        bytes: MAX_BYTES,
+    };
+    let mut most = 0;
+    each_box(&mut file, 0..len, |file, kind, meta| {
+        if kind != *b"meta" || meta.end - meta.start < 4 {
+            return true;
+        }
+        each_box(file, meta.start + 4..meta.end, |file, kind, iprp| {
+            if kind != *b"iprp" {
+                return true;
+            }
+            each_box(file, iprp, |file, kind, ipco| {
+                if kind != *b"ipco" {
+                    return true;
+                }
+                each_box(file, ipco, |file, kind, size| {
+                    if kind == *b"ispe"
+                        && let Some(size) = file.read(size.start, 12)
+                    {
+                        most = most.max(number(&size[4..8]) * number(&size[8..12]));
+                    }
+                    true
+                });
+                true
+            });
+            true
+        });
+        true
+    });
+    most
+}
+
 fn exif_item_id(iinf: &[u8]) -> Option<u64> {
     let mut rest = Fields(iinf);
     let version = rest.number(4)? >> 24;
@@ -607,6 +647,30 @@ pub(crate) mod tests {
         let inner = inner.concat();
         let len = (inner.len() as u32 + 8).to_be_bytes();
         [&len[..], kind, &inner].concat()
+    }
+
+    /// The boxes that say how large a picture is, and no picture.
+    pub(crate) fn heif_of(width: u32, height: u32) -> Vec<u8> {
+        let size = |w: u32, h: u32| a_box(b"ispe", &[&[0; 4], &w.to_be_bytes(), &h.to_be_bytes()]);
+        // The tiles, the picture, and the preview.
+        let sizes = [size(512, 512), size(width, height), size(320, 240)].concat();
+        let iprp = a_box(b"iprp", &[&a_box(b"ipco", &[&sizes])]);
+        [
+            a_box(b"ftyp", &[b"heic\0\0\0\0mif1heic"]),
+            a_box(b"meta", &[&[0; 4], &iprp]),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn the_size_of_a_heif_picture_is_that_of_the_largest() {
+        assert_eq!(heif_pixels(&heif_of(4032, 3024)), 4032 * 3024);
+        let huge = u64::from(u32::MAX) * u64::from(u32::MAX);
+        assert_eq!(heif_pixels(&heif_of(u32::MAX, u32::MAX)), huge);
+        assert_eq!(heif_pixels(b"no picture"), 0);
+        for len in 0..heif_of(9, 9).len() {
+            assert!(heif_pixels(&heif_of(9, 9)[..len]) <= 512 * 512);
+        }
     }
 
     fn heic_with(exif: &[u8]) -> Vec<u8> {

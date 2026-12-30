@@ -188,6 +188,7 @@ calls! { w =>
     [Reads] video_source();
     [Reads] video_problem(w.id("clip.mp4"));
     [Changes] save_video_thumb(w.id("clip.mp4"), PNG.into());
+    [Previews] save_picture_thumb(w.id("pic.png"), PNG.into());
     [Previews] generate_video_thumb(w.id("clip.mp4"));
 
     // Import, share inbox & export

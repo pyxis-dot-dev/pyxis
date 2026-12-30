@@ -409,7 +409,10 @@ class PyxisAppController extends ChangeNotifier {
   /// Clears previously failed video thumbnail jobs and bumps their cache
   /// versions so the gallery retries them (e.g. after growing a full vault).
   void retryFailedVideoThumbs() {
-    final retried = mediaSession?.videoThumbs.resetFailed() ?? const <String>[];
+    final retried = [
+      ...?mediaSession?.videoThumbs.resetFailed(),
+      ...?mediaSession?.pictureThumbs.resetFailed(),
+    ];
     if (retried.isEmpty) return;
     for (final entryId in retried) {
       mediaCache.evict(entryId, thumb: true, full: false);
@@ -423,6 +426,7 @@ class PyxisAppController extends ChangeNotifier {
   Future<void> reloadAfterMerge() async {
     await audio.stop();
     mediaSession?.videoThumbs.resetFailed();
+    mediaSession?.pictureThumbs.resetFailed();
     mediaCache.clearOnLock();
     for (final entry in entryList?.entries ?? const <FfiEntryInfo>[]) {
       _thumbVersions[entry.id] = (_thumbVersions[entry.id] ?? 0) + 1;

@@ -54,6 +54,7 @@ void main() {
       final damaged = PyxisUiError(code: 'damaged', message: 'Bad.');
       for (final (error, name, says) in [
         (Exception('codec'), 'a.avif', contains('Android 12')),
+        (Exception('codec'), 'IMG_1.HEIC', contains('Android 9')),
         (Exception('codec'), 'a.jpg', 'Could not display a.jpg'),
         (damaged, 'a.avif', 'Could not display a.avif'),
         (PyxisUiError(code: 'unreachable', message: 'Gone.'), 'a.avif', 'Gone.'),

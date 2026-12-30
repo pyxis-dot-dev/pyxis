@@ -782,11 +782,16 @@ class _TvMediaGridCard extends StatelessWidget {
                         fit: BoxFit.cover,
                         width: double.infinity,
                         height: double.infinity,
-                        errorBuilder: (_, _, _) => PyxisIcon(
-                          _iconForKind(entry.kind),
-                          size: 34,
-                          color: p.muted,
-                        ),
+                        errorBuilder: (_, error, _) {
+                          if (entry.kind == 'image') {
+                            media.onPicturePreviewFailed(entry.id, error);
+                          }
+                          return PyxisIcon(
+                            _iconForKind(entry.kind),
+                            size: 34,
+                            color: p.muted,
+                          );
+                        },
                       )
                     : PyxisIcon(
                         _iconForKind(entry.kind),

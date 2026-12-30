@@ -12,7 +12,7 @@ stops, and unlocks it again.
 
 The TV app opens a vault on an SFTP server, with the keys of a remote control
 only: it checks the server's key, must refuse to save the login on a device
-without a hardware keystore, shows a picture and plays a video, locks, starts
+without a hardware keystore, shows a PNG and a HEIC picture and plays a video, locks, starts
 again, and must refuse a server with another key. It also opens a vault on a USB
 drive, which must not change, and must lock it when the drive is pulled out. The server is OpenSSH on this machine. That makes a system
 user, so this part runs only on GitHub Actions.
@@ -43,6 +43,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import heic_sample
+
 PHONE, TV = "dev.pyxis.app", "dev.pyxis.tv"
 # In both.
 ACTIVITY = "dev.pyxis.app.MainActivity"
@@ -65,6 +67,8 @@ REMOTE_SHOT = "/data/local/tmp/pyxis-shot.raw"
 
 # What is in the TV's vault: the names of the files, and a text inside them.
 PICTURE = "tv-picture-6185.png"
+# Comes after the other one. Only Android can decode it.
+IPHONE_PICTURE = "tv-picture-7185.heic"
 VIDEO = "tv-video-6185.mp4"
 IN_THE_FILES = "plaintext-of-the-tv-vault-6185"
 USB_VAULT = "UsbVault"
@@ -466,6 +470,7 @@ class Server:
         if os.environ.get("GITHUB_ACTIONS") != "true":
             raise Failure("this makes a system user and an SSH server: only on GitHub Actions")
         (folder / PICTURE).write_bytes(picture())
+        (folder / IPHONE_PICTURE).write_bytes(heic_sample.heic())
         self.run("ffmpeg", "-loglevel", "error",
                  "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24",
                  "-f", "lavfi", "-i", "sine=frequency=440",
@@ -478,7 +483,7 @@ class Server:
         vault = folder / "vault"
         pyxis = (str(cli), "--password-stdin")
         self.run(*pyxis, "create", "--synced", str(vault), stdin=PASSWORD)
-        for file in (PICTURE, VIDEO):
+        for file in (PICTURE, IPHONE_PICTURE, VIDEO):
             self.run(*pyxis, "add", str(vault), str(folder / file), stdin=PASSWORD)
         self.on_usb = folder / USB_VAULT
         self.run(*pyxis, "create", "--pages", "8", str(self.on_usb), stdin=PASSWORD)
@@ -652,10 +657,14 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
 
     step("Look at the picture")
     emu.choose(re.escape(PICTURE), "RIGHT", "DOWN")
-    # Until the picture is there, and if it never comes, its size is.
-    emu.wait_until("the picture appears", lambda nodes: "1 / 1" in lines(nodes) and not any(
-        re.fullmatch(r"[\d.]+ [KM]?B", line) for line in lines(nodes)))
-    emu.check_screenshot_is_blank()
+    for number in (1, 2):
+        # Until the picture is there, and if it never comes, its size is.
+        emu.wait_until(f"picture {number} appears", lambda nodes: (
+            f"{number} / 2" in lines(nodes)
+            and not any(re.fullmatch(r"[\d.]+ [KM]?B", line) for line in lines(nodes))))
+        emu.check_screenshot_is_blank()
+        if number == 1:
+            emu.press("DPAD_RIGHT")
     emu.press("BACK")
     emu.wait_for(in_the_vault, tappable=True)
 
@@ -712,7 +721,7 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
     step("Check that nothing readable is left on the TV")
     if not emu.files_with(server.HOST):
         raise Failure("the saved server is not in the app's files, so a search proves nothing")
-    for text in (*PASSWORDS, PICTURE, VIDEO, IN_THE_FILES):
+    for text in (*PASSWORDS, PICTURE, IPHONE_PICTURE, VIDEO, IN_THE_FILES):
         if files := emu.files_with(text):
             raise Failure(f"{text!r} is in the app's files: {files}")
 

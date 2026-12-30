@@ -1788,6 +1788,31 @@ impl AppService {
         self.with_checked_session(|session| seal_video_thumb(session, &id, fitted))
     }
 
+    /// Keeps the preview that the app made of a picture, because only the
+    /// device can decode it. As with other photos, it is saved later together
+    /// with others, and stays in memory if it can't be.
+    pub fn save_picture_thumb(&self, id: &str, bytes: Vec<u8>) -> Result<(), AppError> {
+        let id = parse_id(id)?;
+        self.ensure_not_rekeying()?;
+        let fitted = media::fit_video_thumbnail(bytes).map_err(AppError::from)?;
+        self.with_checked_session(|session| {
+            let (name, _) = session.container_meta(&id)?;
+            if media::kind_of(&name) != "image" {
+                return Err(AppError::from("only pictures can have such a preview"));
+            }
+            let mime = pyxis_core::thumbs::classify_image(&fitted)
+                .map_err(|e| AppError::from(format!("{e}")))?;
+            let thumb = media::Thumb::new(fitted, mime);
+            let mut thumbs = guard(&session.thumbs);
+            if session.closed.load(Ordering::SeqCst) {
+                return Err(AppError::locked());
+            }
+            session.queue_container_image_thumb(id, thumb.bytes.clone());
+            thumbs.insert(id, thumb);
+            Ok(())
+        })
+    }
+
     pub fn generate_video_thumb(&self, id: &str) -> Result<bool, AppError> {
         if self.device.pyxis_os {
             let _ = id;

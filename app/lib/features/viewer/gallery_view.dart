@@ -928,6 +928,9 @@ class _TileThumb extends StatelessWidget {
         if (entry.kind == 'video' && !(app.vaultInfo?.remote ?? false)) {
           media.videoThumbs.enqueue(entry.id);
         }
+        if (entry.kind == 'image') {
+          media.onPicturePreviewFailed(entry.id, error);
+        }
         return Container(
           color: p.panel2,
           alignment: Alignment.center,
