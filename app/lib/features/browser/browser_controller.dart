@@ -93,7 +93,7 @@ class BrowserController extends ChangeNotifier {
         tagsReadOnly: true,
       );
 
-  (FfiEntryList, String, String, bool, SortKey, SortDir)? _itemsAreFor;
+  (FfiEntryList, String, String, bool, SortKey, SortDir, bool)? _itemsAreFor;
   Set<String> _itemsAreForTags = const {};
   List<BrowserItem> _items = const [];
 
@@ -108,6 +108,7 @@ class BrowserController extends ChangeNotifier {
       searchWholeVault,
       sortKey,
       sortDir,
+      viewMode == ViewMode.timeline,
     );
     if (wanted != _itemsAreFor || !setEquals(activeTags, _itemsAreForTags)) {
       _items = List.unmodifiable(
@@ -119,6 +120,7 @@ class BrowserController extends ChangeNotifier {
           activeTags: activeTags,
           sortKey: sortKey,
           sortDir: sortDir,
+          timeline: viewMode == ViewMode.timeline,
         ),
       );
       _itemsAreFor = wanted;
@@ -138,6 +140,12 @@ class BrowserController extends ChangeNotifier {
     }
     return _tree;
   }
+
+  /// Whether [visibleItems] are in the order of their dates, with a heading
+  /// for each month.
+  bool get showsMonths =>
+      viewMode == ViewMode.timeline ||
+      (viewMode == ViewMode.grid && sortKey == SortKey.date);
 
   bool get hasSelection => selectedKeys.isNotEmpty;
   int get selectionCount => selectedKeys.length;
@@ -241,13 +249,17 @@ class BrowserController extends ChangeNotifier {
       sortDir = sortDir == SortDir.asc ? SortDir.desc : SortDir.asc;
     } else {
       sortKey = key;
-      sortDir = SortDir.asc;
+      sortDir = key == SortKey.date ? SortDir.desc : SortDir.asc;
     }
     notifyListeners();
   }
 
   void setViewMode(ViewMode mode) {
     if (viewMode == mode) return;
+    // Something selected may not be on the screen any more.
+    if (mode == ViewMode.timeline || viewMode == ViewMode.timeline) {
+      selectedKeys.clear();
+    }
     viewMode = mode;
     notifyListeners();
   }

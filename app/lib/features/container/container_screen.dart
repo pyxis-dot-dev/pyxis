@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/backend.dart';
 import 'package:pyxis/core/errors.dart';
+import 'package:pyxis/core/file_date.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/theme.dart';
 import 'package:pyxis/features/auth/app_controller.dart';
@@ -37,6 +38,7 @@ class _ContainerScreenState extends State<ContainerScreen> {
   FfiSalvageView? _salvageReport;
   DuplicateScanResult? _duplicates;
   bool _scanningDuplicates = false;
+  bool _findingDates = false;
   PyxisUiError? _error;
   String? _status;
   bool _loading = false;
@@ -165,6 +167,80 @@ class _ContainerScreenState extends State<ContainerScreen> {
       release();
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  Future<void> _findDates() async {
+    widget.app.clearProgress();
+    setState(() {
+      _findingDates = _loading = true;
+      _error = null;
+      _status = null;
+    });
+    final release = widget.app.autoLock.beginHold();
+    try {
+      final res = await widget.app.backend.findDates();
+      await widget.app.refreshVault();
+      if (mounted) {
+        setState(
+          () => _status = res.found == 0
+              ? 'None of these files says when it was taken.'
+              : 'Found the date of ${formatCount(res.found)} of '
+                    '${plural(res.lookedAt, 'file')}.',
+        );
+      }
+    } catch (e) {
+      final error = PyxisUiError.from(e);
+      if (mounted && error.code != 'cancelled') {
+        setState(() => _error = error);
+      }
+    } finally {
+      release();
+      widget.app.clearProgress();
+      if (mounted) setState(() => _findingDates = _loading = false);
+    }
+  }
+
+  Widget _buildDatesCard(int undated) {
+    final p = PyxisPalette.of(context);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Dates of photos and videos',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'The vault does not know when ${plural(undated, 'photo or video', 'photos and videos')} '
+              'here ${undated == 1 ? 'was' : 'were'} taken. Pyxis can look it up in the files, for the timeline.',
+              style: TextStyle(color: p.muted, fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            if (_findingDates)
+              ListenableBuilder(
+                listenable: widget.app,
+                builder: (context, _) => Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: widget.app.progress == null
+                      ? const LinearProgressIndicator()
+                      : ProgressPanel(
+                          progress: widget.app.progress!,
+                          onCancel: widget.app.cancelOperation,
+                        ),
+                ),
+              ),
+            OutlinedButton(
+              key: const Key('find-dates'),
+              onPressed: _loading ? null : _findDates,
+              child: Text(_findingDates ? 'Looking…' : 'Find dates'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _scanDuplicates() async {
@@ -343,6 +419,8 @@ class _ContainerScreenState extends State<ContainerScreen> {
     final compact = _compactionPlan;
     final readOnly = widget.app.vaultInfo?.readOnly ?? false;
     final isRemote = widget.app.vaultInfo?.remote ?? false;
+    final entries = widget.app.entryList?.entries ?? const [];
+    final undated = entries.where((e) => e.lacksTakenDate).length;
     final isAndroid = widget.app.platformInfo.platform == 'android';
 
     return Scaffold(
@@ -575,6 +653,10 @@ class _ContainerScreenState extends State<ContainerScreen> {
                   ),
                 ),
               ),
+              const SizedBox(height: 14),
+            ],
+            if (!readOnly && undated > 0) ...[
+              _buildDatesCard(undated),
               const SizedBox(height: 14),
             ],
             // Encrypted content-hash duplicate finder card

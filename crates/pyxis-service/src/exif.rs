@@ -523,7 +523,7 @@ impl AppService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Session;
     use crate::providers::HostProviders;
@@ -533,7 +533,7 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    fn setup_service() -> (TempDir, Arc<AppService>) {
+    pub(crate) fn setup_service() -> (TempDir, Arc<AppService>) {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("cfg");
         let data = dir.path().join("data");

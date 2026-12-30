@@ -1194,7 +1194,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final grid = tester.widget<GridView>(find.byType(GridView));
+      final grid = tester.widget<CustomScrollView>(find.byType(CustomScrollView));
       final ctrl = grid.controller!;
       ctrl.jumpTo(250.0);
       await tester.pump();

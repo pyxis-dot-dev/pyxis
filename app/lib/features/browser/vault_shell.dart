@@ -1001,11 +1001,7 @@ class _VaultShellState extends State<VaultShell> {
                                     child: Row(
                                       children: [
                                         Expanded(
-                                          child: Text(switch (key) {
-                                            SortKey.name => 'Sort by Name',
-                                            SortKey.size => 'Sort by Size',
-                                            SortKey.type => 'Sort by Type',
-                                          }),
+                                          child: Text('Sort by ${key.label}'),
                                         ),
                                         if (browser.sortKey == key)
                                           Text(
@@ -1038,15 +1034,19 @@ class _VaultShellState extends State<VaultShell> {
                             ),
                             const SizedBox(width: 6),
                             Tooltip(
-                              message: browser.viewMode == ViewMode.grid
-                                  ? 'Switch to list view'
-                                  : 'Switch to grid view',
+                              message: switch (browser.viewMode) {
+                                ViewMode.grid => 'Switch to list view',
+                                ViewMode.list => 'Switch to timeline',
+                                ViewMode.timeline => 'Switch to grid view',
+                              },
                               child: InkWell(
                                 borderRadius: BorderRadius.circular(8),
                                 onTap: () => browser.setViewMode(
-                                  browser.viewMode == ViewMode.grid
-                                      ? ViewMode.list
-                                      : ViewMode.grid,
+                                  switch (browser.viewMode) {
+                                    ViewMode.grid => ViewMode.list,
+                                    ViewMode.list => ViewMode.timeline,
+                                    ViewMode.timeline => ViewMode.grid,
+                                  },
                                 ),
                                 child: Container(
                                   width: 40,
@@ -1058,9 +1058,11 @@ class _VaultShellState extends State<VaultShell> {
                                   ),
                                   alignment: Alignment.center,
                                   child: PyxisIcon(
-                                    browser.viewMode == ViewMode.grid
-                                        ? 'list'
-                                        : 'layout-grid',
+                                    switch (browser.viewMode) {
+                                      ViewMode.grid => 'list',
+                                      ViewMode.list => 'calendar',
+                                      ViewMode.timeline => 'layout-grid',
+                                    },
                                     size: 16,
                                   ),
                                 ),
@@ -1253,19 +1255,12 @@ class _VaultShellState extends State<VaultShell> {
                         PopupMenuButton<SortKey>(
                           tooltip: 'Sort',
                           onSelected: browser.setSort,
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(
-                              value: SortKey.name,
-                              child: Text('Sort by Name'),
-                            ),
-                            PopupMenuItem(
-                              value: SortKey.size,
-                              child: Text('Sort by Size'),
-                            ),
-                            PopupMenuItem(
-                              value: SortKey.type,
-                              child: Text('Sort by Type'),
-                            ),
+                          itemBuilder: (_) => [
+                            for (final key in SortKey.values)
+                              PopupMenuItem(
+                                value: key,
+                                child: Text('Sort by ${key.label}'),
+                              ),
                           ],
                           child: Container(
                             padding: const EdgeInsets.symmetric(
@@ -1303,6 +1298,11 @@ class _VaultShellState extends State<VaultShell> {
                               value: ViewMode.list,
                               icon: PyxisIcon('list', size: 15),
                               tooltip: 'List view',
+                            ),
+                            ButtonSegment(
+                              value: ViewMode.timeline,
+                              icon: PyxisIcon('calendar', size: 15),
+                              tooltip: 'Timeline of photos and videos',
                             ),
                           ],
                           selected: {browser.viewMode},
@@ -1481,6 +1481,8 @@ class _VaultShellState extends State<VaultShell> {
                                 child: _EmptyBrowserView(
                                   hasFilters: browser.searchQuery.isNotEmpty ||
                                       browser.activeTags.isNotEmpty,
+                                  isTimeline:
+                                      browser.viewMode == ViewMode.timeline,
                                   onClearFilters: () {
                                     _searchCtrl.clear();
                                     browser.setSearch('');
@@ -1614,11 +1616,13 @@ class _ActiveFilterBanner extends StatelessWidget {
 class _EmptyBrowserView extends StatelessWidget {
   const _EmptyBrowserView({
     required this.hasFilters,
+    required this.isTimeline,
     required this.onClearFilters,
     this.onAddFiles,
   });
 
   final bool hasFilters;
+  final bool isTimeline;
   final VoidCallback onClearFilters;
   final VoidCallback? onAddFiles;
 
@@ -1638,7 +1642,11 @@ class _EmptyBrowserView extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             Text(
-              hasFilters ? 'No matching files.' : 'This folder is empty.',
+              hasFilters
+                  ? 'No matching files.'
+                  : isTimeline
+                  ? 'No photos or videos here.'
+                  : 'This folder is empty.',
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 8),

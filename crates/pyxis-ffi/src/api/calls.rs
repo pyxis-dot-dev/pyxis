@@ -341,6 +341,7 @@ calls! { w =>
     [Reads] search_text_files("hello".into());
     [Changes] strip_image_metadata(w.id("pic.png"));
     [Reads Long] find_duplicates();
+    [Changes Long Local] find_dates();
 
     // Keyfile 2FA & recovery key
     [Reads] pick_keyfile() after w.picks("new.txt");
@@ -455,6 +456,10 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00
 \x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x0etEXtAuthor\x00someone\xbf\x83\xd1\xc0\x00\x00\x00\x10\
 IDATx\x9ccPph\x00\"\x06\x08\x05\x00\x17\x0e\x03\x81\xa1\xb7u\x01\x00\x00\x00\x00IEND\xaeB`\x82";
 
+/// Says when it was made.
+const DATED_MP4: &[u8] =
+    b"\0\0\0\x10ftypisom\0\0\0\0\0\0\0\x1cmoov\0\0\0\x14mvhd\0\0\0\0\xe8\0\0\0\0\0\0\0";
+
 /// Has `in.txt` in it.
 const ZIP: &[u8] = b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x86\xa6\x106\x05\x00\x00\x00\
 \x05\x00\x00\x00\x06\x00\x00\x00in.txthelloPK\x01\x02\x14\x03\x14\x00\x00\x00\x00\x00\x00\x00!\x00\
@@ -500,10 +505,11 @@ impl Template {
         disc.file("pic.png", PNG);
         disc.file("note.txt", b"hello from the disc");
         disc.file("guide.pdf", PDF.as_bytes());
-        let files: [(&str, &[u8]); 7] = [
+        let files: [(&str, &[u8]); 8] = [
             ("note.txt", b"hello"),
             ("Trip/day.txt", b"hello"),
             ("pic.png", PNG),
+            ("dated.mp4", DATED_MP4),
             ("in.zip", ZIP),
             ("guide.pdf", PDF.as_bytes()),
             ("disc.iso", &disc.build().bytes),
@@ -621,7 +627,8 @@ impl World {
                     bad[slot * PAGE as usize + 50] ^= 0xff;
                     fs::write(&file, bad).unwrap();
                     self.app.unlock(PASSWORD.into()).unwrap();
-                    if !self.app.list_entries().unwrap().entries.is_empty() {
+                    let entries = self.app.list_entries().unwrap().entries;
+                    if entries.len() == template(self.kind).ids.len() {
                         break;
                     }
                     self.selects_again();

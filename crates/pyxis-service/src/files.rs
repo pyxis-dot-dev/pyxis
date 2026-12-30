@@ -16,7 +16,7 @@
 
 use crate::AppError;
 use crate::{AppService, Session, guard, parse_id};
-use pyxis_core::container::{ContainerChanges, ContainerError, EntryKind};
+use pyxis_core::container::{ContainerChanges, ContainerError, EntryDates, EntryKind};
 use pyxis_core::ops::{self, Decision, Source};
 use pyxis_core::store;
 use pyxis_core::vault::{EntryId, clean_entry_path};
@@ -332,6 +332,7 @@ pub struct ExportJob {
     pub name: String,
     pub kind: EntryKind,
     pub size: u64,
+    pub dates: EntryDates,
     /// The selected folder it was found in ("Trip"); `None` when the entry
     /// itself was selected.
     pub root: Option<String>,
@@ -358,6 +359,7 @@ pub fn export_jobs(session: &Session, srcs: &[Source]) -> Result<Vec<ExportJob>,
                     name: entry.name.clone(),
                     kind: entry.kind,
                     size: entry.size,
+                    dates: entry.dates,
                     root: None,
                 });
             }
@@ -378,6 +380,7 @@ pub fn export_jobs(session: &Session, srcs: &[Source]) -> Result<Vec<ExportJob>,
                         name: entry.name.clone(),
                         kind: entry.kind,
                         size: entry.size,
+                        dates: entry.dates,
                         root: Some(path.clone()),
                     });
                 }
@@ -395,6 +398,7 @@ struct DesktopExportItem {
     dirs: Vec<String>,
     file: Option<String>,
     size: u64,
+    dates: EntryDates,
 }
 
 fn is_safe_path_segment(seg: &str) -> bool {
@@ -471,6 +475,7 @@ fn plan_desktop_item(job: &ExportJob, windows: bool) -> Result<DesktopExportItem
         dirs,
         file,
         size,
+        dates: job.dates,
     })
 }
 
@@ -671,7 +676,10 @@ fn export_container_entries(
             );
             let (_, written) = session.container_export(&item.id, &mut out)?;
             out.flush().map_err(AppError::of)?;
-            out.get_ref().get_ref().sync_all().map_err(AppError::of)?;
+            let file = out.get_ref().get_ref();
+            // Some disks take no dates. The file is what matters.
+            let _ = item.dates.set_on(file);
+            file.sync_all().map_err(AppError::of)?;
             drop(out);
             Ok::<u64, AppError>(written)
         })();
@@ -1170,8 +1178,12 @@ mod tests {
             _lock,
             _container,
         ));
+        let last_year = EntryDates {
+            modified: Some(1_700_000_000),
+            taken: None,
+        };
         let good = session
-            .container_add_from_reader("good.txt", 3, &mut std::io::Cursor::new(b"AAA"))
+            .container_add_with_dates("good.txt", 3, last_year, &mut std::io::Cursor::new(b"AAA"))
             .unwrap();
         let taken = session
             .container_add_from_reader("taken.txt", 3, &mut std::io::Cursor::new(b"new"))
@@ -1211,6 +1223,9 @@ mod tests {
         assert!(!result.cancelled);
 
         assert_eq!(std::fs::read(dest.join("good.txt")).unwrap(), b"AAA");
+        let good = std::fs::metadata(dest.join("good.txt")).unwrap();
+        let time = EntryDates::changed_at(good.modified().unwrap());
+        assert_eq!(time, last_year);
         assert_eq!(std::fs::read(dest.join("taken.txt")).unwrap(), b"keep me");
         assert_eq!(std::fs::read(dest.join("taken (2).txt")).unwrap(), b"new");
         assert_eq!(
@@ -1434,6 +1449,7 @@ mod tests {
                 name: bad.into(),
                 kind: EntryKind::File,
                 size: 1,
+                dates: EntryDates::default(),
                 root: None,
             };
             assert!(
@@ -1449,6 +1465,7 @@ mod tests {
             name: "Trip/CON/aux:1?.txt".into(),
             kind: EntryKind::File,
             size: 10,
+            dates: EntryDates::default(),
             root: Some("Trip".into()),
         };
         let planned = plan_desktop_item(&win_job, true).unwrap();

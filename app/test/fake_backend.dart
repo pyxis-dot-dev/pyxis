@@ -2106,6 +2106,32 @@ class FakePyxisBackend implements PyxisBackend {
     );
   }
 
+  /// What [findDates] finds, by the id of the file: seconds since 1970.
+  Map<String, int> datesInFiles = {};
+
+  @override
+  Future<FfiFoundDates> findDates() async {
+    var lookedAt = 0, found = 0;
+    for (final (i, e) in entries.indexed) {
+      if (e.taken != null || !(e.kind == 'image' || e.kind == 'video')) {
+        continue;
+      }
+      lookedAt++;
+      final taken = datesInFiles[e.id];
+      if (taken == null) continue;
+      found++;
+      entries[i] = FfiEntryInfo(
+        id: e.id,
+        name: e.name,
+        size: e.size,
+        kind: e.kind,
+        tags: e.tags,
+        taken: taken,
+      );
+    }
+    return FfiFoundDates(lookedAt: lookedAt, found: found);
+  }
+
   /// How often the whole vault was searched for duplicates.
   int duplicateScans = 0;
 

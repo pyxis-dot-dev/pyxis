@@ -82,7 +82,7 @@ impl Write for EphemeralMacWriter<'_> {
 const DUPLICATES_SHOWN_EVERY: u64 = 16 * 1024 * 1024;
 
 /// Takes the progress bar away when it is dropped.
-struct EndProgress<'a>(&'a AppService);
+pub(crate) struct EndProgress<'a>(pub(crate) &'a AppService);
 
 impl Drop for EndProgress<'_> {
     fn drop(&mut self) {
@@ -596,16 +596,8 @@ impl Session {
             return Err(AppError::locked());
         }
         self.with_container_res(|c| {
-            let (name, size) = c.meta(id)?;
-            let tags = c.tags().get(id).to_vec();
-            let kind = crate::media::kind_of(&name);
-            Ok(crate::EntryInfo {
-                id: pyxis_core::store::to_hex(id),
-                name,
-                size,
-                kind,
-                tags,
-            })
+            let entry = c.entry(id)?;
+            Ok(crate::EntryInfo::new(entry, c.tags()))
         })
     }
 
@@ -768,6 +760,17 @@ impl Session {
             return Err(AppError::locked());
         }
         self.with_held_lock(|lock| self.with_container_mut_res(|c| c.update_tags(lock, f)))
+    }
+
+    pub(crate) fn container_fill_in_dates(
+        &self,
+        found: &[(EntryId, EntryDates)],
+    ) -> Result<usize, AppError> {
+        self.require_mutable()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        self.with_held_lock(|lock| self.with_container_mut_res(|c| c.fill_in_dates(lock, found)))
     }
 
     pub fn with_list_and_tags<T>(

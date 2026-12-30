@@ -1,15 +1,25 @@
 import 'package:pyxis/bridge/dto.dart';
+import 'package:pyxis/core/file_date.dart';
 import 'package:pyxis/core/format.dart';
 
-enum SortKey { name, size, type }
+enum SortKey {
+  name('Name'),
+  date('Date'),
+  size('Size'),
+  type('Type');
+
+  const SortKey(this.label);
+  final String label;
+}
 
 enum SortDir { asc, desc }
 
-enum ViewMode { grid, list }
+/// The timeline has the photos and videos of a folder and all in it, by date.
+enum ViewMode { grid, list, timeline }
 
 /// One item displayed in the browser grid or list (either a folder or a file).
 class BrowserItem {
-  const BrowserItem.folder({
+  BrowserItem.folder({
     required this.path,
     required this.name,
     required this.fileCount,
@@ -24,6 +34,8 @@ class BrowserItem {
   final String name;
   final int fileCount;
   final FfiEntryInfo? entry;
+
+  late final FileDate? date = entry?.date;
 
   bool get isFolder => entry == null;
   String get selectionKey => isFolder ? 'f:$path' : 'e:${entry!.id}';
@@ -146,6 +158,7 @@ List<BrowserItem> listBrowserItems({
   Set<String> activeTags = const {},
   SortKey sortKey = SortKey.name,
   SortDir sortDir = SortDir.asc,
+  bool timeline = false,
 }) {
   final query = search.trim().toLowerCase();
   final lowerTags = activeTags.map((t) => t.toLowerCase()).toSet();
@@ -165,6 +178,18 @@ List<BrowserItem> listBrowserItems({
   }
 
   final prefix = folder.isEmpty ? '' : '$folder/';
+
+  if (timeline) {
+    final media = [
+      for (final e in list.entries)
+        if ((e.kind == 'image' || e.kind == 'video') &&
+            (e.name.startsWith(prefix) || (filtering && searchWholeVault)) &&
+            entryMatches(e))
+          BrowserItem.file(e),
+    ];
+    final dir = sortKey == SortKey.date ? sortDir : SortDir.desc;
+    return media..sort((a, b) => _compareItems(a, b, SortKey.date, dir));
+  }
 
   if (filtering) {
     final matched = <BrowserItem>[];
@@ -225,6 +250,29 @@ List<BrowserItem> listBrowserItems({
   return [...folders, ...directFiles];
 }
 
+/// Files that follow each other and are of the same month. Folders, and what
+/// has no date, are under no month.
+List<({String? month, List<BrowserItem> items})> groupByMonth(
+  List<BrowserItem> items,
+) {
+  final groups = <({String? month, List<BrowserItem> items})>[];
+  int? current;
+  for (final item in items) {
+    final date = item.date;
+    if (groups.isEmpty || date?.month != current) {
+      current = date?.month;
+      final label = date != null
+          ? monthLabel(date.time)
+          : (item.isFolder ? null : 'No date');
+      groups.add((month: label, items: []));
+    } else if (date == null && !item.isFolder && groups.last.month == null) {
+      groups.add((month: 'No date', items: []));
+    }
+    groups.last.items.add(item);
+  }
+  return groups;
+}
+
 int _compareItems(BrowserItem a, BrowserItem b, SortKey key, SortDir dir) {
   if (a.isFolder != b.isFolder) return a.isFolder ? -1 : 1;
   int cmp;
@@ -233,8 +281,13 @@ int _compareItems(BrowserItem a, BrowserItem b, SortKey key, SortDir dir) {
   } else {
     final ea = a.entry!;
     final eb = b.entry!;
+    // What has no date comes last, whatever the direction.
+    if (key == SortKey.date && (a.date == null) != (b.date == null)) {
+      return a.date == null ? 1 : -1;
+    }
     cmp = switch (key) {
       SortKey.name => naturalCompare(a.name, b.name),
+      SortKey.date => a.date == null ? 0 : a.date!.time.compareTo(b.date!.time),
       SortKey.size => ea.size.compareTo(eb.size),
       SortKey.type => ea.kind.compareTo(eb.kind),
     };

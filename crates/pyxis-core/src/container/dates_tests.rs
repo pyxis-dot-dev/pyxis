@@ -166,6 +166,45 @@ fn batches_and_streams_store_dates() {
     assert_eq!(dates_of(&c, "film"), PHOTO);
 }
 
+#[test]
+fn dates_can_be_filled_in_later() {
+    let scratch = Scratch::new();
+    let dir = scratch.dir("vault");
+    let (lock, mut c) = create(&dir, 64);
+    let old = c.add(&lock, "old", b"from before").unwrap();
+    let edited = add(&mut c, &lock, "edited", PHOTO);
+    let stamps = c.index.stamps.clone();
+    let other = EntryDates {
+        modified: Some(1),
+        taken: None,
+    };
+    let found = [(old, PHOTO), (edited, other), ([7; 16], PHOTO)];
+    assert_eq!(c.fill_in_dates(&lock, &found).unwrap(), 1);
+    let generation = c.generation();
+    assert_eq!(c.fill_in_dates(&lock, &found).unwrap(), 0);
+    assert_eq!(c.generation(), generation, "nothing to save");
+    drop((c, lock));
+    let (_lock, c) = open(&dir);
+    assert_eq!(dates_of(&c, "old"), PHOTO);
+    assert_eq!(dates_of(&c, "edited"), PHOTO);
+    assert!(c.index.stamps.entries == stamps.entries);
+}
+
+#[test]
+fn an_exported_file_has_its_time_of_change() {
+    let scratch = Scratch::new();
+    let file = fs::File::create(scratch.dir("out")).unwrap();
+    for secs in [1_700_000_000, 0, -86_400] {
+        let dates = EntryDates {
+            modified: Some(secs),
+            ..PHOTO
+        };
+        dates.set_on(&file).unwrap();
+        let time = file.metadata().unwrap().modified().unwrap();
+        assert_eq!(EntryDates::changed_at(time).modified, Some(secs));
+    }
+}
+
 struct Quiet;
 impl RekeyObserver for Quiet {}
 

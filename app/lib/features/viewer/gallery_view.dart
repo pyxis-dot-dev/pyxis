@@ -500,42 +500,44 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
                     }
                     return false;
                   },
-                  child: GridView.builder(
+                  child: CustomScrollView(
                     controller: _scrollCtrl,
-                    padding: EdgeInsets.fromLTRB(pad, pad, pad + 6, pad),
                     scrollCacheExtent: const ScrollCacheExtent.pixels(600),
                     physics: _isPinching
                         ? const NeverScrollableScrollPhysics()
                         : null,
-                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: cols,
-                      crossAxisSpacing: spacing,
-                      mainAxisSpacing: spacing,
-                      childAspectRatio: aspectRatio,
-                    ),
-                    itemCount: widget.items.length,
-                    itemBuilder: (context, idx) {
-                      final item = widget.items[idx];
-                      final selected = widget.browser.selectedKeys.contains(
-                        item.selectionKey,
-                      );
-                      return _GalleryTile(
-                        key: _keyFor(item.selectionKey),
-                        app: widget.app,
-                        item: item,
-                        selected: selected,
-                        compact: compactCaption,
-                        onTap: () => _handleItemTap(item),
-                        onLongPress: () {
-                          unawaited(HapticFeedback.selectionClick());
-                          widget.browser.toggleSelect(item.selectionKey);
-                        },
-                        onSecondaryTapUp: (d) =>
-                            _showItemMenu(item, d.globalPosition),
-                        onToggleCheckbox: () =>
-                            widget.browser.toggleSelect(item.selectionKey),
-                      );
-                    },
+                    slivers: [
+                      for (final group in _groups()) ...[
+                        if (group.month case final month?)
+                          SliverPadding(
+                            padding: EdgeInsets.fromLTRB(pad + 2, pad, pad, 0),
+                            sliver: SliverToBoxAdapter(
+                              child: Text(
+                                month,
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(pad, pad, pad + 6, pad),
+                          sliver: SliverGrid.builder(
+                            gridDelegate:
+                                SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: cols,
+                                  crossAxisSpacing: spacing,
+                                  mainAxisSpacing: spacing,
+                                  childAspectRatio: aspectRatio,
+                                ),
+                            itemCount: group.items.length,
+                            itemBuilder: (context, idx) =>
+                                _buildTile(group.items[idx], compactCaption),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 );
               },
@@ -575,6 +577,26 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
     );
   }
 
+  List<({String? month, List<BrowserItem> items})> _groups() =>
+      widget.browser.showsMonths
+      ? groupByMonth(widget.items)
+      : [(month: null, items: widget.items)];
+
+  Widget _buildTile(BrowserItem item, bool compact) => _GalleryTile(
+    key: _keyFor(item.selectionKey),
+    app: widget.app,
+    item: item,
+    selected: widget.browser.selectedKeys.contains(item.selectionKey),
+    compact: compact,
+    onTap: () => _handleItemTap(item),
+    onLongPress: () {
+      unawaited(HapticFeedback.selectionClick());
+      widget.browser.toggleSelect(item.selectionKey);
+    },
+    onSecondaryTapUp: (d) => _showItemMenu(item, d.globalPosition),
+    onToggleCheckbox: () => widget.browser.toggleSelect(item.selectionKey),
+  );
+
   Widget _buildListView(PyxisPalette p) {
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
@@ -603,6 +625,7 @@ class _VaultGalleryViewState extends State<VaultGalleryView> {
                   ? Text(plural(item.fileCount, 'file'))
                   : Text(
                       '${formatSize(item.entry!.size.toInt())}'
+                      '${item.date == null ? '' : ' · ${item.date}'}'
                       '${item.entry!.tags.isNotEmpty ? ' · ${item.entry!.tags.join(', ')}' : ''}',
                       style: TextStyle(
                         color: p.muted,

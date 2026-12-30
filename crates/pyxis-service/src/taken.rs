@@ -8,9 +8,15 @@
 //! it. Only the two date fields leave this module, and the notes, which may
 //! say where the photo was taken, are wiped.
 
-use pyxis_core::container::Taken;
+use crate::archive::reader::VaultEntryReader;
+use crate::contain::EndProgress;
+use crate::errors::AppError;
+use crate::{AppService, media};
+use pyxis_core::container::{EntryDates, EntryKind, Taken};
+use pyxis_core::problem::Problem;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
+use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
 
 const MAX_READS: usize = 4096;
@@ -51,6 +57,73 @@ pub fn when_taken<R: Read + Seek>(file: &mut R) -> Option<Taken> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// What [`AppService::find_dates`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FoundDates {
+    /// Photos and videos of which the vault did not know when they were taken.
+    pub looked_at: u32,
+    pub found: u32,
+}
+
+impl AppService {
+    /// Looks up when the photos and videos were taken that came into the vault
+    /// before it noted that. Only what stands at the start or end of a file is
+    /// decrypted. Not for a vault on a server: each file would be downloaded.
+    pub fn find_dates(&self) -> Result<FoundDates, AppError> {
+        self.ensure_not_rekeying()?;
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        session.require_mutable()?;
+        session.require_local()?;
+        let operation = self.begin_operation()?;
+        let cancel = operation.cancel_flag();
+        let _progress = EndProgress(self);
+        let mut files = session.container_list()?;
+        files.retain(|e| {
+            e.kind == EntryKind::File
+                && e.dates.taken.is_none()
+                && matches!(media::kind_of(&e.name), "image" | "video")
+        });
+        let total = files.len() as u64;
+        let mut dates = Vec::new();
+        for (i, entry) in files.iter().enumerate() {
+            if i % 32 == 0 {
+                let label = format!("Looking for dates… {i}/{total}");
+                self.emit_progress_items(label, i as u64, total);
+            }
+            let mut file = VaultEntryReader::new(
+                session.clone(),
+                entry.id,
+                entry.size,
+                cancel.clone(),
+                Default::default(),
+            );
+            if let Some(room) = session.payload_per_page() {
+                file = file.with_page_window(room as usize);
+            }
+            // A damaged file has no date: finding damage is what Check is for.
+            let taken = when_taken(&mut file);
+            if session.closed.load(Ordering::SeqCst) {
+                return Err(AppError::locked());
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(AppError::kind(Problem::Cancelled));
+            }
+            if taken.is_some() {
+                let found = EntryDates {
+                    modified: None,
+                    taken,
+                };
+                dates.push((entry.id, found));
+            }
+        }
+        let found = session.container_fill_in_dates(&dates)?;
+        Ok(FoundDates {
+            looked_at: files.len() as u32,
+            found: found as u32,
+        })
     }
 }
 
@@ -669,6 +742,42 @@ pub(crate) mod tests {
         }
         let blank = exif(true, "    :  :     :  :  ", Some("+02:00"));
         assert_eq!(find(&blank), None);
+    }
+
+    #[test]
+    fn finds_the_dates_of_files_that_are_in_the_vault() {
+        let (_dir, service) = crate::exif::tests::setup_service();
+        let session = service.current_session().unwrap();
+        let photo = jpeg_with(&noon());
+        for (name, data) in [
+            ("photo.jpg", &photo[..]),
+            ("film.mov", &iphone_video()),
+            ("no date.jpg", b"\xFF\xD8\xFF\xD9 and nothing else"),
+            ("letter.txt", &photo),
+        ] {
+            let mut reader = Cursor::new(data);
+            session
+                .container_add_from_reader(name, data.len() as u64, &mut reader)
+                .unwrap();
+        }
+        let look = |looked_at, found| {
+            assert_eq!(
+                service.find_dates().unwrap(),
+                FoundDates { looked_at, found }
+            );
+        };
+        look(3, 2);
+        look(1, 0);
+        for entry in session.container_list().unwrap() {
+            let want = match entry.name.as_str() {
+                "photo.jpg" => taken(NOON, Some(120)),
+                "film.mov" => taken(NOON, Some(-210)),
+                _ => None,
+            };
+            assert_eq!(entry.dates.taken, want, "{}", entry.name);
+        }
+        service.lock();
+        assert_eq!(service.find_dates().unwrap_err().code, "vault-locked");
     }
 
     /// A file that is as slow and as misleading as it can be.
