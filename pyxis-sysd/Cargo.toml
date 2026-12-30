@@ -14,4 +14,4 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 zeroize.workspace = true
-zbus = { version = "6.9.0", default-features = false, features = ["default-rt", "proxy", "tokio"] }
+zbus = { version = "6.10.0", default-features = false, features = ["default-rt", "proxy", "tokio"] }
