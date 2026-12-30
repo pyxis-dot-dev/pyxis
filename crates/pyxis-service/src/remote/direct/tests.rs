@@ -253,23 +253,21 @@ fn handle_http_conn(
         }
     };
 
-    let mut headers_arr = [httparse::EMPTY_HEADER; 32];
-    let mut req = httparse::Request::new(&mut headers_arr);
-    if !matches!(
-        req.parse(&buf[..header_end]),
-        Ok(httparse::Status::Complete(_))
-    ) {
+    let Ok(head) = std::str::from_utf8(&buf[..header_end]) else {
         return;
-    }
-    let method = req.method.unwrap_or("GET");
-    let raw_target = req.path.unwrap_or("/");
+    };
+    let mut lines = head.split("\r\n");
+    let mut request = lines.next().unwrap_or_default().split(' ');
+    let (Some(method), Some(raw_target)) = (request.next(), request.next()) else {
+        return;
+    };
 
     let mut auth_val: Option<String> = None;
     let mut range_val: Option<String> = None;
     let mut content_len: usize = 0;
-    for h in req.headers.iter() {
-        let name = h.name.to_ascii_lowercase();
-        let val = String::from_utf8_lossy(h.value).into_owned();
+    for (name, val) in lines.filter_map(|line| line.split_once(':')) {
+        let name = name.to_ascii_lowercase();
+        let val = val.trim().to_owned();
         if name == "authorization" {
             auth_val = Some(val);
         } else if name == "range" {
