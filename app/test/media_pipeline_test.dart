@@ -96,7 +96,7 @@ void main() {
   });
 
   group('PyxisVideoController pure helpers', () {
-    test('demuxerFormatForName, isTransientDecoderError, and buildFallbackVideoUri behave accurately', () {
+    test('demuxerFormatForName, isTransientDecoderError, and playbackUri behave accurately', () {
       expect(PyxisVideoController.demuxerFormatForName('clip.avi'), equals('avi'));
       expect(PyxisVideoController.demuxerFormatForName('RETRO.AVI'), equals('avi'));
       expect(PyxisVideoController.demuxerFormatForName('VTS_01_1.VOB'), 'mpeg');
@@ -106,13 +106,17 @@ void main() {
       expect(PyxisVideoController.isDvdVideoName('VTS_01_1.VOB'), isTrue);
       expect(PyxisVideoController.isDvdVideoName('clip.mp4'), isFalse);
       expect(PyxisVideoController.isDvdVideoName(null), isFalse);
-      // Disc videos stream in RAM or not at all.
+      // Videos stream in memory or not at all.
       expect(
-        PyxisVideoController.resolveDiscUri('tok/t0', streamProtocolAttached: true),
+        PyxisVideoController.playbackUri('abcd', streamProtocolAttached: true),
+        'pyxis://abcd',
+      );
+      expect(
+        PyxisVideoController.playbackUri('abcd', streamProtocolAttached: true, discPath: 'tok/t0'),
         'pyxis://disc/tok/t0',
       );
       expect(
-        PyxisVideoController.resolveDiscUri('tok/t0', streamProtocolAttached: false),
+        PyxisVideoController.playbackUri('abcd', streamProtocolAttached: false),
         isNull,
       );
       expect(PyxisVideoController.demuxerFormatForName('clip.mp4'), isNull);
@@ -126,28 +130,6 @@ void main() {
       expect(
         PyxisVideoController.isTransientDecoderError('Failed to recognize file format.'),
         isFalse,
-      );
-
-      expect(
-        PyxisVideoController.buildFallbackVideoUri(
-          'http://127.0.0.1:4321/v/tok/',
-          'abcd',
-        ),
-        'http://127.0.0.1:4321/v/tok/video/abcd',
-      );
-      expect(
-        PyxisVideoController.buildFallbackVideoUri(
-          'http://127.0.0.1:4321/v/tok',
-          'abcd',
-        ),
-        'http://127.0.0.1:4321/v/tok/video/abcd',
-      );
-      expect(
-        PyxisVideoController.buildFallbackVideoUri(
-          'http://127.0.0.1:4321/v/tok/video/',
-          'abcd',
-        ),
-        'http://127.0.0.1:4321/v/tok/video/abcd',
       );
     });
   });

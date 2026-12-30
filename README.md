@@ -216,7 +216,7 @@ You work with your files there as in the desktop app, but nothing can be exporte
 
 - **Rust** stable (2024 edition). Get it from <https://rustup.rs>.
 - **Flutter SDK** stable with **Dart 3.14.2+**. See <https://docs.flutter.dev/get-started/install>. The command-line tool doesn't need it.
-- *Optional:* `ffmpeg` (and `ffprobe`) on your `PATH` for video thumbnails on desktop. Playback uses `libmpv` and doesn't need `ffmpeg`, and you can always capture a thumbnail from inside the player.
+- *Optional:* `ffmpeg` on your `PATH` for video thumbnails on desktop. Playback uses `libmpv` and doesn't need `ffmpeg`, and you can always capture a thumbnail from inside the player.
 
 **Linux system packages:**
 

@@ -484,8 +484,7 @@ stays away for long have tests of their own in
 * The Android TV app (`dev.pyxis.tv`) is the only program with code that can
   reach another computer. The desktop app, the phone app, the CLI and pyxisOS are
   built without it: no network crate is in their dependency tree, and no source
-  file opens an IP socket. The one exception is the desktop's loopback server,
-  which only `127.0.0.1` can reach.
+  file opens an IP socket, not even one for the same computer.
 * The phone app does not ask for the `INTERNET` permission, so Android itself
   keeps it offline, whatever is in it.
 * A file in the vault cannot make Pyxis go online. The media player opens what a
@@ -583,8 +582,7 @@ When reviewing a change, check that it:
 * streams video directly in memory via `libmpv` `mpv_stream_cb_add_ro`
   (`pyxis://`, ≤ 256 KiB chunks, `cache-on-disk=no`, `gpu-shader-cache=no`,
   no `player.open(Media(...))` temp playlist files); desktop `ffmpeg` video
-  thumbnailing uses only the `127.0.0.1` loopback server with a single-video
-  grant, `Cache-Control: no-store`, and strict `Origin` rejection (`403`);
+  thumbnailing gets the video through a pipe, and may open pipes only;
 * keeps in-vault archive creation scratch in `Zeroizing` RAM (≤ 32 MiB) or
   XChaCha20-Poly1305 encrypted scratch files (`ArchiveScratch`), unlinked on
   finish, cancel, error, or Lock, and streams extracted archive members
@@ -614,7 +612,7 @@ differences:
 | Export / "Save to device" writes plaintext on request | **Removed.** No plaintext export of any kind. Ciphertext (new vault, `PXSF`/`PXCK`) may be written only inside an exposed vault directory. | `LAW-03.5` |
 | Vault folder anywhere the user picks | Only on removable media, in the single directory `pyxis-sysd` exposes read-write at `/run/pyxis/vaults/<uuid>`. The rest of the volume is read-only. | `LAW-03.4`, `LAW-03.6` |
 | `ArchiveScratch` spills under `app_data_dir()/scratch` (or the OS temp dir) | Spills **only** to `/run/pyxis/scratch` (tmpfs, still AEAD-encrypted); no fallback, fails closed. No plaintext file of any kind, even on tmpfs. | `LAW-02.3` |
-| Video: `pyxis://` via libmpv, `127.0.0.1` loopback fallback; desktop `ffmpeg` thumbnails over loopback | `pyxis://` via `mpv_stream_cb_add_ro` **only**. The UI has no IP sockets, so the loopback server and `ffmpeg` thumbnailing are off; playback fails closed instead of falling back. | `LAW-05.4` |
+| Video: `pyxis://` via libmpv; desktop `ffmpeg` thumbnails through a pipe | `pyxis://` via `mpv_stream_cb_add_ro` **only**. The UI may open no IP sockets, and there is no `ffmpeg`. | `LAW-05.4` |
 | Lock zeroizes keys and caches in-process | Same, then panic lock also `SIGKILL`s the UI process so `init_on_free=1` zeroes every page it held. An interrupted vault write is a crash covered by Vault Law 13. | `LAW-05.3` |
 | Vault Law 12 (`PXQU` quick unlock) | Not applicable (Android only). Must not be enabled on pyxisOS. | n/a |
 

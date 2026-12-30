@@ -70,7 +70,7 @@ Every commit to `pyxisOS` (system daemon, initramfs hooks, `mkosi` image definit
    5. **Caches:** flush kernel caches (`vm.drop_caches=3`), after the unmounts so freed page cache is included.
    6. **Radios:** re-engage `rfkill block all`.
    7. **Restart:** `pyxis-ui.service` restarts to the Argon2id unlock screen.
-4. **No IP Sockets in the UI:** `pyxis-ui.service` MUST restrict address families to `AF_UNIX AF_NETLINK`. The Vault laws' `127.0.0.1` loopback media server (WebKitGTK fallback and desktop `ffmpeg` thumbnailing) is therefore disabled on pyxisOS. Video MUST play only through the in-memory `libmpv` `mpv_stream_cb_add_ro` (`pyxis://`) path. If that path is unavailable, playback fails closed; it never falls back to loopback HTTP.
+4. **No IP Sockets in the UI:** `pyxis-ui.service` MUST restrict address families to `AF_UNIX AF_NETLINK`. Video MUST play only through the in-memory `libmpv` `mpv_stream_cb_add_ro` (`pyxis://`) path. If that path is unavailable, playback fails closed; there MUST NOT be a loopback HTTP server to fall back to.
 
 ---
 

@@ -537,7 +537,7 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   Future<BigInt> sharedWaiting();
 
-  /// Cleanly locks the vault, stops the loopback video server, and drops the event sink.
+  /// Cleanly locks the vault and drops the event sink.
   Future<void> shutdown();
 
   Future<String> stripImageMetadata({required String entryId});
@@ -602,9 +602,4 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   Future<void> verifyPasswordReadonly({required String password});
 
   Future<String?> videoProblem({required String id});
-
-  /// Returns the authenticated loopback base URL (`http://127.0.0.1:<port>/v/<token>`)
-  /// for `media_kit` video playback (Phase 3 Step 3a parity; superseded by
-  /// `mpv_stream_cb_add_ro` in Step 3b).
-  Future<String?> videoSource();
 }

@@ -155,13 +155,12 @@ impl PyxisHandle {
         self.service.diag_ping().into()
     }
 
-    /// Cleanly locks the vault, stops the loopback video server, and drops the event sink.
+    /// Cleanly locks the vault and drops the event sink.
     pub fn shutdown(&self) {
         mpv_stream::unregister_service(self.mpv_reg_id);
         let ending = self.service.begin_end_session();
         self.service.forget_picked_folder();
         ending.finish(&self.service, DrainOps::Yes);
-        self.service.stop_video_server();
         self.events.clear_sink();
     }
 
@@ -650,16 +649,6 @@ impl PyxisHandle {
     pub fn get_image(&self, id: String) -> Result<MediaBytes, FfiError> {
         let reply = self.service.answer_protocol(&format!("/full/{id}"), None);
         media_reply_to_bytes(reply)
-    }
-
-    /// Returns the authenticated loopback base URL (`http://127.0.0.1:<port>/v/<token>`)
-    /// for `media_kit` video playback (Phase 3 Step 3a parity; superseded by
-    /// `mpv_stream_cb_add_ro` in Step 3b).
-    pub fn video_source(&self) -> Result<Option<String>, FfiError> {
-        self.service
-            .loopback_video_base_url()
-            .map(Some)
-            .map_err(Into::into)
     }
 
     pub fn video_problem(&self, id: String) -> Result<Option<String>, FfiError> {
@@ -1595,14 +1584,6 @@ mod tests {
 
         let thumb = app.get_thumbnail(entry.id.clone()).unwrap();
         assert!(!thumb.bytes.is_empty());
-
-        // Loopback video source starts cleanly while unlocked.
-        let video_url = app.video_source().unwrap();
-        assert!(
-            video_url
-                .as_deref()
-                .is_some_and(|u| u.starts_with("http://127.0.0.1:"))
-        );
 
         // Lock clears session and refuses media access immediately.
         app.lock();

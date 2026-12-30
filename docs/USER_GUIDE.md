@@ -879,8 +879,7 @@ The AppImage has everything it needs. If you built Pyxis yourself, install `libm
 
 ### Videos have no preview picture
 
-On a computer, Pyxis makes them with `ffmpeg`, if it is installed (and better ones if `ffprobe` is there too). Without
-it, and on Android, open the video and choose **Save current frame as thumbnail**.
+On a computer, Pyxis makes them with `ffmpeg`, if it is installed. Without it, and on Android, open the video and choose **Save current frame as thumbnail**.
 
 ### "This vault is already open in another program"
 

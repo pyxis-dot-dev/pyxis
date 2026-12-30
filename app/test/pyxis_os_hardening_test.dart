@@ -9,8 +9,6 @@ import 'package:pyxis/features/browser/vault_shell.dart';
 import 'package:pyxis/features/viewer/pdf_viewer.dart';
 import 'package:pyxis/features/viewer/photo_viewer.dart';
 import 'package:pyxis/features/viewer/text_editor_screen.dart';
-import 'package:pyxis/media/audio_controller.dart';
-import 'package:pyxis/media/video_controller.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
 import 'fake_backend.dart';
@@ -283,99 +281,6 @@ void main() {
       await tester.tap(find.byTooltip('Editor options'));
       await tester.pumpAndSettle();
       expect(find.text('Export copy…'), findsNothing);
-    });
-  });
-
-  group('F5 / LAW-05.4: pyxisOS forbids loopback HTTP media fallback', () {
-    test('PyxisVideoController fails closed without touching loopback on pyxisOS', () async {
-      debugOverridePyxisOs = true;
-      var loopbackCalled = false;
-
-      // In-memory pyxis:// stream works and never touches loopback.
-      final inMem = await PyxisVideoController.resolvePlaybackUri(
-        entryId: 'abcd',
-        streamProtocolAttached: true,
-        fetchLoopbackBase: () async {
-          loopbackCalled = true;
-          return 'http://127.0.0.1:9999/v/tok';
-        },
-      );
-      expect(inMem, 'pyxis://abcd');
-      expect(loopbackCalled, isFalse);
-
-      // When pyxis:// stream is unavailable on pyxisOS: returns null and never
-      // invokes fetchLoopbackBase.
-      final failed = await PyxisVideoController.resolvePlaybackUri(
-        entryId: 'abcd',
-        streamProtocolAttached: false,
-        fetchLoopbackBase: () async {
-          loopbackCalled = true;
-          return 'http://127.0.0.1:9999/v/tok';
-        },
-      );
-      expect(failed, isNull);
-      expect(loopbackCalled, isFalse);
-
-      expect(
-        () => PyxisVideoController.buildFallbackVideoUri(
-          'http://127.0.0.1:9999/v/tok',
-          'abcd',
-        ),
-        throwsStateError,
-      );
-
-      // Desktop still falls back cleanly when pyxis:// is not attached.
-      debugOverridePyxisOs = null;
-      final fallback = await PyxisVideoController.resolvePlaybackUri(
-        entryId: 'abcd',
-        streamProtocolAttached: false,
-        fetchLoopbackBase: () async {
-          loopbackCalled = true;
-          return 'http://127.0.0.1:9999/v/tok';
-        },
-      );
-      expect(loopbackCalled, isTrue);
-      expect(fallback, 'http://127.0.0.1:9999/v/tok/video/abcd');
-    });
-
-    test('PyxisAudioController fails closed without touching loopback on pyxisOS', () async {
-      debugOverridePyxisOs = true;
-      var loopbackCalled = false;
-
-      final inMem = await PyxisAudioController.resolvePlaybackUri(
-        entryId: 'ef01',
-        streamProtocolAttached: true,
-        fetchLoopbackBase: () async {
-          loopbackCalled = true;
-          return 'http://127.0.0.1:9999/v/tok';
-        },
-      );
-      expect(inMem, 'pyxis://ef01');
-      expect(loopbackCalled, isFalse);
-
-      final failed = await PyxisAudioController.resolvePlaybackUri(
-        entryId: 'ef01',
-        streamProtocolAttached: false,
-        fetchLoopbackBase: () async {
-          loopbackCalled = true;
-          return 'http://127.0.0.1:9999/v/tok';
-        },
-      );
-      expect(failed, isNull);
-      expect(loopbackCalled, isFalse);
-
-      // Desktop still falls back cleanly.
-      debugOverridePyxisOs = null;
-      final fallback = await PyxisAudioController.resolvePlaybackUri(
-        entryId: 'ef01',
-        streamProtocolAttached: false,
-        fetchLoopbackBase: () async {
-          loopbackCalled = true;
-          return 'http://127.0.0.1:9999/v/tok';
-        },
-      );
-      expect(loopbackCalled, isTrue);
-      expect(fallback, 'http://127.0.0.1:9999/v/tok/video/ef01');
     });
   });
 }

@@ -35,7 +35,6 @@ pub mod files;
 pub mod import;
 pub mod importer;
 pub mod list_lock;
-pub mod loopback;
 pub mod media;
 pub mod merge;
 mod operation;
@@ -95,10 +94,6 @@ pub const HEADER_EXT: &str = "pxh";
 /// The UI's words for a grow step.
 pub const GROW_LABEL: &str = "Growing vault…";
 pub const GROW_SYNC_LABEL: &str = "Saving the larger vault…";
-
-/// How long a desktop thumbnail's one-video URL works at most.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-const THUMB_URL_VALID_FOR: Duration = Duration::from_secs(180);
 
 // ---- Shared state ----------------------------------------------------------
 
@@ -380,7 +375,6 @@ pub struct AppService {
     /// Limits parallel full-size picture requests.
     pub full_slots: media::Semaphore,
     /// The 127.0.0.1 video server (loopback.rs).
-    pub(crate) video_server: Mutex<Option<loopback::LoopbackServer>>,
     /// The app's preferences (config.rs).
     pub(crate) settings: Mutex<config::Settings>,
     /// The password of the list of vaults in them (list_lock.rs).
@@ -469,7 +463,6 @@ impl AppService {
             operations: Arc::default(),
             decode_slots: media::Semaphore::new(DECODE_SLOTS),
             full_slots: media::Semaphore::new(FULL_SLOTS),
-            video_server: Mutex::new(None),
             settings: Mutex::new(config::Settings::default()),
             list_lock: Mutex::new(list_lock::ListLock::default()),
             settings_note: Mutex::new(config::LoadNote::Missing),
@@ -1166,13 +1159,6 @@ impl AppService {
         }
     }
 
-    pub fn stop_video_server(&self) {
-        let server = guard(&self.video_server).take();
-        if let Some(server) = server {
-            server.stop();
-        }
-    }
-
     pub(crate) fn apply_container_grow_from_settings(&self, session: &Session) {
         let auto = guard(&self.settings).container_grow == config::ContainerGrow::Auto;
         session.set_auto_grow(auto);
@@ -1306,7 +1292,6 @@ impl AppService {
         *guard(&self.pending_import) = None;
         *guard(&self.pending_keyfile) = None;
         *guard(&self.verified) = None;
-        self.stop_video_server();
         SessionEnd { session }
     }
 
@@ -1716,66 +1701,6 @@ impl AppService {
         self.start_session_with_keyfile(dir, key, session_kf, lock, DrainOps::Yes)
     }
 
-    /// Always starts and returns the loopback server base URL for the open session
-    /// (used by desktop `ffmpeg` thumbnailing and fallback video playback).
-    ///
-    /// Refused on pyxisOS (`LAW-05.4`): media plays strictly through the
-    /// in-memory `libmpv` `pyxis://` stream with no IP sockets.
-    pub fn loopback_video_base_url(&self) -> Result<String, AppError> {
-        if self.device.pyxis_os {
-            return Err(AppError::with(
-                Problem::NotOnThisDevice,
-                "Loopback media streaming is disabled on pyxisOS; media plays only via the in-memory pyxis:// stream.",
-            ));
-        }
-        let Some(session) = self.current_session() else {
-            return Err(AppError::locked());
-        };
-        self.ensure_video_server(&session)
-    }
-
-    fn ensure_video_server(&self, session: &Arc<Session>) -> Result<String, AppError> {
-        self.with_video_server(session, |s| Ok(s.base_url()))
-    }
-
-    fn with_video_server<T>(
-        &self,
-        session: &Arc<Session>,
-        f: impl FnOnce(&loopback::LoopbackServer) -> Result<T, AppError>,
-    ) -> Result<T, AppError> {
-        if self.device.pyxis_os {
-            return Err(AppError::with(
-                Problem::NotOnThisDevice,
-                "Loopback media streaming is disabled on pyxisOS; media plays only via the in-memory pyxis:// stream.",
-            ));
-        }
-        if session.closed.load(Ordering::SeqCst) {
-            return Err(AppError::locked());
-        }
-        let mut server = guard(&self.video_server);
-        if !matches!(&*server, Some(s) if s.serves(session)) {
-            if let Some(old) = server.take() {
-                old.stop();
-            }
-            let started = loopback::LoopbackServer::start(
-                Arc::downgrade(session),
-                loopback::Limits::default(),
-            )
-            .map_err(|e| format!("couldn't start the video server: {e}"))?;
-            *server = Some(started);
-        }
-        if session.closed.load(Ordering::SeqCst) {
-            if let Some(s) = server.take() {
-                s.stop();
-            }
-            return Err(AppError::locked());
-        }
-        let s = server
-            .as_ref()
-            .ok_or_else(|| AppError::from("the video server did not start"))?;
-        f(s)
-    }
-
     pub fn video_problem(&self, id: &str) -> Result<Option<&'static str>, AppError> {
         let id = parse_id(id)?;
         self.with_session(|session| Ok(guard(&session.video_problems).get(&id).copied()))
@@ -1831,19 +1756,19 @@ impl AppService {
             if session.is_read_only() || !session.keeps_preview(&id) {
                 return Ok(false);
             }
-            let (entry_name, _) = self.with_checked_session(|s| {
+            let (entry_name, size) = self.with_checked_session(|s| {
                 confirm_video_entry(s, &id)?;
                 s.container_meta(&id)
             })?;
+            // As before a video is played: no playlists, and no fake AVI.
+            if video::validate_video_container(&session, &id, &entry_name, size).is_err() {
+                return Ok(false);
+            }
             let forced_format = video::forced_demuxer(&entry_name);
             let Some(ffmpeg) = vidthumb::find_ffmpeg() else {
                 vidthumb::log_missing_once();
                 return Ok(false);
             };
-            let url = self.with_video_server(&session, |s| {
-                s.thumb_url(&id, THUMB_URL_VALID_FOR)
-                    .map_err(|e| AppError::from(format!("couldn't start the video server: {e}")))
-            })?;
             let closed = session.closed.clone();
             let hex = store::to_hex(&id);
             if closed.load(Ordering::SeqCst) || self.rekeying.load(Ordering::SeqCst) {
@@ -1851,15 +1776,21 @@ impl AppService {
             }
             // Background thumbnail generation must stop on lock or rekey, not
             // be poisoned by a previously cancelled foreground operation.
-            let grabbed = vidthumb::grab_from_url_with_format(
+            let video = archive::reader::VaultEntryReader::new(
+                Arc::clone(&session),
+                id,
+                size,
+                Arc::default(),
+                Arc::default(),
+            );
+            let grabbed = vidthumb::grab(
                 &ffmpeg,
-                url.as_str(),
+                video,
                 forced_format,
                 vidthumb::DEFAULT_TIMEOUT,
                 &self.rekeying,
                 &closed,
             );
-            drop(url);
             match grabbed {
                 Ok(bytes) => {
                     self.with_checked_session(|s| {
@@ -3111,7 +3042,7 @@ mod tests {
     }
 
     #[test]
-    fn pyxis_os_refuses_export_and_loopback_apis() {
+    fn pyxis_os_refuses_export_and_ffmpeg() {
         let tmp = tempfile::tempdir().unwrap();
         let (session, id) = unlocked_session_with(tmp.path());
         let id_str = id_text(id);
@@ -3139,22 +3070,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "not-on-this-device");
 
-        // LAW-05.4: loopback HTTP server and ffmpeg loopback thumbnailing are disabled.
-        let err = svc.loopback_video_base_url().unwrap_err();
-        assert_eq!(err.code, "not-on-this-device");
-        assert!(guard(&svc.video_server).is_none());
-
+        // There is no ffmpeg on pyxisOS.
         assert!(!svc.generate_video_thumb(&id_str).unwrap());
-        assert!(guard(&svc.video_server).is_none());
 
-        // Desktop mode (pyxis_os = false) keeps export and loopback working as before.
+        // Desktop mode (pyxis_os = false) keeps export working as before.
         let desktop_svc = AppService::new_with_pyxis_os(HostProviders::default(), false, None);
         *guard(&desktop_svc.session) = Some(session);
         assert!(desktop_svc.platform_info().export);
         assert!(desktop_svc.vault_info().unwrap().features.export);
-        let url = desktop_svc.loopback_video_base_url().unwrap();
-        assert!(url.starts_with("http://127.0.0.1:"));
-        desktop_svc.stop_video_server();
     }
 
     #[test]
@@ -3246,7 +3169,12 @@ mod tests {
         let stored = session.container_thumbnail(&vid_id).unwrap();
         assert!(stored.is_some());
 
-        svc.stop_video_server();
+        // FFmpeg would make a preview of this: it knows a format by its content.
+        let mp4 = session.container_read(&vid_id).unwrap();
+        let fake = session
+            .container_add_from_reader("fake.avi", mp4.len() as u64, &mut &mp4[..])
+            .unwrap();
+        assert!(!svc.generate_video_thumb(&id_text(fake)).unwrap());
     }
 
     #[test]

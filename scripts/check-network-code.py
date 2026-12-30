@@ -8,8 +8,7 @@ the Android TV app turns on. This fails if
 
 - a crate that talks to a network is in the dependency tree of any program
   without that feature, on any platform, or
-- Rust source opens an IP socket anywhere but in the TV clients and in the
-  loopback server that hands video to ffmpeg on the desktop.
+- Rust source opens an IP socket anywhere but in the TV clients.
 
 It also fails if the TV build has none of those crates: then the list below is
 out of date, and the first check would pass without looking for anything.
@@ -42,7 +41,6 @@ SOCKET = re.compile(
     r"|\b(?:Tcp(?:Stream|Listener|Socket)|UdpSocket)\b"
 )
 MAY_OPEN_SOCKETS = (
-    "crates/pyxis-service/src/loopback.rs",
     "crates/pyxis-service/src/remote/direct/",
 )
 

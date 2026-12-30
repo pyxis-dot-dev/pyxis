@@ -429,7 +429,7 @@ void main() {
       final videoCtrl = _stripCodeComments(
         File('lib/media/video_controller.dart').readAsStringSync(),
       );
-      expect(videoCtrl, contains("protocolWhitelist: ['http', 'tcp']"));
+      expect(videoCtrl, contains("protocolWhitelist: ['none']"));
       expect(videoCtrl, contains("'cache-on-disk': 'no'"));
       expect(videoCtrl, contains("'save-position-on-quit': 'no'"));
       expect(videoCtrl, contains("'write-filename-in-watch-later-config': 'no'"));

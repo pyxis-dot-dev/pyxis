@@ -15,7 +15,6 @@ pyxis-disc = { path = "../pyxis-disc" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
-httparse = "1.10"
 subtle.workspace = true
 getrandom = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
@@ -35,7 +34,7 @@ russh-sftp = { version = "4.0", optional = true }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["time"] }
+rustix = { workspace = true, features = ["net", "time"] }
 
 [features]
 default = []

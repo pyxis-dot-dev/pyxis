@@ -404,19 +404,11 @@ it can, but cannot guarantee it:
   updates. An old phone without security updates can have known holes there. This happens as soon as a
   folder with such a picture is opened, because its preview is made the same way. Pyxis reads the size of
   the picture first and refuses more than 134 megapixels. Nothing is written to a file for it.
-* **Desktop `ffmpeg` thumbnail helper (loopback)**: Video playback uses `mpv_stream_cb_add_ro`
-  in memory and never opens a socket. On desktop only, optional `ffmpeg` video thumbnail generation
-  (and the fallback if `mpv_stream_cb_add_ro` fails) uses a short-lived `127.0.0.1` loopback server
-  (`crates/pyxis-service/src/loopback.rs`) so `ffmpeg` can HTTP-Range-seek non-faststart MP4s
-  without writing a plaintext temp file to disk. The address with its token is on `ffmpeg`'s command
-  line, which other users of the computer can read. So on Linux, connections of another user are
-  closed (from `/proc/net/tcp`; if that can't be read, and on Windows, only the token protects).
-  Programs of the same user are not kept out. Other mitigations: bound to `127.0.0.1` only, random
-  port, stopped on Lock/vault switch/exit, 256-bit per-unlock random token compared in constant
-  time, 180-second single-video grant, strict `Host` check, unconditional `Origin` rejection (`403
-  Forbidden`, zero CORS headers), `GET`/`HEAD` only (`405 Method Not Allowed` for `OPTIONS` and
-  other methods), connection/header/timeout caps, `401` after Lock, and an answer that is being sent
-  stops when the vault locks or the grant ends. Never started on Android.
+* **`ffmpeg` for previews of videos** (on a computer, if it is installed): it gets the start of the video
+  through a pipe and gives small raw pictures back through another. So the decrypted video is in no file,
+  and nothing about it is on the command line. It may open pipes only (`-protocol_whitelist pipe`), and it
+  is killed on Lock and after 20 seconds. Up to version 0.4.0 it got the video from a server inside Pyxis
+  that only the same computer could reach. There is no such server any more, also not for playing.
 * **Auto-lock & lock route cleanup** (app): after 15 minutes without mouse, keyboard or touch input
   (choose off/1/5/15/30 in Settings), with a 30-second warning (`AutoLockController` in Flutter). It does
   everything Lock does, including stopping a video or slideshow and popping all pushed Flutter
@@ -462,10 +454,9 @@ it can, but cannot guarantee it:
   thumbnail helper, Rust's pure-Rust (`unsafe`-forbidden) validator (`crates/pyxis-service/src/avi.rs`)
   reads at most the first 16 KiB and verifies a well-formed `RIFF`/`AVI ` header, bounded `LIST hdrl`
   and `avih` chunk, and sane stream count (1–32) and dimensions (≤ 16,384 × 16,384), rejecting spoofed
-  or polyglot files (`invalid-avi`) up front. `libmpv` is configured with a narrowed protocol whitelist
-  (`http,tcp` for the loopback fallback while primary playback uses the in-memory `pyxis://` stream
-  callback, stripping `media_kit`'s default `allowed_extensions=ALL` and blocking `file`/`https`/
-  `tls`/`concat`/`crypto`), `load-unsafe-playlists=no`, `access-references=no`, `sub-auto=no`,
+  or polyglot files (`invalid-avi`) up front. FFmpeg inside `libmpv` may open nothing itself
+  (`protocol_whitelist=none`; videos come from the in-memory `pyxis://` stream callback, which is
+  `libmpv`'s own), `load-unsafe-playlists=no`, `access-references=no`, `sub-auto=no`,
   `audio-file-auto=no`, bounded
   in-memory demuxer buffers (32 MiB forward / 16 MiB back), and explicit demuxer pinning
   (`demuxer-lavf-format=avi` in `libmpv` and `-f avi` in `ffmpeg`) so `.avi` streams cannot trigger
@@ -546,8 +537,7 @@ it can, but cannot guarantee it:
   booted. A member is decrypted into `Zeroizing` RAM only when it is opened, under the same caps as
   the vault's own viewers (pictures 100 MiB, text 16 MiB, PDFs as above, with the PDF bytes staying
   in Rust). Videos on a disc, and the titles of a DVD-Video disc, stream in place through the same
-  in-memory `pyxis://` callback as vault videos, addressed as `pyxis://disc/<token>/<item number>`
-  with no loopback fallback. Audio, archives and nested discs do not open in place: they are
+  in-memory `pyxis://` callback as vault videos, addressed as `pyxis://disc/<token>/<item number>`. Audio, archives and nested discs do not open in place: they are
   extracted into the vault first. DVD title tables (`VIDEO_TS/*.IFO`) are parsed by the same crate:
   at most 99 titles, 1,024 cells per title and 32 MiB of tables, and a title can only be built from
   sectors inside its own VOB files. CSS copy protection is detected and reported, never removed.

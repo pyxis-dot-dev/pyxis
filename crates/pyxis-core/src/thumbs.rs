@@ -1,9 +1,8 @@
 //! Checks for video thumbnails before they are sealed into a container.
 //!
-//! A video's preview frame is made in the app (desktop: the system `ffmpeg`
-//! reading the decrypted stream over the loopback HTTP server; Android: a
-//! hidden `<video>` + canvas; nothing plaintext is written to disk). The
-//! container stores it encrypted in its own thumbnail pages.
+//! A video's preview frame is made in the app (on a computer by the `ffmpeg` of
+//! the system, which gets the video through a pipe; on Android by the player;
+//! nothing plaintext is written to disk). The container stores it encrypted in its own thumbnail pages.
 
 use std::fmt;
 

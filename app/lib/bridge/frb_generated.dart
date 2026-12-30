@@ -68,7 +68,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -121938031;
+  int get rustContentHash => -1791148215;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -850,8 +850,6 @@ abstract class RustLibApi extends BaseApi {
     required PyxisHandle that,
     required String id,
   });
-
-  Future<String?> crateApiPyxisHandleVideoSource({required PyxisHandle that});
 
   PyxisHandle crateApiCreateApp({String? configDir, String? dataDir});
 
@@ -6961,40 +6959,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<String?> crateApiPyxisHandleVideoSource({required PyxisHandle that}) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPyxisHandle(
-            that,
-            serializer,
-          );
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 162,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_opt_String,
-          decodeErrorData: sse_decode_ffi_error,
-        ),
-        constMeta: kCrateApiPyxisHandleVideoSourceConstMeta,
-        argValues: [that],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiPyxisHandleVideoSourceConstMeta =>
-      const TaskConstMeta(
-        debugName: "PyxisHandle_video_source",
-        argNames: ["that"],
-      );
-
-  @override
   PyxisHandle crateApiCreateApp({String? configDir, String? dataDir}) {
     return handler.executeSync(
       SyncTask(
@@ -7005,7 +6969,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 163,
+            funcId: 162,
           )!;
         },
         codec: SseCodec(
@@ -7034,7 +6998,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 164,
+            funcId: 163,
           )!;
         },
         codec: SseCodec(
@@ -15430,7 +15394,7 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
   Future<BigInt> sharedWaiting() =>
       RustLib.instance.api.crateApiPyxisHandleSharedWaiting(that: this);
 
-  /// Cleanly locks the vault, stops the loopback video server, and drops the event sink.
+  /// Cleanly locks the vault and drops the event sink.
   Future<void> shutdown() =>
       RustLib.instance.api.crateApiPyxisHandleShutdown(that: this);
 
@@ -15543,10 +15507,4 @@ class PyxisHandleImpl extends RustOpaque implements PyxisHandle {
 
   Future<String?> videoProblem({required String id}) =>
       RustLib.instance.api.crateApiPyxisHandleVideoProblem(that: this, id: id);
-
-  /// Returns the authenticated loopback base URL (`http://127.0.0.1:<port>/v/<token>`)
-  /// for `media_kit` video playback (Phase 3 Step 3a parity; superseded by
-  /// `mpv_stream_cb_add_ro` in Step 3b).
-  Future<String?> videoSource() =>
-      RustLib.instance.api.crateApiPyxisHandleVideoSource(that: this);
 }

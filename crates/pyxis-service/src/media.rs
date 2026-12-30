@@ -249,15 +249,25 @@ pub fn fit_video_thumbnail(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .decode()
         .map_err(|e| format!("thumbnail refused ({e})"))?;
 
+    small_jpeg(&if img.width() <= 320 && img.height() <= 320 {
+        img.to_rgb8()
+    } else {
+        img.thumbnail(320, 320).to_rgb8()
+    })
+}
+
+/// A JPEG of `picture`, which has at most 320 x 320 pixels, that is short enough
+/// to be a preview.
+pub(crate) fn small_jpeg(picture: &image::RgbImage) -> Result<Vec<u8>, String> {
     for (max_side, quality) in [(320u32, 82u8), (320, 68), (256, 65), (192, 55)] {
-        let small = if img.width() <= max_side && img.height() <= max_side {
-            img.to_rgb8()
-        } else {
-            img.thumbnail(max_side, max_side).to_rgb8()
-        };
+        let smaller = (picture.width().max(picture.height()) > max_side).then(|| {
+            DynamicImage::from(picture.clone())
+                .thumbnail(max_side, max_side)
+                .to_rgb8()
+        });
         let mut out = Vec::new();
         JpegEncoder::new_with_quality(&mut out, quality)
-            .encode_image(&small)
+            .encode_image(smaller.as_ref().unwrap_or(picture))
             .map_err(|e| format!("thumbnail refused ({e})"))?;
         if pyxis_core::thumbs::classify_image(&out).is_ok() {
             return Ok(out);
