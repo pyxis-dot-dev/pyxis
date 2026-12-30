@@ -669,7 +669,8 @@ def use_tv_app(emu: Remote, apk: Path, server: Server) -> None:
     emu.wait_for(in_the_vault, tappable=True)
 
     step("Play the video")
-    emu.choose(re.escape(VIDEO), "RIGHT", "DOWN")
+    # All three are in one row, and Down leaves it.
+    emu.choose(re.escape(VIDEO), "RIGHT")
     time.sleep(10)
     # The panel stays, and with it the time. While it plays, the screen never
     # comes to rest, so it is read with the video paused.
