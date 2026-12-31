@@ -95,6 +95,17 @@ impl AppError {
     pub fn locked() -> AppError {
         AppError::kind(Problem::VaultLocked)
     }
+
+    /// A media format this device cannot display (matches HTTP 415).
+    pub fn unsupported_media(message: impl Into<String>) -> AppError {
+        AppError {
+            code: "unsupported-media",
+            message: message.into(),
+            hint: String::new(),
+            detail: String::new(),
+            growth: None,
+        }
+    }
 }
 
 impl From<Explained> for AppError {

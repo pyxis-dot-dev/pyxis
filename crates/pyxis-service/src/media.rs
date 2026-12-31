@@ -95,12 +95,20 @@ pub fn image_mime(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether this device decodes HEIC pictures with the `ffmpeg` of the system.
+/// On Android, the OS `ImageDecoder` handles them natively.
+const HEIC_WITH_FFMPEG: bool = cfg!(not(any(target_os = "android", target_os = "ios")));
+
 /// Whether Pyxis has no decoder for this type, and hands it to the one of the
 /// device: Android has one for HEIC since version 9 and for AVIF since 12.
-/// Computers have none, and say so. The app makes the previews then, with
-/// `AppService::save_picture_thumb`.
+/// The app makes the previews then, with `AppService::save_picture_thumb`. On a
+/// computer `ffmpeg` decodes HEIC, and nothing does AVIF.
 fn is_for_the_device(mime: &str) -> bool {
-    matches!(mime, "image/avif" | "image/heic" | "image/heif")
+    match mime {
+        "image/avif" => true,
+        "image/heic" | "image/heif" => !HEIC_WITH_FFMPEG,
+        _ => false,
+    }
 }
 
 /// "image", "video", "audio", "archive", "disc", "pdf", "text" or "other". Rust decides
@@ -153,11 +161,28 @@ impl Thumb {
     }
 }
 
-/// Decodes an image (in memory) and makes a small preview of it.
+/// Decodes an image (in memory) and makes a small preview of it. `stop` cancels
+/// desktop HEIC decoding early (e.g. on Lock).
 ///
 /// Returns an error string if the format isn't supported (e.g. AVIF), the file
 /// is damaged, or the image breaks our size limits.
-pub fn make_thumbnail(data: &[u8]) -> Result<Thumb, String> {
+pub fn make_thumbnail(data: &[u8], stop: &dyn Fn() -> bool) -> Result<Thumb, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::heic::is_heic(data) {
+        if crate::platform::detect_pyxis_os() {
+            return Err("not on pyxisOS".into());
+        }
+        let ffmpeg = crate::vidthumb::find_ffmpeg().ok_or("there is no ffmpeg")?;
+        let rgb = crate::heic::decode(&ffmpeg, data, THUMB_SIZE, stop)?;
+        let mut bytes = Zeroizing::new(Vec::new());
+        JpegEncoder::new_with_quality(&mut *bytes, 85)
+            .encode_image(&rgb)
+            .map_err(|e| e.to_string())?;
+        return Ok(Thumb::from_zeroizing(bytes, "image/jpeg"));
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = stop;
+
     // Look at the first bytes to find the real format; the extension was
     // already checked against our whitelist before we got here.
     let mut reader = ImageReader::new(Cursor::new(data))
@@ -585,9 +610,28 @@ fn serve_container(session: &Session, variant: Variant, id: &EntryId) -> Reply {
     }
     match variant {
         // The 100 MiB full image passes straight through: zero extra
-        // copies, wiped when the reply is dropped.
-        Variant::Full => Reply::ok(mime, data),
-        Variant::Thumb => match make_thumbnail(&data) {
+        // copies, wiped when the reply is dropped. On desktops, HEIC is decoded
+        // via `ffmpeg` to a lossless BMP since Flutter has no desktop HEIC codec.
+        Variant::Full => {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if !is_for_the_device(mime) && crate::heic::is_heic(&data) {
+                let bmp = match crate::heic::decode_for_viewer(&data, &|| {
+                    session.closed.load(Ordering::SeqCst)
+                }) {
+                    Ok(bmp) => bmp,
+                    Err(_) if session.closed.load(Ordering::SeqCst) => {
+                        return Reply::error(401, "the vault is locked");
+                    }
+                    Err(_) => return Reply::error(415, "can't show this HEIC image"),
+                };
+                if session.closed.load(Ordering::SeqCst) {
+                    return Reply::error(401, "the vault is locked");
+                }
+                return Reply::ok("image/bmp", bmp);
+            }
+            Reply::ok(mime, data)
+        }
+        Variant::Thumb => match make_thumbnail(&data, &|| session.closed.load(Ordering::SeqCst)) {
             Ok(thumb) => {
                 let mut thumbs = crate::guard(&session.thumbs);
                 if session.closed.load(Ordering::SeqCst) {
@@ -824,7 +868,7 @@ mod tests {
         JpegEncoder::new_with_quality(&mut jpg, 90)
             .write_image(img.as_raw(), 40, 30, image::ExtendedColorType::Rgb8)
             .unwrap();
-        let thumb = make_thumbnail(&jpg).unwrap();
+        let thumb = make_thumbnail(&jpg, &|| false).unwrap();
         assert_eq!(decoded_size(&thumb.bytes), (40, 30));
     }
 
@@ -860,7 +904,7 @@ mod tests {
         // Stored 400 wide x 200 tall, but EXIF says "turn it 90°", so the
         // preview must come out portrait: 128 wide x 256 tall.
         let jpg = jpeg_with_orientation_6(400, 200);
-        let thumb = make_thumbnail(&jpg).unwrap();
+        let thumb = make_thumbnail(&jpg, &|| false).unwrap();
         assert_eq!(decoded_size(&thumb.bytes), (128, 256));
     }
 
@@ -919,13 +963,16 @@ mod tests {
                 .container_add_from_reader(name, len, &mut read)
                 .unwrap()
         };
-        let small = crate::taken::tests::heif_of(4032, 3024);
-        let photo = add("photo.HEIC", &small);
+        let mut small = crate::taken::tests::heif_of(4032, 3024);
+        // Make the ftyp brand AVIF so it stays device-only on desktops too.
+        small[8..12].copy_from_slice(b"avif");
+        small[20..24].copy_from_slice(b"avif");
+        let photo = add("photo.AVIF", &small);
         let hex = store::to_hex(&photo);
         let answer = |what: &str, id: &str| serve(Some(&session), &format!("/{what}/{id}"));
         assert_eq!(answer("thumb", &hex).status, 415);
         let full = answer("full", &hex);
-        assert_eq!((full.status, full.content_type), (200, "image/heic"));
+        assert_eq!((full.status, full.content_type), (200, "image/avif"));
         assert_eq!(*full.body, small);
 
         // Whatever the app made is made small, and kept as for other photos.
@@ -938,8 +985,34 @@ mod tests {
         assert!(app.save_picture_thumb(&text, png(4, 3)).is_err());
 
         // The decoder of the device would need gigabytes for this one.
-        let bomb = add("bomb.heif", &crate::taken::tests::heif_of(60_000, 60_000));
+        let bomb = add("bomb.avif", &crate::taken::tests::heif_of(60_000, 60_000));
         assert_eq!(answer("full", &store::to_hex(&bomb)).status, 413);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_heic_photo_gets_a_preview_and_full_image_on_a_computer() {
+        // CI has `ffmpeg` where this runs.
+        if crate::vidthumb::find_ffmpeg().is_none() {
+            assert!(std::env::var_os("PYXIS_NEEDS_FFMPEG").is_none());
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let session = test_session(tmp.path());
+        let photo = crate::heic::tests::SAMPLE_IPHONE;
+        // Some phones and programs give them the wrong name.
+        for name in ["IMG_0001.HEIC", "IMG_0002.jpg"] {
+            let id = add(&session, name, photo);
+            let preview = serve(Some(&session), &format!("/thumb/{id}"));
+            assert_eq!((preview.status, preview.content_type), (200, "image/jpeg"));
+            let size = image::load_from_memory(&preview.body).unwrap();
+            assert_eq!((size.width(), size.height()), (256, 230));
+
+            let full = serve(Some(&session), &format!("/full/{id}"));
+            assert_eq!((full.status, full.content_type), (200, "image/bmp"));
+            let full_img = image::load_from_memory(&full.body).unwrap();
+            assert_eq!((full_img.width(), full_img.height()), (1000, 900));
+        }
     }
 
     #[test]
@@ -958,7 +1031,9 @@ mod tests {
         // Decoding would need 30000*30000*3 bytes = 2.7 GB. The limits must
         // stop it straight away instead of trying.
         let started = std::time::Instant::now();
-        let err = make_thumbnail(&bomb).err().expect("bomb must be refused");
+        let err = make_thumbnail(&bomb, &|| false)
+            .err()
+            .expect("bomb must be refused");
         assert!(started.elapsed().as_secs() < 2, "took too long: {err}");
         assert!(err.to_lowercase().contains("limit"), "{err}");
     }

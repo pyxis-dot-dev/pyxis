@@ -50,7 +50,7 @@ Most "encrypted folders" protect your files only until you open one. Then a decr
 
 | | Formats | What you can do |
 | :--- | :--- | :--- |
-| **Photos** | JPG, PNG, WebP, GIF, BMP (on Android also HEIC from Android 9 and AVIF from Android 12) | Zoom, rotate, run a slideshow, and strip the EXIF and GPS data from JPG, PNG, and WebP files |
+| **Photos** | JPG, PNG, WebP, GIF, BMP, HEIC (Android 9 or later, or a computer with FFmpeg), AVIF (Android 12 or later) | Zoom, rotate, run a slideshow, and strip the EXIF and GPS data from JPG, PNG, and WebP files |
 | **Video** | MP4, M4V, MKV, WebM, MOV, AVI, WMV, ASF, MPG, MPEG, M2V, VOB, VRO, MTS, M2TS, OGV | Play the folder as a playlist, pick audio and subtitle tracks, change the speed (0.25× to 3×), loop a part, step frame by frame, and choose the thumbnail |
 | **Music** | MP3, FLAC, OGG, Opus, WAV, M4A, AAC, WMA | Keep listening in a mini-player while you browse, with a queue, shuffle, repeat, and speed |
 | **PDF** | PDF, also with a password | Search the text, jump to a page, zoom, rotate, and invert the colors for reading in the dark. Scripts and links in the file do nothing. |

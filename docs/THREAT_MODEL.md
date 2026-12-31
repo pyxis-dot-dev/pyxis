@@ -409,6 +409,10 @@ it can, but cannot guarantee it:
   and nothing about it is on the command line. It may open pipes only (`-protocol_whitelist pipe`), and it
   is killed on Lock and after 20 seconds. Up to version 0.4.0 it got the video from a server inside Pyxis
   that only the same computer could reach. There is no such server any more, also not for playing.
+* **HEIC pictures on a computer**: the `ffmpeg` of the system decodes them, started with the same pipe-only
+  restrictions as for videos (`-protocol_whitelist pipe`, killed on Lock and after 30 seconds). Pyxis itself
+  takes the container apart in pure Rust without `unsafe` and sends only the HEVC tile data, so `ffmpeg` never
+  sees the file's EXIF metadata and doesn't parse the container format.
 * **Auto-lock & lock route cleanup** (app): after 15 minutes without mouse, keyboard or touch input
   (choose off/1/5/15/30 in Settings), with a 30-second warning (`AutoLockController` in Flutter). It does
   everything Lock does, including stopping a video or slideshow and popping all pushed Flutter

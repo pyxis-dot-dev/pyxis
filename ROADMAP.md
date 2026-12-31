@@ -554,8 +554,8 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   buffers. Pyxis wipes its own Rust `Zeroizing` buffers and Dart `Uint8List` LRU caches (`MediaMemoryCache`,
   `PdfPageByteCache`) on eviction and Lock, and clears Flutter's `ImageCache`, but cannot control OS
   swap, hibernation files, or driver/GPU internals.
-- **SVG is intentionally unsupported** (SVG can carry scripts). HEIC is shown only
-  on Android 9 and later, and AVIF on Android 12 and later: the computer versions of Flutter have no decoder for them.
+- **SVG is intentionally unsupported** (SVG can carry scripts). HEIC is shown on
+  Android 9 and later and on computers with FFmpeg, not on pyxisOS yet. AVIF is shown only on Android 12 and later.
 - **The container index lives in RAM while unlocked** (`String`s in memory, dropped on Lock).
 - **Container writes need a writable vault folder.** A degraded container (one superblock invalid)
   opens read-only until recovered with `recover`.

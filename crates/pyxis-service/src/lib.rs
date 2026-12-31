@@ -32,6 +32,8 @@ pub mod disc;
 pub mod errors;
 pub mod exif;
 pub mod files;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod heic;
 pub mod import;
 pub mod importer;
 pub mod list_lock;

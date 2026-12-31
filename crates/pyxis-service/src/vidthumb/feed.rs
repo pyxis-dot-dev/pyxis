@@ -117,7 +117,7 @@ fn box_at<R: Read + Seek>(file: &mut R, at: u64, len: u64) -> io::Result<Option<
 
 /// Type, length of the head, and size of the box that `head` starts with, if it
 /// has at most `room` bytes.
-fn box_in(head: &[u8], room: u64) -> Option<([u8; 4], usize, u64)> {
+pub(crate) fn box_in(head: &[u8], room: u64) -> Option<([u8; 4], usize, u64)> {
     let kind = head.get(4..8)?.try_into().ok()?;
     let (start, size) = match u32::from_be_bytes(head.get(..4)?.try_into().ok()?) {
         // Up to the end.
