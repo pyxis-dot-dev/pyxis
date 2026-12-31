@@ -46,7 +46,14 @@ fs4 = "0.13"
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
+[features]
+default = []
+# Weak-KDF container constructors for fast automated tests in this workspace.
+# Never enabled in a build that ships.
+testkit = []
+
 # Property tests for the laws in LAWS.md (src/laws.rs). Tests only; never
 # part of a build that ships. Default features off: no forking test runner.
 [dev-dependencies]
+pyxis-core = { path = ".", features = ["testkit"] }
 proptest.workspace = true

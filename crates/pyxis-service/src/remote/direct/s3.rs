@@ -41,36 +41,56 @@ pub(super) struct S3Client {
     secret_access_key: Mutex<Option<Zeroizing<String>>>,
 }
 
+/// Validates an S3 bucket name so it cannot smuggle URL authority, query,
+/// fragment, or path characters into virtual-hosted (`https://{bucket}.{host}`)
+/// or path-style requests.
+pub(super) fn validate_s3_bucket(raw: Option<&str>) -> Result<String, AppError> {
+    let bucket = raw
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| AppError::with(Problem::InvalidInput, "Enter an S3 bucket name."))?;
+    let valid_chars = bucket
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    let bad_edges = bucket.starts_with(['.', '-'])
+        || bucket.ends_with(['.', '-'])
+        || bucket.contains("..")
+        || bucket.contains(".-")
+        || bucket.contains("-.");
+    if bucket.len() > 63 || !valid_chars || bad_edges {
+        return Err(AppError::with(
+            Problem::InvalidInput,
+            "Invalid S3 bucket name.",
+        ));
+    }
+    Ok(bucket.to_owned())
+}
+
+/// Validates an S3 region name before placing it into the SigV4 credential scope.
+pub(super) fn validate_s3_region(raw: Option<&str>) -> Result<String, AppError> {
+    let Some(region) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return Ok(DEFAULT_REGION.to_owned());
+    };
+    let valid_chars = region
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if region.len() > 64 || !valid_chars || region.starts_with('-') || region.ends_with('-') {
+        return Err(AppError::with(
+            Problem::InvalidInput,
+            "Invalid S3 region name.",
+        ));
+    }
+    Ok(region.to_owned())
+}
+
 impl S3Client {
     pub(super) fn new(
         profile: &DirectProfile,
         secret: Zeroizing<String>,
     ) -> Result<Self, AppError> {
         let endpoint = validate_https_endpoint(&profile.host, profile.port)?;
-        let bucket = profile
-            .bucket
-            .as_deref()
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-            .ok_or_else(|| AppError::with(Problem::InvalidInput, "Enter an S3 bucket name."))?
-            .to_owned();
-        if bucket.contains('/')
-            || bucket.contains('\\')
-            || bucket.contains("..")
-            || bucket.chars().any(char::is_control)
-        {
-            return Err(AppError::with(
-                Problem::InvalidInput,
-                "Invalid S3 bucket name.",
-            ));
-        }
-        let region = profile
-            .region
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .unwrap_or(DEFAULT_REGION)
-            .to_owned();
+        let bucket = validate_s3_bucket(profile.bucket.as_deref())?;
+        let region = validate_s3_region(profile.region.as_deref())?;
         let prefix = normalize_rel_segments(&profile.remote_path)?;
         let http = build_http_client()?;
         Ok(Self {

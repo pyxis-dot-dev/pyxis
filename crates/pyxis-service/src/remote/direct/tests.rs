@@ -1611,3 +1611,51 @@ fn a_login_that_did_not_work_is_not_kept() {
     assert!(svc.direct_remote_select(&saved.id, secret(SECRET)).is_err());
     assert!(!svc.remote.has_direct_secrets());
 }
+
+#[test]
+fn s3_bucket_and_region_reject_url_and_scope_injection() {
+    for bad_bucket in [
+        "attacker.example?",
+        "attacker.example#",
+        "user@evil.example",
+        "bucket:8443",
+        "bad bucket",
+        "-leading-dash",
+        "trailing-dot.",
+        "double..dot",
+        "a/b",
+        "a\\b",
+        &"a".repeat(64),
+    ] {
+        assert!(
+            s3::validate_s3_bucket(Some(bad_bucket)).is_err(),
+            "should reject bucket {bad_bucket:?}"
+        );
+    }
+    for ok_bucket in ["my-vault-bucket", "bucket.v1", "Bucket123", "a"] {
+        assert!(
+            s3::validate_s3_bucket(Some(ok_bucket)).is_ok(),
+            "should accept bucket {ok_bucket:?}"
+        );
+    }
+
+    for bad_region in [
+        "us-east-1/evil",
+        "us-east-1,extra",
+        "us east 1",
+        "-us-east-1",
+        "us-east-1-",
+        "us_east_1",
+        &"a".repeat(65),
+    ] {
+        assert!(
+            s3::validate_s3_region(Some(bad_region)).is_err(),
+            "should reject region {bad_region:?}"
+        );
+    }
+    assert_eq!(s3::validate_s3_region(None).unwrap(), "us-east-1");
+    assert_eq!(
+        s3::validate_s3_region(Some(" eu-central-1 ")).unwrap(),
+        "eu-central-1"
+    );
+}

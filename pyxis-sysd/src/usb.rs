@@ -59,10 +59,14 @@ struct UsbDevice {
 }
 
 impl UsbDevice {
+    fn is_mass_storage_interface(interface: &str) -> bool {
+        interface.split(':').next() == Some(MASS_STORAGE_CLASS)
+    }
+
     fn has_storage(&self) -> bool {
         self.interfaces
             .iter()
-            .any(|interface| interface.starts_with(MASS_STORAGE_CLASS))
+            .any(|interface| Self::is_mass_storage_interface(interface))
     }
 
     /// Every interface is mass storage (and there is at least one).
@@ -71,7 +75,7 @@ impl UsbDevice {
             && self
                 .interfaces
                 .iter()
-                .all(|interface| interface.starts_with(MASS_STORAGE_CLASS))
+                .all(|interface| Self::is_mass_storage_interface(interface))
     }
 
     /// True if this usbguard device matches a physical USB identity read from
@@ -234,10 +238,17 @@ fn parse_device(id: u32, rule: &str) -> Option<UsbDevice> {
     Some(device)
 }
 
-/// Printable characters only, at most `MAX_DISPLAY_CHARS` of them.
+/// Printable characters only (no control, BiDi-override, or zero-width
+/// characters), at most `MAX_DISPLAY_CHARS` of them.
 fn display(text: &str) -> String {
     text.chars()
-        .filter(|character| !character.is_control())
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{061c}' | '\u{180e}' | '\u{feff}')
+                && !('\u{200b}'..='\u{200f}').contains(&c)
+                && !('\u{202a}'..='\u{202e}').contains(&c)
+                && !('\u{2060}'..='\u{2069}').contains(&c)
+        })
         .take(MAX_DISPLAY_CHARS)
         .collect()
 }
@@ -627,6 +638,24 @@ mod tests {
             &incomplete,
         );
         assert!(!listed_incomplete[0].boot_medium);
+        Ok(())
+    }
+
+    #[test]
+    fn display_strips_bidi_and_zero_width_characters() {
+        let hostile = "Safe\u{202E}txt\u{200B}\u{FEFF}\u{2066}Drive\x07";
+        assert_eq!(display(hostile), "SafetxtDrive");
+    }
+
+    #[test]
+    fn storage_interface_requires_exact_class_08() -> Result<(), &'static str> {
+        let fake_class = parse_device(
+            1,
+            r#"block id 1234:5678 serial "s" name "Fake" via-port "1-1" with-interface 080:06:50"#,
+        )
+        .ok_or(UNPARSED)?;
+        assert!(!fake_class.has_storage());
+        assert!(!fake_class.is_storage_only());
         Ok(())
     }
 }

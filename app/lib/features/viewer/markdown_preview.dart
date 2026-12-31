@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
+import 'package:pyxis/core/secure_clipboard.dart';
 import 'package:pyxis/core/theme.dart';
 
 /// Pure-Flutter, 100% offline Markdown preview widget.
@@ -7,22 +10,41 @@ import 'package:pyxis/core/theme.dart';
 /// * Zero network requests (no remote images).
 /// * Zero external URL launches (links render as styled inline text with a
 ///   muted destination hint rather than launching a browser).
-class PyxisMarkdownPreview extends StatelessWidget {
+/// * When [secureClipboard] is provided, copying selected text routes through
+///   [SecureClipboardController.copySensitive] (30s auto-clear & wipe on lock).
+class PyxisMarkdownPreview extends StatefulWidget {
   const PyxisMarkdownPreview({
     super.key,
     required this.markdown,
     this.fontSize = 15,
     this.padding = const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+    this.secureClipboard,
   });
 
   final String markdown;
   final double fontSize;
   final EdgeInsetsGeometry padding;
+  final SecureClipboardController? secureClipboard;
+
+  @override
+  State<PyxisMarkdownPreview> createState() => _PyxisMarkdownPreviewState();
+}
+
+class _PyxisMarkdownPreviewState extends State<PyxisMarkdownPreview> {
+  String _selectedText = '';
+
+  double get fontSize => widget.fontSize;
+
+  void _copySelectedToSecureClipboard() {
+    final clip = widget.secureClipboard;
+    if (clip == null || _selectedText.isEmpty) return;
+    unawaited(clip.copySensitive(_selectedText));
+  }
 
   @override
   Widget build(BuildContext context) {
     final p = PyxisPalette.of(context);
-    final blocks = _parseBlocks(markdown);
+    final blocks = _parseBlocks(widget.markdown);
     if (blocks.isEmpty) {
       return Center(
         child: Text(
@@ -32,22 +54,64 @@ class PyxisMarkdownPreview extends StatelessWidget {
       );
     }
 
+    final clip = widget.secureClipboard;
+    Widget area = SelectionArea(
+      onSelectionChanged: clip == null
+          ? null
+          : (content) => _selectedText = content?.plainText ?? '',
+      contextMenuBuilder: clip == null
+          ? null
+          : (menuContext, selectableRegionState) {
+              final items = selectableRegionState.contextMenuButtonItems
+                  .where((item) => item.type != ContextMenuButtonType.share)
+                  .map((item) {
+                    if (item.type != ContextMenuButtonType.copy) return item;
+                    return ContextMenuButtonItem(
+                      label: item.label,
+                      type: item.type,
+                      onPressed: () {
+                        _copySelectedToSecureClipboard();
+                        selectableRegionState.hideToolbar();
+                      },
+                    );
+                  })
+                  .toList();
+              return AdaptiveTextSelectionToolbar.buttonItems(
+                anchors: selectableRegionState.contextMenuAnchors,
+                buttonItems: items,
+              );
+            },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < blocks.length; i++) ...[
+            if (i > 0) const SizedBox(height: 12),
+            _buildBlock(p, blocks[i]),
+          ],
+        ],
+      ),
+    );
+
+    if (clip != null) {
+      area = Actions(
+        actions: <Type, Action<Intent>>{
+          CopySelectionTextIntent: CallbackAction<CopySelectionTextIntent>(
+            onInvoke: (_) {
+              _copySelectedToSecureClipboard();
+              return null;
+            },
+          ),
+        },
+        child: area,
+      );
+    }
+
     return SingleChildScrollView(
-      padding: padding,
+      padding: widget.padding,
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 780),
-          child: SelectionArea(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (var i = 0; i < blocks.length; i++) ...[
-                  if (i > 0) const SizedBox(height: 12),
-                  _buildBlock(p, blocks[i]),
-                ],
-              ],
-            ),
-          ),
+          child: area,
         ),
       ),
     );

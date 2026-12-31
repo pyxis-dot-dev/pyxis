@@ -35,6 +35,8 @@ jni = "0.22"
 
 [dev-dependencies]
 tempfile.workspace = true
+# Weak-KDF container constructors for fast automated tests.
+pyxis-core = { path = "../pyxis-core", features = ["testkit"] }
 # Synthetic disc images for the stream tests (workspace crate, tests only).
 pyxis-disc = { path = "../pyxis-disc", features = ["testkit"] }
 

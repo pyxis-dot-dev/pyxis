@@ -1172,7 +1172,10 @@ class _DiscTextPreviewState extends State<DiscTextPreview>
           ),
           body: text != null
               ? _isMarkdown
-                    ? PyxisMarkdownPreview(markdown: text)
+                    ? PyxisMarkdownPreview(
+                        markdown: text,
+                        secureClipboard: app.secureClipboard,
+                      )
                     : SingleChildScrollView(
                         padding: const EdgeInsets.all(20),
                         child: SelectionArea(

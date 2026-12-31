@@ -100,6 +100,7 @@ jobs:
           set -euo pipefail
           in="app/build/app/outputs/flutter-apk/app-$APP-release.apk"
           ks="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$ks"' EXIT
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > "$ks"
           else

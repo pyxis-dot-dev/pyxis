@@ -46,6 +46,8 @@ remote-direct = ["dep:tokio", "dep:russh", "dep:russh-sftp", "dep:reqwest"]
 android-tv = []
 
 [dev-dependencies]
+# Weak-KDF container constructors for fast automated tests.
+pyxis-core = { path = "../pyxis-core", features = ["testkit"] }
 # The synthetic ISO builder, for the disc laws (Vault Laws 11 and 14).
 pyxis-disc = { path = "../pyxis-disc", features = ["testkit"] }
 tempfile.workspace = true

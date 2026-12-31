@@ -200,7 +200,7 @@ pub fn tag_key(tag: &str) -> String {
 // ---- The tags of one vault ----------------------------------------------------------
 
 /// Every entry's tags, in memory.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Tags {
     /// Entry -> its tags (display form), sorted by `tag_key`, no repeats.
     by_id: BTreeMap<EntryId, Vec<String>>,
@@ -208,6 +208,16 @@ pub struct Tags {
     counts: BTreeMap<String, (String, usize)>,
     /// Changed since loaded/saved.
     dirty: bool,
+}
+
+impl std::fmt::Debug for Tags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tags")
+            .field("distinct_tags", &self.counts.len())
+            .field("tagged_entries", &self.by_id.len())
+            .field("dirty", &self.dirty)
+            .finish()
+    }
 }
 
 impl Drop for Tags {

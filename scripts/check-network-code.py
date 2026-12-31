@@ -37,7 +37,7 @@ OTHER_CRATES = {
 }
 
 SOCKET = re.compile(
-    r"\b(?:std|core|tokio|mio)::net\b|\bsocket2::"
+    r"\b(?:std|core|tokio|mio)::net\b|\brustix::net\b(?!::(?:send|SendFlags)\b)|\bsocket2::"
     r"|\b(?:Tcp(?:Stream|Listener|Socket)|UdpSocket)\b"
 )
 MAY_OPEN_SOCKETS = (

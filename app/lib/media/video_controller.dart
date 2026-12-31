@@ -325,9 +325,9 @@ class PyxisVideoController extends ChangeNotifier {
           'audio-file-auto': 'no',
           // Strip media_kit's default `allowed_extensions=ALL` and wide lavf
           // protocol whitelist so crafted containers cannot probe playlists
-          // or dereference external files/URLs. Brackets quote the comma inside
-          // mpv's key=value list syntax.
-          'demuxer-lavf-o': 'protocol_whitelist=[http,tcp]',
+          // or dereference external files/URLs. `none` matches no FFmpeg
+          // protocol; primary playback streams in RAM via `pyxis://`.
+          'demuxer-lavf-o': 'protocol_whitelist=none',
           'demuxer-max-bytes': '33554432',
           'demuxer-max-back-bytes': '16777216',
         }.entries) {
