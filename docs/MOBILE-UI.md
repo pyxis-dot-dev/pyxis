@@ -43,7 +43,7 @@ and invariant tests (`app/test/`). Real-device QA across multiple phones is stil
 │ ⌂ › Vacation › 2024      🔍 ⇅ ⊞   │  Compact single-row toolbar (breadcrumbs, search, sort, grid/list)
 │ [Selection bar when items picked]  │  Rename · Move · Copy · Tag · Compress · Extract · Save/Export · Delete
 │ ┌──────┐ ┌──────┐ ┌──────┐        │
-│ │      │ │      │ │      │  Grid  │  Lazy GridView.builder (pinch to adjust 1..5 cols) or ListView.separated
+│ │      │ │      │ │      │  Grid  │  Lazy grid slivers (pinch to adjust 1..5 cols) or ListView.separated
 │ └──────┘ └──────┘ └──────┘        │
 │ [🎵 Docked Audio Mini-Player Bar]  │  Shown while encrypted audio is active (tap to expand Now Playing sheet)
 └────────────────────────────────────┘
@@ -109,7 +109,7 @@ and invariant tests (`app/test/`). Real-device QA across multiple phones is stil
 
 ## 4. Performance & memory hygiene
 
-- **Lazy list & grid rendering:** `GridView.builder` (600 px scroll cache extent) and
+- **Lazy list & grid rendering:** `SliverGrid.builder` (600 px scroll cache extent) and
   `ListView.separated` render only visible items, avoiding frame drops in large folders.
 - **Bounded RAM caches:**
   - `MediaMemoryCache` (`app/lib/media/media_cache.dart`) bounds Dart image/thumbnail bytes and

@@ -487,6 +487,7 @@ abstract class PyxisBackend {
   Future<List<TextSearchHit>> searchTextFiles({required String query});
   Future<StripMetadataResult> stripImageMetadata({required String entryId});
   Future<DuplicateScanResult> findDuplicates();
+  Future<FfiFoundDates> findDates();
 
   Future<String?> pickKeyfile();
   Future<String> useKeyfile(String path);
@@ -1048,6 +1049,9 @@ class FfiPyxisBackend implements PyxisBackend {
       jsonDecode(raw) as Map<String, dynamic>,
     );
   }
+
+  @override
+  Future<FfiFoundDates> findDates() => _handle.findDates();
 
   @override
   Future<DuplicateScanResult> findDuplicates() async {

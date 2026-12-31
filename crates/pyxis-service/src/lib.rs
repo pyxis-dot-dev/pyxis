@@ -7,7 +7,7 @@
 //! keys never leave Rust memory: they live inside [`Session`] behind
 //! `Zeroizing` buffers and are wiped on Lock or drop.
 
-use pyxis_core::container::{Container, ContainerError, PACKS_DIR};
+use pyxis_core::container::{Container, ContainerError, EntryDates, ListedEntry, PACKS_DIR};
 use pyxis_core::problem::Problem;
 use pyxis_core::store::{self, HEADER_FILE};
 use pyxis_core::tags::{self, Tags};
@@ -321,14 +321,7 @@ impl Session {
                 if e.kind == pyxis_core::container::EntryKind::Folder {
                     folders.push(e.name);
                 } else {
-                    let kind = media::kind_of(&e.name);
-                    entries.push(EntryInfo {
-                        id: store::to_hex(&e.id),
-                        name: e.name,
-                        size: e.size,
-                        kind,
-                        tags: tags.get(&e.id).to_vec(),
-                    });
+                    entries.push(EntryInfo::new(e, tags));
                 }
             }
             let all_tags = tags
@@ -607,6 +600,24 @@ pub struct EntryInfo {
     pub kind: &'static str,
     /// This file's tags (display form, sorted ignoring case).
     pub tags: Vec<String>,
+    #[serde(skip)]
+    pub dates: EntryDates,
+    /// When its content came into the vault (seconds since 1970).
+    pub saved_at: Option<i64>,
+}
+
+impl EntryInfo {
+    pub(crate) fn new(e: ListedEntry, tags: &Tags) -> EntryInfo {
+        EntryInfo {
+            id: store::to_hex(&e.id),
+            kind: media::kind_of(&e.name),
+            name: e.name,
+            size: e.size,
+            tags: tags.get(&e.id).to_vec(),
+            dates: e.dates,
+            saved_at: e.saved_at,
+        }
+    }
 }
 
 /// One tag and how many files carry it (for the tag filter list).
@@ -2456,18 +2467,20 @@ impl AppService {
         let mut guard = store::UnlinkOnDrop::new(staged.as_deref().unwrap_or(&dest).to_path_buf());
 
         let result = {
-            let (_, size) = session.container_meta(&id)?;
+            let entry = session.container_entry_info(&id)?;
             let mut out = Tracked::new(
                 BufWriter::new(out_file),
                 self.providers.events.clone(),
                 "Decrypting…",
                 0,
-                size,
+                entry.size,
                 cancel,
                 Some(&session),
             );
             let written = session.container_export(&id, &mut out);
             let flushed = written.and_then(|_| out.flush().map_err(AppError::of));
+            // Some disks take no dates. The file is what matters.
+            let _ = entry.dates.set_on(out.get_ref().get_ref());
             let synced =
                 flushed.and_then(|_| out.get_ref().get_ref().sync_all().map_err(AppError::of));
             drop(out);

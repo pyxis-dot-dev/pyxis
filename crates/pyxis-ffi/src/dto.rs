@@ -371,6 +371,21 @@ pub struct FfiEntryInfo {
     pub size: u64,
     pub kind: String,
     pub tags: Vec<String>,
+    /// When it was last changed: seconds since 1970, UTC.
+    pub modified: Option<i64>,
+    /// When a photo or video was taken: seconds since 1970 on the clock of the
+    /// camera.
+    pub taken: Option<i64>,
+    /// By how many minutes that clock was ahead of UTC, if the camera said so.
+    pub taken_offset: Option<i32>,
+    /// When it came into the vault: seconds since 1970, UTC.
+    pub saved_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiFoundDates {
+    pub looked_at: u32,
+    pub found: u32,
 }
 
 impl From<EntryInfo> for FfiEntryInfo {
@@ -381,6 +396,10 @@ impl From<EntryInfo> for FfiEntryInfo {
             size: v.size,
             kind: v.kind.to_owned(),
             tags: v.tags,
+            modified: v.dates.modified,
+            taken: v.dates.taken.map(|t| t.local),
+            taken_offset: v.dates.taken.and_then(|t| t.offset_minutes.map(i32::from)),
+            saved_at: v.saved_at,
         }
     }
 }

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/core/errors.dart';
+import 'package:pyxis/core/file_date.dart';
 import 'package:pyxis/core/format.dart';
 import 'package:pyxis/core/media_theme.dart';
 import 'package:pyxis/core/theme.dart';
@@ -388,6 +389,13 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                   'Size: ${formatSize(displaySize)} · Zoom: $_zoomPct%',
                   style: TextStyle(fontSize: 13, color: p.muted),
                 ),
+                if (entry.date case final date?) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '${date.source.label}: $date',
+                    style: TextStyle(fontSize: 13, color: p.muted),
+                  ),
+                ],
                 if (entry.tags.isNotEmpty) ...[
                   const SizedBox(height: 12),
                   Wrap(
@@ -884,6 +892,11 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                               'Size: ${formatSize(_updatedSizes[entry.id] ?? entry.size.toInt())}',
                               style: const TextStyle(fontSize: 12),
                             ),
+                            if (entry.date case final date?)
+                              Text(
+                                '${date.source.label}: $date',
+                                style: const TextStyle(fontSize: 12),
+                              ),
                             if (entry.tags.isNotEmpty)
                               Text(
                                 'Tags: ${entry.tags.join(', ')}',

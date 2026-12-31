@@ -225,6 +225,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required FfiDiscExtractRequest request,
   });
 
+  Future<FfiFoundDates> findDates();
+
   Future<String> findDuplicates();
 
   Future<FfiOpResult> fmApply({

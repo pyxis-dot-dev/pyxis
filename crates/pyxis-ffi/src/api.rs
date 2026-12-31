@@ -17,12 +17,12 @@ use crate::dto::{
     FfiCreateArchiveResult, FfiDeleteResult, FfiDirectProfile, FfiDirectTestResult,
     FfiDiscExtractRequest, FfiDiscExtractResult, FfiDiscFolder, FfiDiscInfo, FfiEntryInfo,
     FfiEntryList, FfiError, FfiEstimate, FfiExportResult, FfiExtractRequest, FfiExtractResult,
-    FfiFolderInfo, FfiItemRef, FfiMainThreadLag, FfiMergeCopy, FfiMergeDecision, FfiMergePreview,
-    FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit, FfiPlatformInfo,
-    FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult, FfiRemoteDetails,
-    FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView, FfiStrengthChoices,
-    FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultInfo, FfiVaultList,
-    FfiVaultSize, MediaBytes, PyxisEvent,
+    FfiFolderInfo, FfiFoundDates, FfiItemRef, FfiMainThreadLag, FfiMergeCopy, FfiMergeDecision,
+    FfiMergePreview, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit,
+    FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult,
+    FfiRemoteDetails, FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView,
+    FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultInfo,
+    FfiVaultList, FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -1365,6 +1365,14 @@ impl PyxisHandle {
             message: format!("Could not serialize strip result: {e}"),
             hint: String::new(),
             detail: String::new(),
+        })
+    }
+
+    pub fn find_dates(&self) -> Result<FfiFoundDates, FfiError> {
+        let found = self.service.find_dates()?;
+        Ok(FfiFoundDates {
+            looked_at: found.looked_at,
+            found: found.found,
         })
     }
 

@@ -1121,12 +1121,29 @@ class FfiEntryInfo {
   final String kind;
   final List<String> tags;
 
+  /// When it was last changed: seconds since 1970, UTC.
+  final PlatformInt64? modified;
+
+  /// When a photo or video was taken: seconds since 1970 on the clock of the
+  /// camera.
+  final PlatformInt64? taken;
+
+  /// By how many minutes that clock was ahead of UTC, if the camera said so.
+  final int? takenOffset;
+
+  /// When it came into the vault: seconds since 1970, UTC.
+  final PlatformInt64? savedAt;
+
   const FfiEntryInfo({
     required this.id,
     required this.name,
     required this.size,
     required this.kind,
     required this.tags,
+    this.modified,
+    this.taken,
+    this.takenOffset,
+    this.savedAt,
   });
 
   @override
@@ -1135,7 +1152,11 @@ class FfiEntryInfo {
       name.hashCode ^
       size.hashCode ^
       kind.hashCode ^
-      tags.hashCode;
+      tags.hashCode ^
+      modified.hashCode ^
+      taken.hashCode ^
+      takenOffset.hashCode ^
+      savedAt.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1146,7 +1167,11 @@ class FfiEntryInfo {
           name == other.name &&
           size == other.size &&
           kind == other.kind &&
-          tags == other.tags;
+          tags == other.tags &&
+          modified == other.modified &&
+          taken == other.taken &&
+          takenOffset == other.takenOffset &&
+          savedAt == other.savedAt;
 }
 
 class FfiEntryList {
@@ -1429,6 +1454,24 @@ class FfiFolderInfo {
           requiresKeyfile == other.requiresKeyfile &&
           hasRecoveryKey == other.hasRecoveryKey &&
           remote == other.remote;
+}
+
+class FfiFoundDates {
+  final int lookedAt;
+  final int found;
+
+  const FfiFoundDates({required this.lookedAt, required this.found});
+
+  @override
+  int get hashCode => lookedAt.hashCode ^ found.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiFoundDates &&
+          runtimeType == other.runtimeType &&
+          lookedAt == other.lookedAt &&
+          found == other.found;
 }
 
 class FfiGrowPendingView {

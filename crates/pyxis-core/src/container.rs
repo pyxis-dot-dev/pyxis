@@ -2830,21 +2830,30 @@ impl Container {
 
     /// Names, sizes and types from the encrypted index (already decrypted).
     pub fn list(&self) -> Vec<ListedEntry> {
-        let stamps = &self.index.stamps.entries;
-        self.index
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| ListedEntry {
-                id: e.id,
-                name: e.name.clone(),
-                kind: e.kind,
-                size: e.size,
-                has_thumbnail: !e.thumb_pages.is_empty(),
-                dates: e.about.dates(),
-                saved_at: stamps.get(i).map(|s| s.saved_at).filter(|&secs| secs != 0),
-            })
+        (0..self.index.entries.len())
+            .map(|at| self.listed(at))
             .collect()
+    }
+
+    /// One entry of [`list`](Self::list).
+    pub fn entry(&self, id: &EntryId) -> Result<ListedEntry, ContainerError> {
+        let at = self.index.by_id.get(id);
+        at.map(|&at| self.listed(at))
+            .ok_or(ContainerError::NotFound)
+    }
+
+    fn listed(&self, at: usize) -> ListedEntry {
+        let e = &self.index.entries[at];
+        let stamp = self.index.stamps.entries.get(at);
+        ListedEntry {
+            id: e.id,
+            name: e.name.clone(),
+            kind: e.kind,
+            size: e.size,
+            has_thumbnail: !e.thumb_pages.is_empty(),
+            dates: e.about.dates(),
+            saved_at: stamp.map(|s| s.saved_at).filter(|&secs| secs != 0),
+        }
     }
 
     /// Name and logical size from the encrypted index.

@@ -5,9 +5,12 @@
 //! They are for sorting and for people to read. Nothing depends on them: a
 //! file whose dates do not fit in the index is saved without.
 
-use super::{ContainerError, IndexSize, TLV_HEADER_LEN, encode_tlv};
-use crate::vault::ContainerParams;
-use std::time::{SystemTime, UNIX_EPOCH};
+use super::{Container, ContainerError, IndexSize, TLV_HEADER_LEN, check_lock, encode_tlv};
+use crate::store::VaultLock;
+use crate::vault::{ContainerParams, EntryId};
+use std::fs::File;
+use std::io;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// When the file was last changed, before it came into the vault or in it:
 /// seconds since 1970 (i64).
@@ -57,6 +60,20 @@ impl EntryDates {
             modified: secs,
             taken: None,
         }
+    }
+
+    /// Gives an exported file its time of change, if that is known.
+    pub fn set_on(&self, file: &File) -> io::Result<()> {
+        let Some(secs) = self.modified else {
+            return Ok(());
+        };
+        let since = Duration::from_secs(secs.unsigned_abs());
+        let time = if secs < 0 {
+            UNIX_EPOCH.checked_sub(since)
+        } else {
+            UNIX_EPOCH.checked_add(since)
+        };
+        time.map_or(Ok(()), |time| file.set_modified(time))
     }
 
     /// The dates that a calendar can show. The others count as unknown.
@@ -181,6 +198,43 @@ impl About {
             _ => return encode_tlv(kind, value, &mut self.unknown),
         }
         self.dates = dates.sane();
+    }
+}
+
+impl Container {
+    /// Adds dates to files that have none yet, and returns to how many. They
+    /// are found in the content, so this is no change that a merge has to
+    /// know of: another device finds the same.
+    pub fn fill_in_dates(
+        &mut self,
+        lock: &VaultLock,
+        found: &[(EntryId, EntryDates)],
+    ) -> Result<usize, ContainerError> {
+        check_lock(lock, &self.dir)?;
+        self.ensure_can_commit()?;
+        let mut entries = self.index.entries.clone();
+        let mut filled = 0;
+        for (id, found) in found {
+            let Some(entry) = self.index.by_id.get(id).map(|&at| &mut entries[at]) else {
+                continue;
+            };
+            let (dates, found) = (&mut entry.about.dates, found.sane());
+            let before = *dates;
+            dates.modified = dates.modified.or(found.modified);
+            dates.taken = dates.taken.or(found.taken);
+            filled += usize::from(*dates != before);
+        }
+        if filled == 0 {
+            return Ok(0);
+        }
+        let mut next = self.next_index(entries, self.index.tags.clone())?;
+        let has_stamps = next.stamps_section.is_some();
+        let n_index = self.reserve(lock, &mut next, 0)?;
+        if has_stamps && next.stamps_section.is_none() {
+            return Err(ContainerError::Full);
+        }
+        self.commit_index(lock, next, self.free.clone(), n_index, Vec::new(), None)?;
+        Ok(filled)
     }
 }
 

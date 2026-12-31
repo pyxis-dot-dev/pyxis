@@ -641,6 +641,8 @@ pub(crate) fn export(dir: &Path, name: &str, dest: &Path, unlocked: Unlocked) ->
         let mut out = BufWriter::new(file);
         let result = c.export(&entry.id, &mut out);
         let result = result.and_then(|_| out.flush().map_err(Into::into));
+        // Some disks take no dates. The file is what matters.
+        let _ = entry.dates.set_on(out.get_ref());
         drop(out);
         if let Err(e) = result {
             drop(guard);
@@ -685,6 +687,8 @@ pub(crate) fn extract(dir: &Path, id: &EntryId, output: &Path, unlocked: Unlocke
     let mut out = BufWriter::new(file);
     let result = c.export(id, &mut out);
     let result = result.and_then(|_| out.flush().map_err(Into::into));
+    // Some disks take no dates. The file is what matters.
+    let _ = entry.dates.set_on(out.get_ref());
     drop(out);
     if let Err(e) = result {
         drop(guard);

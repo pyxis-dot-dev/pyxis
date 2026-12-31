@@ -269,8 +269,13 @@ On Android, it is a plain delete.
 - **`Ctrl+K` finds everything:** files, folders, `#tags`, and actions, and also the text inside your notes. A
   hit in a note opens it at that line. On a phone, tap the search button in the toolbar.
 - **The search field** above the files looks for names. Switch it between **All vault** and **This folder**.
-- **Sort** by name, size, or type, and switch between a **grid** and a **list**. `Ctrl` and the mouse wheel, or a
-  pinch, change the grid from 1 to 5 columns.
+- **Sort** by name, date, size, or type, and switch between a **grid** and a **list**. `Ctrl` and the mouse wheel,
+  or a pinch, change the grid from 1 to 5 columns.
+- **The timeline** (the calendar next to grid and list) shows the photos and videos of the open folder and all
+  folders in it, month by month.
+- **Which date is it?** For a photo or video, the day it was taken, if the file says so. Otherwise the day it was
+  last changed, or, if Pyxis doesn't know that, saved in the vault. For what you added before Pyxis 0.5, open
+  **Vault info & maintenance** (the ⓘ in the toolbar) and choose **Find dates**.
 
 ### Rename, move, copy, and delete
 
@@ -295,7 +300,8 @@ This is the only time Pyxis writes a decrypted copy to your disk.
 - **On a computer:** select files or folders, choose **Export**, and pick a folder. Sub-folders are kept, and
   nothing is overwritten: a taken name gets ` (2)`. The export button inside a viewer saves that one file under a
   name you choose.
-- **On Android:** choose **Save to device**.
+- The exported file keeps the date it was last changed.
+- **On Android:** choose **Save to device**. Android gives the file a new date.
 - pyxisOS and the TV app have no export.
 
 ### Appearance

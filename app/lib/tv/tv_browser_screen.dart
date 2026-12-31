@@ -117,19 +117,12 @@ class _TvBrowserScreenState extends State<TvBrowserScreen> {
   }
 
   void _cycleSort() {
-    final next = switch (widget.browser.sortKey) {
-      SortKey.name => SortKey.size,
-      SortKey.size => SortKey.type,
-      SortKey.type => SortKey.name,
-    };
-    widget.browser.setSort(next, dir: SortDir.asc);
+    const keys = SortKey.values;
+    final next = keys[(widget.browser.sortKey.index + 1) % keys.length];
+    widget.browser.setSort(next);
   }
 
-  String _sortLabel(SortKey key) => switch (key) {
-    SortKey.name => 'Sort: Name',
-    SortKey.size => 'Sort: Size',
-    SortKey.type => 'Sort: Type',
-  };
+  String _sortLabel(SortKey key) => 'Sort: ${key.label}';
 
   void _openItem(BrowserItem item) {
     _disarmBackLock();
