@@ -1,8 +1,11 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show TargetPlatform, Uint8List, defaultTargetPlatform;
 import 'package:flutter/painting.dart';
 import 'package:pyxis/bridge/api.dart';
+import 'package:pyxis/bridge/dto.dart';
 import 'package:pyxis/media/media_cache.dart';
+import 'package:pyxis/media/picture_preview.dart';
 import 'package:pyxis/media/pyxis_image_provider.dart';
 import 'package:pyxis/media/video_controller.dart';
 import 'package:pyxis/media/video_thumb_queue.dart';
@@ -29,11 +32,43 @@ class MediaSession {
       generator: (entryId) => isPyxisOs
           ? Future<bool>.value(false)
           : handle.generateVideoThumb(id: entryId),
-      onReady: (entryId) {
-        this.cache.evict(entryId, thumb: true, full: false);
-        onVideoThumbReady?.call(entryId);
-      },
+      onReady: _onPreviewReady,
     );
+    pictureThumbs = VideoThumbQueue(
+      generator: _makePicturePreview,
+      onReady: _onPreviewReady,
+    );
+  }
+
+  void _onPreviewReady(String entryId) {
+    cache.evict(entryId, thumb: true, full: false);
+    onVideoThumbReady?.call(entryId);
+  }
+
+  /// If [error] says that Rust has no decoder for a picture: makes the preview
+  /// with the one that Android has.
+  void onPicturePreviewFailed(String entryId, Object error) {
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        error is FfiError &&
+        error.code == 'unsupported-media') {
+      pictureThumbs.enqueue(entryId);
+    }
+  }
+
+  Future<bool> _makePicturePreview(String entryId) async {
+    final generation = cache.generation;
+    final picture = (await handle.getImage(id: entryId)).bytes;
+    Uint8List? preview;
+    try {
+      if (generation != cache.generation) return false;
+      preview = await makePicturePreview(picture);
+      if (generation != cache.generation) return false;
+      await handle.savePictureThumb(id: entryId, bytes: preview);
+      return true;
+    } finally {
+      picture.fillRange(0, picture.length, 0);
+      preview?.fillRange(0, preview.length, 0);
+    }
   }
 
   final PyxisHandle handle;
@@ -43,6 +78,9 @@ class MediaSession {
 
   late final PyxisVideoController video;
   late final VideoThumbQueue videoThumbs;
+
+  /// Pictures that only the device can decode: HEIC and AVIF.
+  late final VideoThumbQueue pictureThumbs;
   final Map<String, int> _fullVersions = {};
 
   int fullImageVersion(String entryId) => _fullVersions[entryId] ?? 0;
@@ -106,6 +144,7 @@ class MediaSession {
   Future<void> onVaultLocked() async {
     _fullVersions.clear();
     videoThumbs.cancelAll();
+    pictureThumbs.cancelAll();
     cache.clearOnLock();
     unawaited(handle.closePdf().catchError((_) {}));
     await video.stopOnLock(forgetResumePoints: true);

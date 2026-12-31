@@ -48,6 +48,9 @@ pub const THUMB_SIZE: u32 = 256;
 /// Decoder limits against decompression bombs.
 const MAX_DIMENSION: u32 = 20_000;
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+/// The device decodes a picture in full, whatever size is shown, and an app
+/// that runs out of memory is gone. This many need 512 MiB.
+const MAX_DEVICE_PIXELS: u64 = 128 * 1024 * 1024;
 /// A picture with more pixels than this waits for its turn (about 72 MiB when
 /// it is decoded).
 const LARGE_IMAGE_PIXELS: u64 = 24_000_000;
@@ -84,11 +87,20 @@ pub fn image_mime(name: &str) -> Option<&'static str> {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
-        // We have no decoder for it, so there are no thumbnails. Android 12
-        // and later can show the picture itself. Computers can't, and say so.
+        // See `is_for_the_device`.
         "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
         _ => return None,
     })
+}
+
+/// Whether Pyxis has no decoder for this type, and hands it to the one of the
+/// device: Android has one for HEIC since version 9 and for AVIF since 12.
+/// Computers have none, and say so. The app makes the previews then, with
+/// `AppService::save_picture_thumb`.
+fn is_for_the_device(mime: &str) -> bool {
+    matches!(mime, "image/avif" | "image/heic" | "image/heif")
 }
 
 /// "image", "video", "audio", "archive", "disc", "pdf", "text" or "other". Rust decides
@@ -209,7 +221,7 @@ pub fn make_thumbnail(data: &[u8]) -> Result<Thumb, String> {
     }
 }
 
-/// Ensures a submitted video frame screenshot fits within `pyxis_core`'s
+/// Ensures a submitted video frame or picture preview fits within `pyxis_core`'s
 /// sealed thumbnail constraints (`<= THUMB_MAX_IMAGE` bytes, JPEG or WebP).
 ///
 /// Small valid JPEG/WebP thumbnails pass straight through untouched. Full-res
@@ -548,12 +560,18 @@ fn serve_container(session: &Session, variant: Variant, id: &EntryId) -> Reply {
     if variant == Variant::Thumb && size > session.max_preview_source(id) {
         return Reply::error(404, "no preview yet");
     }
+    if variant == Variant::Thumb && is_for_the_device(mime) {
+        return Reply::error(415, "the device has to make a preview of this image");
+    }
     let data = match session.container_read(id) {
         Ok(data) => data,
         Err(e) => return read_failed(session, &e),
     };
     if session.closed.load(Ordering::SeqCst) {
         return Reply::error(401, "the vault is locked");
+    }
+    if is_for_the_device(mime) && crate::taken::heif_pixels(&data) > MAX_DEVICE_PIXELS {
+        return Reply::error(413, "image has too many pixels to show");
     }
     match variant {
         // The 100 MiB full image passes straight through: zero extra
@@ -878,6 +896,40 @@ mod tests {
         assert_eq!(serve(Some(&session), &format!("/thumb/{id}")).status, 415);
         let full = serve(Some(&session), &format!("/full/{id}"));
         assert_eq!((full.status, full.content_type), (200, "image/avif"));
+    }
+
+    #[test]
+    fn a_picture_that_only_the_device_can_decode_gets_its_preview_from_there() {
+        let (_dir, app) = crate::exif::tests::setup_service();
+        let session = app.current_session().unwrap();
+        let add = |name: &str, data: &[u8]| {
+            let mut read = std::io::Cursor::new(data);
+            let len = data.len() as u64;
+            session
+                .container_add_from_reader(name, len, &mut read)
+                .unwrap()
+        };
+        let small = crate::taken::tests::heif_of(4032, 3024);
+        let photo = add("photo.HEIC", &small);
+        let hex = store::to_hex(&photo);
+        let answer = |what: &str, id: &str| serve(Some(&session), &format!("/{what}/{id}"));
+        assert_eq!(answer("thumb", &hex).status, 415);
+        let full = answer("full", &hex);
+        assert_eq!((full.status, full.content_type), (200, "image/heic"));
+        assert_eq!(*full.body, small);
+
+        // Whatever the app made is made small, and kept as for other photos.
+        app.save_picture_thumb(&hex, png(400, 300)).unwrap();
+        let preview = answer("thumb", &hex);
+        assert_eq!((preview.status, preview.content_type), (200, "image/jpeg"));
+        assert!(session.has_pending_image_thumbs());
+        assert!(app.save_picture_thumb(&hex, b"no image".to_vec()).is_err());
+        let text = store::to_hex(&add("a.txt", b"text"));
+        assert!(app.save_picture_thumb(&text, png(4, 3)).is_err());
+
+        // The decoder of the device would need gigabytes for this one.
+        let bomb = add("bomb.heif", &crate::taken::tests::heif_of(60_000, 60_000));
+        assert_eq!(answer("full", &store::to_hex(&bomb)).status, 413);
     }
 
     #[test]

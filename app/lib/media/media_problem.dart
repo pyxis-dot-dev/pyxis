@@ -7,9 +7,16 @@ String describePictureProblem(Object error, String name) {
   if (problem.code == 'unreachable') return problem.toString();
   // If Rust could not read the file, the format is not why.
   final couldBeRead = error is! FfiError && error is! PyxisUiError;
-  if (couldBeRead && name.toLowerCase().endsWith('.avif')) {
-    return 'Could not display $name. Pyxis can show AVIF pictures only on '
-        'Android 12 or later.';
+  if (couldBeRead) {
+    final (type, since) = switch (name.toLowerCase().split('.').last) {
+      'avif' => ('AVIF', 12),
+      'heic' || 'heif' => ('HEIC', 9),
+      _ => ('', 0),
+    };
+    if (since > 0) {
+      return 'Could not display $name. Pyxis can show $type pictures only on '
+          'Android $since or later.';
+    }
   }
   return 'Could not display $name';
 }

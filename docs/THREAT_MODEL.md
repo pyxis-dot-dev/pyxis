@@ -399,6 +399,11 @@ it can, but cannot guarantee it:
   hold decoded pixels and video frames in RAM/VRAM while open. Pyxis evicts and clears Flutter's
   `ImageCache`, zero-fills its Dart byte LRU caches, and disposes `media_kit` players on close and
   Lock so memory can be freed, but cannot wipe GPU or third-party decoder allocations.
+* **HEIC and AVIF pictures on Android**: Pyxis has no decoder for these, so Android's own `ImageDecoder`
+  decodes them inside the app's process, in native code (HEVC and AV1) that Pyxis neither ships nor
+  updates. An old phone without security updates can have known holes there. This happens as soon as a
+  folder with such a picture is opened, because its preview is made the same way. Pyxis reads the size of
+  the picture first and refuses more than 134 megapixels. Nothing is written to a file for it.
 * **Desktop `ffmpeg` thumbnail helper (loopback)**: Video playback uses `mpv_stream_cb_add_ro`
   in memory and never opens a socket. On desktop only, optional `ffmpeg` video thumbnail generation
   (and the fallback if `mpv_stream_cb_add_ro` fails) uses a short-lived `127.0.0.1` loopback server

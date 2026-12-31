@@ -156,7 +156,7 @@ disk:
 
 | Type | File names ending in | Good to know |
 | :--- | :--- | :--- |
-| **Photos** | `.jpg` `.jpeg` `.jfif` `.png` `.webp` `.gif` `.bmp` `.avif` | Up to 100 MiB each. A photo more than 20,000 pixels wide or high gets no preview. AVIF needs Android 12 or later and isn't shown on a computer. HEIC and SVG are [never shown](#why-are-svg-and-heic-not-rendered-in-the-viewer). |
+| **Photos** | `.jpg` `.jpeg` `.jfif` `.png` `.webp` `.gif` `.bmp` `.heic` `.heif` `.avif` | Up to 100 MiB each. A photo more than 20,000 pixels wide or high gets no preview. HEIC needs Android 9 or later, AVIF needs Android 12 or later, both up to 134 megapixels, and [neither is shown on a computer](#why-are-svg-and-heic-pictures-not-shown). SVG is never shown. |
 | **Videos** | `.mp4` `.m4v` `.mkv` `.webm` `.mov` `.avi` `.wmv` `.asf` `.mpg` `.mpeg` `.m2v` `.vob` `.vro` `.mts` `.m2ts` `.ogv` | WMV and ASF since 0.4.0. Files with copy protection (DRM) don't play. `.ts` files open as text, because that is also what TypeScript files are called. |
 | **Music** | `.mp3` `.flac` `.ogg` `.opus` `.wav` `.m4a` `.aac` `.wma` | |
 | **PDFs** | `.pdf` | Up to 512 MiB and 5,000 pages, with or without a password. Pyxis needs free memory of twice the file's size plus 128 MiB. (Up to 0.3.0: 64 MiB on phones.) Very large pictures in a PDF are left out: over 144 megapixels, on Android 72. |
@@ -898,10 +898,12 @@ The phone can't do that, because it would have to download the whole vault. On a
 example with `rclone mount --vfs-cache-mode writes`, open the vault there, and choose **Clean up now…** in **Vault Info &
 Maintenance**, or run `pyxis compact <vault>`. Lock the vault on all other devices first.
 
-### Why are SVG and HEIC not rendered in the viewer?
+### Why are SVG and HEIC pictures not shown?
 
-SVG pictures can contain scripts, so Pyxis refuses to show them. For HEIC, there is no suitable decoder in Pyxis. You can
-still store and export both.
+SVG pictures can contain scripts, so Pyxis refuses to show them. HEIC pictures, as iPhones take them,
+are shown only on Android 9 or later, where Android itself can decode them. Pyxis has no decoder of its own for them, so on
+a computer you can only store and export them. A preview that was made on Android is saved in the vault, and a computer
+shows it too.
 
 ### What does Pyxis store outside the vault?
 

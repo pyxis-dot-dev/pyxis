@@ -143,8 +143,6 @@ pub fn mime_for(name: &str) -> &'static str {
         Some("mpg" | "mpeg") => "video/mpeg",
         Some("wmv") => "video/x-ms-wmv",
         Some("asf") => "video/x-ms-asf",
-        Some("heic") => "image/heic",
-        Some("heif") => "image/heif",
         Some("tif" | "tiff") => "image/tiff",
         Some("mp3") => "audio/mpeg",
         Some("m4a") => "audio/mp4",

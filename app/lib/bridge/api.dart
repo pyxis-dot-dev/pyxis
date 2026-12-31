@@ -500,6 +500,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   /// folder, `None` when the folder picker was cancelled.
   Future<String?> saveOpenVersion({required bool choosePlace});
 
+  Future<void> savePictureThumb({required String id, required List<int> bytes});
+
   Future<FfiSettingsView> saveSettings({required FfiSettingsInput settings});
 
   Future<FfiEntryInfo> saveTextFile({
