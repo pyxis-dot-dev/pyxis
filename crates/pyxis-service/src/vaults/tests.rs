@@ -2,6 +2,7 @@ use super::*;
 use crate::providers::{FilePickerProvider, HostProviders, StaticPathsProvider};
 use crate::{Device, Platform};
 use pyxis_core::container::Container;
+use pyxis_core::store::HEADER_FILE;
 use pyxis_core::store::{CONTAINER_FILE, LOCK_FILE};
 use pyxis_core::vault::Algorithm;
 use std::sync::{Arc, Mutex};

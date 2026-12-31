@@ -127,6 +127,9 @@ void main() {
         final check = await app.checkContainer();
         expect(check.fullyOk, isTrue);
 
+        await app.protectVault();
+        expect((await app.vaultDetails()).protection!.isOn, isTrue);
+
         await app.changePassword(
           currentPassword: 'dart-ffi-test-password',
           newPassword: 'dart-ffi-new-password',

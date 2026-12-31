@@ -1287,7 +1287,26 @@ class FakePyxisBackend implements PyxisBackend {
     hasRecoveryKey: hasRecoveryKey,
     requiresKeyfile: requiresKeyfile,
     memoryLocked: memoryLocked,
+    protection: fakeSync == null ? protection : null,
   );
+
+  FfiProtection protection = _protection(on: false);
+
+  static FfiProtection _protection({required bool on}) => FfiProtection(
+    isOn: on,
+    bytes: BigInt.from(on ? 1024 * 1024 : 0),
+    upToDate: on,
+    lostPages: BigInt.zero,
+  );
+
+  @override
+  Future<FfiRepaired> protectVault() async {
+    protection = _protection(on: true);
+    return FfiRepaired(pages: BigInt.zero, lost: BigInt.zero);
+  }
+
+  @override
+  Future<void> unprotectVault() async => protection = _protection(on: false);
 
   @override
   Future<FfiCapacityStatus> growContainer({int? pageCount}) async {
@@ -1328,6 +1347,7 @@ class FakePyxisBackend implements PyxisBackend {
     healthy: const [],
     damaged: const [],
     partial: const [],
+    repairedPages: BigInt.zero,
   );
 
   /// What [saveOpenVersion] answers, and what it was asked.

@@ -68,6 +68,7 @@ fn every_label_in_the_code_is_documented() {
         include_str!("../src/container/stamps.rs"),
         include_str!("../src/quick.rs"),
         include_str!("../src/recovery.rs"),
+        include_str!("../src/repair.rs"),
     ];
     let mut labels = 0;
     for src in sources {
@@ -97,6 +98,7 @@ fn domain_separation_labels_are_byte_identical() {
         include_str!("../src/container/merge/rule.rs"),
         include_str!("../src/quick.rs"),
         include_str!("../src/recovery.rs"),
+        include_str!("../src/repair.rs"),
     ]
     .concat();
     for label in [
@@ -264,4 +266,83 @@ fn pack_layout_matches_the_document() {
     // Padded to the first step: 8 units of 16 pages.
     let (packs, _) = create(true);
     assert_eq!(packs, vec![16; 8]);
+}
+
+/// Reads the repair file as the document describes it.
+#[test]
+fn repair_data_matches_the_document() {
+    use container::Container;
+    use pyxis_core::repair::{self, Look, REPAIR_FILE};
+    use sha2::{Digest, Sha256};
+    assert_eq!(REPAIR_FILE, "vault.pxr");
+    let dir = std::env::temp_dir().join(format!("pyxis_format_repair_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    const PAGE: usize = 4096;
+    let (header, _, lock, mut vault) = Container::create_for_tests(
+        &dir,
+        b"format doc password",
+        Algorithm::DEFAULT,
+        PAGE as u32,
+        900,
+    )
+    .unwrap();
+    vault.add(&lock, "a.txt", b"some text").unwrap();
+    drop(vault);
+    repair::update(&dir, &lock, &header, Look::Everything, &mut |_, _| true).unwrap();
+    let vault = std::fs::read(dir.join(store::CONTAINER_FILE)).unwrap();
+    let file = std::fs::read(dir.join(REPAIR_FILE)).unwrap();
+    let header = header.to_bytes();
+
+    let number = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap()) as usize;
+    let pages = vault.len() / PAGE;
+    assert_eq!((&file[..5], file[7]), (&b"PXRP\x01"[..], 0));
+    assert_eq!(number(&[file[5], file[6], 0, 0]), header.len());
+    assert_eq!(number(&file[24..28]), PAGE);
+    assert_eq!(number(&file[28..32]), pages);
+    let mut sha = Sha256::new_with_prefix(b"pyxis/repair/head");
+    sha.update(&file[..32]);
+    sha.update(&file[64..32768]);
+    assert_eq!(file[32..64], *sha.finalize());
+    assert_eq!(file[64..][..header.len()], header);
+
+    let double = |b: u8| (b << 1) ^ if b >= 128 { 0x1D } else { 0 };
+    let blocks = PAGE / 1024;
+    let mut at = 32768;
+    for start in (0..pages).step_by(768) {
+        let n = (pages - start).min(768);
+        let s = n.div_ceil(48);
+        for k in 0..s {
+            let stripe: Vec<usize> = (start + k..start + n).step_by(s).collect();
+            let d = stripe.len();
+            assert!(d <= 48);
+            let rest = &file[at + 32..][..16 * d + 16 * blocks * (d + 3)];
+            let mut sha = Sha256::new_with_prefix(b"pyxis/repair/stripe");
+            sha.update(&file[8..24]);
+            for number in [start + k, s, d] {
+                sha.update((number as u32).to_le_bytes());
+            }
+            sha.update(rest);
+            assert_eq!(file[at..at + 32], *sha.finalize());
+            let parity_at = at + 32 + rest.len();
+            let mut parity = vec![[0u8; 3]; PAGE];
+            for (i, page) in stripe.iter().enumerate().rev() {
+                let page = &vault[page * PAGE..][..PAGE];
+                assert_eq!(rest[16 * i..][..16], page[..16]);
+                for (block, bytes) in page.chunks(1024).enumerate() {
+                    let hash = &rest[16 * d + 16 * (blocks * i + block)..][..16];
+                    assert_eq!(*hash, Sha256::digest(bytes)[..16]);
+                }
+                for ([p, q, r], byte) in parity.iter_mut().zip(page) {
+                    (*p, *q, *r) = (*p ^ byte, double(*q) ^ byte, double(double(*r)) ^ byte);
+                }
+            }
+            for row in 0..3 {
+                let wanted: Vec<u8> = parity.iter().map(|bytes| bytes[row]).collect();
+                assert!(file[parity_at + row * PAGE..][..PAGE] == wanted);
+            }
+            at = parity_at + 3 * PAGE;
+        }
+    }
+    assert_eq!(at, file.len());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

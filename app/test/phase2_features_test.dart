@@ -531,7 +531,7 @@ void main() {
     testWidgets('ContainerScreen scans and safely deletes duplicate files', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(1280, 1200);
+      tester.view.physicalSize = const Size(1280, 1600);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);

@@ -197,6 +197,22 @@ often one that a sync service delivered:
 * A merged vault has all versions both copies had, so a conflict can bring back content that you
   meant to replace. Delete the version you do not want.
 
+### Repair data (`vault.pxr`, off by default)
+
+It is made only from what is in `vault.pxc` and `vault.pxh` anyway, without a key, so it says nothing about the
+contents. Pyxis trusts nothing in it (Vault Law 21). What it adds for someone who has the folder:
+
+* **An older state of some pages.** Until it is brought up to date, it is older than the vault: the `R`s and hashes
+  in it tell which pages were written since, as an older copy of the folder would. With the parity, up to 3 pages of
+  each 48 can be worked out as they were, also deleted ones that were overwritten in `vault.pxc` since. They are
+  still encrypted. The app is up to date a few seconds after the last change, or after the next unlock, and the
+  command line at the end of each command.
+* **A copy of the header.** Pyxis removes the old one before it changes the password. **An older Pyxis doesn't**: it
+  does not know the file. Until a newer one opens the vault, the old password still opens it with that copy. That is
+  the same as with any old copy of `vault.pxh`, see above.
+* **Rewriting it** can't bring anything into the vault. Pages from it that don't authenticate are refused. At
+  worst, damage can't be repaired, or a page that nobody can read is replaced by another that nobody can read.
+
 ### Vaults for a synced folder (`packs/` and `roots/`)
 
 An opt-in layout ([FORMAT.md](FORMAT.md) §4.5): each save adds files that never change again. The pages and

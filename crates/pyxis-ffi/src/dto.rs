@@ -33,6 +33,7 @@ use pyxis_service::panel::{
 };
 use pyxis_service::pdf::{PdfOpenResult, PdfPageSize, PdfSearchHit};
 use pyxis_service::platform::{Platform, PlatformInfo};
+use pyxis_service::protect::ProtectionView;
 use pyxis_service::quick::flow::{PolicyChange, Status};
 use pyxis_service::quick::policy::Policy;
 use pyxis_service::remote::{
@@ -123,6 +124,12 @@ pub enum PyxisEvent {
     /// Another program replaced the open vault's files. Nothing more can be
     /// saved to it; the open version can be kept as a copy.
     VaultFileReplaced,
+    /// Pages of the open vault were damaged. So many were repaired with the
+    /// repair data, and so many could not be.
+    VaultRepaired {
+        pages: u64,
+        lost: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1086,6 +1093,41 @@ pub struct FfiVaultDetails {
     pub has_recovery_key: bool,
     pub requires_keyfile: bool,
     pub memory_locked: bool,
+    /// Missing if this vault can't have repair data.
+    pub protection: Option<FfiProtection>,
+}
+
+/// The repair data of the open vault (`vault.pxr`).
+#[derive(Debug, Clone)]
+pub struct FfiProtection {
+    pub is_on: bool,
+    pub bytes: u64,
+    /// If not, it will be in a moment.
+    pub up_to_date: bool,
+    /// Damaged pages that could not be repaired.
+    pub lost_pages: u64,
+    /// Why it could not be brought up to date.
+    pub problem: Option<String>,
+}
+
+impl From<ProtectionView> for FfiProtection {
+    fn from(v: ProtectionView) -> Self {
+        Self {
+            is_on: v.on,
+            bytes: v.bytes,
+            up_to_date: v.up_to_date,
+            lost_pages: v.lost_pages,
+            problem: v.problem,
+        }
+    }
+}
+
+/// What a repair of the open vault did.
+#[derive(Debug, Clone)]
+pub struct FfiRepaired {
+    pub pages: u64,
+    /// Damaged pages that could not be repaired.
+    pub lost: u64,
 }
 
 /// Figures about an open vault for a synced folder.
@@ -1180,6 +1222,7 @@ impl From<VaultDetails> for FfiVaultDetails {
             has_recovery_key: v.has_recovery_key,
             requires_keyfile: v.requires_keyfile,
             memory_locked: v.master_key_locked,
+            protection: v.protection.map(Into::into),
         }
     }
 }
@@ -1525,6 +1568,9 @@ pub struct FfiCheckView {
     pub partial: Vec<FfiPartialView>,
     /// Of a vault for a synced folder.
     pub sync_status: Option<FfiSyncStatus>,
+    /// Damaged pages that could be read with the repair data, so nothing in
+    /// them is lost.
+    pub repaired_pages: u64,
 }
 
 impl From<CheckView> for FfiCheckView {
@@ -1542,6 +1588,7 @@ impl From<CheckView> for FfiCheckView {
             damaged: v.damaged.into_iter().map(Into::into).collect(),
             partial: v.partial.into_iter().map(Into::into).collect(),
             sync_status: v.sync.map(Into::into),
+            repaired_pages: v.repaired_pages as u64,
         }
     }
 }

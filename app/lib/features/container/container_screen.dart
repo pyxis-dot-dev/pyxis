@@ -11,6 +11,7 @@ import 'package:pyxis/features/auth/app_controller.dart';
 import 'package:pyxis/features/browser/progress_panel.dart';
 import 'package:pyxis/features/container/cleanup_card.dart';
 import 'package:pyxis/features/container/merge_screen.dart';
+import 'package:pyxis/features/container/protection_card.dart';
 import 'package:pyxis/features/container/remote_vault.dart';
 import 'package:pyxis/features/container/synced_vault.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
@@ -571,6 +572,14 @@ class _ContainerScreenState extends State<ContainerScreen> {
               ),
               const SizedBox(height: 14),
             ],
+            if (details.protection case final protection?) ...[
+              ProtectionCard(
+                app: widget.app,
+                protection: protection,
+                onDone: _loadDetails,
+              ),
+              const SizedBox(height: 14),
+            ],
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -863,6 +872,11 @@ class _ContainerScreenState extends State<ContainerScreen> {
                         'Overall status',
                         _checkReport!.fullyOk ? 'Healthy (all authentic)' : 'Issues found',
                       ),
+                      if (_checkReport!.repairedPages > BigInt.zero)
+                        _InfoRow(
+                          'Damaged pages',
+                          '${_checkReport!.repairedPages}, but nothing in them is lost: use Check and repair above',
+                        ),
                       if (_checkReport!.syncStatus case final sync?)
                         _InfoRow(
                           'Synced',

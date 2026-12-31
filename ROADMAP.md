@@ -49,7 +49,7 @@ For an overview, start with the [README](README.md). To learn how to use Pyxis, 
 | Storage format for synced folders | The same pages in many files that are written once (`packs/`, `roots/`) | A small change uploads about 1 MiB; two devices never change the same file |
 | Network | None, except in the separate, read-only Android TV app ([Vault Law 19](LAWS.md)) | What has no network code can't send anything |
 | UI & bridge | **Flutter** (`app/`, Dart `^3.14.2`) + `flutter_rust_bridge` v2 (`pyxis-ffi`) + `media_kit` (`libmpv`) | Native desktop & Android UI, zero WebView quirks, direct in-memory video callbacks |
-| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`; narrow `unsafe` only in `pyxis-mlock` (OS `mlock`/`VirtualLock`) and `pyxis-ffi` (C-ABI/JNI); Clippy `-D warnings`; `rustfmt`; 20 property-test laws | Minimizes memory-safety attack surface while keeping OS key locking and zero-copy C/JNI interop |
+| Safety rules | `unsafe_code = "forbid"` in `pyxis-core`, `pyxis-cli`, `pyxis-service`, `pyxis-disc`; narrow `unsafe` only in `pyxis-mlock` (OS `mlock`/`VirtualLock`) and `pyxis-ffi` (C-ABI/JNI); Clippy `-D warnings`; `rustfmt`; 21 property-test laws | Minimizes memory-safety attack surface while keeping OS key locking and zero-copy C/JNI interop |
 
 ---
 
@@ -66,11 +66,12 @@ pyxis/
       chunked.rs        chunked authenticated stream, random access reader
       container.rs      authenticated fixed-size page container (vault.pxc), superblocks, index, CRUD, add_batch
       container/        grow, compact, merge, mutate, packs, plan, recover, rekey, stamps, tests
-      laws.rs           property tests for Laws 1-13 & 15-18 (LAWS.md)
+      laws.rs           property tests for Laws 1-13, 15-18 & 22 (LAWS.md)
       store.rs          folder layout on disk (vault.pxh, vault.pxc, .pyxis.lock), atomic writes
       cipher.rs         algorithms (XChaCha20-Poly1305 / AES-256-GCM), master key, HKDF subkeys
       ops.rs            file-manager operations: conflicts, move/copy planning, folder markers
       rekey.rs          shared master-key rotation helpers
+      repair.rs         parity over encrypted pages (vault.pxr): repairs damaged pages and a lost header
       tags.rs           user tags, encrypted in the container index
       thumbs.rs         encrypted thumbnail helpers
       quick.rs          Android quick-unlock blob format (PXQU)
@@ -211,6 +212,9 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
 - ✅ Authenticated container storage (`vault.pxc`, `PXSB` two-slot superblock, `PXCI` v3 encrypted
   index, dummy-filled unused pages, single-writer `.pyxis.lock`), capacity growth in fixed buckets
   (`grow` / `--auto-grow`), compaction (`compact`), integrity check (`check`), and recovery (`recover`).
+- 🧪 Repair data (`vault.pxr`, `protect`): 3 parity pages for every 48 encrypted ones repair damaged pages
+  on reading and on the disk, and a lost `vault.pxh` (Law 21). Vaults for synced folders can't have it
+  yet: it would need a repair file for each pack.
 - 🧪 Pack layout for synced folders (`packs/`, `roots/`): files that are written once in place of
   `vault.pxc` (see Phase 5).
 - ✅ File-manager operations: folder markers for empty folders, move/rename, copy, delete, conflict
@@ -242,7 +246,7 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   (`add`/`remove`/`list`/`rename`/`delete`).
 - ✅ **Passwords and keys:** `passwd` (`--strength`), `rekey`, `keyfile generate`, `recovery
   create|remove|unlock` (`--keep-recovery`), and `--keyfile <PATH>` for every command.
-- ✅ **Maintenance:** `grow`, `compact`, `check`, `recover` (`--include-partial`), `merge` (`--dry-run`,
+- ✅ **Maintenance:** `grow`, `compact`, `check`, `protect` (`--off`), `recover` (`--include-partial`), `merge` (`--dry-run`,
   `--other-keyfile`).
 - ✅ **Single files:** `encrypt`, `decrypt`. Progress bars, and `--password-stdin` for scripts.
 

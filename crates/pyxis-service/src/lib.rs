@@ -45,6 +45,7 @@ pub mod pdf;
 pub mod picker;
 pub mod platform;
 pub mod playlist;
+pub mod protect;
 pub mod providers;
 pub mod quick;
 pub mod readonly_unlock;
@@ -148,6 +149,8 @@ pub struct Session {
     /// True when opened strictly read-only (e.g. USB drive on Android TV via
     /// [`AppService::unlock_readonly`]). Takes no `.pyxis.lock` and refuses all mutations.
     pub(crate) force_read_only: bool,
+    /// How the repair data is kept up to date (protect.rs).
+    pub(crate) protection: protect::Protection,
 }
 
 impl Session {
@@ -192,6 +195,7 @@ impl Session {
             added: Mutex::default(),
             remote: None,
             force_read_only: false,
+            protection: protect::Protection::default(),
             dir,
             key: Mutex::new(Some(key)),
         }
@@ -884,7 +888,7 @@ impl<W: Write> Write for Tracked<W> {
 
 /// What kind of folder is this?
 pub fn classify(dir: &Path) -> Result<&'static str, AppError> {
-    if dir.join(HEADER_FILE).is_file() {
+    if protect::is_vault(dir) {
         return Ok("vault");
     }
     let mut entries = fs::read_dir(dir).map_err(|e| format!("couldn't read the folder: {e}"))?;
@@ -1215,7 +1219,9 @@ impl AppService {
         self.configure_container(&session);
         *guard(&session.events) = Some(self.providers.events.clone());
         self.end_current_session(drain);
-        *guard(&self.session) = Some(Arc::new(session));
+        let session = Arc::new(session);
+        protect::keep_up_to_date(&session);
+        *guard(&self.session) = Some(session);
     }
 
     pub(crate) fn start_session(

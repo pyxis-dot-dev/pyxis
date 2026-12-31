@@ -27,6 +27,7 @@ use crate::quick::{
     header_hash,
 };
 use crate::rekey::{RekeyObserver, RekeyOptions, rekey_with_held_options};
+use crate::repair::{self, Look, REPAIR_FILE, Repaired};
 use crate::store::{self, CONTAINER_FILE, HEADER_FILE};
 use crate::tags::Tags;
 use crate::vault::{self, ContainerParams, Header, KeySlot, VaultError, clean_entry_path};
@@ -2204,5 +2205,111 @@ proptest! {
             fleet.step();
         }
         fleet.finish();
+    }
+}
+
+// ---- Law 21: repair data ----------------------------------------------------------
+
+proptest! {
+    #![proptest_config(config(48))]
+
+    /// Law 21: after saves that the repair data doesn't know of, and random
+    /// damage to both files, every file reads as it was saved or not at all. An
+    /// update never makes that worse, and one without damage changes nothing.
+    #[test]
+    fn law21_a_repair_gives_back_what_was_there_or_nothing(
+        alg in algorithm(),
+        before in page_sized_files(3),
+        after in page_sized_files(3),
+        damage in prop::collection::vec((any::<Index>(), 1usize..5000, any::<Option<u8>>()), 1..8),
+        repair_damage in prop::collection::vec((any::<Index>(), any::<u8>()), 0..4),
+    ) {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (header, key, lock, mut c) = create(&dir, alg);
+        let mut wanted = Vec::new();
+        for (i, data) in before.iter().enumerate() {
+            wanted.push((c.add(&lock, &format!("before {i}"), data).unwrap(), data));
+        }
+        let update = |look| repair::update(&dir, &lock, &header, look, &mut |_, _| true).unwrap();
+        update(Look::Everything);
+        for (i, data) in after.iter().enumerate() {
+            wanted.push((c.add(&lock, &format!("after {i}"), data).unwrap(), data));
+        }
+        c.delete(&lock, &wanted.remove(0).0).unwrap();
+        drop(c);
+
+        let vault = dir.join(CONTAINER_FILE);
+        let good = fs::read(&vault).unwrap();
+        // One that nothing is wrong with, on a copy of the repair data.
+        let old = fs::read(dir.join(REPAIR_FILE)).unwrap();
+        prop_assert_eq!(update(Look::Changes(&[])), Repaired::default());
+        prop_assert!(fs::read(&vault).unwrap() == good, "undamaged pages were changed");
+        fs::write(dir.join(REPAIR_FILE), old).unwrap();
+
+        edit_file(&vault, |bytes| {
+            for (at, len, fill) in &damage {
+                let at = at.index(bytes.len());
+                let end = bytes.len().min(at + len);
+                match fill {
+                    Some(fill) => bytes[at..end].fill(*fill),
+                    None => bytes[at] ^= 1,
+                }
+            }
+        });
+        edit_file(&dir.join(REPAIR_FILE), |bytes| {
+            for (at, byte) in &repair_damage {
+                let at = at.index(bytes.len());
+                bytes[at] = *byte;
+            }
+        });
+        let read = || -> Option<Vec<bool>> {
+            let c = Container::open(&dir, key.duplicate(), &lock).ok()?;
+            let read = |(id, data): &(_, &Vec<u8>)| match c.read(id) {
+                Ok(bytes) => {
+                    assert!(*bytes == **data, "something else came back");
+                    true
+                }
+                Err(_) => false,
+            };
+            Some(wanted.iter().map(read).collect())
+        };
+        let first = read();
+        update(Look::Everything);
+        let second = read();
+        if let Some(first) = first {
+            let second = second.expect("it could be opened before the update");
+            for (was_ok, is_ok) in first.iter().zip(second) {
+                prop_assert!(is_ok || !was_ok, "an update lost something");
+            }
+        }
+    }
+
+    /// Law 21: wherever a password change stops, no copy of the old header is
+    /// left once the new one can be there.
+    #[test]
+    fn law21_repair_data_keeps_no_old_header(alg in algorithm(), stops in any::<bool>()) {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let (header, _, lock, c) = create(&dir, alg);
+        drop(c);
+        repair::update(&dir, &lock, &header, Look::Everything, &mut |_, _| true).unwrap();
+        let new = vault::change_password(&header, PW, b"another password");
+        let new = new.unwrap();
+        if stops {
+            repair::forget_header(&dir).unwrap();
+        } else {
+            store::replace_header(&dir, &header, &new).unwrap();
+        }
+        let kept = fs::read(dir.join(REPAIR_FILE)).unwrap();
+        // The salt and the wrapped key of the old password.
+        let old = header.to_bytes();
+        prop_assert!(!contains(&kept, &old[60..92]));
+        if !stops {
+            fs::remove_file(dir.join(HEADER_FILE)).unwrap();
+            let restored = store::read_header(&dir).unwrap();
+            prop_assert!(restored == new);
+            prop_assert!(vault::unlock(&restored, PW).is_err());
+        }
     }
 }

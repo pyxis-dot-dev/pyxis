@@ -20,9 +20,9 @@ use crate::dto::{
     FfiFolderInfo, FfiFoundDates, FfiItemRef, FfiMainThreadLag, FfiMergeCopy, FfiMergeDecision,
     FfiMergePreview, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit,
     FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult,
-    FfiRemoteDetails, FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView,
-    FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiTrashItem, FfiTrashResult, FfiUndoItem,
-    FfiVaultDetails, FfiVaultInfo, FfiVaultList, FfiVaultSize, MediaBytes, PyxisEvent,
+    FfiRemoteDetails, FfiRepaired, FfiSalvageView, FfiSaveResult, FfiSettingsInput,
+    FfiSettingsView, FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiTrashItem, FfiTrashResult,
+    FfiUndoItem, FfiVaultDetails, FfiVaultInfo, FfiVaultList, FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -966,6 +966,21 @@ impl PyxisHandle {
             .compact_container()
             .map(|o| o.map(Into::into))
             .map_err(Into::into)
+    }
+
+    /// Makes repair data for the open vault, or checks all of the vault against
+    /// it and repairs what is damaged.
+    pub fn protect_vault(&self) -> Result<FfiRepaired, FfiError> {
+        let repaired = self.service.protect_vault()?;
+        Ok(FfiRepaired {
+            pages: repaired.pages,
+            lost: repaired.lost,
+        })
+    }
+
+    /// Deletes the repair data of the open vault.
+    pub fn unprotect_vault(&self) -> Result<(), FfiError> {
+        self.service.unprotect_vault().map_err(Into::into)
     }
 
     pub fn check_container(&self) -> Result<FfiCheckView, FfiError> {

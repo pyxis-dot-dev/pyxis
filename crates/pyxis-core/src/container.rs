@@ -30,6 +30,7 @@
 //! See `docs/FORMAT.md` §14 and `docs/METADATA-PRIVACY.md`.
 
 use crate::cipher::{FILE_RANDOM_LEN, derive_record_key, open_once, seal_once_in_place};
+use crate::repair::Repair;
 use crate::store::{self, CONTAINER_FILE, HEADER_FILE, VaultLock};
 use crate::vault::{
     self, ContainerParams, EntryId, Header, Layout, VaultError, VaultKey, clean_entry_path,
@@ -154,6 +155,9 @@ const TLV_HEADER_LEN: usize = 2 + 4;
 const ENTRY_FIXED_LEN: usize = 43;
 /// One page number and instance, in an entry record or a superblock.
 const PAGE_REF_LEN: usize = 20;
+
+/// The superblocks are the first pages of the file, before page 0.
+const SLOTS: u32 = 2;
 
 const KIND_DUMMY: u8 = 0;
 const KIND_DATA: u8 = 1;
@@ -674,6 +678,8 @@ pub struct Container {
     /// is staged under a temporary name.
     path: PathBuf,
     disk: Disk,
+    /// Not for a file with another name than `vault.pxc`.
+    repair: Option<Arc<Repair>>,
     /// True when opened read-only (no lock, zero writes) or from a `PackSource`
     /// that is no `PackPlace`.
     read_only: bool,
@@ -2263,6 +2269,7 @@ impl Container {
             disk: &self.disk,
             key: &self.key,
             params: &self.params,
+            repair: self.repair.as_deref(),
         }
     }
 
@@ -2371,6 +2378,8 @@ impl Container {
         Container {
             dir: dir.to_path_buf(),
             path: dir.join(CONTAINER_FILE),
+            repair: (params.layout == Layout::SingleFile)
+                .then(|| Arc::new(Repair::new(dir, &params.vault_id, params.page_size))),
             disk,
             read_only: false,
             mark: guard::DiskMark::default(),
@@ -2671,6 +2680,27 @@ impl Container {
         Container::open_single_file(dir, &container_path, params, key, true)
     }
 
+    /// The damaged pages that were read from the repair file so far. The next
+    /// [`crate::repair::update`] writes them back.
+    pub fn repaired_pages(&self) -> Vec<u32> {
+        (self.repair.as_ref()).map_or_else(Vec::new, |repair| repair.used_for())
+    }
+
+    /// After an update for these, which was finished: they are not damaged any
+    /// more, or can't be repaired.
+    pub fn pages_were_repaired(&self, pages: &[u32]) {
+        if let Some(repair) = &self.repair {
+            repair.were_repaired(pages);
+        }
+    }
+
+    /// Which pages of `vault.pxc` a file is in.
+    #[cfg(test)]
+    pub(crate) fn pages_of(&self, id: &EntryId) -> Vec<u32> {
+        let pages = &self.lookup(id).unwrap().pages;
+        pages.iter().map(|page| page.index + SLOTS).collect()
+    }
+
     /// Whether this vault can only be read (remote `PackSource` or opened
     /// strictly read-only via [`Container::open_readonly`]).
     pub fn is_view_only(&self) -> bool {
@@ -2713,7 +2743,7 @@ impl Container {
         key: VaultKey,
         read_only: bool,
     ) -> Result<Container, ContainerError> {
-        let file = if read_only {
+        let mut file = if read_only {
             File::open(container_path)?
         } else {
             OpenOptions::new()
@@ -2740,8 +2770,20 @@ impl Container {
             randoms[slot as usize].copy_from_slice(&env[..FILE_RANDOM_LEN]);
             Container::open_slot_envelope(&key, &params, slot, &env)
         };
-        let slot0 = open_slot(0);
-        let slot1 = open_slot(1);
+        let mut slot0 = open_slot(0);
+        let mut slot1 = open_slot(1);
+        let repair = repair_of(dir, container_path, &params);
+        if let Some(repair) = &repair {
+            for (slot, env) in repair_slots(repair, &file, &key, &params, [&mut slot0, &mut slot1])
+            {
+                randoms[slot as usize].copy_from_slice(&env[..FILE_RANDOM_LEN]);
+                if !read_only {
+                    // A save compares the slots with the ones on the disk.
+                    write_at(&mut file, slot_offset(params.page_size, slot), &env)?;
+                    file.sync_all()?;
+                }
+            }
+        }
         let (chosen, older, health, slot_gen) = pick_superblock(slot0, slot1)?;
         if len < expected_file_len(params.page_size, chosen.page_count) {
             return Err(ContainerError::Damaged(
@@ -2753,6 +2795,7 @@ impl Container {
 
         let mut container = Container {
             path: container_path.to_path_buf(),
+            repair,
             read_only,
             mark: guard::DiskMark::new(randoms),
             generation: chosen.generation,
@@ -4180,6 +4223,53 @@ fn placeholder_pages(n: u32) -> Vec<PageRef> {
     vec![PageRef::NONE; n as usize]
 }
 
+/// Not for another file than `vault.pxc`, such as the one that a rekey is making.
+fn repair_of(dir: &Path, container_path: &Path, params: &ContainerParams) -> Option<Arc<Repair>> {
+    (container_path == dir.join(CONTAINER_FILE))
+        .then(|| Arc::new(Repair::new(dir, &params.vault_id, params.page_size)))
+}
+
+/// Puts superblocks from the repair file in the place of damaged ones, if they
+/// make a pair again. Returns their envelopes.
+fn repair_slots(
+    repair: &Repair,
+    file: &File,
+    key: &VaultKey,
+    params: &ContainerParams,
+    slots: [&mut Result<SuperParsed, ContainerError>; 2],
+) -> Vec<(u32, Vec<u8>)> {
+    let mut found = Vec::new();
+    for (slot, now) in (0..).zip(&slots) {
+        if !matches!(
+            **now,
+            Err(ContainerError::Damaged(_) | ContainerError::Io(_))
+        ) {
+            continue;
+        }
+        if let Some(env) = repair.rebuild_slot(file, slot)
+            && let Ok(parsed) = Container::open_slot_envelope(key, params, slot, &env)
+        {
+            found.push((slot, env, parsed));
+        }
+    }
+    let good = |slot: u32| {
+        let repaired = found.iter().find(|found| found.0 == slot);
+        repaired.map_or(slots[slot as usize].as_ref().ok(), |found| Some(&found.2))
+    };
+    let is_pair = matches!((good(0), good(1)), (Some(a), Some(b))
+        if validate_superblock_pair(a, b).is_ok());
+    if !is_pair {
+        return Vec::new();
+    }
+    let mut envelopes = Vec::new();
+    for (slot, env, parsed) in found {
+        repair.was_used_for(slot);
+        *slots[slot as usize] = Ok(parsed);
+        envelopes.push((slot, env));
+    }
+    envelopes
+}
+
 type PickedSuperblocks = (
     SuperParsed,
     Option<(u32, SuperParsed)>,
@@ -4634,6 +4724,7 @@ pub(crate) fn create_staged_container(
 
     let mut container = Container {
         path: container_path.to_path_buf(),
+        repair: None,
         ..Container::on(dir, Disk::File(file), key, params)
     };
 

@@ -1067,3 +1067,54 @@ fn export_does_not_follow_links_in_the_destination() {
     );
     fs::remove_dir_all(&tmp).unwrap();
 }
+
+#[test]
+fn protect_repairs_the_vault_and_follows_its_changes() {
+    let root = scratch("protect");
+    let vault = root.join("vault");
+    let args = [
+        "create",
+        s(&vault),
+        "--pages",
+        "128",
+        "--page-size",
+        "1024",
+        "--strength",
+        "low",
+    ];
+    ok(&args, PW);
+    let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(root.join("a.bin"), &big).unwrap();
+    fs::write(root.join("b.bin"), &big).unwrap();
+    ok(&["add", s(&vault), s(&root.join("a.bin"))], PW);
+    let out = ok(&["protect", s(&vault)], PW);
+    assert!(out.contains("The vault is protected"), "{out}");
+    // Added after that.
+    ok(&["add", s(&vault), s(&root.join("b.bin"))], PW);
+    let good = fs::read(vault.join("vault.pxc")).unwrap();
+    let mut bad = good.clone();
+    bad[1024 * 2..1024 * 8].fill(0);
+    fs::write(vault.join("vault.pxc"), &bad).unwrap();
+    fs::remove_file(vault.join("vault.pxh")).unwrap();
+
+    let out = run(&["check", s(&vault)], PW);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(text.contains("nothing is lost"), "{text}");
+    ok(&["export", s(&vault), "b.bin", s(&root.join("vault"))], PW);
+    assert_eq!(fs::read(vault.join("b.bin")).unwrap(), big);
+    assert!(fs::read(vault.join("vault.pxc")).unwrap() == bad);
+
+    let out = ok(&["protect", s(&vault)], PW);
+    assert!(out.contains("Repaired 6 damaged page(s)"), "{out}");
+    assert!(fs::read(vault.join("vault.pxc")).unwrap() == good);
+    ok(&["check", s(&vault)], PW);
+    ok(&["protect", s(&vault), "--off"], PW);
+    assert!(!vault.join("vault.pxr").exists());
+
+    // Already damaged: there is nothing good to protect.
+    fs::write(vault.join("vault.pxc"), &bad).unwrap();
+    let out = run(&["protect", s(&vault)], PW);
+    assert!(!out.status.success() && !vault.join("vault.pxr").exists());
+    fs::remove_dir_all(&root).unwrap();
+}

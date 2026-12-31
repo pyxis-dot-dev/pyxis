@@ -274,6 +274,8 @@ fn prepare_and_commit(
         return Err(RekeyError::SimulatedCrash);
     }
 
+    // The header with the old key must not stay anywhere.
+    crate::repair::forget_header(dir)?;
     write_commit_marker(dir)?;
     #[cfg(test)]
     if crash_at == Some(Stage::CommitMarker) {
@@ -308,6 +310,7 @@ fn prepare_and_commit(
 fn writer_for(dir: &Path, file: File, key: VaultKey, source: &Container) -> Container {
     Container {
         path: dir.join(PENDING_CONTAINER),
+        repair: None,
         ..Container::on(dir, Disk::File(file), key, source.params.clone())
     }
 }

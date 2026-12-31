@@ -432,6 +432,24 @@ vault to get the space back.
 It changes nothing. If a vault doesn't open at all, use **Check or recover damaged vault…** on its unlock
 screen.
 
+### Repair damage by itself
+
+Disks sometimes damage or lose small parts of a file, and old USB sticks and SD cards do so more often. If you turn
+on **Repair data** in **Vault Info & Maintenance**, Pyxis keeps a second file next to the vault, `vault.pxr`, with
+which it can work out damaged parts again. It takes about 7% of the vault's size.
+
+- **After a change,** Pyxis brings the file up to date while you leave the vault alone for a few seconds. If you
+  close the app before that, it does so the next time you unlock the vault.
+- **When something is damaged,** you can still open your files. Pyxis repairs the vault on the disk and tells you. The
+  disk may be failing: make a backup.
+- **Check and repair** reads the whole vault and repairs everything it can. Do that now and then, because damage can
+  get too large to be repaired.
+- **If `vault.pxh` is lost,** Pyxis restores it when you unlock the vault. (On pyxisOS, do that on a computer first.)
+- **It can't help** if a large part of the vault is gone, or the whole disk. It is no backup.
+- Vaults for a synced folder can't have repair data yet.
+- Pyxis versions before this one ignore the file. If you change the password with one of them, open the vault
+  with a new version once, or the old password still works with the copy of `vault.pxh` in `vault.pxr`.
+
 ### Recover a damaged vault
 
 If a vault was damaged, for example because a stick was pulled out while saving, Pyxis may open it as
@@ -836,6 +854,7 @@ If a name is taken, `add`, `mv`, and `cp` change nothing and list the conflicts.
 | `pyxis grow <vault> --by 128MiB` | Reserve more space (or `--to <size>`, `--to-pages <n>`) |
 | `pyxis compact <vault>` | Give unused space back. In a vault for a synced folder: delete everything that is not needed any more, now. It asks first (`--yes` doesn't). `--drop-unread`: also parts of saves that never became complete |
 | `pyxis check <vault>` | Look for damage. Changes nothing |
+| `pyxis protect <vault>` | Keep repair data next to the vault (`vault.pxr`). If there is some already: check the whole vault and repair damage. Commands that change the vault bring it up to date. `--off`: delete it |
 | `pyxis recover <vault> <new-vault>` | Copy everything intact into a new vault. `--include-partial`: also the beginnings of damaged files |
 | `pyxis merge <vault> <other>` | Take in the changes of a conflict copy (a `.pxc` file) or another vault's folder. `--dry-run` only shows them. `--other-keyfile <file>`: the other vault's keyfile. `--auto-grow` as above. Always keeps both versions of a file that both changed |
 | `pyxis merge <vault>` | In a vault for a synced folder: bring together what several devices saved. Commands that change the vault do that by themselves, and commands that only read tell you when there is something to merge |

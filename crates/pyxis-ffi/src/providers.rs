@@ -77,6 +77,10 @@ impl EventSink for FfiEventSink {
     fn vault_file_replaced(&self) {
         self.emit(PyxisEvent::VaultFileReplaced);
     }
+
+    fn vault_repaired(&self, pages: u64, lost: u64) {
+        self.emit(PyxisEvent::VaultRepaired { pages, lost });
+    }
 }
 
 /// Resolves config and app-data paths matching Tauri's `dev.pyxis.app` layout

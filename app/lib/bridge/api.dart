@@ -415,6 +415,10 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   FfiPlatformInfo platformInfo();
 
+  /// Makes repair data for the open vault, or checks all of the vault against
+  /// it and repairs what is damaged.
+  Future<FfiRepaired> protectVault();
+
   Future<void> quickDisable();
 
   Future<void> quickEnable({
@@ -586,6 +590,9 @@ abstract class PyxisHandle implements RustOpaqueInterface {
     required bool keepRecovery,
     required bool usePendingKeyfile,
   });
+
+  /// Deletes the repair data of the open vault.
+  Future<void> unprotectVault();
 
   /// Takes a file of a USB drive as the keyfile, and returns the name to
   /// show. A TV has no file picker, so the app lists the files itself.

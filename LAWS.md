@@ -95,6 +95,7 @@ cryptographic law.
 | 18 | Cleaning up deletes nothing that is needed | `pyxis-core` | `law18_cleaning_up_deletes_nothing_that_is_needed` |
 | 19 | Only the TV app uses the network, and trusts nothing from it | `pyxis-service` (`law19_remote…` and `law19_hostile…` with `remote-direct`) | `law19_playlists_never_reach_the_player`, `law19_the_playlist_check_never_panics`, `law19_remote_listings_never_panic_or_escape`, `law19_remote_listings_keep_every_name`, `law19_hostile_listings_are_parsed_quickly`, `scripts/check-network-code.py`, `scripts/check-android-app.py` |
 | 20 | A vault that can only be viewed is never changed, and one in another app only safely | `pyxis-ffi` | `law20_a_vault_that_can_only_be_viewed_is_never_changed`, `law20_a_vault_in_another_app_is_only_changed_by_what_is_safe_there`, `every_call_does_what_its_label_says` |
+| 21 | Repair data gives back what was there, or nothing | `pyxis-core` | `law21_a_repair_gives_back_what_was_there_or_nothing`, `law21_repair_data_keeps_no_old_header` |
 
 ## 1. Round trip
 
@@ -558,6 +559,30 @@ changed, a call must change something exactly if its label says so.
 * Calls that need a phone or a server fail before they get far in these tests.
   They are marked `Untried` in the table.
 
+## 21. Repair data gives back what was there, or nothing
+
+**Rule:** `vault.pxr` ([FORMAT.md](docs/FORMAT.md) §10) is made without a key and is not trusted:
+
+* Whatever is in it, and whatever is damaged, a file in the vault reads as it was saved or not at
+  all. A page that is worked out from it has to authenticate like any other.
+* A page on the disk is replaced only by one with exactly the hashes that were recorded for it, and
+  never if Pyxis wrote to it since. A superblock is not replaced if anything was written since: a
+  repair never takes back a save.
+* It never keeps an old header. Before `vault.pxh` is replaced (a new password, a recovery key, a
+  rekey), the copy of the old one is gone from the disk.
+
+**Why:** repairing a vault means changing it by itself, without anybody asking for it. That must not be
+a way to lose something, and a forgotten copy of the header would let the old password in again.
+
+**Checked by:** random saves between two updates, random damage to `vault.pxc` and to `vault.pxr`, and
+password changes that are stopped before the new header is in place.
+
+**Limits:**
+
+* An older Pyxis doesn't know the file. If it changes the password, the copy of the old header stays
+  until a newer Pyxis opens the vault and brings the file up to date.
+* Someone who can write to the folder can roll `vault.pxr` back together with `vault.pxc`, as without
+  it ([THREAT_MODEL.md](docs/THREAT_MODEL.md)).
 ## Review rule: plaintext never touches disk
 
 This rule is app-wide (Rust `pyxis-core`/`pyxis-service`/`pyxis-ffi` and
@@ -567,7 +592,7 @@ disk, except an export / "Save to device" the user explicitly asks for (an
 exception that does not exist on pyxisOS; see [On pyxisOS](#on-pyxisos)).
 
 **Scope: ciphertext is not plaintext.** The rule is about *decrypted* bytes.
-Writing the vault itself (`vault.pxh`, `vault.pxc`), encrypted single files
+Writing the vault itself (`vault.pxh`, `vault.pxc`, `vault.pxr`), encrypted single files
 (`PXSF` / `PXCK`), and AEAD-encrypted scratch spill is not a plaintext write
 and is not limited by this rule. Vault Laws 2–4, 7, 10, 13 and 14 are what
 make those writes safe. What the rule does forbid is any *side* file next to

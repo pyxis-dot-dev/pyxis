@@ -178,6 +178,7 @@ impl Session {
         })?;
         let mut open = crate::rw_write(&self.container);
         self.notes.vault_changes();
+        self.protection.container_opened();
         *open = Some(container);
         Ok(())
     }
@@ -872,6 +873,9 @@ pub struct CheckView {
     pub partial: Vec<PartialView>,
     /// Of a vault for a synced folder.
     pub sync: Option<SyncStatus>,
+    /// Damaged pages that could be read with the repair data, so nothing in
+    /// them is lost.
+    pub repaired_pages: usize,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -948,6 +952,7 @@ fn check_view(report: CheckReport) -> CheckView {
             .collect(),
         partial: report.partial.iter().map(partial_view).collect(),
         sync: report.sync.as_ref().map(SyncStatus::from),
+        repaired_pages: report.repaired_pages,
     }
 }
 

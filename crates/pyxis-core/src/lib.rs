@@ -17,6 +17,7 @@ pub mod problem;
 pub mod quick;
 pub mod recovery;
 pub mod rekey;
+pub mod repair;
 pub mod single_file;
 pub mod store;
 pub mod tags;

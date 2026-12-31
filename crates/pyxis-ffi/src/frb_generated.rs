@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1791148215;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 561979466;
 
 // Section: executor
 
@@ -5627,6 +5627,55 @@ fn wire__crate__api__PyxisHandle_platform_info_impl(
         },
     )
 }
+fn wire__crate__api__PyxisHandle_protect_vault_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "PyxisHandle_protect_vault",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::dto::FfiError>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = crate::api::PyxisHandle::protect_vault(&*api_that_guard)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__PyxisHandle_quick_disable_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -8103,6 +8152,55 @@ fn wire__crate__api__PyxisHandle_unlock_with_recovery_key_impl(
         },
     )
 }
+fn wire__crate__api__PyxisHandle_unprotect_vault_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "PyxisHandle_unprotect_vault",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PyxisHandle>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::dto::FfiError>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = crate::api::PyxisHandle::unprotect_vault(&*api_that_guard)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__PyxisHandle_use_keyfile_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -8697,6 +8795,7 @@ impl SseDecode for crate::dto::FfiCheckView {
         let mut var_damaged = <Vec<crate::dto::FfiIssueView>>::sse_decode(deserializer);
         let mut var_partial = <Vec<crate::dto::FfiPartialView>>::sse_decode(deserializer);
         let mut var_syncStatus = <Option<crate::dto::FfiSyncStatus>>::sse_decode(deserializer);
+        let mut var_repairedPages = <u64>::sse_decode(deserializer);
         return crate::dto::FfiCheckView {
             header_ok: var_headerOk,
             slots: var_slots,
@@ -8710,6 +8809,7 @@ impl SseDecode for crate::dto::FfiCheckView {
             damaged: var_damaged,
             partial: var_partial,
             sync_status: var_syncStatus,
+            repaired_pages: var_repairedPages,
         };
     }
 }
@@ -9783,6 +9883,24 @@ impl SseDecode for crate::dto::FfiPresetView {
     }
 }
 
+impl SseDecode for crate::dto::FfiProtection {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_isOn = <bool>::sse_decode(deserializer);
+        let mut var_bytes = <u64>::sse_decode(deserializer);
+        let mut var_upToDate = <bool>::sse_decode(deserializer);
+        let mut var_lostPages = <u64>::sse_decode(deserializer);
+        let mut var_problem = <Option<String>>::sse_decode(deserializer);
+        return crate::dto::FfiProtection {
+            is_on: var_isOn,
+            bytes: var_bytes,
+            up_to_date: var_upToDate,
+            lost_pages: var_lostPages,
+            problem: var_problem,
+        };
+    }
+}
+
 impl SseDecode for crate::dto::FfiQuickPolicy {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -9861,6 +9979,18 @@ impl SseDecode for crate::dto::FfiRemoteDetails {
             name: var_name,
             cached_bytes: var_cachedBytes,
             needs_permission: var_needsPermission,
+        };
+    }
+}
+
+impl SseDecode for crate::dto::FfiRepaired {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_pages = <u64>::sse_decode(deserializer);
+        let mut var_lost = <u64>::sse_decode(deserializer);
+        return crate::dto::FfiRepaired {
+            pages: var_pages,
+            lost: var_lost,
         };
     }
 }
@@ -10164,6 +10294,7 @@ impl SseDecode for crate::dto::FfiVaultDetails {
         let mut var_hasRecoveryKey = <bool>::sse_decode(deserializer);
         let mut var_requiresKeyfile = <bool>::sse_decode(deserializer);
         let mut var_memoryLocked = <bool>::sse_decode(deserializer);
+        let mut var_protection = <Option<crate::dto::FfiProtection>>::sse_decode(deserializer);
         return crate::dto::FfiVaultDetails {
             folder: var_folder,
             algorithm: var_algorithm,
@@ -10181,6 +10312,7 @@ impl SseDecode for crate::dto::FfiVaultDetails {
             has_recovery_key: var_hasRecoveryKey,
             requires_keyfile: var_requiresKeyfile,
             memory_locked: var_memoryLocked,
+            protection: var_protection,
         };
     }
 }
@@ -10931,6 +11063,17 @@ impl SseDecode for Option<crate::dto::FfiPendingView> {
     }
 }
 
+impl SseDecode for Option<crate::dto::FfiProtection> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::dto::FfiProtection>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::dto::FfiQuickPolicy> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -11104,6 +11247,14 @@ impl SseDecode for crate::dto::PyxisEvent {
             }
             5 => {
                 return crate::dto::PyxisEvent::VaultFileReplaced;
+            }
+            6 => {
+                let mut var_pages = <u64>::sse_decode(deserializer);
+                let mut var_lost = <u64>::sse_decode(deserializer);
+                return crate::dto::PyxisEvent::VaultRepaired {
+                    pages: var_pages,
+                    lost: var_lost,
+                };
             }
             _ => {
                 unimplemented!("");
@@ -11399,127 +11550,131 @@ fn pde_ffi_dispatcher_primary_impl(
         }
         106 => wire__crate__api__PyxisHandle_pick_vault_impl(port, ptr, rust_vec_len, data_len),
         107 => wire__crate__api__PyxisHandle_pin_vault_impl(port, ptr, rust_vec_len, data_len),
-        109 => wire__crate__api__PyxisHandle_quick_disable_impl(port, ptr, rust_vec_len, data_len),
-        110 => wire__crate__api__PyxisHandle_quick_enable_impl(port, ptr, rust_vec_len, data_len),
-        111 => wire__crate__api__PyxisHandle_quick_lock_require_password_impl(
+        109 => wire__crate__api__PyxisHandle_protect_vault_impl(port, ptr, rust_vec_len, data_len),
+        110 => wire__crate__api__PyxisHandle_quick_disable_impl(port, ptr, rust_vec_len, data_len),
+        111 => wire__crate__api__PyxisHandle_quick_enable_impl(port, ptr, rust_vec_len, data_len),
+        112 => wire__crate__api__PyxisHandle_quick_lock_require_password_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        112 => {
+        113 => {
             wire__crate__api__PyxisHandle_quick_set_policy_impl(port, ptr, rust_vec_len, data_len)
         }
-        113 => wire__crate__api__PyxisHandle_quick_status_impl(port, ptr, rust_vec_len, data_len),
-        114 => wire__crate__api__PyxisHandle_quick_unlock_impl(port, ptr, rust_vec_len, data_len),
-        115 => wire__crate__api__PyxisHandle_read_disc_text_impl(port, ptr, rust_vec_len, data_len),
-        116 => wire__crate__api__PyxisHandle_read_text_file_impl(port, ptr, rust_vec_len, data_len),
-        118 => {
+        114 => wire__crate__api__PyxisHandle_quick_status_impl(port, ptr, rust_vec_len, data_len),
+        115 => wire__crate__api__PyxisHandle_quick_unlock_impl(port, ptr, rust_vec_len, data_len),
+        116 => wire__crate__api__PyxisHandle_read_disc_text_impl(port, ptr, rust_vec_len, data_len),
+        117 => wire__crate__api__PyxisHandle_read_text_file_impl(port, ptr, rust_vec_len, data_len),
+        119 => {
             wire__crate__api__PyxisHandle_recover_container_impl(port, ptr, rust_vec_len, data_len)
         }
-        119 => wire__crate__api__PyxisHandle_recover_container_into_dir_impl(
+        120 => wire__crate__api__PyxisHandle_recover_container_into_dir_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        120 => wire__crate__api__PyxisHandle_recover_dest_from_name_impl(
+        121 => wire__crate__api__PyxisHandle_recover_dest_from_name_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        121 => wire__crate__api__PyxisHandle_refresh_remote_impl(port, ptr, rust_vec_len, data_len),
-        122 => wire__crate__api__PyxisHandle_rekey_vault_impl(port, ptr, rust_vec_len, data_len),
-        123 => wire__crate__api__PyxisHandle_remote_cached_bytes_impl(
+        122 => wire__crate__api__PyxisHandle_refresh_remote_impl(port, ptr, rust_vec_len, data_len),
+        123 => wire__crate__api__PyxisHandle_rekey_vault_impl(port, ptr, rust_vec_len, data_len),
+        124 => wire__crate__api__PyxisHandle_remote_cached_bytes_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        124 => wire__crate__api__PyxisHandle_remote_details_impl(port, ptr, rust_vec_len, data_len),
-        125 => wire__crate__api__PyxisHandle_remove_recovery_key_impl(
+        125 => wire__crate__api__PyxisHandle_remote_details_impl(port, ptr, rust_vec_len, data_len),
+        126 => wire__crate__api__PyxisHandle_remove_recovery_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        126 => {
+        127 => {
             wire__crate__api__PyxisHandle_render_pdf_page_impl(port, ptr, rust_vec_len, data_len)
         }
-        127 => wire__crate__api__PyxisHandle_run_merge_impl(port, ptr, rust_vec_len, data_len),
-        128 => {
+        128 => wire__crate__api__PyxisHandle_run_merge_impl(port, ptr, rust_vec_len, data_len),
+        129 => {
             wire__crate__api__PyxisHandle_save_open_version_impl(port, ptr, rust_vec_len, data_len)
         }
-        129 => {
+        130 => {
             wire__crate__api__PyxisHandle_save_picture_thumb_impl(port, ptr, rust_vec_len, data_len)
         }
-        130 => wire__crate__api__PyxisHandle_save_settings_impl(port, ptr, rust_vec_len, data_len),
-        131 => wire__crate__api__PyxisHandle_save_text_file_impl(port, ptr, rust_vec_len, data_len),
-        132 => wire__crate__api__PyxisHandle_save_to_device_impl(port, ptr, rust_vec_len, data_len),
-        133 => {
+        131 => wire__crate__api__PyxisHandle_save_settings_impl(port, ptr, rust_vec_len, data_len),
+        132 => wire__crate__api__PyxisHandle_save_text_file_impl(port, ptr, rust_vec_len, data_len),
+        133 => wire__crate__api__PyxisHandle_save_to_device_impl(port, ptr, rust_vec_len, data_len),
+        134 => {
             wire__crate__api__PyxisHandle_save_video_thumb_impl(port, ptr, rust_vec_len, data_len)
         }
-        134 => wire__crate__api__PyxisHandle_search_pdf_impl(port, ptr, rust_vec_len, data_len),
-        135 => {
+        135 => wire__crate__api__PyxisHandle_search_pdf_impl(port, ptr, rust_vec_len, data_len),
+        136 => {
             wire__crate__api__PyxisHandle_search_text_files_impl(port, ptr, rust_vec_len, data_len)
         }
-        136 => {
+        137 => {
             wire__crate__api__PyxisHandle_select_folder_path_impl(port, ptr, rust_vec_len, data_len)
         }
-        137 => wire__crate__api__PyxisHandle_set_keyfile_impl(port, ptr, rust_vec_len, data_len),
-        138 => wire__crate__api__PyxisHandle_set_remote_cache_limit_impl(
+        138 => wire__crate__api__PyxisHandle_set_keyfile_impl(port, ptr, rust_vec_len, data_len),
+        139 => wire__crate__api__PyxisHandle_set_remote_cache_limit_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        139 => {
+        140 => {
             wire__crate__api__PyxisHandle_set_vault_label_impl(port, ptr, rust_vec_len, data_len)
         }
-        140 => wire__crate__api__PyxisHandle_shared_waiting_impl(port, ptr, rust_vec_len, data_len),
-        141 => wire__crate__api__PyxisHandle_shutdown_impl(port, ptr, rust_vec_len, data_len),
-        142 => wire__crate__api__PyxisHandle_strip_image_metadata_impl(
+        141 => wire__crate__api__PyxisHandle_shared_waiting_impl(port, ptr, rust_vec_len, data_len),
+        142 => wire__crate__api__PyxisHandle_shutdown_impl(port, ptr, rust_vec_len, data_len),
+        143 => wire__crate__api__PyxisHandle_strip_image_metadata_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        143 => {
+        144 => {
             wire__crate__api__PyxisHandle_subscribe_events_impl(port, ptr, rust_vec_len, data_len)
         }
-        144 => wire__crate__api__PyxisHandle_sync_status_impl(port, ptr, rust_vec_len, data_len),
-        145 => wire__crate__api__PyxisHandle_tags_add_impl(port, ptr, rust_vec_len, data_len),
-        146 => wire__crate__api__PyxisHandle_tags_delete_impl(port, ptr, rust_vec_len, data_len),
-        147 => wire__crate__api__PyxisHandle_tags_remove_impl(port, ptr, rust_vec_len, data_len),
-        148 => wire__crate__api__PyxisHandle_tags_rename_impl(port, ptr, rust_vec_len, data_len),
-        149 => wire__crate__api__PyxisHandle_trash_delete_impl(port, ptr, rust_vec_len, data_len),
-        150 => wire__crate__api__PyxisHandle_trash_list_impl(port, ptr, rust_vec_len, data_len),
-        151 => wire__crate__api__PyxisHandle_trash_restore_impl(port, ptr, rust_vec_len, data_len),
-        152 => wire__crate__api__PyxisHandle_unlock_impl(port, ptr, rust_vec_len, data_len),
-        153 => {
+        145 => wire__crate__api__PyxisHandle_sync_status_impl(port, ptr, rust_vec_len, data_len),
+        146 => wire__crate__api__PyxisHandle_tags_add_impl(port, ptr, rust_vec_len, data_len),
+        147 => wire__crate__api__PyxisHandle_tags_delete_impl(port, ptr, rust_vec_len, data_len),
+        148 => wire__crate__api__PyxisHandle_tags_remove_impl(port, ptr, rust_vec_len, data_len),
+        149 => wire__crate__api__PyxisHandle_tags_rename_impl(port, ptr, rust_vec_len, data_len),
+        150 => wire__crate__api__PyxisHandle_trash_delete_impl(port, ptr, rust_vec_len, data_len),
+        151 => wire__crate__api__PyxisHandle_trash_list_impl(port, ptr, rust_vec_len, data_len),
+        152 => wire__crate__api__PyxisHandle_trash_restore_impl(port, ptr, rust_vec_len, data_len),
+        153 => wire__crate__api__PyxisHandle_unlock_impl(port, ptr, rust_vec_len, data_len),
+        154 => {
             wire__crate__api__PyxisHandle_unlock_readonly_impl(port, ptr, rust_vec_len, data_len)
         }
-        154 => {
+        155 => {
             wire__crate__api__PyxisHandle_unlock_verified_impl(port, ptr, rust_vec_len, data_len)
         }
-        155 => wire__crate__api__PyxisHandle_unlock_with_recovery_key_impl(
+        156 => wire__crate__api__PyxisHandle_unlock_with_recovery_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        156 => wire__crate__api__PyxisHandle_use_keyfile_impl(port, ptr, rust_vec_len, data_len),
-        157 => wire__crate__api__PyxisHandle_vault_details_impl(port, ptr, rust_vec_len, data_len),
-        158 => wire__crate__api__PyxisHandle_vault_info_impl(port, ptr, rust_vec_len, data_len),
-        159 => wire__crate__api__PyxisHandle_vault_size_impl(port, ptr, rust_vec_len, data_len),
-        160 => wire__crate__api__PyxisHandle_verify_password_readonly_impl(
+        157 => {
+            wire__crate__api__PyxisHandle_unprotect_vault_impl(port, ptr, rust_vec_len, data_len)
+        }
+        158 => wire__crate__api__PyxisHandle_use_keyfile_impl(port, ptr, rust_vec_len, data_len),
+        159 => wire__crate__api__PyxisHandle_vault_details_impl(port, ptr, rust_vec_len, data_len),
+        160 => wire__crate__api__PyxisHandle_vault_info_impl(port, ptr, rust_vec_len, data_len),
+        161 => wire__crate__api__PyxisHandle_vault_size_impl(port, ptr, rust_vec_len, data_len),
+        162 => wire__crate__api__PyxisHandle_verify_password_readonly_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        161 => wire__crate__api__PyxisHandle_video_problem_impl(port, ptr, rust_vec_len, data_len),
+        163 => wire__crate__api__PyxisHandle_video_problem_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -11553,11 +11708,11 @@ fn pde_ffi_dispatcher_sync_impl(
         94 => wire__crate__api__PyxisHandle_on_drag_drop_impl(ptr, rust_vec_len, data_len),
         95 => wire__crate__api__PyxisHandle_on_window_hidden_impl(ptr, rust_vec_len, data_len),
         108 => wire__crate__api__PyxisHandle_platform_info_impl(ptr, rust_vec_len, data_len),
-        117 => {
+        118 => {
             wire__crate__api__PyxisHandle_record_watchdog_probe_impl(ptr, rust_vec_len, data_len)
         }
-        162 => wire__crate__api__create_app_impl(ptr, rust_vec_len, data_len),
-        163 => wire__crate__api__kdf_presets_impl(ptr, rust_vec_len, data_len),
+        164 => wire__crate__api__create_app_impl(ptr, rust_vec_len, data_len),
+        165 => wire__crate__api__kdf_presets_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -11756,6 +11911,7 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FfiCheckView {
             self.damaged.into_into_dart().into_dart(),
             self.partial.into_into_dart().into_dart(),
             self.sync_status.into_into_dart().into_dart(),
+            self.repaired_pages.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -12973,6 +13129,25 @@ impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiPresetView> for crate::dto
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiProtection {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.is_on.into_into_dart().into_dart(),
+            self.bytes.into_into_dart().into_dart(),
+            self.up_to_date.into_into_dart().into_dart(),
+            self.lost_pages.into_into_dart().into_dart(),
+            self.problem.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiProtection {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiProtection> for crate::dto::FfiProtection {
+    fn into_into_dart(self) -> crate::dto::FfiProtection {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::dto::FfiQuickPolicy {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -13064,6 +13239,22 @@ impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiRemoteDetails>
     for crate::dto::FfiRemoteDetails
 {
     fn into_into_dart(self) -> crate::dto::FfiRemoteDetails {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::FfiRepaired {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.pages.into_into_dart().into_dart(),
+            self.lost.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FfiRepaired {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::FfiRepaired> for crate::dto::FfiRepaired {
+    fn into_into_dart(self) -> crate::dto::FfiRepaired {
         self
     }
 }
@@ -13378,6 +13569,7 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FfiVaultDetails {
             self.has_recovery_key.into_into_dart().into_dart(),
             self.requires_keyfile.into_into_dart().into_dart(),
             self.memory_locked.into_into_dart().into_dart(),
+            self.protection.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -13570,6 +13762,12 @@ impl flutter_rust_bridge::IntoDart for crate::dto::PyxisEvent {
                 [4.into_dart(), count.into_into_dart().into_dart()].into_dart()
             }
             crate::dto::PyxisEvent::VaultFileReplaced => [5.into_dart()].into_dart(),
+            crate::dto::PyxisEvent::VaultRepaired { pages, lost } => [
+                6.into_dart(),
+                pages.into_into_dart().into_dart(),
+                lost.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
             _ => {
                 unimplemented!("");
             }
@@ -13754,6 +13952,7 @@ impl SseEncode for crate::dto::FfiCheckView {
         <Vec<crate::dto::FfiIssueView>>::sse_encode(self.damaged, serializer);
         <Vec<crate::dto::FfiPartialView>>::sse_encode(self.partial, serializer);
         <Option<crate::dto::FfiSyncStatus>>::sse_encode(self.sync_status, serializer);
+        <u64>::sse_encode(self.repaired_pages, serializer);
     }
 }
 
@@ -14445,6 +14644,17 @@ impl SseEncode for crate::dto::FfiPresetView {
     }
 }
 
+impl SseEncode for crate::dto::FfiProtection {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_on, serializer);
+        <u64>::sse_encode(self.bytes, serializer);
+        <bool>::sse_encode(self.up_to_date, serializer);
+        <u64>::sse_encode(self.lost_pages, serializer);
+        <Option<String>>::sse_encode(self.problem, serializer);
+    }
+}
+
 impl SseEncode for crate::dto::FfiQuickPolicy {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -14493,6 +14703,14 @@ impl SseEncode for crate::dto::FfiRemoteDetails {
         <String>::sse_encode(self.name, serializer);
         <u64>::sse_encode(self.cached_bytes, serializer);
         <bool>::sse_encode(self.needs_permission, serializer);
+    }
+}
+
+impl SseEncode for crate::dto::FfiRepaired {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.pages, serializer);
+        <u64>::sse_encode(self.lost, serializer);
     }
 }
 
@@ -14683,6 +14901,7 @@ impl SseEncode for crate::dto::FfiVaultDetails {
         <bool>::sse_encode(self.has_recovery_key, serializer);
         <bool>::sse_encode(self.requires_keyfile, serializer);
         <bool>::sse_encode(self.memory_locked, serializer);
+        <Option<crate::dto::FfiProtection>>::sse_encode(self.protection, serializer);
     }
 }
 
@@ -15286,6 +15505,16 @@ impl SseEncode for Option<crate::dto::FfiPendingView> {
     }
 }
 
+impl SseEncode for Option<crate::dto::FfiProtection> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::dto::FfiProtection>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::dto::FfiQuickPolicy> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -15446,6 +15675,11 @@ impl SseEncode for crate::dto::PyxisEvent {
             }
             crate::dto::PyxisEvent::VaultFileReplaced => {
                 <i32>::sse_encode(5, serializer);
+            }
+            crate::dto::PyxisEvent::VaultRepaired { pages, lost } => {
+                <i32>::sse_encode(6, serializer);
+                <u64>::sse_encode(pages, serializer);
+                <u64>::sse_encode(lost, serializer);
             }
             _ => {
                 unimplemented!("");

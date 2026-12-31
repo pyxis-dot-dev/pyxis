@@ -175,6 +175,11 @@ class PyxisAppController extends ChangeNotifier {
   /// more can be saved until the vault is locked and unlocked again.
   bool vaultReplaced = false;
 
+  /// Damaged pages of the open vault that were repaired, and that could not be,
+  /// since the user was last told.
+  int repairedPages = 0;
+  int lostPages = 0;
+
   /// Where [keepOpenVersion] copied the version that is open here.
   String? keptVersionPath;
   bool busy = false;
@@ -617,7 +622,18 @@ class PyxisAppController extends ChangeNotifier {
         vaultReplaced = true;
         notifyListeners();
       },
+      vaultRepaired: (pages, lost) {
+        if (screen != AppScreen.vault) return;
+        repairedPages += pages.toInt();
+        lostPages = lost.toInt();
+        notifyListeners();
+      },
     );
+  }
+
+  void dismissRepairs() {
+    repairedPages = lostPages = 0;
+    notifyListeners();
   }
 
   /// Keeps the version of the vault that is open here as a new vault, after
@@ -1443,6 +1459,7 @@ class PyxisAppController extends ChangeNotifier {
         error = null;
         sharedWaitingCount = 0;
         vaultReplaced = false;
+        repairedPages = lostPages = 0;
         keptVersionPath = null;
         dropOverlayVisible = false;
         _thumbVersions.clear();
@@ -1602,6 +1619,7 @@ class PyxisAppController extends ChangeNotifier {
       entryList = null;
       sharedWaitingCount = 0;
       vaultReplaced = false;
+      repairedPages = lostPages = 0;
       keptVersionPath = null;
       dropOverlayVisible = false;
       _thumbVersions.clear();
@@ -1881,6 +1899,7 @@ class PyxisAppController extends ChangeNotifier {
   Future<void> _enterUnlockedVault() async {
     pendingKeyfileName = null;
     vaultReplaced = false;
+    repairedPages = lostPages = 0;
     keptVersionPath = null;
     settings = backend.getSettings();
     _syncThemeFromSettings();
@@ -1975,6 +1994,7 @@ class PyxisAppController extends ChangeNotifier {
     _hideProgress();
     sharedWaitingCount = 0;
     vaultReplaced = false;
+    repairedPages = lostPages = 0;
     keptVersionPath = null;
     dropOverlayVisible = false;
     _thumbVersions.clear();

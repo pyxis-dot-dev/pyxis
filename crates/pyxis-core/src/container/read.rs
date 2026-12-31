@@ -2,8 +2,9 @@
 
 use super::{
     Ahead, ContainerError, DATA_PAGE_HEAD_LEN, Disk, IndexEntry, KIND_DATA, KIND_INDEX, KIND_THUMB,
-    MAX_INDEX_BYTES, PageRef, batch_pages, data_room, open_page, work_on_pages,
+    MAX_INDEX_BYTES, PageRef, SLOTS, batch_pages, data_room, open_page, work_on_pages,
 };
+use crate::repair::Repair;
 use crate::vault::{ContainerParams, EntryId, VaultKey};
 use std::io::{self, Read};
 use zeroize::Zeroizing;
@@ -18,6 +19,8 @@ pub(crate) struct PageSource<'a> {
     pub(crate) disk: &'a Disk,
     pub(crate) key: &'a VaultKey,
     pub(crate) params: &'a ContainerParams,
+    /// For pages that are damaged.
+    pub(crate) repair: Option<&'a Repair>,
 }
 
 impl<'a> PageSource<'a> {
@@ -35,8 +38,20 @@ impl<'a> PageSource<'a> {
         match open() {
             Err(ContainerError::Unreachable) => Err(ContainerError::Unreachable),
             Err(_) if self.disk.forget(page) => open(),
+            Err(e) => self.repaired(page, kind).ok_or(e),
             result => result,
         }
+    }
+
+    /// A damaged page, from the repair file. It has to authenticate as any other.
+    fn repaired(&self, page: &PageRef, kind: u8) -> Option<Zeroizing<Vec<u8>>> {
+        let (repair, file) = (self.repair?, self.disk.file().ok()?);
+        let at = page.index.checked_add(SLOTS)?;
+        let envelope = repair.rebuild(file, at)?;
+        let (loc, instance) = (page.index, &page.instance);
+        let plain = open_page(self.key, self.params, kind, loc, instance, &envelope).ok()?;
+        repair.was_used_for(at);
+        Some(plain)
     }
 
     /// The bytes of the index on these pages.
@@ -132,7 +147,18 @@ impl<'a> PageSource<'a> {
                 kind,
             )
         });
-        opened.unwrap_or_else(|e| vec![Err(e)])
+        let mut opened = opened.unwrap_or_else(|e| vec![Err(e)]);
+        // If it is shorter, the threads could not start.
+        if self.repair.is_some() && opened.len() == n.min(pages.len() - start) {
+            for (page, result) in pages[start..].iter().zip(&mut opened) {
+                if result.is_err()
+                    && let Some(plain) = self.repaired(page, kind)
+                {
+                    *result = data_page(plain, kind);
+                }
+            }
+        }
+        opened
     }
 
     fn page_before(

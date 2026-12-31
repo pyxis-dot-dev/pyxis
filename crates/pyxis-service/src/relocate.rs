@@ -33,6 +33,7 @@ use pyxis_core::container::{
 };
 use pyxis_core::problem::Problem;
 use pyxis_core::quick::{QUICK_FILE, QUICK_STATE_FILE};
+use pyxis_core::repair::REPAIR_FILE;
 use pyxis_core::store::{self, CONTAINER_FILE, HEADER_FILE, LOCK_FILE};
 use pyxis_core::wipe::FileStamp;
 use std::fs::{self, File};
@@ -48,7 +49,14 @@ const MOVING_FILE: &str = ".pyxis-moving";
 
 /// What a vault folder holds, in copy order (`vault.pxh` last). A vault for
 /// a synced folder has packs and roots instead of `vault.pxc`.
-const VAULT_FILES: [&str; 4] = [CONTAINER_FILE, QUICK_FILE, QUICK_STATE_FILE, HEADER_FILE];
+const VAULT_FILES: [&str; 5] = [
+    CONTAINER_FILE,
+    QUICK_FILE,
+    QUICK_STATE_FILE,
+    // With a copy of the header.
+    REPAIR_FILE,
+    HEADER_FILE,
+];
 const VAULT_DIRS: [&str; 2] = [PACKS_DIR, ROOTS_DIR];
 
 const TMP_SUFFIX: &str = ".pxtmp";
@@ -256,6 +264,10 @@ fn read_full(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(got)
 }
 
+pub(crate) fn is_unfinished(dir: &Path) -> bool {
+    dir.join(MOVING_FILE).is_file()
+}
+
 /// Whether `dir` is a copy that an interrupted move did not finish. One with a
 /// `vault.pxh` is a vault, and may have been used since.
 fn is_leftover(dir: &Path) -> bool {
@@ -285,7 +297,7 @@ pub fn delete_vault(dir: &Path) -> Result<bool, AppError> {
     // With those of an interrupted rekey, of which one may be the good one.
     files.sort_by_key(|file| {
         !(file.file_name().and_then(|name| name.to_str()))
-            .is_some_and(|name| name.starts_with(HEADER_FILE))
+            .is_some_and(|name| name.starts_with(HEADER_FILE) || name == REPAIR_FILE)
     });
     let dirs = VAULT_DIRS.map(|name| dir.join(name));
     for vault_dir in &dirs {
