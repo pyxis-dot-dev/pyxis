@@ -40,7 +40,7 @@ unicode-normalization = "0.1.25"
 subtle.workspace = true
 # Advisory lock on <vault>/.pyxis.lock (flock on Unix, LockFileEx on Windows).
 # The crate wraps those OS calls so this package can keep unsafe_code = forbid.
-fs4 = "0.13"
+fs4 = "1.1"
 
 # Free-disk check before a container grows (Unix). Same crate the app uses.
 [target.'cfg(unix)'.dependencies]
