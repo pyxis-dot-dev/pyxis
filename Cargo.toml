@@ -14,7 +14,7 @@ license = "MIT OR Apache-2.0"
 
 # Dependencies shared by multiple workspace crates (single version pin per crate).
 [workspace.dependencies]
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 hmac = "0.12"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
