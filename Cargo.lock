@@ -3146,7 +3146,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "pyxis-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "clap",
  "indicatif",
@@ -3157,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "pyxis-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -3179,14 +3179,14 @@ dependencies = [
 
 [[package]]
 name = "pyxis-disc"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "zeroize",
 ]
 
 [[package]]
 name = "pyxis-ffi"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "dirs",
  "flutter_rust_bridge",
@@ -3203,7 +3203,7 @@ dependencies = [
 
 [[package]]
 name = "pyxis-mlock"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -3212,7 +3212,7 @@ dependencies = [
 
 [[package]]
 name = "pyxis-service"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.3.4",
@@ -3242,7 +3242,7 @@ dependencies = [
 
 [[package]]
 name = "pyxis-sysd"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "nix 0.32.0",
  "serde",
