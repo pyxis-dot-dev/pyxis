@@ -396,6 +396,10 @@ fn it_ends_when_the_other_app_never_answers() {
         *guard(&world.app.writes.hangs_after) = None;
     }
     try_add(&world, "d.txt", b"d").unwrap();
+    // The threads that were given up delete the files that they had made, which
+    // are still empty, and nobody waits for that.
+    let is_empty = |file: &PathBuf| fs::metadata(file).is_ok_and(|file| file.len() == 0);
+    waits_for(|| !files_there(&world).iter().any(is_empty));
     let (names, sync) = on_the_server(&world);
     assert!(names.contains(&"d.txt".to_owned()) && !names.contains(&"b.txt".to_owned()));
     assert_eq!((sync.unread, sync.missing.len()), (0, 0));

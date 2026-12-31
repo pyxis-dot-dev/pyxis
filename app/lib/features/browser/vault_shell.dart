@@ -388,9 +388,9 @@ class _VaultShellState extends State<VaultShell> {
       }
       return KeyEventResult.ignored;
     }
-    if (!primaryMod && !alt && !shift && key == LogicalKeyboardKey.delete) {
+    if (!primaryMod && !alt && key == LogicalKeyboardKey.delete) {
       if (!readOnly && browser.hasSelection) {
-        unawaited(showDeleteConfirmDialog(context, browser));
+        unawaited(deleteSelection(context, browser, forGood: shift));
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
@@ -1441,7 +1441,7 @@ class _VaultShellState extends State<VaultShell> {
                               style: TextStyle(color: p.danger),
                             ),
                             onPressed: () => unawaited(
-                              showDeleteConfirmDialog(context, browser),
+                              deleteSelection(context, browser),
                             ),
                           ),
                         IconButton(

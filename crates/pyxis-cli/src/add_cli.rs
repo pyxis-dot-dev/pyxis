@@ -7,14 +7,16 @@
 //! `Container::add_batch` chunks so pack vaults stay compact and `--wipe-originals`
 //! frees disk space incrementally without needing 2× total storage.
 
-use super::container_cli::{catch_up, open_to_change, open_to_delete, warn_if_degraded, write_err};
+use super::container_cli::{
+    catch_up, now_ms, open_to_change, open_to_delete, warn_if_degraded, write_err,
+};
 use super::{
     CliResult, ConflictArg, Passwords, Unlocked, confirm, confirm_wipe, inside_folder, progress_bar,
 };
 use indicatif::ProgressBar;
 use pyxis_core::container::{
     BatchAddSource, BatchAddStatus, Container, ContainerError, EntryDates, EntryKind,
-    available_name, taken_names,
+    available_name, is_reserved, taken_names,
 };
 use pyxis_core::ops;
 use pyxis_core::store::{self, VaultLock};
@@ -46,6 +48,7 @@ pub(crate) fn clean_into_prefix(into: Option<&str>) -> Result<String, Box<dyn Er
         return Ok(String::new());
     }
     clean_entry_path(trimmed)
+        .filter(|name| !is_reserved(name))
         .ok_or_else(|| format!("--into folder {raw:?} is not a valid vault path").into())
 }
 
@@ -98,11 +101,12 @@ struct WalkResult {
 }
 
 fn join_vault_path(prefix: &str, name: &str) -> Option<String> {
-    if prefix.is_empty() {
+    let name = if prefix.is_empty() {
         clean_entry_path(name)
     } else {
         clean_entry_path(&format!("{prefix}/{name}"))
-    }
+    };
+    name.filter(|name| !is_reserved(name))
 }
 
 fn walk_inputs(dir: &Path, paths: &[PathBuf], into: &str) -> Result<WalkResult, Box<dyn Error>> {
@@ -296,7 +300,7 @@ fn resolve_conflicts(
     items: Vec<PlannedFile>,
     on_conflict: ConflictArg,
 ) -> Result<ResolvedPlan, Box<dyn Error>> {
-    let entries = c.list();
+    let entries = c.visible();
     let mut existing_files: HashMap<String, EntryId> = HashMap::new();
     let mut existing_folders: HashSet<String> = HashSet::new();
     for e in &entries {
@@ -463,6 +467,8 @@ pub(crate) fn add_paths(
     };
     warn_if_degraded(&c);
     c.set_auto_grow(auto_grow);
+    // Makes room, if something has been in the trash for long enough.
+    c.delete_old_trash(&lock, now_ms()?)?;
 
     let plan = resolve_conflicts(&c, walk.items, on_conflict)?;
     if plan.to_add.is_empty() && plan.to_replace.is_empty() {

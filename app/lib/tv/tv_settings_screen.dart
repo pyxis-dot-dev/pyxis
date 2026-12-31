@@ -39,6 +39,7 @@ class TvSettingsScreen extends StatelessWidget {
         wipeAfterImport: s.wipeAfterImport,
         containerGrow: s.containerGrow,
         deleteAfterImport: s.deleteAfterImport,
+        deleteForGood: s.deleteForGood,
         themeMode: app.themeMode.id,
         darkSurface: app.darkSurface.id,
         lightSurface: app.lightSurface.id,

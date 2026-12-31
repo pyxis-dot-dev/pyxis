@@ -1773,6 +1773,9 @@ class FfiMergePreview {
   final List<String> updated;
   final List<String> deleted;
   final List<FfiMergeRename> renamed;
+
+  /// How many files change in the trash only.
+  final BigInt inTrash;
   final BigInt retagged;
   final List<FfiMergeConflict> conflicts;
   final List<FfiMergeUnsure> unsure;
@@ -1788,6 +1791,7 @@ class FfiMergePreview {
     required this.updated,
     required this.deleted,
     required this.renamed,
+    required this.inTrash,
     required this.retagged,
     required this.conflicts,
     required this.unsure,
@@ -1805,6 +1809,7 @@ class FfiMergePreview {
       updated.hashCode ^
       deleted.hashCode ^
       renamed.hashCode ^
+      inTrash.hashCode ^
       retagged.hashCode ^
       conflicts.hashCode ^
       unsure.hashCode ^
@@ -1824,6 +1829,7 @@ class FfiMergePreview {
           updated == other.updated &&
           deleted == other.deleted &&
           renamed == other.renamed &&
+          inTrash == other.inTrash &&
           retagged == other.retagged &&
           conflicts == other.conflicts &&
           unsure == other.unsure &&
@@ -2539,6 +2545,7 @@ class FfiSettingsInput {
   final bool? wipeAfterImport;
   final String? containerGrow;
   final bool? deleteAfterImport;
+  final bool? deleteForGood;
   final String? themeMode;
   final String? darkSurface;
   final String? lightSurface;
@@ -2556,6 +2563,7 @@ class FfiSettingsInput {
     this.wipeAfterImport,
     this.containerGrow,
     this.deleteAfterImport,
+    this.deleteForGood,
     this.themeMode,
     this.darkSurface,
     this.lightSurface,
@@ -2575,6 +2583,7 @@ class FfiSettingsInput {
       wipeAfterImport.hashCode ^
       containerGrow.hashCode ^
       deleteAfterImport.hashCode ^
+      deleteForGood.hashCode ^
       themeMode.hashCode ^
       darkSurface.hashCode ^
       lightSurface.hashCode ^
@@ -2596,6 +2605,7 @@ class FfiSettingsInput {
           wipeAfterImport == other.wipeAfterImport &&
           containerGrow == other.containerGrow &&
           deleteAfterImport == other.deleteAfterImport &&
+          deleteForGood == other.deleteForGood &&
           themeMode == other.themeMode &&
           darkSurface == other.darkSurface &&
           lightSurface == other.lightSurface &&
@@ -2618,6 +2628,7 @@ class FfiSettingsView {
   final bool wipeAfterImport;
   final String containerGrow;
   final bool deleteAfterImport;
+  final bool deleteForGood;
   final String themeMode;
   final String darkSurface;
   final String lightSurface;
@@ -2639,6 +2650,7 @@ class FfiSettingsView {
     required this.wipeAfterImport,
     required this.containerGrow,
     required this.deleteAfterImport,
+    required this.deleteForGood,
     required this.themeMode,
     required this.darkSurface,
     required this.lightSurface,
@@ -2662,6 +2674,7 @@ class FfiSettingsView {
       wipeAfterImport.hashCode ^
       containerGrow.hashCode ^
       deleteAfterImport.hashCode ^
+      deleteForGood.hashCode ^
       themeMode.hashCode ^
       darkSurface.hashCode ^
       lightSurface.hashCode ^
@@ -2687,6 +2700,7 @@ class FfiSettingsView {
           wipeAfterImport == other.wipeAfterImport &&
           containerGrow == other.containerGrow &&
           deleteAfterImport == other.deleteAfterImport &&
+          deleteForGood == other.deleteForGood &&
           themeMode == other.themeMode &&
           darkSurface == other.darkSurface &&
           lightSurface == other.lightSurface &&
@@ -2856,6 +2870,70 @@ class FfiTagCount {
           runtimeType == other.runtimeType &&
           name == other.name &&
           count == other.count;
+}
+
+class FfiTrashItem {
+  final String id;
+
+  /// Where it was.
+  final String name;
+  final bool isFolder;
+  final BigInt size;
+
+  /// In ms since 1970, UTC. What was deleted together has the same time.
+  final PlatformInt64 deletedAt;
+
+  const FfiTrashItem({
+    required this.id,
+    required this.name,
+    required this.isFolder,
+    required this.size,
+    required this.deletedAt,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      isFolder.hashCode ^
+      size.hashCode ^
+      deletedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiTrashItem &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          isFolder == other.isFolder &&
+          size == other.size &&
+          deletedAt == other.deletedAt;
+}
+
+class FfiTrashResult {
+  /// How many files are in the trash now.
+  final BigInt files;
+  final List<String> errors;
+  final List<FfiUndoItem> undo;
+
+  const FfiTrashResult({
+    required this.files,
+    required this.errors,
+    required this.undo,
+  });
+
+  @override
+  int get hashCode => files.hashCode ^ errors.hashCode ^ undo.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiTrashResult &&
+          runtimeType == other.runtimeType &&
+          files == other.files &&
+          errors == other.errors &&
+          undo == other.undo;
 }
 
 class FfiUndoItem {

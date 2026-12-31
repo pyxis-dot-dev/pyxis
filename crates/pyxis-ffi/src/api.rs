@@ -21,8 +21,8 @@ use crate::dto::{
     FfiMergePreview, FfiMoveResult, FfiOpRequest, FfiOpResult, FfiPdfOpenResult, FfiPdfSearchHit,
     FfiPlatformInfo, FfiQuickPolicy, FfiQuickPolicyChange, FfiQuickStatus, FfiRekeyResult,
     FfiRemoteDetails, FfiSalvageView, FfiSaveResult, FfiSettingsInput, FfiSettingsView,
-    FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiUndoItem, FfiVaultDetails, FfiVaultInfo,
-    FfiVaultList, FfiVaultSize, MediaBytes, PyxisEvent,
+    FfiStrengthChoices, FfiSyncStatus, FfiTagChange, FfiTrashItem, FfiTrashResult, FfiUndoItem,
+    FfiVaultDetails, FfiVaultInfo, FfiVaultList, FfiVaultSize, MediaBytes, PyxisEvent,
 };
 use crate::frb_generated::StreamSink;
 use crate::mpv_stream;
@@ -724,6 +724,13 @@ impl PyxisHandle {
             .map_err(Into::into)
     }
 
+    pub fn empty_trash_and_import(&self, token: String) -> Result<FfiAddResult, FfiError> {
+        self.service
+            .empty_trash_and_import(token)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
     pub fn confirm_import(
         &self,
         token: String,
@@ -811,6 +818,27 @@ impl PyxisHandle {
             .fm_delete(items.into_iter().map(Into::into).collect())
             .map(Into::into)
             .map_err(Into::into)
+    }
+
+    pub fn fm_trash(&self, items: Vec<FfiItemRef>) -> Result<FfiTrashResult, FfiError> {
+        self.service
+            .fm_trash(items.into_iter().map(Into::into).collect())
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn trash_list(&self) -> Result<Vec<FfiTrashItem>, FfiError> {
+        let items = self.service.trash_list()?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    /// Says how many files are back.
+    pub fn trash_restore(&self, ids: Vec<String>) -> Result<u64, FfiError> {
+        Ok(self.service.trash_restore(ids)? as u64)
+    }
+
+    pub fn trash_delete(&self, ids: Vec<String>) -> Result<(), FfiError> {
+        self.service.trash_delete(ids).map_err(Into::into)
     }
 
     pub fn fm_export(&self, items: Vec<FfiItemRef>) -> Result<Option<FfiExportResult>, FfiError> {

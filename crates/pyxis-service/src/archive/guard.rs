@@ -1,5 +1,6 @@
 //! Security guards against zip-slip, symlinks, decompression bombs, and hostile names.
 
+use pyxis_core::container::TRASH_FOLDER;
 use pyxis_core::ops::FOLDER_MARKER;
 use pyxis_core::vault::clean_entry_path;
 use std::io::{self, Read, Write};
@@ -273,6 +274,9 @@ pub fn sanitize_member_path(raw: &str, max_depth: usize) -> Result<String, &'sta
         }
         if seg == FOLDER_MARKER {
             return Err("reserved vault folder marker name");
+        }
+        if seg == TRASH_FOLDER {
+            return Err("reserved name of the vault's trash");
         }
         if seg.len() > 255 {
             return Err("name segment too long");

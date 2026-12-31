@@ -437,13 +437,14 @@ class BrowserController extends ChangeNotifier {
       await app.backend.fmUndo(undo);
       invalidateUndo();
       await app.refreshVault();
-      setToast('Undid last move/rename.');
+      setToast('Undone.');
     } catch (e) {
       app.setError(e);
     }
   }
 
-  Future<void> deleteSelected() async {
+  /// Moves the selection to the trash, or deletes it for good.
+  Future<void> deleteSelected({required bool forGood}) async {
     final refs = selectedItemRefs();
     if (refs.isEmpty) return;
     app.clearError();
@@ -467,7 +468,18 @@ class BrowserController extends ChangeNotifier {
     }
     final release = app.autoLock.beginHold();
     try {
-      final res = await app.backend.fmDelete(refs);
+      final int deletedFiles;
+      var problems = const <String>[];
+      List<FfiUndoItem>? undo;
+      if (forGood) {
+        final res = await app.backend.fmDelete(refs);
+        deletedFiles = res.deleted.toInt();
+      } else {
+        final res = await app.backend.fmTrash(refs);
+        deletedFiles = res.files.toInt();
+        problems = res.errors;
+        undo = res.undo;
+      }
       for (final id in deletedIds) {
         app.mediaCache.evict(id);
       }
@@ -475,24 +487,32 @@ class BrowserController extends ChangeNotifier {
         await app.audio.removeDeletedEntries(deletedIds);
       }
       invalidateUndo();
+      lastUndo = undo;
       clearSelection();
       await app.refreshVault();
-      final deletedFiles = res.deleted.toInt();
       final deletedFolders = deletedFolderPaths.length;
-      if (deletedFiles == 0 && deletedFolders > 0) {
-        setToast('Deleted ${plural(deletedFolders, 'folder')}.');
-      } else if (deletedFiles > 0 && deletedFolders > 0) {
-        setToast(
-          'Deleted ${plural(deletedFiles, 'file')} and ${plural(deletedFolders, 'folder')}.',
-        );
-      } else {
-        setToast('Deleted ${plural(deletedFiles, 'file')}.');
-      }
+      final what = [
+        if (deletedFiles > 0 || deletedFolders == 0)
+          plural(deletedFiles, 'file'),
+        if (deletedFolders > 0) plural(deletedFolders, 'folder'),
+      ].join(' and ');
+      if (problems.isNotEmpty) app.setError(problems.join('\n'));
+      setToast(
+        forGood ? 'Deleted $what.' : 'Moved $what to the trash.',
+        undoable: !forGood,
+      );
     } catch (e) {
       app.setError(e);
     } finally {
       release();
     }
+  }
+
+  Future<void> restoreFromTrash(List<String> ids) async {
+    final files = await app.backend.trashRestore(ids);
+    invalidateUndo();
+    await app.refreshVault();
+    setToast('Restored ${plural(files, 'file')}.');
   }
 
   Future<void> exportSelected() async {
@@ -694,11 +714,16 @@ class BrowserController extends ChangeNotifier {
     }
   }
 
-  Future<FfiAddResult?> confirmPendingGrow(String token) async {
+  Future<FfiAddResult?> confirmPendingGrow(
+    String token, {
+    bool emptyTrash = false,
+  }) async {
     app.clearError();
     final release = app.autoLock.beginHold();
     try {
-      final res = await app.backend.confirmContainerGrow(token);
+      final res = emptyTrash
+          ? await app.backend.emptyTrashAndImport(token)
+          : await app.backend.confirmContainerGrow(token);
       await _afterAdd(res);
       return res;
     } catch (e) {

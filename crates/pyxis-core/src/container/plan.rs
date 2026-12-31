@@ -4,7 +4,7 @@
 //! use, or an explicit folder record, is treated as a folder, the same
 //! way `list` and `rm -r` already do.
 
-use super::{ContainerError, EntryKind, ListedEntry};
+use super::{ContainerError, EntryKind, ListedEntry, is_reserved};
 use crate::ops;
 use crate::vault::{EntryId, clean_entry_path};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -65,6 +65,11 @@ fn implicit_members<'a>(
 }
 
 fn clean_name(name: &str) -> Result<String, ContainerError> {
+    if is_reserved(name) {
+        return Err(ContainerError::InvalidInput(
+            "the name .pyxis-trash is reserved",
+        ));
+    }
     clean_entry_path(name).ok_or(ContainerError::InvalidInput("that name is not a safe path"))
 }
 

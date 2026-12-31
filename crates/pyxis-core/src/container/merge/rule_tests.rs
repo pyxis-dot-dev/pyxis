@@ -314,8 +314,21 @@ fn step() -> impl Strategy<Value = Step> {
         })
 }
 
-const NAMES: [&str; 10] = [
-    "a", "b", "c", "d", "d/a", "d/b", "d/a/c", "a.txt", "d/a.txt", "d.txt",
+const NAMES: [&str; 13] = [
+    "a",
+    "b",
+    "c",
+    "d",
+    "d/a",
+    "d/b",
+    "d/a/c",
+    "a.txt",
+    "d/a.txt",
+    "d.txt",
+    // In the trash.
+    ".pyxis-trash/5-0a1b2c3d/a",
+    ".pyxis-trash/5-0a1b2c3d/d/a",
+    ".pyxis-trash/7-0a1b2c3d/a",
 ];
 const TAGS: [&str; 4] = ["x", "X", "y", "z"];
 

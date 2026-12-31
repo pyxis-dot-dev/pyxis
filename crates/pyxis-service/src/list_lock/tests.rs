@@ -297,6 +297,7 @@ fn remembering_nothing_needs_the_list_to_be_open() {
             wipe_after_import: None,
             container_grow: None,
             delete_after_import: None,
+            delete_for_good: None,
             theme_mode: None,
             dark_surface: None,
             light_surface: None,

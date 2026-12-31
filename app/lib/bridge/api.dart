@@ -216,6 +216,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
 
   void discardShared();
 
+  Future<FfiAddResult> emptyTrashAndImport({required String token});
+
   Future<String?> exportEntry({required String id});
 
   Future<FfiExtractResult> extractArchive({required FfiExtractRequest request});
@@ -241,6 +243,8 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   Future<FfiExportResult?> fmExport({required List<FfiItemRef> items});
 
   Future<String> fmMkdir({required String path});
+
+  Future<FfiTrashResult> fmTrash({required List<FfiItemRef> items});
 
   Future<FfiOpResult> fmUndo({required List<FfiUndoItem> items});
 
@@ -557,6 +561,13 @@ abstract class PyxisHandle implements RustOpaqueInterface {
   });
 
   Future<FfiTagChange> tagsRename({required String from, required String to});
+
+  Future<void> trashDelete({required List<String> ids});
+
+  Future<List<FfiTrashItem>> trashList();
+
+  /// Says how many files are back.
+  Future<BigInt> trashRestore({required List<String> ids});
 
   Future<void> unlock({required String password});
 

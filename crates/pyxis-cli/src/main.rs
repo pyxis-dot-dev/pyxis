@@ -281,13 +281,21 @@ enum Command {
         auto_grow: bool,
     },
     /// Delete a file (or, with -r, a folder and everything in it) from the
-    /// vault. There is no undo.
+    /// vault. There is no undo, unless you use --trash.
     Rm {
         dir: PathBuf,
         name: String,
         /// Needed to delete a folder.
         #[arg(short, long)]
         recursive: bool,
+        /// Move it to the trash of the vault instead.
+        #[arg(long)]
+        trash: bool,
+    },
+    /// Deleted files that can still be brought back.
+    Trash {
+        #[command(subcommand)]
+        action: TrashAction,
     },
     /// Authenticate a container vault: the header, both
     /// superblock copies, the index and every referenced page. Lists any
@@ -401,6 +409,22 @@ pub(crate) enum RecoveryAction {
         #[arg(long)]
         keep_recovery: bool,
     },
+}
+
+/// `pyxis trash ...`
+#[derive(Subcommand)]
+pub(crate) enum TrashAction {
+    /// List what is in the trash, the latest first
+    List { dir: PathBuf },
+    /// Put a file or folder back where it was. If there is another file of
+    /// that name now, the restored one gets a number
+    Restore {
+        dir: PathBuf,
+        /// The name it had, as shown by `trash list`
+        name: String,
+    },
+    /// Delete everything in the trash for good. There is no undo.
+    Empty { dir: PathBuf },
 }
 
 /// `pyxis tag ...`. NAMES are vault names as shown by `list`; a folder
@@ -703,9 +727,19 @@ fn run(cli: Cli) -> CliResult {
             dir,
             name,
             recursive,
+            trash,
         } => {
             let unlocked = unlock_vault(pw, &dir)?;
-            container_cli::remove(&dir, &name, recursive, unlocked)
+            container_cli::remove(&dir, &name, recursive, trash, unlocked)
+        }
+        Command::Trash { action } => {
+            let dir = match &action {
+                TrashAction::List { dir }
+                | TrashAction::Restore { dir, .. }
+                | TrashAction::Empty { dir } => dir,
+            };
+            let unlocked = unlock_vault(pw, dir)?;
+            container_cli::trash(action, unlocked)
         }
         Command::Tag { action } => {
             let dir = match &action {

@@ -16,7 +16,7 @@
 
 use crate::AppError;
 use crate::{AppService, Session, guard, parse_id};
-use pyxis_core::container::{ContainerChanges, ContainerError, EntryDates, EntryKind};
+use pyxis_core::container::{ContainerChanges, ContainerError, EntryDates, EntryKind, ListedEntry};
 use pyxis_core::ops::{self, Decision, Source};
 use pyxis_core::store;
 use pyxis_core::vault::{EntryId, clean_entry_path};
@@ -159,7 +159,7 @@ fn parse_decision(text: &str) -> Option<Decision> {
 }
 
 /// Forgets cached thumbnails and video notes of entries that are gone.
-fn forget_cached(session: &Session, ids: &[EntryId]) {
+pub(crate) fn forget_cached(session: &Session, ids: &[EntryId]) {
     let mut thumbs = guard(&session.thumbs);
     let mut problems = guard(&session.video_problems);
     for id in ids {
@@ -246,45 +246,52 @@ impl AppService {
     }
 }
 
-fn delete_items(session: &Session, srcs: &[Source]) -> Result<DeleteResult, AppError> {
-    session.require_mutable()?;
-    let listed = session.container_list()?;
+/// The entries that a selection stands for: a folder is its record and
+/// everything in it. What is not there is an error.
+pub(crate) fn selected_ids(
+    listed: &[ListedEntry],
+    srcs: &[Source],
+    errors: &mut Vec<String>,
+) -> Vec<EntryId> {
     let existing: HashSet<EntryId> = listed.iter().map(|e| e.id).collect();
-    let mut result = DeleteResult::default();
-    let mut deletes = Vec::new();
+    let mut ids = Vec::new();
     let mut seen = HashSet::new();
     for source in srcs {
         match source {
             Source::Entry(id) => {
                 if existing.contains(id) {
                     if seen.insert(*id) {
-                        deletes.push(*id);
+                        ids.push(*id);
                     }
                 } else {
-                    result
-                        .errors
-                        .push(AppError::of(ContainerError::NotFound).message);
+                    errors.push(AppError::of(ContainerError::NotFound).message);
                 }
             }
             Source::Folder(path) => {
                 let prefix = format!("{path}/");
                 let mut matched = false;
-                for entry in &listed {
+                for entry in listed {
                     if entry.name == *path || entry.name.starts_with(&prefix) {
                         matched = true;
                         if seen.insert(entry.id) {
-                            deletes.push(entry.id);
+                            ids.push(entry.id);
                         }
                     }
                 }
                 if !matched {
-                    result
-                        .errors
-                        .push(format!("{path}: that folder is not in this vault"));
+                    errors.push(format!("{path}: that folder is not in this vault"));
                 }
             }
         }
     }
+    ids
+}
+
+pub(crate) fn delete_items(session: &Session, srcs: &[Source]) -> Result<DeleteResult, AppError> {
+    session.require_mutable()?;
+    let listed = session.container_list()?;
+    let mut result = DeleteResult::default();
+    let deletes = selected_ids(&listed, srcs, &mut result.errors);
     if deletes.is_empty() {
         return Ok(result);
     }
@@ -978,7 +985,10 @@ fn container_apply(
     })
 }
 
-fn container_undo(session: &Session, wanted: &[(EntryId, String)]) -> Result<OpResult, AppError> {
+pub(crate) fn container_undo(
+    session: &Session,
+    wanted: &[(EntryId, String)],
+) -> Result<OpResult, AppError> {
     session.require_mutable()?;
     let changes = pyxis_core::container::ContainerChanges {
         renames: wanted

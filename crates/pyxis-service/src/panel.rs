@@ -57,6 +57,8 @@ pub struct SettingsView {
     /// computer's UI sees the same settings as before.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub delete_after_import: bool,
+    /// "Delete" skips the trash (off by default).
+    pub delete_for_good: bool,
     /// The choices for the auto-lock menu (minutes, 0 = off).
     pub auto_lock_choices: Vec<u32>,
     /// Appearance: follow OS brightness, or pin dark/light.
@@ -96,6 +98,8 @@ pub struct SettingsInput {
     /// Android: the plain delete. Optional, like the two above.
     #[serde(default)]
     pub delete_after_import: Option<bool>,
+    #[serde(default)]
+    pub delete_for_good: Option<bool>,
     /// Appearance fields. All optional so older callers keep working; a
     /// missing field leaves the stored value untouched.
     #[serde(default)]
@@ -399,6 +403,7 @@ impl AppService {
             container_grow: s.container_grow,
             delete_after_import: s.delete_after_import
                 && self.device.allows(crate::Feature::DeleteOriginals),
+            delete_for_good: s.delete_for_good,
             last_vault: s.list.last_vault_path().map(|p| LastVault {
                 name: self
                     .remote_name(&p)
@@ -517,6 +522,9 @@ impl AppService {
             }
             if let Some(delete) = settings.delete_after_import {
                 s.delete_after_import = delete;
+            }
+            if let Some(for_good) = settings.delete_for_good {
+                s.delete_for_good = for_good;
             }
             if let Some(mode) = theme_mode {
                 s.theme_mode = mode;
@@ -1002,6 +1010,7 @@ mod tests {
             remember_last_vault: false,
             wipe_after_import: None,
             delete_after_import: None,
+            delete_for_good: None,
             container_grow: None,
             theme_mode: None,
             dark_surface: None,
@@ -1023,6 +1032,7 @@ mod tests {
                 remember_last_vault: false,
                 wipe_after_import: None,
                 delete_after_import: Some(true),
+                delete_for_good: None,
                 container_grow: None,
                 theme_mode: None,
                 dark_surface: None,
@@ -1052,6 +1062,7 @@ mod tests {
                 remember_last_vault: false,
                 wipe_after_import: None,
                 delete_after_import: None,
+                delete_for_good: None,
                 container_grow: None,
                 theme_mode: theme.map(str::to_owned),
                 dark_surface: Some("graphite".into()),

@@ -240,8 +240,6 @@ void main() {
 
       await tester.tap(find.text('Delete'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
-      await tester.pumpAndSettle();
 
       expect(find.text('img2.jpg'), findsNothing);
       expect(find.text('img10.jpg'), findsOneWidget);

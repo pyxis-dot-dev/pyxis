@@ -199,6 +199,12 @@ calls! { w =>
         let result = w.app.import_dropped(String::new(), None, None);
         w.keep_token(result.ok().and_then(|r| r.pending_grow).map(|p| p.token));
     };
+    [Changes Long Local] empty_trash_and_import(w.token()) after {
+        let _ = w.app.fm_trash(w.item("note.txt"));
+        w.drops("large.bin");
+        let result = w.app.import_dropped(String::new(), None, None);
+        w.keep_token(result.ok().and_then(|r| r.pending_grow).map(|p| p.token));
+    };
     [Changes Long] confirm_import(w.token(), true, None) after {
         w.drops("new.txt");
         let result = w.app.import_dropped(String::new(), Some(true), None);
@@ -217,6 +223,10 @@ calls! { w =>
     [Changes] fm_undo(vec![FfiUndoItem { id: w.id("note.txt"), name: "old name.txt".into() }]);
     [Changes] fm_mkdir("New".into());
     [Changes] fm_delete(w.item("note.txt"));
+    [Changes] fm_trash(w.item("note.txt"));
+    [Reads] trash_list();
+    [Changes] trash_restore(vec![w.id("note.txt")]) after w.app.fm_trash(w.item("note.txt"));
+    [Changes] trash_delete(vec![w.id("note.txt")]) after w.app.fm_trash(w.item("note.txt"));
     [Exports Long] fm_export(w.item("note.txt")) after w.picks("empty");
     [Changes] tags_add(w.item("note.txt"), "new".into());
     [Changes] tags_remove(w.item("note.txt"), "tag".into())
@@ -256,6 +266,7 @@ calls! { w =>
         wipe_after_import: None,
         container_grow: None,
         delete_after_import: None,
+        delete_for_good: None,
         theme_mode: None,
         dark_surface: None,
         light_surface: None,

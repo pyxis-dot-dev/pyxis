@@ -42,6 +42,7 @@ use pyxis_service::remote::{
 use pyxis_service::strength::{Estimate, PresetView, StrengthChoices};
 use pyxis_service::synced::{CleanupDetails, SyncStatus, SyncedDetails};
 use pyxis_service::tagcmds::TagChange;
+use pyxis_service::trash::{TrashItem, TrashResult};
 use pyxis_service::vaults::{VaultItem, VaultListView};
 use pyxis_service::watchdog::MainThreadLag;
 use pyxis_service::{
@@ -790,6 +791,47 @@ impl From<DeleteResult> for FfiDeleteResult {
 }
 
 #[derive(Debug, Clone)]
+pub struct FfiTrashResult {
+    /// How many files are in the trash now.
+    pub files: u64,
+    pub errors: Vec<String>,
+    pub undo: Vec<FfiUndoItem>,
+}
+
+impl From<TrashResult> for FfiTrashResult {
+    fn from(v: TrashResult) -> Self {
+        Self {
+            files: v.files as u64,
+            errors: v.errors,
+            undo: v.undo.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiTrashItem {
+    pub id: String,
+    /// Where it was.
+    pub name: String,
+    pub is_folder: bool,
+    pub size: u64,
+    /// In ms since 1970, UTC. What was deleted together has the same time.
+    pub deleted_at: i64,
+}
+
+impl From<TrashItem> for FfiTrashItem {
+    fn from(v: TrashItem) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+            is_folder: v.is_folder,
+            size: v.size,
+            deleted_at: i64::try_from(v.deleted_at).unwrap_or(i64::MAX),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct FfiExportRenamed {
     pub from: String,
     pub to: String,
@@ -917,6 +959,7 @@ pub struct FfiSettingsView {
     pub wipe_after_import: bool,
     pub container_grow: String,
     pub delete_after_import: bool,
+    pub delete_for_good: bool,
     pub theme_mode: String,
     pub dark_surface: String,
     pub light_surface: String,
@@ -944,6 +987,7 @@ impl From<SettingsView> for FfiSettingsView {
                 ContainerGrow::Auto => "auto".into(),
             },
             delete_after_import: v.delete_after_import,
+            delete_for_good: v.delete_for_good,
             theme_mode: v.theme_mode.as_str().into(),
             dark_surface: v.dark_surface.as_str().into(),
             light_surface: v.light_surface.as_str().into(),
@@ -967,6 +1011,7 @@ pub struct FfiSettingsInput {
     pub wipe_after_import: Option<bool>,
     pub container_grow: Option<String>,
     pub delete_after_import: Option<bool>,
+    pub delete_for_good: Option<bool>,
     pub theme_mode: Option<String>,
     pub dark_surface: Option<String>,
     pub light_surface: Option<String>,
@@ -987,6 +1032,7 @@ impl From<FfiSettingsInput> for SettingsInput {
             wipe_after_import: v.wipe_after_import,
             container_grow: v.container_grow,
             delete_after_import: v.delete_after_import,
+            delete_for_good: v.delete_for_good,
             theme_mode: v.theme_mode,
             dark_surface: v.dark_surface,
             light_surface: v.light_surface,
@@ -1411,6 +1457,8 @@ pub struct FfiMergePreview {
     pub updated: Vec<String>,
     pub deleted: Vec<String>,
     pub renamed: Vec<FfiMergeRename>,
+    /// How many files change in the trash only.
+    pub in_trash: u64,
     pub retagged: u64,
     pub conflicts: Vec<FfiMergeConflict>,
     pub unsure: Vec<FfiMergeUnsure>,
@@ -1429,6 +1477,7 @@ impl From<MergePreview> for FfiMergePreview {
             updated: v.updated,
             deleted: v.deleted,
             renamed: v.renamed.into_iter().map(Into::into).collect(),
+            in_trash: v.in_trash,
             retagged: v.retagged,
             conflicts: v.conflicts.into_iter().map(Into::into).collect(),
             unsure: v.unsure.into_iter().map(Into::into).collect(),

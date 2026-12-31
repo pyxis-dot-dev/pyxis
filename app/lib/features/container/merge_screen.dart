@@ -458,6 +458,8 @@ class _MergeScreenState extends State<MergeScreen> {
         ('Renamed or moved', renamed),
       ])
         if (names.isNotEmpty) _Names(title, names),
+      if (preview.inTrash > BigInt.zero)
+        Text('Changes in the trash: ${plural(preview.inTrash.toInt(), 'item')}'),
       if (preview.retagged > BigInt.zero)
         Text('Tags changed on ${plural(preview.retagged.toInt(), 'item')}'),
       if (preview.skipped > BigInt.zero)

@@ -502,7 +502,7 @@ void main() {
 
       // Deleting an empty folder toasts "Deleted 1 folder." (never "0 files").
       browser.selectOnly('f:EmptyDir');
-      await browser.deleteSelected();
+      await browser.deleteSelected(forGood: true);
       expect(browser.toast, 'Deleted 1 folder.');
 
       // Deleting a folder containing a file evicts its RAM cache and removes from audio queue.
@@ -512,7 +512,7 @@ void main() {
       expect(app.mediaCache.get('e1', isThumb: true), isNotNull);
 
       browser.selectOnly('f:Album');
-      await browser.deleteSelected();
+      await browser.deleteSelected(forGood: true);
       expect(browser.toast, 'Deleted 1 file and 1 folder.');
       expect(app.mediaCache.get('e1', isThumb: true), isNull);
       expect(app.audio.isActive, isFalse);

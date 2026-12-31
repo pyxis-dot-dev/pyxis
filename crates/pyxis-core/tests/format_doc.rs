@@ -9,6 +9,15 @@ use pyxis_core::vault::{self, Algorithm};
 const DOC: &str = include_str!("../../../docs/FORMAT.md");
 
 #[test]
+fn trash_names_match_the_document() {
+    assert_eq!(container::TRASH_FOLDER, ".pyxis-trash");
+    assert!(DOC.contains("`.pyxis-trash/<time>-<id>/<old name>`"));
+    assert!(container::is_trashed(
+        ".pyxis-trash/1767225600000-0a1b2c3d/a/b.jpg"
+    ));
+}
+
+#[test]
 fn header_layout_matches_the_document() {
     assert_eq!(vault::HEADER_LEN, 175);
     assert!(DOC.contains("175 bytes"));

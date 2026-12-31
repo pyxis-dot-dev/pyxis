@@ -57,6 +57,7 @@ pub mod synced;
 pub mod tagcmds;
 pub mod taken;
 pub mod text;
+pub mod trash;
 pub mod tree;
 pub mod vault_list;
 pub mod vaults;
@@ -314,7 +315,8 @@ impl Session {
 
     /// Builds `EntryList` for the UI in one shared container read pass.
     pub fn entry_list(&self) -> Result<EntryList, AppError> {
-        let (mut entries, folders, tags) = self.with_list_and_tags(|listed, tags| {
+        let read = self.with_container(|c| {
+            let (listed, tags) = (c.visible(), c.tags());
             let mut entries = Vec::with_capacity(listed.len());
             let mut folders = Vec::new();
             for e in listed {
@@ -324,13 +326,15 @@ impl Session {
                     entries.push(EntryInfo::new(e, tags));
                 }
             }
-            let all_tags = tags
-                .all()
+            let all_tags = c
+                .visible_tags()
                 .into_iter()
                 .map(|(name, count)| TagCount { name, count })
                 .collect::<Vec<_>>();
             (entries, folders, all_tags)
-        })?;
+        });
+        let (mut entries, folders, tags) =
+            read.ok_or_else(|| AppError::from("The vault's container is not open."))?;
         entries.sort_by(|a, b| cmp_ignore_case(&a.name, &b.name));
         Ok(EntryList {
             entries,
@@ -2218,27 +2222,28 @@ impl AppService {
         })
     }
 
+    /// The import that waits for more room in the vault.
+    pub(crate) fn take_growing_import(&self, token: &str) -> Result<PendingImport, AppError> {
+        let mut slot = guard(&self.pending_import);
+        match slot.take() {
+            Some(p)
+                if bool::from(p.token.as_bytes().ct_eq(token.as_bytes()))
+                    && p.at.elapsed() < PENDING_IMPORT_VALID_FOR =>
+            {
+                Ok(p)
+            }
+            other => {
+                *slot = other;
+                Err("That import is no longer waiting; please choose the files again.".into())
+            }
+        }
+    }
+
     pub fn confirm_container_grow(&self, token: String) -> Result<AddResult, AppError> {
         self.ensure_not_rekeying()?;
         let operation = self.begin_operation()?;
         let cancel = operation.cancel_flag();
-        let waiting = {
-            let mut slot = guard(&self.pending_import);
-            match slot.take() {
-                Some(p)
-                    if bool::from(p.token.as_bytes().ct_eq(token.as_bytes()))
-                        && p.at.elapsed() < PENDING_IMPORT_VALID_FOR =>
-                {
-                    p
-                }
-                other => {
-                    *slot = other;
-                    return Err(
-                        "That import is no longer waiting; please choose the files again.".into(),
-                    );
-                }
-            }
-        };
+        let waiting = self.take_growing_import(&token)?;
         let Some(pages) = waiting.grow_to else {
             return Err("That import is not waiting for the container to grow.".into());
         };
@@ -2284,6 +2289,9 @@ impl AppService {
             self.check_feature(Feature::DeleteOriginals)?;
         }
         let delete = !wipe && self.delete_wanted(delete);
+        if !plan.items.is_empty() {
+            self.with_checked_session(Session::delete_old_trash)?;
+        }
         if let Some(result) = self.park_if_growth_needed(plan.clone(), wipe, delete)? {
             return Ok(result);
         }
