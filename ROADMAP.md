@@ -114,8 +114,7 @@ pyxis/
       pdf.rs            pure-Rust hayro PDF viewer & search backend (zero JS/XFA/links; 512 MiB, 64 MiB on Android TV)
       archive/          pure-Rust .zip / .7z / .rar codecs, Zip-Slip/bomb guards, ArchiveScratch encrypted spillover
       disc/             read-only .iso browsing: sector source over VaultEntryReader, member open/read, extract into the vault
-      vidthumb.rs       desktop video thumbnail capture via ffmpeg over loopback (optional ffprobe)
-      loopback.rs       locked-down 127.0.0.1 server (ffmpeg thumbnails + fallback; strict 403 on Origin, 405 on OPTIONS)
+      vidthumb.rs       desktop video previews: ffmpeg gets the video through a pipe
       platform.rs       desktop vs. Android feature rules and content:// URI scrubbing
       providers.rs      host capability traits (paths, picker, events, share, keystore)
       picker.rs         Android background-lock guard while system pickers are open
@@ -273,9 +272,8 @@ Status key: ✅ implemented · 🚧 in progress · ⬜ planned · 🧪 experimen
   C-ABI streaming reading ≤ 256 KiB authenticated chunks straight from `pyxis-core` into `libmpv`
   RAM (zero temp files, zero sockets for primary playback). Pure-Rust `.avi` RIFF header
   pre-validator (`avi.rs`), per-file demuxer pinning, `libmpv` disk-cache/script hardening, and
-  in-player frame capture for thumbnails. Desktop `ffmpeg` thumbnailing (optional `ffprobe`) uses a
-  locked-down `127.0.0.1` loopback server (256-bit token, strict `Origin → 403` with zero CORS,
-  `OPTIONS → 405`, stopped on Lock).
+  in-player frame capture for thumbnails. Desktop `ffmpeg` thumbnailing gets the video through
+  a pipe.
 - ✅ **In-memory audio player (`media_kit` / `libmpv`):** `.mp3`, `.flac`, `.ogg`, `.opus`, `.wav`,
   `.m4a`, `.aac`, `.wma` streamed straight from `vault.pxc` into `libmpv` RAM via `pyxis://` with a
   persistent docked mini-player bar in `VaultShell` and expandable **Now Playing** sheet (folder
@@ -571,13 +569,9 @@ software otherwise; on ARM it uses ARMv8 AES instructions when built with
   Android TV and 5,000 pages
   (background Page-1 cover thumbnails are capped at 100 MiB desktop / 64 MiB Android); text/Markdown
   files are capped at **16 MiB**.
-- **Video & audio playback & loopback server:** Primary video and audio playback uses `media_kit`
-  (`libmpv`) with in-memory `mpv_stream_cb_add_ro` (`pyxis://`) and zero sockets. The desktop
-  loopback server (`127.0.0.1`) is only used for optional `ffmpeg` thumbnailing (and as a fallback
-  if `mpv_stream_cb_add_ro` fails); it requires a 256-bit constant-time token, rejects any `Origin`
-  with `403` (zero CORS), rejects non-`GET`/`HEAD` with `405`, and stops on Lock. Local malware
-  running as your user is out of scope.
-- **Video thumbnails on desktop** use optional `ffmpeg` (and `ffprobe` when present); without it,
+- **Video & audio playback** uses `media_kit` (`libmpv`) with in-memory `mpv_stream_cb_add_ro`
+  (`pyxis://`) and zero sockets. If a `libmpv` can't do that, nothing is played.
+- **Video thumbnails on desktop** use optional `ffmpeg`; without it,
   video tiles keep the ▶ icon or can be captured manually from inside the video player.
 - **A copy of `vault.pxh` made before `passwd` still opens with the previous password** (the master
   key stays the same). Run `rekey` to replace the master key for future commits; snapshots copied
@@ -632,9 +626,7 @@ Post-Quantum Hybrid Sharing are tracked in **Phases 3–6** under §5 above.)*
 - [ ] Text/Markdown editing, full-text search, pure-Rust EXIF scrubbing, and duplicate hashing
       (`HMAC-SHA256` with a fresh ephemeral 32-byte per-scan key) run strictly in RAM with zero disk
       temp files or network requests.
-- [ ] Desktop loopback thumbnail server: `127.0.0.1` only, 256-bit constant-time token, strict
-      `Host` check, unconditional `Origin → 403` (zero CORS), `GET`/`HEAD` only (`405` otherwise),
-      stopped on Lock.
+- [ ] `ffmpeg` gets videos for previews through a pipe only, and may open nothing else.
 - [ ] Keys and passwords live in `Zeroizing` wrappers and never cross FFI into Dart; Android
       biometric Keystore secrets stay on the direct Rust ↔ Kotlin JNI path.
 - [ ] Locking the vault immediately cuts off media/video/audio/PDF/text/archive/duplicate streams,

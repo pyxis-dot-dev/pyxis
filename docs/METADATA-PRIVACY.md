@@ -170,7 +170,7 @@ Do not describe the container as "the folder reveals nothing".
 
 Streaming video reads directly from authenticated container pages in memory via
 `libmpv`'s `mpv_stream_cb_add_ro` (`pyxis://`), while desktop `ffmpeg` thumbnailing
-uses the Range-read path over loopback. Encrypted video, PDF, and image thumbnails
+gets the start of a video through a pipe. Encrypted video, PDF, and image thumbnails
 are stored inside the container. Image previews are written into the same per-entry
 thumbnail pages the first time they are made, and only when reserved slack already
 allows it (the container is not grown just to store a preview).
@@ -380,8 +380,8 @@ The playback stack should keep today's contract:
 
 * `libmpv` streaming (`mpv_stream_cb_add_ro` / `pyxis://`) decrypts only
   the requested authenticated chunks (≤ 256 KiB per read) straight into
-  memory; desktop `ffmpeg` thumbnailing uses the Range-read path over
-  loopback.
+  memory; desktop `ffmpeg` thumbnailing gets the start of a video
+  through a pipe.
 * Bounded memory: do not load a whole video or a whole container into
   RAM in order to pad it or to seek.
 * No plaintext temporary files for import, thumbnails, playback, PDF

@@ -302,7 +302,6 @@ abstract class PyxisBackend {
   Future<FfiEntryList> listEntries();
   Future<MediaBytes> getThumbnail(String id);
   Future<MediaBytes> getImage(String id);
-  Future<String?> videoSource();
   Future<String?> videoProblem(String id);
   Future<void> saveVideoThumb(String id, Uint8List bytes);
   Future<bool> generateVideoThumb(String id);
@@ -747,7 +746,6 @@ class FfiPyxisBackend implements PyxisBackend {
   @override
   Future<MediaBytes> getImage(String id) => _handle.getImage(id: id);
   @override
-  Future<String?> videoSource() => _handle.videoSource();
   @override
   Future<String?> videoProblem(String id) => _handle.videoProblem(id: id);
   @override

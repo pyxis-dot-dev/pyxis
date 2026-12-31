@@ -8,7 +8,6 @@ import 'package:pyxis/media/libmpv_library.dart';
 import 'package:pyxis/media/media_problem.dart';
 import 'package:pyxis/media/video_controller.dart';
 import 'package:pyxis/bridge/dto.dart';
-import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Repeat mode for the encrypted in-vault audio player.
 enum AudioRepeatMode { off, all, one }
@@ -80,7 +79,6 @@ class PyxisAudioController extends ChangeNotifier {
   Duration get position => _position;
   Duration get duration => _duration;
   String? get errorMessage => _errorMessage;
-  bool get usesInMemoryStream => _streamProtocolAttached;
 
   List<int> get _playOrder {
     if (_shuffle && _shuffleOrder.length == _queue.length) {
@@ -144,7 +142,7 @@ class PyxisAudioController extends ChangeNotifier {
     final player = Player(
       configuration: const PlayerConfiguration(
         osc: false,
-        protocolWhitelist: ['http', 'tcp'],
+        protocolWhitelist: ['none'],
       ),
     );
     _player = player;
@@ -279,29 +277,6 @@ class PyxisAudioController extends ChangeNotifier {
     await playIndex(idx);
   }
 
-  /// Resolves the playback URI for audio track [entryId].
-  ///
-  /// Uses `pyxis://` when [streamProtocolAttached] is true. Otherwise fails
-  /// closed on pyxisOS (`LAW-05.4`) without calling [fetchLoopbackBase].
-  @visibleForTesting
-  static Future<String?> resolvePlaybackUri({
-    required String entryId,
-    required bool streamProtocolAttached,
-    required Future<String?> Function() fetchLoopbackBase,
-  }) async {
-    if (streamProtocolAttached) {
-      return 'pyxis://$entryId';
-    }
-    if (isPyxisOs) {
-      return null;
-    }
-    final baseUrl = await fetchLoopbackBase();
-    if (baseUrl == null || baseUrl.isEmpty) {
-      return null;
-    }
-    return PyxisVideoController.buildFallbackVideoUri(baseUrl, entryId);
-  }
-
   /// Replaces what libmpv said by the reason Rust noted, if there is one.
   Future<void> _explainError() async {
     final (h, id, gen) = (handle, currentTrack?.id, _opGen);
@@ -346,16 +321,12 @@ class PyxisAudioController extends ChangeNotifier {
       final h = handle;
       if (player == null || h == null) return;
 
-      final uri = await resolvePlaybackUri(
-        entryId: entry.id,
+      final uri = PyxisVideoController.playbackUri(
+        entry.id,
         streamProtocolAttached: _streamProtocolAttached,
-        fetchLoopbackBase: h.videoSource,
       );
-      if (_disposed || gen != _opGen) return;
       if (uri == null) {
-        _errorMessage = isPyxisOs
-            ? 'In-memory audio playback (pyxis://) is unavailable on pyxisOS.'
-            : 'Could not start encrypted audio stream.';
+        _errorMessage = 'Music can\'t be played with this version of libmpv.';
         notifyListeners();
         return;
       }
@@ -363,7 +334,7 @@ class PyxisAudioController extends ChangeNotifier {
       // Load directly via `stop` + `pause` + `add` (`loadfile`) + `jump(0)`
       // rather than `player.open`, because media_kit's `open()` writes a
       // temporary playlist file and invokes `loadlist`, which both touches disk
-      // (leaking loopback URIs/tokens) AND causes libmpv to reject custom
+      // AND causes libmpv to reject custom
       // `mpv_stream_cb_add_ro` (`pyxis://`) URLs with `--load-unsafe-playlists`.
       // `player.add()` appends without selecting index 0 after `player.stop()`,
       // so `jump(0)` is required to start loading and playing the track.

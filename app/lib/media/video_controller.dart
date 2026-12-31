@@ -6,17 +6,12 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:pyxis/bridge/api.dart';
 import 'package:pyxis/media/libmpv_library.dart';
-import 'package:pyxis/platform/pyxis_os.dart';
 
 /// Encrypted video playback controller backed by `media_kit` (`libmpv`).
 ///
-/// Primary mode (Step 3b hardening): registers Rust's `mpv_stream_cb_add_ro`
-/// custom `pyxis://` protocol directly on the `libmpv` handle so decrypted
-/// chunks stream strictly in memory from `pyxis-core` with zero sockets and
-/// zero temporary files.
-///
-/// Fallback mode (Step 3a parity): if custom stream registration is unavailable
-/// on a host, falls back to the token-gated `127.0.0.1` loopback stream.
+/// Rust registers `pyxis://` on the `libmpv` handle (`mpv_stream_cb_add_ro`), so
+/// that decrypted pieces go to it in memory only: no sockets, no temporary
+/// files. Without that, nothing is played.
 class PyxisVideoController extends ChangeNotifier {
   PyxisVideoController({
     required this.handle,
@@ -106,7 +101,6 @@ class PyxisVideoController extends ChangeNotifier {
   String? get activeEntryId => _activeEntryId;
   String? get errorMessage => _errorMessage;
   bool get isPlaying => _isPlaying;
-  bool get usesInMemoryStream => _streamProtocolAttached;
   Duration get position => _position;
   Duration get duration => _duration;
   bool get isBuffering => _isBuffering;
@@ -148,11 +142,10 @@ class PyxisVideoController extends ChangeNotifier {
 
     final player = Player(
       configuration: const PlayerConfiguration(
-        // Never write watch-later or shader cache files to disk, and narrow
-        // media_kit's broad default protocol whitelist down to loopback HTTP
-        // fallback only (primary playback streams in RAM via `pyxis://`).
+        // Never write watch-later or shader cache files to disk, and let
+        // FFmpeg open nothing itself: there is no protocol called `none`.
         osc: false,
-        protocolWhitelist: ['http', 'tcp'],
+        protocolWhitelist: ['none'],
       ),
     );
     _player = player;
@@ -429,55 +422,17 @@ class PyxisVideoController extends ChangeNotifier {
   static int _resolveMpvStreamCbAddRo() =>
       LibmpvLibrary.streamCbAddRoAddress();
 
-  /// Builds the loopback fallback URL (video and audio) matching `loopback.rs`'s
-  /// `/v/<token>/video/<id>` route, handling trailing slashes cleanly.
-  ///
-  /// Forbidden on pyxisOS (`LAW-05.4`): throws [StateError] if called there.
-  static String buildFallbackVideoUri(String base, String entryId) {
-    if (isPyxisOs) {
-      throw StateError('Loopback video playback is disabled on pyxisOS.');
-    }
-    final trimmed = base.endsWith('/')
-        ? base.substring(0, base.length - 1)
-        : base;
-    if (trimmed.endsWith('/video')) {
-      return '$trimmed/$entryId';
-    }
-    return '$trimmed/video/$entryId';
-  }
-
-  /// Resolves the playback URI for [entryId].
-  ///
-  /// When [streamProtocolAttached] is true, always uses the in-memory
-  /// `pyxis://` stream. Otherwise on pyxisOS (`LAW-05.4`), fails closed by
-  /// returning `null` without calling [fetchLoopbackBase]. On desktop/Android,
-  /// falls back to the token-gated loopback server.
-  @visibleForTesting
-  static Future<String?> resolvePlaybackUri({
-    required String entryId,
+  /// What libmpv opens for a video, or `null` without the stream in memory:
+  /// there is no other way to play it. With [discPath], one inside the open
+  /// disc image.
+  static String? playbackUri(
+    String entryId, {
     required bool streamProtocolAttached,
-    required Future<String?> Function() fetchLoopbackBase,
-  }) async {
-    if (streamProtocolAttached) {
-      return 'pyxis://$entryId';
-    }
-    if (isPyxisOs) {
-      return null;
-    }
-    final base = await fetchLoopbackBase();
-    if (base == null || base.isEmpty) {
-      return null;
-    }
-    return buildFallbackVideoUri(base, entryId);
-  }
-
-  /// The URI of a video inside the open disc image, or `null` without the
-  /// in-memory stream: disc videos have no loopback fallback.
-  @visibleForTesting
-  static String? resolveDiscUri(
-    String discPath, {
-    required bool streamProtocolAttached,
-  }) => streamProtocolAttached ? 'pyxis://disc/$discPath' : null;
+    String? discPath,
+  }) => switch (streamProtocolAttached) {
+    false => null,
+    true => 'pyxis://${discPath == null ? entryId : 'disc/$discPath'}',
+  };
 
   static String _extension(String? fileName) =>
       fileName?.split('.').last.toLowerCase() ?? '';
@@ -572,21 +527,13 @@ class PyxisVideoController extends ChangeNotifier {
       _pendingDeinterlace = Platform.isLinux && isDvdVideoName(fileName);
       _pendingStart = startAt;
 
-      final uri = discPath != null
-          ? resolveDiscUri(
-              discPath,
-              streamProtocolAttached: _streamProtocolAttached,
-            )
-          : await resolvePlaybackUri(
-              entryId: entryId,
-              streamProtocolAttached: _streamProtocolAttached,
-              fetchLoopbackBase: handle.videoSource,
-            );
-      if (_disposed || gen != _opGen) return;
+      final uri = playbackUri(
+        entryId,
+        streamProtocolAttached: _streamProtocolAttached,
+        discPath: discPath,
+      );
       if (uri == null) {
-        _errorMessage = isPyxisOs
-            ? 'In-memory video playback (pyxis://) is unavailable on pyxisOS.'
-            : 'Video playback source is unavailable.';
+        _errorMessage = 'Videos can\'t be played with this version of libmpv.';
         notifyListeners();
         return;
       }

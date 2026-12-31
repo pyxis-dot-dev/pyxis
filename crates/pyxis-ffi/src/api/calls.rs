@@ -185,7 +185,6 @@ calls! { w =>
     // Media
     [Previews] get_thumbnail(w.id("pic.png"));
     [Reads] get_image(w.id("pic.png"));
-    [Reads] video_source();
     [Reads] video_problem(w.id("clip.mp4"));
     [Changes] save_video_thumb(w.id("clip.mp4"), PNG.into());
     [Previews] save_picture_thumb(w.id("pic.png"), PNG.into());

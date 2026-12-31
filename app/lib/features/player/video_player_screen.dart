@@ -1113,7 +1113,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                 Text(
                   '${_hasPlaylist ? '${_currentIndex + 1} / ${_videos.length} · ' : ''}'
                   '${formatSize(entry.size.toInt())}'
-                  '${video != null ? (video.usesInMemoryStream ? ' · In-memory stream' : ' · Local stream') : ''}',
+                  '${video != null ? ' · In-memory stream' : ''}',
                   style: TextStyle(fontSize: 11, color: p.muted),
                 ),
               ],
@@ -1457,10 +1457,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
             ('Resolution', '${video!.videoWidth} × ${video.videoHeight}'),
           ('File size', formatSize(_currentEntry.size.toInt())),
           if (video != null)
-            (
-              'Stream',
-              video.usesInMemoryStream ? 'In memory (pyxis://)' : 'Loopback',
-            ),
+            ('Stream', 'In memory (pyxis://)'),
         ],
       ),
     };

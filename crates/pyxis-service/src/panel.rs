@@ -717,7 +717,6 @@ impl AppService {
         // if a sync app has replaced the file.
         session.check_container_file()?;
         guard(&session.thumbs).clear();
-        self.stop_video_server();
 
         let vault_lock = session.take_lock().ok_or_else(|| {
             AppError::with(

@@ -1,182 +1,133 @@
-//! Desktop video thumbnails, made with the system `ffmpeg`.
+//! Previews of videos on a computer, made with the `ffmpeg` of the system.
 //!
-//! WebKitGTK often hands the page a black frame (even after waiting for a
-//! painted picture), so on Linux and Windows we do what file managers do:
-//! ask `ffmpeg` (found on `PATH`) for one small JPEG. Android still grabs
-//! a frame in the webview, where that path works.
+//! The decrypted video is never in a file, and no other program can get at it:
+//! `ffmpeg` reads it from a pipe, one piece after the other ([`feed`]), and
+//! gives small raw pictures back through another one. A pipe can't go back or
+//! jump ahead, so the preview comes from the first minute of a video, and is
+//! the picture with the most in it, so that it isn't a fade-in or a title.
 //!
-//! # No plaintext on disk
-//!
-//! The decrypted video is never written to a temp file. `ffmpeg` reads it
-//! over the existing authenticated loopback HTTP server (`loopback.rs`),
-//! which already supports HTTP Range requests. That is what makes MP4s
-//! with the `moov` atom at the end (not "faststart") work: `ffmpeg` can
-//! seek to the end to read the index, then jump to the frame it wants.
-//! Piping the bytes on stdin cannot seek backwards, so it is a poor fit
-//! for those files. The URL carries the same secret session token the
-//! page already uses; `ffmpeg` sends no `Origin` header, which the
-//! server already allows (the token is the real gate).
-//!
-//! The JPEG comes back on stdout. All-black frames are refused; we try a
-//! couple of later timestamps, then give up and leave the ▶ tile. The
-//! bytes are sealed through the same path as `save_video_thumb`.
+//! On Android the player makes the previews, and the app saves them.
 
 #![cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 
-use std::collections::HashMap;
-use std::io::{self, Read};
+pub mod feed;
+
+use image::RgbImage;
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-/// Longest edge of the JPEG we ask `ffmpeg` for (same as the page's cap).
+/// Longest side of the pictures that we ask `ffmpeg` for.
 pub const MAX_SIDE: u32 = 320;
-/// Cap on the raw JPEG frame read from `ffmpeg` stdout before fitting into
-/// `pyxis_core::thumbs::THUMB_MAX_IMAGE` (64 KiB - 1).
-pub const MAX_RAW_FRAME_BYTES: usize = 512 * 1024;
-/// `ffmpeg -q:v` (2–5 is typical for a 320 px JPEG; lower is better).
-pub const JPEG_Q: &str = "3";
-/// Give up and kill `ffmpeg` after this long.
+/// How many pictures of a video are looked at, with [`SECONDS_BETWEEN`].
+const MAX_FRAMES: usize = 12;
+const SECONDS_BETWEEN: f64 = 2.0;
+/// `ffmpeg` is killed after this long, and what it has found is used.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
-/// At most this many `ffmpeg`/`ffprobe` runs at once (the page already
-/// queues one by one; this is a backstop).
+/// At most this many videos at once (the app already queues them one by one).
 pub const MAX_CONCURRENT: usize = 1;
-/// First seek is ~10% of the duration, never past this many seconds.
-pub const MAX_SEEK_SEC: f64 = 30.0;
 /// A decoded "no picture yet" frame is typically solid 0. A dark scene
 /// almost always has some pixels brighter than this.
 pub const BLACK_MAX_CHANNEL: u8 = 8;
 /// If fewer than this fraction of pixels are brighter, the frame is unused.
 pub const BLACK_MIN_BRIGHT_FRACTION: f64 = 0.005;
 
-/// Why a grab failed. The command turns every one of these into a quiet
-/// `Ok(false)` (the ▶ tile) except when the vault is locked.
+/// Why there is no preview. The caller shows the play icon for all of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrabError {
     /// `ffmpeg` was not on `PATH`.
     Missing,
-    /// The process ran longer than the timeout and was killed.
-    Timeout,
-    /// Lock / Cancel was raised while we were running.
+    /// Lock, or a change of the password.
     Cancelled,
-    /// `ffmpeg` wrote more than `THUMB_MAX_IMAGE` (the sealed-thumb cap).
-    TooLarge,
-    /// The JPEG decoded but every attempt was (near-)all black.
+    /// Every picture was (near-)all black.
     Black,
-    /// `ffmpeg` failed, or the output was not a usable JPEG.
+    /// `ffmpeg` found no picture in time, or it can't read the video.
     Failed,
 }
 
-/// `ffmpeg` arguments to grab one JPEG from `url` at `seek_secs`.
-///
-/// `-ss` is *before* `-i` so `ffmpeg` can HTTP-Range to the right place
-/// instead of decoding from the start. Output is stdout (`image2pipe`);
-/// there is no output path. Protocols are locked down to http/tcp/pipe
-/// so a mistaken path cannot become a file read or write.
-pub fn grab_args(url: &str, seek_secs: f64) -> Vec<String> {
-    grab_args_with_format(url, seek_secs, None)
+/// Which pictures `ffmpeg` should look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// Only those that can be decoded without others. This is fast.
+    AtKeyFrames,
+    /// All. For short videos, which can have only one key frame, a black one.
+    AtAll,
 }
 
-/// Same as [`grab_args`], optionally pinning FFmpeg's input demuxer (`-f <fmt>`,
-/// e.g. `Some("avi")` for `.avi` entries so FFmpeg cannot auto-probe another demuxer).
-pub fn grab_args_with_format(
-    url: &str,
-    seek_secs: f64,
-    forced_format: Option<&str>,
-) -> Vec<String> {
-    let seek = if seek_secs.is_finite() && seek_secs > 0.0 {
-        format!("{seek_secs:.3}")
-    } else {
-        "0".to_string()
+/// The arguments of `ffmpeg`: a video from stdin, small raw pictures to stdout.
+/// `format` is that of the video if its name says so, so that `ffmpeg` doesn't
+/// take it for another one. It can open pipes only, no files and no network.
+fn ffmpeg_args(format: Option<&str>, look: Look) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"]
+        .map(String::from)
+        .into();
+    let mut add = |more: &[&str]| args.extend(more.iter().map(|arg| arg.to_string()));
+    add(&["-protocol_whitelist", "pipe", "-threads", "2"]);
+    let between = match look {
+        Look::AtKeyFrames => {
+            add(&["-skip_frame", "nokey", "-t", "60"]);
+            SECONDS_BETWEEN
+        }
+        Look::AtAll => {
+            add(&["-t", "10"]);
+            1.0
+        }
     };
-    // Cap both width and height at MAX_SIDE while preserving aspect ratio and
-    // keeping both dimensions even for the mjpeg encoder (so tall portrait
-    // videos do not exceed MAX_SIDE in height or blow past the thumbnail cap).
-    let vf = format!(
-        "scale={MAX_SIDE}:{MAX_SIDE}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    if let Some(format) = format {
+        add(&["-f", format]);
+    }
+    let filter = format!(
+        "select='isnan(prev_selected_t)+gte(t-prev_selected_t,{between})',\
+         scale={MAX_SIDE}:{MAX_SIDE}:force_original_aspect_ratio=decrease,setpts=N/25/TB"
     );
-    let mut args = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-nostdin".into(),
-        "-protocol_whitelist".into(),
-        "http,tcp,pipe".into(),
-        "-ss".into(),
-        seek,
-    ];
-    if let Some(fmt) = forced_format {
-        args.push("-f".into());
-        args.push(fmt.to_string());
-    }
-    args.extend([
-        "-i".into(),
-        url.to_string(),
-        "-an".into(),
-        "-frames:v".into(),
-        "1".into(),
-        "-vf".into(),
-        vf,
-        "-q:v".into(),
-        JPEG_Q.into(),
-        "-f".into(),
-        "image2pipe".into(),
-        "-c:v".into(),
-        "mjpeg".into(),
-        "-".into(),
+    // `setpts` and `-r` agree, so that no picture is doubled to fill a gap.
+    add(&[
+        "-i", "pipe:0", "-an", "-sn", "-dn", "-vf", &filter, "-r", "25",
+    ]);
+    add(&["-frames:v", &MAX_FRAMES.to_string()]);
+    add(&[
+        "-pix_fmt",
+        "rgb24",
+        "-c:v",
+        "ppm",
+        "-f",
+        "image2pipe",
+        "pipe:1",
     ]);
     args
 }
 
-/// `ffprobe` arguments to read the duration of the same URL.
-pub fn probe_args(url: &str) -> Vec<String> {
-    probe_args_with_format(url, None)
-}
-
-/// Same as [`probe_args`], optionally pinning FFprobe's input demuxer (`-f <fmt>`).
-pub fn probe_args_with_format(url: &str, forced_format: Option<&str>) -> Vec<String> {
-    let mut args = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-protocol_whitelist".into(),
-        "http,tcp,pipe".into(),
-    ];
-    if let Some(fmt) = forced_format {
-        args.push("-f".into());
-        args.push(fmt.to_string());
+/// The next picture from `ffmpeg`, or `None` at the end. PPM is a line with the
+/// format, one with the size and one with 255, and then the pixels.
+fn next_picture(from: &mut impl BufRead) -> io::Result<Option<RgbImage>> {
+    let bad = || io::Error::from(io::ErrorKind::InvalidData);
+    let mut head = Vec::new();
+    for _ in 0..3 {
+        from.by_ref().take(32).read_until(b'\n', &mut head)?;
     }
-    args.extend([
-        "-show_entries".into(),
-        "format=duration".into(),
-        "-of".into(),
-        "default=nokey=1:noprint_wrappers=1".into(),
-        url.to_string(),
-    ]);
-    args
-}
-
-/// Seek points: ~10% (capped), then 25% and 50% if those are later.
-/// `None` (probe failed) falls back to 3 s then the first frame.
-pub fn seek_times(duration: Option<f64>) -> Vec<f64> {
-    let Some(duration) = duration.filter(|d| *d > 0.0 && d.is_finite()) else {
-        return vec![3.0, 0.0];
+    if head.is_empty() {
+        return Ok(None);
+    }
+    let head = std::str::from_utf8(&head).map_err(|_| bad())?;
+    let mut words = head.split_ascii_whitespace();
+    let mut number = |before: &str| {
+        if !before.is_empty() && words.next() != Some(before) {
+            return None;
+        }
+        words.next()?.parse::<u32>().ok()
     };
-    if duration < 0.25 {
-        return vec![0.0];
+    let width = number("P6").ok_or_else(bad)?;
+    let height = number("").ok_or_else(bad)?;
+    let sizes = 1..=MAX_SIDE;
+    if !sizes.contains(&width) || !sizes.contains(&height) || number("") != Some(255) {
+        return Err(bad());
     }
-    let tenth = duration * 0.1;
-    let end = (duration - 0.05).max(0.0);
-    let first = tenth.min(MAX_SEEK_SEC).min(end);
-    let later = [duration * 0.25, duration * 0.5]
-        .into_iter()
-        .map(|t| t.min(end))
-        .filter(|t| *t > first + 0.05);
-    let mut out = vec![first];
-    out.extend(later);
-    out
+    let mut pixels = vec![0; (width * height * 3) as usize];
+    from.read_exact(&mut pixels)?;
+    Ok(RgbImage::from_raw(width, height, pixels))
 }
 
 /// True when `samples` (`channels` bytes/pixel, no padding) is a solid
@@ -199,65 +150,11 @@ pub fn is_nearly_black(samples: &[u8], channels: usize) -> bool {
     (bright as f64) / (pixels as f64) < BLACK_MIN_BRIGHT_FRACTION
 }
 
-/// Decode a JPEG and report whether it is (near-)all black. Invalid
-/// JPEGs are `Failed`, not `Black`.
-pub fn jpeg_is_nearly_black(bytes: &[u8]) -> Result<bool, GrabError> {
-    // ffmpeg was asked for at most MAX_SIDE pixels a side; refuse anything
-    // much bigger before allocating for it.
-    let mut reader = image::ImageReader::new(io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| GrabError::Failed)?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE * 2);
-    limits.max_image_height = Some(MAX_SIDE * 2);
-    limits.max_alloc = Some(16 * 1024 * 1024);
-    reader.limits(limits);
-    let img = reader.decode().map_err(|_| GrabError::Failed)?;
-    let rgb = img.to_rgb8();
-    Ok(is_nearly_black(rgb.as_raw(), 3))
-}
-
 /// Look up `ffmpeg` on `PATH` (and `ffmpeg.exe` on Windows). The result
 /// is cached for the process.
 pub fn find_ffmpeg() -> Option<PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND.get_or_init(|| find_on_path("ffmpeg")).clone()
-}
-
-/// Look up `ffprobe` next to `ffmpeg`, or on `PATH`. A found path is cached
-/// per `ffmpeg` path; a miss is not, so installing ffprobe while the app
-/// runs is picked up (a miss only costs a few file checks).
-pub fn find_ffprobe(ffmpeg: &Path) -> Option<PathBuf> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
-    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock()
-        && let Some(cached) = guard.get(ffmpeg)
-    {
-        return Some(cached.clone());
-    }
-    let resolved = resolve_ffprobe(ffmpeg)?;
-    if let Ok(mut guard) = map.lock() {
-        guard.insert(ffmpeg.to_path_buf(), resolved.clone());
-    }
-    Some(resolved)
-}
-
-fn resolve_ffprobe(ffmpeg: &Path) -> Option<PathBuf> {
-    if let Some(dir) = ffmpeg.parent() {
-        let sibling = dir.join(ffprobe_name());
-        if is_runnable(&sibling) {
-            return Some(sibling);
-        }
-    }
-    find_on_path("ffprobe")
-}
-
-fn ffprobe_name() -> &'static str {
-    if cfg!(windows) {
-        "ffprobe.exe"
-    } else {
-        "ffprobe"
-    }
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -291,7 +188,7 @@ fn is_runnable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// Log once (to stderr, no URL, no token) that `ffmpeg` is missing.
+/// Log once (to stderr, nothing about the video) that `ffmpeg` is missing.
 pub fn log_missing_once() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -343,220 +240,143 @@ fn stopped(cancel: &AtomicBool, closed: &AtomicBool) -> bool {
     cancel.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst)
 }
 
-/// Grab one non-black JPEG from the loopback URL, trying later timestamps
-/// if the first frame is unused. Takes a slot for the duration.
-pub fn grab_from_url(
+/// A JPEG of the picture with the most in it from the start of `video`.
+pub fn grab<R: Read + Seek + Send>(
     ffmpeg: &Path,
-    url: &str,
-    timeout: Duration,
-    cancel: &AtomicBool,
-    closed: &AtomicBool,
-) -> Result<Vec<u8>, GrabError> {
-    grab_from_url_with_format(ffmpeg, url, None, timeout, cancel, closed)
-}
-
-/// Grab one non-black JPEG from the loopback URL, optionally pinning FFmpeg's
-/// input demuxer (`forced_format`, e.g. `Some("avi")`).
-pub fn grab_from_url_with_format(
-    ffmpeg: &Path,
-    url: &str,
-    forced_format: Option<&str>,
+    mut video: R,
+    format: Option<&str>,
     timeout: Duration,
     cancel: &AtomicBool,
     closed: &AtomicBool,
 ) -> Result<Vec<u8>, GrabError> {
     let _permit = acquire_slot(cancel, closed)?;
-    if stopped(cancel, closed) {
-        return Err(GrabError::Cancelled);
-    }
-    let duration = probe_duration(ffmpeg, url, forced_format, timeout, cancel, closed);
-    let mut seeks = seek_times(duration);
-    let mut tried_zero = seeks.contains(&0.0);
-    let mut saw_black = false;
-    let mut saw_too_large = false;
-    let mut i = 0;
-    while i < seeks.len() {
-        let seek = seeks[i];
-        i += 1;
-        if stopped(cancel, closed) {
-            return Err(GrabError::Cancelled);
+    let deadline = Instant::now() + timeout;
+    let mut result = Err(GrabError::Failed);
+    for look in [Look::AtKeyFrames, Look::AtAll] {
+        let mut command = Command::new(ffmpeg);
+        command.args(ffmpeg_args(format, look));
+        let feed = feed::Feed::new(&mut video).map_err(|_| GrabError::Failed)?;
+        let pictures = pictures_from(command, feed, deadline, cancel, closed)?;
+        // A JPEG gets longer with every detail.
+        let best = pictures
+            .iter()
+            .filter(|picture| !is_nearly_black(picture.as_raw(), 3))
+            .filter_map(|picture| crate::media::small_jpeg(picture).ok())
+            .max_by_key(Vec::len);
+        match best {
+            Some(jpeg) => return Ok(jpeg),
+            None if !pictures.is_empty() => result = Err(GrabError::Black),
+            None => {}
         }
-        match run_capped(RunConfig {
-            program: ffmpeg,
-            args: &grab_args_with_format(url, seek, forced_format),
-            timeout,
-            max_stdout: MAX_RAW_FRAME_BYTES,
-            cancel,
-            closed,
-        }) {
-            Ok(bytes) => match jpeg_is_nearly_black(&bytes) {
-                Ok(true) => saw_black = true,
-                Ok(false) => match crate::media::fit_video_thumbnail(bytes) {
-                    Ok(fitted) => return Ok(fitted),
-                    Err(_) => saw_too_large = true,
-                },
-                Err(_) => {}
-            },
-            Err(GrabError::Cancelled) => return Err(GrabError::Cancelled),
-            Err(GrabError::Missing) => return Err(GrabError::Missing),
-            Err(GrabError::TooLarge) => saw_too_large = true,
-            Err(_) => {}
-        }
-        // If every non-zero seek failed to produce even a black frame (e.g. a
-        // stream with a broken seek index where `-ss` before `-i` overshoots),
-        // fall back once to frame 0 before giving up.
-        if i == seeks.len() && !tried_zero && !saw_black && !saw_too_large {
-            tried_zero = true;
-            seeks.push(0.0);
+        if Instant::now() >= deadline {
+            break;
         }
     }
-    Err(if saw_black {
-        GrabError::Black
-    } else if saw_too_large {
-        GrabError::TooLarge
-    } else {
-        GrabError::Failed
-    })
+    result
 }
 
-fn probe_duration(
-    ffmpeg: &Path,
-    url: &str,
-    forced_format: Option<&str>,
-    timeout: Duration,
+/// What `command` makes of `video`, up to [`MAX_FRAMES`]. After `deadline`,
+/// what there is by then.
+fn pictures_from(
+    mut command: Command,
+    mut video: impl Read + Send,
+    deadline: Instant,
     cancel: &AtomicBool,
     closed: &AtomicBool,
-) -> Option<f64> {
-    let probe = find_ffprobe(ffmpeg)?;
-    let bytes = run_capped(RunConfig {
-        program: &probe,
-        args: &probe_args_with_format(url, forced_format),
-        timeout: timeout.min(Duration::from_secs(10)),
-        max_stdout: 4096,
-        cancel,
-        closed,
-    })
-    .ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?.trim();
-    let value: f64 = text.parse().ok()?;
-    if value.is_finite() && value > 0.0 {
-        Some(value)
-    } else {
-        None
-    }
-}
-
-/// How to spawn a child and read a capped, timed stdout (used by tests
-/// with a fake program too).
-pub struct RunConfig<'a> {
-    pub program: &'a Path,
-    pub args: &'a [String],
-    pub timeout: Duration,
-    pub max_stdout: usize,
-    pub cancel: &'a AtomicBool,
-    pub closed: &'a AtomicBool,
-}
-
-/// Spawn `program` with `args`, collect stdout up to `max_stdout`, kill
-/// on timeout or cancel. Never logs the arguments (they may contain a
-/// loopback URL with the secret token).
-pub fn run_capped(cfg: RunConfig<'_>) -> Result<Vec<u8>, GrabError> {
-    if stopped(cfg.cancel, cfg.closed) {
-        return Err(GrabError::Cancelled);
-    }
-    let mut cmd = Command::new(cfg.program);
-    cmd.args(cfg.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+) -> Result<Vec<RgbImage>, GrabError> {
+    // What it says could have something about the video in it.
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        command.process_group(0);
     }
-    let mut child = match cmd.spawn() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(GrabError::Missing),
-        Err(_) => return Err(GrabError::Failed),
-        Ok(child) => child,
+    let (mut child, mut input) = spawn_with_input(command).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => GrabError::Missing,
+        _ => GrabError::Failed,
+    })?;
+    let Some(output) = child.stdout.take() else {
+        kill_child(&mut child);
+        return Err(GrabError::Failed);
     };
-    let stdout = child.stdout.take().ok_or(GrabError::Failed)?;
-    let stderr = child.stderr.take();
-    // Drain stderr so a chatty process cannot fill the pipe and stall.
-    // The bytes are discarded: ffmpeg may echo the input URL (and token).
-    std::thread::spawn(move || {
-        if let Some(mut err) = stderr {
-            let mut sink = Vec::new();
-            let _ = (&mut err).take(32 * 1024).read_to_end(&mut sink);
-        }
-    });
 
-    let cap = cfg.max_stdout;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 8192];
-        let mut src = stdout;
-        let result = loop {
-            match src.read(&mut tmp) {
-                Ok(0) => break Ok(buf),
-                Ok(n) => {
-                    if buf.len().saturating_add(n) > cap {
-                        break Err(GrabError::TooLarge);
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut piece = zeroize::Zeroizing::new(vec![0; 64 * 1024]);
+            // Ends with the video, or when nobody wants more of it. That is not
+            // a problem: the pictures say whether it was enough.
+            while let Ok(n @ 1..) = video.read(&mut piece) {
+                if input.write_all(&piece[..n]).is_err() {
+                    break;
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break Err(GrabError::Failed),
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        scope.spawn(move || {
+            let mut output = BufReader::new(output);
+            while let Ok(Some(picture)) = next_picture(&mut output) {
+                if tx.send(picture).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut pictures = Vec::new();
+        let result = loop {
+            if stopped(cancel, closed) {
+                break Err(GrabError::Cancelled);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || pictures.len() >= MAX_FRAMES {
+                break Ok(pictures);
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok(picture) => pictures.push(picture),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(pictures),
             }
         };
-        let _ = tx.send(result);
-    });
+        // Both threads end with it: their pipes have no other end any more.
+        kill_child(&mut child);
+        result
+    })
+}
 
-    let deadline = Instant::now() + cfg.timeout;
-    loop {
-        if stopped(cfg.cancel, cfg.closed) {
-            kill_child(&mut child);
-            return Err(GrabError::Cancelled);
+/// Starts `command` with something to write its input to.
+#[cfg(not(unix))]
+fn spawn_with_input(mut command: Command) -> io::Result<(Child, impl Write + Send)> {
+    let mut child = command.stdin(Stdio::piped()).spawn()?;
+    let input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    Ok((child, input))
+}
+
+/// Starts `command` with something to write its input to. This is a socket of
+/// the two, because writing to a pipe whose reader is gone would end the app
+/// with SIGPIPE.
+#[cfg(unix)]
+fn spawn_with_input(mut command: Command) -> io::Result<(Child, impl Write + Send)> {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    struct Input(UnixStream);
+
+    impl Write for Input {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(rustix::net::send(
+                &self.0,
+                bytes,
+                rustix::net::SendFlags::NOSIGNAL,
+            )?)
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            kill_child(&mut child);
-            return Err(GrabError::Timeout);
-        }
-        match rx.recv_timeout(left.min(Duration::from_millis(50))) {
-            Ok(Ok(buf)) => {
-                // Output is complete; the process must still exit before
-                // the same deadline (a stuck one is killed).
-                let ok = loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => break status.success(),
-                        Ok(None)
-                            if Instant::now() < deadline && !stopped(cfg.cancel, cfg.closed) =>
-                        {
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        _ => {
-                            kill_child(&mut child);
-                            break false;
-                        }
-                    }
-                };
-                if ok && !buf.is_empty() {
-                    return Ok(buf);
-                }
-                return Err(GrabError::Failed);
-            }
-            Ok(Err(e)) => {
-                kill_child(&mut child);
-                return Err(e);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                kill_child(&mut child);
-                return Err(GrabError::Failed);
-            }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
+
+    let (ours, theirs) = UnixStream::pair()?;
+    let child = command.stdin(OwnedFd::from(theirs)).spawn()?;
+    // `command` still holds the other end, and goes away here.
+    Ok((child, Input(ours)))
 }
 
 fn kill_child(child: &mut std::process::Child) {
@@ -578,187 +398,126 @@ fn kill_child(child: &mut std::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Session;
-    use crate::loopback::{Limits, LoopbackServer};
-    use pyxis_core::store;
-    use pyxis_core::thumbs::THUMB_MAX_IMAGE;
-    use pyxis_core::vault::Algorithm;
-    use std::fs;
     use std::io::Cursor;
-    use std::sync::Arc;
 
     fn none_flags() -> (AtomicBool, AtomicBool) {
         (AtomicBool::new(false), AtomicBool::new(false))
     }
 
     #[test]
-    fn grab_args_seek_before_input_and_write_to_stdout() {
-        let args = grab_args("http://127.0.0.1:9/v/token/video/ab", 1.25);
-        let ss = args.iter().position(|a| a == "-ss").expect("-ss");
-        let i = args.iter().position(|a| a == "-i").expect("-i");
-        assert!(ss < i, "fast HTTP seek wants -ss before -i: {args:?}");
-        assert_eq!(args[ss + 1], "1.250");
-        assert_eq!(args[i + 1], "http://127.0.0.1:9/v/token/video/ab");
-        assert_eq!(args.last().unwrap(), "-");
-        assert!(args.iter().any(|a| a == "image2pipe"));
-        assert!(args.iter().any(|a| a == "http,tcp,pipe"));
-        assert!(args.contains(&"-nostdin".to_string()));
-        assert!(args.contains(&"-an".to_string()));
-        assert!(args.contains(&"-frames:v".to_string()));
-        let vf = args.iter().position(|a| a == "-vf").expect("-vf");
-        assert_eq!(
-            args[vf + 1],
-            format!(
-                "scale={MAX_SIDE}:{MAX_SIDE}:force_original_aspect_ratio=decrease:force_divisible_by=2"
-            )
-        );
-        // No filesystem output path (the only "-" is stdout).
-        let paths = args
-            .iter()
-            .filter(|a| a.ends_with(".jpg") || a.ends_with(".jpeg") || a.starts_with('/'))
-            .count();
-        assert_eq!(paths, 0, "{args:?}");
-        let probe = probe_args("http://127.0.0.1:9/v/token/video/ab");
-        assert!(probe.contains(&"format=duration".to_string()));
-        assert_eq!(probe.last().unwrap(), "http://127.0.0.1:9/v/token/video/ab");
-
-        let avi_grab =
-            grab_args_with_format("http://127.0.0.1:9/v/token/video/ab", 1.0, Some("avi"));
-        let f_pos = avi_grab.iter().position(|a| a == "-f").expect("-f");
-        let i_pos = avi_grab.iter().position(|a| a == "-i").expect("-i");
-        assert!(
-            f_pos < i_pos && avi_grab[f_pos + 1] == "avi",
-            "{avi_grab:?}"
-        );
-        let avi_probe = probe_args_with_format("http://127.0.0.1:9/v/token/video/ab", Some("avi"));
-        let pf_pos = avi_probe.iter().position(|a| a == "-f").expect("-f");
-        assert_eq!(avi_probe[pf_pos + 1], "avi");
-    }
-
-    #[test]
-    fn seek_times_match_the_page_and_fall_back_without_duration() {
-        assert_eq!(seek_times(None), vec![3.0, 0.0]);
-        assert_eq!(seek_times(Some(0.0)), vec![3.0, 0.0]);
-        assert_eq!(seek_times(Some(0.1)), vec![0.0]);
-        assert_eq!(seek_times(Some(10.0)), vec![1.0, 2.5, 5.0]);
-        assert_eq!(seek_times(Some(400.0)), vec![30.0, 100.0, 200.0]);
-        let mid = seek_times(Some(0.5));
-        assert!(mid[0] > 0.0 && mid[0] < 0.5);
-        for t in &mid[1..] {
-            assert!(*t > mid[0] && *t < 0.5);
+    fn ffmpeg_can_open_nothing_but_pipes() {
+        for look in [Look::AtKeyFrames, Look::AtAll] {
+            for format in [None, Some("avi")] {
+                let args = ffmpeg_args(format, look);
+                let after = |name: &str| {
+                    let at = args.iter().position(|arg| arg == name)?;
+                    Some((at, args[at + 1].as_str()))
+                };
+                let input = after("-i").unwrap();
+                assert_eq!(input.1, "pipe:0");
+                assert_eq!(args.last().unwrap(), "pipe:1");
+                assert_eq!(after("-protocol_whitelist").unwrap().1, "pipe");
+                assert!(after("-protocol_whitelist").unwrap().0 < input.0);
+                assert!(args.contains(&"-nostdin".into()));
+                let first = after("-f").unwrap();
+                match format {
+                    Some(format) => assert!(first.1 == format && first.0 < input.0),
+                    None => assert!(first.0 > input.0),
+                }
+            }
         }
     }
 
-    fn solid_jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
-        let img = image::RgbImage::from_pixel(48, 48, image::Rgb([r, g, b]));
-        let mut buf = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut buf, image::ImageFormat::Jpeg)
-            .unwrap();
-        buf.into_inner()
-    }
-
     #[test]
-    fn an_oversized_frame_is_not_decoded() {
-        let img = image::RgbImage::from_pixel(MAX_SIDE * 2 + 1, 8, image::Rgb([0, 0, 0]));
-        let mut buf = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut buf, image::ImageFormat::Jpeg)
-            .unwrap();
-        assert_eq!(
-            jpeg_is_nearly_black(&buf.into_inner()),
-            Err(GrabError::Failed)
-        );
-    }
-
-    #[test]
-    fn jpeg_black_detection_keeps_a_coloured_frame() {
-        assert!(jpeg_is_nearly_black(&solid_jpeg(0, 0, 0)).unwrap());
-        assert!(jpeg_is_nearly_black(&solid_jpeg(8, 8, 8)).unwrap());
-        assert!(!jpeg_is_nearly_black(&solid_jpeg(200, 10, 10)).unwrap());
-        assert!(!jpeg_is_nearly_black(&solid_jpeg(16, 16, 16)).unwrap());
-        assert_eq!(jpeg_is_nearly_black(b"not a jpeg"), Err(GrabError::Failed));
-        // Raw samples: one bright pixel in a small frame is a picture.
+    fn black_frames_are_found() {
+        // One bright pixel in a small frame is a picture.
         let mut tiny = vec![0u8; 16 * 3];
         tiny[0] = 9;
         assert!(!is_nearly_black(&tiny, 3));
-        assert!(is_nearly_black(&[0, 0, 0, 0, 0, 0], 3));
+        assert!(is_nearly_black(&[0; 6], 3));
+        assert!(is_nearly_black(&[8; 300], 3));
+        assert!(!is_nearly_black(&[16; 300], 3));
+        assert!(is_nearly_black(&[], 3));
     }
 
     #[test]
-    fn missing_program_is_a_quiet_fallback() {
+    fn pictures_are_read_and_wrong_ones_refused() {
+        let mut from = Cursor::new(b"P6\n2 1\n255\nabcdefP6\n1 1\n255\nxyz".to_vec());
+        let first = next_picture(&mut from).unwrap().unwrap();
+        assert_eq!(
+            (first.dimensions(), first.as_raw().as_slice()),
+            ((2, 1), &b"abcdef"[..])
+        );
+        assert_eq!(next_picture(&mut from).unwrap().unwrap().as_raw(), b"xyz");
+        assert!(next_picture(&mut from).unwrap().is_none());
+
+        for bad in [
+            &b"P6\n2 1\n255\nabc"[..],
+            b"P5\n2 1\n255\nabcdef",
+            b"P6\n321 1\n255\n",
+            b"P6\n1 0\n255\n",
+            b"P6\n4294967295 4294967295\n255\n",
+            b"P6\n1 1\n65535\nabcdef",
+            b"P6",
+            &[0xFF; 100],
+        ] {
+            assert!(next_picture(&mut Cursor::new(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    fn pictures(program: &str, args: &[&str], timeout: Duration) -> Result<usize, GrabError> {
         let (cancel, closed) = none_flags();
-        let err = run_capped(RunConfig {
-            program: Path::new("pyxis-definitely-no-such-ffmpeg"),
-            args: &["-version".into()],
-            timeout: Duration::from_secs(1),
-            max_stdout: 1024,
-            cancel: &cancel,
-            closed: &closed,
-        });
-        assert_eq!(err, Err(GrabError::Missing));
+        let mut command = Command::new(program);
+        command.args(args);
+        let deadline = Instant::now() + timeout;
+        pictures_from(command, io::repeat(7), deadline, &cancel, &closed).map(|p| p.len())
+    }
+
+    #[test]
+    fn a_missing_program_is_noticed() {
+        assert_eq!(
+            pictures(
+                "pyxis-definitely-no-such-ffmpeg",
+                &[],
+                Duration::from_secs(1)
+            ),
+            Err(GrabError::Missing)
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn timeout_kills_a_hung_process() {
-        let (cancel, closed) = none_flags();
+    fn a_program_that_hangs_ends_too_early_or_talks_nonsense_is_no_problem() {
         let started = Instant::now();
-        let err = run_capped(RunConfig {
-            program: Path::new("sleep"),
-            args: &["10".into()],
-            timeout: Duration::from_millis(200),
-            max_stdout: 1024,
-            cancel: &cancel,
-            closed: &closed,
-        });
-        assert_eq!(err, Err(GrabError::Timeout));
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "process was not killed promptly: {:?}",
-            started.elapsed()
+        // It never reads its input, and gives nothing.
+        assert_eq!(
+            pictures("sleep", &["10"], Duration::from_millis(200)),
+            Ok(0)
         );
+        // Its input has no reader any more.
+        assert_eq!(pictures("true", &[], Duration::from_secs(5)), Ok(0));
+        // It writes without end.
+        assert_eq!(pictures("yes", &[], Duration::from_secs(5)), Ok(0));
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[cfg(unix)]
     #[test]
     fn cancel_stops_a_running_process() {
-        let cancel = AtomicBool::new(false);
-        let closed = AtomicBool::new(false);
+        let (cancel, closed) = none_flags();
         let started = Instant::now();
-        // Flip Cancel shortly after spawn so we exercise the wait loop.
-        std::thread::scope(|s| {
-            s.spawn(|| {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
                 std::thread::sleep(Duration::from_millis(50));
-                cancel.store(true, Ordering::SeqCst);
+                closed.store(true, Ordering::SeqCst);
             });
-            let err = run_capped(RunConfig {
-                program: Path::new("sleep"),
-                args: &["10".into()],
-                timeout: Duration::from_secs(5),
-                max_stdout: 1024,
-                cancel: &cancel,
-                closed: &closed,
-            });
-            assert_eq!(err, Err(GrabError::Cancelled));
+            let mut command = Command::new("sleep");
+            command.arg("10");
+            let deadline = started + Duration::from_secs(8);
+            let result = pictures_from(command, io::repeat(7), deadline, &cancel, &closed);
+            assert_eq!(result.err(), Some(GrabError::Cancelled));
         });
         assert!(started.elapsed() < Duration::from_secs(3));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn too_much_stdout_is_refused() {
-        let (cancel, closed) = none_flags();
-        // `yes` writes forever; the cap should trip first.
-        let err = run_capped(RunConfig {
-            program: Path::new("yes"),
-            args: &[],
-            timeout: Duration::from_secs(2),
-            max_stdout: 64,
-            cancel: &cancel,
-            closed: &closed,
-        });
-        assert_eq!(err, Err(GrabError::TooLarge));
     }
 
     #[test]
@@ -792,206 +551,68 @@ mod tests {
         });
     }
 
-    fn session(dir: &Path) -> Arc<Session> {
-        let (_header, key, lock, container) = pyxis_core::container::Container::create_for_tests(
-            dir,
-            b"testpass1",
-            Algorithm::DEFAULT,
-            4096,
-            4096,
-        )
-        .unwrap();
-        Arc::new(Session::new(dir.to_path_buf(), key, lock, container))
-    }
-
-    fn add(session: &Session, name: &str, data: &[u8]) -> String {
-        let id = session
-            .container_add_from_reader(name, data.len() as u64, &mut Cursor::new(data.to_vec()))
-            .unwrap();
-        store::to_hex(&id)
-    }
-
-    fn quick() -> Limits {
-        Limits {
-            read_timeout: Duration::from_secs(5),
-            head_deadline: Duration::from_secs(10),
-            write_timeout: Duration::from_secs(20),
-        }
-    }
-
-    fn make_test_video_sized(ffmpeg: &Path, out: &Path, size: &str, extra: &[&str]) {
-        let mut cmd = Command::new(ffmpeg);
-        cmd.arg("-y")
-            .args([
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("testsrc=duration=5:size={size}:rate=15"),
-                "-an",
-            ])
-            .args(extra)
-            .arg(out);
-        let status = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .status()
-            .expect("spawn ffmpeg to make a fixture");
-        assert!(
-            status.success(),
-            "ffmpeg failed to make {}: {status}",
-            out.display()
-        );
-    }
-
-    fn make_test_video(ffmpeg: &Path, out: &Path, extra: &[&str]) {
-        make_test_video_sized(ffmpeg, out, "320x240", extra);
-    }
-
-    /// Walk ISO-BMFF boxes and report whether `moov` starts after `mdat`.
-    fn moov_after_mdat(mp4: &[u8]) -> bool {
-        let mut off = 0usize;
-        let mut moov = None;
-        let mut mdat = None;
-        while off + 8 <= mp4.len() {
-            let mut size = u32::from_be_bytes(mp4[off..off + 4].try_into().unwrap()) as usize;
-            let typ = &mp4[off + 4..off + 8];
-            if typ == b"moov" {
-                moov = Some(off);
-            }
-            if typ == b"mdat" {
-                mdat = Some(off);
-            }
-            if size == 1 && off + 16 <= mp4.len() {
-                size = u64::from_be_bytes(mp4[off + 8..off + 16].try_into().unwrap()) as usize;
-            }
-            if size < 8 {
-                break;
-            }
-            off = off.saturating_add(size);
-        }
-        matches!((mdat, moov), (Some(d), Some(v)) if v > d)
-    }
-
-    /// Real `ffmpeg` over the loopback server: H.264 MP4 with `moov` at
-    /// the end, H.264 with faststart, and VP8 WebM. Each JPEG must be a
-    /// non-black picture. Run with `--ignored` (needs `ffmpeg` on PATH).
+    /// Real videos in the containers that people have, in particular an MP4
+    /// with its index at the end, and one that starts black.
     #[test]
-    #[ignore = "needs system ffmpeg; run explicitly to verify real JPEGs"]
-    fn ffmpeg_grabs_a_non_black_jpeg_from_real_videos() {
-        let ffmpeg = find_ffmpeg().expect("ffmpeg must be on PATH for this test");
+    fn real_videos_get_a_preview() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        };
         let tmp = tempfile::tempdir().unwrap();
-
-        let not_faststart = tmp.path().join("moov-at-end.mp4");
-        make_test_video(
-            &ffmpeg,
-            &not_faststart,
-            &[
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-            ],
-        );
-        let faststart = tmp.path().join("faststart.mp4");
-        make_test_video(
-            &ffmpeg,
-            &faststart,
-            &[
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-preset",
-                "veryfast",
-                "-movflags",
-                "+faststart",
-            ],
-        );
-        let webm = tmp.path().join("clip.webm");
-        make_test_video(
-            &ffmpeg,
-            &webm,
-            &["-c:v", "libvpx", "-b:v", "200k", "-deadline", "realtime"],
-        );
-        let portrait = tmp.path().join("portrait.mp4");
-        make_test_video_sized(
-            &ffmpeg,
-            &portrait,
-            "360x840",
-            &[
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-preset",
-                "veryfast",
-                "-movflags",
-                "+faststart",
-            ],
-        );
-
-        let moov_end_bytes = fs::read(&not_faststart).unwrap();
-        assert!(
-            moov_after_mdat(&moov_end_bytes),
-            "fixture moov-at-end.mp4 should have moov after mdat"
-        );
-        let fast_bytes = fs::read(&faststart).unwrap();
-        assert!(
-            !moov_after_mdat(&fast_bytes),
-            "fixture faststart.mp4 should have moov before mdat"
-        );
-
-        let vault_dir = tmp.path().join("vault");
-        fs::create_dir(&vault_dir).unwrap();
-        let s = session(&vault_dir);
-        let webm_bytes = fs::read(&webm).unwrap();
-        let portrait_bytes = fs::read(&portrait).unwrap();
-        let cases = [
-            ("moov-end.mp4", moov_end_bytes.as_slice()),
-            ("faststart.mp4", fast_bytes.as_slice()),
-            ("clip.webm", webm_bytes.as_slice()),
-            ("portrait.mp4", portrait_bytes.as_slice()),
+        let x264: &[&str] = &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
         ];
-
-        let server = LoopbackServer::start(Arc::downgrade(&s), quick()).unwrap();
-        let (cancel, closed) = none_flags();
-        for (name, data) in cases {
-            let id = add(&s, name, data);
-            let url = format!("{}video/{id}", server.base_url());
-            let jpeg = grab_from_url(&ffmpeg, &url, Duration::from_secs(20), &cancel, &closed)
-                .unwrap_or_else(|e| panic!("{name}: grab failed: {e:?}"));
-            assert!(
-                jpeg.starts_with(&[0xFF, 0xD8, 0xFF]),
-                "{name}: not a JPEG ({} bytes)",
-                jpeg.len()
-            );
-            assert!(
-                jpeg.len() <= THUMB_MAX_IMAGE,
-                "{name}: jpeg {} exceeds thumb cap",
-                jpeg.len()
-            );
-            assert!(
-                !jpeg_is_nearly_black(&jpeg).unwrap(),
-                "{name}: grabbed JPEG was (near-)all black ({} bytes)",
-                jpeg.len()
-            );
-            let img = image::load_from_memory(&jpeg).unwrap();
-            assert!(
-                img.width() >= 2 && img.height() >= 2,
-                "{name}: tiny frame {}x{}",
-                img.width(),
-                img.height()
-            );
-            assert!(
-                img.width() <= MAX_SIDE && img.height() <= MAX_SIDE,
-                "{name}: frame {}x{} exceeds {MAX_SIDE}x{MAX_SIDE}",
-                img.width(),
-                img.height()
-            );
-            eprintln!(
-                "pyxis-test: {name} -> {}x{} JPEG, {} bytes, not black",
-                img.width(),
-                img.height(),
-                jpeg.len()
-            );
-        }
+        let fast: &[&str] = &["-movflags", "+faststart"];
+        let fade: &[&str] = &["-vf", "fade=in:0:30"];
+        let cases: [(&str, &str, Vec<&str>, Option<&str>); 7] = [
+            ("end.mp4", "320x240", x264.to_vec(), None),
+            ("start.mov", "320x240", [x264, fast].concat(), None),
+            ("portrait.mkv", "360x840", x264.to_vec(), None),
+            // The only key frame is black.
+            ("fade.mp4", "320x240", [x264, fade].concat(), None),
+            ("old.avi", "320x240", vec!["-c:v", "mpeg4"], Some("avi")),
+            (
+                "dvd.vob",
+                "720x576",
+                vec!["-c:v", "mpeg2video", "-f", "vob"],
+                Some("mpeg"),
+            ),
+            (
+                "camera.mts",
+                "320x240",
+                [x264, &["-f", "mpegts"]].concat(),
+                Some("mpegts"),
+            ),
+        ];
+        std::thread::scope(|scope| {
+            for (name, size, args, format) in &cases {
+                let (ffmpeg, path) = (&ffmpeg, tmp.path().join(name));
+                scope.spawn(move || {
+                    let made = Command::new(ffmpeg)
+                        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+                        .arg(format!("testsrc=duration=4:size={size}:rate=15"))
+                        .args(args)
+                        .arg(&path)
+                        .stdin(Stdio::null())
+                        .status()
+                        .unwrap();
+                    assert!(made.success(), "couldn't make {name}");
+                    let video = std::fs::File::open(&path).unwrap();
+                    let (cancel, closed) = none_flags();
+                    let jpeg = grab(ffmpeg, video, *format, DEFAULT_TIMEOUT, &cancel, &closed)
+                        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                    assert!(jpeg.len() <= pyxis_core::thumbs::THUMB_MAX_IMAGE);
+                    let picture = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+                    assert!(!is_nearly_black(picture.as_raw(), 3), "{name}");
+                    assert_eq!(picture.width().max(picture.height()), MAX_SIDE, "{name}");
+                });
+            }
+        });
     }
 }

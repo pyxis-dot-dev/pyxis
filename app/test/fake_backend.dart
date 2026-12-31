@@ -1005,7 +1005,6 @@ class FakePyxisBackend implements PyxisBackend {
       MediaBytes(bytes: Uint8List(0), mime: 'image/png');
 
   @override
-  Future<String?> videoSource() async => null;
 
   @override
   Future<String?> videoProblem(String id) async => null;
