@@ -12,8 +12,8 @@ use crate::synced::SyncStatus;
 use crate::{AppService, Session, guard};
 use hmac::{Hmac, Mac};
 use pyxis_core::container::{
-    self, CheckReport, CompactionPlan, Container, ContainerError, EntryKind, GrowthPlan,
-    PartialEntry, SalvageReport, StreamId, SuperblockHealth, next_capacity_pages,
+    self, CheckReport, CompactionPlan, Container, ContainerError, EntryDates, EntryKind,
+    GrowthPlan, PartialEntry, SalvageReport, StreamId, SuperblockHealth, next_capacity_pages,
     reserved_file_len,
 };
 use pyxis_core::store;
@@ -479,12 +479,22 @@ impl Session {
         size: u64,
         reader: &mut R,
     ) -> Result<EntryId, AppError> {
+        self.container_add_with_dates(name, size, EntryDates::default(), reader)
+    }
+
+    pub fn container_add_with_dates<R: Read>(
+        &self,
+        name: &str,
+        size: u64,
+        dates: EntryDates,
+        reader: &mut R,
+    ) -> Result<EntryId, AppError> {
         self.require_mutable()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(AppError::locked());
         }
         let id = self.with_held_lock(|lock| {
-            self.with_container_mut_res(|c| c.add_from_reader(lock, name, size, reader))
+            self.with_container_mut_res(|c| c.add_with_dates(lock, name, size, dates, reader))
         })?;
         self.was_added(id);
         Ok(id)
@@ -1608,6 +1618,7 @@ mod tests {
             size_known: false,
             opened: None,
             origin: Some("pyxis-link:mp4:s:https://example.invalid/x".into()),
+            modified: None,
         }];
         let imported = importer::import_into_session(&session, &items, After::Keep, &mut Boom);
         assert_eq!(imported.added, 0);

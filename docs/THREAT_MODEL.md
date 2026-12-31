@@ -585,6 +585,11 @@ it can, but cannot guarantee it:
   understand is refused, not called clean. It works strictly in RAM (losslessly for upright JPEG, PNG,
   and WebP; orientation-preserving decode/re-encode for EXIF-rotated JPEGs so pixels stay upright)
   and commits atomically in place via `Container::replace_content`.
+* **Dates of files (`crates/pyxis-service/src/taken.rs`)**: on import, Pyxis notes when a file was last
+  changed, and for a photo or video when it was taken. Our own bounded parser (safe Rust, Vault Law 14)
+  reads that date and its offset from UTC, and nothing else, such as the place. Dates are only in the
+  encrypted index, like names. Whoever can open the vault sees them, also those of a photo whose
+  metadata was removed later: that removes what is in the photo, not when it was taken from the index.
 * **Encrypted duplicate finder (`crates/pyxis-service/src/contain.rs`)**: pre-filters entries by
   byte length (skipping unique sizes and 0-byte entries) and hashes candidate payloads page-by-page
   in O(1) RAM using `HMAC-SHA256` keyed with a fresh random 32-byte per-scan key (`Zeroizing`,

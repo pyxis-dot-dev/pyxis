@@ -66,6 +66,9 @@ pub struct DocChild {
     pub size: u64,
     #[serde(default)]
     pub flags: u32,
+    /// When it was last changed: milliseconds since 1970, 0 if unknown.
+    #[serde(default)]
+    pub modified: i64,
 }
 
 /// Lists one folder of the picked tree.
@@ -194,6 +197,7 @@ pub fn plan_tree_import(
                 size_known: true,
                 opened: None,
                 origin: Some(child.uri),
+                modified: (child.modified != 0).then(|| child.modified.div_euclid(1000)),
             });
         }
     }
@@ -238,6 +242,7 @@ mod tests {
             mime: "image/jpeg".into(),
             size: 10,
             flags: 0,
+            modified: 1_700_000_000_999,
         }
     }
 
@@ -279,6 +284,7 @@ mod tests {
         for item in &p.items {
             assert!(item.opened.is_none());
             assert!(item.origin.as_deref().unwrap().starts_with("content://"));
+            assert_eq!(item.modified, Some(1_700_000_000));
         }
         // The top level too.
         let mut fake = Fake::default().dir("root", vec![file("1", "a.jpg")]);

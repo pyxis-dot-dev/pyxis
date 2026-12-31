@@ -42,14 +42,15 @@
 use crate::Session;
 use crate::errors::AppError;
 use crate::import::ImportItem;
-use pyxis_core::container::{BatchAddSource, BatchAddStatus};
+use crate::taken::when_taken;
+use pyxis_core::container::{BatchAddSource, BatchAddStatus, EntryDates};
 use pyxis_core::problem::Problem;
 use pyxis_core::vault::EntryId;
 use pyxis_core::wipe::{self, FileStamp, HashingReader, HashingWriter, WipeOptions, WipeOutcome};
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// What happens to the originals after an import.
@@ -246,6 +247,8 @@ struct KeepBatchSource<'a, 'h> {
     chunk: &'a [ChunkItem<'a>],
     total: u64,
     hooks: &'h mut dyn Hooks,
+    /// The file that was opened for its dates, and is read next.
+    opened: Option<(usize, Result<File, String>)>,
 }
 
 impl BatchAddSource for KeepBatchSource<'_, '_> {
@@ -265,9 +268,23 @@ impl BatchAddSource for KeepBatchSource<'_, '_> {
         self.hooks.stopped()
     }
 
+    fn dates(&mut self, i: usize) -> EntryDates {
+        let item = self.chunk[i].item;
+        let mut dates = EntryDates::default();
+        let opened = open_import_file(item, self.hooks).and_then(|mut file| {
+            dates = dates_of(item, &mut file)?;
+            Ok(file)
+        });
+        self.opened = Some((i, opened));
+        dates
+    }
+
     fn open_reader(&mut self, i: usize) -> Result<Box<dyn Read + '_>, String> {
         let entry = &self.chunk[i];
-        let file = open_import_file(entry.item, self.hooks)?;
+        let file = match self.opened.take() {
+            Some((at, opened)) if at == i => opened?,
+            _ => open_import_file(entry.item, self.hooks)?,
+        };
         Ok(self.hooks.wrap(
             Box::new(file),
             &entry.labels.encrypting,
@@ -290,6 +307,7 @@ fn flush_keep_chunk(
         chunk,
         total,
         hooks,
+        opened: None,
     };
     let outcome = match session.container_add_batch(&mut source) {
         Ok(outcome) => outcome,
@@ -463,6 +481,22 @@ fn open_import_file(item: &ImportItem, hooks: &mut dyn Hooks) -> Result<File, St
     }
 }
 
+/// What the file says about its age. It is read from its start afterwards.
+/// What comes through a pipe (an app that gets it from a server) can be read
+/// only once, so nothing is looked up in it.
+fn dates_of(item: &ImportItem, file: &mut File) -> Result<EntryDates, String> {
+    let meta = file.metadata().ok().filter(|meta| meta.is_file());
+    let is_file = meta.is_some();
+    let on_disk = meta.and_then(|meta| meta.modified().ok());
+    let mut dates = on_disk.map(EntryDates::changed_at).unwrap_or_default();
+    dates.modified = item.modified.or(dates.modified);
+    if is_file {
+        dates.taken = when_taken(file);
+        file.rewind().map_err(|e| format!("{}: {e}", item.name))?;
+    }
+    Ok(dates)
+}
+
 /// A verified import: the original's stamp and the SHA-256 of what was
 /// encrypted (both re-checked by the wipe).
 type Checked = (FileStamp, [u8; 32]);
@@ -509,7 +543,7 @@ fn import_one(
             format!("{name}: its original can't be deleted on this device; not imported").into(),
         );
     }
-    let file = open_import_file(item, hooks)?;
+    let mut file = open_import_file(item, hooks)?;
     // Step 1: the stamp from the OPEN handle, i.e. of the very file we read.
     let stamp = if verify {
         Some(FileStamp::of(
@@ -518,6 +552,8 @@ fn import_one(
     } else {
         None
     };
+
+    let dates = dates_of(item, &mut file)?;
 
     // Step 2: everything that goes into the entry passes the hasher first
     // (only when wiping: no need to spend the time otherwise). The file is
@@ -536,7 +572,7 @@ fn import_one(
             total,
         );
         session
-            .container_add_from_reader(name, item.size, &mut reader)
+            .container_add_with_dates(name, item.size, dates, &mut reader)
             .map_err(|e| {
                 let needs_growth = e.growth.is_some();
                 Failed {

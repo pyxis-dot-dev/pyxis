@@ -807,6 +807,7 @@ impl FilePickerProvider for Host {
                     } else {
                         0
                     },
+                    modified: 0,
                 }
             })
             .collect())

@@ -18,6 +18,7 @@ use crate::avi::{
 use crate::disc::member_path;
 use crate::pdf::{MAX_RENDER_DIM, MAX_RENDER_PIXELS, MIN_RENDER_DIM, compute_render_size};
 use crate::playlist::{PEEK_BYTES, starts_with_text};
+use crate::taken::{tests::camera_like, when_taken};
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use pyxis_core::ops::FOLDER_MARKER;
@@ -28,7 +29,7 @@ use pyxis_disc::{
     MemberReader, SECTOR_SIZE, dvd_video, inspect, open_title,
 };
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
 /// `default` cases, or `PYXIS_LAWS_CASES` when set.
 fn config(default: u32) -> Config {
@@ -385,6 +386,15 @@ proptest! {
 
 proptest! {
     #![proptest_config(config(64))]
+
+    /// The notes of a camera in a file from anywhere: whatever they claim,
+    /// looking for a date ends, and only finds one that exists.
+    #[test]
+    fn law14_camera_notes_never_panic(file in camera_like()) {
+        if let Some(taken) = when_taken(&mut Cursor::new(&file)) {
+            prop_assert!(taken.offset_minutes.is_none_or(|m| m.abs() <= 19 * 60));
+        }
+    }
 
     /// Damaged or hostile PDFs (including active content such as
     /// `/OpenAction` JavaScript) never crash the thumbnailer: it answers a

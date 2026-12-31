@@ -55,6 +55,7 @@ pub mod share;
 pub mod strength;
 pub mod synced;
 pub mod tagcmds;
+pub mod taken;
 pub mod text;
 pub mod tree;
 pub mod vault_list;
@@ -2152,6 +2153,7 @@ impl AppService {
                 size_known,
                 opened: Some(import::OpenedFile::new(file)),
                 origin: Some(uri),
+                modified: None,
             });
         }
         self.emit_progress_items("Opening picked files…".into(), total, total);
@@ -2505,6 +2507,7 @@ fn desktop_plan_picked_paths(picked: Vec<PathBuf>, prefix: &str) -> import::Impo
                     size_known: meta.is_some(),
                     opened: None,
                     origin: None,
+                    modified: None,
                 });
             }
             None => plan

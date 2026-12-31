@@ -181,7 +181,8 @@ Click a file to open it. The [shortcuts](#6-keyboard-shortcuts-and-gestures) for
   right-click the file. For JPEG, PNG, and WebP. Pyxis keeps the picture and its color profile and removes
   everything else: the GPS position, camera and software names, comments, embedded previews, and what some
   phones put after the picture (the video of a motion photo, the brightness data for HDR screens, so such a
-  photo then looks as it does on a normal screen). The photo is changed in place and keeps its tags. If
+  photo then looks as it does on a normal screen). The photo is changed in place and keeps its tags. The vault
+  still remembers the day it was taken, encrypted like the names; the photo itself no longer says it. If
   Pyxis doesn't understand a file, it says so and leaves it as it is.
 
 ### Videos

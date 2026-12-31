@@ -400,6 +400,7 @@ fn opened_item(s: &Setup, name: &str, data: &[u8]) -> ImportItem {
         size_known: true,
         opened: Some(crate::import::OpenedFile::new(file)),
         origin: None,
+        modified: None,
     }
 }
 
@@ -477,6 +478,7 @@ fn origin_items(s: &Setup, hooks: &mut Fake) -> Vec<ImportItem> {
             name,
             opened: None,
             origin: Some(uri),
+            modified: None,
         });
     }
     items
@@ -863,4 +865,70 @@ fn keep_batch_imports_multiple_files_handles_mid_batch_error_and_cancel() {
         vault_contents(&s2),
         [("Trip/a.txt".into(), b"aaa".to_vec())]
     );
+}
+
+// ---- Dates -------------------------------------------------------------------
+
+#[test]
+fn files_keep_their_dates_and_every_byte() {
+    use crate::taken::tests::{exif, jpeg_with};
+    use pyxis_core::container::Taken;
+    let photo = jpeg_with(&exif(true, "2026:07:01 12:34:56", Some("+02:00")));
+    let want = EntryDates {
+        modified: Some(1_700_000_000),
+        taken: Some(Taken {
+            local: 1_782_909_296,
+            offset_minutes: Some(120),
+        }),
+    };
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    // One by one, in a batch, and with the check before a wipe.
+    for (names, after) in [
+        (vec!["a.jpg"], After::Keep),
+        (vec!["a.jpg", "b.jpg"], After::Keep),
+        (vec!["a.jpg", "b.jpg"], After::Wipe),
+    ] {
+        let files: Vec<_> = names.iter().map(|name| (*name, &photo[..])).collect();
+        let s = setup(&files);
+        for name in &names {
+            let file = File::options().write(true).open(s.src.join(name)).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        let imported = import_into_session(&s.session, &plan(&s), after, &mut Fake::default());
+        assert_eq!(imported.added, names.len(), "{:?}", imported.errors);
+        for entry in s.session.container_list().unwrap() {
+            assert_eq!(entry.dates, want);
+        }
+        assert!(vault_contents(&s).iter().all(|(_, data)| *data == photo));
+    }
+
+    // The app that holds a picked file knows better than the open file.
+    let s = setup(&[("a.jpg", &photo)]);
+    let mut items = plan(&s);
+    items[0].modified = Some(5);
+    import_into_session(&s.session, &items, After::Keep, &mut Fake::default());
+    let entry = &s.session.container_list().unwrap()[0];
+    assert_eq!(
+        (entry.dates.modified, entry.dates.taken),
+        (Some(5), want.taken)
+    );
+}
+
+/// What an app on Android gets from a server comes through a pipe.
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_imported_without_dates() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"from a server").unwrap();
+    drop(writer);
+    let s = setup(&[]);
+    let mut item = opened_item(&s, "a.jpg", b"from a server");
+    let file = File::from(std::os::fd::OwnedFd::from(reader));
+    item.opened = Some(crate::import::OpenedFile::new(file));
+    let imported = import_into_session(&s.session, &[item], After::Keep, &mut Fake::default());
+    assert_eq!(imported.added, 1, "{:?}", imported.errors);
+    let entry = &s.session.container_list().unwrap()[0];
+    assert_eq!(entry.dates, EntryDates::default());
+    assert!(entry.saved_at.is_some());
+    assert_eq!(vault_contents(&s)[0].1, b"from a server");
 }

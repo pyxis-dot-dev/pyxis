@@ -145,6 +145,7 @@ impl FilePickerProvider for OtherApp {
                     } else {
                         0
                     },
+                    modified: 0,
                 }
             })
             .collect())

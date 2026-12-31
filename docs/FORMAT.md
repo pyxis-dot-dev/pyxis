@@ -218,10 +218,26 @@ or empty segments, no control chars, no Unicode BiDi overrides or invisible/BOM 
 page count (u32) ‖ `(page index u32, instance 16)` each, thumbnail size (u32), thumbnail page count
 (u32) ‖ `(page index, instance)` each.
 
-No entry field type is defined yet. Section type `1` is the tags table, `2` the change stamps (§4.4).
-A type with the top bit set (`0x8000`) is critical: an unknown one is refused as "newer version of
-Pyxis". Other unknown fields and sections are skipped (and not kept when the index is rewritten). A
-higher index version is refused the same way.
+A TLV type with the top bit set (`0x8000`) is critical: an unknown one is refused as "newer version of
+Pyxis". A higher index version is refused the same way. Section type `1` is the tags table, `2` the
+change stamps (§4.4). Other unknown sections are skipped, and not kept when the index is rewritten.
+
+The entry fields are optional:
+
+| Type | Value |
+| --- | --- |
+| `1` | changed: seconds since 1970 UTC (i64) |
+| `2` | taken: seconds since 1970-01-01 00:00 on the camera's clock (i64) ‖ how many minutes that clock was ahead of UTC (i16, `-32768` if unknown) |
+
+They are for sorting and for people to read. A value that has another length, is outside the years 1 to
+9999, or is more than 18 hours from UTC counts as missing, and so does a field that is not there; the
+time a content was saved (§4.4) is then the only one known. A new content gets a new time of change and
+keeps the time it was taken. If the index has no room for the dates of a new file, or would lose the
+change stamps because of them, the file is saved without.
+
+An unknown entry field that is not critical is about the content. It stays with the entry, also in a copy
+of the file, until the content changes. So a new field type must not depend on anything else, such as the
+name. Pyxis 0.4 and older drop all of these fields when they save.
 
 Versions 1 (entries without record lengths, no tags) and 2 (the same, then the raw tags table) are
 still read; the next commit writes version 3.
@@ -283,6 +299,9 @@ from what was merged, so that all devices arrive at the same ones:
 * If the same file was added in both copies (another entry id, but the same name and content), the entry
   with the smallest id stays. Its content stamp is made in the same way, always a new one. A tag that only
   the other entry has moves to this one, with a stamp made from the one it had.
+* Of the optional fields (§4.3) of two entries with the same content, the earlier time of change stays, and
+  the time taken that has an offset from UTC, or else the earlier one. Of two sets of unknown fields the
+  longer one stays, or else the greater one.
 * The merged list of writers has every writer of both copies with the greater last count.
 
 Two vaults are copies of one vault if they have the same key and vault id, or a writer in common: a rekey

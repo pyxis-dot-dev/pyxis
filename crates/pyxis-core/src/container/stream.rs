@@ -18,8 +18,8 @@
 //! `Zeroizing` buffer in RAM.
 
 use super::{
-    Container, ContainerError, Disk, EntryKind, IndexEntry, IndexSize, KIND_DATA, NO_MOVES,
-    PageRef, alloc_unique_id, bit_set, check_lock, data_room, give_back,
+    About, Container, ContainerError, Disk, EntryDates, EntryKind, IndexEntry, IndexSize,
+    KIND_DATA, NO_MOVES, PageRef, alloc_unique_id, bit_set, check_lock, data_room, give_back,
 };
 use crate::store::VaultLock;
 use crate::vault::{EntryId, clean_entry_path};
@@ -38,6 +38,7 @@ pub struct StreamId(u64);
 pub(crate) struct PendingStream {
     id: EntryId,
     name: String,
+    about: About,
     /// A file this one replaces in the same commit (a "replace" conflict).
     replace: Option<EntryId>,
     pages: Vec<PageRef>,
@@ -94,6 +95,17 @@ impl Container {
         name: &str,
         replace: Option<&EntryId>,
     ) -> Result<StreamId, ContainerError> {
+        self.stream_begin_with_dates(lock, name, EntryDates::default(), replace)
+    }
+
+    /// [`stream_begin`](Self::stream_begin) for a file whose dates are known.
+    pub fn stream_begin_with_dates(
+        &mut self,
+        lock: &VaultLock,
+        name: &str,
+        dates: EntryDates,
+        replace: Option<&EntryId>,
+    ) -> Result<StreamId, ContainerError> {
         check_lock(lock, &self.dir)?;
         self.ensure_can_commit()?;
         if data_room(self.params.page_size) == 0 {
@@ -121,6 +133,7 @@ impl Container {
             PendingStream {
                 id,
                 name,
+                about: dates.into(),
                 replace: replace.copied(),
                 pages: Vec::new(),
                 sealed: 0,
@@ -272,7 +285,7 @@ impl Container {
         let stream = self.stream_mut(sid)?;
         let pages_after = stream.pages.len().saturating_add(1);
         let pages_after = u32::try_from(pages_after).map_err(|_| ContainerError::Full)?;
-        let size = base.plus_new_file(stream.name.len(), pages_after);
+        let size = base.plus_new_file(stream.name.len(), pages_after, stream.about.len());
         self.reserve_size(lock, size, 1)?;
         self.check_file()?;
 
@@ -335,6 +348,12 @@ impl Container {
             .open
             .get(&sid.0)
             .ok_or(ContainerError::NotFound)?;
+        let about = IndexSize::after_change_by(&self.index, &self.writer)?.that_fits(
+            stream.about.clone(),
+            name.len(),
+            u32::try_from(stream.pages.len()).map_err(|_| ContainerError::Full)?,
+            &self.params,
+        );
         let mut entries = self.index.entries.clone();
         let mut tags = self.index.tags.clone();
         let mut freed = Vec::new();
@@ -353,6 +372,7 @@ impl Container {
             thumb_pages: Vec::new(),
             pages_id: None,
             moves: NO_MOVES,
+            about,
         });
         let mut next = self.next_index(entries, tags)?;
         // May grow (one commit of its own; this stream stays open and its

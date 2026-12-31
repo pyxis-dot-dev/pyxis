@@ -13,8 +13,8 @@ use super::{
 };
 use indicatif::ProgressBar;
 use pyxis_core::container::{
-    BatchAddSource, BatchAddStatus, Container, ContainerError, EntryKind, available_name,
-    taken_names,
+    BatchAddSource, BatchAddStatus, Container, ContainerError, EntryDates, EntryKind,
+    available_name, taken_names,
 };
 use pyxis_core::ops;
 use pyxis_core::store::{self, VaultLock};
@@ -588,6 +588,13 @@ fn print_summary(stats: &BatchStats, wipe_originals: bool) {
     }
 }
 
+/// When the file was last changed. When a photo was taken is something only
+/// the app looks up.
+fn dates_of(meta: &fs::Metadata) -> EntryDates {
+    let time = meta.modified().ok();
+    time.map(EntryDates::changed_at).unwrap_or_default()
+}
+
 /// Preserves exact single-file CLI behaviour & output messages.
 fn add_single_file(
     c: &mut Container,
@@ -606,7 +613,8 @@ fn add_single_file(
     let mut hashing = HashingReader::new(input);
     let result = {
         let mut wrapped = bar.wrap_read(&mut hashing);
-        c.add_from_reader(lock, &item.vault_name, total, &mut wrapped)
+        let dates = dates_of(&meta);
+        c.add_with_dates(lock, &item.vault_name, total, dates, &mut wrapped)
     };
     bar.finish_and_clear();
     let id = result.map_err(write_err)?;
@@ -695,6 +703,11 @@ impl BatchAddSource for CliBatchSource<'_> {
 
     fn size(&self, i: usize) -> u64 {
         self.chunk[i].size
+    }
+
+    fn dates(&mut self, i: usize) -> EntryDates {
+        let meta = fs::metadata(&self.chunk[i].source).ok();
+        meta.as_ref().map(dates_of).unwrap_or_default()
     }
 
     fn stopped(&self) -> bool {
@@ -802,6 +815,7 @@ fn run_replace_one(
             return Ok(());
         }
     };
+    let dates = file.metadata().as_ref().map(dates_of).unwrap_or_default();
     let stamp = if wipe_originals {
         match file.metadata() {
             Ok(m) => Some(FileStamp::of(&m)),
@@ -819,7 +833,7 @@ fn run_replace_one(
     };
 
     let sid = c
-        .stream_begin(lock, &item.vault_name, Some(&item.existing_id))
+        .stream_begin_with_dates(lock, &item.vault_name, dates, Some(&item.existing_id))
         .map_err(write_err)?;
     let mut hashing = HashingReader::new(file);
     let mut buf = Zeroizing::new(vec![0u8; STREAM_BUF_BYTES]);

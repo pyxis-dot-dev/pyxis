@@ -24,7 +24,7 @@
 use super::Shared;
 use super::pages::Versions;
 use crate::container::stamps::{Dot, EntryStamp, SeenWriter, Stamps, WriterId};
-use crate::container::{ContainerError, EntryKind, IndexEntry, LogicalIndex};
+use crate::container::{About, ContainerError, EntryKind, IndexEntry, LogicalIndex};
 use crate::ops;
 use crate::tags::{MAX_TAGS_PER_ENTRY, TagError, Tags, tag_key};
 use crate::vault::{EntryId, MAX_NAME_LEN};
@@ -253,6 +253,7 @@ struct Kept<'a> {
     saved_at: i64,
     name: (Dot, String),
     tags: TagStamps,
+    about: About,
 }
 
 impl<'a> Kept<'a> {
@@ -264,6 +265,7 @@ impl<'a> Kept<'a> {
             saved_at: held.stamp.saved_at,
             name: (held.stamp.name, held.entry.name.clone()),
             tags: held.tag_stamps(),
+            about: held.entry.about.clone(),
         }
     }
 }
@@ -464,10 +466,18 @@ impl<'a> Merger<'a> {
             tags,
             ..Kept::as_it_is(first)
         };
+        // An older Pyxis leaves out what it does not know, and a device may
+        // have found out more about the same content.
+        if let (Some(x), Some(y)) = (x, y)
+            && x.stamp.content == y.stamp.content
+        {
+            kept.about = x.entry.about.join(&y.entry.about);
+        }
         let mut set_aside = None;
         if let Some(&second) = stay.get(1) {
             if first.same_content(&second, same_content)? {
                 (kept.content, kept.saved_at) = self.same_content_stamp(id, &first, &second);
+                kept.about = kept.about.join(&second.entry.about);
                 kept.held = self.cheaper(&kept.content, first, second);
             } else {
                 let mut aside = aside_id(id, &second.stamp.content);
@@ -485,6 +495,7 @@ impl<'a> Merger<'a> {
                 });
             }
         } else if let Some(twin) = twin {
+            kept.about = kept.about.join(&twin.entry.about);
             if twin.stamp.content != first.stamp.content {
                 (kept.content, kept.saved_at) = self.same_content_stamp(id, &first, &twin);
                 kept.held = self.cheaper(&kept.content, first, twin);
@@ -693,13 +704,18 @@ impl<'a> Merger<'a> {
         for &i in twins {
             let twin = &mut self.kept[i];
             contents.push(twin.content);
-            let (twin_id, saved_at, tags) =
-                (twin.id, twin.saved_at, std::mem::take(&mut twin.tags));
+            let (twin_id, saved_at, tags, about) = (
+                twin.id,
+                twin.saved_at,
+                std::mem::take(&mut twin.tags),
+                std::mem::take(&mut twin.about),
+            );
             if self.ours.get(&twin_id).is_some() {
                 self.joined.insert(id, twin_id);
             }
             let kept = &mut self.kept[first];
             kept.saved_at = kept.saved_at.max(saved_at);
+            kept.about = kept.about.join(&about);
             for (key, (dot, tag)) in tags {
                 let dot = merged_dot(&id, vec![dot]);
                 // If it was seen, the tag was taken over once before, and
@@ -804,6 +820,7 @@ fn finish(kept: Vec<Kept<'_>>, writers: Vec<SeenWriter>) -> Result<Merged, Conta
             thumb_pages: k.held.entry.thumb_pages.clone(),
             pages_id: pages_id_for(&k.id, k.held.entry),
             moves: k.held.entry.moves,
+            about: k.about,
         });
     }
     Ok(merged)
@@ -831,7 +848,9 @@ impl Merged {
 
     /// If saving this would change nothing in `ours`.
     pub(crate) fn is_like(&self, ours: &LogicalIndex) -> bool {
-        self.stamps.writers == ours.stamps.writers && self.has_files_of(ours)
+        self.stamps.writers == ours.stamps.writers
+            && self.has_files_of(ours)
+            && (self.entries.iter().zip(&ours.entries)).all(|(e, old)| e.about == old.about)
     }
 
     /// If the questions to the user are about the same versions of the files
@@ -883,6 +902,7 @@ impl Merged {
                 entry.thumb_pages = version.thumb_pages.clone();
                 entry.pages_id = pages_id_for(&entry.id, version);
                 entry.moves = version.moves;
+                entry.about = version.about.clone();
                 self.stamps.entries[first].saved_at = self.stamps.entries[second].saved_at;
             }
             // A new version, although nothing in it is new: if another device

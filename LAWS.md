@@ -307,7 +307,10 @@ slack), so many entries sharing one extent cannot become an extraction
 bomb. The DVD title tables (`pyxis_disc::dvd_video`, `open_title`) never
 panic on lying offsets, counts, sector ranges or angle links either: a disc
 lists at most `MAX_DVD_TITLES` titles, and a title reads back in full from
-inside the image, never longer than its stated size. When in-vault archive
+inside the image, never longer than its stated size. Looking for the date in
+a photo or video (`taken::when_taken`) never panics on wrong offsets, counts
+or boxes, reads at most 1 MiB of the file, and a file it does not understand
+just has no date. When in-vault archive
 creation spills past the RAM threshold into `ArchiveScratch`, the encrypted
 spill file on disk never contains the plaintext payload, detects any bit flip
 or page swap via AEAD, and deletes itself on drop.
