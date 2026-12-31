@@ -32,6 +32,7 @@ class MainActivity : FlutterFragmentActivity() {
   private lateinit var pyxisPlugin: PyxisPlugin
   private lateinit var quickUnlockPlugin: QuickUnlockPlugin
   private lateinit var remoteCredsPlugin: RemoteCredsPlugin
+  private lateinit var videoThumbPlugin: VideoThumbPlugin
   private lateinit var usbStoragePlugin: UsbStoragePlugin
   private val usbExecutor = Executors.newSingleThreadExecutor()
   private var platformChannel: MethodChannel? = null
@@ -46,6 +47,7 @@ class MainActivity : FlutterFragmentActivity() {
     pyxisPlugin = PyxisPlugin(this)
     quickUnlockPlugin = QuickUnlockPlugin(this)
     remoteCredsPlugin = RemoteCredsPlugin(this)
+    videoThumbPlugin = VideoThumbPlugin()
     usbStoragePlugin = UsbStoragePlugin(this)
 
     super.onCreate(savedInstanceState)
@@ -56,7 +58,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     PyxisBridge.registerHost(
-      PyxisAndroidHost(this, pyxisPlugin, quickUnlockPlugin, remoteCredsPlugin),
+      PyxisAndroidHost(this, pyxisPlugin, quickUnlockPlugin, remoteCredsPlugin, videoThumbPlugin),
     )
     usbStoragePlugin.registerEjectReceiver { path ->
       runOnUiThread { platformChannel?.invokeMethod("onUsbEjected", path) }
