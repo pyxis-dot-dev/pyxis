@@ -222,7 +222,7 @@ class PyxisAudioController extends ChangeNotifier {
           'access-references': 'no',
           'sub-auto': 'no',
           'audio-file-auto': 'no',
-          'demuxer-lavf-o': 'protocol_whitelist=[http,tcp]',
+          'demuxer-lavf-o': 'protocol_whitelist=none',
           'demuxer-max-bytes': '16777216',
           'demuxer-max-back-bytes': '8388608',
         }.entries) {

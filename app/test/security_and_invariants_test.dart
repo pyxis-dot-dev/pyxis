@@ -440,7 +440,7 @@ void main() {
       expect(videoCtrl, contains("'access-references': 'no'"));
       expect(videoCtrl, contains("'sub-auto': 'no'"));
       expect(videoCtrl, contains("'audio-file-auto': 'no'"));
-      expect(videoCtrl, contains("'demuxer-lavf-o': 'protocol_whitelist=[http,tcp]'"));
+      expect(videoCtrl, contains("'demuxer-lavf-o': 'protocol_whitelist=none'"));
       expect(videoCtrl, contains("'demuxer-max-bytes': '33554432'"));
       expect(videoCtrl, contains("'demuxer-max-back-bytes': '16777216'"));
       expect(videoCtrl, contains("'file-local-options/demuxer-lavf-format'"));
@@ -484,7 +484,7 @@ void main() {
       expect(audioCtrl, contains('await player.jump(0)'));
       expect(audioCtrl, contains("'load-unsafe-playlists': 'no'"));
       expect(audioCtrl, contains("'access-references': 'no'"));
-      expect(audioCtrl, contains("'demuxer-lavf-o': 'protocol_whitelist=[http,tcp]'"));
+      expect(audioCtrl, contains("'demuxer-lavf-o': 'protocol_whitelist=none'"));
       expect(audioCtrl.contains('.open(Media('), isFalse);
     });
 

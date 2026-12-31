@@ -1411,6 +1411,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
       _EditorMode.preview => PyxisMarkdownPreview(
         markdown: _previewMarkdown,
         fontSize: _fontSize,
+        secureClipboard: widget.app.secureClipboard,
       ),
       _EditorMode.split => Row(
         children: [
@@ -1422,6 +1423,7 @@ class _TextEditorScreenState extends State<TextEditorScreen> {
               child: PyxisMarkdownPreview(
                 markdown: _previewMarkdown,
                 fontSize: _fontSize,
+                secureClipboard: widget.app.secureClipboard,
               ),
             ),
           ),

@@ -114,13 +114,26 @@ pub enum Recovery {
 /// Optional algorithm or Argon2 change for a rekey. `None` keeps the
 /// current value. New KDF settings
 /// must pass the floors in [`crate::kdf::acceptable_for_new`].
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct RekeyOptions {
     pub algorithm: Option<crate::vault::Algorithm>,
     pub kdf: Option<crate::KdfParams>,
     /// Required when rekeying a Keyfile 2FA vault: SHA-256 digest of the
     /// keyfile, kept in `Zeroizing` memory.
     pub keyfile_digest: Option<zeroize::Zeroizing<[u8; 32]>>,
+}
+
+impl std::fmt::Debug for RekeyOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RekeyOptions")
+            .field("algorithm", &self.algorithm)
+            .field("kdf", &self.kdf)
+            .field(
+                "keyfile_digest",
+                &self.keyfile_digest.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Someone watching a rekey: a progress bar, a Cancel button, a "you can't
@@ -208,4 +221,21 @@ pub fn recover(dir: &Path, held: &store::VaultLock) -> io::Result<Recovery> {
         return crate::container::rekey::recover(dir, held);
     }
     Ok(Recovery::Nothing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RekeyOptions;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn rekey_options_debug_redacts_keyfile_digest() {
+        let opts = RekeyOptions {
+            keyfile_digest: Some(Zeroizing::new([0xAB; 32])),
+            ..Default::default()
+        };
+        let rendered = format!("{opts:?}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains("171"), "{rendered}");
+    }
 }

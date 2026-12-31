@@ -1,4 +1,4 @@
-use crate::filter::limits::image_fits;
+use crate::filter::limits::{MAX_DECODED_BYTES, MAX_IMAGE_PIXELS, image_fits};
 use crate::object::Dict;
 use crate::object::dict::keys::{
     BLACK_IS_1, COLUMNS, ENCODED_BYTE_ALIGN, END_OF_BLOCK, END_OF_LINE, K, ROWS,
@@ -23,14 +23,36 @@ pub(crate) fn decode(
     } else {
         params.get::<u32>(ROWS).unwrap_or(0)
     };
-    if !image_fits(columns, rows) {
-        return None;
-    }
-    let output_len = (columns as usize).checked_mul(rows as usize)?;
+    let row_bytes = if image_params.is_indexed {
+        (columns as usize).div_ceil(8)
+    } else {
+        columns as usize
+    };
+    let (max_rows, decode_rows, output_len) = if rows > 0 {
+        if !image_fits(columns, rows) {
+            return None;
+        }
+        let output_len = row_bytes
+            .checked_mul(rows as usize)
+            .filter(|&n| n <= MAX_DECODED_BYTES)?;
+        (rows, rows, output_len)
+    } else if columns == 0 || row_bytes == 0 {
+        (0, 1, 0)
+    } else {
+        // `/Rows 0` decodes until EOB; cap rows so an attacker-crafted stream
+        // cannot grow past `MAX_IMAGE_PIXELS` or `MAX_DECODED_BYTES`.
+        let pixel_cap = MAX_IMAGE_PIXELS / u64::from(columns);
+        let byte_cap = (MAX_DECODED_BYTES / row_bytes) as u64;
+        let cap = pixel_cap.min(byte_cap).min(u64::from(u32::MAX - 1)) as u32;
+        if cap == 0 {
+            return None;
+        }
+        (cap, cap + 1, 0)
+    };
 
     let settings = DecodeSettings {
         columns,
-        rows,
+        rows: decode_rows,
         end_of_block: params.get::<bool>(END_OF_BLOCK).unwrap_or(true),
         end_of_line: params.get::<bool>(END_OF_LINE).unwrap_or(false),
         rows_are_byte_aligned: params.get::<bool>(ENCODED_BYTE_ALIGN).unwrap_or(false),
@@ -59,10 +81,16 @@ pub(crate) fn decode(
             white: u8,
             last_byte_mask: u8,
             decoded_rows: u32,
+            max_rows: u32,
+            overflowed: bool,
         }
 
         impl Decoder for BitPackDecoder {
             fn push_row(&mut self, changes: &[u32]) {
+                if self.decoded_rows >= self.max_rows {
+                    self.overflowed = true;
+                    return;
+                }
                 let start = self.decoded_rows as usize * self.stride;
                 let end = start + self.stride;
 
@@ -95,16 +123,22 @@ pub(crate) fn decode(
             }
         }
 
-        let stride = (columns as usize).div_ceil(8);
+        let stride = row_bytes;
         let mut decoder = BitPackDecoder {
-            output: vec![white; stride.checked_mul(rows as usize)?],
+            output: vec![white; output_len],
             columns,
             stride,
             white,
             last_byte_mask: 0xFF_u8 << ((8 - columns % 8) % 8),
             decoded_rows: 0,
+            max_rows,
+            overflowed: false,
         };
         let result = hayro_ccitt::decode(data, &mut decoder, &settings);
+
+        if decoder.overflowed {
+            return None;
+        }
 
         // Lenient: return partial output if at least one row decoded (0001763.pdf).
         if result.is_err() && decoder.decoded_rows == 0 {
@@ -122,10 +156,16 @@ pub(crate) fn decode(
             columns: u32,
             white: u8,
             decoded_rows: u32,
+            max_rows: u32,
+            overflowed: bool,
         }
 
         impl Decoder for Luma8Decoder {
             fn push_row(&mut self, changes: &[u32]) {
+                if self.decoded_rows >= self.max_rows {
+                    self.overflowed = true;
+                    return;
+                }
                 let start = self.decoded_rows as usize * self.columns as usize;
                 let end = start + self.columns as usize;
 
@@ -148,8 +188,14 @@ pub(crate) fn decode(
             columns,
             white,
             decoded_rows: 0,
+            max_rows,
+            overflowed: false,
         };
         let result = hayro_ccitt::decode(data, &mut decoder, &settings);
+
+        if decoder.overflowed {
+            return None;
+        }
 
         if result.is_err() && decoder.decoded_rows == 0 {
             return None;
@@ -243,5 +289,20 @@ mod tests {
         let decoded = decode(&[0x35, 0x14], &params, &image_params).unwrap();
         assert_eq!(decoded.data.as_ref(), &[0]);
         assert_eq!(decoded.image_data.unwrap().height, 1);
+    }
+
+    #[test]
+    fn unknown_rows_respects_pixel_limit() {
+        // Group 4 (`K < 0`): each `1` bit is a `V(0)` white row, so a single
+        // `0xFF` byte decodes 8 identical rows. With 100,000,000 columns and
+        // `/Rows 0`, row 2 already exceeds `MAX_IMAGE_PIXELS` on every target.
+        let params = Dict::from_bytes(b"<< /K -1 /Columns 100000000 /Rows 0 >>").unwrap();
+        assert!(decode(&[0xFF], &params, &ImageDecodeParams::default()).is_none());
+
+        let indexed = ImageDecodeParams {
+            is_indexed: true,
+            ..Default::default()
+        };
+        assert!(decode(&[0xFF], &params, &indexed).is_none());
     }
 }

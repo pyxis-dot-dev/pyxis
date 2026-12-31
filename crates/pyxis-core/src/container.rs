@@ -2541,6 +2541,7 @@ impl Container {
 
     /// Like [`create`], but allows the cheap Argon2 settings automated tests
     /// use. Never use this to create a real vault.
+    #[cfg(any(test, feature = "testkit"))]
     #[doc(hidden)]
     pub fn create_for_tests(
         dir: &Path,
@@ -2570,6 +2571,7 @@ impl Container {
     }
 
     /// [`create_packs`](Self::create_packs) with the cheap Argon2 settings.
+    #[cfg(any(test, feature = "testkit"))]
     #[doc(hidden)]
     pub fn create_packs_for_tests(
         dir: &Path,

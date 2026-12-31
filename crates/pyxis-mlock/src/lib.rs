@@ -408,13 +408,18 @@ impl<T: Zeroize + Default + Copy> GuardedSlice<T> {
                 && let Some(bytes) = len.checked_mul(std::mem::size_of::<T>())
                 && let Some(mut pages) = OsPages::alloc_zeroed(bytes)
             {
-                // The kernel already zeroed the pages; fill the elements
-                // with `T::default()` explicitly so the OS and heap paths
-                // hand out identical slices for every T.
+                // The kernel already zeroed the pages; initialize via
+                // `MaybeUninit<T>` so we never form `&mut [T]` over raw zero
+                // bytes before `T::default()` is written (sound even for types
+                // where all-zeros is not a valid bit pattern).
                 // SAFETY: `pages.ptr` describes `len` T-aligned,
                 // exclusively owned, writable bytes.
                 unsafe {
-                    std::slice::from_raw_parts_mut(pages.ptr.cast::<T>(), len).fill(T::default());
+                    std::slice::from_raw_parts_mut(
+                        pages.ptr.cast::<std::mem::MaybeUninit<T>>(),
+                        len,
+                    )
+                    .fill(std::mem::MaybeUninit::new(T::default()));
                 }
                 // Best-effort lock for workspaces up to the cap; the
                 // wipe-on-drop guarantee never depends on it.

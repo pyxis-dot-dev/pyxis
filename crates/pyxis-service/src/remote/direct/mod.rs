@@ -400,33 +400,8 @@ fn validate_and_normalize_profile(mut profile: DirectProfile) -> Result<DirectPr
             let _ = util::validate_https_endpoint(&profile.host, profile.port)?;
             profile.remote_path = util::normalize_rel_segments(&profile.remote_path)?;
             profile.host = profile.host.trim().to_owned();
-            let bucket = profile
-                .bucket
-                .as_deref()
-                .map(str::trim)
-                .filter(|b| !b.is_empty())
-                .ok_or_else(|| AppError::with(Problem::InvalidInput, "Enter an S3 bucket name."))?
-                .to_owned();
-            if bucket.contains('/')
-                || bucket.contains('\\')
-                || bucket.contains("..")
-                || bucket.chars().any(char::is_control)
-            {
-                return Err(AppError::with(
-                    Problem::InvalidInput,
-                    "Invalid S3 bucket name.",
-                ));
-            }
-            profile.bucket = Some(bucket);
-            if profile
-                .region
-                .as_deref()
-                .is_none_or(|r| r.trim().is_empty())
-            {
-                profile.region = Some("us-east-1".to_owned());
-            } else {
-                profile.region = profile.region.map(|r| r.trim().to_owned());
-            }
+            profile.bucket = Some(s3::validate_s3_bucket(profile.bucket.as_deref())?);
+            profile.region = Some(s3::validate_s3_region(profile.region.as_deref())?);
         }
     }
     Ok(profile)

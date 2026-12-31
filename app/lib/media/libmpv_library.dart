@@ -2,6 +2,9 @@ import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:pyxis/platform/pyxis_os.dart';
+
 /// Picks the single `libmpv` this process uses, for `media_kit` and for
 /// Pyxis's own `mpv_stream_cb_add_ro` lookup alike.
 ///
@@ -55,7 +58,11 @@ abstract final class LibmpvLibrary {
   static List<String> _candidates() {
     final explicit = path;
     if (explicit != null) return [explicit];
-    final env = Platform.environment['LIBMPV_LIBRARY_PATH'];
+    // Honor LIBMPV_LIBRARY_PATH on Linux (AppImage sets it) and non-release
+    // builds, but never on pyxisOS or release builds of other platforms.
+    final env = (!kPyxisOs && (!kReleaseMode || Platform.isLinux))
+        ? Platform.environment['LIBMPV_LIBRARY_PATH']
+        : null;
     return [
       if (env != null && env.isNotEmpty) env,
       if (Platform.isLinux) ...['libmpv.so', 'libmpv.so.2', 'libmpv.so.1'],
