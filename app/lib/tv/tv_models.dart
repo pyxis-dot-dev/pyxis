@@ -593,13 +593,13 @@ class TvSourcesController extends ChangeNotifier {
   /// Ends the running [testConnection], which fails with "cancelled".
   void cancelTest() => onCancelTest?.call();
 
-  /// Generates an Ed25519 SSH keypair inside Rust, staging the private key in
-  /// Rust RAM for [profileId] and returning ONLY the OpenSSH public key line.
+  /// Generates an ECDSA P-384 SSH keypair inside Rust, staging the private key
+  /// in Rust RAM for [profileId] and returning ONLY the OpenSSH public key line.
   Future<String> generateSshKey(String profileId) async {
     if (onGenerateSshKey != null) {
       return onGenerateSshKey!(profileId);
     }
-    return 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIInMemoryTestTvPublicKey pyxis-tv';
+    return 'ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhInMemoryTestTvPublicKey pyxis-tv';
   }
 
   /// Loads an SSH private key file from USB directly inside Rust, staging it

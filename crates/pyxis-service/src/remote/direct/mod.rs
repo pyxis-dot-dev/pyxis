@@ -694,9 +694,9 @@ impl AppService {
         Ok(all_profiles_in(&root).into_iter().map(|(_, p)| p).collect())
     }
 
-    /// Generates a fresh Ed25519 SSH keypair in Rust, stages the private key
+    /// Generates a fresh ECDSA P-384 SSH keypair in Rust, stages the private key
     /// in RAM (`Zeroizing`) for `profile_id`, and returns ONLY the OpenSSH
-    /// public key line (`ssh-ed25519 ... pyxis-tv`) for display.
+    /// public key line (`ecdsa-sha2-nistp384 ... pyxis-tv`) for display.
     pub fn direct_remote_generate_ssh_key(&self, profile_id: &str) -> Result<String, AppError> {
         if self.device.pyxis_os {
             return Err(AppError::kind(Problem::NotOnThisDevice));
@@ -707,7 +707,7 @@ impl AppService {
                 "Invalid remote profile id.",
             ));
         }
-        let (pem, public_line) = sftp::generate_ed25519_keypair()?;
+        let (pem, public_line) = sftp::generate_ecdsa_p384_keypair()?;
         guard(&self.remote.direct_session_secrets).insert(staged_key(profile_id), pem);
         Ok(public_line)
     }

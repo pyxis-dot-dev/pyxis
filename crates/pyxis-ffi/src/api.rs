@@ -482,8 +482,8 @@ impl PyxisHandle {
             .map_err(Into::into)
     }
 
-    /// Generates an Ed25519 SSH keypair inside Rust, stages the private key in
-    /// RAM for `profile_id`, and returns ONLY the OpenSSH public key line.
+    /// Generates an ECDSA P-384 SSH keypair inside Rust, stages the private key
+    /// in RAM for `profile_id`, and returns ONLY the OpenSSH public key line.
     pub fn direct_remote_generate_ssh_key(&self, profile_id: String) -> Result<String, FfiError> {
         self.service
             .direct_remote_generate_ssh_key(&profile_id)

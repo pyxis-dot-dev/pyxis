@@ -939,9 +939,13 @@ way there.
   keys never leave the TV, and nothing decrypted is ever sent.
 * **Change it unnoticed.** Each page is authenticated (Vault Laws 2, 3 and 17), as for a
   vault in a synced folder.
-* **Listen in on the way.** WebDAV and S3 only work over HTTPS. `http://` and redirects are
-  refused, so that a login is never sent somewhere else. SFTP shows the server's
-  key fingerprint before the first login, and refuses a server whose key has changed.
+* **Listen in on the way.** WebDAV and S3 only work over HTTPS (`rustls` with `aws-lc-rs`,
+  preferring hybrid post-quantum `X25519MLKEM768` key exchange when the server supports it).
+  `http://` and redirects are refused, so that a login is never sent somewhere else. SFTP prefers
+  hybrid post-quantum `mlkem768x25519-sha256` key exchange when supported, shows the server's
+  key fingerprint before the first login, and refuses a server whose key has changed. TV-generated
+  SSH keys use ECDSA P-384, and imported keys also support OpenSSH 10.6+ hybrid ML-DSA
+  (`ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`).
 * **Get a login that is for another server.** A login belongs to one protocol, address, port, user
   name and bucket. If one of them is changed in the app, Pyxis asks for the login again, also for a
   connection test. A pinned SFTP host key is dropped if the address or port changes, unless the user

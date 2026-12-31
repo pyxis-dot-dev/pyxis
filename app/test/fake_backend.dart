@@ -705,7 +705,7 @@ class FakePyxisBackend implements PyxisBackend {
 
   @override
   Future<String> directRemoteGenerateSshKey(String profileId) async =>
-      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeTvKeyForWidgetTestsOnly pyxis-tv';
+      'ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhFakeTvKeyForWidgetTestsOnly pyxis-tv';
 
   @override
   Future<String> directRemoteStageSshKeyFile({

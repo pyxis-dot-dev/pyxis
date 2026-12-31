@@ -71,8 +71,8 @@ chmod 0400 *.key
 
 What changing a key means:
 
-- **A new Secure Boot key:** every PC must enroll the new certificate once. Each PC's PCR 7 value also changes, so saved phrases stop unsealing and must be saved again.
-- **A new PCR-policy key:** saved phrases stop unsealing (the seal is bound to the old policy key) and must be saved again.
+- **A new Secure Boot key:** every PC must enroll the new certificate once. Each PC's PCR 7 value also changes, so saved phrases stop unsealing and must be saved again. At a planned rotation, RSA-3072 or RSA-4096 is supported by UEFI and shim.
+- **A new PCR-policy key:** saved phrases stop unsealing (the seal is bound to the old policy key) and must be saved again. Keep `PYXIS_PCR_KEY` at RSA-2048 unless all target PCs' TPM 2.0 chips are confirmed to support larger RSA moduli for `TPM2_VerifySignature` / `PolicyAuthorize`.
 - **The same keys, a new build:** phrases keep working. That is the point of the signed PCR 11 policy.
 
 ## 3. Building the image

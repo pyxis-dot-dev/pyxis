@@ -29,9 +29,10 @@ hayro = "0.10"
 # ONLY when `--features remote-direct` is enabled (Android TV flavor). Never
 # compiled into default desktop, CLI, offline phone (`dev.pyxis.app`), or pyxisOS.
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net"] }
-russh = { version = "0.67", optional = true, default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh = { version = "0.67", optional = true, default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption"] }
 russh-sftp = { version = "4.0", optional = true }
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "http2"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["net", "time"] }
@@ -41,7 +42,7 @@ default = []
 # Play Store build switch (forwarded from the host shell).
 play-store = []
 # Direct SFTP / WebDAV (HTTPS) / S3-compatible remote vault clients (Android TV).
-remote-direct = ["dep:tokio", "dep:russh", "dep:russh-sftp", "dep:reqwest"]
+remote-direct = ["dep:tokio", "dep:russh", "dep:russh-sftp", "dep:reqwest", "dep:rustls"]
 # Android TV read-only form-factor enforcement.
 android-tv = []
 
