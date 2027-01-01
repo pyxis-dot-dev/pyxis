@@ -483,6 +483,20 @@ it can, but cannot guarantee it:
   playlist or arbitrary format probing. **Honest limit:** codecs inside a valid `.avi` container
   (MPEG-4 ASP, DivX, Xvid, MJPEG, H.264, etc.) are still decoded in-process by native `libmpv`/FFmpeg
   decoders, which remain part of the runtime trust boundary (§4).
+* **Automatic video thumbnails**: on writable local vaults, missing video previews are generated
+  automatically one at a time (`MAX_CONCURRENT = 1`, paused during foreground playback, cancelled on
+  Lock/Rekey) and batched into container writes via `pending_image_thumbs`. Every video passes
+  `validate_video_container` (playlist/text rejection, AVI RIFF validation, scrambled VOB rejection)
+  before any decoder sees it: desktop uses the pipe-only `ffmpeg` helper; Android uses
+  `MediaMetadataRetriever` backed by an in-memory JNI `MediaDataSource` (`<= 256 KiB` reads, zero
+  temp files, wiped buffers); and pyxisOS, desktop without `ffmpeg`, and unsupported Android formats
+  fall back to a dedicated headless `libmpv` instance over `pyxis://` with the same hardening
+  options (`protocol_whitelist=none`, `access-references=no`, `cache-on-disk=no`,
+  `gpu-shader-cache=no`, `ao=null`, `aid=no`, `sid=no`, `hwdec=no`, `demuxer-max-bytes=16MiB`,
+  10 s timeout). Read-only, Android TV, and untouched remote vaults never auto-generate previews.
+  **Honest limit:** scrolling past or importing an untrusted video on a writable local vault invokes
+  the video decoder automatically rather than waiting for explicit playback; native decoders remain
+  part of the runtime trust boundary (§4).
 * **In-vault archives (`.zip`, `.7z`, `.rar`)**: archives are inspected, created, and extracted
   entirely in pure Rust (`unsafe_code = "forbid"`, `crates/pyxis-service/src/archive/`) directly
   against encrypted `vault.pxc` pages via a seekable 64 KiB `Zeroizing` stream reader (`VaultEntryReader`).
