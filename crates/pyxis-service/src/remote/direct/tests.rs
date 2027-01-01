@@ -1215,9 +1215,9 @@ fn generate_and_stage_ssh_key_stays_in_rust_and_seals_to_keystore() {
 
     let profile_id = "abcdef0123456789abcdef0123456789";
 
-    // 1. Generate Ed25519 keypair: returns ONLY the OpenSSH public key line.
+    // 1. Generate ECDSA P-384 keypair: returns ONLY the OpenSSH public key line.
     let pub_key = svc.direct_remote_generate_ssh_key(profile_id).unwrap();
-    assert!(pub_key.starts_with("ssh-ed25519 "));
+    assert!(pub_key.starts_with("ecdsa-sha2-nistp384 "));
     assert!(pub_key.contains("pyxis-tv"));
     assert!(!pub_key.contains("PRIVATE KEY"));
 
@@ -1243,6 +1243,11 @@ fn generate_and_stage_ssh_key_stays_in_rust_and_seals_to_keystore() {
     assert!(profile_dir.join("cred.pxrc").is_file());
     let opened = svc.open_direct_cred(&profile_dir, &saved).unwrap();
     assert!(opened.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    assert!(
+        sftp::validate_ssh_private_key(&opened, None)
+            .unwrap()
+            .starts_with("ecdsa-sha2-nistp384 SHA256:")
+    );
     // And the RAM staged copy was cleared after sealing.
     assert!(
         !guard(&svc.remote.direct_session_secrets).contains_key(profile_id),
@@ -1250,14 +1255,14 @@ fn generate_and_stage_ssh_key_stays_in_rust_and_seals_to_keystore() {
     );
 
     // 2. Stage an SSH key file from a local USB directory.
-    let (pem, _) = sftp::generate_ed25519_keypair().unwrap();
-    let key_path = usb_dir.path().join("id_ed25519");
+    let (pem, _) = sftp::generate_ecdsa_p384_keypair().unwrap();
+    let key_path = usb_dir.path().join("id_ecdsa");
     fs::write(&key_path, pem.as_bytes()).unwrap();
     let profile_id_2 = "0123456789abcdef0123456789abcdef";
     let summary = svc
         .direct_remote_stage_ssh_key_file(profile_id_2, &key_path, None)
         .unwrap();
-    assert!(summary.contains("ssh-ed25519"));
+    assert!(summary.contains("ecdsa-sha2-nistp384"));
     assert!(summary.contains("SHA256:"));
     assert!(!summary.contains("PRIVATE KEY"));
 
@@ -1657,5 +1662,58 @@ fn s3_bucket_and_region_reject_url_and_scope_injection() {
     assert_eq!(
         s3::validate_s3_region(Some(" eu-central-1 ")).unwrap(),
         "eu-central-1"
+    );
+}
+
+#[test]
+fn post_quantum_hybrid_kex_and_mldsa_key_support() {
+    // SFTP prefers hybrid ML-KEM-768 + X25519 key exchange first.
+    let sftp_pref = russh::Preferred::default();
+    assert_eq!(
+        sftp_pref.kex.first(),
+        Some(&russh::kex::MLKEM768X25519_SHA256),
+        "SFTP must prefer mlkem768x25519-sha256 first"
+    );
+
+    // HTTPS/TLS installs aws-lc-rs and prefers X25519MLKEM768 first.
+    assert!(util::build_http_client().is_ok());
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .expect("build_http_client must install a rustls CryptoProvider");
+    assert_eq!(
+        provider.kx_groups.first().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "TLS must prefer X25519MLKEM768 first"
+    );
+
+    // OpenSSH 10.6+ hybrid ML-DSA private keys are accepted for SFTP import.
+    use russh::keys::{Algorithm, PrivateKey, ssh_key::LineEnding, ssh_key::rand_core};
+    use std::convert::Infallible;
+
+    struct TestRng;
+    impl rand_core::TryRng for TestRng {
+        type Error = Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+            let mut b = [0u8; 4];
+            self.try_fill_bytes(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+            let mut b = [0u8; 8];
+            self.try_fill_bytes(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+            getrandom::fill(dst).expect("OS CSPRNG");
+            Ok(())
+        }
+    }
+    impl rand_core::TryCryptoRng for TestRng {}
+
+    let mldsa = PrivateKey::random(&mut TestRng, Algorithm::MlDsa44Ed25519).unwrap();
+    let pem = mldsa.to_openssh(LineEnding::LF).unwrap();
+    let summary = sftp::validate_ssh_private_key(&pem, None).unwrap();
+    assert!(
+        summary.starts_with("ssh-mldsa44-ed25519 SHA256:"),
+        "unexpected ML-DSA summary: {summary}"
     );
 }

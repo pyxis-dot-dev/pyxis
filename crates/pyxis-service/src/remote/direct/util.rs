@@ -384,8 +384,15 @@ pub(super) fn utc_amz_timestamps(unix_secs: u64) -> (String, String) {
     (amz, date)
 }
 
+/// Installs `aws-lc-rs` (with `X25519MLKEM768` preferred first) as the
+/// process-wide `rustls` crypto provider. Safe to call repeatedly.
+pub(super) fn ensure_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// Builds a hardened `reqwest::Client` with zero redirects and strict timeouts.
 pub(super) fn build_http_client() -> Result<reqwest::Client, AppError> {
+    ensure_tls_provider();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)

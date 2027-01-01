@@ -710,18 +710,47 @@ pub(super) fn validate_sftp_path(path: &str) -> Result<String, AppError> {
     }
 }
 
-/// Generates a fresh Ed25519 SSH keypair in RAM.
+/// Generates a fresh ECDSA P-384 SSH keypair in RAM.
 ///
 /// Returns `(openssh_private_key_pem, openssh_public_key_line)`. The private
 /// key stays wrapped in `Zeroizing<String>` inside Rust and never crosses FFI.
-pub(super) fn generate_ed25519_keypair() -> Result<(Zeroizing<String>, String), AppError> {
-    let mut seed = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *seed).map_err(|_| AppError::kind(Problem::Other))?;
-    let keypair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed);
+pub(super) fn generate_ecdsa_p384_keypair() -> Result<(Zeroizing<String>, String), AppError> {
+    use russh::keys::ssh_key::{EcdsaCurve, LineEnding, private::EcdsaKeypair, rand_core};
+    use std::convert::Infallible;
+
+    // Fail closed before calling infallible `EcdsaKeypair::random` if OS entropy is unavailable.
+    let mut probe = [0u8; 1];
+    getrandom::fill(&mut probe).map_err(|_| AppError::kind(Problem::Other))?;
+
+    struct OsRng;
+    impl rand_core::TryRng for OsRng {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+            let mut buf = [0u8; 4];
+            self.try_fill_bytes(&mut buf)?;
+            Ok(u32::from_le_bytes(buf))
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+            let mut buf = [0u8; 8];
+            self.try_fill_bytes(&mut buf)?;
+            Ok(u64::from_le_bytes(buf))
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+            getrandom::fill(dst).expect("OS CSPRNG failed");
+            Ok(())
+        }
+    }
+    impl rand_core::TryCryptoRng for OsRng {}
+
+    let keypair = EcdsaKeypair::random(&mut OsRng, EcdsaCurve::NistP384)
+        .map_err(|_| AppError::kind(Problem::Other))?;
     let mut private_key = russh::keys::PrivateKey::from(keypair);
     private_key.set_comment("pyxis-tv");
     let pem = private_key
-        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .to_openssh(LineEnding::LF)
         .map_err(|_| AppError::kind(Problem::Other))?;
     let mut public_key = private_key.public_key().clone();
     public_key.set_comment("pyxis-tv");

@@ -671,7 +671,7 @@ enum _SftpAuthMethod {
 ///
 /// Uses Leanback two-stage [TvTextField] inputs so D-pad Up/Down glides cleanly
 /// through every field without popping up the soft keyboard or bouncing back to
-/// the top. Supports password and SSH key auth (TV-generated Ed25519 key kept
+/// the top. Supports password and SSH key auth (TV-generated ECDSA P-384 key kept
 /// in Rust/Keystore, USB keyfile staged directly in Rust, or pasted PEM key
 /// with optional passphrase), enforces HTTPS for WebDAV/S3, and displays SFTP
 /// host-key confirmation or hard mismatch refusal.
@@ -903,7 +903,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
         _stagedUsbKeyFileName = null;
         _credentialMode = TvCredentialMode.savedKeystore;
         _status =
-            'Generated Ed25519 key on this TV. Add the public key below to '
+            'Generated ECDSA P-384 key on this TV. Add the public key below to '
             '~/.ssh/authorized_keys on your server, then Test connection.';
       });
     } catch (e) {
@@ -1594,8 +1594,8 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
               Expanded(
                 child: Text(
                   _generatedPublicKey == null
-                      ? 'Generate an Ed25519 SSH key directly on this TV. The '
-                            'private key never leaves Rust / Android Keystore.'
+                      ? 'Generate an ECDSA P-384 SSH key directly on this TV. '
+                            'The private key never leaves Rust / Android Keystore.'
                       : 'Add this public key to ~/.ssh/authorized_keys on your '
                             'server (for a read-only SFTP account):',
                   style: TextStyle(color: p.text, fontSize: 14),
@@ -1606,7 +1606,7 @@ class _TvAddRemoteVaultDialogState extends State<TvAddRemoteVaultDialog> {
                 label: _generatingKey
                     ? 'Generating…'
                     : (_generatedPublicKey == null
-                          ? 'Generate Ed25519 Key'
+                          ? 'Generate P-384 Key'
                           : 'Regenerate Key'),
                 icon: 'lock',
                 compact: true,

@@ -128,8 +128,10 @@ The viewer chooses for each server, and can change it later:
 It is typed in Flutter, like any password. From then on only Rust has it, and hands it to `RemoteCredsPlugin.kt` through
 JNI. The password of the **vault** is never saved, and neither is its keyfile.
 
-For SFTP with an SSH key, the TV can make an Ed25519 key itself, so that only the public key ever has to be copied. A
-key can also be read from a USB drive, or pasted.
+For SFTP with an SSH key, the TV can make an ECDSA P-384 key itself, so that only the public key ever has to be copied.
+A key can also be read from a USB drive, or pasted (including OpenSSH 10.6+ hybrid `ssh-mldsa44-ed25519` and
+`ssh-mldsa87-p384` keys). SFTP prefers hybrid post-quantum key exchange (`mlkem768x25519-sha256`), and HTTPS/TLS prefers
+`X25519MLKEM768`, when the server supports them.
 
 **If a saved server is edited:** a login belongs to one protocol, address, port, user name, and bucket. If one of them
 is changed, Rust doesn't use the login any more, also not one that was only typed, and asks for it again. The
@@ -205,7 +207,7 @@ locked memory, and there are no backups or screenshots. This is different:
 
 | Risk | What is done, and what remains |
 | :--- | :--- |
-| **More code that talks to strangers** (`russh`, `reqwest`, `rustls`) | It is only in this app, with the limits of section 4, and written in Rust (its cryptography, `ring`, is partly C and assembly). It is still a larger target than an app without a network. |
+| **More code that talks to strangers** (`russh`, `reqwest`, `rustls`) | It is only in this app, with the limits of section 4, and written in Rust (its cryptography, `aws-lc-rs`, is partly C and assembly). It is still a larger target than an app without a network. |
 | **The server sees what is read, and when** | That can't be hidden. Names and contents stay encrypted. |
 | **The server shows an old state of the vault** | Nothing can detect that without a memory outside the vault. A server that can't be reached is an error, never a reason to show the copy on the TV. |
 | **A saved login, on a TV without a fingerprint reader** | Whoever controls the TV can use it, and gets encrypted files with it. A login of its own that can only read the vault's folder keeps the damage small ([how](USER_GUIDE.md#pyxis-on-an-android-tv)). |

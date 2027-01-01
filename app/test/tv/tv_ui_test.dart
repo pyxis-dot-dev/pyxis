@@ -652,7 +652,7 @@ void main() {
     );
 
     testWidgets(
-      'Add Remote wizard: SFTP supports TV-generated Ed25519 key and USB SSH key without leaking private key to Dart',
+      'Add Remote wizard: SFTP supports TV-generated ECDSA P-384 key and USB SSH key without leaking private key to Dart',
       (tester) async {
         _setTvViewport(tester);
         TvRemoteProfile? savedProfile;
@@ -663,19 +663,19 @@ void main() {
         final sources = TvSourcesController(
           onGenerateSshKey: (profileId) async {
             generatedForId = profileId;
-            return 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestGeneratedTvKey pyxis-tv';
+            return 'ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhTestGeneratedTvKey pyxis-tv';
           },
           onListUsbKeyfiles: () async => const [
             TvUsbKeyfile(
               volumeLabel: 'USB_KEYS',
-              fileName: 'id_ed25519',
-              filePath: '/storage/USB1/id_ed25519',
+              fileName: 'id_ecdsa',
+              filePath: '/storage/USB1/id_ecdsa',
               sizeBytes: 419,
             ),
           ],
           onStageSshKeyFile: (profileId, path, {passphrase}) async {
             stagedPath = path;
-            return 'ssh-ed25519 SHA256:UsbKeyFingerprint123';
+            return 'ecdsa-sha2-nistp384 SHA256:UsbKeyFingerprint123';
           },
           onSaveProfile: (profile, secret) async {
             savedProfile = profile;
@@ -712,13 +712,13 @@ void main() {
           'pyxis-ro',
         );
 
-        // 1. Switch to Generate TV SSH Key and generate an Ed25519 keypair.
+        // 1. Switch to Generate TV SSH Key and generate an ECDSA P-384 keypair.
         await tester.ensureVisible(find.text('Generate TV SSH Key'));
         await tester.tap(find.text('Generate TV SSH Key'));
         await tester.pumpAndSettle();
 
-        await tester.ensureVisible(find.text('Generate Ed25519 Key'));
-        await tester.tap(find.text('Generate Ed25519 Key'));
+        await tester.ensureVisible(find.text('Generate P-384 Key'));
+        await tester.tap(find.text('Generate P-384 Key'));
         await tester.pumpAndSettle();
 
         expect(generatedForId, isNotNull);
@@ -728,7 +728,7 @@ void main() {
           reason: 'Profile ID must be 32 lowercase hex matching Rust validation',
         );
         expect(find.byKey(const Key('tv_generated_ssh_pubkey')), findsOneWidget);
-        expect(find.textContaining('ssh-ed25519 AAAAC3'), findsOneWidget);
+        expect(find.textContaining('ecdsa-sha2-nistp384 AAAAE2'), findsOneWidget);
 
         // 2. Also verify USB SSH key staging flow.
         await tester.ensureVisible(find.text('SSH Key (USB / Paste)'));
@@ -740,10 +740,10 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Select SSH Key File from USB'), findsOneWidget);
-        await tester.tap(find.text('id_ed25519'));
+        await tester.tap(find.text('id_ecdsa'));
         await tester.pumpAndSettle();
 
-        expect(stagedPath, '/storage/USB1/id_ed25519');
+        expect(stagedPath, '/storage/USB1/id_ecdsa');
         expect(find.byKey(const Key('tv_staged_usb_ssh_key')), findsOneWidget);
         expect(
           find.textContaining('SHA256:UsbKeyFingerprint123'),
