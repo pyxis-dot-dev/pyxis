@@ -76,6 +76,7 @@ pub use platform::{Device, Feature, Platform};
 pub use providers::{
     BiometricProvider, EventSink, FilePickerProvider, HostProviders, KeystoreProvider, PickedEntry,
     PickedTreeInfo, PlatformPathsProvider, RemoteCredsProvider, SealedRemoteCred, ShareProvider,
+    VideoThumbProvider, VideoThumbSource,
 };
 use pyxis_core::MIN_PASSWORD_CHARS;
 
@@ -390,7 +391,7 @@ pub struct AppService {
     /// Where settings.json lives.
     pub(crate) config_dir: Mutex<Option<PathBuf>>,
     /// True while a rekey runs.
-    pub(crate) rekeying: AtomicBool,
+    pub(crate) rekeying: Arc<AtomicBool>,
     /// The app went to the background during a rekey: lock when it ends.
     pub(crate) lock_after_rekey: AtomicBool,
     /// Writers take a read lock; rekey / lock drain take a write lock.
@@ -473,7 +474,7 @@ impl AppService {
             list_lock: Mutex::new(list_lock::ListLock::default()),
             settings_note: Mutex::new(config::LoadNote::Missing),
             config_dir: Mutex::new(None),
-            rekeying: AtomicBool::new(false),
+            rekeying: Arc::new(AtomicBool::new(false)),
             lock_after_rekey: AtomicBool::new(false),
             session_ops: RwLock::new(()),
             dropped: Mutex::new(None),
@@ -1071,6 +1072,70 @@ fn seal_video_thumb(
     session.container_set_thumbnail(id, &bytes)?;
     guard(&session.thumbs).insert(*id, media::Thumb::new(bytes, mime));
     Ok(())
+}
+
+fn queue_video_thumb(
+    session: &Arc<Session>,
+    id: &vault::EntryId,
+    bytes: Vec<u8>,
+) -> Result<(), AppError> {
+    if session.closed.load(Ordering::SeqCst) {
+        return Err(AppError::locked());
+    }
+    let mime =
+        pyxis_core::thumbs::classify_image(&bytes).map_err(|e| AppError::from(format!("{e}")))?;
+    confirm_video_entry(session, id)?;
+    let thumb = media::Thumb::new(bytes, mime);
+    {
+        let mut thumbs = guard(&session.thumbs);
+        if session.closed.load(Ordering::SeqCst) {
+            return Err(AppError::locked());
+        }
+        session.queue_container_image_thumb(*id, thumb.bytes.clone());
+        thumbs.insert(*id, thumb);
+    }
+    schedule_image_thumb_persist(Arc::clone(session));
+    Ok(())
+}
+
+const VIDEO_THUMB_MAX_READ: usize = 256 * 1024;
+
+struct VaultVideoThumbSource {
+    session: Arc<Session>,
+    id: vault::EntryId,
+    size: u64,
+    rekeying: Arc<AtomicBool>,
+}
+
+impl VideoThumbSource for VaultVideoThumbSource {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.session.closed.load(Ordering::SeqCst) || self.rekeying.load(Ordering::SeqCst)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, AppError> {
+        if self.is_cancelled() {
+            return Err(AppError::locked());
+        }
+        if buf.is_empty() || offset >= self.size {
+            return Ok(0);
+        }
+        let avail = self.size - offset;
+        let want = (buf.len().min(VIDEO_THUMB_MAX_READ) as u64).min(avail);
+        if want == 0 {
+            return Ok(0);
+        }
+        let chunk = self.session.container_read_range(&self.id, offset, want)?;
+        if self.is_cancelled() {
+            return Err(AppError::locked());
+        }
+        let n = chunk.len().min(buf.len());
+        buf[..n].copy_from_slice(&chunk[..n]);
+        Ok(n)
+    }
 }
 
 // ---- AppService core methods -----------------------------------------------
@@ -1743,7 +1808,11 @@ impl AppService {
             session.queue_container_image_thumb(id, thumb.bytes.clone());
             thumbs.insert(id, thumb);
             Ok(())
-        })
+        })?;
+        if let Some(session) = self.current_session() {
+            schedule_image_thumb_persist(session);
+        }
+        Ok(())
     }
 
     pub fn generate_video_thumb(&self, id: &str) -> Result<bool, AppError> {
@@ -1751,37 +1820,75 @@ impl AppService {
             let _ = id;
             return Ok(false);
         }
+        let id = parse_id(id)?;
+        self.ensure_not_rekeying()?;
+        let session = self.current_session().ok_or_else(AppError::locked)?;
+        if session.is_read_only() || !session.keeps_preview(&id) {
+            return Ok(false);
+        }
+        let (entry_name, size) = self.with_checked_session(|s| {
+            confirm_video_entry(s, &id)?;
+            s.container_meta(&id)
+        })?;
+        // As before a video is played: no playlists, and no fake AVI.
+        if video::validate_video_container(&session, &id, &entry_name, size).is_err() {
+            return Ok(false);
+        }
+        let closed = session.closed.clone();
+        if closed.load(Ordering::SeqCst) || self.rekeying.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+
+        if let Some(provider) = self.providers.video_thumb.as_ref() {
+            let Some(_permit) = video::acquire_video_thumb_slot(&self.rekeying, &closed) else {
+                return Ok(false);
+            };
+            let source: Arc<dyn VideoThumbSource> = Arc::new(VaultVideoThumbSource {
+                session: Arc::clone(&session),
+                id,
+                size,
+                rekeying: Arc::clone(&self.rekeying),
+            });
+            let extracted = match provider.extract_video_thumb(source, &entry_name) {
+                Ok(Some(raw)) => raw,
+                Ok(None) | Err(_) => return Ok(false),
+            };
+            if closed.load(Ordering::SeqCst) || self.rekeying.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            let Ok(mut fitted) = media::fit_video_thumbnail(extracted) else {
+                return Ok(false);
+            };
+            if !media::is_valid_non_blank_thumb(&fitted) {
+                use zeroize::Zeroize;
+                fitted.zeroize();
+                return Ok(false);
+            }
+            let _hold = rw_read(&self.session_ops);
+            if closed.load(Ordering::SeqCst) || self.rekeying.load(Ordering::SeqCst) {
+                use zeroize::Zeroize;
+                fitted.zeroize();
+                return Ok(false);
+            }
+            if let Err(e) = session.check_on_disk() {
+                let _ = session.check_container_file();
+                return Err(e);
+            }
+            queue_video_thumb(&session, &id, fitted)?;
+            return Ok(true);
+        }
+
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            let _ = id;
             Ok(false)
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            let id = parse_id(id)?;
-            self.ensure_not_rekeying()?;
-            let session = self.current_session().ok_or_else(AppError::locked)?;
-            if session.is_read_only() || !session.keeps_preview(&id) {
-                return Ok(false);
-            }
-            let (entry_name, size) = self.with_checked_session(|s| {
-                confirm_video_entry(s, &id)?;
-                s.container_meta(&id)
-            })?;
-            // As before a video is played: no playlists, and no fake AVI.
-            if video::validate_video_container(&session, &id, &entry_name, size).is_err() {
-                return Ok(false);
-            }
             let forced_format = video::forced_demuxer(&entry_name);
             let Some(ffmpeg) = vidthumb::find_ffmpeg() else {
                 vidthumb::log_missing_once();
                 return Ok(false);
             };
-            let closed = session.closed.clone();
-            let hex = store::to_hex(&id);
-            if closed.load(Ordering::SeqCst) || self.rekeying.load(Ordering::SeqCst) {
-                return Ok(false);
-            }
             // Background thumbnail generation must stop on lock or rekey, not
             // be poisoned by a previously cancelled foreground operation.
             let video = archive::reader::VaultEntryReader::new(
@@ -1801,11 +1908,15 @@ impl AppService {
             );
             match grabbed {
                 Ok(bytes) => {
-                    self.with_checked_session(|s| {
-                        let id = store::from_hex(&hex)
-                            .ok_or_else(|| AppError::from("That isn't a valid file id."))?;
-                        seal_video_thumb(s, &id, bytes)
-                    })?;
+                    let _hold = rw_read(&self.session_ops);
+                    if closed.load(Ordering::SeqCst) || self.rekeying.load(Ordering::SeqCst) {
+                        return Ok(false);
+                    }
+                    if let Err(e) = session.check_on_disk() {
+                        let _ = session.check_container_file();
+                        return Err(e);
+                    }
+                    queue_video_thumb(&session, &id, bytes)?;
                     Ok(true)
                 }
                 Err(vidthumb::GrabError::Missing) => {
@@ -3174,6 +3285,8 @@ mod tests {
         assert!(operation.cancel_flag().load(Ordering::SeqCst));
 
         assert!(svc.generate_video_thumb(&id_str).unwrap());
+        assert!(session.has_pending_image_thumbs());
+        session.persist_queued_image_thumbs();
         let stored = session.container_thumbnail(&vid_id).unwrap();
         assert!(stored.is_some());
 
@@ -3340,5 +3453,282 @@ mod tests {
             b"secret-2fa"
         );
         svc.lock();
+    }
+
+    fn test_color_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
+        let mut out = Vec::new();
+        img.write_to(&mut io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    type VideoThumbHandler = Box<
+        dyn Fn(Arc<dyn VideoThumbSource>, &str) -> Result<Option<Vec<u8>>, AppError> + Send + Sync,
+    >;
+
+    struct MockVideoThumbProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        handler: VideoThumbHandler,
+    }
+
+    impl VideoThumbProvider for MockVideoThumbProvider {
+        fn extract_video_thumb(
+            &self,
+            source: Arc<dyn VideoThumbSource>,
+            entry_name: &str,
+        ) -> Result<Option<Vec<u8>>, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.handler)(source, entry_name)
+        }
+    }
+
+    #[test]
+    fn generate_video_thumb_batches_multiple_videos_into_one_container_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_header, key, lock, container) =
+            Container::create_for_tests(tmp.path(), b"testpass1", Algorithm::DEFAULT, 4096, 256)
+                .unwrap();
+        let session = Arc::new(Session::new(tmp.path().to_path_buf(), key, lock, container));
+        // Prevent the background timer from racing with our assertions before we flush manually.
+        session
+            .image_thumb_persist_scheduled
+            .store(true, Ordering::SeqCst);
+
+        let fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        let id1 = session
+            .container_add_from_reader("one.mp4", fake_mp4.len() as u64, &mut &fake_mp4[..])
+            .unwrap();
+        let id2 = session
+            .container_add_from_reader("two.mp4", fake_mp4.len() as u64, &mut &fake_mp4[..])
+            .unwrap();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Arc::new(MockVideoThumbProvider {
+            calls: Arc::clone(&calls),
+            handler: Box::new(|_source, name| {
+                let rgb = if name == "one.mp4" {
+                    [200, 40, 20]
+                } else {
+                    [20, 80, 220]
+                };
+                Ok(Some(test_color_png(640, 480, rgb)))
+            }),
+        });
+        let svc = AppService::new_with_pyxis_os(
+            HostProviders {
+                video_thumb: Some(provider),
+                ..HostProviders::default()
+            },
+            false,
+            None,
+        );
+        *guard(&svc.session) = Some(Arc::clone(&session));
+
+        let gen_before = session.container_generation();
+        assert!(svc.generate_video_thumb(&id_text(id1)).unwrap());
+        assert!(svc.generate_video_thumb(&id_text(id2)).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Both previews are immediately served from RAM cache and queued, not yet on disk.
+        assert!(session.has_pending_image_thumbs());
+        assert_eq!(session.container_generation(), gen_before);
+        assert!(session.container_thumbnail(&id1).unwrap().is_none());
+        assert!(session.container_thumbnail(&id2).unwrap().is_none());
+
+        for id in [id1, id2] {
+            let reply = media::serve(Some(&session), &format!("/thumb/{}", id_text(id)));
+            assert_eq!((reply.status, reply.content_type), (200, "image/jpeg"));
+            let decoded = image::load_from_memory(&reply.body).unwrap();
+            assert!(decoded.width().max(decoded.height()) <= 320);
+        }
+
+        // One flush commits both video thumbnails in a single container generation.
+        session.persist_queued_image_thumbs();
+        assert!(!session.has_pending_image_thumbs());
+        assert_eq!(session.container_generation(), gen_before + 1);
+        assert!(session.container_thumbnail(&id1).unwrap().is_some());
+        assert!(session.container_thumbnail(&id2).unwrap().is_some());
+    }
+
+    #[test]
+    fn video_thumb_provider_validates_container_streams_chunks_and_honors_close_and_readonly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_header, key, lock, container) =
+            Container::create_for_tests(tmp.path(), b"testpass1", Algorithm::DEFAULT, 4096, 512)
+                .unwrap();
+        let session = Arc::new(Session::new(tmp.path().to_path_buf(), key, lock, container));
+        session
+            .image_thumb_persist_scheduled
+            .store(true, Ordering::SeqCst);
+
+        // 1. Playlists and invalid AVIs must be blocked before the provider is ever called.
+        let playlist = b"#EXTM3U\nhttps://evil.example/track.ts\n";
+        let bad_mp4 = session
+            .container_add_from_reader("playlist.mp4", playlist.len() as u64, &mut &playlist[..])
+            .unwrap();
+        let bad_avi = session
+            .container_add_from_reader("fake.avi", playlist.len() as u64, &mut &playlist[..])
+            .unwrap();
+
+        // 2. Multi-chunk valid video (> 256 KiB) to verify chunked authenticated streaming.
+        let mut payload = vec![0u8; 300 * 1024];
+        payload[0..12].copy_from_slice(b"\x00\x00\x00\x18ftypmp42");
+        for (i, byte) in payload.iter_mut().enumerate().skip(12) {
+            *byte = ((i * 31 + 7) & 0xFF) as u8;
+        }
+        let good_id = session
+            .container_add_from_reader("clip.mp4", payload.len() as u64, &mut &payload[..])
+            .unwrap();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let expected_payload = Arc::new(payload);
+        let expected_for_cb = Arc::clone(&expected_payload);
+        let close_session = Arc::clone(&session);
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mode_for_cb = Arc::clone(&mode);
+
+        let provider = Arc::new(MockVideoThumbProvider {
+            calls: Arc::clone(&calls),
+            handler: Box::new(move |source, name| {
+                assert_eq!(name, "clip.mp4");
+                assert_eq!(source.size(), expected_for_cb.len() as u64);
+                assert!(!source.is_cancelled());
+
+                match mode_for_cb.load(Ordering::SeqCst) {
+                    0 => {
+                        // Asking for > 256 KiB is capped to 256 KiB per read.
+                        let mut big_buf = vec![0u8; 300 * 1024];
+                        let n1 = source.read_at(0, &mut big_buf)?;
+                        assert_eq!(n1, VIDEO_THUMB_MAX_READ);
+                        assert_eq!(&big_buf[..n1], &expected_for_cb[..n1]);
+
+                        // Remainder reads cleanly.
+                        let n2 = source.read_at(n1 as u64, &mut big_buf)?;
+                        assert_eq!(n2, expected_for_cb.len() - n1);
+                        assert_eq!(&big_buf[..n2], &expected_for_cb[n1..]);
+
+                        // EOF at offset >= size.
+                        assert_eq!(
+                            source.read_at(expected_for_cb.len() as u64, &mut big_buf)?,
+                            0
+                        );
+                        Ok(Some(test_color_png(800, 600, [40, 180, 90])))
+                    }
+                    1 => {
+                        // Blank all-black frame must be rejected.
+                        Ok(Some(test_color_png(160, 120, [0, 0, 0])))
+                    }
+                    2 => {
+                        // Invalid/corrupt JPEG header must be rejected.
+                        Ok(Some(vec![0xFF, 0xD8, 0xFF, 0x00, 0x01]))
+                    }
+                    _ => {
+                        // Flip session.closed mid-stream and verify read_at stops cleanly.
+                        close_session.closed.store(true, Ordering::SeqCst);
+                        assert!(source.is_cancelled());
+                        let mut buf = [0u8; 64];
+                        assert!(source.read_at(0, &mut buf).is_err());
+                        Ok(Some(test_color_png(160, 120, [200, 100, 50])))
+                    }
+                }
+            }),
+        });
+
+        let svc = AppService::new_with_pyxis_os(
+            HostProviders {
+                video_thumb: Some(provider),
+                ..HostProviders::default()
+            },
+            false,
+            None,
+        );
+        *guard(&svc.session) = Some(Arc::clone(&session));
+
+        // Blocked containers never invoke the provider.
+        assert!(!svc.generate_video_thumb(&id_text(bad_mp4)).unwrap());
+        assert!(!svc.generate_video_thumb(&id_text(bad_avi)).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Blank and corrupt frames return Ok(false) without caching or queuing.
+        mode.store(1, Ordering::SeqCst);
+        assert!(!svc.generate_video_thumb(&id_text(good_id)).unwrap());
+        assert!(!session.has_pending_image_thumbs());
+        mode.store(2, Ordering::SeqCst);
+        assert!(!svc.generate_video_thumb(&id_text(good_id)).unwrap());
+        assert!(!session.has_pending_image_thumbs());
+
+        // Valid extraction fits, caches in RAM immediately, and queues without immediate write.
+        mode.store(0, Ordering::SeqCst);
+        assert!(svc.generate_video_thumb(&id_text(good_id)).unwrap());
+        assert!(session.has_pending_image_thumbs());
+        assert!(session.container_thumbnail(&good_id).unwrap().is_none());
+        let cached = media::serve(Some(&session), &format!("/thumb/{}", id_text(good_id)));
+        assert_eq!((cached.status, cached.content_type), (200, "image/jpeg"));
+        let img = image::load_from_memory(&cached.body).unwrap();
+        assert_eq!(img.width().max(img.height()), 320);
+
+        session.persist_queued_image_thumbs();
+        assert!(!session.has_pending_image_thumbs());
+        assert!(session.container_thumbnail(&good_id).unwrap().is_some());
+
+        // Closing the session mid-read aborts cleanly and returns Ok(false).
+        mode.store(3, Ordering::SeqCst);
+        assert!(!svc.generate_video_thumb(&id_text(good_id)).unwrap());
+
+        // 3. Read-only sessions return Ok(false) without calling the provider.
+        let ro_tmp = tempfile::tempdir().unwrap();
+        let ro_pass = Zeroizing::new("readonly-vidthumb".to_owned());
+        let (_hdr, _k, ro_lock, mut ro_c) = Container::create_for_tests(
+            ro_tmp.path(),
+            ro_pass.as_bytes(),
+            Algorithm::DEFAULT,
+            4096,
+            64,
+        )
+        .unwrap();
+        let ro_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00";
+        let ro_id = ro_c
+            .add_from_reader(&ro_lock, "ro.mp4", ro_mp4.len() as u64, &mut &ro_mp4[..])
+            .unwrap();
+        drop((ro_c, ro_lock));
+
+        let ro_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ro_provider = Arc::new(MockVideoThumbProvider {
+            calls: Arc::clone(&ro_calls),
+            handler: Box::new(|_, _| panic!("provider must not be called when read-only")),
+        });
+        let ro_svc = AppService::new_with_pyxis_os(
+            HostProviders {
+                video_thumb: Some(ro_provider),
+                ..HostProviders::default()
+            },
+            false,
+            None,
+        );
+        ro_svc
+            .set_pending_folder(ro_tmp.path().to_path_buf())
+            .unwrap();
+        ro_svc.unlock_readonly(ro_pass).unwrap();
+        assert!(!ro_svc.generate_video_thumb(&id_text(ro_id)).unwrap());
+        assert_eq!(ro_calls.load(Ordering::SeqCst), 0);
+        ro_svc.lock();
+
+        // 4. Non-keeps_preview sessions (pre-existing entry in a writable remote vault)
+        //    return Ok(false) without calling the provider.
+        let remote_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let remote_provider = Arc::new(MockVideoThumbProvider {
+            calls: Arc::clone(&remote_calls),
+            handler: Box::new(|_, _| panic!("provider must not be called when !keeps_preview")),
+        });
+        let (_remote_tmp, remote_svc, remote_ids) =
+            remote::tests::writable_with_video_thumb(&[("old.mp4", ro_mp4)], remote_provider);
+        let old_id = remote_ids[0].1;
+        let remote_session = remote_svc.current_session().unwrap();
+        assert!(!remote_session.is_read_only());
+        assert!(!remote_session.keeps_preview(&old_id));
+        assert!(!remote_svc.generate_video_thumb(&id_text(old_id)).unwrap());
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 0);
+        remote_svc.lock();
     }
 }

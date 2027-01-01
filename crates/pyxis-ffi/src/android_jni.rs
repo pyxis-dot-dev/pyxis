@@ -9,9 +9,10 @@
 //!   file plaintext NEVER passes through Kotlin or Dart byte arrays.
 
 use jni::errors::LogErrorAndDefault;
-use jni::objects::{JObject, JString, JValue};
+use jni::objects::{JByteArray, JObject, JString, JValue};
 use jni::refs::Global;
 use jni::strings::JNIStr;
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, JavaVM, jni_sig, jni_str};
 use pyxis_core::problem::Problem;
 use pyxis_core::quick::KeyLevel;
@@ -19,15 +20,17 @@ use pyxis_service::errors::AppError;
 use pyxis_service::platform;
 use pyxis_service::providers::{
     FilePickerProvider, PickedEntry, PickedTreeInfo, RemoteCredsProvider, SealedRemoteCred,
-    ShareProvider,
+    ShareProvider, VideoThumbProvider, VideoThumbSource,
 };
 use pyxis_service::quick::keystore::{Device, Keystore, KsError, Prompted, Sealed};
 use pyxis_service::quick::{from_hex, to_hex};
 use pyxis_service::tree::DocChild;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use zeroize::Zeroizing;
 
@@ -788,4 +791,146 @@ impl RemoteCredsProvider for AndroidRemoteCreds {
         let _ = self.call("remoteCredPurge", &args);
         Ok(())
     }
+}
+
+// ---- Android in-memory MediaMetadataRetriever video thumbnails -------------
+
+const VIDEO_THUMB_MAX_READ: usize = 256 * 1024;
+const VIDEO_THUMB_MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+static VIDEO_THUMB_STREAMS: OnceLock<Mutex<HashMap<i64, Arc<dyn VideoThumbSource>>>> =
+    OnceLock::new();
+static NEXT_VIDEO_THUMB_HANDLE: AtomicI64 = AtomicI64::new(1);
+
+fn video_thumb_streams() -> &'static Mutex<HashMap<i64, Arc<dyn VideoThumbSource>>> {
+    VIDEO_THUMB_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct VideoThumbHandleGuard(i64);
+
+impl Drop for VideoThumbHandleGuard {
+    fn drop(&mut self) {
+        video_thumb_streams()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Platform-native Android video thumbnail extractor backed by Kotlin's
+/// `MediaMetadataRetriever` reading directly from an in-memory `MediaDataSource`.
+pub(crate) struct AndroidVideoThumbProvider;
+
+impl VideoThumbProvider for AndroidVideoThumbProvider {
+    fn extract_video_thumb(
+        &self,
+        source: Arc<dyn VideoThumbSource>,
+        _entry_name: &str,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        let size = i64::try_from(source.size()).map_err(|_| {
+            AppError::with(Problem::InvalidInput, "Video is too large for a preview.")
+        })?;
+        let handle = NEXT_VIDEO_THUMB_HANDLE.fetch_add(1, Ordering::Relaxed);
+        video_thumb_streams()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle, source);
+        let _guard = VideoThumbHandleGuard(handle);
+
+        let reply = with_host(|env, host| {
+            let result = env
+                .call_method(
+                    host,
+                    jni_str!("extractVideoThumb"),
+                    jni_sig!("(JJ)[B"),
+                    &[JValue::Long(handle), JValue::Long(size)],
+                )?
+                .into_object()?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            let array = env.cast_local::<JByteArray>(result)?;
+            let len = array.len(env)?;
+            if len == 0 || len > VIDEO_THUMB_MAX_REPLY_BYTES {
+                return Ok(None);
+            }
+            let bytes = env.convert_byte_array(&array)?;
+            Ok(Some(bytes))
+        })?;
+        Ok(reply.flatten())
+    }
+}
+
+/// Called from Kotlin's in-memory `MediaDataSource.readAt` while extracting a
+/// video thumbnail. Reads authenticated chunks directly into `buf` without
+/// touching disk. Returns `-1` on EOF, cancellation, or invalid arguments.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pyxis_app_PyxisBridge_nativeReadVideoThumb<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+    offset: jlong,
+    buf: JByteArray<'local>,
+    dst_offset: jint,
+    len: jint,
+) -> jint {
+    if offset < 0 || dst_offset < 0 || len < 0 || buf.is_null() {
+        return -1;
+    }
+    let source = video_thumb_streams()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .cloned();
+    let Some(source) = source else {
+        return -1;
+    };
+    if source.is_cancelled() {
+        return -1;
+    }
+    if len == 0 {
+        return 0;
+    }
+    env.with_env(|env| -> jni::errors::Result<Option<jint>> {
+        let buf_len = buf.len(env)?;
+        let dst = dst_offset as usize;
+        if dst >= buf_len {
+            return Ok(Some(-1));
+        }
+        let avail = buf_len - dst;
+        let want = (len as usize).min(VIDEO_THUMB_MAX_READ).min(avail);
+        if want == 0 {
+            return Ok(Some(0));
+        }
+        let mut tmp = Zeroizing::new(vec![0u8; want]);
+        let n = match source.read_at(offset as u64, &mut tmp) {
+            Ok(0) => return Ok(Some(-1)),
+            Ok(n) => n.min(want),
+            Err(_) => return Ok(Some(-1)),
+        };
+        if source.is_cancelled() {
+            return Ok(Some(-1));
+        }
+        let signed = Zeroizing::new(tmp[..n].iter().map(|&b| b as i8).collect::<Vec<i8>>());
+        buf.set_region(env, dst_offset, &signed)?;
+        Ok(Some(n as jint))
+    })
+    .resolve::<LogErrorAndDefault>()
+    .unwrap_or(-1)
+}
+
+/// Called from Kotlin during video thumbnail extraction to abort promptly on
+/// vault lock or rekey.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_pyxis_app_PyxisBridge_nativeIsVideoThumbCancelled<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+) -> jboolean {
+    let cancelled = video_thumb_streams()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .is_none_or(|source| source.is_cancelled());
+    if cancelled { JNI_TRUE } else { JNI_FALSE }
 }

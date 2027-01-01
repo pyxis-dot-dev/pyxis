@@ -170,6 +170,7 @@ pub(crate) fn build_providers(
     {
         use crate::android_jni::{
             AndroidFilePicker, AndroidKeystore, AndroidRemoteCreds, AndroidShareProvider,
+            AndroidVideoThumbProvider,
         };
         HostProviders {
             events,
@@ -178,6 +179,7 @@ pub(crate) fn build_providers(
             share: Arc::new(AndroidShareProvider),
             keystore: Some(Arc::new(AndroidKeystore)),
             remote_creds: Some(Arc::new(AndroidRemoteCreds)),
+            video_thumb: Some(Arc::new(AndroidVideoThumbProvider)),
         }
     }
 
@@ -190,6 +192,7 @@ pub(crate) fn build_providers(
             share: Arc::new(NoopShareProvider),
             keystore: None,
             remote_creds: None,
+            video_thumb: None,
         }
     }
 
@@ -202,6 +205,7 @@ pub(crate) fn build_providers(
             share: Arc::new(NoopShareProvider),
             keystore: None,
             remote_creds: None,
+            video_thumb: None,
         }
     }
 }

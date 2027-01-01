@@ -15,7 +15,78 @@ use crate::playlist;
 use crate::{AppError, Session};
 use pyxis_core::problem::Problem;
 use pyxis_core::vault::EntryId;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 use zeroize::Zeroizing;
+
+/// At most this many video thumbnail extractions at once process-wide.
+pub const VIDEO_THUMB_MAX_CONCURRENT: usize = 1;
+/// A decoded "no picture yet" frame is typically solid 0. A dark scene
+/// almost always has some pixels brighter than this.
+pub const BLACK_MAX_CHANNEL: u8 = 8;
+/// If fewer than this fraction of pixels are brighter, the frame is unused.
+pub const BLACK_MIN_BRIGHT_FRACTION: f64 = 0.005;
+
+/// True when `samples` (`channels` bytes/pixel, no padding) is a solid
+/// unused frame, not a dark scene.
+pub fn is_nearly_black(samples: &[u8], channels: usize) -> bool {
+    if channels == 0 {
+        return true;
+    }
+    let pixels = samples.len() / channels;
+    if pixels == 0 {
+        return true;
+    }
+    let used = channels.min(3);
+    let mut bright = 0usize;
+    for pixel in samples.chunks(channels).take(pixels) {
+        if pixel.iter().take(used).any(|c| *c > BLACK_MAX_CHANNEL) {
+            bright += 1;
+        }
+    }
+    (bright as f64) / (pixels as f64) < BLACK_MIN_BRIGHT_FRACTION
+}
+
+/// Process-wide cap so two UI pages cannot run a pile of video decoders at once.
+fn video_thumb_slots() -> &'static (Mutex<usize>, Condvar) {
+    static SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+    SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+pub(crate) struct VideoThumbPermit;
+
+impl Drop for VideoThumbPermit {
+    fn drop(&mut self) {
+        let (lock, cv) = video_thumb_slots();
+        let mut used = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *used = used.saturating_sub(1);
+        cv.notify_one();
+    }
+}
+
+pub(crate) fn acquire_video_thumb_slot(
+    cancel: &AtomicBool,
+    closed: &AtomicBool,
+) -> Option<VideoThumbPermit> {
+    let (lock, cv) = video_thumb_slots();
+    let mut used = lock.lock().unwrap_or_else(|p| p.into_inner());
+    loop {
+        if cancel.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        if *used < VIDEO_THUMB_MAX_CONCURRENT {
+            *used += 1;
+            return Some(VideoThumbPermit);
+        }
+        // Wait up to 100 ms per slice so external Cancel/Lock wakes promptly
+        // without polling when slots free immediately via Condvar.
+        let (next, _) = cv
+            .wait_timeout(used, Duration::from_millis(100))
+            .unwrap_or_else(|p| p.into_inner());
+        used = next;
+    }
+}
 
 // ---- What may be played ------------------------------------------------------
 

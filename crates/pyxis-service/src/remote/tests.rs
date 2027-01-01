@@ -246,6 +246,15 @@ impl World {
 }
 
 fn phone(tmp: &Path, app: &Arc<OtherApp>, pyxis_os: bool) -> Arc<AppService> {
+    phone_with_providers(tmp, app, pyxis_os, None)
+}
+
+fn phone_with_providers(
+    tmp: &Path,
+    app: &Arc<OtherApp>,
+    pyxis_os: bool,
+    video_thumb: Option<Arc<dyn crate::providers::VideoThumbProvider>>,
+) -> Arc<AppService> {
     let dir = Some(tmp.join("phone"));
     let providers = HostProviders {
         picker: app.clone(),
@@ -253,6 +262,7 @@ fn phone(tmp: &Path, app: &Arc<OtherApp>, pyxis_os: bool) -> Arc<AppService> {
             config_dir: dir.clone(),
             data_dir: dir,
         }),
+        video_thumb,
         ..HostProviders::default()
     };
     let phone = AppService::new_with_pyxis_os(providers, pyxis_os, None);
@@ -263,6 +273,26 @@ fn phone(tmp: &Path, app: &Arc<OtherApp>, pyxis_os: bool) -> Arc<AppService> {
     });
     *guard(&phone.remote.patience) = Some(copy::PATIENCE);
     phone
+}
+
+/// Opens a writable remote vault containing `files` with a custom
+/// `VideoThumbProvider`, so pre-existing entries have `!keeps_preview(id)`.
+pub(crate) fn writable_with_video_thumb(
+    files: &[(&str, &[u8])],
+    video_thumb: Arc<dyn crate::providers::VideoThumbProvider>,
+) -> (TempDir, Arc<AppService>, Vec<(String, vault::EntryId)>) {
+    let mut world = World::with(files);
+    world.app.takes_files.store(true, Ordering::SeqCst);
+    world.app.may_change.store(true, Ordering::SeqCst);
+    world.phone = phone_with_providers(world.tmp.path(), &world.app, false, Some(video_thumb));
+    world.phone.pick_remote_vault().unwrap().unwrap();
+    world.phone.unlock(password()).unwrap();
+    let session = world.session();
+    let ids = files
+        .iter()
+        .map(|(name, _)| ((*name).to_owned(), id_of(&session, name)))
+        .collect();
+    (world.tmp, world.phone, ids)
 }
 
 fn add(session: &Session, name: &str, mut data: &[u8]) {
