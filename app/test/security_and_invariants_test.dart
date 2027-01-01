@@ -455,6 +455,35 @@ void main() {
       expect(videoCtrl.contains('SubtitleTrack.data('), isFalse);
     });
 
+    test('BackgroundVideoThumbnailer hardens libmpv (no disk cache, narrow protocols, demuxer pinning, muted)', () {
+      final bgThumb = _stripCodeComments(
+        File('lib/media/background_video_thumbnailer.dart').readAsStringSync(),
+      );
+      expect(bgThumb, contains("protocolWhitelist: ['none']"));
+      expect(bgThumb, contains("'cache-on-disk': 'no'"));
+      expect(bgThumb, contains("'save-position-on-quit': 'no'"));
+      expect(bgThumb, contains("'write-filename-in-watch-later-config': 'no'"));
+      expect(bgThumb, contains("'gpu-shader-cache': 'no'"));
+      expect(bgThumb, contains("'ytdl': 'no'"));
+      expect(bgThumb, contains("'load-scripts': 'no'"));
+      expect(bgThumb, contains("'load-unsafe-playlists': 'no'"));
+      expect(bgThumb, contains("'access-references': 'no'"));
+      expect(bgThumb, contains("'sub-auto': 'no'"));
+      expect(bgThumb, contains("'audio-file-auto': 'no'"));
+      expect(bgThumb, contains("'demuxer-lavf-o': 'protocol_whitelist=none'"));
+      expect(bgThumb, contains("'ao': 'null'"));
+      expect(bgThumb, contains("'aid': 'no'"));
+      expect(bgThumb, contains("'sid': 'no'"));
+      expect(bgThumb, contains("'hwdec': 'no'"));
+      expect(bgThumb, contains("'demuxer-max-bytes': '16MiB'"));
+      expect(bgThumb, contains("'demuxer-max-back-bytes': '0'"));
+      expect(bgThumb, contains("'file-local-options/demuxer-lavf-format'"));
+      expect(bgThumb.contains("'demuxer-lavf-format', ''"), isFalse);
+      expect(bgThumb, contains('await player.add(Media(uri))'));
+      expect(bgThumb.contains('.open(Media('), isFalse);
+      expect(bgThumb, contains('bytes.fillRange(0, bytes.length, 0)'));
+    });
+
     test('The app stays smooth while a video plays on Linux', () {
       // Without it mpv waits on the thread that draws the app. No test here
       // can play a video, so this only guards against losing the option.
@@ -496,6 +525,7 @@ void main() {
       for (final path in [
         'lib/media/video_controller.dart',
         'lib/media/audio_controller.dart',
+        'lib/media/background_video_thumbnailer.dart',
       ]) {
         final src = _stripCodeComments(File(path).readAsStringSync());
         expect(src, contains('LibmpvLibrary.streamCbAddRoAddress()'), reason: path);

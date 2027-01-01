@@ -260,6 +260,151 @@ void main() {
       expect(attempts['v3'], 2);
       expect(ready, ['v1', 'v2', 'v3']);
     });
+
+    test('pause and resume keep queued IDs intact and support nested holds', () async {
+      final started = <String>[];
+      final ready = <String>[];
+      final gates = <String, Completer<bool>>{};
+
+      final queue = VideoThumbQueue(
+        generator: (id) {
+          started.add(id);
+          final c = Completer<bool>();
+          gates[id] = c;
+          return c.future;
+        },
+        onReady: ready.add,
+      );
+
+      expect(queue.isPaused, isFalse);
+
+      // Pause before enqueuing: items wait in pending without starting.
+      queue.pause();
+      expect(queue.isPaused, isTrue);
+      queue.enqueue('v1');
+      queue.enqueue('v2');
+      queue.enqueue('v1'); // duplicate still deduplicated while paused
+      expect(started, isEmpty);
+      expect(queue.pendingCount, 2);
+      expect(queue.activeCount, 0);
+
+      // Nested pause requires matching resumes before draining.
+      queue.pause();
+      queue.resume();
+      expect(queue.isPaused, isTrue);
+      expect(started, isEmpty);
+
+      queue.resume();
+      expect(queue.isPaused, isFalse);
+      expect(started, ['v1']);
+      expect(queue.activeCount, 1);
+      expect(queue.pendingCount, 1);
+
+      // Extra resume below zero is a safe no-op.
+      queue.resume();
+      expect(queue.isPaused, isFalse);
+
+      // Pausing while v1 is in-flight prevents v2 from starting when v1 ends.
+      queue.pause();
+      gates['v1']!.complete(true);
+      await pumpEventQueue();
+      expect(ready, ['v1']);
+      expect(started, ['v1']);
+      expect(queue.activeCount, 0);
+      expect(queue.pendingCount, 1);
+
+      // Resuming starts v2.
+      queue.resume();
+      expect(started, ['v1', 'v2']);
+      gates['v2']!.complete(true);
+      await pumpEventQueue();
+      expect(ready, ['v1', 'v2']);
+      expect(queue.activeCount, 0);
+      expect(queue.pendingCount, 0);
+    });
+
+    test('defer returns an in-flight entry to the front of the queue on pause', () async {
+      final started = <String>[];
+      final ready = <String>[];
+      var deferV1Once = true;
+
+      late final VideoThumbQueue queue;
+      queue = VideoThumbQueue(
+        generator: (id) async {
+          started.add(id);
+          if (id == 'v1' && deferV1Once) {
+            deferV1Once = false;
+            queue.pause();
+            queue.defer(id);
+            return false;
+          }
+          return true;
+        },
+        onReady: ready.add,
+      );
+
+      queue.enqueue('v1');
+      queue.enqueue('v2');
+      await pumpEventQueue();
+
+      expect(queue.isPaused, isTrue);
+      expect(queue.failedCount, 0);
+      expect(queue.pendingCount, 2);
+      expect(ready, isEmpty);
+
+      queue.resume();
+      await pumpEventQueue();
+
+      expect(started, ['v1', 'v1', 'v2']);
+      expect(ready, ['v1', 'v2']);
+      expect(queue.failedCount, 0);
+    });
+
+    test('cancelAll while paused clears queue, invalidates in-flight, and preserves pause hold', () async {
+      final started = <String>[];
+      final ready = <String>[];
+      final gates = <String, Completer<bool>>{};
+
+      final queue = VideoThumbQueue(
+        generator: (id) {
+          started.add(id);
+          final c = Completer<bool>();
+          gates[id] = c;
+          return c.future;
+        },
+        onReady: ready.add,
+      );
+
+      queue.enqueue('v1');
+      queue.enqueue('v2');
+      expect(started, ['v1']);
+      expect(queue.activeCount, 1);
+      expect(queue.pendingCount, 1);
+
+      // Pause then cancelAll (e.g. vault locked while video player is open).
+      queue.pause();
+      queue.cancelAll();
+      expect(queue.isPaused, isTrue);
+      expect(queue.pendingCount, 0);
+      expect(queue.failedCount, 0);
+
+      // Stale in-flight completion is ignored.
+      gates['v1']!.complete(true);
+      await pumpEventQueue();
+      expect(ready, isEmpty);
+
+      // Newly enqueued IDs stay paused until the active hold releases.
+      queue.enqueue('v3');
+      expect(started, ['v1']);
+      expect(queue.pendingCount, 1);
+
+      queue.resume();
+      expect(queue.isPaused, isFalse);
+      expect(started, ['v1', 'v3']);
+      gates['v3']!.complete(true);
+      await pumpEventQueue();
+      expect(ready, ['v3']);
+    });
   });
 
   final ffiLibPath = resolveTestFfiLibrary();

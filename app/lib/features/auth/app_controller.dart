@@ -15,6 +15,7 @@ import 'package:pyxis/features/auth/idle_controller.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 import 'package:pyxis/platform/pyxis_os_import.dart';
 import 'package:pyxis/platform/pyxis_os_sticks.dart';
+import 'package:pyxis/platform/pyxis_tv.dart';
 
 enum AppScreen { start, unlock, create, vault }
 
@@ -55,6 +56,7 @@ class PyxisAppController extends ChangeNotifier {
     MediaMemoryCache? cache,
     SecureClipboardController? secureClipboard,
     int Function()? nowMs,
+    @visibleForTesting MediaSession? mediaSession,
   }) : mediaCache = cache ?? MediaMemoryCache(),
        secureClipboard = secureClipboard ?? SecureClipboardController(),
        _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch) {
@@ -98,8 +100,10 @@ class PyxisAppController extends ChangeNotifier {
       },
     );
     audio.addListener(_onAudioChanged);
-    if (handle != null) {
-      mediaSession = MediaSession(
+    if (mediaSession != null) {
+      this.mediaSession = mediaSession;
+    } else if (handle != null) {
+      this.mediaSession = MediaSession(
         handle: handle,
         cache: mediaCache,
         onVideoThumbReady: (entryId) {
@@ -111,6 +115,7 @@ class PyxisAppController extends ChangeNotifier {
             autoLock.recordActivity();
           }
         },
+        canGenerateVideoThumb: videoThumbEntryNameIfEligible,
       );
     }
 
@@ -396,6 +401,41 @@ class PyxisAppController extends ChangeNotifier {
   StreamSubscription<PyxisEvent>? _eventSub;
 
   int thumbVersion(String entryId) => _thumbVersions[entryId] ?? 0;
+
+  /// Whether the open vault accepts automatic video thumbnail generation
+  /// (unlocked, writable, local, and not running on Android TV).
+  bool get canAutoGenerateVideoThumbs {
+    final info = vaultInfo;
+    if (screen != AppScreen.vault || info == null) return false;
+    if (info.readOnly || info.remote || isPyxisTvActive) return false;
+    return true;
+  }
+
+  /// Returns the entry's filename if [entryId] is eligible for automatic video
+  /// thumbnail generation, or `null` if generation must be skipped.
+  String? videoThumbEntryNameIfEligible(String entryId) {
+    if (!canAutoGenerateVideoThumbs) return null;
+    final entries = entryList?.entries;
+    if (entries == null) return null;
+    for (final entry in entries) {
+      if (entry.id == entryId) {
+        return entry.kind == 'video' ? entry.name : null;
+      }
+    }
+    return null;
+  }
+
+  /// Enqueues any newly imported video entries (not in [previousIds]) for
+  /// background thumbnail generation when the open vault is writable and local.
+  void enqueueVideoThumbsForNewEntries(Set<String> previousIds) {
+    final thumbs = mediaSession?.videoThumbs;
+    if (thumbs == null || !canAutoGenerateVideoThumbs) return;
+    for (final entry in entryList?.entries ?? const <FfiEntryInfo>[]) {
+      if (entry.kind == 'video' && !previousIds.contains(entry.id)) {
+        thumbs.enqueue(entry.id);
+      }
+    }
+  }
 
   void notifyThumbUpdated(String entryId) {
     mediaCache.evict(entryId, thumb: true, full: false);
@@ -1925,9 +1965,12 @@ class PyxisAppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> refreshVault() async {
+  Future<void> refreshVault({bool enqueueNewVideoThumbs = false}) async {
     if (screen != AppScreen.vault) return;
     final locks = _locks;
+    final previousIds = enqueueNewVideoThumbs
+        ? {for (final e in entryList?.entries ?? const <FfiEntryInfo>[]) e.id}
+        : null;
     try {
       final info = await backend.vaultInfo();
       final entries = await backend.listEntries();
@@ -1935,6 +1978,9 @@ class PyxisAppController extends ChangeNotifier {
       if (locks != _locks) return;
       vaultInfo = info;
       entryList = entries;
+      if (previousIds != null) {
+        enqueueVideoThumbsForNewEntries(previousIds);
+      }
       notifyListeners();
     } catch (e) {
       final err = PyxisUiError.from(e);

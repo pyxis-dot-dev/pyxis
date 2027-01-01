@@ -440,7 +440,6 @@ class PyxisVideoController extends ChangeNotifier {
   /// Returns the explicit per-file `demuxer-lavf-format` value to pin for
   /// [fileName], or `null` to let libmpv auto-probe standard containers.
   /// Mirrors `video::forced_demuxer` in `pyxis-service`.
-  @visibleForTesting
   static String? demuxerFormatForName(String? fileName) =>
       switch (_extension(fileName)) {
         'avi' => 'avi',
@@ -485,7 +484,6 @@ class PyxisVideoController extends ChangeNotifier {
   /// Returns true when [message] is a libmpv codec probe/fallback log line
   /// (e.g. hardware MediaCodec rejecting a legacy AVI codec before software
   /// decoding takes over).
-  @visibleForTesting
   static bool isTransientDecoderError(String message) {
     final lower = message.toLowerCase();
     return lower.contains('codec');
