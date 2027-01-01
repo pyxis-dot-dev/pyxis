@@ -18,6 +18,7 @@ import 'package:pyxis/media/media_problem.dart';
 import 'package:pyxis/media/media_session.dart';
 import 'package:pyxis/media/video_controller.dart';
 import 'package:pyxis/media/video_playlist.dart';
+import 'package:pyxis/media/video_thumb_queue.dart';
 import 'package:pyxis/platform/pyxis_os.dart';
 
 enum _Panel { none, playlist, settings, shortcuts }
@@ -91,6 +92,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   static const double _zoomStep = 1.25;
   static const Duration _jump = Duration(seconds: 10);
   static const Duration _nudge = Duration(seconds: 5);
+  static const Duration _autoCapturePosition = Duration(seconds: 2);
 
   final FocusNode _focusNode = FocusNode();
   final GlobalKey _videoWidgetKey = GlobalKey();
@@ -100,6 +102,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   late final VideoPlaylist _playlist;
 
   PyxisVideoController? _video;
+  VideoThumbQueue? _pausedThumbQueue;
   StreamSubscription<void>? _completedSub;
   StreamSubscription<String>? _errorSub;
 
@@ -114,6 +117,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   bool _isFullscreen = false;
   bool _hudVisible = true;
   bool _capturingThumb = false;
+  bool _autoCapturingThumb = false;
   bool _popped = false;
   bool _ended = false;
   bool _zoomed = false;
@@ -173,6 +177,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     _zoom.addListener(_onZoomChanged);
 
     widget.app.addListener(_onAppChanged);
+    final thumbQueue = widget.app.mediaSession?.videoThumbs;
+    if (thumbQueue != null) {
+      thumbQueue.pause();
+      _pausedThumbQueue = thumbQueue;
+    }
     final video = widget.app.mediaSession?.video;
     _video = video;
     if (video != null) {
@@ -180,6 +189,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       _volume = video.volume;
       _muted = video.muted;
       video.addListener(_onVideoChanged);
+      video.positionNotifier.addListener(_maybeAutoCaptureThumb);
       _completedSub = video.completed.listen((_) => _onCompleted());
       _errorSub = video.errors.listen((_) => unawaited(_recheckVideoProblem()));
       // Defer initial open until after the first frame so we never trigger
@@ -380,6 +390,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         (_hudHideTimer == null || !_hudHideTimer!.isActive)) {
       _scheduleHudAutoHide();
     }
+    _maybeAutoCaptureThumb();
     if (mounted) setState(() {});
   }
 
@@ -728,12 +739,97 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         // Wipe temporary screenshot buffer in RAM.
         bytes.fillRange(0, bytes.length, 0);
       }
+      widget.app.mediaSession?.markPlaybackThumbCaptureAttempted(entry.id);
       widget.app.notifyThumbUpdated(entry.id);
       _showStatus('Saved current frame as thumbnail.');
     } catch (e) {
       _showStatus(PyxisUiError.from(e).message);
     } finally {
       if (mounted) setState(() => _capturingThumb = false);
+    }
+  }
+
+  void _maybeAutoCaptureThumb() {
+    if (!mounted || _autoCapturingThumb || _capturingThumb) return;
+    if (widget.disc != null) return;
+    if (!widget.app.canAutoGenerateVideoThumbs) return;
+    final video = _video;
+    final media = widget.app.mediaSession;
+    if (video == null || media == null) return;
+    final entry = _currentEntry;
+    if (video.activeEntryId != entry.id) return;
+    if (media.hasAttemptedPlaybackThumbCapture(entry.id)) return;
+    final width = video.videoWidth ?? 0;
+    if (width <= 0) return;
+    final pos = video.positionNotifier.value >= video.position
+        ? video.positionNotifier.value
+        : video.position;
+    if (pos < _autoCapturePosition) return;
+
+    media.markPlaybackThumbCaptureAttempted(entry.id);
+    _autoCapturingThumb = true;
+    final openSeq = _openSeq;
+    final cacheGen = media.cache.generation;
+    unawaited(
+      _runAutoCaptureThumb(
+        video: video,
+        media: media,
+        entryId: entry.id,
+        openSeq: openSeq,
+        cacheGen: cacheGen,
+      ),
+    );
+  }
+
+  Future<bool> _hasStoredThumbnail(String entryId) async {
+    final cached = widget.app.mediaCache.get(entryId, isThumb: true);
+    if (cached != null && cached.isNotEmpty) return true;
+    try {
+      final existing = await widget.app.backend.getThumbnail(entryId);
+      final hasBytes = existing.bytes.isNotEmpty;
+      existing.bytes.fillRange(0, existing.bytes.length, 0);
+      return hasBytes;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _runAutoCaptureThumb({
+    required PyxisVideoController video,
+    required MediaSession media,
+    required String entryId,
+    required int openSeq,
+    required int cacheGen,
+  }) async {
+    try {
+      if (await _hasStoredThumbnail(entryId)) return;
+      if (!mounted ||
+          openSeq != _openSeq ||
+          cacheGen != media.cache.generation ||
+          !widget.app.canAutoGenerateVideoThumbs ||
+          video.activeEntryId != entryId) {
+        return;
+      }
+      final bytes = await video.captureFrameJpeg();
+      if (bytes == null || bytes.isEmpty) return;
+      try {
+        if (!mounted ||
+            openSeq != _openSeq ||
+            cacheGen != media.cache.generation ||
+            !widget.app.canAutoGenerateVideoThumbs) {
+          return;
+        }
+        await widget.app.backend.saveVideoThumb(entryId, bytes);
+      } finally {
+        bytes.fillRange(0, bytes.length, 0);
+      }
+      if (mounted && cacheGen == media.cache.generation) {
+        widget.app.notifyThumbUpdated(entryId);
+      }
+    } catch (_) {
+      // Silent best-effort fallback; never spam snackbars or status banners.
+    } finally {
+      _autoCapturingThumb = false;
     }
   }
 
@@ -950,11 +1046,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     final video = _video;
     if (video != null) {
       video.removeListener(_onVideoChanged);
+      video.positionNotifier.removeListener(_maybeAutoCaptureThumb);
       final boosted = _rateBeforeBoost;
       if (boosted != null) unawaited(video.setRate(boosted));
       if (video.loopFile) unawaited(video.setLoopFile(false));
       unawaited(video.stopOnLock());
     }
+    _pausedThumbQueue?.resume();
+    _pausedThumbQueue = null;
     _zoom.removeListener(_onZoomChanged);
     _zoom.dispose();
     _pageCtrl.dispose();

@@ -17,8 +17,13 @@ use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, Once, OnceLock, mpsc};
+use std::sync::{Once, OnceLock, mpsc};
 use std::time::{Duration, Instant};
+
+pub use crate::video::{
+    BLACK_MAX_CHANNEL, BLACK_MIN_BRIGHT_FRACTION, VIDEO_THUMB_MAX_CONCURRENT as MAX_CONCURRENT,
+    is_nearly_black,
+};
 
 /// Longest side of the pictures that we ask `ffmpeg` for.
 pub const MAX_SIDE: u32 = 320;
@@ -27,13 +32,6 @@ const MAX_FRAMES: usize = 12;
 const SECONDS_BETWEEN: f64 = 2.0;
 /// `ffmpeg` is killed after this long, and what it has found is used.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
-/// At most this many videos at once (the app already queues them one by one).
-pub const MAX_CONCURRENT: usize = 1;
-/// A decoded "no picture yet" frame is typically solid 0. A dark scene
-/// almost always has some pixels brighter than this.
-pub const BLACK_MAX_CHANNEL: u8 = 8;
-/// If fewer than this fraction of pixels are brighter, the frame is unused.
-pub const BLACK_MIN_BRIGHT_FRACTION: f64 = 0.005;
 
 /// Why there is no preview. The caller shows the play icon for all of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,26 +131,6 @@ pub(crate) fn next_picture(
     Ok(RgbImage::from_raw(width, height, pixels))
 }
 
-/// True when `samples` (`channels` bytes/pixel, no padding) is a solid
-/// unused frame, not a dark scene.
-pub fn is_nearly_black(samples: &[u8], channels: usize) -> bool {
-    if channels == 0 {
-        return true;
-    }
-    let pixels = samples.len() / channels;
-    if pixels == 0 {
-        return true;
-    }
-    let used = channels.min(3);
-    let mut bright = 0usize;
-    for pixel in samples.chunks(channels).take(pixels) {
-        if pixel.iter().take(used).any(|c| *c > BLACK_MAX_CHANNEL) {
-            bright += 1;
-        }
-    }
-    (bright as f64) / (pixels as f64) < BLACK_MIN_BRIGHT_FRACTION
-}
-
 /// Look up `ffmpeg` on `PATH` (and `ffmpeg.exe` on Windows). The result
 /// is cached for the process.
 pub fn find_ffmpeg() -> Option<PathBuf> {
@@ -201,42 +179,11 @@ pub fn log_missing_once() {
     });
 }
 
-/// Process-wide cap so two UI pages cannot spawn a pile of decoders.
-fn slots() -> &'static (Mutex<usize>, Condvar) {
-    static SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
-    SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()))
-}
-
-struct Permit;
-
-impl Drop for Permit {
-    fn drop(&mut self) {
-        let (lock, cv) = slots();
-        let mut used = lock.lock().unwrap_or_else(|p| p.into_inner());
-        *used = used.saturating_sub(1);
-        cv.notify_one();
-    }
-}
-
-fn acquire_slot(cancel: &AtomicBool, closed: &AtomicBool) -> Result<Permit, GrabError> {
-    let (lock, cv) = slots();
-    let mut used = lock.lock().unwrap_or_else(|p| p.into_inner());
-    loop {
-        if stopped(cancel, closed) {
-            return Err(GrabError::Cancelled);
-        }
-        if *used < MAX_CONCURRENT {
-            *used += 1;
-            return Ok(Permit);
-        }
-        // Wait up to 100 ms per slice so external Cancel/Lock wakes promptly
-        // without polling when slots free immediately via Condvar. Each active
-        // holder is bounded by its own subprocess timeout + stop flags.
-        let (next, _) = cv
-            .wait_timeout(used, Duration::from_millis(100))
-            .unwrap_or_else(|p| p.into_inner());
-        used = next;
-    }
+fn acquire_slot(
+    cancel: &AtomicBool,
+    closed: &AtomicBool,
+) -> Result<crate::video::VideoThumbPermit, GrabError> {
+    crate::video::acquire_video_thumb_slot(cancel, closed).ok_or(GrabError::Cancelled)
 }
 
 fn stopped(cancel: &AtomicBool, closed: &AtomicBool) -> bool {

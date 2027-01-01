@@ -26,6 +26,18 @@ object PyxisBridge {
 
   @JvmStatic
   private external fun nativeRegisterHost(host: PyxisAndroidHost)
+
+  @JvmStatic
+  external fun nativeReadVideoThumb(
+    handle: Long,
+    offset: Long,
+    buf: ByteArray,
+    dstOffset: Int,
+    len: Int,
+  ): Int
+
+  @JvmStatic
+  external fun nativeIsVideoThumbCancelled(handle: Long): Boolean
 }
 
 /**
@@ -38,6 +50,8 @@ object PyxisBridge {
  *   [callRemoteCreds]; they never cross into the Dart VM.
  * - SAF `content://` files detach a raw Unix FD via [openContentFd]; file plaintext
  *   never passes through Kotlin or Dart byte arrays.
+ * - Video thumbnail extraction via [extractVideoThumb] streams decrypted ranges
+ *   strictly in RAM via [VideoThumbPlugin] and never writes plaintext to disk.
  */
 @Keep
 class PyxisAndroidHost(
@@ -45,6 +59,7 @@ class PyxisAndroidHost(
   private val pyxisPlugin: PyxisPlugin,
   private val quickUnlockPlugin: QuickUnlockPlugin,
   private val remoteCredsPlugin: RemoteCredsPlugin,
+  private val videoThumbPlugin: VideoThumbPlugin,
 ) {
   @Keep
   @Suppress("unused") // Called from Rust JNI
@@ -103,5 +118,13 @@ class PyxisAndroidHost(
     } catch (_: Exception) {
       -1
     }
+  }
+
+  @Keep
+  @Suppress("unused") // Called from Rust JNI
+  fun extractVideoThumb(streamHandle: Long, size: Long): ByteArray? = try {
+    videoThumbPlugin.extractVideoThumb(streamHandle, size)
+  } catch (_: Throwable) {
+    null
   }
 }

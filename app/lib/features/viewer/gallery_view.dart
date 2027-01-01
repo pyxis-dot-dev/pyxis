@@ -925,7 +925,7 @@ class _TileThumb extends StatelessWidget {
       },
       errorBuilder: (context, error, stack) {
         // A vault in another app would have to download the videos for that.
-        if (entry.kind == 'video' && !(app.vaultInfo?.remote ?? false)) {
+        if (entry.kind == 'video' && app.canAutoGenerateVideoThumbs) {
           media.videoThumbs.enqueue(entry.id);
         }
         if (entry.kind == 'image') {

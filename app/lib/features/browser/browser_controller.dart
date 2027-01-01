@@ -739,7 +739,7 @@ class BrowserController extends ChangeNotifier {
     app.clearProgress();
     if (res.pending == null && res.pendingGrow == null) {
       invalidateUndo();
-      await app.refreshVault();
+      await app.refreshVault(enqueueNewVideoThumbs: true);
       final msg = describeAdd(res);
       if (msg.isNotEmpty) setToast(msg);
     }
@@ -798,7 +798,9 @@ class BrowserController extends ChangeNotifier {
         invalidateUndo();
       }
       clearSelection();
-      await app.refreshVault();
+      await app.refreshVault(
+        enqueueNewVideoThumbs: res.extractedFiles > BigInt.zero,
+      );
       if (res.cancelled) {
         setToast(
           'Extraction cancelled (${plural(res.extractedFiles.toInt(), 'file')} extracted).',
@@ -837,7 +839,9 @@ class BrowserController extends ChangeNotifier {
       if (res.extractedFiles > BigInt.zero) {
         invalidateUndo();
       }
-      await app.refreshVault();
+      await app.refreshVault(
+        enqueueNewVideoThumbs: res.extractedFiles > BigInt.zero,
+      );
       if (res.cancelled) {
         setToast(
           'Extraction cancelled (${plural(res.extractedFiles.toInt(), 'file')} extracted).',

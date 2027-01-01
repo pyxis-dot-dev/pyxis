@@ -893,4 +893,4 @@ fn delete_pages(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

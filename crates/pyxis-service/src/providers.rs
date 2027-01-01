@@ -265,6 +265,26 @@ pub trait RemoteCredsProvider: Send + Sync + 'static {
     fn purge(&self, keep_aliases: &[String]) -> Result<(), AppError>;
 }
 
+/// Authenticated in-memory random-access source for platform video thumbnail extractors.
+pub trait VideoThumbSource: Send + Sync + 'static {
+    fn size(&self) -> u64;
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, AppError>;
+    fn is_cancelled(&self) -> bool;
+}
+
+/// Platform-native video thumbnail extractor (e.g. Android `MediaMetadataRetriever`
+/// backed by an in-memory `MediaDataSource` over JNI).
+pub trait VideoThumbProvider: Send + Sync + 'static {
+    fn extract_video_thumb(
+        &self,
+        source: Arc<dyn VideoThumbSource>,
+        entry_name: &str,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        let _ = (source, entry_name);
+        Ok(None)
+    }
+}
+
 /// Bundle of host platform providers injected into [`crate::AppService`].
 #[derive(Clone)]
 pub struct HostProviders {
@@ -274,6 +294,7 @@ pub struct HostProviders {
     pub share: Arc<dyn ShareProvider>,
     pub keystore: Option<Arc<dyn KeystoreProvider>>,
     pub remote_creds: Option<Arc<dyn RemoteCredsProvider>>,
+    pub video_thumb: Option<Arc<dyn VideoThumbProvider>>,
 }
 
 impl Default for HostProviders {
@@ -285,6 +306,7 @@ impl Default for HostProviders {
             share: Arc::new(NoopShareProvider),
             keystore: None,
             remote_creds: None,
+            video_thumb: None,
         }
     }
 }

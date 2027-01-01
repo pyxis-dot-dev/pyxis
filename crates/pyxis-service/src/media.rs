@@ -281,6 +281,27 @@ pub fn fit_video_thumbnail(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     })
 }
 
+/// Decodes a fitted thumbnail under bomb limits and returns `true` only if it
+/// is a valid, non-empty, non-black image.
+pub(crate) fn is_valid_non_blank_thumb(bytes: &[u8]) -> bool {
+    if pyxis_core::thumbs::classify_image(bytes).is_err() {
+        return false;
+    }
+    let Ok(mut reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+        return false;
+    };
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let Ok(img) = reader.decode() else {
+        return false;
+    };
+    let rgb = img.to_rgb8();
+    rgb.width() > 0 && rgb.height() > 0 && !crate::video::is_nearly_black(rgb.as_raw(), 3)
+}
+
 /// A JPEG of `picture`, which has at most 320 x 320 pixels, that is short enough
 /// to be a preview.
 pub(crate) fn small_jpeg(picture: &image::RgbImage) -> Result<Vec<u8>, String> {
